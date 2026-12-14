@@ -223,8 +223,8 @@ public final class StageImportJobService implements AutoCloseable {
                     var manifest = cancelled.manifest().orElseThrow();
                     if (!publicImportEnabled()
                             && imports.observeFrozenExactIntent(manifest, actor, owner).isPresent()) {
-                        // Frozen qualification remains nonterminal and retained; no active Worker/child to cancel.
-                        ownership.release(owner);
+                        // A cancelled read cannot start further I/O; an uncertain original remains retained.
+                        releaseFrozenParentWhenJoined(manifest, actor, owner);
                     } else {
                         preparation.signalCancellation(manifest, actor, owner);
                     }
@@ -279,8 +279,9 @@ public final class StageImportJobService implements AutoCloseable {
             ownership.release(anchor);
         } else if (!publicImportEnabled() && job.manifest().isPresent()) {
             var actor = current(job.submission());
-            if (imports.observeFrozenExactIntent(job.manifest().orElseThrow(), actor, anchor).isPresent()) {
-                ownership.release(anchor);
+            var manifest = job.manifest().orElseThrow();
+            if (imports.observeFrozenExactIntent(manifest, actor, anchor).isPresent()) {
+                releaseFrozenParentWhenJoined(manifest, actor, anchor);
             }
         }
     }
@@ -299,6 +300,13 @@ public final class StageImportJobService implements AutoCloseable {
         }
     }
 
+    private void releaseFrozenParentWhenJoined(StageImportManifest manifest, UserIdentity actor,
+            ExecutionAnchor owner) {
+        if (imports.frozenReadMayRelease(manifest.importId(), manifest.sha256(), actor, owner)) {
+            ownership.release(owner);
+        }
+    }
+
     private boolean advance(UUID id, ExecutionAnchor owner) {
         var job = jobs.owned(id, owner);
         requireMode(job.submission());
@@ -314,8 +322,8 @@ public final class StageImportJobService implements AutoCloseable {
         }
         var manifest = job.manifest().orElseThrow();
         if (!publicImportEnabled() && imports.observeFrozenExactIntent(manifest, identity, owner).isPresent()) {
-            // A crash after the durable freeze may leave an owner. Never re-mint or run a child.
-            ownership.release(owner);
+            // A crash may leave a live read. Never re-mint the selection or open a child here.
+            releaseFrozenParentWhenJoined(manifest, identity, owner);
             return false;
         }
         var state = imports.seal(manifest, identity, owner);

@@ -6,7 +6,7 @@ import java.util.function.BiPredicate;
 import java.util.function.Function;
 
 import org.pangrova.coordinator.worker.WorkerInfo;
-import org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource;
+import org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
@@ -66,17 +66,18 @@ public final class NativeReadReceiptPorts {
         return role != null && role.supports(split, tenant, worker);
     }
 
-    private volatile BiPredicate<PlacementSource, WorkerInfo> paimonSnapshotHistory;
+    private volatile BiPredicate<PaimonAcceptedSnapshotPlacementSource, WorkerInfo> paimonSnapshotHistory;
 
     /** Bound only by independent verified deployment owners; ordinary reads do not install this role. */
-    public synchronized void bindPrivatePaimonSnapshotHistory(BiPredicate<PlacementSource, WorkerInfo> placement) {
+    public synchronized void bindPrivatePaimonSnapshotHistory(
+            BiPredicate<PaimonAcceptedSnapshotPlacementSource, WorkerInfo> placement) {
         if (paimonSnapshotHistory != null) {
             throw new IllegalStateException("Paimon snapshot history placement is already installed");
         }
         paimonSnapshotHistory = Objects.requireNonNull(placement);
     }
 
-    boolean supportsPaimonSnapshotHistory(PlacementSource source, WorkerInfo worker) {
+    boolean supportsPaimonSnapshotHistory(PaimonAcceptedSnapshotPlacementSource source, WorkerInfo worker) {
         var installed = paimonSnapshotHistory;
         return installed != null && installed.test(source, worker);
     }

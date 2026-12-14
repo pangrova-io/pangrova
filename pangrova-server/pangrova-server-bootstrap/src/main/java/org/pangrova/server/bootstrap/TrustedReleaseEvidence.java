@@ -88,7 +88,7 @@ public final class TrustedReleaseEvidence {
                         DATASET_PUBLIC_MATERIALIZED -> MAX_DATASET_COHORTS;
                 case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
                         OSS_RETAINED_BLOB_READ, LANCE_GENERATED_SOURCE, LANCE_EXTERNAL_REGISTRATION,
-                        LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION,
+                        LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION, FILE_FROZEN_STAGE_READ,
                         LANCE_COMPACT_RECORDED_PLANNER, LANCE_COMPACT_FINAL_PRODUCER,
                         LANCE_COMPACT_FINAL_OBSERVER -> 1;
                 case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
@@ -118,6 +118,10 @@ public final class TrustedReleaseEvidence {
             if (role == TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON && cohorts.stream()
                     .anyMatch(cohort -> !Set.of("ICEBERG", "PAIMON", "LANCE").contains(cohort))) {
                 throw new IllegalArgumentException("Expected independent canonical S3 singleton cohorts");
+            }
+            if (role == TrustedReleaseRole.FILE_FROZEN_STAGE_READ && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("FILE:FROZEN_READ_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Frozen FILE read requires an independent exact storage cohort");
             }
             var externalCohort = ExternalMetadataReleaseCohort.forRole(role);
             if (externalCohort.isPresent() && !cohorts.equals(Set.of(externalCohort.orElseThrow().name()))) {
@@ -200,6 +204,17 @@ public final class TrustedReleaseEvidence {
                 throw new IllegalArgumentException("Expected independent exact FILE preparation acceptance");
             }
             var backend = acceptance.cohorts().iterator().next();
+            requireDigest(backend);
+            return backend;
+        }
+
+        /** Projects the independently attested frozen read. An accepted preparation role cannot be used here. */
+        public String frozenStageReadBackendSha256() {
+            if (acceptance.role() != TrustedReleaseRole.FILE_FROZEN_STAGE_READ) {
+                throw new IllegalArgumentException("Expected independent frozen FILE read acceptance");
+            }
+            String cohort = acceptance.cohorts().iterator().next();
+            String backend = cohort.substring("FILE:FROZEN_READ_V1:".length());
             requireDigest(backend);
             return backend;
         }

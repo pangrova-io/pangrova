@@ -105,6 +105,22 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Retains independent frozen FILE read release evidence before Worker registration. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedFrozenStageRead(
+            org.pangrova.worker.bootstrap.ownership.WorkerFrozenStageReadDeployment deployment) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().copyTaskTlsPort() == 0
+                    || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+                throw new IllegalStateException("Frozen FILE read requires authenticated COPY mTLS");
+            }
+            refs.installFrozenStageRead(deployment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Explicit trusted release installation; normal Worker startup keeps this read owner absent. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedRealtimeHistoryRead(

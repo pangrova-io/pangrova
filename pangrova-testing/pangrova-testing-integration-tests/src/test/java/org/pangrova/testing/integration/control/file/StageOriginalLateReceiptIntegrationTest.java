@@ -786,6 +786,32 @@ class StageOriginalLateReceiptIntegrationTest {
                 Connection c, StageImportManifest m, StageImportAccess.Attempt attempt) throws java.sql.SQLException {
             return issuance == null ? java.util.Optional.empty() : issuance.originalIssuance(c, m, attempt);
         }
+        @Override public void requireFrozenReadIssuance(Connection connection, StageImportManifest manifest,
+                StageImportStore.FrozenExactIntent frozen, StageImportAccess.FrozenReadIssue issue,
+                ExecutionAnchor anchor) throws java.sql.SQLException {
+            if (issuance == null) throw new AccessDeniedException("Fixture has no frozen read issuance authority");
+            issuance.requireFrozenReadIssuance(connection, manifest, frozen, issue, anchor);
+        }
+        @Override public void claimFrozenReadIssuance(Connection connection, StageImportManifest manifest,
+                StageImportStore.FrozenExactIntent frozen, StageImportAccess.FrozenReadIssue issue,
+                ExecutionAnchor anchor) throws java.sql.SQLException {
+            if (issuance == null) throw new AccessDeniedException("Fixture has no frozen read claim authority");
+            issuance.claimFrozenReadIssuance(connection, manifest, frozen, issue, anchor);
+        }
+        @Override public void requireClaimedFrozenRead(Connection connection, StageImportManifest manifest,
+                StageImportStore.StageWriteIntent binding, StageImportAccess.FrozenReadIssue issue,
+                ExecutionAnchor anchor) throws java.sql.SQLException {
+            if (issuance == null) throw new AccessDeniedException("Fixture has no frozen read claim authority");
+            issuance.requireClaimedFrozenRead(connection, manifest, binding, issue, anchor);
+        }
+
+        @Override public void recordFrozenReadback(Connection connection, StageImportManifest manifest,
+                StageImportStore.FrozenExactIntent frozen, StageImportAccess.FrozenReadIssue issue,
+                long verifiedBytes, ExecutionAnchor anchor) throws java.sql.SQLException {
+            if (issuance == null) throw new AccessDeniedException("Fixture has no frozen readback authority");
+            issuance.recordFrozenReadback(connection, manifest, frozen, issue, verifiedBytes, anchor);
+        }
+
         @Override public void requireVerified(Connection c, StageImportManifest m, StageImportAccess.Attempt a,
                 StageImportManifest.VerifiedCopy receipt) {}
         @Override public java.util.Optional<StageImportAccess.JoinedExactPublication> requireJoined(

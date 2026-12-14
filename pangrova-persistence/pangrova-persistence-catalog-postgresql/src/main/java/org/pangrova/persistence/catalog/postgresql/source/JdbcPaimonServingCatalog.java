@@ -18,7 +18,7 @@ import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification;
-import org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource;
+import org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource;
 
 /** Reads the same exclusive heads, publications and owner rows used by append CAS. */
 public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
@@ -28,7 +28,7 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
 
     private final java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource>
             paimonOssLogicalRead;
-    private final Predicate<PlacementSource> snapshotHistory;
+    private final Predicate<PaimonAcceptedSnapshotPlacementSource> snapshotHistory;
 
     public JdbcPaimonServingCatalog(DataSource db, SourceCatalogDeployment deployment) {
         this(db, deployment, ignored -> false);
@@ -42,7 +42,7 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
 
     JdbcPaimonServingCatalog(DataSource db, SourceCatalogDeployment deployment,
             Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> paimonOssLogicalRead,
-            Predicate<PlacementSource> snapshotHistory) {
+            Predicate<PaimonAcceptedSnapshotPlacementSource> snapshotHistory) {
         this.paimonOssLogicalRead = Objects.requireNonNull(paimonOssLogicalRead);
         this.snapshotHistory = Objects.requireNonNull(snapshotHistory);
         this.selection = new JdbcPaimonCatalogSelection(db, deployment);

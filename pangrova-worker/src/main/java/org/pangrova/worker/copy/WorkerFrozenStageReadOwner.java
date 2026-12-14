@@ -1,0 +1,117 @@
+package org.pangrova.worker.copy;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.file.api.importing.FrozenStageFile;
+import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.storage.FrozenStageReadAssignment;
+import org.pangrova.protocol.storage.FrozenStageReadCommand;
+import org.pangrova.worker.http.endpoint.FrozenStageReadResource;
+
+import java.io.IOException;
+import java.security.cert.X509Certificate;
+import java.time.Clock;
+import java.util.List;
+import java.util.Objects;
+
+/** Joins one admitted frozen read and its dedicated provider before returning any observation. */
+@Internal
+public final class WorkerFrozenStageReadOwner implements FrozenStageReadResource.Owner {
+    private static final int MAX_WINDOW_BYTES = 1024 * 1024;
+
+    /** Authenticates the caller and resolves only the exact recorded issuance in the private control plane. */
+    @FunctionalInterface
+    public interface OriginalResolver {
+        Issued requireOriginal(X509Certificate caller, FrozenStageReadCommand command) throws IOException;
+    }
+
+    /** A specific original read. Claim performs its durable one-attempt compare-and-set before any provider I/O. */
+    public interface Issued {
+        /** The durable original control locator. */
+        FrozenStageReadCommand command();
+        /** The exact original physical Worker assignment. */
+        FrozenStageReadAssignment assignment();
+        /** Acquires the durable read exactly once. */
+        Claim claim() throws IOException;
+    }
+
+    /** Resource lifetime and current authority for the same authenticated attempt; not a write capability. */
+    public interface Claim extends AutoCloseable {
+        /** Refreshes the current claim at the original Worker and fence. */
+        FrozenStageReadAssignment currentAssignment();
+        /** Returns the entire current immutable roster. */
+        List<FrozenStageFile> currentRoster();
+        /** Resolves one selected member against current authority before and after I/O. */
+        FrozenStageFile currentFile(FrozenStageFile expected);
+        @Override void close() throws IOException;
+    }
+
+    @FunctionalInterface
+    public interface Provider {
+        /** Opens one dedicated provider whose lifetime the read owns. */
+        ObjectStoreAccessorProvider open() throws IOException;
+    }
+
+    private final WorkerExecutionIdentity worker;
+    private final Clock clock;
+    private final ObjectLocation destination;
+    private final ManagedFileCapabilityKeyring keys;
+    private final Provider provider;
+    private final OriginalResolver original;
+    private final int windowBytes;
+
+    /** Constructs one owner with a locally configured backend and independently authenticated resolver. */
+    public WorkerFrozenStageReadOwner(WorkerExecutionIdentity worker, Clock clock, ObjectLocation destination,
+            ManagedFileCapabilityKeyring keys, Provider provider, OriginalResolver original, int windowBytes) {
+        this.worker = Objects.requireNonNull(worker);
+        this.clock = Objects.requireNonNull(clock);
+        this.destination = Objects.requireNonNull(destination);
+        this.keys = Objects.requireNonNull(keys);
+        this.provider = Objects.requireNonNull(provider);
+        this.original = Objects.requireNonNull(original);
+        if (windowBytes <= 0 || windowBytes > MAX_WINDOW_BYTES) {
+            throw new IllegalArgumentException("Stage FILE read requires a bounded range window");
+        }
+        this.windowBytes = windowBytes;
+    }
+
+    /** Verifies the actual local owner before exposing the private listener. */
+    public void requireInstallation(WorkerExecutionIdentity expectedWorker, String expectedBackend) {
+        if (!worker.equals(expectedWorker)
+                || !Sha256Digests.equalSha256(destination.revisionScopeSha256(), expectedBackend)) {
+            throw new IllegalArgumentException("Frozen FILE read owner differs from the accepted Worker installation");
+        }
+    }
+
+    @Override
+    public FrozenStageReadResource.JoinedRead read(X509Certificate coordinator, FrozenStageReadCommand command)
+            throws IOException {
+        var issued = original.requireOriginal(coordinator, command);
+        var assignment = issued.assignment();
+        if (!command.equals(issued.command())
+                || !command.equals(FrozenStageReadCommand.from(command.issuanceEventId(), assignment))
+                || !assignment.seal().getAttempt().getWorkerExecutionIdentity().equals(worker.toProto())
+                || !Sha256Digests.equalSha256(assignment.backendSha256(), destination.revisionScopeSha256())
+                || clock.millis() >= assignment.seal().getDeadlineEpochMs()) {
+            throw new IllegalStateException("Stage FILE read differs from the original admitted Worker assignment");
+        }
+        try (var claim = issued.claim()) {
+            if (!assignment.equals(claim.currentAssignment())) {
+                throw new IllegalStateException("Stage FILE claim differs from the original admitted assignment");
+            }
+            var budget = new CopyTaskReadBudget(assignment.maxReadBytes());
+            try (var owner = provider.open()) {
+                if (owner.storageType() != destination.profile().type()) {
+                    throw new IllegalStateException("Stage FILE read provider differs from the admitted destination");
+                }
+                var result = StageFrozenFileReadback.verifyIssued(assignment, worker, clock, claim::currentAssignment,
+                        claim::currentRoster, claim::currentFile, keys, destination,
+                        owner.accessor(destination.profile()), budget::reserve, windowBytes);
+                return new FrozenStageReadResource.JoinedRead(command.issuanceEventId(), result);
+            }
+        }
+    }
+}

@@ -29,8 +29,8 @@ public final class MixedCompactionDeploymentFactory implements CoordinatorCompac
                         .flatMap(owner -> owner.grants().grant(worker, security, work)),
                 iceberg.maxActiveRuns(), iceberg.leaseTtl(),
                 roles -> StaticCompactionTransport.start(fleet.listener(), fleet.workers(), credentials,
-                        List.of(IcebergCompactionDeploymentFactory.endpoint(roles),
-                                PaimonCompactionDeploymentFactory.endpoint(roles))),
+                        roles.withFrozenStageRead(List.of(IcebergCompactionDeploymentFactory.endpoint(roles),
+                                PaimonCompactionDeploymentFactory.endpoint(roles)))),
                 paimon.preparedRecovery(), iceberg.ordinaryIceberg());
     }
 

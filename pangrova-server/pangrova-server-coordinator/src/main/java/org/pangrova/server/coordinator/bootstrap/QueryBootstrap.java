@@ -235,6 +235,9 @@ final class QueryBootstrap {
         requireWorkerCompactionAvailable();
         config.requireAuthenticatedTenancy();
         var roles = new java.util.HashMap<Class<?>, java.util.function.Supplier<?>>();
+        if (stageImports != null) {
+            stageImports.frozenReadRuns().ifPresent(runs -> roles.put(FrozenStageReadRuns.class, () -> runs));
+        }
         deployment.lancePlanning().ifPresent(runs -> roles.put(LanceRecordedPlanningRuns.class, () -> runs));
         factory.ifPresent(paimon -> roles.put(PaimonWorkerStageOperations.class,
                 () -> paimonStageOperations(paimon)));

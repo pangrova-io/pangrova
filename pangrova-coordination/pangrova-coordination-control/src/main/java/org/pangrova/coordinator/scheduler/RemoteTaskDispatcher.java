@@ -43,6 +43,9 @@ import org.pangrova.protocol.http.TaskShuffleEndpoint;
 import org.pangrova.protocol.http.TaskSubmitAck;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.ExecutionOwnerIdentity;
+import org.pangrova.protocol.catalog.CompactionStageFrames;
+import org.pangrova.protocol.storage.FrozenStageReadAssignment;
+import org.pangrova.protocol.storage.FrozenStageReadCommand;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.query.api.journal.TaskStateEvent;
@@ -725,11 +728,75 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
         }
     }
 
+    /** Dispatches an already committed, independently authorized read on its exact original private Worker. */
+    public FrozenStageReadCommand.Observation readFrozenStage(TaskStateEvent issued, FrozenStageReadAssignment read) {
+        var transport = copyTaskTlsClient;
+        var seal = read.seal();
+        var attempt = seal.getAttempt();
+        if (transport == null || internalAuthSecret == null || internalAuthSecret.isBlank()
+                || issued.issuance() == null || !"SCHEDULED".equals(issued.state())
+                || !java.util.Arrays.equals(seal.toByteArray(), issued.issuance().admissionSeal())
+                || controlEpochSupplier == null || controlEpochSupplier.getAsLong() != attempt.getControlEpoch()
+                || executionOwnerResolver == null || !ExecutionOwnerIdentity.from(attempt.getExecutionOwner())
+                        .equals(executionOwnerResolver.apply(attempt.getQueryOrJobId()))) {
+            throw new IllegalStateException("Stage FILE read requires the current original private transport");
+        }
+        var worker = originalWorker(issued).filter(candidate -> candidate.copyTaskTlsPort() > 0
+                && candidate.healthState() == org.pangrova.scheduler.api.enums.HealthState.ACTIVE).orElseThrow(
+                        () -> new IllegalStateException("Original frozen FILE Worker is not currently registered"));
+        long remaining = seal.getDeadlineEpochMs() - System.currentTimeMillis();
+        if (remaining <= 0) throw new IllegalStateException("Original Stage FILE read deadline elapsed");
+        var command = FrozenStageReadCommand.from(issued.context().eventId(), read);
+        try {
+            var endpoint = new URI("https", null, worker.host(), worker.copyTaskTlsPort(),
+                    FrozenStageReadCommand.PATH, null, null);
+            var builder = HttpRequest.newBuilder(endpoint).timeout(Duration.ofMillis(remaining))
+                    .header("Content-Type", "application/json").header("Accept", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(
+                            CompactionStageFrames.write(command, FrozenStageReadCommand.MAX_BYTES)));
+            injectTraceContext(builder);
+            injectInternalAuth(builder);
+            var operation = transport.sendAsync(builder.build(),
+                    ignored -> new BoundedSourceReceipt(FrozenStageReadCommand.MAX_BYTES));
+            HttpResponse<byte[]> response;
+            try {
+                response = operation.get(remaining, TimeUnit.MILLISECONDS);
+            } catch (ExecutionException | TimeoutException failure) {
+                operation.cancel(true);
+                throw new IllegalStateException("Stage FILE read outcome unknown");
+            } catch (InterruptedException failure) {
+                operation.cancel(true);
+                throw failure;
+            }
+            if (response.statusCode() != HTTP_OK
+                    || !response.headers().firstValue("Content-Type").orElse("")
+                            .split(";", 2)[0].equalsIgnoreCase("application/json")) {
+                throw new IllegalStateException("Stage FILE read outcome not established");
+            }
+            var observation = CompactionStageFrames.read(new java.io.ByteArrayInputStream(response.body()),
+                    FrozenStageReadCommand.MAX_BYTES, FrozenStageReadCommand.Observation.class);
+            if (observation == null) throw new IllegalStateException("Missing Stage FILE read observation");
+            observation.require(command, read.maxReadBytes());
+            return observation;
+        } catch (IOException | java.net.URISyntaxException failure) {
+            throw new IllegalStateException("Stage FILE read outcome unknown");
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Stage FILE read interrupted; outcome unknown");
+        }
+    }
+
     private static final class BoundedSourceReceipt implements HttpResponse.BodySubscriber<byte[]> {
-        private static final long MAX_BYTES = 96 * 1024;
+        private static final int MAX_PREPARATION_RECEIPT_BYTES = 96 * 1024;
+
+        private final long maxBytes;
         private final HttpResponse.BodySubscriber<byte[]> delegate = HttpResponse.BodySubscribers.ofByteArray();
         private java.util.concurrent.Flow.Subscription subscription;
         private long received;
+
+        BoundedSourceReceipt() { this(MAX_PREPARATION_RECEIPT_BYTES); }
+
+        BoundedSourceReceipt(int maxBytes) { this.maxBytes = maxBytes; }
 
         @Override public java.util.concurrent.CompletionStage<byte[]> getBody() { return delegate.getBody(); }
         @Override public void onSubscribe(java.util.concurrent.Flow.Subscription incoming) {
@@ -738,7 +805,7 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
         }
         @Override public void onNext(List<java.nio.ByteBuffer> buffers) {
             for (var buffer : buffers) received += buffer.remaining();
-            if (received > MAX_BYTES) {
+            if (received > maxBytes) {
                 subscription.cancel();
                 delegate.onError(new IOException("Managed FILE receipt exceeds its control bound"));
                 return;

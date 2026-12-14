@@ -1,9 +1,15 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
+import org.pangrova.protocol.catalog.CompactionStageFrames;
+import org.pangrova.protocol.storage.FrozenStageReadCommand;
+import org.pangrova.protocol.storage.FrozenStageReadSourceExchange;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
 /** Registered host-owned format operations for one TLS listener. Lookup never grants Worker or catalog scope. */
@@ -29,6 +35,47 @@ public final class CoordinatorStageServices {
             org.pangrova.protocol.catalog.LanceRecordedPlanningCommand> lanceRecordedPlanningEndpoint() {
         var runs = require(LanceRecordedPlanningRuns.class);
         return LanceRecordedPlanningSourceEndpoint.bind(runs::requireOriginal);
+    }
+
+    /** Reverse lookup for the independently installed FILE read role on the authenticated listener. */
+    public CompactionStageControlTransport.Endpoint<FrozenStageReadCommand> frozenStageReadEndpoint() {
+        var runs = require(FrozenStageReadRuns.class);
+        return FrozenStageReadSourceEndpoint.bind(runs::requireOriginal);
+    }
+
+    /** The same qualified read role owns claim and current-state callbacks on the same private transport. */
+    public List<CompactionStageControlTransport.Endpoint<?>> frozenStageReadEndpoints() {
+        var runs = require(FrozenStageReadRuns.class);
+        return List.of(frozenStageReadEndpoint(),
+                new CompactionStageControlTransport.Endpoint<>(FrozenStageReadSourceExchange.PAGE_PATH,
+                        FrozenStageReadSourceExchange.PageRequest.class, (peer, request) ->
+                                CompactionStageFrames.encode(runs.page(peer, request),
+                                        FrozenStageReadSourceExchange.MAX_PAGE_BYTES),
+                        FrozenStageReadCommand.MAX_BYTES),
+                frozenStageReadClaimEndpoint(FrozenStageReadSourceExchange.CLAIM_PATH,
+                        runs::claim),
+                frozenStageReadClaimEndpoint(FrozenStageReadSourceExchange.CHECK_PATH,
+                        runs::checkClaim));
+    }
+
+    private static CompactionStageControlTransport.Endpoint<FrozenStageReadCommand>
+            frozenStageReadClaimEndpoint(String path, BiFunction<
+                    IssuedCompactionStages.Peer,
+                    FrozenStageReadCommand,
+                    FrozenStageReadSourceExchange.Claimed> action) {
+        int bound = FrozenStageReadCommand.MAX_BYTES;
+        return new CompactionStageControlTransport.Endpoint<>(path,
+                FrozenStageReadCommand.class, (peer, command) ->
+                        CompactionStageFrames.encode(action.apply(peer, command), bound),
+                bound);
+    }
+
+    /** Existing qualified listeners gain only the explicitly installed FILE read role, never an implicit route. */
+    List<CompactionStageControlTransport.Endpoint<?>> withFrozenStageRead(
+            List<CompactionStageControlTransport.Endpoint<?>> existing) {
+        var routes = new java.util.ArrayList<>(existing);
+        if (roles.containsKey(FrozenStageReadRuns.class)) routes.addAll(frozenStageReadEndpoints());
+        return List.copyOf(routes);
     }
 
     /** Resolve only an explicitly installed host role; an absent role cannot open a listener. */

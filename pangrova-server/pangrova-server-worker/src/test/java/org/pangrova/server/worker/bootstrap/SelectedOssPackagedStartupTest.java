@@ -192,7 +192,7 @@ class SelectedOssPackagedStartupTest {
             roles.lanceSelected().ifPresent(proof -> System.out.println("VERIFIED_ROLE=" + proof.acceptance().role()));
             roles.paimonLogical().ifPresent(proof -> System.out.println("VERIFIED_ROLE=" + proof.acceptance().role()));
             roles.icebergEqualityRead().ifPresent(proof -> {
-                org.pangrova.server.bootstrap.VerifiedDatasetDeployment.icebergEqualityProfile(proof);
+                PangrovaWorkerMain.icebergEqualityReadQualification(proof);
                 System.out.println("VERIFIED_ROLE=" + proof.acceptance().role());
             });
             roles.paimonSnapshotHistory().ifPresent(proof -> {

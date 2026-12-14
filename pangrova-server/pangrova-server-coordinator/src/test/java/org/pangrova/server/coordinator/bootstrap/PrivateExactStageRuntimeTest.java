@@ -11,6 +11,8 @@ import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
 import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.FileCapabilityKeys;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.observability.noop.NoOpTracingProvider;
@@ -24,6 +26,14 @@ import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
 import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.storage.FrozenStageReadAssignment;
+import org.pangrova.protocol.storage.FrozenStageReadCommand;
+import org.pangrova.protocol.storage.FrozenStageReadSourceExchange;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.security.api.secret.SecretReference;
 import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.security.mask.ColumnMaskingProcessor;
@@ -35,6 +45,7 @@ import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Map;
@@ -117,6 +128,201 @@ class PrivateExactStageRuntimeTest {
         assertThat(StageImportRuntime.exactDestination(exact.file(), Optional.of(role)).revisionScopeSha256())
                 .isEqualTo(scope);
         assertThat(CoordinatorQueryReleasePolicies.unavailable().exactStage()).isEmpty();
+        assertThatThrownBy(verified::frozenStageReadBackendSha256)
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("independent frozen FILE read");
+        assertThatThrownBy(() -> new TrustedReleaseEvidence.Acceptance(TrustedReleaseRole.FILE_FROZEN_STAGE_READ,
+                release, artifacts, "invalid-read-fixture", digest(report), java.util.Set.of(scope)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("exact storage cohort");
+        Path readReport = Files.writeString(directory.resolve("read-report"), "fixture successful frozen FILE read");
+        var frozenAcceptance = new TrustedReleaseEvidence.Acceptance(TrustedReleaseRole.FILE_FROZEN_STAGE_READ,
+                release, artifacts, "independent-read-fixture", digest(readReport),
+                java.util.Set.of("FILE:FROZEN_READ_V1:" + scope));
+        signature.initSign(keys.getPrivate());
+        signature.update(frozenAcceptance.canonicalPayload());
+        byte[] frozenSignature = signature.sign();
+        var observed = new TrustedReleaseEvidence.Observation(release, coordinator, worker, nativeArtifact,
+                inventory, readReport);
+        var frozen = TrustedReleaseEvidence.verify(keys.getPublic(), frozenAcceptance, frozenSignature, observed);
+        assertThat(frozen.frozenStageReadBackendSha256()).isEqualTo(scope);
+        assertThat(exact.requireSameFrozenRead(frozen)).isEqualTo(scope);
+        assertThat(exact.frozenRead()).isEmpty();
+        var enrolled = new org.pangrova.coordinator.file.importing.FrozenStageReadIssuer.AcceptedWorker(
+                "worker", new WorkerExecutionIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString()));
+        var readRole = new TrustedExactStageRelease.FrozenRead(frozen, enrolled, 1, 255);
+        var deployment = new TrustedExactStageRelease(verified, file, exact.keys(), Optional.of(readRole));
+        assertThat(deployment.frozenRead()).contains(readRole);
+        assertThatThrownBy(() -> new TrustedExactStageRelease.FrozenRead(verified, enrolled, 1, 255))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        var sharedReport = new TrustedReleaseEvidence.Acceptance(TrustedReleaseRole.FILE_FROZEN_STAGE_READ,
+                release, artifacts, "shared-report-fixture", digest(report),
+                java.util.Set.of("FILE:FROZEN_READ_V1:" + scope));
+        signature.initSign(keys.getPrivate());
+        signature.update(sharedReport.canonicalPayload());
+        var notIndependent = TrustedReleaseEvidence.verify(keys.getPublic(), sharedReport, signature.sign(),
+                new TrustedReleaseEvidence.Observation(
+                        release, coordinator, worker, nativeArtifact, inventory, report));
+        assertThatThrownBy(() -> exact.requireSameFrozenRead(notIndependent))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("independent");
+
+        assertThatThrownBy(frozen::exactStageBackendSha256).isInstanceOf(IllegalArgumentException.class);
+        var proof = new org.pangrova.protocol.storage.FrozenStageReadQualification(
+                frozen.frozenStageReadBackendSha256(), frozen.acceptance().acceptanceSha256(),
+                frozen.observedArtifacts().inventorySha256());
+        proof.requireMatches(scope, actual);
+        assertThatThrownBy(() -> proof.requireMatches("a".repeat(64), actual))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("accepted installation");
+        assertThatThrownBy(() -> TrustedReleaseEvidence.verify(keys.getPublic(), acceptance, frozenSignature, observed))
+                .isInstanceOf(java.security.GeneralSecurityException.class);
+    }
+
+    @Test
+    void originalFrozenReadControlCannotCrossWorkerIncarnations() throws Exception {
+        var worker = new WorkerExecutionIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString());
+        var now = Instant.now();
+        var owner = new ExecutionAnchor("execution", "coordinator", "current", 4, now, now.plusSeconds(60));
+        var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(owner.executionId()).setTaskId("original-read")
+                .setPlanEpoch(1).setControlEpoch(1).setFencingToken(1).setWorkerExecutionIdentity(worker.toProto())
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
+                        .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken()));
+        var draft = TaskAdmissionSealRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current())
+                .setAttempt(attempt).setDeadlineEpochMs(now.plusSeconds(10).toEpochMilli()).build();
+        var id = UUID.randomUUID();
+        String manifest = "a".repeat(64);
+        String rows = "b".repeat(64);
+        String backend = "c".repeat(64);
+        int total = FrozenStageReadSourceExchange.PAGE_SIZE + 1;
+        var checksum = FrozenStageReadAssignment.checksum(draft, id, manifest, rows, backend, total, 255);
+        var read = new FrozenStageReadAssignment(draft.toBuilder().setCanonicalRequestChecksum(checksum).build(),
+                owner, id, manifest, rows, backend, total, 255);
+        var command = FrozenStageReadCommand.from(UUID.randomUUID(), read);
+        var runs = new FrozenStageReadRuns(1);
+        var composition = new CoordinatorStageServices(Map.of(FrozenStageReadRuns.class, () -> runs));
+        var endpoint = composition.frozenStageReadEndpoint();
+        assertThat(endpoint.maxRequestBytes()).isEqualTo(FrozenStageReadCommand.MAX_BYTES);
+        var peer = new IssuedCompactionStages.Peer("worker", worker);
+        var original = new FrozenStageReadSourceEndpoint.Original("worker", read);
+        var live = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var checks = new java.util.concurrent.atomic.AtomicInteger();
+        Runnable hold = () -> {
+            checks.incrementAndGet();
+            if (!live.get()) throw new IllegalStateException("Original durable FILE read is not live");
+        };
+        assertThatThrownBy(() -> endpoint.calls().execute(peer, command))
+                .isInstanceOf(IllegalStateException.class);
+        var claimed = new java.util.concurrent.atomic.AtomicBoolean();
+        var roster = java.util.stream.IntStream.range(0, total).mapToObj(position -> {
+            var publication = UUID.randomUUID();
+            String sha = Sha256Digests.sha256Hex(
+                    ("object-" + position).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            var object = new org.pangrova.filesystem.api.blob.BlobObjectId("a".repeat(64), sha, 15);
+            var locator = new org.pangrova.filesystem.api.blob.ExactManagedFileReference(publication, UUID.randomUUID(),
+                    object, "application/octet-stream", rows);
+            var exact = new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.OSS,
+                    backend, "original/" + position, "version-" + position, 15);
+            var revision = new org.pangrova.filesystem.api.blob.ManagedFileRevision(publication, object,
+                    locator.mimeType(), exact);
+            return new org.pangrova.file.api.importing.FrozenStageFile(id, manifest,
+                    org.pangrova.file.api.importing.StageImportRows.childExecutionId(id), rows, sha, locator, revision);
+        }).toList();
+        java.util.function.Supplier<java.util.List<org.pangrova.file.api.importing.FrozenStageFile>> claim = () -> {
+            if (!claimed.compareAndSet(false, true)) throw new IllegalStateException("Already claimed");
+            return roster;
+        };
+        Runnable checkClaim = () -> {
+            if (!claimed.get() || !live.get()) throw new IllegalStateException("No live claim");
+        };
+        assertThat(composition.frozenStageReadEndpoints()).hasSize(4);
+        assertThat(composition.withFrozenStageRead(java.util.List.of())).hasSize(4);
+        assertThat(new CoordinatorStageServices(Map.of()).withFrozenStageRead(java.util.List.of())).isEmpty();
+        try (var scope = runs.hold(command, original, hold, claim, checkClaim)) {
+            assertThat(endpoint.calls().execute(peer, command).read(FrozenStageReadSourceExchange.Opened.class)
+                    .reopen(command)).isEqualTo(read);
+            assertThatThrownBy(() -> runs.hold(command, original, hold, claim, checkClaim))
+                    .isInstanceOf(IllegalStateException.class);
+            var wrongId = new IssuedCompactionStages.Peer("wrong-worker", worker);
+            var reincarnated = new IssuedCompactionStages.Peer("worker",
+                    new WorkerExecutionIdentity(worker.admissionDomainId(), UUID.randomUUID().toString()));
+            assertThatThrownBy(() -> endpoint.calls().execute(wrongId, command))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> endpoint.calls().execute(reincarnated, command))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> endpoint.calls().execute(peer,
+                    new FrozenStageReadCommand(command.issuanceEventId(), "d".repeat(64))))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(checks.get()).isEqualTo(2);
+            assertThatThrownBy(() -> runs.checkClaim(peer, command)).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> runs.claim(wrongId, command)).isInstanceOf(IllegalArgumentException.class);
+            var first = new FrozenStageReadSourceExchange.PageRequest(command, 0);
+            assertThatThrownBy(() -> runs.page(peer, first)).isInstanceOf(IllegalStateException.class);
+            runs.claim(peer, command).require(command);
+            var initialPage = runs.page(peer, first);
+            int pageSize = FrozenStageReadSourceExchange.PAGE_SIZE;
+            initialPage.require(command.issuanceEventId(), command.admissionSha256(), 0, total, pageSize,
+                    id, manifest, rows);
+            assertThat(initialPage.files()).isEqualTo(roster.subList(0, pageSize));
+            var tail = runs.page(peer, new FrozenStageReadSourceExchange.PageRequest(command, pageSize));
+            tail.require(command.issuanceEventId(), command.admissionSha256(), pageSize, total, pageSize,
+                    id, manifest, rows);
+            assertThat(tail.files()).containsExactly(roster.get(pageSize));
+            var wire = org.pangrova.protocol.catalog.CompactionStageFrames.encode(initialPage,
+                    FrozenStageReadSourceExchange.MAX_PAGE_BYTES);
+            assertThat(wire.read(org.pangrova.file.api.importing.FrozenStageFilePage.class)).isEqualTo(initialPage);
+            assertThatThrownBy(() -> runs.page(reincarnated, first)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> runs.page(peer, new FrozenStageReadSourceExchange.PageRequest(command, 1)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            runs.checkClaim(peer, command).require(command);
+            assertThatThrownBy(() -> runs.claim(peer, command)).isInstanceOf(IllegalStateException.class);
+
+            live.set(false);
+            assertThatThrownBy(() -> endpoint.calls().execute(peer, command))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("not live");
+        }
+        assertThatThrownBy(() -> endpoint.calls().execute(peer, command)).isInstanceOf(IllegalStateException.class);
+        live.set(true);
+        claimed.set(false);
+        try (var scope = runs.hold(command, original, hold, claim, checkClaim)) {
+            assertThat(endpoint.calls().execute(peer, command).read(FrozenStageReadSourceExchange.Opened.class)
+                    .reopen(command)).isEqualTo(read);
+            assertFrozenReadChannel(composition, peer, command, roster);
+        }
+    }
+
+    private void assertFrozenReadChannel(CoordinatorStageServices composition, IssuedCompactionStages.Peer peer,
+            FrozenStageReadCommand command, java.util.List<org.pangrova.file.api.importing.FrozenStageFile> roster)
+            throws Exception {
+        try (var ca = new org.pangrova.testing.testkit.security.TestTlsAuthority(directory)) {
+            var identity = ca.issue("coordinator", "localhost", false);
+            var context = org.pangrova.testing.testkit.security.TestHttpsEndpoint.serverContext(ca.root(), identity);
+            var settings = new CompactionStageControlTransport.Settings(new java.net.InetSocketAddress("localhost", 0),
+                    context, 4, 2, 4, java.time.Duration.ofSeconds(2));
+            var credential = UUID.randomUUID().toString();
+            try (var transport = CompactionStageControlTransport.start(settings,
+                    (session, token) -> ("Bearer " + credential).equals(token) ? Optional.of(peer) : Optional.empty(),
+                    composition.frozenStageReadEndpoints())) {
+                var uri = java.net.URI.create("https://localhost:" + transport.address().getPort());
+                var tls = org.pangrova.testing.testkit.security.TestHttpsEndpoint.trustContext(ca.root());
+                try (var channel = new org.pangrova.worker.catalog.CompactionStageChannel(uri, credential, 1, tls)) {
+                    var source = new org.pangrova.worker.copy.WorkerFrozenStageReadSource(channel,
+                            certificate -> certificate.getSubjectX500Principal().getName().equals("CN=coordinator"));
+                    assertThatThrownBy(() -> source.requireOriginal(null, command))
+                            .isInstanceOf(java.io.IOException.class);
+                    java.security.cert.X509Certificate certificate;
+                    try (var in = Files.newInputStream(identity.certificateChain())) {
+                        certificate = (java.security.cert.X509Certificate)
+                                java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(in);
+                    }
+                    var issued = source.requireOriginal(certificate, command);
+                    try (var claim = issued.claim()) {
+                        assertThat(claim.currentAssignment()).isEqualTo(issued.assignment());
+                        assertThat(claim.currentRoster()).isEqualTo(roster);
+                        var last = roster.get(roster.size() - 1);
+                        assertThat(claim.currentFile(last)).isEqualTo(last);
+                        assertThatThrownBy(issued::claim).isInstanceOf(IllegalStateException.class);
+                    }
+                }
+            }
+        }
     }
 
     private static String digest(Path artifact) throws java.io.IOException {

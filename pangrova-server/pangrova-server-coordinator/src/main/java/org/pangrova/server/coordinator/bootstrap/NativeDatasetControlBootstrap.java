@@ -155,7 +155,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     }
 
     private synchronized boolean supportsPaimonHistoryWorker(
-            org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource source,
+            org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource source,
             org.pangrova.coordinator.worker.WorkerInfo worker) {
         var enrolled = historyWorkers.get(worker.workerId());
         return !closed && paimonSnapshotHistory != null && enrolled != null && matchesRegisteredPeer(enrolled, worker)
@@ -165,7 +165,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     }
 
     private synchronized boolean supportsPaimonHistorySource(
-            org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource source) {
+            org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource source) {
         return !closed && paimonSnapshotHistory != null && dependencies.workers().get().stream()
                 .anyMatch(worker -> supportsPaimonHistoryWorker(source, worker));
     }

@@ -35,6 +35,13 @@ public record IcebergEqualityReadQualification(Set<String> cohorts, String accep
         }
     }
 
+    /** Uses the fixed V1 key and byte budgets, never a memory-derived or caller-supplied limit. */
+    public static IcebergEqualityReadQualification v1(Set<String> cohorts, String acceptanceSha256,
+            String nativeInventorySha256) {
+        return new IcebergEqualityReadQualification(cohorts, acceptanceSha256, nativeInventorySha256,
+                V1_KEYS, V1_KEY_BYTES);
+    }
+
     public boolean supports(DataSplit split, String tenant, WorkerExecutionIdentity worker) {
         var revision = org.pangrova.protocol.source.ExactSourceReadContract.inspectIcebergEqualityCandidate(split);
         return supports(split.getCatalog(), tenant, split.getIcebergExactTableRoot(), revision, worker);

@@ -214,6 +214,18 @@ public final class WorkerComponentRefs {
         originalOssSelectedQualification = java.util.Optional.of(qualification);
     }
 
+    private java.util.Optional<WorkerFrozenStageReadDeployment> frozenStageRead = java.util.Optional.empty();
+
+    public java.util.Optional<WorkerFrozenStageReadDeployment> frozenStageRead() {
+        return frozenStageRead;
+    }
+
+    /** Holds the separately accepted frozen FILE read installation for this Worker lifetime. */
+    public void installFrozenStageRead(WorkerFrozenStageReadDeployment deployment) {
+        if (frozenStageRead.isPresent()) throw new IllegalStateException("Frozen FILE read already installed");
+        frozenStageRead = java.util.Optional.of(deployment);
+    }
+
     private java.util.Optional<ExactStagePreparationQualification> exactStagePreparation = java.util.Optional.empty();
 
     public java.util.Optional<ExactStagePreparationQualification> exactStagePreparation() {

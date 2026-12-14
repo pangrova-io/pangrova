@@ -59,8 +59,7 @@ public final class PangrovaWorkerMain {
                                 lancePlanner.map(deployment -> deployment.bind(bootstrap)), lanceFinalizer));
                 datasets.paimonSnapshotHistory().map(PangrovaWorkerMain::paimonSnapshotHistoryQualification)
                         .ifPresent(bootstrap::installQualifiedPaimonSnapshotHistory);
-                datasets.icebergEqualityRead().map(
-                                org.pangrova.server.bootstrap.VerifiedDatasetDeployment::icebergEqualityProfile)
+                datasets.icebergEqualityRead().map(PangrovaWorkerMain::icebergEqualityReadQualification)
                         .ifPresent(bootstrap::installQualifiedIcebergEqualityRead);
                 Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
                 bootstrap.start();
@@ -246,6 +245,14 @@ public final class PangrovaWorkerMain {
             java.util.Objects.requireNonNull(lancePlanner);
             java.util.Objects.requireNonNull(lanceFinalization);
         }
+    }
+
+    /** Creates the typed equality read profile from the original signed Worker evidence. */
+    static org.pangrova.protocol.catalog.IcebergEqualityReadQualification icebergEqualityReadQualification(
+            org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole role) {
+        var proof = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.icebergEqualityEvidence(role);
+        return org.pangrova.protocol.catalog.IcebergEqualityReadQualification.v1(proof.acceptance().cohorts(),
+                proof.acceptance().acceptanceSha256(), proof.observedArtifacts().inventorySha256());
     }
 
     /** Maps only independent verified OSS selected evidence to the existing Worker admission. */

@@ -48,6 +48,7 @@ public final class WorkerHttpServer {
     private final ResourceConfig endpointConfig;
     private boolean originalLanceFinalizationInstalled;
     private boolean originalLancePlanningInstalled;
+    private AutoCloseable frozenStageReadClose;
     private final TaskResource taskResource;
     private final org.pangrova.worker.dataset.NativeDatasetControlService datasetControl;
     private final org.pangrova.worker.copy.CopyStageLeases copyStageLeases;
@@ -249,6 +250,18 @@ public final class WorkerHttpServer {
         originalLancePlanningInstalled = true;
     }
 
+    /** Installs only an independently qualified read owner on the existing mutually authenticated listener. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installFrozenStageRead(
+            org.pangrova.worker.http.endpoint.FrozenStageReadResource endpoint, AutoCloseable resources) {
+        if (!server.isStopped() || copyTaskTlsConnector == null || frozenStageReadClose != null) {
+            throw new IllegalStateException("Stage FILE read requires an unstarted private Worker listener");
+        }
+        checkNotNull(resources, "resources must not be null");
+        endpointConfig.register(checkNotNull(endpoint, "endpoint must not be null"));
+        frozenStageReadClose = resources;
+    }
+
     /** Starts the worker HTTP server and its connectors. */
     public void start() throws Exception {
         try {
@@ -275,7 +288,7 @@ public final class WorkerHttpServer {
             failure = stopFailure;
         }
         for (AutoCloseable endpoint : new AutoCloseable[] {
-                datasetControl, taskResource, copyStageLeases, fileSpaceClose}) {
+                datasetControl, taskResource, copyStageLeases, fileSpaceClose, frozenStageReadClose}) {
             if (endpoint == null) continue;
             try {
                 endpoint.close();

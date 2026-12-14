@@ -37,9 +37,9 @@ class LeafStageDispatcherPartitionAlignmentTest {
     void retainedPaimonHistoryRequiresItsOwnExactPlacementRole() {
         var ports = new NativeReadReceiptPorts();
         var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("lake").build();
-        var accepted = new org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource(
+        var accepted = new org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource(
                 catalog, "tenant", "s3://bucket/warehouse/table", "lake.db.table$snapshots");
-        var other = new org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource(
+        var other = new org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource(
                 catalog, "other", "s3://bucket/warehouse/table", "lake.db.table$snapshots");
         var worker = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active("history", "worker.test", 8080, 9090);
         var unrelated = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active("ordinary", "other.test", 8080, 9090);

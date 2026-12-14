@@ -44,7 +44,7 @@ public record TrustedDatasetRelease(
         Objects.requireNonNull(paimonOssLogicalRead);
         Objects.requireNonNull(paimonSnapshotHistory);
         Objects.requireNonNull(icebergEqualityRead);
-        icebergEqualityRead.ifPresent(org.pangrova.server.bootstrap.VerifiedDatasetDeployment::icebergEqualityProfile);
+        icebergEqualityRead.ifPresent(TrustedDatasetRelease::icebergEqualityQualification);
         paimonSnapshotHistory.ifPresent(CoordinatorBootstrap::paimonSnapshotHistoryProof);
         Objects.requireNonNull(scalarPublication);
         Objects.requireNonNull(searchPublication);
@@ -75,8 +75,15 @@ public record TrustedDatasetRelease(
             Stream<TrustedReleaseEvidence.VerifiedRole> otherRoles) {
         return icebergEqualityRead.map(verified -> {
             otherRoles.forEach(other -> requireSameCoordinatorRelease(verified, other));
-            return org.pangrova.server.bootstrap.VerifiedDatasetDeployment.icebergEqualityProfile(verified);
+            return icebergEqualityQualification(verified);
         });
+    }
+
+    private static org.pangrova.protocol.catalog.IcebergEqualityReadQualification icebergEqualityQualification(
+            TrustedReleaseEvidence.VerifiedRole role) {
+        var proof = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.icebergEqualityEvidence(role);
+        return org.pangrova.protocol.catalog.IcebergEqualityReadQualification.v1(proof.acceptance().cohorts(),
+                proof.acceptance().acceptanceSha256(), proof.observedArtifacts().inventorySha256());
     }
 
     /** Previously installed Dataset roles do not imply the independent history role. */

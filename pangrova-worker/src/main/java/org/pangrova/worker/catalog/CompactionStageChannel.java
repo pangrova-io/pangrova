@@ -55,6 +55,37 @@ public final class CompactionStageChannel implements AutoCloseable {
         transport.close();
     }
 
+    /** Opens only the original frozen FILE issuance; no generic path, claim, or storage access is exposed. */
+    public org.pangrova.protocol.storage.FrozenStageReadSourceExchange.Opened openFrozenStageRead(
+            org.pangrova.protocol.storage.FrozenStageReadCommand command) {
+        return exchange(org.pangrova.protocol.storage.FrozenStageReadSourceExchange.PATH, command,
+                org.pangrova.protocol.storage.FrozenStageReadSourceExchange.Opened.class,
+                org.pangrova.protocol.storage.FrozenStageReadSourceExchange.MAX_BYTES);
+    }
+
+    /** Obtains the original durable read claim once; an unknown outcome is never retried here. */
+    public void claimFrozenStageRead(org.pangrova.protocol.storage.FrozenStageReadCommand command) {
+        frozenStageReadClaim(org.pangrova.protocol.storage.FrozenStageReadSourceExchange.CLAIM_PATH, command);
+    }
+
+    /** Rechecks the exact original read claim before the next bounded storage request. */
+    public void requireLiveFrozenStageRead(org.pangrova.protocol.storage.FrozenStageReadCommand command) {
+        frozenStageReadClaim(org.pangrova.protocol.storage.FrozenStageReadSourceExchange.CHECK_PATH, command);
+    }
+
+    /** Reads one manifest-ordered page from the exact current claimed roster. */
+    public org.pangrova.file.api.importing.FrozenStageFilePage readFrozenStagePage(
+            org.pangrova.protocol.storage.FrozenStageReadSourceExchange.PageRequest request) {
+        return exchange(org.pangrova.protocol.storage.FrozenStageReadSourceExchange.PAGE_PATH, request,
+                org.pangrova.file.api.importing.FrozenStageFilePage.class,
+                org.pangrova.protocol.storage.FrozenStageReadSourceExchange.MAX_PAGE_BYTES);
+    }
+
+    private void frozenStageReadClaim(String path, org.pangrova.protocol.storage.FrozenStageReadCommand command) {
+        exchange(path, command, org.pangrova.protocol.storage.FrozenStageReadSourceExchange.Claimed.class,
+                org.pangrova.protocol.storage.FrozenStageReadCommand.MAX_BYTES).require(command);
+    }
+
     /** Only installed format clients select their compile-time private endpoint, never the request body. */
     <T> T exchange(String path, Object call, Class<T> type) {
         return exchange(path, call, type, CompactionStageFrames.MAX_REPLY_BYTES);

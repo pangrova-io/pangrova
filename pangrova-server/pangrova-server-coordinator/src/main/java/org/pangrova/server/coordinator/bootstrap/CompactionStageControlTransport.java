@@ -61,8 +61,15 @@ public final class CompactionStageControlTransport implements CoordinatorCompact
     }
 
     /** A private format operation bound to a deployment-selected path and a fixed message type. */
-    public record Endpoint<C>(String path, Class<C> command, StageCalls<C> calls) {
+    public record Endpoint<C>(String path, Class<C> command, StageCalls<C> calls, int maxRequestBytes) {
+        public Endpoint(String path, Class<C> command, StageCalls<C> calls) {
+            this(path, command, calls, CompactionStageFrames.MAX_COMMAND_BYTES);
+        }
+
         public Endpoint {
+            if (maxRequestBytes <= 0 || maxRequestBytes > CompactionStageFrames.MAX_COMMAND_BYTES) {
+                throw new IllegalArgumentException("Expected a bounded private stage command");
+            }
             Objects.requireNonNull(command);
             Objects.requireNonNull(calls);
             if (path == null || !path.matches("/v1/internal/[a-z0-9-]+")) {
@@ -140,8 +147,7 @@ public final class CompactionStageControlTransport implements CoordinatorCompact
             }
             C call;
             try {
-                call = CompactionStageFrames.read(request.getRequestBody(), CompactionStageFrames.MAX_COMMAND_BYTES,
-                        route.command());
+                call = CompactionStageFrames.read(request.getRequestBody(), route.maxRequestBytes(), route.command());
             } catch (IOException | IllegalArgumentException invalid) {
                 request.sendResponseHeaders(HttpURLConnection.HTTP_BAD_REQUEST, -1);
                 return;

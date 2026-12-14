@@ -1,6 +1,7 @@
 package org.pangrova.persistence.file.api.importing;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.security.api.exception.AccessDeniedException;
@@ -23,6 +24,34 @@ public interface StageImportTransactionAuthority {
             StageImportManifest manifest, StageImportAccess.Attempt attempt) throws SQLException {
         return Optional.empty();
     }
+    /** Installations without an independently assembled read owner cannot observe its issuance. */
+    default void requireFrozenReadIssuance(Connection connection, StageImportManifest manifest,
+            StageImportStore.FrozenExactIntent frozen, StageImportAccess.FrozenReadIssue issue,
+            ExecutionAnchor anchor) throws SQLException {
+        throw new AccessDeniedException("Current frozen FILE read issuance is not established");
+    }
+
+    /** The genuine read owner claims once; a replay must not start another provider operation. */
+    default void claimFrozenReadIssuance(Connection connection, StageImportManifest manifest,
+            StageImportStore.FrozenExactIntent frozen, StageImportAccess.FrozenReadIssue issue,
+            ExecutionAnchor anchor) throws SQLException {
+        throw new AccessDeniedException("Original frozen FILE read cannot be claimed");
+    }
+
+    /** Rechecks only the exact live claim, after this transaction has reauthorized the original manifest owner. */
+    default void requireClaimedFrozenRead(Connection connection, StageImportManifest manifest,
+            StageImportStore.StageWriteIntent binding, StageImportAccess.FrozenReadIssue issue,
+            ExecutionAnchor anchor) throws SQLException {
+        throw new AccessDeniedException("Original frozen FILE read claim is not current");
+    }
+
+    /** Received via the original private Worker channel, with an independently verified complete roster. */
+    default void recordFrozenReadback(Connection connection, StageImportManifest manifest,
+            StageImportStore.FrozenExactIntent frozen, StageImportAccess.FrozenReadIssue issue,
+            long verifiedBytes, ExecutionAnchor anchor) throws SQLException {
+        throw new AccessDeniedException("Original frozen FILE readback cannot be recorded");
+    }
+
     void requireVerified(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt,
             StageImportManifest.VerifiedCopy receipt) throws SQLException;
     Optional<StageImportAccess.JoinedExactPublication> requireJoined(Connection connection,

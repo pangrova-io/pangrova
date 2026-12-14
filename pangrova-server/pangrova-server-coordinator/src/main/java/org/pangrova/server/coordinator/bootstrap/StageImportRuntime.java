@@ -61,8 +61,11 @@ final class StageImportRuntime implements AutoCloseable {
     private final StagePublicationMode publicationMode;
     private final ManagedFileCapabilityKeyring exactKeys;
     private final Optional<ExactStagePreparationQualification> exactQualification;
+    private final Optional<FrozenReadHost> frozenRead;
     private StageImportJobService service;
     private boolean closed;
+
+    private record FrozenReadHost(TrustedExactStageRelease.FrozenRead deployment, FrozenStageReadRuns runs) {}
 
     record Dependencies(DataSource source, CatalogRegistry catalogs, AccessControl accessControl,
                         CoordinatorBootstrapConfig config, WorkerManager workers, AuditEventEmitter audit,
@@ -77,7 +80,8 @@ final class StageImportRuntime implements AutoCloseable {
         }
         var exact = release.orElseThrow();
         exact.requireDeployment(deps.config());
-        return createPrivateExact(deps, exact.file(), exact.keys(), secrets, Optional.of(exact.qualification()));
+        return createPrivateExact(deps, exact.file(), exact.keys(), secrets, Optional.of(exact.qualification()),
+                exact.frozenRead());
     }
 
     /** Requires explicit operator-selected physical managed backend; absent configuration advertises nothing. */
@@ -86,22 +90,23 @@ final class StageImportRuntime implements AutoCloseable {
         if (backend.isBlank()) return null;
         if (!Sha256Digests.isSha256Hex(backend)) throw new IllegalArgumentException("Invalid managed Stage backend");
         return new StageImportRuntime(deps, backend, StagePublicationMode.GOVERNED_CONTENT, null, null,
-                Optional.empty());
+                Optional.empty(), Optional.empty());
     }
 
     /** Explicit private host assembly; never selected by public deployment configuration or automatic startup. */
     static StageImportRuntime createPrivateExact(Dependencies deps, FileStorageConfig file, FileCapabilityKeys refs,
             SecretResolver secrets) {
-        return createPrivateExact(deps, file, refs, secrets, Optional.empty());
+        return createPrivateExact(deps, file, refs, secrets, Optional.empty(), Optional.empty());
     }
 
     private static StageImportRuntime createPrivateExact(Dependencies deps, FileStorageConfig file,
-            FileCapabilityKeys refs, SecretResolver secrets, Optional<ExactStagePreparationQualification> role) {
+            FileCapabilityKeys refs, SecretResolver secrets, Optional<ExactStagePreparationQualification> role,
+            Optional<TrustedExactStageRelease.FrozenRead> frozenRead) {
         var destination = exactDestination(file, role);
         var keys = refs.open(secrets);
         try {
             return new StageImportRuntime(deps, destination.revisionScopeSha256(),
-                    StagePublicationMode.EXACT_VERSIONED, destination, keys, role);
+                    StagePublicationMode.EXACT_VERSIONED, destination, keys, role, frozenRead);
         } catch (RuntimeException | Error failure) {
             keys.close();
             throw failure;
@@ -121,8 +126,11 @@ final class StageImportRuntime implements AutoCloseable {
 
     private StageImportRuntime(Dependencies deps, String backend, StagePublicationMode publicationMode,
             ObjectLocation exactDestination, ManagedFileCapabilityKeyring exactKeys,
-            Optional<ExactStagePreparationQualification> exactQualification) {
+            Optional<ExactStagePreparationQualification> exactQualification,
+            Optional<TrustedExactStageRelease.FrozenRead> frozenRead) {
         this.exactQualification = Objects.requireNonNull(exactQualification);
+        this.frozenRead = Objects.requireNonNull(frozenRead)
+                .map(read -> new FrozenReadHost(read, new FrozenStageReadRuns(read.maxConcurrent())));
         this.deps = deps;
         this.exactKeys = exactKeys;
         this.publicationMode = Objects.requireNonNull(publicationMode);
@@ -182,6 +190,33 @@ final class StageImportRuntime implements AutoCloseable {
                                 submission.profileName(), submission.profileIncarnation().toString(),
                                 submission.profileRevision()), path)), prep, child), POLL_BATCH, publicationMode,
                 exactKeys);
+    }
+
+    Optional<FrozenStageReadRuns> frozenReadRuns() { return frozenRead.map(FrozenReadHost::runs); }
+
+    org.pangrova.protocol.storage.FrozenStageReadCommand.Observation readFrozen(
+            TrustedExactStageRelease preparation, RemoteTaskDispatcher dispatcher, QueryStateJournal journal,
+            UserIdentity actor, org.pangrova.file.api.importing.StageImportManifest manifest,
+            org.pangrova.execution.api.ownership.ExecutionAnchor anchor) {
+        if (publicationMode != StagePublicationMode.EXACT_VERSIONED
+                || !exactQualification.equals(Optional.of(preparation.qualification()))) {
+            throw new IllegalStateException("Frozen FILE read requires the original exact preparation deployment");
+        }
+        var host = frozenRead.filter(value -> preparation.frozenRead().orElse(null) == value.deployment())
+                .orElseThrow(() -> new IllegalStateException("Frozen FILE read has no independently installed role"));
+        var deployment = host.deployment();
+        var runs = host.runs();
+        var role = deployment.verified();
+        String backend = preparation.requireSameFrozenRead(role);
+        var accepted = new org.pangrova.protocol.storage.FrozenStageReadQualification(backend,
+                role.acceptance().acceptanceSha256(), role.observedArtifacts().inventorySha256());
+        var issuer = new org.pangrova.coordinator.file.importing.FrozenStageReadIssuer(
+                imports, journal, java.time.Clock.systemUTC());
+        var issued = issuer.issue(manifest, actor, anchor, accepted, deployment.worker(),
+                deps.workers().getActiveWorkers(), deps.coordination().getCurrentEpoch(), deployment.maxReadBytes());
+        var reader = new org.pangrova.coordinator.file.importing.FrozenStageReadCoordinator(imports,
+                (event, read) -> runs.dispatch(imports, event, read, actor, dispatcher::readFrozenStage));
+        return reader.executeRecorded(issued.event(), issued.assignment(), actor);
     }
 
     synchronized StageImportsResource publicResource() {

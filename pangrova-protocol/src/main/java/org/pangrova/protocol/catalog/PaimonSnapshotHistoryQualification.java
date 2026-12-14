@@ -9,7 +9,6 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
-import org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource;
 import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
@@ -34,7 +33,8 @@ public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nat
     }
 
     /** A new process may reuse release evidence, never a task or its registration. */
-    public boolean supports(PlacementSource source, String workerId, WorkerExecutionIdentity worker,
+    public boolean supports(PaimonAcceptedSnapshotPlacementSource source, String workerId,
+            WorkerExecutionIdentity worker,
             CapabilityInventory inventory) {
         return worker != null && inventoryMatches(inventory)
                 && cohorts.contains(cohort(source, workerId, worker.admissionDomainId()));
@@ -55,7 +55,7 @@ public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nat
     }
 
     /** Constructs the same immutable placement scope as the receipt split, without creating another lease. */
-    public static PlacementSource source(PaimonServingCatalog.Selected boundary) {
+    public static PaimonAcceptedSnapshotPlacementSource source(PaimonServingCatalog.Selected boundary) {
         var root = boundary.publication().root();
         var declaration = boundary.declaration();
         var deployment = root.deployment();
@@ -68,12 +68,13 @@ public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nat
                 .setCatalogIncarnationId(deployment.incarnation()).setCatalogRevision(deployment.revision())
                 .setConnectorProvider(declaration.provider())
                 .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(declaration)).build();
-        return new PlacementSource(binding, root.tenant(), root.scope().tableRoot(),
+        return new PaimonAcceptedSnapshotPlacementSource(binding, root.tenant(), root.scope().tableRoot(),
                 new QualifiedTableName(deployment.catalog(), root.schema(), root.table() + "$snapshots").toString());
     }
 
     /** Sign the persistent ownership domain, not the new incarnation created after proof verification. */
-    public static String cohort(PlacementSource source, String workerId, String admissionDomainId) {
+    public static String cohort(PaimonAcceptedSnapshotPlacementSource source, String workerId,
+            String admissionDomainId) {
         var catalog = source.catalog();
         var checksum = catalog.getConfigurationFingerprint();
         var location = StorageObjectScope.canonical("s3", source.tableRoot());

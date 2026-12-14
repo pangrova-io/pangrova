@@ -3592,6 +3592,7 @@ artifacts:
     pomDependencies:
       pangrova-common: compile
       pangrova-connector-api: compile
+      pangrova-execution-api: compile
       pangrova-file: compile
       pangrova-filesystem-api: compile
       pangrova-generation-api: compile
@@ -3620,6 +3621,7 @@ artifacts:
       main:
         - pangrova-common
         - pangrova-connector-api
+        - pangrova-execution-api
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-generation-api
@@ -4413,7 +4415,6 @@ artifacts:
       main:
         - pangrova-common
         - pangrova-config
-        - pangrova-protocol
       test: []
     exportedPackages:
       - org.pangrova.server.bootstrap

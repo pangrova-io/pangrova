@@ -45,7 +45,8 @@ public final class IcebergCompactionDeploymentFactory implements CoordinatorComp
         var lease = StaticCompactionTransport.millis(manifest.run().leaseTtlMs());
         return new CoordinatorCompactionDeployment(admission::qualify, admission::grant,
                 manifest.run().maxActiveRuns(), lease, roles -> StaticCompactionTransport.start(
-                        manifest.listener(), manifest.workers(), credentials, List.of(endpoint(roles))),
+                        manifest.listener(), manifest.workers(), credentials,
+                        roles.withFrozenStageRead(List.of(endpoint(roles)))),
                 Optional.empty(), scopes);
     }
 

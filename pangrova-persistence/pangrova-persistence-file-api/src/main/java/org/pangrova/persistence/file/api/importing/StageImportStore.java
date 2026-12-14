@@ -6,6 +6,7 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportAccess;
+import org.pangrova.file.api.importing.FrozenStageFile;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -67,6 +68,36 @@ public interface StageImportStore {
     /** Returns only the original frozen intent after current authority verifies its retained generation. */
     FrozenExactIntent requireFrozenExactIntent(UUID id, String manifestSha256,
             UserIdentity identity, ExecutionAnchor anchor);
+
+    /**
+     * Private selected FILE evidence from the frozen rows under the current Stage owner.
+     * It confers neither Worker admission nor a storage credential or child write permit.
+     */
+    FrozenStageFile requireFrozenExactFile(UUID id, String manifestSha256, String sourceSha256,
+            UserIdentity identity, ExecutionAnchor anchor);
+
+    /** Returns the complete, manifest-ordered FILE selection; not a Worker admission. */
+    List<FrozenStageFile> requireFrozenExactRoster(UUID id, String manifestSha256,
+            UserIdentity identity, ExecutionAnchor anchor);
+
+    /** Reconciles the current frozen roster with its distinct originally scheduled read. */
+    List<FrozenStageFile> requireIssuedFrozenExactRoster(UUID id, String manifestSha256,
+            StageImportAccess.FrozenReadIssue issue, UserIdentity identity, ExecutionAnchor anchor);
+
+    /** Claims exactly one attempt for an already authenticated Worker and returns its frozen roster. */
+    List<FrozenStageFile> claimIssuedFrozenExactRoster(UUID id, String manifestSha256,
+            StageImportAccess.FrozenReadIssue issue, UserIdentity identity, ExecutionAnchor anchor);
+
+    /** Lightweight per-range check of the original live claim; never rereads the whole receipt roster. */
+    void requireLiveFrozenRead(UUID id, String manifestSha256, StageImportAccess.FrozenReadIssue issue,
+            UserIdentity identity, ExecutionAnchor anchor);
+
+    /** Retains only the joined read observation of the originally claimed task, not a write receipt. */
+    void recordFrozenReadback(UUID id, String manifestSha256, StageImportAccess.FrozenReadIssue issue,
+            long verifiedBytes, UserIdentity identity, ExecutionAnchor anchor);
+
+    /** A frozen parent can retire only if no read was issued or the exact original result was joined. */
+    boolean frozenReadMayRelease(UUID id, String manifestSha256, UserIdentity identity, ExecutionAnchor anchor);
 
     record FrozenExactIntent(StageWriteIntent write, StageImportRows.FrozenExactRows rows) {
         public FrozenExactIntent {

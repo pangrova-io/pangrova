@@ -184,7 +184,12 @@ public final class CoordinatorBootstrap {
         this.originalIcebergWriteDeployment = icebergWrites;
         this.releasePolicies = java.util.Objects.requireNonNull(releasePolicies, "releasePolicies");
         releasePolicies.externalMetadata().requireDeployment(config);
-        releasePolicies.exactStage().ifPresent(stage -> stage.requireDeployment(config));
+        releasePolicies.exactStage().ifPresent(stage -> {
+            stage.requireDeployment(config);
+            if (stage.frozenRead().isPresent() && compactionDeployment == null) {
+                throw new IllegalArgumentException("Frozen FILE read requires the existing qualified Worker listener");
+            }
+        });
         releasePolicies.selectedOssPartition().ifPresent(ignored -> requireSelectedOssDeployment(config));
         releasePolicies.paimonSnapshotHistory().ifPresent(ignored -> requirePaimonSnapshotHistoryDeployment(config));
         if (releasePolicies.retainedOssBlob().isPresent() || releasePolicies.scalarPublication().isPresent()

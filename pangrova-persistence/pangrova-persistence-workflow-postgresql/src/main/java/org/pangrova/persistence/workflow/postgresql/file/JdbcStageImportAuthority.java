@@ -6,6 +6,7 @@ import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -19,6 +20,7 @@ import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.persistence.workflow.api.file.StageImportCurrentSelection;
 import org.pangrova.protocol.storage.ExactManagedPublicationCodec;
+import org.pangrova.protocol.storage.FrozenStageReadAssignment;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.SourcePreparationResult;
@@ -36,6 +38,7 @@ import java.util.UUID;
 
 /** Verifies original issuance, receipt, join, child publication and abort evidence on the caller's connection. */
 public final class JdbcStageImportAuthority implements StageImportTransactionAuthority {
+    private static final int CLAIM_EVENT_PARAMETER = 11;
     private final StageImportCurrentSelection current;
     private final StagePublicationMode publicationMode;
     private final ManagedFileCapabilityKeyring exactKeys;
@@ -187,6 +190,201 @@ public final class JdbcStageImportAuthority implements StageImportTransactionAut
     public Optional<StageImportAccess.OriginalIssuance> originalIssuance(Connection connection,
             StageImportManifest manifest, StageImportAccess.Attempt attempt) throws SQLException {
         return Optional.of(issuedTask(connection, manifest, attempt).evidence());
+    }
+
+    @Override
+    public void requireFrozenReadIssuance(Connection connection, StageImportManifest manifest,
+            StageImportStore.FrozenExactIntent frozen, StageImportAccess.FrozenReadIssue issue,
+            ExecutionAnchor anchor) throws SQLException {
+        requireOpenFrozenRead(connection, manifest, frozen.write(), issue, anchor, false);
+    }
+
+    @Override
+    public void requireClaimedFrozenRead(Connection connection, StageImportManifest manifest,
+            StageImportStore.StageWriteIntent binding, StageImportAccess.FrozenReadIssue issue,
+            ExecutionAnchor anchor) throws SQLException {
+        requireOpenFrozenRead(connection, manifest, binding, issue, anchor, true);
+    }
+
+    private void requireOpenFrozenRead(Connection connection, StageImportManifest manifest,
+            StageImportStore.StageWriteIntent binding, StageImportAccess.FrozenReadIssue issue, ExecutionAnchor anchor,
+            boolean mustBeClaimed) throws SQLException {
+        var expected = issue.original();
+        var seal = requireFrozenReadAssignment(manifest, binding, issue, anchor);
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM task_state_journal original
+                WHERE original.event_id=? AND original.query_id=? AND original.task_id=? AND original.worker_id=?
+                    AND original.coordinator_id=? AND original.owner_incarnation=? AND original.owner_fencing_token=?
+                    AND original.state='SCHEDULED' AND original.admission_seal=?
+                    AND ? > floor(extract(epoch FROM clock_timestamp()) * 1000)
+                    AND (NOT ? OR EXISTS (
+                        SELECT 1 FROM task_state_journal claimed
+                        WHERE claimed.event_id=? AND claimed.query_id=original.query_id
+                            AND claimed.task_id=original.task_id AND claimed.worker_id=original.worker_id
+                            AND claimed.owner_incarnation=original.owner_incarnation
+                            AND claimed.owner_fencing_token=original.owner_fencing_token AND claimed.state='RUNNING'))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM task_state_journal terminal
+                        WHERE terminal.query_id=original.query_id AND terminal.task_id=original.task_id
+                            AND terminal.owner_incarnation=original.owner_incarnation
+                            AND terminal.owner_fencing_token=original.owner_fencing_token
+                            AND terminal.state IN ('FINISHED','FAILED','CANCELLED'))
+                """)) {
+            query.setObject(1, expected.eventId());
+            query.setString(2, manifest.executionId());
+            query.setString(3, issue.taskId());
+            query.setString(4, issue.workerId());
+            query.setString(5, anchor.ownerId());
+            query.setString(6, anchor.ownerIncarnation());
+            query.setLong(7, anchor.fencingToken());
+            query.setBytes(8, expected.admissionSeal());
+            query.setLong(9, seal.getDeadlineEpochMs());
+            query.setBoolean(10, mustBeClaimed);
+            query.setObject(CLAIM_EVENT_PARAMETER, StageImportAccess.FrozenReadIdentity.claim(expected.eventId()));
+            try (var rows = query.executeQuery()) {
+                if (!rows.next() || rows.next()) throw denied();
+            }
+        }
+    }
+
+    @Override
+    public void claimFrozenReadIssuance(Connection connection, StageImportManifest manifest,
+            StageImportStore.FrozenExactIntent frozen, StageImportAccess.FrozenReadIssue issue,
+            ExecutionAnchor anchor) throws SQLException {
+        requireFrozenReadIssuance(connection, manifest, frozen, issue, anchor);
+        var original = issue.original();
+        var seal = frozenReadSeal(original);
+        UUID claim = StageImportAccess.FrozenReadIdentity.claim(original.eventId());
+        // Reuse the standard task journal state; neither an alternate execution nor an accepted child is minted.
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO task_state_journal(event_id,query_id,task_id,worker_id,state,stage_id,report_sequence,
+                    timestamp_ms,coordinator_id,owner_incarnation,owner_fencing_token)
+                SELECT ?,o.query_id,o.task_id,o.worker_id,'RUNNING',o.stage_id,1,
+                    floor(extract(epoch FROM clock_timestamp()) * 1000),o.coordinator_id,
+                    o.owner_incarnation,o.owner_fencing_token
+                FROM task_state_journal o
+                WHERE o.event_id=? AND ? > floor(extract(epoch FROM clock_timestamp()) * 1000)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM task_state_journal closed
+                        WHERE closed.query_id=o.query_id AND closed.task_id=o.task_id
+                            AND closed.owner_incarnation=o.owner_incarnation
+                            AND closed.owner_fencing_token=o.owner_fencing_token
+                            AND closed.state IN ('RUNNING','FINISHED','FAILED','CANCELLED'))
+                ON CONFLICT (event_id) DO NOTHING
+                """)) {
+            insert.setObject(1, claim);
+            insert.setObject(2, original.eventId());
+            insert.setLong(3, seal.getDeadlineEpochMs());
+            if (insert.executeUpdate() != 1) throw denied();
+        }
+    }
+
+    @Override
+    public void recordFrozenReadback(Connection connection, StageImportManifest manifest,
+            StageImportStore.FrozenExactIntent frozen, StageImportAccess.FrozenReadIssue issue,
+            long verifiedBytes, ExecutionAnchor anchor) throws SQLException {
+        var original = issue.original();
+        var seal = requireFrozenReadAssignment(manifest, frozen.write(), issue, anchor);
+        UUID claim = StageImportAccess.FrozenReadIdentity.claim(original.eventId());
+        UUID result = StageImportAccess.FrozenReadIdentity.result(original.eventId());
+        if (recordedFrozenReadback(connection, manifest, issue, anchor, result, verifiedBytes)) return;
+        requireFrozenReadIssuance(connection, manifest, frozen, issue, anchor);
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO task_state_journal(event_id,query_id,task_id,worker_id,state,stage_id,report_sequence,
+                    timestamp_ms,coordinator_id,owner_incarnation,owner_fencing_token,frozen_stage_read_bytes)
+                SELECT ?,o.query_id,o.task_id,o.worker_id,'FINISHED',o.stage_id,2,
+                    floor(extract(epoch FROM clock_timestamp()) * 1000),o.coordinator_id,
+                    o.owner_incarnation,o.owner_fencing_token,?
+                FROM task_state_journal o JOIN task_state_journal claimed
+                    ON claimed.event_id=? AND claimed.query_id=o.query_id AND claimed.task_id=o.task_id
+                    AND claimed.worker_id=o.worker_id AND claimed.state='RUNNING'
+                    AND claimed.owner_incarnation=o.owner_incarnation
+                    AND claimed.owner_fencing_token=o.owner_fencing_token
+                WHERE o.event_id=? AND ? > floor(extract(epoch FROM clock_timestamp()) * 1000)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM task_state_journal closed
+                        WHERE closed.query_id=o.query_id AND closed.task_id=o.task_id
+                            AND closed.owner_incarnation=o.owner_incarnation
+                            AND closed.owner_fencing_token=o.owner_fencing_token
+                            AND closed.state IN ('FINISHED','FAILED','CANCELLED'))
+                ON CONFLICT (event_id) DO NOTHING
+                """)) {
+            insert.setObject(1, result);
+            insert.setLong(2, verifiedBytes);
+            insert.setObject(3, claim);
+            insert.setObject(4, original.eventId());
+            insert.setLong(5, seal.getDeadlineEpochMs());
+            if (insert.executeUpdate() != 1) throw denied();
+        }
+    }
+
+    private static boolean recordedFrozenReadback(Connection connection, StageImportManifest manifest,
+            StageImportAccess.FrozenReadIssue issue, ExecutionAnchor anchor, UUID result, long verifiedBytes)
+            throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT terminal.frozen_stage_read_bytes
+                FROM task_state_journal terminal JOIN task_state_journal original
+                    ON original.query_id=terminal.query_id AND original.task_id=terminal.task_id
+                    AND original.worker_id=terminal.worker_id AND original.coordinator_id=terminal.coordinator_id
+                    AND original.owner_incarnation=terminal.owner_incarnation
+                    AND original.owner_fencing_token=terminal.owner_fencing_token
+                WHERE terminal.event_id=? AND terminal.state='FINISHED' AND original.event_id=?
+                    AND original.query_id=? AND original.task_id=? AND original.worker_id=?
+                    AND original.coordinator_id=? AND original.owner_incarnation=? AND original.owner_fencing_token=?
+                    AND original.state='SCHEDULED' AND original.admission_seal=?
+                """)) {
+            query.setObject(1, result);
+            query.setObject(2, issue.original().eventId());
+            query.setString(3, manifest.executionId());
+            query.setString(4, issue.taskId());
+            query.setString(5, issue.workerId());
+            query.setString(6, anchor.ownerId());
+            query.setString(7, anchor.ownerIncarnation());
+            query.setLong(8, anchor.fencingToken());
+            query.setBytes(9, issue.original().admissionSeal());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) return false;
+                long observed = rows.getLong(1);
+                if (rows.wasNull() || observed != verifiedBytes || rows.next()) throw denied();
+                return true;
+            }
+        }
+    }
+
+    private TaskAdmissionSealRequest requireFrozenReadAssignment(StageImportManifest manifest,
+            StageImportStore.StageWriteIntent binding, StageImportAccess.FrozenReadIssue issue,
+            ExecutionAnchor anchor) {
+        if (publicationMode != StagePublicationMode.EXACT_VERSIONED) throw denied();
+        var expected = issue.original();
+        UUID issued = StageImportAccess.FrozenReadIdentity.issue(
+                manifest.importId(), manifest.sha256(), binding.rowManifestSha256());
+        if (!expected.eventId().equals(issued)
+                || !issue.taskId().equals(StageImportAccess.FrozenReadIdentity.task(issued))) {
+            throw denied();
+        }
+        var seal = frozenReadSeal(expected);
+        try {
+            new FrozenStageReadAssignment(seal, anchor, manifest.importId(), manifest.sha256(),
+                    binding.rowManifestSha256(), manifest.backendSha256(), binding.expectedRows(),
+                    issue.maxReadBytes());
+        } catch (IllegalArgumentException mismatched) {
+            throw denied();
+        }
+        if (!seal.getAttempt().getTaskId().equals(issue.taskId())) throw denied();
+        return seal;
+    }
+
+    private static TaskAdmissionSealRequest frozenReadSeal(StageImportAccess.OriginalIssuance expected) {
+        try {
+            var seal = TaskAdmissionSealRequest.parseFrom(expected.admissionSeal());
+            if (!expected.admissionSha256().equals(HexFormat.of().formatHex(
+                    seal.getCanonicalRequestChecksum().getDigest().toByteArray()))) {
+                throw denied();
+            }
+            return seal;
+        } catch (InvalidProtocolBufferException malformed) {
+            throw denied();
+        }
     }
 
     private record IssuedTask(TaskAdmissionSealRequest seal, StageImportAccess.OriginalIssuance evidence) {}

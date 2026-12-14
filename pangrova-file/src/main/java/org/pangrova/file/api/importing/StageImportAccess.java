@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StagePublicationMode;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -11,6 +12,23 @@ import java.util.UUID;
 @Experimental
 public final class StageImportAccess {
     private StageImportAccess() {}
+
+    /** Stable read lifecycle IDs shared by the issuing owner and durable recovery code. */
+    public static final class FrozenReadIdentity {
+        private FrozenReadIdentity() {}
+
+        public static UUID issue(UUID importId, String manifest, String rows) {
+            return named("pangrova.frozen-file-read.issue.v1:" + importId + ":" + manifest + ":" + rows);
+        }
+
+        public static String task(UUID issued) { return "stage-frozen-read-" + issued; }
+        public static UUID claim(UUID issued) { return named("pangrova.stage-frozen-file-read.claim.v1:" + issued); }
+        public static UUID result(UUID issued) { return named("pangrova.stage-frozen-file-read.result.v1:" + issued); }
+
+        private static UUID named(String value) {
+            return UUID.nameUUIDFromBytes(value.getBytes(StandardCharsets.US_ASCII));
+        }
+    }
 
     public record Attempt(String executionId, String taskId, String workerId, String workerAdmissionDomain,
                           String workerIncarnation, String ownerId, String ownerIncarnation, long fencingToken,
@@ -73,6 +91,20 @@ public final class StageImportAccess {
                 throw new IllegalArgumentException("Joined Stage exact selection differs from its content");
             }
         }
+    }
+
+    /** Journal observation for a separate frozen read, not a preparation ticket or a Worker grant. */
+    @org.pangrova.common.api.annotation.Internal
+    public record FrozenReadIssue(String workerId, String taskId, long maxReadBytes, OriginalIssuance original) {
+        public FrozenReadIssue {
+            Objects.requireNonNull(original);
+            if (workerId == null || workerId.isBlank() || workerId.length() > 1024
+                    || taskId == null || taskId.isBlank() || taskId.length() > 1024 || maxReadBytes < 0) {
+                throw new IllegalArgumentException("Invalid original frozen FILE read issuance");
+            }
+        }
+
+        @Override public String toString() { return "Stage FILE read issuance[identity=REDACTED]"; }
     }
 
     /** Original canonical pre-dispatch issuance carried only by the trusted private producer authority. */
