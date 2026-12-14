@@ -8,12 +8,14 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.table.api.exception.TableControlException;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class JdbcCompactionPreparedPlanTest {
@@ -40,5 +42,16 @@ class JdbcCompactionPreparedPlanTest {
         var terminal = new CompactionPlanPage(first, List.of(group), Optional.empty());
         assertThrows(TableControlException.class, () -> JdbcCompactionPreparedPlan.requireExtension(
                 next, Optional.of(terminal)));
+
+        var window = new HashMap<Long, CompactionPlanPage>();
+        JdbcCompactionPreparedPlan.addWindowPage(window, first, 1, 0, tail);
+        assertEquals(tail, window.get(0L));
+        assertThrows(TableControlException.class,
+                () -> JdbcCompactionPreparedPlan.addWindowPage(window, first, 1, 0, tail));
+        assertThrows(TableControlException.class,
+                () -> JdbcCompactionPreparedPlan.addWindowPage(window, first, 1, 1, tail));
+        assertThrows(TableControlException.class,
+                () -> JdbcCompactionPreparedPlan.addWindowPage(window, next, 2, 0, tail));
+        assertEquals(1, window.size());
     }
 }

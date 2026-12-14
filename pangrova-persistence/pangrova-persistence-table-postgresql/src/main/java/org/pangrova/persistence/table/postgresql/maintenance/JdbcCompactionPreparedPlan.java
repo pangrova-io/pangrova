@@ -13,7 +13,9 @@ import org.pangrova.table.api.maintenance.CompactionPageAuthority;
 import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -28,6 +30,13 @@ final class JdbcCompactionPreparedPlan implements CompactionPageAuthority.PlanPr
             SELECT page_content::text FROM compaction_prepared_plan_pages WHERE run_id=? AND page_ordinal=?
             UNION ALL
             SELECT page_content::text FROM compaction_pages WHERE run_id=? AND page_ordinal=?
+            """;
+    private static final String LOAD_WINDOW = """
+            SELECT page_content::text,page_ordinal FROM compaction_prepared_plan_pages
+            WHERE run_id=? AND page_ordinal BETWEEN ? AND ?
+            UNION ALL
+            SELECT page_content::text,page_ordinal FROM compaction_pages
+            WHERE run_id=? AND page_ordinal BETWEEN ? AND ?
             """;
     private static final String INSERT_PAGE = """
             INSERT INTO compaction_prepared_plan_pages
@@ -67,11 +76,13 @@ final class JdbcCompactionPreparedPlan implements CompactionPageAuthority.PlanPr
         original.forEach(page -> requirePlan(page.cursor()));
         transaction(conn -> {
             requireOriginalRunningRun(conn, plan.run());
+            var existing = loadWindow(conn, original.get(0).cursor(),
+                    original.get(original.size() - 1).cursor().ordinal());
             Optional<CompactionPlanPage> tail = Optional.empty();
             for (var page : original) {
-                var previous = loadAny(conn, page.cursor());
-                if (previous.isPresent()) {
-                    requireSamePage(page, previous.orElseThrow());
+                var previous = existing.get(page.cursor().ordinal());
+                if (previous != null) {
+                    requireSamePage(page, previous);
                     continue;
                 }
                 if (tail.isEmpty()) tail = loadTail(conn, plan.run().runId());
@@ -81,6 +92,35 @@ final class JdbcCompactionPreparedPlan implements CompactionPageAuthority.PlanPr
             }
             return null;
         });
+    }
+
+    private static Map<Long, CompactionPlanPage> loadWindow(Connection conn,
+            CompactionPlanPage.Cursor first, long last) throws SQLException {
+        UUID runId = first.plan().run().runId();
+        try (var statement = conn.prepareStatement(LOAD_WINDOW)) {
+            statement.setObject(1, runId);
+            statement.setLong(2, first.ordinal());
+            statement.setLong(3, last);
+            statement.setObject(4, runId);
+            statement.setLong(5, first.ordinal());
+            statement.setLong(6, last);
+            try (var rows = statement.executeQuery()) {
+                var candidates = new HashMap<Long, CompactionPlanPage>();
+                while (rows.next()) {
+                    addWindowPage(candidates, first, last, rows.getLong(2),
+                            CompactionPlanPageCodec.fromJson(rows.getString(1)));
+                }
+                return candidates;
+            }
+        }
+    }
+
+    static void addWindowPage(Map<Long, CompactionPlanPage> candidates, CompactionPlanPage.Cursor first,
+            long last, long ordinal, CompactionPlanPage page) {
+        if (ordinal < first.ordinal() || ordinal > last || ordinal != page.cursor().ordinal()
+                || !first.plan().equals(page.cursor().plan()) || candidates.putIfAbsent(ordinal, page) != null) {
+            throw TableControlException.staleWrite("Compaction prepared page window differs from its original run");
+        }
     }
 
     private void insertPage(Connection conn, CompactionPlanPage page) throws SQLException {
