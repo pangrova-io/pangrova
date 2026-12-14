@@ -2102,7 +2102,7 @@ fn official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate() {
             intent: "b".repeat(64), timestamp_nanos: source.manifest.timestamp_nanos + 1,
             output_bytes: 64 * 1024 * 1024, output_objects: 256, metadata_bytes: 8 * 1024 * 1024,
         };
-        let mut stage = source.prepare_scalar_index(&grant, &copied.0).await.unwrap();
+        let mut stage = source.prepare_scalar_index(&grant, &copied.0, None).await.unwrap();
         assert_eq!(stage.rows, 514);
         assert_eq!(stage.index.uuid, grant.index_uuid);
         assert_eq!(stage.frozen.version, source.manifest.version + 1);
@@ -2143,7 +2143,7 @@ fn official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate() {
             dataset_root: source_root, bases: HashMap::new(), objects: candidates,
         }).await.unwrap();
         let observed_rows = crate::modern_read::scalar_index_build::observe_scalar_candidate(
-            &source, &candidate, &transaction, transaction_sha, &grant).await.unwrap();
+            &source, &candidate, &transaction, transaction_sha, &grant, None).await.unwrap();
         assert_eq!(observed_rows, grant.rows);
         let result = candidate.indexed_i64_addresses(candidate_sha, field, 42).await.unwrap();
         let page = result.read_page(candidate_sha, 0, 16, &["key", "payload"]).await.unwrap();

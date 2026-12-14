@@ -108,9 +108,6 @@ public final class LanceScalarIndexEvidence {
     public static Request request(LanceScalarIndexProposal proposal, CatalogExecutionBinding catalog,
             SecurityContext security, Lease lease, Worker worker, long timestamp) {
         requireCatalog(proposal, catalog, security);
-        if (proposal.segmentCount() != 1) {
-            throw new IllegalArgumentException("The existing scalar Worker request is single-segment only");
-        }
         if (timestamp <= 0) throw new IllegalArgumentException("Original index requires its immutable SDK timestamp");
         var root = proposal.source().table().datasetUri();
         var closure = proposal.closure();
@@ -135,9 +132,13 @@ public final class LanceScalarIndexEvidence {
                 .setIndexWriteBudgetBytes(proposal.budget().indexBytes())
                 .setMaximumIndexMembers(proposal.budget().indexMembers())
                 .setMetadataBudgetBytes(proposal.budget().metadataBytes())
-                .setTargetWorkerId(worker.id()).setTargetWorker(worker.wire()).setExpectedRows(proposal.target().rows())
-                .build();
-        return new Request(proposal, wire);
+                .setTargetWorkerId(worker.id()).setTargetWorker(worker.wire())
+                .setExpectedRows(proposal.target().rows());
+        if (proposal.segmentCount() == 2) {
+            wire.setSecondSegmentUuid(proposal.segmentIds().stream().filter(id -> !id.equals(proposal.indexId()))
+                    .findFirst().orElseThrow().toString());
+        }
+        return new Request(proposal, wire.build());
     }
 
     /** Reopen the exact canonical bytes retained before original SDK dispatch. */

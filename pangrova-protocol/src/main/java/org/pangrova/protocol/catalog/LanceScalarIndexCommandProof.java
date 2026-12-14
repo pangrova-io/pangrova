@@ -94,6 +94,7 @@ public final class LanceScalarIndexCommandProof {
     public Lease lease() { return lease; }
     public Worker worker() { return worker; }
     public SourceScalarIndexKind kind() { return LanceScalarIndexEvidence.sourceKind(original.getKind()); }
+    public int segmentCount() { return original.getSecondSegmentUuid().isEmpty() ? 1 : 2; }
     public String executionId() { return original.getExecutionId(); }
     public String fingerprint() { return original.getProposalFingerprint(); }
     public String principal() { return original.getSecurity().getPrincipal(); }

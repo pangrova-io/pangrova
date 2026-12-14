@@ -2,7 +2,10 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.connector.api.enums.SourceScalarIndexKind;
 import org.pangrova.protocol.catalog.enums.LanceIndexObjectRole;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceScalarIndexKind;
+import org.pangrova.protocol.v2.SecurityContext;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
@@ -98,6 +101,26 @@ class LanceScalarIndexProposalTest {
         assertThat(dual.fingerprint()).isNotEqualTo(proposal.fingerprint());
         assertThat(dual.segmentIds()).contains(dual.indexId()).doesNotHaveDuplicates().hasSize(2);
         assertThat(dual.segmentDirectories()).isSorted();
+        var configuration = Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                .setDigest(ByteString.copyFrom(schema)).build();
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setConnectorProvider("lance")
+                .setCatalogIncarnationId("deployment").setCatalogRevision(1)
+                .setConfigurationFingerprint(configuration).build();
+        var security = SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("alice").build();
+        var lease = new LanceScalarIndexEvidence.Lease("owner", "owner-incarnation", 1, 1, 1);
+        var worker = new LanceScalarIndexEvidence.Worker("worker",
+                "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002");
+        var singleRequest = LanceScalarIndexEvidence.request(proposal, catalog, security, lease, worker, 1);
+        var dualRequest = LanceScalarIndexEvidence.request(dual, catalog, security, lease, worker, 1);
+        assertThat(singleRequest.wire().getSecondSegmentUuid()).isEmpty();
+        assertThat(dualRequest.wire().getSecondSegmentUuid()).isNotEmpty().isNotEqualTo(dual.indexId().toString());
+        assertThat(LanceScalarIndexEvidence.reopenRequest(dual, dualRequest.bytes()).digest())
+                .isEqualTo(dualRequest.digest());
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                LanceScalarIndexEvidence.reopenRequest(dual,
+                        dualRequest.wire().toBuilder().clearSecondSegmentUuid().build().toByteArray()));
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                LanceScalarIndexEvidence.reopenRequest(proposal, dualRequest.bytes()));
         var left = new LanceScalarIndexCandidate.IndexMember(
                 dual.segmentDirectories().get(0) + "/pages.lance", 300, "c".repeat(64));
         var right = new LanceScalarIndexCandidate.IndexMember(

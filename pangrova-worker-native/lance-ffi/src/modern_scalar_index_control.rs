@@ -73,7 +73,7 @@ pub(crate) fn decode_prepare(bytes: &[u8]) -> Result<LanceScalarIndexPrepareRequ
     Ok(request)
 }
 
-fn original_grant(request: &LanceScalarIndexPrepareRequest) -> Result<ScalarBuildGrant> {
+fn original_grant(request: &LanceScalarIndexPrepareRequest) -> Result<(ScalarBuildGrant, Option<Uuid>)> {
     let owner = request.execution_owner.as_ref().ok_or("Missing original scalar execution owner")?;
     let worker = request.target_worker.as_ref().ok_or("Missing original scalar registered Worker")?;
     let security = request.security.as_ref().ok_or("Missing scalar original security scope")?;
@@ -100,13 +100,24 @@ fn original_grant(request: &LanceScalarIndexPrepareRequest) -> Result<ScalarBuil
     {
         return Err("Scalar index IDs differ from their original durable proposal allocation".into());
     }
-    Ok(ScalarBuildGrant {
+    let second = if request.second_segment_uuid.is_empty() {
+        None
+    } else {
+        let id = canonical_uuid(&request.second_segment_uuid)?;
+        if id != allocated_uuid("pangrova-lance-scalar-index-second-uuid-v1", &request.proposal_fingerprint)
+            || id == index_uuid || id == transaction_uuid || request.maximum_index_members < 2
+        {
+            return Err("Second scalar segment differs from its exact proposal allocation".into());
+        }
+        Some(id)
+    };
+    Ok((ScalarBuildGrant {
         rows: request.expected_rows, field: request.stable_field_id, field_name: request.field_name.clone(),
         index_name: request.index_name.clone(), index_uuid, transaction_uuid,
         intent: request.proposal_fingerprint.clone(),
         timestamp_nanos: u128::from(request.timestamp_epoch_nanos), output_bytes: request.index_write_budget_bytes,
         output_objects: request.maximum_index_members as usize, metadata_bytes: request.metadata_budget_bytes,
-    })
+    }, second))
 }
 
 fn require_complete_original(request: &LanceScalarIndexPrepareRequest) -> Result<&AcceptedSourceSnapshotRef> {
@@ -204,7 +215,7 @@ pub(crate) async fn prepare_scalar_stage(
     storage: &StorageContext, request: LanceScalarIndexPrepareRequest, spill: &FsPath,
     local_read_bytes: u64, local_spill_bytes: u64, local_decoded_bytes: usize,
 ) -> Result<PreparedScalarStage> {
-    let grant = original_grant(&request)?;
+    let (grant, second) = original_grant(&request)?;
     let accepted = require_complete_original(&request)?;
     let catalog = request.catalog.as_ref().unwrap();
     if request.source_read_budget_bytes > local_read_bytes
@@ -221,7 +232,7 @@ pub(crate) async fn prepare_scalar_stage(
         let source = joined_source(storage, accepted, request.deadline_epoch_ms,
             request.source_read_budget_bytes, task.clone())?;
         let session = open_complete_original(&source, &request, accepted, local_decoded_bytes, &task).await?;
-        session.prepare_scalar_index(&grant, spill).await.map_err(|error| error.to_string())
+        session.prepare_scalar_index(&grant, spill, second).await.map_err(|error| error.to_string())
     }.await;
     task.close().await.map_err(|error| error.to_string())?;
     remaining_commit_time(request.deadline_epoch_ms)?;
@@ -290,7 +301,7 @@ struct ObserveScope<'a> {
 fn require_observe_scope(request: &LanceScalarIndexObserveRequest) -> Result<ObserveScope<'_>> {
     let original = request.original.as_ref().ok_or("Observation lacks original scalar prepare")?;
     let accepted = require_complete_original(original)?;
-    let grant = original_grant(original)?;
+    let (grant, second) = original_grant(original)?;
     let owner = request.execution_owner.as_ref().ok_or("Missing current original scalar observer owner")?;
     let worker = request.observer_worker.as_ref().ok_or("Missing actual original scalar observer Worker")?;
     let original_upper_read = original.source_read_budget_bytes.checked_add(original.index_write_budget_bytes)
@@ -324,23 +335,33 @@ fn require_observe_scope(request: &LanceScalarIndexObserveRequest) -> Result<Obs
     {
         return Err("Scalar observation exceeds the original complete immutable receipt bound".into());
     }
-    let prefix = format!("_indices/{}/", original.index_uuid);
+    let prefixes = [
+        Some(format!("_indices/{}/", original.index_uuid)),
+        second.map(|id| format!("_indices/{}/", id.hyphenated())),
+    ];
+    let mut covered = [false; 2];
     let mut members = original_data.clone();
     let mut previous: Option<&str> = None;
     let mut bytes = 0u64;
     for member in &request.index_members {
         let object = original_managed_object(&root, &accepted.exact_revision_scope_sha256, member)?;
-        let name = member.relative_path.strip_prefix(&prefix)
-            .filter(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance"));
-        if name.is_none() || previous.is_some_and(|path| path >= member.relative_path.as_str())
+        let segment = prefixes.iter().position(|prefix| prefix.as_deref()
+            .and_then(|prefix| member.relative_path.strip_prefix(prefix))
+            .is_some_and(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance")))
+            .ok_or("Scalar observed member differs from its original allocated segments")?;
+        if previous.is_some_and(|path| path >= member.relative_path.as_str())
             || object.bytes == 0
         {
             return Err("Scalar observed member differs from its original closed index namespace".into());
         }
+        covered[segment] = true;
         previous = Some(&member.relative_path);
         bytes = bytes.checked_add(object.bytes).filter(|total| *total <= grant.output_bytes)
             .ok_or("Scalar observed index bytes exceed the original stage grant")?;
         members.push(member.clone());
+    }
+    if !covered[0] || (second.is_some() && !covered[1]) {
+        return Err("Scalar observation lacks an original segment's immutable members".into());
     }
     members.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     let closure = lance_object_membership_digest(&accepted.dataset_uri, &accepted.exact_revision_scope_sha256, &members)?;
@@ -361,7 +382,7 @@ pub(crate) async fn observe_scalar_index(
     local_read_bytes: u64, local_decoded_bytes: usize,
 ) -> Result<LanceScalarIndexObserveResult> {
     let scope = require_observe_scope(request)?;
-    let grant = original_grant(scope.original)?;
+    let (grant, second) = original_grant(scope.original)?;
     if request.object_read_budget_bytes > local_read_bytes
         || local_decoded_bytes == 0 || local_decoded_bytes > MAX_DECODED_BYTES {
         return Err("Scalar observation exceeds its actual Worker-local resource grants".into());
@@ -403,7 +424,7 @@ pub(crate) async fn observe_scalar_index(
             bases: std::collections::HashMap::new(), objects,
         }, &task, grant.rows, grant.metadata_bytes, local_decoded_bytes).await.map_err(|error| error.to_string())?;
         let rows = observe_scalar_candidate(&original, &candidate, &transaction,
-            scope.expected_transaction_sha256, &grant).await.map_err(|error| error.to_string())?;
+            scope.expected_transaction_sha256, &grant, second).await.map_err(|error| error.to_string())?;
         Ok(LanceScalarIndexObserveResult {
             proposal_fingerprint: scope.original.proposal_fingerprint.clone(),
             observe_request_sha256: Some(checksum(Sha256::digest(request.encode_to_vec()).into())),

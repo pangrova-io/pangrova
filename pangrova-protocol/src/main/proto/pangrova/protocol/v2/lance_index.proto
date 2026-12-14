@@ -40,6 +40,8 @@ message LanceScalarIndexPrepareRequest {
   string target_worker_id = 21;
   WorkerExecutionIdentity target_worker = 22;
   uint64 expected_rows = 23;
+  // Empty for original single-segment requests. Bound to the exact dual proposal when present.
+  string second_segment_uuid = 24;
 }
 
 // Actual closed official stage member. This value does not authorize a provider write or carry index bytes.

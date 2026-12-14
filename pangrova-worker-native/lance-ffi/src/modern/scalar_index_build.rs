@@ -264,9 +264,9 @@ impl SnapshotReadSession {
     /// Official SDK only prepares a segment. No high-level committed create
     /// index or latest resolution is permitted. The original V320 owner
     /// receives actual immutable member facts and later performs publication.
-    pub(crate) async fn prepare_scalar_index(&self, grant: &ScalarBuildGrant, spill: &FsPath)
-        -> Result<ScalarIndexStage> {
-        self.prepare_index(grant, IndexBuildKind::ScalarI64, spill, None).await
+    pub(crate) async fn prepare_scalar_index(&self, grant: &ScalarBuildGrant, spill: &FsPath,
+        second: Option<Uuid>) -> Result<ScalarIndexStage> {
+        self.prepare_index(grant, IndexBuildKind::ScalarI64, spill, second).await
     }
 
     pub(crate) async fn prepare_official_search_index(
@@ -711,10 +711,10 @@ pub(crate) async fn exercise_frozen_scalar_roster(original: &Manifest, segments:
 /// method returns evidence only and never writes or adopts a source revision.
 pub(crate) async fn observe_scalar_candidate(
     original: &SnapshotReadSession, candidate: &SnapshotReadSession, transaction: &ExactObject,
-    transaction_sha256: [u8; 32], grant: &ScalarBuildGrant,
+    transaction_sha256: [u8; 32], grant: &ScalarBuildGrant, second: Option<Uuid>,
 ) -> Result<u64> {
     observe_index_candidate(original, candidate, transaction, transaction_sha256,
-        grant, IndexBuildKind::ScalarI64, None).await
+        grant, IndexBuildKind::ScalarI64, second).await
 }
 
 pub(crate) async fn observe_official_search_candidate(

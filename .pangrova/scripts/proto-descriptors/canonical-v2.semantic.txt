@@ -3695,6 +3695,7 @@ file {
     field { name: "target_worker_id" number: 21 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "targetWorkerId" }
     field { name: "target_worker" number: 22 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "targetWorker" }
     field { name: "expected_rows" number: 23 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "expectedRows" }
+    field { name: "second_segment_uuid" number: 24 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "secondSegmentUuid" }
   }
   message_type {
     name: "LanceScalarIndexMemberFact"
