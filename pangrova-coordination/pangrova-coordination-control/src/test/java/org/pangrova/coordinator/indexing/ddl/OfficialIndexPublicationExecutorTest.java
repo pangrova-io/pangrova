@@ -54,10 +54,14 @@ class OfficialIndexPublicationExecutorTest {
             assertThatThrownBy(() -> IndexDdlExecutor.formatSnapshot(ddl, index, java.util.List.of("a", "b")))
                     .isInstanceOf(IllegalArgumentException.class);
         }
-        assertThat(OfficialIndexPublicationExecutor.specification(inverted))
-                .isEqualTo(new SourceOfficialIndexIntent.Utf8Bm25());
-        assertThat(OfficialIndexPublicationExecutor.specification(vector))
-                .isEqualTo(new SourceOfficialIndexIntent.IvfFlatL2(4));
+        var text = new SourceOfficialIndexIntent.Utf8Bm25();
+        var embedding = new SourceOfficialIndexIntent.IvfFlatL2(384);
+        OfficialIndexPublicationExecutor.requireIndexType(inverted, text);
+        OfficialIndexPublicationExecutor.requireIndexType(vector, embedding);
+        assertThatThrownBy(() -> OfficialIndexPublicationExecutor.requireIndexType(inverted, embedding))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OfficialIndexPublicationExecutor.requireIndexType(vector, text))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> IndexDdlExecutor.formatSnapshot(valid,
                 org.pangrova.indexing.api.enums.IndexType.BITMAP, fields)).isInstanceOf(IllegalArgumentException.class);
         for (var bad : java.util.List.of(Map.of("storage", "format"),

@@ -361,8 +361,10 @@ same fixed-size layout. Subsequent INSERTs append to the exact accepted
 manifest. OVERWRITE on these tables is unsupported.
 
 The INVERTED profile uses a VARCHAR field and Lance 15 simple English
-BM25. The VECTOR profile requires four FLOAT components and uses IVF_FLAT
-with L2 distance. The limits are 8 MiB of source reads, 16 MiB of index
+BM25. VECTOR uses IVF_FLAT with L2 distance. The declared FLOAT width,
+query length and signed Worker profile must agree. Each width from 1 to
+4096 requires its own release evidence. The four-component example grants
+no other width. The limits are 8 MiB of source reads, 16 MiB of index
 writes, 16 members, 4 MiB of metadata and 28 MiB for independent observation.
 Publication requires the same privileges and exact snapshot checks as the
 B-tree example. These grants cover publication only.

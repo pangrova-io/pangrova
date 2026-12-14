@@ -27,7 +27,6 @@ import java.util.Optional;
 /** One explicit ranked source. Only a plain projection is sent to the protected source compiler. */
 record OfficialRankedSql(QualifiedTableName table, List<String> columns, String field,
         SourceOfficialIndexIntent.Specification specification, LanceOfficialIndexQuery search) {
-    private static final int VECTOR_DIMENSIONS = 4;
 
     static Optional<OfficialRankedSql> match(Query query) {
         var items = query.selectItems();
@@ -57,11 +56,10 @@ record OfficialRankedSql(QualifiedTableName table, List<String> columns, String 
         var search = LanceOfficialIndexQuery.newBuilder();
         SourceOfficialIndexIntent.Specification spec;
         if (vector) {
-            if (!(argument instanceof ArrayConstructor array)
-                    || array.elements().size() != VECTOR_DIMENSIONS) throw invalid();
+            if (!(argument instanceof ArrayConstructor array)) throw invalid();
+            spec = new SourceOfficialIndexIntent.IvfFlatL2(array.elements().size());
             var values = array.elements().stream().map(OfficialRankedSql::component).toList();
             search.setVector(LanceOfficialVectorL2Query.newBuilder().addAllValues(values).setK(limit));
-            spec = new SourceOfficialIndexIntent.IvfFlatL2(VECTOR_DIMENSIONS);
         } else {
             if (!(argument instanceof Literal literal) || !(literal.value() instanceof LiteralValue.StringValue text)
                     || text.value().isBlank()) throw invalid();

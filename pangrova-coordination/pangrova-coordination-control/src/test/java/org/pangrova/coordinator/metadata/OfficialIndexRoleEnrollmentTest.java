@@ -17,6 +17,23 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 final class OfficialIndexRoleEnrollmentTest {
 
     @Test
+    void eachAcceptedVectorWidthIsAnIndependentGrant() {
+        var prefix = "LANCE15:S3:STABLE_ID:IVF_FLAT_L2:F32:";
+        var digest = Sha256Digests.sha256Hex(new byte[] {2});
+        var role = LanceIndexQualificationRole.SELECTED_READ;
+        var accepted = LanceOfficialIndexQualification.fromCanonicalCohorts(role, Set.of(prefix + "384"),
+                digest, digest);
+        assertTrue(accepted.supports(WorkerNativeDatasetControl.officialIndexSpec(
+                new SourceOfficialIndexIntent.IvfFlatL2(384))));
+        assertFalse(accepted.supports(WorkerNativeDatasetControl.officialIndexSpec(
+                new SourceOfficialIndexIntent.IvfFlatL2(4))));
+        for (var value : List.of("0", "04", "4097", "4:worker", "4.0", "+4", "*", "4 ", "")) {
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () ->
+                    LanceOfficialIndexQualification.fromCanonicalCohorts(role, Set.of(prefix + value), digest, digest));
+        }
+    }
+
+    @Test
     void independentRolesUseTheOriginalActiveWorkerAndExactProfile() {
         var buildWorker = TestWorkerInfoBuilder.active("build", "localhost", 8101, 8201);
         var observeWorker = TestWorkerInfoBuilder.active("observe", "localhost", 8102, 8202);

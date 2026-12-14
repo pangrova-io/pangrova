@@ -20,13 +20,9 @@ import java.util.Set;
 @Internal
 public record LanceOfficialIndexQualification(LanceIndexQualificationRole role, Set<LanceOfficialIndexSpec> profiles,
         String acceptanceEvidenceSha256, String nativeInventorySha256) {
-    private static final int FIXTURE_VECTOR_DIMENSIONS = 4;
     private static final int MAX_PROFILES = 2;
-    private static final String VECTOR_COHORT = "LANCE15:S3:STABLE_ID:IVF_FLAT_L2:F32:4";
+    private static final String VECTOR_PREFIX = "LANCE15:S3:STABLE_ID:IVF_FLAT_L2:F32:";
     private static final String TEXT_COHORT = "LANCE15:S3:STABLE_ID:UTF8_BM25:SIMPLE_ENGLISH_15";
-    private static final LanceOfficialIndexSpec VECTOR = LanceOfficialIndexSpec.newBuilder()
-            .setRowDomain(LanceOfficialIndexRowDomain.LANCE_OFFICIAL_INDEX_ROW_DOMAIN_STABLE_ID)
-            .setVector(LanceIvfFlatL2Spec.newBuilder().setDimensions(FIXTURE_VECTOR_DIMENSIONS)).build();
     private static final LanceOfficialIndexSpec TEXT = LanceOfficialIndexSpec.newBuilder()
             .setRowDomain(LanceOfficialIndexRowDomain.LANCE_OFFICIAL_INDEX_ROW_DOMAIN_STABLE_ID)
             .setText(LanceUtf8Bm25Spec.newBuilder().setTokenizerProfile(
@@ -35,28 +31,37 @@ public record LanceOfficialIndexQualification(LanceIndexQualificationRole role, 
     public LanceOfficialIndexQualification {
         Objects.requireNonNull(role);
         profiles = Set.copyOf(profiles);
+        profiles.forEach(LanceOfficialIndexProposal::requireSpec);
         if (profiles.isEmpty() || profiles.size() > MAX_PROFILES
-                || profiles.stream().anyMatch(profile -> !VECTOR.equals(profile) && !TEXT.equals(profile))
                 || !Sha256Digests.isSha256Hex(acceptanceEvidenceSha256)
                 || !Sha256Digests.isSha256Hex(nativeInventorySha256)) {
             throw new IllegalArgumentException("Expected an independently accepted exact official index profile");
         }
     }
 
-    /** Converts only the existing exact S3 qualification fixtures, not a general SDK dimension range. */
+    /** A signed cohort admits one exact width or tokenizer. It never grants a range of vector sizes. */
     public static LanceOfficialIndexQualification fromCanonicalCohorts(
             LanceIndexQualificationRole role, Set<String> cohorts,
             String acceptanceEvidenceSha256, String nativeInventorySha256) {
         var profiles = new HashSet<LanceOfficialIndexSpec>();
         for (String cohort : Set.copyOf(cohorts)) {
-            var profile = switch (cohort) {
-                case VECTOR_COHORT -> VECTOR;
-                case TEXT_COHORT -> TEXT;
-                default -> throw new IllegalArgumentException("Unknown original official index cohort");
-            };
+            var profile = TEXT_COHORT.equals(cohort) ? TEXT : vectorProfile(cohort);
             profiles.add(profile);
         }
         return new LanceOfficialIndexQualification(role, profiles, acceptanceEvidenceSha256, nativeInventorySha256);
+    }
+
+    private static LanceOfficialIndexSpec vectorProfile(String cohort) {
+        if (!cohort.startsWith(VECTOR_PREFIX)) {
+            throw new IllegalArgumentException("Unknown original official index cohort");
+        }
+        var dimensions = cohort.substring(VECTOR_PREFIX.length());
+        if (!dimensions.matches("[1-9][0-9]{0,3}")) {
+            throw new IllegalArgumentException("Expected an exact canonical FLOAT vector width");
+        }
+        return LanceOfficialIndexSpec.newBuilder()
+                .setRowDomain(LanceOfficialIndexRowDomain.LANCE_OFFICIAL_INDEX_ROW_DOMAIN_STABLE_ID)
+                .setVector(LanceIvfFlatL2Spec.newBuilder().setDimensions(Integer.parseInt(dimensions))).build();
     }
 
     /** Each approved release role is independent. */

@@ -152,6 +152,11 @@ same set of profiles for each role. Append the respective Worker ID as shown.
 - `LANCE15:S3:STABLE_ID:UTF8_BM25:SIMPLE_ENGLISH_15:<worker.id>`
 - `LANCE15:S3:STABLE_ID:IVF_FLAT_L2:F32:4:<worker.id>`
 
+The final number before the Worker ID is the exact FLOAT vector width.
+Use canonical decimal digits from 1 to 4096, without leading zeros.
+Enroll only widths independently verified on that release. The example
+above authorizes four components.
+
 The roles require matching Native inventories. A Worker restart requires
 fresh enrollment before a new publication. To authorize
 [ranked reads](../getting-started/connectors/lance.md#reading-a-ranked-index),

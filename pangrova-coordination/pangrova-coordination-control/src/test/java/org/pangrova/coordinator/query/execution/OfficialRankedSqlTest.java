@@ -23,6 +23,9 @@ class OfficialRankedSqlTest {
                 + SOURCE + " ORDER BY _distance ASC LIMIT 1");
         assertThat(vector.intent(9).getQuery().getVector().getValuesList()).containsExactly(0f, 1f, -2.5f, 4f);
         assertThat(vector.intent(9).getSpec().getVector().getDimensions()).isEqualTo(4);
+        var another = ranked("SELECT embedding, lance_ivf_flat_l2(embedding, ARRAY[1, 2, 3]) AS _distance"
+                + SOURCE + " ORDER BY _distance LIMIT 1");
+        assertThat(another.intent(9).getSpec().getVector().getDimensions()).isEqualTo(3);
         assertThat(OfficialRankedSql.match(parse("SELECT id, body" + SOURCE))).isEmpty();
     }
 
@@ -33,7 +36,7 @@ class OfficialRankedSqlTest {
                 SEARCH + SOURCE + ORDER.replace("3", "4097"), SEARCH + SOURCE + ORDER.replace("3", "0"),
                 SEARCH + SOURCE + " AS d" + ORDER, SEARCH.replace("id, body,", "id,") + SOURCE + ORDER,
                 SEARCH.replace("id,", "body,") + SOURCE + ORDER, SEARCH.replace("'rarebird'", "id") + SOURCE + ORDER,
-                "SELECT id, embedding, lance_ivf_flat_l2(embedding, ARRAY[1]) AS _distance"
+                "SELECT id, embedding, lance_ivf_flat_l2(embedding, ARRAY[1, id]) AS _distance"
                         + SOURCE + " ORDER BY _distance LIMIT 1")) {
             var query = parse(sql);
             assertThatThrownBy(() -> OfficialRankedSql.match(query)).as(sql)

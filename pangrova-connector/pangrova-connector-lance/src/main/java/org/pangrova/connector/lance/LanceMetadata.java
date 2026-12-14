@@ -635,32 +635,30 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     }
 
     @Override
-    public int officialIndexFieldId(ConnectorSession session, ConnectorTableHandle table, long version, String field,
-            SourceOfficialIndexIntent.Specification specification) {
+    public OfficialIndexPublicationMetadata.Field officialIndexField(ConnectorSession session,
+            ConnectorTableHandle table, long version, String field) {
         var selected = requireTable(session, table);
         LanceSchemaEvolutionPlan.requireUserColumnName(field);
         if (!selected.requiresStableRowIdentity() || selected.version() != version || selected.rowCount() <= 0) {
             throw new IllegalArgumentException("Official index requires the current nonempty S3 snapshot");
         }
-        requireIndexField(selected, field, specification);
-        return indexFieldId(session, selected, field);
+        var specification = indexSpecification(selected, field);
+        return new OfficialIndexPublicationMetadata.Field(indexFieldId(session, selected, field), specification);
     }
 
-    private static void requireIndexField(LanceTableHandle table, String name,
-            SourceOfficialIndexIntent.Specification specification) {
+    private static SourceOfficialIndexIntent.Specification indexSpecification(LanceTableHandle table, String name) {
         var column = table.columns().stream().filter(value -> value.name().equals(name)).findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("Missing declared official index field"));
-        if (specification instanceof SourceOfficialIndexIntent.Utf8Bm25
-                && column.type() == org.pangrova.types.enums.PangrovaType.VARCHAR) {
-            return;
+        if (column.type() == org.pangrova.types.enums.PangrovaType.VARCHAR) {
+            return new SourceOfficialIndexIntent.Utf8Bm25();
         }
-        if (specification instanceof SourceOfficialIndexIntent.IvfFlatL2 vector
-                && column.type() == org.pangrova.types.enums.PangrovaType.VECTOR
-                && column.signature().equals(new org.pangrova.types.VectorType(vector.dimensions(),
-                        org.pangrova.types.enums.VectorElementType.FLOAT).getTypeSignature())) {
-            return;
+        if (column.type() == org.pangrova.types.enums.PangrovaType.VECTOR
+                && column.metadata().parameterizedType() instanceof org.pangrova.types.VectorType vector
+                && vector.elementType() == org.pangrova.types.enums.VectorElementType.FLOAT
+                && vector.getTypeSignature().equals(column.signature())) {
+            return new SourceOfficialIndexIntent.IvfFlatL2(vector.dimension());
         }
-        throw new IllegalArgumentException("Official index specification differs from its declared field");
+        throw new IllegalArgumentException("Official index requires a declared VARCHAR or FLOAT vector field");
     }
 
     private int indexFieldId(ConnectorSession session, LanceTableHandle selected, String field) {
@@ -714,7 +712,9 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         try (var ignored = owner.enterOperation()) {
             var accepted = store.get().loadSnapshot(selected);
             var original = accepted.table();
-            requireIndexField(original, field, specification);
+            if (!indexSpecification(original, field).equals(specification)) {
+                throw new IllegalArgumentException("Official index specification differs from its declared field");
+            }
             var next = new LanceTableHandle(original.catalog(), original.tenantId(), original.table(),
                     original.tableId(), original.datasetUri(), original.columns(), original.properties(),
                     original.schemaFence(), Math.addExact(original.version(), 1),

@@ -346,12 +346,15 @@ final class QueryPipelineExecutor {
                             descriptor.incarnationId(), descriptor.revision()))) {
                 throw new IllegalStateException("Ranked query owner or catalog differs from the original source");
             }
-            int fieldId = publication.officialIndexFieldId(connector, selected.handle(), accepted.version(),
-                    request.field(), request.specification());
+            var field = publication.officialIndexField(connector, selected.handle(),
+                    accepted.version(), request.field());
+            if (!field.specification().equals(request.specification())) {
+                throw new IllegalArgumentException("Ranked search differs from the declared field profile");
+            }
             if (owner.isClosed() || !deployments.equals(selectedDeployments(session, sources, Map.of()))) {
                 throw new IllegalStateException("Ranked source deployment changed while resolving its original field");
             }
-            return rankedStage(session, original, accepted, request.intent(fieldId));
+            return rankedStage(session, original, accepted, request.intent(field.id()));
         }
     }
 

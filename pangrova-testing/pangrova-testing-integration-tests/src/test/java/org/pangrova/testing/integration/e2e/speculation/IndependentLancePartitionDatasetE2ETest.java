@@ -190,16 +190,24 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     @Test
     void formatFullTextPublishesOriginalIndex(@org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle)
             throws Exception {
-        publishSearch(oracle, false);
+        publishSearch(oracle, 0);
     }
 
     @Test
     void formatVectorPublishesOriginalIndex(@org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle)
             throws Exception {
-        publishSearch(oracle, true);
+        publishSearch(oracle, 4);
     }
 
-    private static void publishSearch(java.nio.file.Path oracle, boolean vector) throws Exception {
+    @Test
+    void formatEmbeddingWidthIsDerivedFromItsDeclaredField(@org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle)
+            throws Exception {
+        publishSearch(oracle, 384);
+    }
+
+    private static void publishSearch(java.nio.file.Path oracle, int dimensions) throws Exception {
+        boolean vector = dimensions > 0;
+        String tail = vector ? ", 0.0".repeat(dimensions - 1) : "";
         var target = new AtomicReference<URI>();
         var peerTarget = new AtomicReference<URI>();
         var observe = new java.util.concurrent.atomic.AtomicBoolean();
@@ -225,42 +233,57 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.enrollOrdinaryWorkers();
                 createLanceCatalog(processes, endpoint);
                 String field = vector ? "embedding" : "body";
-                String column = vector ? "embedding VECTOR(4)" : "body VARCHAR";
+                String column = vector ? "embedding VECTOR(" + dimensions + ")" : "body VARCHAR";
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, " + column + ")", FLIGHT);
                 var values = new java.util.StringJoiner(",");
                 for (int id = 1; id <= 16; id++) {
-                    String value = vector ? "CAST(ARRAY[" + id + ".0, 0.0, 0.0, 0.0] AS ARRAY(FLOAT))"
+                    String value = vector ? "CAST(ARRAY[" + id + ".0" + tail + "] AS ARRAY(FLOAT))"
                             : id == 2 ? "'rarebird'" : "'common'";
                     values.add("(" + id + ", " + value + ")");
                 }
                 processes.command("INSERT INTO " + SOURCE + " VALUES " + values, FLIGHT);
                 var db = processes.metadataDataSource();
                 long before = acceptedVersion(db);
-                var original = PublishedLanceSchemaOracle.verifySearch(db, CATALOG, before, s3, oracle, vector, false);
-                processes.restartWithSearchIndexPair(original, vector);
+                var original = PublishedLanceSchemaOracle.verifySearch(db, CATALOG, before, s3, oracle,
+                        dimensions, false);
+                processes.restartWithSearchIndexPair(original, dimensions);
                 String type = vector ? "VECTOR" : "INVERTED";
                 String ddl = "CREATE INDEX by_field ON " + SOURCE + " (" + field + ") USING " + type
                         + " WITH ('storage'='format','snapshot'='" + before + "')";
                 assertThat(processes.query(ddl, FLIGHT).output()).contains("by_field", "PUBLISHED");
                 assertThat(acceptedVersion(db)).isEqualTo(before + 1);
-                PublishedLanceSchemaOracle.verifySearch(db, CATALOG, before + 1, s3, oracle, vector, true);
+                PublishedLanceSchemaOracle.verifySearch(db, CATALOG, before + 1, s3, oracle, dimensions, true);
                 var report = oracle.resolve("search-" + (before + 1) + ".log");
                 var scores = java.nio.file.Files.readAllLines(report).stream()
                         .filter(line -> line.startsWith("score=")).toList();
                 assertThat(scores).hasSize(1);
                 float expected = Float.parseFloat(scores.get(0).substring("score=".length()));
                 observe.set(true);
-                processes.restartWithSearchReader(report, vector);
+                processes.restartWithSearchReader(report, dimensions);
                 String search = vector
-                        ? "SELECT id, embedding, lance_ivf_flat_l2(embedding, ARRAY[2, 0, 0, 0]) AS _distance FROM "
-                                + SOURCE + " ORDER BY _distance ASC LIMIT 1"
+                        ? "SELECT id, embedding, lance_ivf_flat_l2(embedding, ARRAY[2" + tail
+                                + "]) AS _distance FROM " + SOURCE + " ORDER BY _distance ASC LIMIT 1"
                         : "SELECT id, body, lance_bm25(body, 'rarebird') AS _score FROM "
                                 + SOURCE + " ORDER BY _score DESC LIMIT 1";
                 try (var jdbc = processes.openJdbc(); var sql = jdbc.createStatement();
                         var rows = sql.executeQuery(search)) {
                     assertThat(rows.next()).isTrue();
                     assertThat(rows.getLong(1)).isEqualTo(2);
-                    if (!vector) assertThat(rows.getString(2)).isEqualTo("rarebird");
+                    if (vector) {
+                        var coordinates = rows.getArray(2);
+                        try {
+                            assertThat(coordinates.getBaseType()).isEqualTo(java.sql.Types.REAL);
+                            var valuesRead = coordinates.getArray();
+                            assertThat(java.lang.reflect.Array.getLength(valuesRead)).isEqualTo(dimensions);
+                            for (int i = 0; i < dimensions; i++) {
+                                assertThat(java.lang.reflect.Array.get(valuesRead, i)).isEqualTo(i == 0 ? 2f : 0f);
+                            }
+                        } finally {
+                            coordinates.free();
+                        }
+                    } else {
+                        assertThat(rows.getString(2)).isEqualTo("rarebird");
+                    }
                     assertThat(rows.getFloat(3)).isCloseTo(expected, org.assertj.core.data.Offset.offset(0.00001f));
                     assertThat(rows.wasNull()).isFalse();
                     assertThat(rows.next()).isFalse();

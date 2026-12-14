@@ -8,8 +8,15 @@ import org.pangrova.connector.api.session.ConnectorSession;
 @Internal
 public interface OfficialIndexPublicationMetadata {
     /** Resolve a declared field through the exact snapshot's original manifest. */
-    int officialIndexFieldId(ConnectorSession session, ConnectorTableHandle table, long version, String field,
-            SourceOfficialIndexIntent.Specification specification);
+    Field officialIndexField(ConnectorSession session, ConnectorTableHandle table, long version, String field);
+
+    /** Stable identity and typed search profile derived from the same physical declaration. */
+    record Field(int id, SourceOfficialIndexIntent.Specification specification) {
+        public Field {
+            if (id < 0) throw new IllegalArgumentException("Expected an original index field ID");
+            java.util.Objects.requireNonNull(specification, "specification");
+        }
+    }
 
     /**
      * Publishes one typed index against the exact accepted table and stable field.

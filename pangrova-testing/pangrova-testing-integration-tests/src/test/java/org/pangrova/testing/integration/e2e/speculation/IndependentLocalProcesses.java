@@ -420,9 +420,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE);
     }
 
-    void restartWithSearchIndexPair(Path sourceManifest, boolean vector) throws Exception {
-        restartWithIndexPair(sourceManifest, vector ? "LANCE15:S3:STABLE_ID:IVF_FLAT_L2:F32:4:"
-                        : "LANCE15:S3:STABLE_ID:UTF8_BM25:SIMPLE_ENGLISH_15:",
+    private static String searchProfile(int dimensions) {
+        return dimensions > 0 ? "LANCE15:S3:STABLE_ID:IVF_FLAT_L2:F32:" + dimensions + ":"
+                : "LANCE15:S3:STABLE_ID:UTF8_BM25:SIMPLE_ENGLISH_15:";
+    }
+
+    void restartWithSearchIndexPair(Path sourceManifest, int dimensions) throws Exception {
+        restartWithIndexPair(sourceManifest, searchProfile(dimensions),
                 TrustedReleaseRole.OFFICIAL_INDEX_BUILD, TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE);
     }
 
@@ -453,11 +457,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         restartIndexWorkers(args);
     }
 
-    void restartWithSearchReader(Path report, boolean vector) throws Exception {
+    void restartWithSearchReader(Path report, int dimensions) throws Exception {
         String reader = workerId(1);
         var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(reader).request().capabilityInventory());
-        String prefix = vector ? "LANCE15:S3:STABLE_ID:IVF_FLAT_L2:F32:4:"
-                : "LANCE15:S3:STABLE_ID:UTF8_BM25:SIMPLE_ENGLISH_15:";
+        String prefix = searchProfile(dimensions);
         var args = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts,
                 System.getProperty("pangrova.e2e.dataset.test-source"), prefix + reader,
                 Map.of(TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ, report), inventory.toByteArray());

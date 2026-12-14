@@ -131,8 +131,10 @@ public final class OfficialIndexPublicationExecutor {
             if (!(catalog.metadata() instanceof OfficialIndexPublicationMetadata publication)) {
                 throw new UnsupportedOperationException("Catalog cannot publish this format index");
             }
-            var spec = specification(type);
-            int fieldId = publication.officialIndexFieldId(connector, selected, snapshot, field, spec);
+            var resolved = publication.officialIndexField(connector, selected, snapshot, field);
+            var spec = resolved.specification();
+            requireIndexType(type, spec);
+            int fieldId = resolved.id();
             var target = new ExactTarget(table, deployment, identity, snapshot, fieldId, field, index);
             var accepted = publication.publishQualifiedOfficialIndex(connector, selected, fieldId, field, index,
                     spec, SQL_SEARCH_BUDGET, scope);
@@ -140,15 +142,13 @@ public final class OfficialIndexPublicationExecutor {
         }
     }
 
-    static SourceOfficialIndexIntent.Specification specification(IndexType type) {
-        return switch (type) {
-            case INVERTED -> new SourceOfficialIndexIntent.Utf8Bm25();
-            case VECTOR -> new SourceOfficialIndexIntent.IvfFlatL2(VECTOR_DIMENSIONS);
-            default -> throw new UnsupportedOperationException("Unsupported official search index");
-        };
+    static void requireIndexType(IndexType type, SourceOfficialIndexIntent.Specification specification) {
+        if (!(type == IndexType.INVERTED && specification instanceof SourceOfficialIndexIntent.Utf8Bm25)
+                && !(type == IndexType.VECTOR && specification instanceof SourceOfficialIndexIntent.IvfFlatL2)) {
+            throw new IllegalArgumentException("Requested index differs from the declared search field");
+        }
     }
 
-    private static final int VECTOR_DIMENSIONS = 4;
     private static final long MIB = 1024L * 1024;
     private static final SourceOfficialIndexIntent.Budget SQL_SEARCH_BUDGET =
             new SourceOfficialIndexIntent.Budget(8 * MIB, 16 * MIB, 16, 4 * MIB, 28 * MIB);
