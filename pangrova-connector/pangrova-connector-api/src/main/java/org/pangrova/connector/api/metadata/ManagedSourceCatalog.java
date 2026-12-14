@@ -16,6 +16,11 @@ public interface ManagedSourceCatalog {
 
     SourceCatalogDeployment deployment();
 
+    /** Independent original equality-read placement is disabled unless installed by the catalog owner. */
+    default boolean supportsRetainedIcebergEquality(RetainedIcebergSnapshot snapshot) {
+        return false;
+    }
+
     /**
      * Resolves the active managed table and original JDBC metadata pointer, optionally selecting an
      * earlier committed snapshot of that same physical table. Empty denotes a table without an

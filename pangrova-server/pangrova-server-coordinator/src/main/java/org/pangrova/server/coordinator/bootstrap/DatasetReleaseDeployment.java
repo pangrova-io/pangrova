@@ -38,6 +38,7 @@ final class DatasetReleaseDeployment {
                 Optional.ofNullable(roles.get(TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ)),
                 VerifiedDatasetDeployment.searchPublication(roles),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ)),
-                Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY)));
+                Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY)),
+                Optional.ofNullable(roles.get(TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ)));
     }
 }

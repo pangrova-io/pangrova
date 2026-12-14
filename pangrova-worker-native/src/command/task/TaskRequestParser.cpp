@@ -542,55 +542,6 @@ std::string mergeEngineToString(proto::PaimonMergeEngine engine) {
   }
 }
 
-split::IcebergEqualityDependencyConfig parseIcebergEqualityDependency(
-    const proto::DeleteFileDetail& file, const proto::DataSplit& source) {
-  const auto& evidence = file.equality_dependency();
-  const auto& original = evidence.original_revision();
-  const auto& base = source.exact_source_revision();
-  const auto& iceberg = source.file_detail().iceberg();
-  if (file.delete_type() != proto::DELETE_FILE_TYPE_EQUALITY ||
-      !file.GetReflection()->GetUnknownFields(file).empty() ||
-      !evidence.GetReflection()->GetUnknownFields(evidence).empty() ||
-      !source.has_iceberg_exact_table_root() || !source.has_exact_source_revision() ||
-      !resource::validExactObjectRevisionEnvelope(base) ||
-      !evidence.has_original_revision() || !resource::validExactObjectRevisionEnvelope(original) ||
-      original.provider() != base.provider() || original.scope_sha256() != base.scope_sha256() ||
-      evidence.content_sha256().size() != 32 || file.file_size() <= 0 ||
-      original.size_bytes() != static_cast<uint64_t>(file.file_size()) ||
-      file.record_count() < 0 || !file.deletion_vector_location().empty() ||
-      iceberg.data_sequence_number() < 0 || file.data_sequence_number() <= iceberg.data_sequence_number() ||
-      evidence.fields_size() == 0 || evidence.fields_size() != file.equality_field_ids_size() ||
-      evidence.fields_size() != file.equality_fields_size()) {
-    throw std::invalid_argument("Invalid retained Iceberg equality dependency descriptor");
-  }
-  const auto [bucket, key] = resource::requireExactObjectLocation(original.provider(), file.opaque_location(), false);
-  const auto [baseBucket, baseKey] = resource::requireExactObjectLocation(base.provider(), source.opaque_location(), false);
-  const auto [rootBucket, rootKey] = resource::requireExactObjectLocation(
-      base.provider(), source.iceberg_exact_table_root(), true);
-  const auto prefix = std::string(rootKey) + "/";
-  if (bucket != rootBucket || baseBucket != rootBucket || rootKey.empty() ||
-      key != original.object_key() || baseKey != base.object_key() || key == baseKey ||
-      !key.starts_with(prefix) || !baseKey.starts_with(prefix)) {
-    throw std::invalid_argument("Retained Iceberg equality dependency differs from its original table root");
-  }
-  split::IcebergEqualityDependencyConfig result{original.SerializeAsString(), evidence.content_sha256(), {}};
-  result.columns.reserve(evidence.fields_size());
-  std::unordered_set<std::string_view> dataColumns;
-  std::unordered_set<std::string_view> deleteColumns;
-  for (int i = 0; i < evidence.fields_size(); ++i) {
-    const auto& field = evidence.fields(i);
-    if (!field.GetReflection()->GetUnknownFields(field).empty() ||
-        field.field_id() != file.equality_field_ids(i) || field.data_column() != file.equality_fields(i) ||
-        !resource::boundedExactObjectField(field.data_column(), 1024) ||
-        !resource::boundedExactObjectField(field.delete_column(), 1024) ||
-        !dataColumns.insert(field.data_column()).second || !deleteColumns.insert(field.delete_column()).second) {
-      throw std::invalid_argument("Retained Iceberg equality dependency differs from its ordered physical keys");
-    }
-    result.columns.push_back({field.field_id(), field.data_column(), field.delete_column()});
-  }
-  return result;
-}
-
 IcebergConfig parseIceberg(const proto::DataSplit& source, const SplitConfig& split) {
   const auto& detail = source.file_detail().iceberg();
   IcebergConfig config;
@@ -634,7 +585,7 @@ IcebergConfig parseIceberg(const proto::DataSplit& source, const SplitConfig& sp
       if (!retainedLocations.insert(file.opaque_location()).second) {
         throw std::invalid_argument("Duplicate retained Iceberg equality dependency");
       }
-      parsed.retained_equality = parseIcebergEqualityDependency(file, source);
+      parsed.retained_equality = split::requireIcebergEqualityDependencyShape(source, file);
     }
     config.delete_files.push_back(std::move(parsed));
   }
@@ -870,8 +821,73 @@ bool qualifiedPaimonOssLogicalRead(const proto::TaskRequest& request, std::strin
   return true;
 }
 
+bool isIcebergEqualityCandidate(const proto::DataSplit& split) {
+  const auto& deletes = split.file_detail().iceberg().delete_files();
+  return split.has_iceberg_exact_table_root() && std::any_of(deletes.begin(), deletes.end(),
+      [](const auto& file) { return file.has_equality_dependency(); });
+}
+
+const proto::ObjectStoreExecutionBinding* qualifiedIcebergEqualityRead(
+    const proto::TaskRequest& request, std::string_view originalAdmissionDigest, size_t& dependentSplits) {
+  const auto& splits = request.splits();
+  const auto candidate = std::find_if(splits.begin(), splits.end(), isIcebergEqualityCandidate);
+  if (candidate == splits.end() ||
+      std::none_of(request.worker_local_storage_bindings().begin(), request.worker_local_storage_bindings().end(),
+          [](const auto& binding) { return binding.has_qualified_iceberg_equality_read(); })) {
+    return nullptr;
+  }
+  const auto& grant = request.resource_grant();
+  if (originalAdmissionDigest.size() != 32 || request.task_kind() != proto::TASK_KIND_READ ||
+      request.has_worker_local_copy_input() || request.has_cdc_ingest() ||
+      request.has_compaction_stage() || request.execution_options().has_write() ||
+      request.operator_bindings_size() != 0 || grant.native_memory_bytes() <= 0 ||
+      grant.object_store_read_bytes() <= 0) {
+    throw std::invalid_argument("Exact Iceberg equality requires its original READ with its existing resource grant");
+  }
+  const auto& local = pangrova::resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+      candidate->catalog(), request.security().tenant_id(), candidate->iceberg_exact_table_root());
+  const auto& marker = local.qualified_iceberg_equality_read();
+  const auto nativeBytes = static_cast<uint64_t>(grant.native_memory_bytes());
+  if (!local.has_qualified_iceberg_equality_read() || local.has_s3() == local.has_oss() ||
+      local.has_ordinary_oss_write_policy() || local.has_qualified_lance_oss_blob_read() ||
+      local.has_qualified_lance_oss_blob_write() || local.has_qualified_lance_scalar_read() ||
+      local.has_qualified_lance_official_index_read() || local.has_qualified_lance_realtime_history_read() ||
+      local.has_qualified_lance_oss_selected_read() || local.has_qualified_paimon_oss_logical_read() ||
+      marker.maximum_decoded_keys() == 0 || marker.maximum_encoded_key_bytes() == 0 ||
+      marker.maximum_encoded_key_bytes() >= nativeBytes ||
+      marker.maximum_decoded_keys() > (nativeBytes - marker.maximum_encoded_key_bytes()) / 64) {
+    throw std::invalid_argument("Exact Iceberg equality read lacks its independent bounded Worker role");
+  }
+  dependentSplits = static_cast<size_t>(std::count_if(splits.begin(), splits.end(), isIcebergEqualityCandidate));
+  if (marker.maximum_decoded_keys() < dependentSplits || marker.maximum_encoded_key_bytes() < dependentSplits) {
+    throw std::invalid_argument("Iceberg equality original task lacks per-member decoder budget");
+  }
+  auto remaining = static_cast<uint64_t>(grant.object_store_read_bytes());
+  const auto charge = [&](uint64_t bytes) {
+    if (bytes == 0 || bytes > remaining) {
+      throw std::invalid_argument("Exact Iceberg source objects exceed the original I/O grant");
+    }
+    remaining -= bytes;
+  };
+  for (const auto& split : splits) {
+    if (!split.has_iceberg_exact_table_root() ||
+        split.iceberg_exact_table_root() != candidate->iceberg_exact_table_root() ||
+        split.catalog().SerializeAsString() != candidate->catalog().SerializeAsString() ||
+        split.source_id() != candidate->source_id() || split.source_snapshot() != candidate->source_snapshot() ||
+        split.exact_source_revision().provider() != candidate->exact_source_revision().provider() ||
+        split.exact_source_revision().scope_sha256() != candidate->exact_source_revision().scope_sha256()) {
+      throw std::invalid_argument("Iceberg equality task differs from its original retained read scope");
+    }
+    charge(split.exact_source_revision().size_bytes());
+    for (const auto& file : split.file_detail().iceberg().delete_files()) {
+      charge(file.equality_dependency().original_revision().size_bytes());
+    }
+  }
+  return &local;
+}
+
 SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request,
-    std::string_view originalAdmissionDigest, bool paimonOssLogicalRead) {
+    std::string_view originalAdmissionDigest, bool paimonOssLogicalRead, bool icebergEqualityRead) {
   // Fixed-PK MOR and MOW are logical READs, not retained physical export/compute qualification.
   if ((pangrova::split::hasPaimonExactMembers(split) || pangrova::split::hasPaimonExactDeletionVector(split)
           || pangrova::split::requiresPaimonExactMorReader(split)
@@ -885,7 +901,7 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
       ((request.task_kind() != proto::TASK_KIND_READ && !retainedExportStage(request)) ||
        !(split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) ||
        (split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 &&
-           !(paimonOssLogicalRead && isPaimonOssLogicalRead(split))))) {
+           !(paimonOssLogicalRead && isPaimonOssLogicalRead(split)) && !icebergEqualityRead))) {
     throw std::runtime_error("Exact source-file revision requires a qualified version-aware Native reader");
   }
   if (split.split_id().empty() || split.connector_id().empty() ||
@@ -2512,6 +2528,9 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
 
   requireRetainedExportReadBudget(request);
   const bool paimonOssLogicalRead = qualifiedPaimonOssLogicalRead(request, originalAdmissionDigest);
+  size_t icebergDependentSplits = 0;
+  const auto* icebergEqualityStorage = qualifiedIcebergEqualityRead(
+      request, originalAdmissionDigest, icebergDependentSplits);
   config.splits.reserve(request.splits_size());
   std::unordered_set<std::string> split_ids;
   std::unordered_set<std::string> manifest_partitions;
@@ -2531,9 +2550,14 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       }
       acceptedPaimonMetadataBytes += bytes;
     }
-    auto parsed = parseSplit(split, request, originalAdmissionDigest, paimonOssLogicalRead);
+    auto parsed = parseSplit(split, request, originalAdmissionDigest, paimonOssLogicalRead,
+        icebergEqualityStorage != nullptr);
     const auto& detail = split.file_detail();
-    if (pangrova::split::requiresPaimonExactMorReader(split)) {
+    if (icebergEqualityStorage && isIcebergEqualityCandidate(split)) {
+      parsed.exact_iceberg_equality = pangrova::split::ExactIcebergEqualityReadContext::fromOriginal(
+          split, std::make_shared<const proto::ObjectStoreExecutionBinding>(*icebergEqualityStorage),
+          request.security().tenant_id(), request.deadline_epoch_ms(), originalAdmissionDigest, icebergDependentSplits);
+    } else if (pangrova::split::requiresPaimonExactMorReader(split)) {
       const auto& tenant = request.security().tenant_id();
       const auto& storage = resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
           split.catalog(), tenant, split.paimon_exact_table_root());

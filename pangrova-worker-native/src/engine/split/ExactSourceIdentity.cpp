@@ -1,5 +1,6 @@
 #include "engine/split/ExactSourceIdentity.h"
 #include "engine/split/ExactSourceReadGate.h"
+#include "engine/split/SplitConfig.h"
 
 #include <algorithm>
 #include <array>
@@ -486,6 +487,84 @@ std::string inspectPaimonExactSourceIdentity(const DataSplit& split) {
   return requireReceiptIdentity(split, receipt);
 }
 
+IcebergEqualityDependencyConfig requireIcebergEqualityDependencyShape(
+    const DataSplit& source, const DeleteFileDetail& file) {
+  const auto& evidence = file.equality_dependency();
+  const auto& original = evidence.original_revision();
+  const auto& base = source.exact_source_revision();
+  const auto& iceberg = source.file_detail().iceberg();
+  if (!source.has_file_detail() || !source.file_detail().has_iceberg() ||
+      !file.has_equality_dependency() || file.delete_type() != DELETE_FILE_TYPE_EQUALITY ||
+      !file.GetReflection()->GetUnknownFields(file).empty() ||
+      !evidence.GetReflection()->GetUnknownFields(evidence).empty() ||
+      !source.has_iceberg_exact_table_root() || !source.has_exact_source_revision() ||
+      !resource::validExactObjectRevisionEnvelope(base) ||
+      !evidence.has_original_revision() || !resource::validExactObjectRevisionEnvelope(original) ||
+      original.provider() != base.provider() || original.scope_sha256() != base.scope_sha256() ||
+      evidence.content_sha256().size() != 32 || file.file_size() <= 0 ||
+      original.size_bytes() != static_cast<uint64_t>(file.file_size()) ||
+      file.record_count() < 0 || !file.deletion_vector_location().empty() ||
+      iceberg.data_sequence_number() < 0 || file.data_sequence_number() <= iceberg.data_sequence_number() ||
+      evidence.fields_size() == 0 || evidence.fields_size() != file.equality_field_ids_size() ||
+      evidence.fields_size() != file.equality_fields_size()) {
+    throw std::invalid_argument("Invalid retained Iceberg equality dependency descriptor");
+  }
+  const auto [bucket, key] = resource::requireExactObjectLocation(original.provider(), file.opaque_location(), false);
+  const auto [baseBucket, baseKey] = resource::requireExactObjectLocation(base.provider(), source.opaque_location(), false);
+  const auto [rootBucket, rootKey] = resource::requireExactObjectLocation(
+      base.provider(), source.iceberg_exact_table_root(), true);
+  const auto prefix = std::string(rootKey) + "/";
+  if (bucket != rootBucket || baseBucket != rootBucket || rootKey.empty() ||
+      key != original.object_key() || baseKey != base.object_key() || key == baseKey ||
+      !key.starts_with(prefix) || !baseKey.starts_with(prefix)) {
+    throw std::invalid_argument("Retained Iceberg equality dependency differs from its original table root");
+  }
+  IcebergEqualityDependencyConfig result{original.SerializeAsString(), evidence.content_sha256(), {}};
+  result.columns.reserve(evidence.fields_size());
+  std::unordered_set<int32_t> fieldIds;
+  std::unordered_set<std::string_view> dataColumns;
+  std::unordered_set<std::string_view> deleteColumns;
+  for (int i = 0; i < evidence.fields_size(); ++i) {
+    const auto& field = evidence.fields(i);
+    if (!field.GetReflection()->GetUnknownFields(field).empty() ||
+        field.field_id() <= 0 || !fieldIds.insert(field.field_id()).second ||
+        field.field_id() != file.equality_field_ids(i) || field.data_column() != file.equality_fields(i) ||
+        !resource::boundedExactObjectField(field.data_column(), 1024) || javaBlank(field.data_column()) ||
+        !resource::boundedExactObjectField(field.delete_column(), 1024) || javaBlank(field.delete_column()) ||
+        !dataColumns.insert(field.data_column()).second || !deleteColumns.insert(field.delete_column()).second) {
+      throw std::invalid_argument("Retained Iceberg equality dependency differs from its ordered physical keys");
+    }
+    result.columns.push_back({field.field_id(), field.data_column(), field.delete_column()});
+  }
+  return result;
+}
+
+ExactSourceIdentity inspectIcebergEqualityCandidate(const DataSplit& original) {
+  const auto& iceberg = original.file_detail().iceberg();
+  if (!original.has_iceberg_exact_table_root() || original.has_paimon_exact_table_root() ||
+      original.has_lance_exact_table_root() || iceberg.delete_files().empty()) {
+    throw std::invalid_argument("Expected a sealed Iceberg equality candidate");
+  }
+  const auto& receipt = requireSourceReceipt(original, "iceberg", "Invalid Iceberg equality base receipt");
+  const auto exactCandidate = requireReceiptIdentity(original, receipt);
+  // Reuse the original whole-file shape rules without accepting the dependent
+  // candidate on the ordinary reader. No synthetic split leaves this function.
+  auto base = original;
+  base.mutable_file_detail()->mutable_iceberg()->clear_delete_files();
+  base.set_split_id(identity(base, receipt));
+  auto data = requireExactSourceIdentity(base);
+  std::string_view previous;
+  for (const auto& file : iceberg.delete_files()) {
+    if (!previous.empty() && previous >= file.opaque_location()) {
+      throw std::invalid_argument("Iceberg equality dependencies are not in unique canonical order");
+    }
+    (void)requireIcebergEqualityDependencyShape(original, file);
+    previous = file.opaque_location();
+  }
+  data.read_name = exactCandidate;
+  return data;
+}
+
 ExactSourceIdentity requirePaimonExactDeletionVectorIdentity(const DataSplit& split) {
   if (!split.has_paimon_exact_table_root() || !isPaimonMow(split)
       || !hasPaimonExactDeletionVector(split)) unsupportedPaimonMow();
@@ -514,6 +593,47 @@ std::shared_ptr<const ExactPaimonMorReadContext> ExactPaimonMorReadContext::from
 ExactPaimonMorReadContext::ExactPaimonMorReadContext(std::vector<ExactSourceIdentity> members,
     std::shared_ptr<const ObjectStoreExecutionBinding> storage, uint64_t deadlineEpochMs)
     : members_(std::move(members)), storage_(std::move(storage)), deadline_epoch_ms_(deadlineEpochMs) {}
+
+std::shared_ptr<const ExactIcebergEqualityReadContext> ExactIcebergEqualityReadContext::fromOriginal(
+    const DataSplit& split, std::shared_ptr<const ObjectStoreExecutionBinding> storage, const std::string& tenant,
+    uint64_t deadlineEpochMs, std::string_view originalTaskDigest, size_t dependentSplits) {
+  if (!storage || !storage->has_qualified_iceberg_equality_read() || deadlineEpochMs == 0 ||
+      originalTaskDigest.size() != 32 || dependentSplits == 0) {
+    throw std::invalid_argument("Iceberg equality read requires its original admitted Worker task");
+  }
+  const auto& marker = storage->qualified_iceberg_equality_read();
+  auto data = inspectIcebergEqualityCandidate(split);
+  if (!known(marker) || marker.task_sha256().size() != originalTaskDigest.size() ||
+      CRYPTO_memcmp(marker.task_sha256().data(), originalTaskDigest.data(), originalTaskDigest.size()) != 0 ||
+      marker.scope_sha256() != data.scope_sha256 || marker.maximum_decoded_keys() < dependentSplits ||
+      marker.maximum_encoded_key_bytes() < dependentSplits ||
+      marker.maximum_decoded_keys() > std::numeric_limits<size_t>::max() ||
+      marker.maximum_encoded_key_bytes() > std::numeric_limits<size_t>::max()) {
+    throw std::invalid_argument("Iceberg equality read differs from its original Worker-local binding");
+  }
+  (void)requireExactSourceStorageRoute(data, *storage, tenant);
+  std::vector<ExactSourceIdentity> dependencies;
+  const auto& deletes = split.file_detail().iceberg().delete_files();
+  dependencies.reserve(deletes.size());
+  for (const auto& file : deletes) {
+    const auto& revision = file.equality_dependency().original_revision();
+    ExactSourceIdentity identity{data.provider, file.opaque_location(), revision.object_key(),
+        revision.version_id(), data.scope_sha256, data.catalog,
+        data.read_name + ":equality:" + std::to_string(dependencies.size()),
+        revision.size_bytes(), data.table_root};
+    (void)requireExactSourceStorageRoute(identity, *storage, tenant);
+    dependencies.push_back(std::move(identity));
+  }
+  return std::shared_ptr<const ExactIcebergEqualityReadContext>(
+      new ExactIcebergEqualityReadContext(std::move(data), std::move(dependencies),
+          std::move(storage), deadlineEpochMs, dependentSplits));
+}
+
+ExactIcebergEqualityReadContext::ExactIcebergEqualityReadContext(ExactSourceIdentity data,
+    std::vector<ExactSourceIdentity> dependencies, std::shared_ptr<const ObjectStoreExecutionBinding> storage,
+    uint64_t deadlineEpochMs, size_t dependentSplits)
+    : data_(std::move(data)), dependencies_(std::move(dependencies)), storage_(std::move(storage)),
+      deadline_epoch_ms_(deadlineEpochMs), dependent_splits_(dependentSplits) {}
 
 resource::ExactObjectRoute requireExactSourceStorageRoute(const ExactSourceIdentity& source,
     const ObjectStoreExecutionBinding& storage, const std::string& tenant) {

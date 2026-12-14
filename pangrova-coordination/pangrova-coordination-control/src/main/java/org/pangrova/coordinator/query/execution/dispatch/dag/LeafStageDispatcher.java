@@ -44,6 +44,7 @@ import org.pangrova.protocol.execution.BoundExecutionPlan;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract;
+import org.pangrova.protocol.source.IcebergEqualityReadContract;
 import org.pangrova.protocol.source.PaimonOssLogicalReadContract;
 import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.protocol.v2.StageResourceGrant;
@@ -449,7 +450,7 @@ final class LeafStageDispatcher {
     private WorkerInfo selectCohortWorker(LeafDispatch input, PreparedDispatch prepared, int partition, long work,
             List<OperatorBinding> bindings, Map<WorkerExecutionIdentity, Double> windowWork,
             Map<WorkerExecutionIdentity, Integer> assigned) {
-        var retained = retainedPaimonPlacement(input, prepared, partition);
+        var retained = retainedFormatPlacement(input, prepared, partition);
         if (retained.isPresent()) {
             return prepared.placement().selectMatchingCohortWorker(input.session().tenantId(),
                     prepared.partitionFilePaths().get(partition), bindings, work, windowWork, assigned,
@@ -465,9 +466,19 @@ final class LeafStageDispatcher {
                 bindings, work, windowWork, assigned);
     }
 
-    private Optional<java.util.function.Predicate<WorkerInfo>> retainedPaimonPlacement(
+    private Optional<java.util.function.Predicate<WorkerInfo>> retainedFormatPlacement(
             LeafDispatch input, PreparedDispatch prepared, int partition) {
         var splits = prepared.partitionedSplits().get(partition);
+        if (splits.stream().anyMatch(IcebergEqualityReadContract::isCandidate)) {
+            if (input.writeConfig() != null || input.indexReadWorker().isPresent()
+                    || !input.boundPlan().operatorBindings().isEmpty()) {
+                throw new IllegalArgumentException("Iceberg equality requires its original READ stage");
+            }
+            var original = splits.stream().filter(IcebergEqualityReadContract::isCandidate).findFirst().orElseThrow();
+            for (var split : splits) IcebergEqualityReadContract.requireSameSource(original, split);
+            return Optional.of(worker -> retainedReadPlacement.supportsIcebergEqualityRead(
+                    original, input.session().tenantId(), worker));
+        }
         if (splits.stream().noneMatch(PaimonAcceptedSnapshotReadContract::isCandidate)) {
             return paimonOssLogicalPlacement(input, prepared, partition);
         }
@@ -508,7 +519,7 @@ final class LeafStageDispatcher {
 
     private WorkerInfo selectWorker(LeafDispatch input, PreparedDispatch prepared, int partition, long work,
             Map<WorkerExecutionIdentity, Double> windowWork) {
-        var retained = retainedPaimonPlacement(input, prepared, partition);
+        var retained = retainedFormatPlacement(input, prepared, partition);
         if (retained.isPresent()) {
             return prepared.placement().selectMatchingScanWorker(input.session().tenantId(),
                     prepared.partitionFilePaths().get(partition), input.boundPlan().operatorBindings(),

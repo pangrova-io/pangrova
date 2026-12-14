@@ -206,7 +206,8 @@ final class IcebergAcceptedReads {
     ConnectorSplitSource openSplits(RetainedIcebergSnapshot selected, IcebergTableHandle handle,
             ConnectorReadSelection binding, Constraint constraint, SplitPlanningBudget budget) {
         try {
-            return IcebergRetainedFileScan.open(selected, stores, handle, constraint, budget, table -> {
+            boolean equality = authority.filter(owner -> owner.supportsRetainedIcebergEquality(selected)).isPresent();
+            return IcebergRetainedFileScan.open(selected, stores, handle, constraint, budget, equality, table -> {
                 if (binding != null) IcebergReadBinder.validate(table, handle, binding);
                 else IcebergReadBinder.validateSelected(table, handle);
             });

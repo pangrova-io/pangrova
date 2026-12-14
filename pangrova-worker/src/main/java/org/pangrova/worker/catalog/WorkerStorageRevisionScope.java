@@ -2,6 +2,7 @@ package org.pangrova.worker.catalog;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
@@ -126,9 +127,19 @@ public final class WorkerStorageRevisionScope {
         return sourceFileLocation(split, storage, ExactSourceReadContract.PAIMON_REVISION_PROFILE, tableRoot);
     }
 
+    static ObjectLocation icebergEqualityFileLocation(DataSplit split, ObjectStoreExecutionBinding storage) {
+        NativeStorageScopeResolver.requireLocation(storage, split.getIcebergExactTableRoot());
+        return sourceFileLocation(split, storage, ExactSourceReadContract.ICEBERG_REVISION_PROFILE,
+                split.getIcebergExactTableRoot(), ExactSourceReadContract.inspectIcebergEqualityCandidate(split));
+    }
+
     private static ObjectLocation sourceFileLocation(DataSplit split, ObjectStoreExecutionBinding storage,
             String profile, String root) {
-        var revision = ExactSourceReadContract.require(split);
+        return sourceFileLocation(split, storage, profile, root, ExactSourceReadContract.require(split));
+    }
+
+    private static ObjectLocation sourceFileLocation(DataSplit split, ObjectStoreExecutionBinding storage,
+            String profile, String root, ExactObjectRevision revision) {
         if (!split.getCatalog().equals(storage.getCatalog()) || storage.getTenantId().isBlank()
                 || storage.hasS3() == storage.hasOss() || !storage.getUnknownFields().asMap().isEmpty()) {
             throw new SecurityException("Exact source-file receipt differs from its admitted Worker deployment");

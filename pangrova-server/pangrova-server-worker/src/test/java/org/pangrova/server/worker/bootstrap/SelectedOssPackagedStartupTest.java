@@ -51,7 +51,7 @@ class SelectedOssPackagedStartupTest {
     @ParameterizedTest
     @EnumSource(value = TrustedReleaseRole.class, names = {
             "LANCE_OSS_SELECTED_PARTITION_READ", "PAIMON_OSS_LOGICAL_READ", "PAIMON_SNAPSHOT_HISTORY",
-            "LANCE_COMPACT_RECORDED_PLANNER",
+            "LANCE_COMPACT_RECORDED_PLANNER", "ICEBERG_RETAINED_EQUALITY_READ",
             "LANCE_COMPACT_FINAL_PRODUCER", "LANCE_COMPACT_FINAL_OBSERVER"})
     void childJvmBindsSignedDeploymentToItsPackagedEntrypoint(TrustedReleaseRole role, @TempDir Path directory)
             throws Exception {
@@ -68,6 +68,7 @@ class SelectedOssPackagedStartupTest {
             case LANCE_OSS_SELECTED_PARTITION_READ -> "LANCE:OSS:SELECTED_PARTITION_V1:" + "a".repeat(64);
             case PAIMON_OSS_LOGICAL_READ -> "PAIMON211:OSS:FIXED_PK_LOGICAL_V1:" + "a".repeat(64);
             case PAIMON_SNAPSHOT_HISTORY -> "PAIMON211:S3:ACCEPTED_HISTORY_V2:" + "a".repeat(64);
+            case ICEBERG_RETAINED_EQUALITY_READ -> "ICEBERG112:EQUALITY_READ_V1:" + "a".repeat(64);
             case LANCE_COMPACT_RECORDED_PLANNER -> LanceRecordedPlanningQualification.COHORT;
             case LANCE_COMPACT_FINAL_PRODUCER, LANCE_COMPACT_FINAL_OBSERVER ->
                 org.pangrova.protocol.catalog.LanceFinalizationQualification.COHORT;
@@ -190,6 +191,10 @@ class SelectedOssPackagedStartupTest {
             var roles = WorkerDatasetReleaseDeployment.load(args);
             roles.lanceSelected().ifPresent(proof -> System.out.println("VERIFIED_ROLE=" + proof.acceptance().role()));
             roles.paimonLogical().ifPresent(proof -> System.out.println("VERIFIED_ROLE=" + proof.acceptance().role()));
+            roles.icebergEqualityRead().ifPresent(proof -> {
+                org.pangrova.server.bootstrap.VerifiedDatasetDeployment.icebergEqualityProfile(proof);
+                System.out.println("VERIFIED_ROLE=" + proof.acceptance().role());
+            });
             roles.paimonSnapshotHistory().ifPresent(proof -> {
                 PangrovaWorkerMain.paimonSnapshotHistoryQualification(proof);
                 System.out.println("VERIFIED_ROLE=" + proof.acceptance().role());

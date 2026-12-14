@@ -3,6 +3,7 @@ package org.pangrova.protocol.task;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.source.IcebergEqualityReadContract;
 import org.pangrova.protocol.source.PaimonOssLogicalReadContract;
 import org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract;
 import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
@@ -42,7 +43,8 @@ public final class CanonicalTaskRequests {
     /** Private whole-source selections rely on the independently qualified original Worker.
      * Generic task cloning must not substitute another process without the original stage planner. */
     public static boolean requiresOriginalWorkerPlacement(TaskRequest task) {
-        return PaimonOssLogicalReadContract.containsCandidate(task)
+        return IcebergEqualityReadContract.containsCandidate(task)
+                || PaimonOssLogicalReadContract.containsCandidate(task)
                 || task.getSplitsList().stream().anyMatch(split -> split.hasFileDetail()
                 && (split.getFileDetail().hasLanceScalarIndex() || split.getFileDetail().hasLanceOfficialIndex()
                         || split.getFileDetail().hasLanceRealtimeHistory()));
@@ -677,6 +679,10 @@ public final class CanonicalTaskRequests {
     /** The full original task contract is required for retained export stages, never the task kind alone. */
     public static void requireTaskReadersSupported(TaskRequest request) {
         PaimonAcceptedSnapshotReadContract.requireTask(request);
+        if (IcebergEqualityReadContract.containsCandidate(request)) {
+            IcebergEqualityReadContract.requireTask(request);
+            return;
+        }
         if (PaimonOssLogicalReadContract.containsCandidate(request)) {
             // Only canonical shape is checked at the network boundary. The selected Worker
             // independently verifies its installed release before lending any local credential.

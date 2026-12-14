@@ -31,7 +31,8 @@ public record TrustedDatasetRelease(
         Optional<org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole> scalarRead,
         Optional<org.pangrova.server.bootstrap.VerifiedDatasetDeployment.SearchPublication> searchPublication,
         Optional<org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole> searchRead,
-        Optional<TrustedReleaseEvidence.VerifiedRole> paimonSnapshotHistory) {
+        Optional<TrustedReleaseEvidence.VerifiedRole> paimonSnapshotHistory,
+        Optional<TrustedReleaseEvidence.VerifiedRole> icebergEqualityRead) {
     public TrustedDatasetRelease {
         Objects.requireNonNull(physicalVector);
         Objects.requireNonNull(terminalExport);
@@ -40,12 +41,40 @@ public record TrustedDatasetRelease(
         Objects.requireNonNull(selectedOssPartition);
         Objects.requireNonNull(paimonOssLogicalRead);
         Objects.requireNonNull(paimonSnapshotHistory);
+        Objects.requireNonNull(icebergEqualityRead);
+        icebergEqualityRead.ifPresent(org.pangrova.server.bootstrap.VerifiedDatasetDeployment::icebergEqualityProfile);
         paimonSnapshotHistory.ifPresent(CoordinatorBootstrap::paimonSnapshotHistoryProof);
         Objects.requireNonNull(scalarPublication);
         Objects.requireNonNull(searchPublication);
         searchRead.ifPresent(org.pangrova.server.bootstrap.VerifiedDatasetDeployment::searchWorkerId);
         scalarRead.ifPresent(org.pangrova.server.bootstrap.VerifiedDatasetDeployment::scalarReadWorkerId);
         retainedOssBlob.ifPresent(org.pangrova.server.bootstrap.VerifiedDatasetDeployment::retainedBlobWorkerId);
+    }
+
+    /** Earlier retained roles do not imply the independent Iceberg equality reader. */
+    public TrustedDatasetRelease(Optional<TrustedReleaseEvidence.VerifiedRole> physicalVector,
+            Optional<TrustedReleaseEvidence.VerifiedRole> terminalExport,
+            Optional<TrustedReleaseEvidence.VerifiedRole> computeExport,
+            Optional<TrustedReleaseEvidence.VerifiedRole> publicMaterialized,
+            Optional<TrustedReleaseEvidence.VerifiedRole> selectedOssPartition,
+            Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalRead,
+            Optional<TrustedReleaseEvidence.VerifiedRole> retainedOssBlob,
+            Optional<org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ScalarPublication> scalarPublication,
+            Optional<TrustedReleaseEvidence.VerifiedRole> scalarRead,
+            Optional<org.pangrova.server.bootstrap.VerifiedDatasetDeployment.SearchPublication> searchPublication,
+            Optional<TrustedReleaseEvidence.VerifiedRole> searchRead,
+            Optional<TrustedReleaseEvidence.VerifiedRole> paimonSnapshotHistory) {
+        this(physicalVector, terminalExport, computeExport, publicMaterialized, selectedOssPartition,
+                paimonOssLogicalRead, retainedOssBlob, scalarPublication, scalarRead, searchPublication, searchRead,
+                paimonSnapshotHistory, Optional.empty());
+    }
+
+    Optional<org.pangrova.protocol.catalog.IcebergEqualityReadQualification> icebergEqualityPolicy(
+            Stream<TrustedReleaseEvidence.VerifiedRole> otherRoles) {
+        return icebergEqualityRead.map(verified -> {
+            otherRoles.forEach(other -> requireSameCoordinatorRelease(verified, other));
+            return org.pangrova.server.bootstrap.VerifiedDatasetDeployment.icebergEqualityProfile(verified);
+        });
     }
 
     /** Previously installed Dataset roles do not imply the independent history role. */

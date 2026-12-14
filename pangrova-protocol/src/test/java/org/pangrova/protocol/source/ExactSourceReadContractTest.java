@@ -1,14 +1,20 @@
 package org.pangrova.protocol.source;
 
+import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.DeleteFileDetail;
+import org.pangrova.protocol.v2.DeleteFileType;
+import org.pangrova.protocol.v2.IcebergEqualityDependency;
+import org.pangrova.protocol.v2.IcebergEqualityPhysicalField;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.FileSplitDetail;
 import org.pangrova.protocol.v2.IcebergReadMode;
@@ -27,6 +33,7 @@ import org.pangrova.protocol.v2.ScanPartitionDetail;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -178,6 +185,53 @@ class ExactSourceReadContractTest {
                 .isInstanceOf(IllegalArgumentException.class);
         var oss = ExactSourceReadContract.attach(split("oss://bucket/" + KEY), revision(StorageType.OSS, "version-a"));
         assertThat(ExactSourceReadContract.require(oss).provider()).isEqualTo(StorageType.OSS);
+    }
+
+    @Test
+    void sealsOriginalEqualityDependenciesWithoutAllowingOrdinaryAdmission() {
+        String root = "s3://bucket/warehouse";
+        var data = revision(StorageType.S3, "data-a");
+        var base = ExactSourceReadContract.attachIceberg(split(URI), data, root);
+        var original = new ExactObjectRevision(StorageType.S3, SCOPE, "warehouse/delete.parquet", "delete-a", SIZE);
+        var evidence = IcebergEqualityDependency.newBuilder().setOriginalRevision(ObjectRevisionCodec.encode(original))
+                .setContentSha256(ByteString.copyFrom(new byte[32])).addFields(IcebergEqualityPhysicalField.newBuilder()
+                        .setFieldId(7).setDataColumn("old_id").setDeleteColumn("current_id"));
+        var dependency = DeleteFileDetail.newBuilder().setDeleteType(DeleteFileType.DELETE_FILE_TYPE_EQUALITY)
+                .setOpaqueLocation(root + "/delete.parquet").setFileSize(SIZE).setDataSequenceNumber(9)
+                .addEqualityFieldIds(7).addEqualityFields("old_id").setEqualityDependency(evidence).build();
+        var sealed = ExactSourceReadContract.sealIcebergEqualityCandidate(base, List.of(dependency));
+        assertThat(sealed.getSplitId()).isNotEqualTo(base.getSplitId());
+        assertThat(ExactSourceReadContract.inspectIcebergEqualityCandidate(sealed)).isEqualTo(data);
+        assertThatThrownBy(() -> ExactSourceReadContract.require(sealed)).hasMessageContaining("dependent files");
+        var request = CanonicalTaskRequestTestFixture.builder("task", "query", TaskKind.TASK_KIND_READ, new byte[]{1})
+                .addSplits(sealed);
+        request.getResourceGrantBuilder().setObjectStoreReadBytes(2 * SIZE);
+        assertThat(IcebergEqualityReadContract.requireTask(request.build())).isEqualTo(sealed);
+        assertThat(CanonicalTaskRequests.requiresOriginalWorkerPlacement(request.build())).isTrue();
+        request.getResourceGrantBuilder().setObjectStoreReadBytes(2 * SIZE - 1);
+        assertThatThrownBy(() -> IcebergEqualityReadContract.requireTask(request.build()))
+                .hasMessageContaining("original I/O grant");
+        request.getResourceGrantBuilder().setObjectStoreReadBytes(2 * SIZE);
+        assertThatThrownBy(() -> IcebergEqualityReadContract.requireTask(request.clone().addSplits(sealed).build()))
+                .hasMessageContaining("original I/O grant");
+        var offScope = base.toBuilder().setSourceId("lake.db.different").build();
+        assertThatThrownBy(() -> IcebergEqualityReadContract.requireTask(request.clone().addSplits(offScope).build()))
+                .hasMessageContaining("original retained source");
+        assertThatThrownBy(() -> ExactSourceReadContract.sealIcebergEqualityCandidate(base,
+                List.of(dependency, dependency))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ExactSourceReadContract.sealIcebergEqualityCandidate(base,
+                List.of(dependency.toBuilder().setOpaqueLocation(root + "-sibling/delete.parquet").build())))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        var tampered = sealed.toBuilder();
+        tampered.getFileDetailBuilder().getIcebergBuilder()
+                .getDeleteFilesBuilder(0).getEqualityDependencyBuilder().getOriginalRevisionBuilder()
+                .setVersionId("delete-b");
+        assertThatThrownBy(() -> ExactSourceReadContract.inspectIcebergEqualityCandidate(tampered.build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        tampered.getFileDetailBuilder().getIcebergBuilder().clearDeleteFiles();
+        assertThatThrownBy(() -> ExactSourceReadContract.require(tampered.build()))
+                .hasMessageContaining("identity differs");
     }
 
     @Test

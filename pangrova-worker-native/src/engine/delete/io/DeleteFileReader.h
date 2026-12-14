@@ -67,13 +67,16 @@ class DeleteFileReader {
       const pangrova::velox::MetadataReadContext& reads,
       EqualityDeleteKeyBudget& keys);
 
+#if PANGROVA_HAS_VELOX_DELETE_READER
   // For an independently admitted immutable dependency. No pathname-based
   // reopen, alternate decoder pool, or ordinary storage fallback is allowed.
   // Verify the accepted bytes before any row may be treated as deleted.
   static std::unordered_set<std::string> readExactEqualityKeys(
       const std::shared_ptr<pangrova::resource::ExactSourceReadFile>& file,
       std::string_view acceptedContentSha256, const std::vector<std::string>& equalityColumns,
-      EqualityDeleteKeyBudget& keys);
+      EqualityDeleteKeyBudget& keys,
+      std::vector<facebook::velox::TypePtr>* actualColumnTypes = nullptr);
+#endif
 
   // Read Iceberg V3 deletion vector (Puffin file Roaring Bitmap).
   // Returns a Roaring bitmap of deleted row positions.

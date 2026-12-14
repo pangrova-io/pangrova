@@ -59,6 +59,9 @@ public final class PangrovaWorkerMain {
                                 lancePlanner.map(deployment -> deployment.bind(bootstrap)), lanceFinalizer));
                 datasets.paimonSnapshotHistory().map(PangrovaWorkerMain::paimonSnapshotHistoryQualification)
                         .ifPresent(bootstrap::installQualifiedPaimonSnapshotHistory);
+                datasets.icebergEqualityRead().map(
+                                org.pangrova.server.bootstrap.VerifiedDatasetDeployment::icebergEqualityProfile)
+                        .ifPresent(bootstrap::installQualifiedIcebergEqualityRead);
                 Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
                 bootstrap.start();
             } catch (RuntimeException | Error failure) {

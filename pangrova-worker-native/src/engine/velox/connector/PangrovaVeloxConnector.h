@@ -248,6 +248,8 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
   facebook::velox::RowTypePtr output_type_;
   facebook::velox::RowTypePtr scan_schema_;
   facebook::velox::RowTypePtr current_reader_output_type_;
+  facebook::velox::RowTypePtr iceberg_equality_visible_type_;
+  std::unordered_map<std::string, facebook::velox::TypePtr> iceberg_equality_fields_;
   // Present only when the internal Parquet reader moved a generated row index.
   facebook::velox::RowTypePtr parquet_requested_reader_type_;
   facebook::velox::RowTypePtr lance_data_output_type_;

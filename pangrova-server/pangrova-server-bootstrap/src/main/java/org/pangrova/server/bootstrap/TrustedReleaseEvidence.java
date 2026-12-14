@@ -93,7 +93,7 @@ public final class TrustedReleaseEvidence {
                 case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
                 case OFFICIAL_SCALAR_INDEX_BUILD, OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE,
                         OFFICIAL_SCALAR_INDEX_SELECTED_READ -> 1;
-                case PAIMON_OSS_LOGICAL_READ, PAIMON_SNAPSHOT_HISTORY -> 32;
+                case PAIMON_OSS_LOGICAL_READ, PAIMON_SNAPSHOT_HISTORY, ICEBERG_RETAINED_EQUALITY_READ -> 32;
                 case LANCE_OSS_SELECTED_PARTITION_READ -> 32;
                 case ICEBERG_EXTERNAL_METADATA, PAIMON_EXTERNAL_METADATA,
                         ICEBERG_OSS_EXTERNAL_METADATA, PAIMON_OSS_EXTERNAL_METADATA -> 1;
@@ -109,6 +109,10 @@ public final class TrustedReleaseEvidence {
             if (role == TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("PAIMON211:S3:ACCEPTED_HISTORY_V2:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Expected independent Paimon snapshot history cohorts");
+            }
+            if (role == TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("ICEBERG112:EQUALITY_READ_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Expected independent retained Iceberg equality cohorts");
             }
             var externalCohort = ExternalMetadataReleaseCohort.forRole(role);
             if (externalCohort.isPresent() && !cohorts.equals(Set.of(externalCohort.orElseThrow().name()))) {

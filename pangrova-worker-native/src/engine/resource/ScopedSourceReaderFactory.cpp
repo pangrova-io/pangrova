@@ -36,10 +36,9 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedSourceReader(
   return openScopedS3SourceReader(selected, storage, tenant);
 }
 
-std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonMorSourceReader(
-    const split::ExactPaimonMorReadContext& group, size_t ordinal) {
-  const auto& source = group.member(ordinal);
-  const auto& storage = group.storage();
+namespace {
+std::unique_ptr<ScopedObjectVersionReader> openOriginalGroupMember(
+    const split::ExactSourceIdentity& source, const protocol::v2::ObjectStoreExecutionBinding& storage) {
   const auto& tenant = storage.tenant_id();
   (void)split::requireExactSourceStorageRoute(source, storage, tenant);
   if (source.provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_S3) {
@@ -50,7 +49,18 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonMorSourceReader(
     return openPrivateOssSourceReader(source, storage, tenant);
   }
 #endif
-  throw std::invalid_argument("Native retained Paimon member provider is unavailable");
+  throw std::invalid_argument("Native retained group member provider is unavailable");
+}
+}  // namespace
+
+std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonMorSourceReader(
+    const split::ExactPaimonMorReadContext& group, size_t ordinal) {
+  return openOriginalGroupMember(group.member(ordinal), group.storage());
+}
+
+std::unique_ptr<ScopedObjectVersionReader> openScopedIcebergEqualityMember(
+    const split::ExactIcebergEqualityReadContext& group, std::optional<size_t> dependency) {
+  return openOriginalGroupMember(dependency ? group.dependency(*dependency) : group.data(), group.storage());
 }
 
 std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonDeletionVectorReader(

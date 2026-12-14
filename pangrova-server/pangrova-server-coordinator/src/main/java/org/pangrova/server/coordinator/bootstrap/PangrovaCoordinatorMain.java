@@ -170,11 +170,15 @@ public final class PangrovaCoordinatorMain {
                 retainedBlob, datasets.scalarPublication(), datasets.scalarRead(), datasets.searchPublication(),
                 datasets.searchRead(), paimonHistory);
         var deployment = CoordinatorCompactionDeployments.prepareLaunch(configuration, config);
-        return new CoordinatorBootstrap(config,
+        var bootstrap = new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
                 deployment.map(CoordinatorCompactionDeploymentFactory.Launch::base).orElse(null),
                 ordinaryWrites.orElse(null), icebergWrites.orElse(null), roles,
                 deployment.flatMap(CoordinatorCompactionDeploymentFactory.Launch::lance).orElse(null));
+        datasets.icebergEqualityPolicy(java.util.stream.Stream.concat(
+                originalProofs.stream(), release.exactStage().stream().map(TrustedExactStageRelease::verified)))
+                .ifPresent(bootstrap::configureIcebergEqualityRead);
+        return bootstrap;
     }
 
     static CoordinatorQueryReleasePolicies.GeneratedSourceRole generatedSourcePolicy(

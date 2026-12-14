@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "engine/resource/ScopedObjectVersionReader.h"
@@ -10,6 +11,7 @@
 
 namespace pangrova::split {
 class ExactPaimonMorReadContext;
+class ExactIcebergEqualityReadContext;
 struct ExactSourceReadContext;
 }
 
@@ -34,6 +36,11 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonMorSourceReader(
 // Fixed MOW sidecar of the same admitted logical source and S3 owner.
 std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonDeletionVectorReader(
     const split::ExactSourceReadContext& context);
+
+// No standalone URI open: reads use either the validated original data member
+// or a dependency of that same admitted Iceberg equality group.
+std::unique_ptr<ScopedObjectVersionReader> openScopedIcebergEqualityMember(
+    const split::ExactIcebergEqualityReadContext& group, std::optional<size_t> dependency);
 
 using ScopedLanceOssReaderFactory = std::function<std::unique_ptr<ScopedObjectVersionReader>(
     const protocol::v2::LanceReadObjectReceipt&)>;

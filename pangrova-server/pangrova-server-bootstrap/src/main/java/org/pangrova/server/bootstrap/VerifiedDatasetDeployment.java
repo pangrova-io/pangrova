@@ -1,5 +1,6 @@
 package org.pangrova.server.bootstrap;
 
+import org.pangrova.protocol.catalog.IcebergEqualityReadQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -19,6 +20,7 @@ public final class VerifiedDatasetDeployment {
             TrustedReleaseRole.DATASET_TERMINAL_EXPORT, TrustedReleaseRole.DATASET_COMPUTE_EXPORT,
             TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED, TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ,
             TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ, TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY,
+            TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ,
             TrustedReleaseRole.OSS_RETAINED_BLOB_READ,
             TrustedReleaseRole.OFFICIAL_INDEX_BUILD, TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE,
             TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ,
@@ -27,6 +29,16 @@ public final class VerifiedDatasetDeployment {
             TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ);
 
     private VerifiedDatasetDeployment() {}
+
+    /** Rebuilds the signed V1 budget profile without inferring it from task or deployment memory. */
+    public static IcebergEqualityReadQualification icebergEqualityProfile(VerifiedRole proof) {
+        if (proof.acceptance().role() != TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ) {
+            throw new IllegalArgumentException("Expected retained Iceberg equality READ acceptance");
+        }
+        return new IcebergEqualityReadQualification(proof.acceptance().cohorts(),
+                proof.acceptance().acceptanceSha256(), proof.observedArtifacts().inventorySha256(),
+                IcebergEqualityReadQualification.V1_KEYS, IcebergEqualityReadQualification.V1_KEY_BYTES);
+    }
 
     /** Bind the independent private role to one logical Worker before resolving its pinned incarnation. */
     public static String retainedBlobWorkerId(VerifiedRole proof) {

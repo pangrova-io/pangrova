@@ -4,12 +4,15 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "engine/resource/ExactObjectRoute.h"
 #include "pangrova/protocol/v2/task.pb.h"
 
 namespace pangrova::split {
+
+struct IcebergEqualityDependencyConfig;
 
 // Original split and authenticated Worker-local context retained together for DWIO.
 struct ExactSourceReadContext {
@@ -44,6 +47,16 @@ ExactSourceIdentity requireExactSourceIdentity(const protocol::v2::DataSplit& sp
 // Submission additionally requires the original publication root.
 std::string inspectPaimonExactSourceIdentity(const protocol::v2::DataSplit& split);
 
+// Parse candidate evidence from the original Iceberg split without granting
+// access or changing ordinary read admission. Shared by the task parser and
+// the private retained group validation before opening any member.
+IcebergEqualityDependencyConfig requireIcebergEqualityDependencyShape(
+    const protocol::v2::DataSplit& source, const protocol::v2::DeleteFileDetail& file);
+
+// Returns the original candidate's data identity only after checking the whole
+// canonical Iceberg split and every dependency; never authorizes a provider.
+ExactSourceIdentity inspectIcebergEqualityCandidate(const protocol::v2::DataSplit& split);
+
 // The already admitted MOW split is the sole owner of its optional exact vector.
 // A separate provider read neither creates a new split nor changes its task budget.
 ExactSourceIdentity requirePaimonExactDeletionVectorIdentity(const protocol::v2::DataSplit& split);
@@ -69,6 +82,35 @@ class ExactPaimonMorReadContext final {
   const std::vector<ExactSourceIdentity> members_;
   const std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage_;
   const uint64_t deadline_epoch_ms_;
+};
+
+// Constructed only after the sealed task has been authenticated. The exact Worker-local
+// binding is still verified here; each deletion is a member, never a separate read grant.
+class ExactIcebergEqualityReadContext final {
+ public:
+  static std::shared_ptr<const ExactIcebergEqualityReadContext> fromOriginal(
+      const protocol::v2::DataSplit& split,
+      std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage, const std::string& tenant,
+      uint64_t deadlineEpochMs, std::string_view originalTaskDigest, size_t dependentSplits);
+
+  const ExactSourceIdentity& data() const { return data_; }
+  const ExactSourceIdentity& dependency(size_t ordinal) const { return dependencies_.at(ordinal); }
+  const protocol::v2::ObjectStoreExecutionBinding& storage() const { return *storage_; }
+  uint64_t deadlineEpochMs() const { return deadline_epoch_ms_; }
+  uint64_t maximumDecodedKeys() const { return storage_->qualified_iceberg_equality_read().maximum_decoded_keys() / dependent_splits_; }
+  uint64_t maximumEncodedKeyBytes() const {
+    return storage_->qualified_iceberg_equality_read().maximum_encoded_key_bytes() / dependent_splits_;
+  }
+
+ private:
+  ExactIcebergEqualityReadContext(ExactSourceIdentity data, std::vector<ExactSourceIdentity> dependencies,
+      std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage, uint64_t deadlineEpochMs,
+      size_t dependentSplits);
+  const ExactSourceIdentity data_;
+  const std::vector<ExactSourceIdentity> dependencies_;
+  const std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage_;
+  const uint64_t deadline_epoch_ms_;
+  const size_t dependent_splits_;
 };
 
 resource::ExactObjectRoute requireExactSourceStorageRoute(const ExactSourceIdentity& source,

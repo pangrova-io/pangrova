@@ -276,6 +276,15 @@ message ObjectStoreExecutionBinding {
   QualifiedPaimonOssLogicalRead qualified_paimon_oss_logical_read = 12;
   // Worker-local only. Original retained Dataset read; never a Blob or write grant.
   QualifiedLanceOssSelectedRead qualified_lance_oss_selected_read = 13;
+  // Worker-local only. Original, independently qualified equality-dependent read.
+  QualifiedIcebergEqualityRead qualified_iceberg_equality_read = 14;
+}
+
+message QualifiedIcebergEqualityRead {
+  bytes task_sha256 = 1;
+  bytes scope_sha256 = 2;
+  uint64 maximum_decoded_keys = 3;
+  uint64 maximum_encoded_key_bytes = 4;
 }
 
 message QualifiedLanceOssSelectedRead {

@@ -541,7 +541,12 @@ class IcebergRetainedFileIOTest {
             var trust = TestHttpsEndpoint.trustContext(ca.root());
             var result = IcebergRetainedFileScan.planEqualityQualification(retained,
                     () -> provider(trust), planning, 65_536);
-            assertThat(result).singleElement().satisfies(candidate -> {
+            assertThat(result).singleElement().satisfies(qualified -> {
+                var candidate = qualified.inputs();
+                assertThat(org.pangrova.protocol.source.ExactSourceReadContract.inspectIcebergEqualityCandidate(
+                        qualified.sealedSplit())).isEqualTo(candidate.data().revision());
+                assertThatThrownBy(() -> org.pangrova.protocol.source.ExactSourceReadContract.require(
+                        qualified.sealedSplit())).hasMessageContaining("dependent files");
                 assertThat(candidate.data().uri()).isEqualTo(dataUri);
                 assertThat(candidate.data().revision()).isEqualTo(retained.members().get(dataUri).revision());
                 assertThat(candidate.deletes()).singleElement().satisfies(delete -> {
@@ -553,7 +558,7 @@ class IcebergRetainedFileIOTest {
                 });
             });
             var encoded = org.pangrova.protocol.v2.DeleteFileDetail.parseFrom(
-                    result.get(0).dependencyDetails().get(0).toByteArray());
+                    result.get(0).sealedSplit().getFileDetail().getIceberg().getDeleteFiles(0).toByteArray());
             assertThat(encoded.getEqualityFieldIdsList()).containsExactly(1);
             assertThat(encoded.getEqualityDependency().getFields(0).getDataColumn()).isEqualTo("id");
             assertThat(encoded.getEqualityDependency().getFields(0).getDeleteColumn()).isEqualTo("id");
@@ -563,6 +568,20 @@ class IcebergRetainedFileIOTest {
             assertThat(encoded.getFileSize()).isEqualTo(retained.members().get(equalityUri).revision().sizeBytes());
             assertThat(planning.encodedMetadata().remainingBytes()).isBetween(before - 65_536, before - 1);
             assertThat(wire.requests()).noneSatisfy(request -> assertThat(request.path()).endsWith("replacement.parquet"));
+
+            var productionSplits = new java.util.ArrayList<org.pangrova.protocol.v2.DataSplit>();
+            var qualifiedRead = IcebergRetainedFileScan.open(retained, () -> provider(trust), null, null,
+                    SplitPlanningBudget.standard(), true, ignored -> {});
+            try {
+                while (!qualifiedRead.isFinished()) {
+                    qualifiedRead.getNextBatch(2).forEach(split -> productionSplits.add(
+                            org.pangrova.protocol.source.CanonicalConnectorSplit.from(split)));
+                }
+            } finally {
+                qualifiedRead.close();
+            }
+            assertThat(productionSplits).hasSize(2).filteredOn(org.pangrova.protocol.source.IcebergEqualityReadContract
+                    ::isCandidate).singleElement().isEqualTo(result.get(0).sealedSplit());
 
             var original = retained.members().get(equalityUri).revision();
             var other = location.exactRevision(relative(equalityUri), "not-the-original-version", original.sizeBytes());

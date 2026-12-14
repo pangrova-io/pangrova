@@ -188,6 +188,23 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Installs the independently accepted Iceberg equality profile on the original packaged Worker. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedIcebergEqualityRead(
+            org.pangrova.protocol.catalog.IcebergEqualityReadQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Iceberg equality READ requires registered catalog control and mTLS");
+            }
+            refs.installIcebergEqualityRead(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Explicit independent original official index role injection; no inventory alone authorizes it. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedOfficialIndex(String enrolledWorkerId,

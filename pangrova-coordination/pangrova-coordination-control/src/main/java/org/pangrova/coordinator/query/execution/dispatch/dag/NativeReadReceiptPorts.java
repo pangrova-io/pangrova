@@ -46,6 +46,26 @@ public final class NativeReadReceiptPorts {
         return installed != null && installed.test(source, worker);
     }
 
+    @FunctionalInterface
+    public interface IcebergEqualityPlacement {
+        boolean supports(org.pangrova.protocol.v2.DataSplit split, String tenant, WorkerInfo worker);
+    }
+
+    private volatile IcebergEqualityPlacement icebergEqualityRead;
+
+    /** Only an independent same-version acceptance can enroll the original retained candidate placement. */
+    public synchronized void bindPrivateIcebergEqualityRead(IcebergEqualityPlacement placement) {
+        if (icebergEqualityRead != null) {
+            throw new IllegalStateException("Iceberg equality placement is already installed");
+        }
+        icebergEqualityRead = Objects.requireNonNull(placement);
+    }
+
+    boolean supportsIcebergEqualityRead(org.pangrova.protocol.v2.DataSplit split, String tenant, WorkerInfo worker) {
+        var role = icebergEqualityRead;
+        return role != null && role.supports(split, tenant, worker);
+    }
+
     private volatile BiPredicate<PlacementSource, WorkerInfo> paimonSnapshotHistory;
 
     /** Bound only by independent verified deployment owners; ordinary reads do not install this role. */

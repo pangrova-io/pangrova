@@ -170,6 +170,37 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 .anyMatch(worker -> supportsPaimonHistoryWorker(source, worker));
     }
 
+    private org.pangrova.protocol.catalog.IcebergEqualityReadQualification icebergEqualityRead;
+
+    /** Enrolls original retained read placement independently of every other Native capability. */
+    synchronized void installIcebergEqualityRead(
+            org.pangrova.protocol.catalog.IcebergEqualityReadQualification qualification,
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts receiptPorts) {
+        if (closed || icebergEqualityRead != null) {
+            throw new IllegalStateException("Original Iceberg equality release cannot be replaced");
+        }
+        var verified = java.util.Objects.requireNonNull(qualification);
+        receiptPorts.bindPrivateIcebergEqualityRead(this::supportsIcebergEqualityWorker);
+        icebergEqualityRead = verified;
+    }
+
+    private synchronized boolean supportsIcebergEqualityWorker(org.pangrova.protocol.v2.DataSplit source,
+            String tenant, org.pangrova.coordinator.worker.WorkerInfo worker) {
+        var installed = icebergEqualityRead;
+        return !closed && installed != null
+                && worker.healthState() == org.pangrova.scheduler.api.enums.HealthState.ACTIVE
+                && installed.inventoryMatches(worker.capabilityInventory())
+                && installed.supports(source, tenant, worker.workerExecutionIdentity());
+    }
+
+    private synchronized boolean supportsIcebergEqualityRoot(
+            org.pangrova.connector.api.metadata.RetainedIcebergSnapshot source) {
+        var installed = icebergEqualityRead;
+        return !closed && installed != null && dependencies.workers().get().stream().anyMatch(worker ->
+                worker.healthState() == org.pangrova.scheduler.api.enums.HealthState.ACTIVE
+                        && installed.inventoryMatches(worker.capabilityInventory())
+                        && installed.supports(source, worker.workerExecutionIdentity()));
+    }
 
     /** Independently verified original catalog read role; neither Lance nor a write role is consulted. */
     synchronized void installPaimonOssLogicalRead(
@@ -672,7 +703,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
                         modelAuthority,
                 CoordinatorTableWriteAuthority.create()::requireCurrent, paimonMow,
-                this::supportsPaimonOssLogicalRoot, this::supportsPaimonHistorySource);
+                this::supportsPaimonOssLogicalRoot, this::supportsPaimonHistorySource,
+                this::supportsIcebergEqualityRoot);
     }
 
     /** Separate original-task authority. Ordinary source catalog handles retain their disabled verifier. */

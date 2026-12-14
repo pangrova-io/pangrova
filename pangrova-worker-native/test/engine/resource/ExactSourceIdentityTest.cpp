@@ -30,6 +30,50 @@ TEST(ExactSourceIdentityTest, MatchesCanonicalJavaReceiptAndSeparatesPhysicalVer
   EXPECT_EQ(original.scope_sha256, newer.scope_sha256);
 }
 
+TEST(ExactSourceIdentityTest, JavaSealedIcebergEqualityCandidateIsNotAnOrdinaryReadGrant) {
+  // ExactSourceReadContract.sealIcebergEqualityCandidate, Java canonical protocol 4.36.2.
+  const auto wire = unhex(
+      "0a5065786163742d736f757263652d76313a333131363363613530353834356234646638646662623231383331623135"
+      "656463363965393030666331396538393632336230393763656235306262383632621207696365626572671a0f6c616b"
+      "652e64622e7265636f7264732201312a2273333a2f2f6275636b65742f77617265686f7573652f66696c652e70617271"
+      "756574322273333a2f2f6275636b65742f77617265686f7573652f66696c652e7061727175657440c8015a410a046c61"
+      "6b651207696365626572671a08696e7374616e636520012a240801122066687aadf862bd776c8fc18b8e9f8e20089714"
+      "856ee233b3902a591d0d5f292562d101080152cc01080110011ac2010a2473333a2f2f6275636b65742f77617265686f"
+      "7573652f64656c6574652e7061727175657410021a066f6c645f6964280930c8014201074a87010a4b08011220aaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1a1877617265686f7573652f64656c6574652e"
+      "70617271756574220864656c6574652d6128c80112200000000000000000000000000000000000000000000000000000"
+      "0000000000001a16080712066f6c645f69641a0a63757272656e745f696448c8016a4708011220aaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1a1677617265686f7573652f66696c652e7061727175657422"
+      "06646174612d6128c801721573333a2f2f6275636b65742f77617265686f757365");
+  DataSplit candidate;
+  ASSERT_TRUE(candidate.ParseFromString(wire));
+  const auto inspected = split::inspectIcebergEqualityCandidate(candidate);
+  EXPECT_EQ(inspected.read_name,
+      "exact-source-v1:31163ca505845b4df8dfbb21831b15edc69e900fc19e89623b097ceb50bb862b");
+  EXPECT_EQ(inspected.provider_version, "data-a");
+  EXPECT_THROW(split::requireExactSourceIdentity(candidate), std::invalid_argument);
+  auto binding = std::make_shared<ObjectStoreExecutionBinding>();
+  *binding->mutable_catalog() = candidate.catalog();
+  binding->set_tenant_id("tenant");
+  const std::string originalTaskDigest(32, 'x');
+  EXPECT_THROW(split::ExactIcebergEqualityReadContext::fromOriginal(
+      candidate, binding, "tenant", 1, originalTaskDigest, 1), std::invalid_argument);
+  auto* marker = binding->mutable_qualified_iceberg_equality_read();
+  marker->set_task_sha256(std::string(32, 'y'));
+  marker->set_scope_sha256(candidate.exact_source_revision().scope_sha256());
+  marker->set_maximum_decoded_keys(16);
+  marker->set_maximum_encoded_key_bytes(1024);
+  EXPECT_THROW(split::ExactIcebergEqualityReadContext::fromOriginal(
+      candidate, binding, "tenant", 1, originalTaskDigest, 1), std::invalid_argument);
+  auto drifted = candidate;
+  auto* evidence = drifted.mutable_file_detail()->mutable_iceberg()->mutable_delete_files(0)
+      ->mutable_equality_dependency();
+  evidence->mutable_original_revision()->set_version_id("delete-b");
+  EXPECT_THROW(split::inspectIcebergEqualityCandidate(drifted), std::invalid_argument);
+  drifted.mutable_file_detail()->mutable_iceberg()->clear_delete_files();
+  EXPECT_THROW(split::requireExactSourceIdentity(drifted), std::invalid_argument);
+}
+
 TEST(ExactSourceIdentityTest, OssAndS3ShareIdentityContractButCannotSubstituteProviderOrRoute) {
   const auto original = qualifiedOss();
   auto oss = split::requireExactSourceIdentity(original);

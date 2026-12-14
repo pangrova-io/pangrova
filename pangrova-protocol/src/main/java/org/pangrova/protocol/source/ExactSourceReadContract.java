@@ -1,13 +1,17 @@
 package org.pangrova.protocol.source;
 
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.common.text.Utf8Order;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.DeleteFileDetail;
+import org.pangrova.protocol.v2.DeleteFileType;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.FileSplitDetail;
 import org.pangrova.protocol.v2.IcebergSplitDetail;
@@ -18,7 +22,9 @@ import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.function.BiConsumer;
@@ -49,6 +55,100 @@ public final class ExactSourceReadContract {
             throw new IllegalArgumentException("Expected Iceberg split");
         }
         return attach(split, revision, Optional.of(tableRoot));
+    }
+
+    /**
+     * Seals privately verified, exact equality dependencies onto an existing exact Iceberg source.
+     * This is a candidate descriptor, not a read grant. The ordinary verifier still denies it.
+     */
+    @Internal
+    public static DataSplit sealIcebergEqualityCandidate(DataSplit base, List<DeleteFileDetail> deletes) {
+        var receipt = require(base);
+        if (!base.hasIcebergExactTableRoot()) throw unsupportedIcebergEquality();
+        var builder = base.toBuilder();
+        builder.getFileDetailBuilder().getIcebergBuilder().addAllDeleteFiles(deletes);
+        var candidate = builder.build();
+        requireIcebergEqualityDependencies(candidate, receipt);
+        return candidate.toBuilder().setSplitId(ID_PREFIX + identity(candidate, receipt)).build();
+    }
+
+    /** Inspects a sealed candidate for later same-task admission; never opens a reader. */
+    @Internal
+    public static ExactObjectRevision inspectIcebergEqualityCandidate(DataSplit candidate) {
+        if (!candidate.hasExactSourceRevision() || !candidate.hasIcebergExactTableRoot()) {
+            throw unsupportedIcebergEquality();
+        }
+        var receipt = ObjectRevisionCodec.decode(candidate.getExactSourceRevision());
+        requireIcebergEqualityDependencies(candidate, receipt);
+        if (!candidate.getSplitId().startsWith(ID_PREFIX)
+                || !Sha256Digests.equalSha256(identity(candidate, receipt),
+                        candidate.getSplitId().substring(ID_PREFIX.length()))) {
+            throw unsupportedIcebergEquality();
+        }
+        return receipt;
+    }
+
+    private static void requireIcebergEqualityDependencies(DataSplit candidate, ExactObjectRevision data) {
+        var detail = candidate.getFileDetail();
+        var iceberg = detail.getIceberg();
+        var base = candidate.toBuilder().setFileDetail(
+                detail.toBuilder().setIceberg(iceberg.toBuilder().clearDeleteFiles())).build();
+        requireShape(base, data);
+        String root = candidate.getIcebergExactTableRoot();
+        String provider = data.provider().name().toLowerCase(Locale.ROOT);
+        if (iceberg.getDeleteFilesCount() == 0 || iceberg.getDataSequenceNumber() < 0) {
+            throw unsupportedIcebergEquality();
+        }
+        String previous = null;
+        for (var file : iceberg.getDeleteFilesList()) {
+            String location = file.getOpaqueLocation();
+            var evidence = file.getEqualityDependency();
+            int arity = evidence.getFieldsCount();
+            if (file.getDeleteType() != DeleteFileType.DELETE_FILE_TYPE_EQUALITY
+                    || !file.hasEqualityDependency() || !evidence.hasOriginalRevision()
+                    || !file.getUnknownFields().asMap().isEmpty() || !evidence.getUnknownFields().asMap().isEmpty()
+                    || file.getRecordCount() < 0 || file.getFileSize() <= 0
+                    || file.getDataSequenceNumber() <= iceberg.getDataSequenceNumber()
+                    || !file.getDeletionVectorLocation().isEmpty() || evidence.getContentSha256().size() != 32
+                    || location.equals(candidate.getOpaqueLocation())
+                    || (previous != null && Utf8Order.compareUnsigned(previous, location) >= 0)
+                    || arity == 0 || arity != file.getEqualityFieldIdsCount()
+                    || arity != file.getEqualityFieldsCount()) {
+                throw unsupportedIcebergEquality();
+            }
+            var original = ObjectRevisionCodec.decode(evidence.getOriginalRevision());
+            if (original.provider() != data.provider() || !original.scopeSha256().equals(data.scopeSha256())
+                    || original.sizeBytes() != file.getFileSize()) {
+                throw unsupportedIcebergEquality();
+            }
+            StorageObjectScope.object(provider, root, location);
+            requireCanonicalUri(location, original);
+            var ids = new HashSet<Integer>();
+            var dataColumns = new HashSet<String>();
+            var deleteColumns = new HashSet<String>();
+            for (int index = 0; index < arity; ++index) {
+                var field = evidence.getFields(index);
+                if (!field.getUnknownFields().asMap().isEmpty()
+                        || field.getFieldId() <= 0 || !ids.add(field.getFieldId())
+                        || field.getFieldId() != file.getEqualityFieldIds(index)
+                        || !field.getDataColumn().equals(file.getEqualityFields(index))
+                        || !validIcebergEqualityColumn(field.getDataColumn()) || !dataColumns.add(field.getDataColumn())
+                        || !validIcebergEqualityColumn(field.getDeleteColumn())
+                        || !deleteColumns.add(field.getDeleteColumn())) {
+                    throw unsupportedIcebergEquality();
+                }
+            }
+            previous = location;
+        }
+    }
+
+    private static boolean validIcebergEqualityColumn(String name) {
+        return !name.isBlank() && name.length() <= 1024 && name.getBytes(StandardCharsets.UTF_8).length <= 1024
+                && name.codePoints().noneMatch(Character::isISOControl);
+    }
+
+    private static IllegalArgumentException unsupportedIcebergEquality() {
+        return new IllegalArgumentException("Expected original exact Iceberg equality dependency evidence");
     }
 
     /** Attaches the table-scoped namespace from an independently accepted Paimon publication. */

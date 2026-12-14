@@ -134,6 +134,7 @@ public final class WorkerTaskBootstrap {
         });
         installOfficialIndexReadQualification(refs, ordinaryFileOwner, tm);
         installPaimonOssLogicalReadQualification(refs, ordinaryFileOwner, tm);
+        installIcebergEqualityReadQualification(refs, ordinaryFileOwner, tm);
         installPaimonSnapshotHistoryQualification(config.workerId(), refs, ordinaryFileOwner, tm);
         refs.originalOssSelectedQualification().ifPresent(role -> {
             if (ordinaryFileOwner == null) {
@@ -175,6 +176,19 @@ public final class WorkerTaskBootstrap {
             original.installPaimonOssLogicalRead(
                     new org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification(
                             tasks.currentAdmissionOwner(), role, actual));
+        });
+    }
+
+    private static void installIcebergEqualityReadQualification(WorkerComponentRefs refs,
+            NativeTaskExecutor original, TaskManager tasks) {
+        refs.icebergEqualityRead().ifPresent(role -> {
+            if (original == null) {
+                throw new IllegalStateException("No original registered Native Iceberg equality READ owner");
+            }
+            var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                    refs.nativeCapabilityInventory());
+            original.installIcebergEqualityRead(new org.pangrova.worker.catalog.NativeIcebergEqualityReadQualification(
+                    tasks.currentAdmissionOwner(), role, actual));
         });
     }
 

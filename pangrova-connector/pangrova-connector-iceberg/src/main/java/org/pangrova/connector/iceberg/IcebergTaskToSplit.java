@@ -14,6 +14,10 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.types.Types;
+import org.pangrova.common.text.Utf8Order;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.DataSplit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,6 +58,32 @@ final class IcebergTaskToSplit {
                                 + ", data file " + task.file().path() + ")");
             }
         }
+        return build(task, qualifiedTableName, readMode, snapshotId, fromSnapshotId, toSnapshotId,
+                tableSchema, columnMappings, extractTypedDeleteFiles(task, tableSchema));
+    }
+
+    /** Only a previously verified SDK closure is eligible for the reserved candidate identity. */
+    DataSplit convertRetainedEqualityCandidate(FileScanTask task, String qualifiedTableName, long snapshotId,
+            Schema tableSchema, List<ColumnMapping> mappings, CatalogExecutionBinding catalog, String root,
+            IcebergRetainedEqualityInputs closure) {
+        if (!task.file().location().equals(closure.data().uri())
+                || !java.util.Objects.equals(task.file().dataSequenceNumber(), closure.dataSequence())
+                || task.deletes().size() != closure.deletes().size()) {
+            throw new IllegalArgumentException("Iceberg equality closure differs from the SDK task");
+        }
+        var split = build(task, qualifiedTableName, "TIME_TRAVEL", snapshotId, 0, 0,
+                tableSchema, mappings, List.of()).toDataSplit().toBuilder().setCatalog(catalog).build();
+        var partitions = split.getPartitionValuesList().stream()
+                .sorted((left, right) -> Utf8Order.compareUnsigned(left.getColumnName(), right.getColumnName()))
+                .toList();
+        var ordinary = split.toBuilder().clearPartitionValues().addAllPartitionValues(partitions).build();
+        var base = ExactSourceReadContract.attachIceberg(ordinary, closure.data().revision(), root);
+        return ExactSourceReadContract.sealIcebergEqualityCandidate(base, closure.dependencyDetails());
+    }
+
+    private IcebergSplit build(FileScanTask task, String qualifiedTableName, String readMode,
+            long snapshotId, long fromSnapshotId, long toSnapshotId, Schema tableSchema,
+            List<ColumnMapping> columnMappings, List<IcebergDeleteFile> deleteFiles) {
         byte[] residualPredicate = expressionConverter.convert(task.residual(), tableSchema)
                 .orElse(new byte[0]);
         long dataSeqNum = task.file().dataSequenceNumber() != null
@@ -74,7 +104,7 @@ final class IcebergTaskToSplit {
                 .readMode(readMode)
                 .fromSnapshotId(fromSnapshotId)
                 .toSnapshotId(toSnapshotId)
-                .deleteFiles(extractTypedDeleteFiles(task, tableSchema))
+                .deleteFiles(deleteFiles)
                 .columnMappings(columnMappings)
                 .residualPredicate(residualPredicate)
                 .build();

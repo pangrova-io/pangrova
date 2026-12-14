@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -32,6 +33,11 @@ class ExactSourceReadFile final : public facebook::velox::ReadFile {
 
   static std::shared_ptr<ExactSourceReadFile> openPaimonMorMember(
       const split::ExactPaimonMorReadContext& group, size_t ordinal,
+      std::shared_ptr<TaskObjectReadBudget> budget,
+      std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation);
+
+  static std::shared_ptr<ExactSourceReadFile> openIcebergEqualityMember(
+      const split::ExactIcebergEqualityReadContext& group, std::optional<size_t> dependency,
       std::shared_ptr<TaskObjectReadBudget> budget,
       std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation);
 

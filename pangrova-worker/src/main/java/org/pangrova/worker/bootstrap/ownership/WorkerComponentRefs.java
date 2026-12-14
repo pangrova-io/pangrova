@@ -258,6 +258,21 @@ public final class WorkerComponentRefs {
         paimonOssLogicalRead = java.util.Optional.of(role);
     }
 
+    private java.util.Optional<org.pangrova.protocol.catalog.IcebergEqualityReadQualification> icebergEqualityRead =
+            java.util.Optional.empty();
+
+    public java.util.Optional<org.pangrova.protocol.catalog.IcebergEqualityReadQualification> icebergEqualityRead() {
+        return icebergEqualityRead;
+    }
+
+    /** Installs the independently accepted profile once, before Native task admission. */
+    public void installIcebergEqualityRead(org.pangrova.protocol.catalog.IcebergEqualityReadQualification role) {
+        if (icebergEqualityRead.isPresent()) {
+            throw new IllegalStateException("Iceberg equality READ is already qualified");
+        }
+        icebergEqualityRead = java.util.Optional.of(role);
+    }
+
     private java.util.Map<LanceIndexQualificationRole,
             org.pangrova.protocol.catalog.LanceOfficialIndexQualification> officialIndexQualifications =
                     java.util.Map.of();

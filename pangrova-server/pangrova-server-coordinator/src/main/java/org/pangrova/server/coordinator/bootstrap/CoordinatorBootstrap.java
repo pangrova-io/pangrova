@@ -90,6 +90,7 @@ public final class CoordinatorBootstrap {
     private MetadataBootstrap metadataBootstrap;
     private PluginConnectorHandleFactory connectorHandleFactory;
     private NativeDatasetControlBootstrap nativeDatasetControl;
+    private org.pangrova.protocol.catalog.IcebergEqualityReadQualification icebergEqualityRead;
     private java.util.Optional<IcebergCompactionCatalogs> icebergCompactionCatalogs = java.util.Optional.empty();
     private org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease<
             org.pangrova.protocol.catalog.PaimonCatalogFormat> paimonFormatLease;
@@ -604,6 +605,9 @@ public final class CoordinatorBootstrap {
                     modelAuthority, secretResolver,
                     new PaimonMowPlacement(compactionDeployment == null ? java.util.List.of()
                             : compactionDeployment.paimonMow()).catalogPolicy());
+            if (icebergEqualityRead != null) {
+                nativeDatasetControl.installIcebergEqualityRead(icebergEqualityRead, nativeReadReceiptPorts);
+            }
             releasePolicies.realtimeEvents().install(nativeDatasetControl);
             releasePolicies.generatedSource().ifPresent(role -> role.install(nativeDatasetControl));
             releasePolicies.selectedOssPartition().ifPresent(nativeDatasetControl::installOriginalOssSelectedRead);
@@ -972,6 +976,21 @@ public final class CoordinatorBootstrap {
         }
         return new org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification(
                 acceptance.cohorts(), verified.observedArtifacts().inventorySha256());
+    }
+
+    /** Receives only the already verified signed profile from the packaged startup owner. */
+    synchronized void configureIcebergEqualityRead(
+            org.pangrova.protocol.catalog.IcebergEqualityReadQualification qualification) {
+        if (icebergEqualityRead != null || nativeDatasetControl != null) {
+            throw new IllegalStateException("Iceberg equality release must be configured once before startup");
+        }
+        if (!config.role().isQuery() || !config.metadataEnabled() || !config.tenantEnabled()
+                || config.shuffleTlsConfig() == null || config.transport().fileCustodyPeerRoster().isEmpty()
+                || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+            throw new IllegalArgumentException("Iceberg equality READ requires authenticated durable query control");
+        }
+        config.requireAuthenticatedTenancy();
+        icebergEqualityRead = java.util.Objects.requireNonNull(qualification);
     }
 
     /** Independent verified Paimon OSS authority; default startup never supplies this read role. */

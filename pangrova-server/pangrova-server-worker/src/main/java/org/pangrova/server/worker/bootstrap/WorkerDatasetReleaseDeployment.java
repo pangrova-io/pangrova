@@ -20,9 +20,10 @@ final class WorkerDatasetReleaseDeployment {
             Optional<VerifiedRole> retainedBlob, Optional<VerifiedDatasetDeployment.ScalarPublication> scalar,
             Optional<VerifiedRole> scalarRead,
             Optional<VerifiedDatasetDeployment.SearchPublication> search, Optional<VerifiedRole> searchRead,
-            Optional<VerifiedRole> paimonSnapshotHistory) {
+            Optional<VerifiedRole> paimonSnapshotHistory, Optional<VerifiedRole> icebergEqualityRead) {
         Roles {
             java.util.Objects.requireNonNull(paimonSnapshotHistory);
+            java.util.Objects.requireNonNull(icebergEqualityRead);
             scalarRead.ifPresent(VerifiedDatasetDeployment::scalarReadWorkerId);
         }
 
@@ -30,7 +31,8 @@ final class WorkerDatasetReleaseDeployment {
                 Optional<VerifiedRole> retainedBlob, Optional<VerifiedDatasetDeployment.ScalarPublication> scalar,
                 Optional<VerifiedRole> scalarRead, Optional<VerifiedDatasetDeployment.SearchPublication> search,
                 Optional<VerifiedRole> searchRead) {
-            this(lanceSelected, paimonLogical, retainedBlob, scalar, scalarRead, search, searchRead, Optional.empty());
+            this(lanceSelected, paimonLogical, retainedBlob, scalar, scalarRead, search, searchRead,
+                    Optional.empty(), Optional.empty());
         }
 
         TrustedOfficialIndexWorkerRelease indexRoles(String workerId) {
@@ -71,6 +73,7 @@ final class WorkerDatasetReleaseDeployment {
                 Optional.ofNullable(roles.get(TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ)),
                 VerifiedDatasetDeployment.searchPublication(roles),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ)),
-                Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY)));
+                Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY)),
+                Optional.ofNullable(roles.get(TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ)));
     }
 }

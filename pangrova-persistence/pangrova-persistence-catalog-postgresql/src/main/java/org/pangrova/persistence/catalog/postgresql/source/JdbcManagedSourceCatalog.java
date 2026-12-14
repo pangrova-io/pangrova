@@ -158,6 +158,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             paimonOssLogicalRead;
     private final java.util.function.Predicate<
             org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource> paimonSnapshotHistory;
+    private final java.util.function.Predicate<RetainedIcebergSnapshot> icebergEqualityRead;
     private static final IcebergCompactionAdmission.FinalPublicationVerifier NO_ICEBERG_FINAL_PUBLICATION =
             (source, settlements, request) -> {
                 throw new UnsupportedOperationException("Exact Iceberg final publication SDK is not installed");
@@ -240,6 +241,33 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> paimonOssLogicalRead,
             java.util.function.Predicate<
                     org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource> history) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                icebergFinalVerifier, paimonMow, paimonOssLogicalRead, history, ignored -> false);
+    }
+
+    /** Adds an independently verified retained Iceberg equality reader without changing existing roles. */
+    public JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> paimonOssLogicalRead,
+            java.util.function.Predicate<
+                    org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource> history,
+            java.util.function.Predicate<RetainedIcebergSnapshot> icebergEqualityRead) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                NO_ICEBERG_FINAL_PUBLICATION, paimonMow, paimonOssLogicalRead, history, icebergEqualityRead);
+    }
+
+    private JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> paimonOssLogicalRead,
+            java.util.function.Predicate<
+                    org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource> history,
+            java.util.function.Predicate<RetainedIcebergSnapshot> icebergEqualityRead) {
+        this.icebergEqualityRead = Objects.requireNonNull(icebergEqualityRead);
         this.paimonSnapshotHistory = Objects.requireNonNull(history);
         this.paimonOssLogicalRead = Objects.requireNonNull(paimonOssLogicalRead);
         this.paimonMow = Objects.requireNonNull(paimonMow);
@@ -1039,6 +1067,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private void requireExecutionOwner(Connection connection, ExecutionAnchor expected) throws SQLException {
         executionFence.requireCurrent(connection, expected.executionId(), expected.ownerId(),
                 expected.ownerIncarnation(), expected.fencingToken());
+    }
+
+    @Override
+    public boolean supportsRetainedIcebergEquality(RetainedIcebergSnapshot snapshot) {
+        return deployment.equals(snapshot.catalog().deployment()) && icebergEqualityRead.test(snapshot);
     }
 
     @Override

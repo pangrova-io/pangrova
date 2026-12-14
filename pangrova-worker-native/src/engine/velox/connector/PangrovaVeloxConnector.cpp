@@ -27,6 +27,7 @@
 
 #include "engine/split/PathUtils.h"
 #include "engine/delete/io/DeleteFileReader.h"
+#include "engine/delete/EqualityDeleteKeyBudget.h"
 #include "engine/delete/RowDeleteFilterFactory.h"
 #include "engine/delete/DeletionVectorRowFilter.h"
 #include "engine/delete/PaimonSnapshotDeletionFilter.h"
@@ -474,6 +475,59 @@ void PangrovaVeloxDataSource::prepareSplitState(
 }
 
 void PangrovaVeloxDataSource::prepareSplitDeletes(const split::SplitConfig& config) {
+  iceberg_equality_fields_.clear();
+  iceberg_equality_visible_type_.reset();
+  if (config.exact_iceberg_equality) {
+    iceberg_delete_identity_.reset();
+    delete_filters_.clear();
+#if PANGROVA_HAS_VELOX_DELETE_READER
+    if (!config.iceberg || config.iceberg->delete_files.empty() || !read_budget_ || !pool_ ||
+        config.exact_source || config.exact_paimon_mor || config.deletion_vector || config.retrieval_candidates ||
+        source_object_identity_requested_ || output_type_->containsChild(kPhysicalRowPositionColumnName)) {
+      throw std::invalid_argument("Exact Iceberg equality task requires an original unfiltered physical scan");
+    }
+    const auto& group = *config.exact_iceberg_equality;
+    delete_filter::EqualityDeleteKeyBudget bounds(group.maximumDecodedKeys(), group.maximumEncodedKeyBytes());
+    for (size_t ordinal = 0; ordinal < config.iceberg->delete_files.size(); ++ordinal) {
+      const auto& deletion = config.iceberg->delete_files[ordinal];
+      if (!deletion.retained_equality || deletion.file_path != group.dependency(ordinal).uri) {
+        throw std::invalid_argument("Exact Iceberg equality read has a different dependency");
+      }
+      const auto& evidence = *deletion.retained_equality;
+      std::vector<std::string> dataColumns;
+      std::vector<std::string> deleteColumns;
+      for (const auto& column : evidence.columns) {
+        dataColumns.push_back(column.data_column);
+        deleteColumns.push_back(column.delete_column);
+      }
+      const auto handle = resource::ExactSourceReadFile::openIcebergEqualityMember(
+          group, ordinal, read_budget_, pool_->shared_from_this(), cancellation_token_);
+      std::vector<facebook::velox::TypePtr> types;
+      auto keys = delete_filter::DeleteFileReader::readExactEqualityKeys(
+          handle, evidence.content_sha256, deleteColumns, bounds, &types);
+      if (types.size() != dataColumns.size()) {
+        throw std::invalid_argument("Exact Iceberg equality dependency returned a different key arity");
+      }
+      for (size_t column = 0; column < types.size(); ++column) {
+        using facebook::velox::TypeKind;
+        const auto kind = types[column]->kind();
+        if (kind != TypeKind::INTEGER && kind != TypeKind::BIGINT && kind != TypeKind::BOOLEAN &&
+            kind != TypeKind::VARCHAR && kind != TypeKind::VARBINARY) {
+          throw std::invalid_argument("Exact Iceberg equality read has an unqualified key type");
+        }
+        auto [entry, inserted] = iceberg_equality_fields_.try_emplace(dataColumns.at(column), types[column]);
+        if (!inserted && !entry->second->equivalent(*types[column])) {
+          throw std::invalid_argument("Exact Iceberg equality dependencies disagree on a key type");
+        }
+      }
+      delete_filters_.push_back(std::make_unique<delete_filter::EqualityDeleteFilter>(
+          std::move(dataColumns), std::move(keys)));
+    }
+    return;
+#else
+    throw std::runtime_error("Exact Iceberg equality reader requires the qualified Native Parquet build");
+#endif
+  }
   std::optional<IcebergDeleteIdentity> identity;
   if (config.iceberg && !config.iceberg->delete_files.empty() && read_budget_
       && !config.source_snapshot.empty() && !config.data_object_id.empty()
@@ -515,7 +569,8 @@ void PangrovaVeloxDataSource::createReaderPair(
   const auto& target_type = requestedType ? requestedType : output_type_;
   // Exact sources are opened exclusively by the scoped provider SPI. The
   // legacy path converter applies only to the ambient Velox filesystem.
-  const bool exactSource = splitConfig.exact_source || splitConfig.exact_paimon_mor;
+  const bool exactSource =
+      splitConfig.exact_source || splitConfig.exact_paimon_mor || splitConfig.exact_iceberg_equality;
   const auto cleanPath = exactSource ? splitConfig.file_path
       : split::normalizeToS3Uri(split::stripFilePrefix(splitConfig.file_path));
   const auto format = resolveFileFormat(splitConfig.file_format);
@@ -531,6 +586,10 @@ void PangrovaVeloxDataSource::createReaderPair(
       throw std::invalid_argument("Paimon merge member differs from its original exact identity");
     }
     readFile = resource::ExactSourceReadFile::openPaimonMorMember(group, *splitConfig.exact_paimon_member,
+        read_budget_, pool_ ? pool_->shared_from_this() : nullptr, cancellation_token_);
+  } else if (splitConfig.exact_iceberg_equality) {
+    const auto& group = *splitConfig.exact_iceberg_equality;
+    readFile = resource::ExactSourceReadFile::openIcebergEqualityMember(group, std::nullopt,
         read_budget_, pool_ ? pool_->shared_from_this() : nullptr, cancellation_token_);
   } else if (splitConfig.exact_source) {
     const auto& exact = *splitConfig.exact_source;
@@ -750,6 +809,27 @@ void PangrovaVeloxDataSource::createReaderPair(
     throw std::runtime_error(
         "Query plan and split disagree on materialized retrieval scoring");
   }
+  if (splitConfig.exact_iceberg_equality) {
+    iceberg_equality_visible_type_ = facebook::velox::ROW(reader_names, reader_types);
+    std::vector<std::string> keys;
+    keys.reserve(iceberg_equality_fields_.size());
+    for (const auto& field : iceberg_equality_fields_) keys.push_back(field.first);
+    std::sort(keys.begin(), keys.end());
+    for (const auto& name : keys) {
+      const auto& expected = iceberg_equality_fields_.at(name);
+      const auto channel = outReader->rowType()->getChildIdxIfExists(name);
+      if (!channel || !outReader->rowType()->childAt(*channel)->equivalent(*expected)) {
+        throw std::invalid_argument("Exact Iceberg data file lacks its physical equality key type");
+      }
+      const auto projected = std::find(reader_names.begin(), reader_names.end(), name);
+      if (projected == reader_names.end()) {
+        reader_names.push_back(name);
+        reader_types.push_back(expected);
+      } else if (!reader_types.at(projected - reader_names.begin())->equivalent(*expected)) {
+        throw std::invalid_argument("Exact Iceberg projection changes an equality key's physical type");
+      }
+    }
+  }
   auto readerType = facebook::velox::ROW(
       std::move(reader_names), std::move(reader_types));
 
@@ -924,7 +1004,7 @@ void PangrovaVeloxDataSource::openVeloxReader(
   velox_reader_.reset();
   velox_row_reader_.reset();
 
-  const auto filePath = split.exact_source ? split.file_path
+  const auto filePath = (split.exact_source || split.exact_iceberg_equality) ? split.file_path
       : split::normalizeToS3Uri(split::stripFilePrefix(split.file_path));
 
   try {
@@ -1426,7 +1506,24 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
     return std::static_pointer_cast<facebook::velox::RowVector>(
         facebook::velox::BaseVector::create(output_type_, 0, pool_));
   }
+  if (iceberg_equality_visible_type_) {
+    rowVector = applyDeleteFilter(std::move(rowVector), firstPhysicalRow);
+    if (!rowVector || rowVector->size() == 0) {
+      return std::static_pointer_cast<facebook::velox::RowVector>(
+          facebook::velox::BaseVector::create(output_type_, 0, pool_));
+    }
+  }
   if (parquet_uuid_read_plan_) rowVector = parquet_uuid_read_plan_->convert(rowVector);
+  if (iceberg_equality_visible_type_) {
+    std::vector<facebook::velox::VectorPtr> visible;
+    visible.reserve(iceberg_equality_visible_type_->size());
+    for (size_t i = 0; i < iceberg_equality_visible_type_->size(); ++i) {
+      visible.push_back(rowVector->childAt(i));
+    }
+    const auto size = rowVector->size();
+    rowVector = std::make_shared<facebook::velox::RowVector>(
+        pool_, iceberg_equality_visible_type_, rowVector->nulls(), size, std::move(visible));
+  }
   if (parquet_requested_reader_type_) {
     rowVector = restoreParquetReaderProjection(std::move(rowVector));
   }
@@ -1488,7 +1585,7 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
           output_type_, 0, pool_);
       return std::dynamic_pointer_cast<facebook::velox::RowVector>(emptyVector);
     }
-  } else if (applyDeletes) {
+  } else if (applyDeletes && !iceberg_equality_visible_type_) {
     rowVector = applyDeleteFilter(rowVector, firstPhysicalRow);
     if (!rowVector || rowVector->size() == 0) {
       // All rows deleted — return empty vector (not nullopt, which

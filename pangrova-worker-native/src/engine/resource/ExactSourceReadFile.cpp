@@ -46,6 +46,15 @@ std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::openPaimonMorMember(
       std::move(cancellation), [&] { return openScopedPaimonMorSourceReader(group, ordinal); });
 }
 
+std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::openIcebergEqualityMember(
+    const split::ExactIcebergEqualityReadContext& group, std::optional<size_t> dependency,
+    std::shared_ptr<TaskObjectReadBudget> budget,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation) {
+  return openOriginal(dependency ? group.dependency(*dependency) : group.data(), group.deadlineEpochMs(),
+      std::move(budget), std::move(pool), std::move(cancellation),
+      [&] { return openScopedIcebergEqualityMember(group, dependency); });
+}
+
 std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::openPaimonDeletionVector(
     const split::ExactSourceReadContext& context, std::shared_ptr<TaskObjectReadBudget> budget,
     std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation) {
