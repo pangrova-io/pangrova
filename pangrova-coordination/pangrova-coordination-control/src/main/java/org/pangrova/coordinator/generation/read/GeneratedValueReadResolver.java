@@ -103,14 +103,9 @@ public final class GeneratedValueReadResolver {
         if (binding == null) {
             throw new IllegalStateException("Compiled read has no admitted connector binding for " + table);
         }
-        String snapshot = singleSnapshot(splits);
-        if (binding.snapshotId().isPresent()
-                && !Long.toString(binding.snapshotId().orElseThrow()).equals(snapshot)) {
-            throw new IllegalStateException("Generated query split differs from the admitted snapshot");
-        }
         var declaration = binding.declaration().requireExactDeclaration();
         var definitions = GeneratedColumnMetadataCodec.decode(declaration.properties());
-        return new ReadSource(table, splits, snapshot, binding, declaration, definitions);
+        return new ReadSource(table, splits, binding, declaration, definitions);
     }
 
     private void bindRead(QuerySession actor, ReadSite site, int ordinal, ReadSource source,
@@ -121,11 +116,12 @@ public final class GeneratedValueReadResolver {
         // A synchronous target is a physically stored value from its own table commit.
         // Only the explicitly deferred definitions may consult the separate generation publication.
         if (deferred.isEmpty()) return;
+        var snapshot = source.snapshot();
         var declaration = source.captureGeneratedDeclaration();
         for (var definition : deferred) {
             if (!site.usesColumn(definition.getTargetColumn())) continue;
             String node = actor.queryId() + ":generated-read:" + ordinal + ":" + definition.getTargetColumn();
-            var publication = new PublicationRead(source.table, definition.getTargetColumn(), source.snapshot);
+            var publication = new PublicationRead(source.table, definition.getTargetColumn(), snapshot);
             var template = publications.computeIfAbsent(publication, key ->
                     artifacts.resolveRetainedTemplate(actor.tenantId(), key.table().toString(),
                             key.column(), key.snapshot(), source.splits, () -> sourceProof(actor, source),
@@ -172,27 +168,35 @@ public final class GeneratedValueReadResolver {
     private static final class ReadSource {
         private final QualifiedTableName table;
         private final List<DataSplit> splits;
-        private final String snapshot;
         private final ConnectorReadSelection selected;
         private final ConnectorTableMetadata declaration;
         private final GeneratedColumnSet definitions;
         private final NamedStruct schema;
         private WriteDeclarationSnapshot digest;
 
-        private ReadSource(QualifiedTableName table, List<DataSplit> splits, String snapshot,
+        private ReadSource(QualifiedTableName table, List<DataSplit> splits,
                 ConnectorReadSelection selected, ConnectorTableMetadata declaration, GeneratedColumnSet definitions) {
             this.table = table;
             this.selected = selected;
             this.splits = splits;
-            this.snapshot = snapshot;
             this.declaration = declaration;
             this.definitions = definitions;
             this.schema = NativeDatasetSchemaCompiler.compile(declaration.typedColumns()).schema();
         }
 
+        /** Resolved only for deferred targets; metadata relations may enumerate distinct publications. */
+        private String snapshot() {
+            String value = singleSnapshot(splits);
+            if (selected.snapshotId().isPresent()
+                    && !Long.toString(selected.snapshotId().orElseThrow()).equals(value)) {
+                throw new IllegalStateException("Generated query split differs from the admitted snapshot");
+            }
+            return value;
+        }
+
         private WriteDeclarationSnapshot captureGeneratedDeclaration() {
             if (digest == null) {
-                parseSnapshot(snapshot);
+                parseSnapshot(snapshot());
                 digest = WriteDeclarationSnapshot.capture(table, declaration, definitions.toByteArray(), true);
             }
             return digest;

@@ -87,6 +87,39 @@ class GeneratedValueReadResolverIntegrationTest {
     }
 
     @Test
+    void metadataReadWithoutGeneratedTargetsMaySpanDistinctSourcePublications() throws Exception {
+        try (var fixture = fixture()) {
+            long version = fixture.table().currentSnapshot().snapshotId();
+            var binding = source(fixture, null).get(0).readBinding().orElseThrow();
+            var declared = binding.declaration().metadata();
+            var withoutGenerated = new ConnectorTableMetadata(declared.table(), declared.columns(),
+                    declared.typedColumns(), Map.of());
+            var declaration = new org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata(
+                    withoutGenerated, org.pangrova.connector.api.enums.TableDeclarationEvidence.EXACT);
+            var metadataBinding = new org.pangrova.connector.api.metadata.table.ConnectorReadSelection(
+                    binding.handle(), declaration, binding.statistics(), binding.state(), binding.snapshotId(),
+                    binding.sourceIdentity(), binding.schemaIdentity(), binding.statisticsVersion(),
+                    binding.physicalOwner());
+            var sources = List.of(new org.pangrova.planner.analysis.SplitSourceDescriptor(
+                    "lake", "db", "documents", org.pangrova.connector.api.metadata.Constraint.EMPTY,
+                    withoutGenerated.columns(), java.util.Optional.of(metadataBinding)));
+            var distinct = List.of(
+                    DataSplit.newBuilder().setSplitId("receipt-1").setConnectorId("iceberg")
+                            .setSourceId(SOURCE).setSourceSnapshot("paimon-publication-v1:a:1")
+                            .setDataObjectId("receipt-one").setOpaqueLocation("receipt-one").build(),
+                    DataSplit.newBuilder().setSplitId("receipt-2").setConnectorId("iceberg")
+                            .setSourceId(SOURCE).setSourceSnapshot("paimon-publication-v1:a:2")
+                            .setDataObjectId("receipt-two").setOpaqueLocation("receipt-two").build());
+            assertThat(bind(fixture.resolver(), plan(withoutGenerated), ACTOR, distinct, sources)
+                    .operatorBindings()).isEmpty();
+            // A read that actually needs deferred generated values still requires one admitted snapshot.
+            assertThatThrownBy(() -> bind(fixture.resolver(), plan(metadata(fixture, version)), ACTOR,
+                    distinct, source(fixture, null)))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("distinct source snapshots");
+        }
+    }
+
+    @Test
     void retrievalIdentityMayExtendOnlyTheExactDeclaredScanSchema() throws Exception {
         try (var fixture = fixture()) {
             long version = fixture.table().currentSnapshot().snapshotId();
