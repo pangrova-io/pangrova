@@ -8,6 +8,8 @@ import org.pangrova.coordinator.query.execution.split.QuerySplit;
 import org.pangrova.query.api.enums.StageState;
 import org.pangrova.query.api.stage.StageCompletionCallback;
 import org.pangrova.connector.api.enums.FileGranularity;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.planner.analysis.SplitSourceDescriptor;
 
 import java.util.List;
 import java.util.Map;
@@ -659,11 +661,14 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                     state.queryId(), plan.stageId());
         }
         // The lineage owner joins these revisions to the captured logical sources; the wire split
-        // is the only authority for what this stage actually reads.
+        // is the only authority for what this stage actually reads. Metadata relations pin one
+        // admitted relation identity while their splits may name distinct accepted records.
+        var relationRevisions = metadataRelationRevisions(fetched.sources().descriptors());
         for (QuerySplit split : plannedSplits) {
             var data = split.data();
             sourceSnapshots.observe(state.queryId(), data.getSourceId(),
-                    data.getConnectorId().isEmpty() ? null : data.getConnectorId(), data.getSourceSnapshot());
+                    data.getConnectorId().isEmpty() ? null : data.getConnectorId(),
+                    relationRevisions.getOrDefault(data.getSourceId(), data.getSourceSnapshot()));
         }
         var dispatch = new LeafStageDispatcher.LeafDispatch(
                 state.execution(), plan, boundPlan, plannedSplits, state.workerSelector(),
@@ -868,5 +873,18 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
 
     private record PreparedStage(
             StageNode plan, LeafStageDispatcher.LeafDispatch dispatch, StageRequestPlan durablePlan) {}
+
+    /** Metadata relations pin one admitted relation identity; their splits may name distinct records. */
+    static Map<String, String> metadataRelationRevisions(List<SplitSourceDescriptor> descriptors) {
+        var revisions = new java.util.HashMap<String, String>();
+        for (var descriptor : descriptors) {
+            descriptor.readBinding().ifPresent(binding -> {
+                if (binding.state() == ReadSnapshotState.METADATA) {
+                    revisions.put(descriptor.qualifiedName(), binding.sourceIdentity());
+                }
+            });
+        }
+        return revisions;
+    }
 
 }
