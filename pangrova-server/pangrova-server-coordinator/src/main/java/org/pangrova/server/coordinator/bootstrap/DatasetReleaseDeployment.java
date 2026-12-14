@@ -40,6 +40,7 @@ final class DatasetReleaseDeployment {
                 Optional.ofNullable(roles.get(TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ)),
-                Optional.ofNullable(roles.get(TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON)));
+                Optional.ofNullable(roles.get(TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON)),
+                Optional.ofNullable(roles.get(TrustedReleaseRole.DATASET_SINGLETON_TERMINAL_EXPORT)));
     }
 }

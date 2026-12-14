@@ -197,7 +197,7 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         var runtime = new org.pangrova.coordinator.query.execution.dispatch.dag.control
                 .DurableStageRuntime.Dependencies(
                 dependencies.stages(), workerManager, scheduler, epochSupplier, leaseDuration,
-                this::registerGraphBeforeSend, this::attachGraphAcknowledgement,
+                this::registerBeforeSend, this::attachAcknowledgement,
                 dependencies.exchanges(), traceContexts, taskTracker::placementLoad, sourceReads);
         this.graphs = new org.pangrova.coordinator.generation.runtime.DurableGenerationGraphs(
                 new org.pangrova.coordinator.generation.runtime.DurableGenerationGraphs.Dependencies(
@@ -358,27 +358,27 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         return Math.max(0, worker.availableMemoryBytes() - reserved);
     }
 
-    private void registerGraphBeforeSend(PreparedTask task, SubmitTaskRequest bound) {
+    private void registerBeforeSend(PreparedTask task, SubmitTaskRequest bound) {
         var identity = bound.taskRequest().getAttempt();
         String taskId = identity.getTaskId();
-        var attempt = graphAttempt(task, identity);
+        var attempt = preparedAttempt(task, identity);
         if (supportsMultipartControl(bound)) {
             attempt.multipart = new GenerationMultipartTaskControl(multipartJournal, task.evidence(),
                     () -> active.get(taskId) == attempt ? attempt.confirmedLease() : null, clock);
         }
         if (active.putIfAbsent(taskId, attempt) != null) {
-            throw new IllegalStateException("Duplicate exact durable graph task identity");
+            throw new IllegalStateException("Duplicate exact durable task identity");
         }
     }
 
-    private void attachGraphAcknowledgement(PreparedTask task,
+    private void attachAcknowledgement(PreparedTask task,
             java.util.concurrent.CompletableFuture<DispatchResult> acknowledgement) {
         String taskId = task.request().taskRequest().getAttempt().getTaskId();
         // A deadline failure can precede entry into transport. Keep the same
         // committed lease for ordinary drain/retry, but without a multipart control.
-        var attempt = active.computeIfAbsent(taskId, ignored -> graphAttempt(task, null));
+        var attempt = active.computeIfAbsent(taskId, ignored -> preparedAttempt(task, null));
         if (attempt.prepared != task) {
-            throw new IllegalStateException("Duplicate exact durable graph task identity");
+            throw new IllegalStateException("Duplicate exact durable task identity");
         }
         // The prepared evidence is needed during submission only. Release the
         // graph snapshot once the acknowledgement belongs to this active attempt.
@@ -386,7 +386,7 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         acknowledgement.whenComplete((result, failure) -> onDispatchSettled(taskId, result, failure));
     }
 
-    private static ActiveAttempt graphAttempt(PreparedTask task, TaskAttemptId boundIdentity) {
+    private static ActiveAttempt preparedAttempt(PreparedTask task, TaskAttemptId boundIdentity) {
         return new ActiveAttempt(task.lease(), task.worker(), task.lease().expiresAt(),
                 TaskMemoryGrant.totalBytes(task.request().taskRequest().getResourceGrant()), task, boundIdentity);
     }
@@ -411,7 +411,7 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
     private void dispatch(GenerationLease lease, Instant now) {
         GenerationDispatchRequestFactory.PreparedRequest prepared =
                 requestFactory.prepare(lease, now);
-        var support = sourceReads.workerSupport(prepared.job(), prepared.request());
+        var support = sourceReads.workerSupport(prepared.evidence().job(), prepared.request());
         List<WorkerInfo> candidates = scheduler.eligibleWorkersForTenant(
                 prepared.maxMemoryBytes(), workerManager.getActiveWorkers(), lease.tenantId()).stream()
                 .filter(candidate -> unreservedMemory(candidate) >= prepared.maxMemoryBytes())
@@ -422,27 +422,11 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
                 prepared.bindings(), WorkerInfo::capabilityInventory)
                 .orElseThrow(() -> workerSelectionFailure(
                         candidates, prepared.bindings(), prepared.maxMemoryBytes()));
-        String taskId = prepared.taskId();
-        ActiveAttempt attempt = new ActiveAttempt(
-                lease, worker, lease.expiresAt(), prepared.maxMemoryBytes());
-        try {
-            if (active.putIfAbsent(taskId, attempt) != null) {
-                throw new IllegalStateException("duplicate active artifact task identity");
-            }
-            partitions.dispatch(prepared.request(), worker).acknowledgement().whenComplete(
-                    (result, failure) -> onDispatchSettled(taskId, result, failure));
-        } catch (RuntimeException failure) {
-            if (taskTracker.getTaskRequest(taskId) != null) {
-                attempt.retryReason = rootMessage(failure);
-                attempt.cancelling = true;
-                cancelActiveTask(taskId, attempt);
-                return;
-            }
-            // The sole partition boundary has not registered/sent any request.
-            // Only this locally prepared candidate may be discarded here.
-            active.remove(taskId, attempt);
-            throw failure;
-        }
+        // A single partition needs the same original lease and fully bound attempt
+        // as an exchange-backed graph, even if the Worker calls back before HTTP returns.
+        var task = new PreparedTask(prepared.evidence(), worker, prepared.request());
+        var issued = partitions.dispatch(task.request(), worker, bound -> registerBeforeSend(task, bound));
+        attachAcknowledgement(task, issued.acknowledgement());
     }
 
     static IllegalStateException workerSelectionFailure(
@@ -722,12 +706,6 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         private volatile boolean acknowledged;
         private volatile boolean cancelling;
         private volatile String retryReason;
-
-        private ActiveAttempt(
-                GenerationLease lease, WorkerInfo worker, Instant expiresAt,
-                long memoryGrantBytes) {
-            this(lease, worker, expiresAt, memoryGrantBytes, null, null);
-        }
 
         private ActiveAttempt(GenerationLease lease, WorkerInfo worker, Instant expiresAt,
                 long memoryGrantBytes, PreparedTask prepared, TaskAttemptId boundIdentity) {

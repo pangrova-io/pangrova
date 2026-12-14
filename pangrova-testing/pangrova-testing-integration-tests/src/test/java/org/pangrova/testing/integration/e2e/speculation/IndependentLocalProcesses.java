@@ -303,14 +303,14 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     void enrollOrdinaryWorkers() throws Exception {
-        enrollOrdinaryWorkers(false);
+        enrollOrdinaryWorkers(() -> {});
     }
 
     void enrollRealtimeEventWorkers() throws Exception {
-        enrollOrdinaryWorkers(true);
+        enrollOrdinaryWorkers(this::configureRealtimeEventProbe);
     }
 
-    private void enrollOrdinaryWorkers(boolean qualifyRealtimeEvents) throws Exception {
+    private void enrollOrdinaryWorkers(WhileCoordinatorStopped configure) throws Exception {
         var peers = new LinkedHashMap<String, org.pangrova.coordination.api.membership.WorkerRegistrationIdentity>();
         for (var worker : workers.entrySet()) {
             requireAlive(worker.getValue());
@@ -332,7 +332,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         reports.setMembershipUnavailable(true);
         try {
             stopCoordinator();
-            if (qualifyRealtimeEvents) configureRealtimeEventProbe();
+            configure.run();
             JsonMapperFactory.shared().writeValue(ordinaryRoster().toFile(),
                     Map.of("version", 1, "port", ordinaryReceiptPort, "peers", peers));
             launchQueryCoordinator();
@@ -542,6 +542,39 @@ final class IndependentLocalProcesses implements AutoCloseable {
         reports.enableWorkerTls(org.pangrova.testing.testkit.security.TestHttpsEndpoint.serverContext(
                 tls.root(), coordinatorIdentity));
         stageStorage = storage;
+    }
+
+    void enrollSingletonExportProbe(long snapshot) throws Exception {
+        enrollOrdinaryWorkers(() -> {
+            coordinator = null;
+            var registration = acceptedWorkers.get(workerId(1)).request();
+            var directory = enableCoordinatorQualification(MaterializedDatasetQualificationMain.class,
+                    "pangrova.test.materialized-qualification", "singleton-terminal");
+            var inventory = Files.write(directory.resolve("registered-worker.pb"),
+                    CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray());
+            MaterializedDatasetQualificationMain.write(directory.resolve("preflight.json"),
+                    new MaterializedDatasetQualificationMain.Preflight(
+                            LocalRuntimeArtifacts.hash(artifacts.roleArtifact("coordinator")), artifacts.manifestSha256(),
+                            artifacts.nativeSha256(), registration.workerId(), LocalRuntimeArtifacts.hash(inventory),
+                            Map.of("lake.db.docs", Long.toString(snapshot)),
+                            MaterializedDatasetQualificationMain.Probe.SINGLETON_TERMINAL));
+        });
+    }
+
+    void enrollVerifiedSingletonExport(String source, Path report) throws Exception {
+        var registration = acceptedWorkers.get(workerId(1)).request();
+        var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
+        coordinatorReleaseArguments = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts, source,
+                "ICEBERG", Map.of(TrustedReleaseRole.DATASET_SINGLETON_TERMINAL_EXPORT, report), inventory);
+        coordinatorQualification = null;
+        enrollOrdinaryWorkers();
+    }
+
+    void configureMultipartExport(IndependentStageStorage storage) throws Exception {
+        if (artifactRoot != null) throw new IllegalStateException("Already configured a destination");
+        configureStageStorage(storage);
+        enableOrdinaryWriteReceipts();
+        artifactRoot = "s3://" + storage.sourceBucket() + "/warehouse/dataset-artifacts";
     }
 
     org.pangrova.client.http.FileTransportConfig fileTransportConfig() {
@@ -1432,7 +1465,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
         if ("coordinator".equals(name)) command.addAll(coordinatorReleaseArguments);
         if (name.startsWith(nodeName + "-worker-")) command.addAll(workerReleaseArguments);
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
-        if (stageStorage != null) stageStorage.configureEnvironment(builder.environment());
+        if (stageStorage != null) {
+            stageStorage.configureEnvironment(builder.environment());
+            if (name.startsWith(nodeName + "-worker-")) {
+                builder.environment().put("PANGROVA_NATIVE_S3_CA_BUNDLE", stageStorage.certificate().toString());
+            }
+        }
         Path nativeOssTrust = originalOssBlobTrustCa != null ? originalOssBlobTrustCa : ossQualificationCa;
         if (nativeOssTrust != null && name.startsWith(nodeName + "-worker-")) {
             builder.environment().put("PANGROVA_NATIVE_OSS_CA_BUNDLE", nativeOssTrust.toString());

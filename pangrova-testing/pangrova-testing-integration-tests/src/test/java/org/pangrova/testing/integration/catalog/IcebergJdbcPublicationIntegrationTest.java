@@ -724,6 +724,19 @@ public class IcebergJdbcPublicationIntegrationTest {
                 .hasMessageContaining("differs from the committed snapshot");
     }
 
+    /** One physical split with a deterministic sequence, large enough for a multipart Arrow export. */
+    public static long publishSequenceForSql(DataSource db, SourceCatalogDeclaration catalog,
+            String tenant, String principal, Supplier<ObjectStoreAccessorProvider> stores, Path spool, int count)
+            throws Exception {
+        var data = draft(catalog.properties().get("warehouse") + "/db/docs", spool, 0, count);
+        var first = IcebergWriteObjectAuthorityIntegrationTest.prepareRegistered(db, catalog, stores,
+                        "none", org.apache.iceberg.SortOrder.unsorted(), tenant, principal)
+                .record(db, List.of(data.fragment()), tenant, principal);
+        var base = initialize(db, first, stores, spool);
+        upload(first, data, base.inventory(), stores, spool);
+        return write(first, base.metadata().metadataFileLocation(), stores, spool).publishedVersion();
+    }
+
     public record SqlSnapshots(long first, long second, String firstKey, String secondKey) {}
 
     /** Publish two real Worker winner Parquet files to the catalog already owned by the SQL Coordinator. */
@@ -896,6 +909,10 @@ public class IcebergJdbcPublicationIntegrationTest {
     }
 
     private static Draft draft(String root, Path spool, long value) throws IOException {
+        return draft(root, spool, value, 1);
+    }
+
+    private static Draft draft(String root, Path spool, long value, int count) throws IOException {
         var local = spool.resolve("worker-" + UUID.randomUUID() + ".parquet");
         var spec = IcebergWriteObjectAuthorityIntegrationTest.SPEC;
         var schema = IcebergWriteObjectAuthorityIntegrationTest.SCHEMA;
@@ -903,8 +920,10 @@ public class IcebergJdbcPublicationIntegrationTest {
                 .schema(schema).withSpec(spec).createWriterFunc(GenericParquetWriter::create).build();
         try (writer) {
             var row = GenericRecord.create(schema);
-            row.setField("id", value);
-            writer.write(row);
+            for (int index = 0; index < count; index++) {
+                row.setField("id", value + index);
+                writer.write(row);
+            }
         }
         var data = DataFiles.builder(spec).copy(writer.toDataFile())
                 .withPath(root + "/data/" + UUID.randomUUID() + ".parquet").build();

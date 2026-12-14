@@ -16,6 +16,8 @@ import java.util.function.BooleanSupplier;
 
 /** Bounded synchronous exchange on the already installed original task channel. */
 final class OriginalTaskControlExchange {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(OriginalTaskControlExchange.class);
+
     private OriginalTaskControlExchange() {}
 
     static byte[] exchange(HttpClient client, BooleanSupplier active,
@@ -32,6 +34,7 @@ final class OriginalTaskControlExchange {
         var pending = client.sendAsync(request, info -> {
             if (info.statusCode() != HttpURLConnection.HTTP_OK || info.headers().firstValue("Content-Type")
                     .filter(TaskStatusWire.MEDIA_TYPE::equalsIgnoreCase).isEmpty()) {
+                LOG.warn("event=original_task_ack_rejected status={}", info.statusCode());
                 throw new IllegalStateException("No original task acknowledgement");
             }
             return HttpResponse.BodySubscribers.ofByteArrayConsumer(next -> next.ifPresent(chunk -> {
@@ -53,6 +56,8 @@ final class OriginalTaskControlExchange {
             throw new IllegalStateException("Original task exchange did not confirm its outcome", interrupted);
         } catch (ExecutionException | TimeoutException failure) {
             pending.cancel(true);
+            var cause = failure.getCause() == null ? failure : failure.getCause();
+            LOG.warn("event=original_task_ack_unconfirmed type={}", cause.getClass().getSimpleName());
             throw new IllegalStateException("Original task outcome unknown", failure);
         }
     }

@@ -42,13 +42,23 @@ public final class DatasetPhysicalServingPolicy {
 
     private final Optional<Qualification> release;
     private final Optional<Qualification> singletonRelease;
+    private final Optional<Qualification> singletonTerminalExportRelease;
     private final Optional<Qualification> terminalExportRelease;
     private final Optional<Qualification> computeExportRelease;
     private final Optional<Qualification> publicMaterializedRelease;
 
     private DatasetPhysicalServingPolicy(Optional<Qualification> release, Optional<Qualification> singletonRelease,
             Optional<Qualification> terminalExportRelease, Optional<Qualification> computeExportRelease,
-            Optional<Qualification> publicMaterializedRelease) {
+            Optional<Qualification> publicMaterializedRelease, Optional<Qualification> singletonTerminalExportRelease) {
+        this.singletonTerminalExportRelease = singletonTerminalExportRelease;
+        singletonTerminalExportRelease.ifPresent(single -> {
+            if (single.sourceCohorts().stream().anyMatch(cohort -> cohort.size() != 1)
+                    || List.of(release, singletonRelease, terminalExportRelease, computeExportRelease,
+                            publicMaterializedRelease).stream()
+                            .anyMatch(other -> differentArtifact(other, single.coordinatorArtifactSha256()))) {
+                throw new IllegalArgumentException("Singleton export requires separate same-release evidence");
+            }
+        });
         this.release = release;
         this.singletonRelease = singletonRelease;
         this.terminalExportRelease = terminalExportRelease;
@@ -59,7 +69,8 @@ public final class DatasetPhysicalServingPolicy {
     /** No public physical capability until independent release acceptance exists. */
     public static DatasetPhysicalServingPolicy unavailable() {
         return new DatasetPhysicalServingPolicy(
-                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     /** Consumed by a release owner only, with the independently observed current artifact identity. */
@@ -70,7 +81,8 @@ public final class DatasetPhysicalServingPolicy {
             throw new IllegalArgumentException("Physical qualification belongs to another Coordinator artifact");
         }
         return new DatasetPhysicalServingPolicy(
-                Optional.of(proof), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.of(proof), Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     /** A separate positive same-release terminal export observation; it never enables public physical reads. */
@@ -85,7 +97,8 @@ public final class DatasetPhysicalServingPolicy {
             throw new IllegalArgumentException("Terminal export qualification belongs to another Coordinator artifact");
         }
         return new DatasetPhysicalServingPolicy(
-                release, singletonRelease, Optional.of(proof), computeExportRelease, publicMaterializedRelease);
+                release, singletonRelease, Optional.of(proof), computeExportRelease,
+                publicMaterializedRelease, singletonTerminalExportRelease);
     }
 
     /** Independent same-release retained compute evidence, not inferred from terminal output acceptance. */
@@ -100,7 +113,8 @@ public final class DatasetPhysicalServingPolicy {
             throw new IllegalArgumentException("Compute export qualification belongs to another Coordinator artifact");
         }
         return new DatasetPhysicalServingPolicy(
-                release, singletonRelease, terminalExportRelease, Optional.of(proof), publicMaterializedRelease);
+                release, singletonRelease, terminalExportRelease, Optional.of(proof),
+                publicMaterializedRelease, singletonTerminalExportRelease);
     }
 
     /** Separate full-chain release evidence for the ordinary materialized Dataset serving route. */
@@ -115,7 +129,7 @@ public final class DatasetPhysicalServingPolicy {
             throw new IllegalArgumentException("Materialized Dataset qualification belongs to another release");
         }
         return new DatasetPhysicalServingPolicy(release, singletonRelease, terminalExportRelease, computeExportRelease,
-                Optional.of(proof));
+                Optional.of(proof), singletonTerminalExportRelease);
     }
 
     /** Separate S3 singleton qualification; a same-format vector grant cannot stand in for it. */
@@ -133,7 +147,18 @@ public final class DatasetPhysicalServingPolicy {
                     "Singleton Dataset qualification requires separate same-release evidence");
         }
         return new DatasetPhysicalServingPolicy(release, Optional.of(proof), terminalExportRelease,
-                computeExportRelease, publicMaterializedRelease);
+                computeExportRelease, publicMaterializedRelease, singletonTerminalExportRelease);
+    }
+
+    /** Only one exact retained source at the terminal sink. No shuffle or physical serving authority. */
+    public DatasetPhysicalServingPolicy withQualifiedSingletonTerminalExport(String runningCoordinatorArtifactSha256,
+            Qualification proof) {
+        if (singletonTerminalExportRelease.isPresent()
+                || !Sha256Digests.equalSha256(runningCoordinatorArtifactSha256, proof.coordinatorArtifactSha256())) {
+            throw new IllegalArgumentException("Singleton terminal export requires its original release");
+        }
+        return new DatasetPhysicalServingPolicy(release, singletonRelease, terminalExportRelease, computeExportRelease,
+                publicMaterializedRelease, Optional.of(proof));
     }
 
     boolean approvesSingleton(List<TrainingDatasetStatementService.SourceVersion> sources) {
@@ -162,16 +187,16 @@ public final class DatasetPhysicalServingPolicy {
     }
 
     Optional<String> terminalExportInventory(List<TrainingDatasetStatementService.SourceVersion> sources) {
-        return exportInventory(sources, terminalExportRelease);
+        return exportInventory(sources, sources.size() == 1 ? singletonTerminalExportRelease : terminalExportRelease);
     }
 
     Optional<String> computeExportInventory(List<TrainingDatasetStatementService.SourceVersion> sources) {
-        return exportInventory(sources, computeExportRelease);
+        return sources.size() < 2 ? Optional.empty() : exportInventory(sources, computeExportRelease);
     }
 
     private static Optional<String> exportInventory(List<TrainingDatasetStatementService.SourceVersion> sources,
             Optional<Qualification> qualified) {
-        if (sources.size() < 2 || qualified.isEmpty()) return Optional.empty();
+        if (sources.isEmpty() || qualified.isEmpty()) return Optional.empty();
         try {
             var formats = sources.stream().map(source -> ConnectorFormat.fromFormatName(source.format()))
                     .collect(java.util.stream.Collectors.toUnmodifiableSet());
@@ -182,12 +207,14 @@ public final class DatasetPhysicalServingPolicy {
         }
     }
 
-    boolean terminalExportEnabled() { return terminalExportRelease.isPresent(); }
+    boolean terminalExportEnabled() {
+        return terminalExportRelease.isPresent() || singletonTerminalExportRelease.isPresent();
+    }
 
     boolean computeExportEnabled() { return computeExportRelease.isPresent(); }
 
     boolean publicMaterializedEnabled() {
-        return publicMaterializedRelease.isPresent() && terminalExportEnabled() && computeExportEnabled();
+        return publicMaterializedRelease.isPresent() && terminalExportRelease.isPresent() && computeExportEnabled();
     }
 
     Optional<String> publicMaterializedInventory(List<TrainingDatasetStatementService.SourceVersion> sources) {

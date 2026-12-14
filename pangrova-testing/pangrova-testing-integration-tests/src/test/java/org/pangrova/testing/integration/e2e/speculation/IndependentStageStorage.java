@@ -18,6 +18,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.s3.blob.S3BlobStorage;
 import org.pangrova.testing.testkit.MinioContainer;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.MountableFile;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -64,9 +65,15 @@ final class IndependentStageStorage implements AutoCloseable {
     }
 
     private void start() throws Exception {
-        try (var input = getClass().getResourceAsStream("/shuffle-fixture/tls/localhost-cert.pem")) {
-            if (input == null) throw new IOException("Missing TLS certificate fixture");
-            Files.copy(input, certificate);
+        // Trust an issuer, not a self-signed server leaf. The JVM and the scoped
+        // Native exact-version reader both verify this same HTTPS endpoint.
+        Path server = directory.resolve("server.pem");
+        Path keyFile = directory.resolve("server-key.pem");
+        try (var authority = new TestTlsAuthority(directory)) {
+            var identity = authority.issue("minio", "localhost", false);
+            Files.copy(authority.root(), certificate);
+            Files.copy(identity.certificateChain(), server);
+            Files.copy(identity.privateKey(), keyFile);
         }
         var store = KeyStore.getInstance("PKCS12");
         store.load(null, null);
@@ -81,10 +88,8 @@ final class IndependentStageStorage implements AutoCloseable {
         minio = MinioContainer.create().withExposedPorts(9000)
                 .withEnv("MINIO_ROOT_USER", ACCESS).withEnv("MINIO_ROOT_PASSWORD", secret)
                 .withEnv("MINIO_KMS_SECRET_KEY", "stage-pilot:" + randomKey())
-                .withCopyFileToContainer(MountableFile.forClasspathResource(
-                        "shuffle-fixture/tls/localhost-cert.pem", 0644), "/certs/public.crt")
-                .withCopyFileToContainer(MountableFile.forClasspathResource(
-                        "shuffle-fixture/tls/localhost-key.pem", 0600), "/certs/private.key")
+                .withCopyFileToContainer(MountableFile.forHostPath(server, 0644), "/certs/public.crt")
+                .withCopyFileToContainer(MountableFile.forHostPath(keyFile, 0600), "/certs/private.key")
                 .withCommand("server", "--certs-dir", "/certs", "/data");
         minio.start();
         if (!List.of("localhost", "127.0.0.1", "::1").contains(minio.getHost())) {
@@ -92,7 +97,7 @@ final class IndependentStageStorage implements AutoCloseable {
         }
         endpoint = URI.create("https://localhost:" + minio.getMappedPort(9000));
         objects = S3Client.builder().region(Region.US_EAST_1).endpointOverride(endpoint)
-                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create(ACCESS, secret)))
+                .credentialsProvider(credentials())
                 .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build())
                 .httpClientBuilder(Apache5HttpClient.builder().tlsTrustManagersProvider(managers::getTrustManagers))
                 .build();
@@ -110,6 +115,14 @@ final class IndependentStageStorage implements AutoCloseable {
         try (var storage = new S3BlobStorage(objects, settings)) {
             backend = storage.backendIdentitySha256();
         }
+    }
+
+    org.pangrova.testing.testkit.security.TestJvmTrustStore trustSdkInIsolatedJvm() {
+        return org.pangrova.testing.testkit.security.TestJvmTrustStore.install(truststore, trustPassword);
+    }
+
+    StaticCredentialsProvider credentials() {
+        return StaticCredentialsProvider.create(AwsBasicCredentials.create(ACCESS, secret));
     }
 
     String backendSha256() { return backend; }

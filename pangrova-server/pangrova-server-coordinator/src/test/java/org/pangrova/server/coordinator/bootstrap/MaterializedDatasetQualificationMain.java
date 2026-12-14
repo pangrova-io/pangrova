@@ -66,7 +66,7 @@ public final class MaterializedDatasetQualificationMain {
 
     public record Publication(String manifest, long rows) {}
 
-    public enum Probe { TERMINAL, COMPUTE }
+    public enum Probe { TERMINAL, COMPUTE, SINGLETON_TERMINAL }
 
     public record Preflight(String coordinator, String roles, String nativeLibrary, String worker, String inventory,
             Map<String, String> snapshots, Probe probe) {}
@@ -92,8 +92,8 @@ public final class MaterializedDatasetQualificationMain {
         Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdown, "coordinator-shutdown"));
         try {
             bootstrap.start();
-            if (probe != null) qualifyMixed(bootstrap, directory, probe);
-            else qualify(bootstrap, directory);
+            if (probe == null) qualify(bootstrap, directory);
+            else if (probe.probe() != Probe.SINGLETON_TERMINAL) qualifyMixed(bootstrap, directory, probe);
             bootstrap.awaitShutdown();
         } finally {
             bootstrap.shutdown();
@@ -124,6 +124,9 @@ public final class MaterializedDatasetQualificationMain {
                 Set.of(Set.of(ConnectorFormat.ICEBERG, ConnectorFormat.PAIMON, ConnectorFormat.LANCE)));
         var base = DatasetPhysicalServingPolicy.unavailable();
         var privateOnly = switch (probe.probe()) {
+            case SINGLETON_TERMINAL -> base.withQualifiedSingletonTerminalExport(coordinator,
+                    new DatasetPhysicalServingPolicy.Qualification(coordinator, preflight, digest,
+                            Set.of(Set.of(ConnectorFormat.ICEBERG))));
             case TERMINAL -> base.withQualifiedTerminalExport(coordinator, candidate);
             case COMPUTE -> base.withQualifiedComputeExport(coordinator, candidate);
         };

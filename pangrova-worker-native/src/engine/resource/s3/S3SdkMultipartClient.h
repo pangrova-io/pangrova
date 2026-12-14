@@ -39,6 +39,8 @@ class S3SdkMultipartClient final : public ScopedMultipartTransport {
       const std::shared_ptr<std::iostream>& source, uint64_t size) const override;
   NativeMultipartCompletionReceipt complete(const NativeMultipartUploadReceipt& upload,
       std::span<const NativeMultipartPartReceipt> parts) const override;
+  std::string resumedPartChecksum(std::iostream& source) const override;
+  void verifyCompletedPolicy(const NativeMultipartCompletionReceipt& completion) const override;
   void abort(const NativeMultipartUploadReceipt& upload) const override;
 
  private:

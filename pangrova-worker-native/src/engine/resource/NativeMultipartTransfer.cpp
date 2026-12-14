@@ -143,12 +143,17 @@ NativeMultipartCompletionReceipt uploadReserved(std::istream& source, const Arti
   } else {
     upload = *state.upload;
   }
+  std::vector<std::string> checksums(count);
   for (uint32_t number = 1; number <= count; ++number) {
     checkpoint();
     const auto expected = partSize(state.target.size, number);
     const auto bytes = payload.readNext(partBuffer.first(expected));
     if (bytes.size() != expected) throw FileContentError("Multipart spool window is incomplete");
-    if (number <= state.acknowledgedParts) continue;
+    if (number <= state.acknowledgedParts) {
+      PartStream stream(partBuffer.first(expected));
+      checksums[number - 1] = transport.resumedPartChecksum(stream);
+      continue;
+    }
     auto stream = std::make_shared<PartStream>(partBuffer.first(expected));
     checkpoint();
     journal.beginPart(number);
@@ -156,6 +161,7 @@ NativeMultipartCompletionReceipt uploadReserved(std::istream& source, const Arti
     requireOriginalPart(receipt, upload, number);
     // Preserve the original ACK before any later checkpoint or reuse.
     journal.recordPart(receipt);
+    checksums[number - 1] = receipt.checksumCrc32;
   }
   payload.finish();
 
@@ -169,6 +175,7 @@ NativeMultipartCompletionReceipt uploadReserved(std::istream& source, const Arti
     }
     for (auto& part : page) {
       requireOriginalPart(part, upload, static_cast<uint32_t>(original.size() + 1));
+      part.checksumCrc32 = std::move(checksums[original.size()]);
       original.push_back(std::move(part));
     }
   }
@@ -258,6 +265,10 @@ ArtifactObjectRevision NativeMultipartTransfer::publishVerified(
   if (!state.verification) reserved.emplace(readBudget.begin(draft.content().size));
   auto completion = uploadReserved(source, draft, partBuffer, transport, *journal, state,
       encryption, kmsKey, checkpoint);
+  if (!state.verification) {
+    checkpoint();
+    transport.verifyCompletedPolicy(completion);
+  }
   auto readback = verifyReserved(draft, ordinal, partBuffer, independent, readBudget,
       reserved ? &*reserved : nullptr, *journal, checkpoint);
   if (readback.versionId != completion.versionId || readback.target != completion.upload.target ||

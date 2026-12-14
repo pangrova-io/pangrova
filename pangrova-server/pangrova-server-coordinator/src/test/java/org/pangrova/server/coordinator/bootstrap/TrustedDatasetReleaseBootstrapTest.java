@@ -54,12 +54,14 @@ class TrustedDatasetReleaseBootstrapTest {
         assertThat(bootstrap.retainedSelectedOssDataset()).isEmpty();
     }
 
-    @Test
-    void signedSingletonRoleDoesNotBorrowVectorOrMaterializedApproval(@TempDir Path root) throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = TrustedReleaseRole.class,
+            names = {"DATASET_PHYSICAL_SINGLETON", "DATASET_SINGLETON_TERMINAL_EXPORT"})
+    void signedSingletonRoleDoesNotBorrowVectorOrMaterializedApproval(TrustedReleaseRole role,
+            @TempDir Path root) throws Exception {
         var release = new TrustedReleaseEvidence.Release("f".repeat(40), "singleton-fixture",
                 "linux-x86_64", "9", "1");
         var fixture = new EvidenceFixture(root, release);
-        var role = TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON;
         var proof = fixture.verify(role, Set.of("ICEBERG"));
         var signer = Signature.getInstance("Ed25519");
         signer.initSign(fixture.keys.getPrivate());
@@ -75,7 +77,11 @@ class TrustedDatasetReleaseBootstrapTest {
                         "registeredWorkerInventory", fixture.inventory.toString(),
                         "proofs", java.util.List.of(signed))));
         var datasets = DatasetReleaseDeployment.verify(key, manifest, fixture.coordinator);
-        assertThat(datasets.physicalSingleton()).isPresent();
+        assertThat(datasets.physicalSingleton().isPresent())
+                .isEqualTo(role == TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON);
+        assertThat(datasets.singletonTerminalExport().isPresent())
+                .isEqualTo(role == TrustedReleaseRole.DATASET_SINGLETON_TERMINAL_EXPORT);
+        assertThat(datasets.terminalExport()).isEmpty();
         assertThat(datasets.physicalVector()).isEmpty();
         assertThat(datasets.publicMaterialized()).isEmpty();
         assertThat(datasets.policy(Optional.empty())).isPresent();

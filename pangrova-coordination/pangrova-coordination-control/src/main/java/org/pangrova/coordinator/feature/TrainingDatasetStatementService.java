@@ -1262,7 +1262,8 @@ public final class TrainingDatasetStatementService {
         }
         var version = requireExportVersion(job);
         var members = lifecycle.sourceHolds(version.definition().key());
-        if (!version.definition().retainedMaterializedVector(members.size())) return Optional.empty();
+        if (!version.definition().retainedMaterializedVector(members.size())
+                && (compute || !singleMaterializedExport(version, members))) return Optional.empty();
         var storage = storageAuthority.requireCurrent(version);
         if (!storage.getRequireS3Version() || storage.getExactRevisionScopeSha256().size() != 32) {
             return Optional.empty();
@@ -1278,7 +1279,13 @@ public final class TrainingDatasetStatementService {
         return compute ? servingPolicy.computeExportInventory(cohort) : servingPolicy.terminalExportInventory(cohort);
     }
 
-    /** Metadata only for the original private retained materialized job, after its committed claim. */
+    private static boolean singleMaterializedExport(Version version, List<SourceHoldStatus> members) {
+        var definition = version.definition();
+        return members.size() == 1 && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED
+                && !definition.publicSourceVector() && !definition.privateSingletonQualification();
+    }
+
+    /** Recheck the original retained cohort after the durable claim, before selecting exact receipts. */
     @org.pangrova.common.api.annotation.Internal
     public List<org.pangrova.protocol.v2.DataSplit> prepareExportReadReceiptCandidates(GenerationJob job,
             List<org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation
@@ -1287,9 +1294,10 @@ public final class TrainingDatasetStatementService {
         var version = requireExportVersion(job);
         var key = version.definition().key();
         var stored = lifecycle.sourceHolds(key);
-        if (!version.definition().retainedMaterializedVector(stored.size())) {
+        if (!version.definition().retainedMaterializedVector(stored.size())
+                && !(singleMaterializedExport(version, stored) && terminalExportInventory(job).isPresent())) {
             throw new org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException(
-                    "Exact materialized receipt planning requires its original retained vector");
+                    "Exact materialized receipt planning requires its original qualified sources");
         }
         var logical = catalog.findTrainingDataset(key.id(), key.version()).orElseThrow();
         var members = DatasetRetainedSourceAuthority.validate(version, logical, stored);

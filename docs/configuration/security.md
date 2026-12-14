@@ -144,6 +144,11 @@ registered process for the original attempt. The private `POST /v1/task/generati
 operation carries bounded control messages. Payload bytes stay on the Worker and storage path.
 
 Chunks larger than 8 MiB use the journal and an independent read of the completed version.
+For S3 the Worker submits each acknowledged ETag and CRC32 in part order. After a restart it
+recomputes the CRC32 from the original spool and validates the full digest before completion.
+Grant access to HEAD the original version. The Worker checks the expected owner, version,
+ETag, length and requested encryption (including the exact KMS key when configured) before
+the independent byte read. A missing encryption acknowledgement on this HEAD blocks adoption.
 Smaller chunks and chunks of exactly 8 MiB use the existing single-object write. The multipart
 settings apply only to multipart transfers. A missing acknowledgement, missing verification or
 mismatched digest prevents page adoption. Preserve the original transfer records for investigation

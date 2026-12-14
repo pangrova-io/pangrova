@@ -63,8 +63,19 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         key, version, data = self.exact_original()
-        self.server.operations.append(f"head:{key}:{version}")
+        policy = "x-amz-expected-bucket-owner" in self.headers
+        if policy:
+            self.original_request()
+            check(self.headers.get("If-Match") == '"complete-original"', "original policy ETag")
+            operation = f"policy:{key}:{version}"
+        else:
+            operation = f"head:{key}:{version}"
+        self.server.operations.append(operation)
         self.send_response(200)
+        if policy:
+            self.send_header("x-amz-server-side-encryption", "aws:kms" if key == KMS else "AES256")
+            if key == KMS and self.server.operations.count(operation) == 1:
+                self.send_header("x-amz-server-side-encryption-aws-kms-key-id", KMS_ARN)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("x-amz-version-id", version)
         self.send_header("ETag", '"complete-original"')
@@ -101,7 +112,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             key, query = self.original_request()
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             encryption = "aws:kms" if key == KMS else "AES256"
-            policy = [("x-amz-server-side-encryption", encryption)]
+            # The AES256 provider proves its policy only on version-pinned HEAD.
+            policy = [] if key == FIRST else [("x-amz-server-side-encryption", encryption)]
             if key == KMS:
                 policy.append(("x-amz-server-side-encryption-aws-kms-key-id", KMS_ARN))
             if "uploads" in query:
@@ -130,6 +142,10 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             expected_entries = [("1", '"part-1"')] if key == KMS else [("1", '"part-1"'), ("2", '"part-2"')]
             check(entries == expected_entries, "ordered original ETag receipts")
             check(self.server.parts.get(key) == ([1] if key == KMS else [1, 2]), "actual joined original parts")
+            for entry in document.findall("{*}Part"):
+                number = int(entry.findtext("{*}PartNumber"))
+                check(entry.findtext("{*}ChecksumCRC32") == crc32(self.server.part_bodies[key][number]),
+                      "original part CRC32 in completion")
             self.server.operations.append(f"complete:{key}")
             xml = (f"<CompleteMultipartUploadResult{NS}><Location>fixture</Location><Bucket>{BUCKET}</Bucket>"
                    f"<Key>{key}</Key><ETag>&quot;complete-original&quot;</ETag></CompleteMultipartUploadResult>")
@@ -219,7 +235,10 @@ def main(binary, readback):
             check(not server.errors, server.errors)
             check(result.returncode == 0, f"actual SDK returned {result.returncode}")
             expected = ["versioning", f"init:{FIRST}", f"part:{FIRST}:1", f"part:{FIRST}:2", f"complete:{FIRST}",
+                        f"policy:{FIRST}:original-provider-version",
                         "versioning", f"init:{KMS}", f"part:{KMS}:1", f"complete:{KMS}",
+                        f"policy:{KMS}:kms-provider-version",
+                        f"policy:{KMS}:kms-provider-version",
                         "versioning", f"init:{CANCELED}", "abort", "observe-aborted"]
             if readback:
                 expected += [f"head:{FIRST}:original-provider-version",

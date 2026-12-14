@@ -24,6 +24,11 @@ class ScopedMultipartTransport {
       uint32_t partNumber, const std::shared_ptr<std::iostream>& source, uint64_t size) const = 0;
   virtual NativeMultipartCompletionReceipt complete(const NativeMultipartUploadReceipt& upload,
       std::span<const NativeMultipartPartReceipt> parts) const = 0;
+  // Only transports with a part checksum in their completion protocol need this.
+  virtual std::string resumedPartChecksum(std::iostream&) const { return {}; }
+  // Provider-specific policy checks run after the immutable completion is journaled,
+  // before the independent reader can attest to that version.
+  virtual void verifyCompletedPolicy(const NativeMultipartCompletionReceipt&) const {}
   virtual void abort(const NativeMultipartUploadReceipt& upload) const = 0;
 };
 

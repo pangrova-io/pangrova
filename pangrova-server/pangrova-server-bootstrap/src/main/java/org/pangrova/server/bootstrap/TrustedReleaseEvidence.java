@@ -83,7 +83,7 @@ public final class TrustedReleaseEvidence {
             cohorts = Set.copyOf(cohorts);
             int maximum = switch (role) {
                 case SYNCHRONOUS_GENERATED_WRITE -> MAX_FORMATS;
-                case DATASET_PHYSICAL_VECTOR, DATASET_PHYSICAL_SINGLETON,
+                case DATASET_PHYSICAL_VECTOR, DATASET_PHYSICAL_SINGLETON, DATASET_SINGLETON_TERMINAL_EXPORT,
                         DATASET_TERMINAL_EXPORT, DATASET_COMPUTE_EXPORT,
                         DATASET_PUBLIC_MATERIALIZED -> MAX_DATASET_COHORTS;
                 case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
@@ -115,7 +115,8 @@ public final class TrustedReleaseEvidence {
                     .anyMatch(cohort -> !cohort.matches("ICEBERG112:EQUALITY_READ_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Expected independent retained Iceberg equality cohorts");
             }
-            if (role == TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON && cohorts.stream()
+            if ((role == TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON
+                    || role == TrustedReleaseRole.DATASET_SINGLETON_TERMINAL_EXPORT) && cohorts.stream()
                     .anyMatch(cohort -> !Set.of("ICEBERG", "PAIMON", "LANCE").contains(cohort))) {
                 throw new IllegalArgumentException("Expected independent canonical S3 singleton cohorts");
             }

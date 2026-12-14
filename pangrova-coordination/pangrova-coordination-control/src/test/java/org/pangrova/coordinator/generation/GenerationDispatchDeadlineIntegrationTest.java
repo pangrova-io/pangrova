@@ -92,7 +92,10 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
     @ValueSource(longs = {30_000, 600_000})
     void canonicalDeadlineCannotExceedInitialLeaseEvenAfterDatabaseRenewal(long timeoutMillis) {
         var lease = claim(timeoutMillis);
-        var request = factory.prepare(lease, NOW).request().taskRequest();
+        var prepared = factory.prepare(lease, NOW);
+        assertThat(prepared.evidence().lease()).isEqualTo(lease);
+        assertThat(prepared.evidence().job().jobId()).isEqualTo(lease.jobId());
+        var request = prepared.request().taskRequest();
         long expected = Math.min(lease.expiresAt().toEpochMilli(), NOW.toEpochMilli() + timeoutMillis);
         assertThat(request.getDeadlineEpochMs()).isEqualTo(expected);
         assertThat(request.getOperatorBindingsList()).allSatisfy(binding ->
@@ -116,9 +119,11 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
         assertThat(confirmedExpiry).isEqualTo(NOW.plusSeconds(10).plus(Duration.ofMinutes(10)));
         var confirmedLease = lease.withConfirmedExpiry(confirmedExpiry);
         var preparedLease = ModelAuthorityFixtures.artifacts().stages(dataSource)
-                .prepareLeasedPartition(confirmedLease, renewedAt, prepared -> prepared.lease());
+                .prepareLeasedPartition(confirmedLease, renewedAt, partition -> partition.lease());
         assertThat(preparedLease).isEqualTo(confirmedLease);
-        var rebound = factory.prepare(lease, renewedAt).request().taskRequest();
+        var original = factory.prepare(lease, renewedAt);
+        assertThat(original.evidence().lease()).isEqualTo(lease);
+        var rebound = original.request().taskRequest();
         assertThat(rebound.getDeadlineEpochMs()).isLessThanOrEqualTo(lease.expiresAt().toEpochMilli());
         assertThat(request.getDeadlineEpochMs()).isEqualTo(expected);
         assertThatThrownBy(() -> factory.prepare(lease, lease.expiresAt()))

@@ -16,7 +16,7 @@ public final class VerifiedDatasetDeployment {
     public static final String KEY = "--dataset-trust-key";
     public static final String MANIFEST = "--dataset-release";
     private static final Set<TrustedReleaseRole> ROLES = Set.of(TrustedReleaseRole.DATASET_PHYSICAL_VECTOR,
-            TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON,
+            TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON, TrustedReleaseRole.DATASET_SINGLETON_TERMINAL_EXPORT,
             TrustedReleaseRole.DATASET_TERMINAL_EXPORT, TrustedReleaseRole.DATASET_COMPUTE_EXPORT,
             TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED, TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ,
             TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ, TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY,

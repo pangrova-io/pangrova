@@ -31,6 +31,9 @@ struct NativeMultipartPartReceipt {
   uint32_t partNumber;
   uint64_t size;
   std::string etag;
+  // Transient completion metadata, derived again from the verified spool on resume.
+  // It never replaces the journal's upload ID, ordinal, size or original ETag.
+  std::string checksumCrc32{};
 };
 // Completion is the provider's original ACK, not independently verified bytes
 // or a publication. The caller must persist it before any readback.

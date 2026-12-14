@@ -98,7 +98,22 @@ int qualify(const std::string& endpoint) {
   S3SdkMultipartClient resumed(settings, bucket, key, target.uri);
   auto body2 = std::make_shared<std::stringstream>(std::string(137, 'b'));
   auto part2 = resumed.uploadPart(upload, 2, body2, 137);
+  const auto originalChecksum = part1.checksumCrc32;
+  part1.checksumCrc32.clear();
+  try {
+    resumed.complete(upload, std::vector{part1, part2});
+    throw std::runtime_error("Missing part checksum accepted");
+  } catch (const std::invalid_argument& error) {
+    if (std::string(error.what()) != "Missing S3 multipart part CRC32") throw;
+  }
+  body1->clear();
+  body1->seekg(0);
+  part1.checksumCrc32 = resumed.resumedPartChecksum(*body1);
+  if (part1.checksumCrc32 != originalChecksum) {
+    throw std::runtime_error("Resumed part CRC32 differs");
+  }
   auto completion = resumed.complete(upload, std::vector{part1, part2});
+  resumed.verifyCompletedPolicy(completion);
   if (completion.upload != upload || completion.versionId != "original-provider-version"
       || completion.etag != "\"complete-original\"") {
     throw std::runtime_error("Expected original exact S3 completion acknowledgement");
@@ -113,6 +128,15 @@ int qualify(const std::string& endpoint) {
   auto kmsBody = std::make_shared<std::stringstream>(std::string(137, 'k'));
   auto kmsPart = kms.uploadPart(kmsUpload, 1, kmsBody, encrypted.size);
   auto kmsCompletion = kms.complete(kmsUpload, std::vector{kmsPart});
+  kms.verifyCompletedPolicy(kmsCompletion);
+  bool rejected = false;
+  try {
+    kms.verifyCompletedPolicy(kmsCompletion);
+  } catch (const std::runtime_error& error) {
+    if (std::string(error.what()) != "S3 multipart acknowledgement does not report its original encryption") throw;
+    rejected = true;
+  }
+  if (!rejected) throw std::runtime_error("Missing KMS evidence accepted");
   if (kmsCompletion.upload != kmsUpload || kmsCompletion.versionId != "kms-provider-version") {
     throw std::runtime_error("Expected original KMS-encrypted S3 completion acknowledgement");
   }

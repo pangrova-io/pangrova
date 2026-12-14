@@ -4,7 +4,7 @@ import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurablePartitionRequest;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation;
-import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PreparedPartition;
 import org.pangrova.generation.api.page.GenerationLease;
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
@@ -37,22 +37,19 @@ final class GenerationDispatchRequestFactory {
             var request = DurablePartitionRequest.prepare(evidence,
                     new DurablePartitionRequest.ExchangeAccess(lease.executionAnchor().fencingToken(),
                             List.of(), null, null, null), now, traceContexts.capture());
-            var prepared = new PreparedRequest(request.taskRequest().getAttempt().getTaskId(),
-                    evidence.authority().dispatchSpec().maxMemoryBytes(),
-                    request.taskRequest().getOperatorBindingsList(), request, evidence.job());
-            return new ClaimedRequest(evidence.job(), prepared);
+            return new PreparedRequest(evidence, request);
         });
-        var old = claimed.request();
-        var hydrated = sourceReads.revalidate(claimed.job(), List.of(old.request())).get(0);
-        return new PreparedRequest(old.taskId(), old.maxMemoryBytes(), old.bindings(), hydrated, claimed.job());
+        var hydrated = sourceReads.revalidate(claimed.evidence().job(), List.of(claimed.request())).get(0);
+        return new PreparedRequest(claimed.evidence(), hydrated);
     }
 
-    private record ClaimedRequest(GenerationJob job, PreparedRequest request) {}
+    record PreparedRequest(PreparedPartition evidence, SubmitTaskRequest request) {
+        long maxMemoryBytes() {
+            return evidence.authority().dispatchSpec().maxMemoryBytes();
+        }
 
-    record PreparedRequest(String taskId, long maxMemoryBytes, List<OperatorBinding> bindings,
-            SubmitTaskRequest request, GenerationJob job) {
-        PreparedRequest {
-            bindings = List.copyOf(bindings);
+        List<OperatorBinding> bindings() {
+            return request.taskRequest().getOperatorBindingsList();
         }
     }
 }

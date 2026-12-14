@@ -10,6 +10,7 @@
 #include <aws/s3/model/CompletedPart.h>
 #include <aws/s3/model/CreateMultipartUploadRequest.h>
 #include <aws/s3/model/GetBucketVersioningRequest.h>
+#include <aws/s3/model/HeadObjectRequest.h>
 #include <aws/s3/model/ListPartsRequest.h>
 #include <aws/s3/model/UploadPartRequest.h>
 
@@ -87,6 +88,17 @@ void requireEncryption(const Receipt& receipt, const std::string& encryption, co
     throw std::runtime_error("S3 multipart acknowledgement does not report its original encryption");
   }
 }
+
+// Some S3 endpoints acknowledge the upload and version without echoing the
+// encryption headers. Reject any contradiction here. A version-pinned HEAD
+// must still positively prove the exact policy before verification.
+template <typename Receipt>
+void checkReportedEncryption(const Receipt& receipt, const std::string& encryption, const std::string& key) {
+  if (receipt.GetServerSideEncryption() != model::ServerSideEncryption::NOT_SET ||
+      !receipt.GetSSEKMSKeyId().empty()) {
+    requireEncryption(receipt, encryption, key);
+  }
+}
 }  // namespace
 
 S3SdkMultipartClient::S3SdkMultipartClient(Settings settings, std::string bucket,
@@ -151,7 +163,7 @@ NativeMultipartUploadReceipt S3SdkMultipartClient::begin(const NativeMultipartTa
   auto result = client_->CreateMultipartUpload(request);
   requireAcknowledged(result, "S3 multipart initiation unacknowledged");
   const auto& receipt = result.GetResult();
-  requireEncryption(receipt, encryption_, kmsKey_);
+  checkReportedEncryption(receipt, encryption_, kmsKey_);
   if (plain(receipt.GetBucket()) != bucket_ || plain(receipt.GetKey()) != objectKey_
       || !validField(plain(receipt.GetUploadId()), 1024)) {
     throw std::runtime_error("S3 multipart lacks its original target acknowledgement");
@@ -176,22 +188,29 @@ NativeMultipartPartReceipt S3SdkMultipartClient::uploadPart(const NativeMultipar
   }
   // The official SDK computes the same CRC32 contract as the shared JVM
   // provider. The already borrowed task buffer is never materialized again.
-  const auto checksum = Aws::Utils::HashingUtils::Base64Encode(Aws::Utils::HashingUtils::CalculateCRC32(*source));
+  const auto checksum = resumedPartChecksum(*source);
   source->clear();
   source->seekg(start);
   if (!source->good() || checksum.empty()) throw std::runtime_error("S3 multipart part checksum unavailable");
   model::UploadPartRequest request;
   request.WithBucket(bucket_.c_str()).WithKey(objectKey_.c_str()).WithExpectedBucketOwner(expectedOwner_.c_str())
       .WithUploadId(upload.uploadId.c_str()).WithPartNumber(static_cast<int>(partNumber))
-      .WithContentLength(static_cast<long long>(size)).WithChecksumCRC32(checksum);
+      .WithContentLength(static_cast<long long>(size)).WithChecksumCRC32(checksum.c_str());
   request.SetBody(source);
   auto result = client_->UploadPart(request);
   requireAcknowledged(result, "S3 multipart part unacknowledged");
   const auto& receipt = result.GetResult();
-  if (!validField(plain(receipt.GetETag()), 256) || receipt.GetChecksumCRC32() != checksum) {
+  checkReportedEncryption(receipt, encryption_, kmsKey_);
+  if (!validField(plain(receipt.GetETag()), 256) || plain(receipt.GetChecksumCRC32()) != checksum) {
     throw std::runtime_error("S3 multipart part lacks original checksum and ETag acknowledgement");
   }
-  return {upload.uploadId, partNumber, size, plain(receipt.GetETag())};
+  return {upload.uploadId, partNumber, size, plain(receipt.GetETag()), checksum};
+}
+
+std::string S3SdkMultipartClient::resumedPartChecksum(std::iostream& source) const {
+  const auto crc = Aws::Utils::HashingUtils::CalculateCRC32(source);
+  if (crc.GetLength() != 4) throw std::runtime_error("S3 multipart CRC32 unavailable");
+  return plain(Aws::Utils::HashingUtils::Base64Encode(crc));
 }
 
 NativeMultipartCompletionReceipt S3SdkMultipartClient::complete(const NativeMultipartUploadReceipt& upload,
@@ -210,7 +229,11 @@ NativeMultipartCompletionReceipt S3SdkMultipartClient::complete(const NativeMult
     }
     bytes += part.size;
     model::CompletedPart receipt;
-    receipt.WithPartNumber(static_cast<int>(part.partNumber)).WithETag(part.etag.c_str());
+    if (part.checksumCrc32.size() != 8 || !part.checksumCrc32.ends_with("==")) {
+      throw std::invalid_argument("Missing S3 multipart part CRC32");
+    }
+    receipt.WithPartNumber(static_cast<int>(part.partNumber)).WithETag(part.etag.c_str())
+        .WithChecksumCRC32(part.checksumCrc32.c_str());
     original.push_back(std::move(receipt));
   }
   if (bytes != upload.target.size) throw std::invalid_argument("S3 multipart original length differs");
@@ -224,7 +247,7 @@ NativeMultipartCompletionReceipt S3SdkMultipartClient::complete(const NativeMult
   auto result = client_->CompleteMultipartUpload(request);
   requireAcknowledged(result, "S3 multipart completion unacknowledged");
   const auto& receipt = result.GetResult();
-  requireEncryption(receipt, encryption_, kmsKey_);
+  checkReportedEncryption(receipt, encryption_, kmsKey_);
   const auto version = plain(receipt.GetVersionId());
   if (plain(receipt.GetBucket()) != bucket_ || plain(receipt.GetKey()) != objectKey_
       || !validField(plain(receipt.GetETag()), 256) || !validField(version, 1024)
@@ -232,6 +255,25 @@ NativeMultipartCompletionReceipt S3SdkMultipartClient::complete(const NativeMult
     throw std::runtime_error("S3 multipart completion lacks original immutable acknowledgement");
   }
   return {upload, version, plain(receipt.GetETag())};
+}
+
+void S3SdkMultipartClient::verifyCompletedPolicy(const NativeMultipartCompletionReceipt& completion) const {
+  requireUpload(completion.upload);
+  if (!validField(completion.versionId, 1024) || completion.versionId == "null" ||
+      !validField(completion.etag, 256)) {
+    throw std::invalid_argument("Missing original S3 version or ETag");
+  }
+  model::HeadObjectRequest request;
+  request.WithBucket(bucket_.c_str()).WithKey(objectKey_.c_str()).WithExpectedBucketOwner(expectedOwner_.c_str())
+      .WithVersionId(completion.versionId.c_str()).WithIfMatch(completion.etag.c_str());
+  const auto result = client_->HeadObject(request);
+  requireAcknowledged(result, "S3 multipart encryption observation unacknowledged");
+  const auto& observed = result.GetResult();
+  if (plain(observed.GetVersionId()) != completion.versionId || plain(observed.GetETag()) != completion.etag ||
+      observed.GetContentLength() != static_cast<long long>(completion.upload.target.size)) {
+    throw std::runtime_error("S3 multipart encryption observation differs from its original object");
+  }
+  requireEncryption(observed, encryption_, kmsKey_);
 }
 
 void S3SdkMultipartClient::abort(const NativeMultipartUploadReceipt& upload) const {

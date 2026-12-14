@@ -46,6 +46,7 @@ import org.pangrova.protocol.rest.task.TaskStatusWire;
 @Produces(TaskStatusWire.MEDIA_TYPE)
 @Consumes(TaskStatusWire.MEDIA_TYPE)
 public final class CoordinatorTaskResource {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(CoordinatorTaskResource.class);
 
     private final TaskStatusReceiver receiver;
 
@@ -289,10 +290,18 @@ public final class CoordinatorTaskResource {
             byte[] reply = custody.orElseThrow().generationMultipart(chain[0], body);
             return Response.ok(reply, TaskStatusWire.MEDIA_TYPE).build();
         } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
-            return Response.status(Response.Status.BAD_REQUEST).build();
+            return multipartRejected(Response.Status.BAD_REQUEST, malformed);
         } catch (IllegalStateException unavailable) {
-            return Response.status(Response.Status.CONFLICT).build();
+            return multipartRejected(Response.Status.CONFLICT, unavailable);
         }
+    }
+
+    private static Response multipartRejected(Response.Status status, Exception failure) {
+        // Exception text may contain a signed URI or a provider receipt. Retain only the rejection site.
+        var trace = failure.getStackTrace();
+        LOG.warn("event=generation_multipart_rejected status={} type={} site={}", status.getStatusCode(),
+                failure.getClass().getSimpleName(), trace.length == 0 ? "unknown" : trace[0].toString());
+        return Response.status(status).build();
     }
 
     /** No deployment is admitted by default. File custody is never a progress or terminal status. */

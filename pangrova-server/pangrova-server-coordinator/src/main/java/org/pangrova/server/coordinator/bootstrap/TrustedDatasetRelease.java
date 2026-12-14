@@ -33,10 +33,12 @@ public record TrustedDatasetRelease(
         Optional<org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole> searchRead,
         Optional<TrustedReleaseEvidence.VerifiedRole> paimonSnapshotHistory,
         Optional<TrustedReleaseEvidence.VerifiedRole> icebergEqualityRead,
-        Optional<TrustedReleaseEvidence.VerifiedRole> physicalSingleton) {
+        Optional<TrustedReleaseEvidence.VerifiedRole> physicalSingleton,
+        Optional<TrustedReleaseEvidence.VerifiedRole> singletonTerminalExport) {
     public TrustedDatasetRelease {
         Objects.requireNonNull(physicalVector);
         Objects.requireNonNull(physicalSingleton);
+        Objects.requireNonNull(singletonTerminalExport);
         Objects.requireNonNull(terminalExport);
         Objects.requireNonNull(computeExport);
         Objects.requireNonNull(publicMaterialized);
@@ -68,7 +70,7 @@ public record TrustedDatasetRelease(
             Optional<TrustedReleaseEvidence.VerifiedRole> paimonSnapshotHistory) {
         this(physicalVector, terminalExport, computeExport, publicMaterialized, selectedOssPartition,
                 paimonOssLogicalRead, retainedOssBlob, scalarPublication, scalarRead, searchPublication, searchRead,
-                paimonSnapshotHistory, Optional.empty(), Optional.empty());
+                paimonSnapshotHistory, Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     Optional<org.pangrova.protocol.catalog.IcebergEqualityReadQualification> icebergEqualityPolicy(
@@ -171,7 +173,8 @@ public record TrustedDatasetRelease(
     Optional<DatasetPhysicalServingPolicy> policy(
             Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance) {
         Objects.requireNonNull(synchronousAcceptance);
-        var proofs = List.of(physicalVector, physicalSingleton, terminalExport, computeExport, publicMaterialized)
+        var proofs = List.of(physicalVector, physicalSingleton, singletonTerminalExport, terminalExport,
+                        computeExport, publicMaterialized)
                 .stream()
                 .flatMap(Optional::stream).toList();
         if (proofs.isEmpty()) return Optional.empty();
@@ -185,6 +188,10 @@ public record TrustedDatasetRelease(
         if (physicalSingleton.isPresent()) {
             policy = policy.withQualifiedSingleton(artifact, qualification(physicalSingleton.orElseThrow(),
                     TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON));
+        }
+        if (singletonTerminalExport.isPresent()) {
+            policy = policy.withQualifiedSingletonTerminalExport(artifact, qualification(
+                    singletonTerminalExport.orElseThrow(), TrustedReleaseRole.DATASET_SINGLETON_TERMINAL_EXPORT));
         }
         if (terminalExport.isPresent()) {
             policy = policy.withQualifiedTerminalExport(artifact, qualification(terminalExport.orElseThrow(),
