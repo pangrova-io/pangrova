@@ -2,19 +2,18 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.coordination.api.membership.WorkerSnapshot;
-import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.FrozenStagePreparation;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.function.catalog.FunctionContractHashes;
 import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.FrozenStageWriteProjection;
-import org.pangrova.testing.integration.e2e.CanonicalWorkerInventory;
+import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
-import java.util.List;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -29,8 +28,7 @@ class FrozenStageWorkerInventoryIntegrationTest {
     }
 
     static void exercise(DataSource db) throws Exception {
-        var registry = new JdbcWorkerRegistry(db);
-        var actual = CanonicalWorkerInventory.actual();
+        var actual = ActualNativeCatalogue.inventory();
         var process = new WorkerExecutionIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString());
         var selection = Optional.of(new FrozenStagePreparation(FrozenStageWriteProjection.getDefaultInstance(),
                 "stage-writer", process, Sha256Digests.sha256Hex(actual.toByteArray())));
@@ -39,18 +37,19 @@ class FrozenStageWorkerInventoryIntegrationTest {
             assertThatThrownBy(() -> JdbcFrozenStagePreparation.requireRegisteredInventory(connection, selection))
                     .isInstanceOf(SecurityException.class);
 
-            var original = snapshot(process, actual);
-            registry.register(original);
+            register(connection, process, actual);
             JdbcFrozenStagePreparation.requireRegisteredInventory(connection, selection);
 
             var changed = refreshedInventory(actual);
-            assertThat(registry.refreshRegistration(snapshot(process, changed))).isTrue();
+            replaceInventory(connection, changed);
             assertThatThrownBy(() -> JdbcFrozenStagePreparation.requireRegisteredInventory(connection, selection))
                     .isInstanceOf(SecurityException.class);
 
-            assertThat(registry.refreshRegistration(original)).isTrue();
+            replaceInventory(connection, actual);
             JdbcFrozenStagePreparation.requireRegisteredInventory(connection, selection);
-            assertThat(registry.unregister(original.registrationIdentity())).isTrue();
+            try (var delete = connection.prepareStatement("DELETE FROM worker_registry WHERE worker_id='stage-writer'")) {
+                assertThat(delete.executeUpdate()).isOne();
+            }
             assertThatThrownBy(() -> JdbcFrozenStagePreparation.requireRegisteredInventory(connection, selection))
                     .isInstanceOf(SecurityException.class);
         }
@@ -68,10 +67,27 @@ class FrozenStageWorkerInventoryIntegrationTest {
                         .toList()).build();
     }
 
-    private static WorkerSnapshot snapshot(WorkerExecutionIdentity process, CapabilityInventory inventory) {
-        long now = System.currentTimeMillis();
-        return new WorkerSnapshot("stage-writer", "worker.test", 8080, 9090, 2, null, List.of(), "NONE",
-                0, 0, 4096, now, now, 9191, null, CapabilityInventoryCodec.encode(inventory),
-                9443, process.admissionDomainId(), process.incarnationId());
+    private static void register(Connection connection, WorkerExecutionIdentity process, CapabilityInventory inventory)
+            throws SQLException {
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO worker_registry (worker_id,host,http_port,transport_port,protocol_version,
+                    last_heartbeat_ms,registered_at_ms,capability_inventory_proto,copy_task_tls_port,
+                    admission_domain_id,incarnation_id)
+                VALUES ('stage-writer','localhost',8080,9090,2,0,0,?,9443,?,?)
+                """)) {
+            insert.setString(1, CapabilityInventoryCodec.encode(inventory));
+            insert.setString(2, process.admissionDomainId());
+            insert.setString(3, process.incarnationId());
+            assertThat(insert.executeUpdate()).isOne();
+        }
+    }
+
+    private static void replaceInventory(Connection connection, CapabilityInventory inventory) throws SQLException {
+        try (var update = connection.prepareStatement("""
+                UPDATE worker_registry SET capability_inventory_proto=? WHERE worker_id='stage-writer'
+                """)) {
+            update.setString(1, CapabilityInventoryCodec.encode(inventory));
+            assertThat(update.executeUpdate()).isOne();
+        }
     }
 }

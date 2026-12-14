@@ -8,7 +8,6 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportAccess.FrozenReadIdentity;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
-import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.storage.FrozenStageReadAssignment;
@@ -26,6 +25,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Consumer;
 
 /** Issues one independently admitted read of the original exact FILE selection before any network I/O. */
 @Internal
@@ -33,12 +33,12 @@ public final class FrozenStageReadIssuer {
     private static final Duration READ_LIMIT = Duration.ofMinutes(10);
     private static final long FIRST_ATTEMPT_FENCE = (1L << 32) | 1L;
     private final StageImportStore imports;
-    private final QueryStateJournal journal;
+    private final Consumer<TaskStateEvent> recordIssuance;
     private final Clock clock;
 
-    public FrozenStageReadIssuer(StageImportStore imports, QueryStateJournal journal, Clock clock) {
+    public FrozenStageReadIssuer(StageImportStore imports, Consumer<TaskStateEvent> recordIssuance, Clock clock) {
         this.imports = Objects.requireNonNull(imports);
-        this.journal = Objects.requireNonNull(journal);
+        this.recordIssuance = Objects.requireNonNull(recordIssuance);
         this.clock = Objects.requireNonNull(clock);
     }
 
@@ -99,7 +99,7 @@ public final class FrozenStageReadIssuer {
                 new TaskIssuance(worker.host(), worker.httpPort(), owner.ownerIncarnation(),
                         owner.fencingToken(), seal.toByteArray()));
         // Journal replays reconcile the exact immutable payload; replacement attempts cannot share this event ID.
-        journal.appendTaskIssuancesSync(List.of(event));
+        recordIssuance.accept(event);
         return new Issued(event, assignment);
     }
 

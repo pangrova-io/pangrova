@@ -286,7 +286,8 @@ class StagePrivateOrchestrationIntegrationTest {
                     var installed = new FrozenStageReadIssuer.AcceptedWorker(worker.workerId(), local);
                     try (var journal = new JdbcQueryStateJournal(db,
                             new StateJournalConfig("JDBC", null, 100, 50, 24, 1000))) {
-                        var issuer = new FrozenStageReadIssuer(store, journal, clock);
+                        var issuer = new FrozenStageReadIssuer(store,
+                                event -> journal.appendTaskIssuancesSync(List.of(event)), clock);
                         assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
                                 List.of(), 1, combinedBytes)).isInstanceOf(IllegalStateException.class);
                         assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
