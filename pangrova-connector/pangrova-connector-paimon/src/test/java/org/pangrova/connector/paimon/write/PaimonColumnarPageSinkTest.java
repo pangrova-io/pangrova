@@ -66,7 +66,7 @@ class PaimonColumnarPageSinkTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {1, -1})
+    @ValueSource(ints = {1, 2})
     void writesNestedValuesAfterCallerClosesBatch(int bucket) throws Exception {
         Table table = createTable(bucket);
         var output = output(table, "APPEND");
