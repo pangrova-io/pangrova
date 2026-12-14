@@ -49,7 +49,7 @@ fi
 # JNI resource. No image-provenance property is supplied to this local cohort.
 # Select each named acceptance explicitly; an existing green test cannot stand in for a missing second one.
 for suite in IndependentOssMaterializedDatasetE2ETest IndependentLanceOrdinaryPublicationE2ETest \
-    IndependentOssManagedBlobPublicationE2ETest; do
+    IndependentOssManagedBlobPublicationE2ETest IndependentIcebergCompactionE2ETest; do
   mvn -B -Pnative-runtime,full-regression \
     -pl pangrova-testing/pangrova-testing-integration-tests \
     "${run_identity[@]}" -Dpangrova.e2e.excludedGroups=none \
