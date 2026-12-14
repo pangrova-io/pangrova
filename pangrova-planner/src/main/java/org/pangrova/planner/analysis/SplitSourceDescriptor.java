@@ -2,7 +2,6 @@ package org.pangrova.planner.analysis;
 
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
-import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 
@@ -42,13 +41,6 @@ public record SplitSourceDescriptor(
                 throw new IllegalArgumentException("Metadata split declaration differs from its typed authority");
             }
         }
-    }
-
-    /** Compatibility constructor for ordinary physical scans. */
-    public SplitSourceDescriptor(String catalogName, String schemaName, String tableName,
-            Constraint constraint, List<String> tableColumns, Optional<ConnectorReadSelection> readBinding) {
-        this(PlanningRelationAuthority.physical(new QualifiedTableName(catalogName, schemaName, tableName)),
-                constraint, tableColumns, readBinding);
     }
 
     public String catalogName() { return relationAuthority.base().catalog(); }

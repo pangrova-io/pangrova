@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.pangrova.protocol.substrait.IndependentUnionInputs;
 import com.google.protobuf.Any;
 import io.substrait.proto.ExchangeRel;
@@ -507,8 +509,7 @@ class FeatureExportAllocationTest {
         var plan = Plan.newBuilder().addRelations(PlanRel.newBuilder()
                 .setRoot(RelRoot.newBuilder().setInput(relation).addNames("label"))).build();
         var parts = source.split("\\.");
-        var descriptor = new SplitSourceDescriptor(parts[0], parts[1], parts[2], Constraint.EMPTY,
-                List.of("label"), Optional.empty());
+        var descriptor = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName(parts[0], parts[1], parts[2])), Constraint.EMPTY, List.of("label"), Optional.empty());
         return new AuthorizedStageGraph.SerializedStage(id, parallelism, type,
                 new SerializedPlanFragment(plan.toByteArray(), List.of(), List.of()), List.of(descriptor),
                 List.of("label"), List.of(), List.of(), 0, 0);
@@ -536,8 +537,7 @@ class FeatureExportAllocationTest {
                 .build();
         var plan = Plan.newBuilder().addRelations(PlanRel.newBuilder()
                 .setRoot(RelRoot.newBuilder().setInput(read).addNames("label"))).build();
-        var source = new SplitSourceDescriptor("lake", "raw", "source", Constraint.EMPTY, List.of("label"),
-                Optional.empty());
+        var source = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("lake", "raw", "source")), Constraint.EMPTY, List.of("label"), Optional.empty());
         return new AuthorizedStageGraph(StageTerminalPurpose.RELATIONAL_EXPORT,
                 List.of(new AuthorizedStageGraph.SerializedStage(0, parallelism, "OUTPUT",
                         new SerializedPlanFragment(plan.toByteArray(), List.of(), List.of()), List.of(source),

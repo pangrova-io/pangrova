@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -203,8 +205,7 @@ class PaimonMaterializationInputQualificationTest {
         var planner = new PangrovaPlanner(model, List.of("lake", "db"));
         var compiler = new SqlCompiler(planner, new SubstraitConverter(), new SubstraitPlanSerializer());
         var plan = planner.plan(QUERY).toPlannedQuery();
-        var scan = new SplitSourceDescriptor("lake", "db", "records", Constraint.EMPTY, List.of("id"),
-                Optional.of(selected));
+        var scan = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("lake", "db", "records")), Constraint.EMPTY, List.of("id"), Optional.of(selected));
         return new AuthorizedRelation(plan.serializeValidated(compiler), List.of(scan),
                 plan.columnNames(), plan.queryOutputColumnTypeNames(), plan.effectivePlanDigest(),
                 plan.isSplitIndependent(), Map.of(SOURCE, NativeDatasetSchemaCompiler.compile(

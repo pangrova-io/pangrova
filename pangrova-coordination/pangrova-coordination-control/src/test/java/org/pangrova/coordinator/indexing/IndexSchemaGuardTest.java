@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.indexing;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 // behaviour: index.schema-eligibility
 
 import org.junit.jupiter.api.Test;
@@ -74,8 +76,7 @@ class IndexSchemaGuardTest {
                 new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
                 TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(1), "source-1",
                 identity, Optional.empty(), Optional.of(new PhysicalSourceOwner("a".repeat(64))));
-        var read = new SplitSourceDescriptor("lake", "raw", "items", Constraint.EMPTY,
-                List.of("value", "Value"), Optional.of(binding));
+        var read = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("lake", "raw", "items")), Constraint.EMPTY, List.of("value", "Value"), Optional.of(binding));
         var fetcher = fetcher(descriptor(), new AtomicReference<>());
 
         assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "Value", List.of(read), Map.of())).isEmpty();
@@ -136,8 +137,7 @@ class IndexSchemaGuardTest {
         var unqualified = new ConnectorReadSelection(selected.handle(), selected.declaration(),
                 selected.statistics(), selected.state(), selected.snapshotId(), selected.sourceIdentity(),
                 selected.schemaIdentity(), selected.statisticsVersion(), Optional.empty());
-        var source = new SplitSourceDescriptor(known.catalogName(), known.schemaName(), known.tableName(),
-                known.constraint(), known.tableColumns(), Optional.of(unqualified));
+        var source = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName(known.catalogName(), known.schemaName(), known.tableName())), known.constraint(), known.tableColumns(), Optional.of(unqualified));
         var fenced = new AtomicReference<IndexDescriptor>();
         assertThat(fetcher(descriptor(), fenced).lookupIndexesForQuery(
                 "tenant", "lake.raw.items", "value", List.of(source), Map.of())).isEmpty();
@@ -163,8 +163,7 @@ class IndexSchemaGuardTest {
         var other = new ConnectorReadSelection(one.handle(), one.declaration(), one.statistics(),
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(2), "source-2",
                 one.schemaIdentity(), Optional.empty(), one.physicalOwner());
-        var second = new SplitSourceDescriptor(first.catalogName(), first.schemaName(), first.tableName(),
-                first.constraint(), first.tableColumns(), Optional.of(other));
+        var second = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName(first.catalogName(), first.schemaName(), first.tableName())), first.constraint(), first.tableColumns(), Optional.of(other));
         var fetcher = fetcher(descriptor(), new AtomicReference<>());
         assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "value", List.of(first, second), Map.of()))
                 .isEmpty();
@@ -196,8 +195,7 @@ class IndexSchemaGuardTest {
                 new ConnectorTableHandle() {}, new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
                 TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(1), "source-2",
                 identity, Optional.empty(), Optional.of(new PhysicalSourceOwner("a".repeat(64))));
-        var missingColumnSource = new SplitSourceDescriptor(
-                "lake", "raw", "items", Constraint.EMPTY, List.of("other"), Optional.of(binding));
+        var missingColumnSource = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("lake", "raw", "items")), Constraint.EMPTY, List.of("other"), Optional.of(binding));
 
         assertThat(fetcher.lookupIndexesForQuery(
                 "tenant", "lake.raw.items", "value", List.of(missingColumnSource), Map.of())).isEmpty();
@@ -256,8 +254,7 @@ class IndexSchemaGuardTest {
                 new ConnectorTableHandle() {}, declaration, TableStatistics.UNKNOWN,
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(1), "source-1", identity, capturedVersion,
                 identity.map(ignored -> new PhysicalSourceOwner("a".repeat(64))));
-        return new SplitSourceDescriptor(
-                "lake", "raw", "items", Constraint.EMPTY, List.of("value"), Optional.of(binding));
+        return new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("lake", "raw", "items")), Constraint.EMPTY, List.of("value"), Optional.of(binding));
     }
 
     private static IndexDescriptor descriptor() {

@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.data.Record;
@@ -206,8 +208,7 @@ final class PartitionRetainedReadFixture {
         var fence = QuerySession.SnapshotReadFence.forSources(Map.of(key,
                 new QuerySession.RetainedReadSelection(end, selection.sourceIdentity(), deployment.fingerprint())),
                 "a".repeat(64));
-        var range = new SplitSourceDescriptor(SOURCE.catalog(), SOURCE.schema(), SOURCE.table(), Constraint.EMPTY,
-                List.of("id"), Optional.of(selection));
+        var range = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName(SOURCE.catalog(), SOURCE.schema(), SOURCE.table())), Constraint.EMPTY, List.of("id"), Optional.of(selection));
         assertThatThrownBy(() -> RetainedScanEvidence.requireComplete(fence, List.of(range)))
                 .hasMessageContaining("lost exact source binding");
     }

@@ -37,9 +37,7 @@ class TrainingDatasetDefinitionValidatorTest {
                 java.util.List.of(new org.pangrova.planner.analysis.AuthorizedStageGraph.SerializedStage(
                         0, 1, "OUTPUT", new org.pangrova.planner.api.fragment.SerializedPlanFragment(
                                 plan.toByteArray(), java.util.List.of(), java.util.List.of()),
-                        java.util.List.of(new org.pangrova.planner.analysis.SplitSourceDescriptor("lake", "raw",
-                                "source", org.pangrova.connector.api.metadata.Constraint.EMPTY,
-                                java.util.List.of("label"), java.util.Optional.empty())),
+                        java.util.List.of(new org.pangrova.planner.analysis.SplitSourceDescriptor(org.pangrova.planner.metadata.catalog.PlanningRelationAuthority.physical(new org.pangrova.connector.api.metadata.table.QualifiedTableName("lake", "raw", "source")), org.pangrova.connector.api.metadata.Constraint.EMPTY, java.util.List.of("label"), java.util.Optional.empty())),
                         java.util.List.of("label"), java.util.List.of(), java.util.List.of(), 0, 0)), java.util.List.of());
         var relation = new org.pangrova.planner.analysis.AuthorizedRelation(plan.toByteArray(), java.util.List.of(),
                 java.util.List.of("label"), java.util.List.of("BIGINT"), "effective", true,

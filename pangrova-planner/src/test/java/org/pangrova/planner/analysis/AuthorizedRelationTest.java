@@ -1,5 +1,7 @@
 package org.pangrova.planner.analysis;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.pangrova.planner.enums.StageTerminalPurpose;
 
 import org.junit.jupiter.api.Test;
@@ -92,8 +94,7 @@ class AuthorizedRelationTest {
     }
 
     private static SplitSourceDescriptor source(String table) {
-        return new SplitSourceDescriptor("cat", "schema", table, org.pangrova.connector.api.metadata.Constraint.EMPTY,
-                List.of("id"), Optional.empty());
+        return new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("cat", "schema", table)), org.pangrova.connector.api.metadata.Constraint.EMPTY, List.of("id"), Optional.empty());
     }
 
     private static AuthorizedRelation compiled(List<SplitSourceDescriptor> sources,

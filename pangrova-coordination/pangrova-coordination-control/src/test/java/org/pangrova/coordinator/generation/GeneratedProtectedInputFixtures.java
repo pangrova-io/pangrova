@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.generation;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.pangrova.planner.enums.StageTerminalPurpose;
 
 import io.substrait.proto.Plan;
@@ -52,8 +54,7 @@ final class GeneratedProtectedInputFixtures {
                         .addAllNames(output)));
         SubstraitProtocolVersion.stamp(plan);
         byte[] bytes = plan.build().toByteArray();
-        var source = new SplitSourceDescriptor("lake", "sales", "documents", Constraint.EMPTY, columns,
-                selected);
+        var source = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("lake", "sales", "documents")), Constraint.EMPTY, columns, selected);
         var graph = new AuthorizedStageGraph(StageTerminalPurpose.RELATIONAL_EXPORT,
                 List.of(new AuthorizedStageGraph.SerializedStage(0, 1, "OUTPUT",
                         new SerializedPlanFragment(bytes, List.of(), List.of()), List.of(source),

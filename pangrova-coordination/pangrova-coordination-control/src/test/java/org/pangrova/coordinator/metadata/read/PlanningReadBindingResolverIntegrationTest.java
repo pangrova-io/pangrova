@@ -408,9 +408,7 @@ class PlanningReadBindingResolverIntegrationTest extends ContainerTestBase {
             var second = new PlanningReadBindingResolver(fixture.bootstrap.catalogRegistry(), fixture.session)
                     .resolve("bound", "db", "conflict").orElseThrow();
             assertThat(first.snapshotId()).isNotEqualTo(second.snapshotId());
-            var sources = java.util.stream.Stream.of(first, second).map(binding -> new org.pangrova.planner.analysis.SplitSourceDescriptor(
-                    "bound", "db", "conflict", org.pangrova.connector.api.metadata.Constraint.EMPTY,
-                    binding.declaration().metadata().columns(), java.util.Optional.of(binding))).toList();
+            var sources = java.util.stream.Stream.of(first, second).map(binding -> new org.pangrova.planner.analysis.SplitSourceDescriptor(org.pangrova.planner.metadata.catalog.PlanningRelationAuthority.physical(new org.pangrova.connector.api.metadata.table.QualifiedTableName("bound", "db", "conflict")), org.pangrova.connector.api.metadata.Constraint.EMPTY, binding.declaration().metadata().columns(), java.util.Optional.of(binding))).toList();
             assertThatThrownBy(() -> org.pangrova.coordinator.query.execution.split.SplitFetcher.fetchRawConnectorSplits(
                     sources, fixture.bootstrap.catalogRegistry(), Map.of(), List.of("id"), fixture.context,
                     org.pangrova.connector.api.enums.FileGranularity.WHOLE_OBJECT))

@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -630,10 +631,8 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
         var compiler = new SqlCompiler(planner, new SubstraitConverter(), new SubstraitPlanSerializer());
         var plan = planner.plan(MIXED_SQL).toPlannedQuery();
         var sources = List.of(
-                new SplitSourceDescriptor("lake", "raw", "a", Constraint.EMPTY, List.of("id"),
-                        Optional.of(ice.selection())),
-                new SplitSourceDescriptor("lance_schema", "db", "records", Constraint.EMPTY, List.of("id", "label"),
-                        Optional.of(lance.selection())));
+                new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("lake", "raw", "a")), Constraint.EMPTY, List.of("id"), Optional.of(ice.selection())),
+                new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("lance_schema", "db", "records")), Constraint.EMPTY, List.of("id", "label"), Optional.of(lance.selection())));
         var schemas = new java.util.HashMap<String, byte[]>();
         var policies = new java.util.HashMap<String, PolicySnapshot>();
         for (var member : List.of(ice, lance)) {

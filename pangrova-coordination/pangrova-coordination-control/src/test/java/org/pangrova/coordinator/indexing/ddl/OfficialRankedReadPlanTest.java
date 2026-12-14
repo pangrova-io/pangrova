@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.indexing.ddl;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import io.substrait.proto.Expression;
 import io.substrait.proto.NamedStruct;
 import io.substrait.proto.Plan;
@@ -164,8 +166,7 @@ class OfficialRankedReadPlanTest {
                 new ConnectorTableReadMetadata(table, TableDeclarationEvidence.EXACT),
                 new TableStatistics(7, -1, -1, Map.of()), ReadSnapshotState.SNAPSHOT, OptionalLong.of(5),
                 "retained-source", Optional.empty(), Optional.empty(), Optional.empty());
-        var source = new SplitSourceDescriptor("lake", "db", "documents", Constraint.EMPTY,
-                table.columns(), Optional.of(selected));
+        var source = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("lake", "db", "documents")), Constraint.EMPTY, table.columns(), Optional.of(selected));
         var columns = List.of("id", "body");
         byte[] bytes = original.toByteArray();
         var graph = new AuthorizedStageGraph(org.pangrova.planner.enums.StageTerminalPurpose.RELATIONAL_EXPORT,

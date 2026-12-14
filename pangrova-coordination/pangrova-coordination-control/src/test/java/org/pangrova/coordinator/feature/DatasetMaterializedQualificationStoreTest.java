@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -763,8 +765,7 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
                 }
             });
             String source = "lake.raw." + name;
-            sources.add(new SplitSourceDescriptor("lake", "raw", name, Constraint.EMPTY, List.of("id"),
-                    Optional.of(member)));
+            sources.add(new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("lake", "raw", name)), Constraint.EMPTY, List.of("id"), Optional.of(member)));
             schemas.put(source, NativeDatasetSchemaCompiler.compile(metadata.typedColumns()).schema().toByteArray());
             policies.put(source, policy);
         }

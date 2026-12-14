@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing;
 
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
 import org.apache.calcite.linq4j.tree.Expressions;
 import org.apache.calcite.plan.RelOptCluster;
@@ -376,8 +377,7 @@ class IndexSelectedSnapshotIntegrationTest {
         metadata.beginQuery(query.authority());
         try {
             var binding = metadata.bindRead(session, metadata.getPhysicalTableHandle(session, RELATION));
-            var source = new SplitSourceDescriptor("cat", "db", "items", Constraint.EMPTY,
-                    columns, Optional.of(binding));
+            var source = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("cat", "db", "items")), Constraint.EMPTY, columns, Optional.of(binding));
             List<ConnectorSplit> splits = new ArrayList<>();
             var planned = connector.getSplitManager().getBoundSplits(ConnectorTransactionHandle.empty(),
                     session, metadata, binding, DynamicFilter.ALL, Constraint.EMPTY, SplitPlanningBudget.standard());

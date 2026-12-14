@@ -100,9 +100,7 @@ class GeneratedValueReadResolverIntegrationTest {
                     binding.handle(), declaration, binding.statistics(), binding.state(), binding.snapshotId(),
                     binding.sourceIdentity(), binding.schemaIdentity(), binding.statisticsVersion(),
                     binding.physicalOwner());
-            var sources = List.of(new org.pangrova.planner.analysis.SplitSourceDescriptor(
-                    "lake", "db", "documents", org.pangrova.connector.api.metadata.Constraint.EMPTY,
-                    withoutGenerated.columns(), java.util.Optional.of(metadataBinding)));
+            var sources = List.of(new org.pangrova.planner.analysis.SplitSourceDescriptor(org.pangrova.planner.metadata.catalog.PlanningRelationAuthority.physical(new org.pangrova.connector.api.metadata.table.QualifiedTableName("lake", "db", "documents")), org.pangrova.connector.api.metadata.Constraint.EMPTY, withoutGenerated.columns(), java.util.Optional.of(metadataBinding)));
             var distinct = List.of(
                     DataSplit.newBuilder().setSplitId("receipt-1").setConnectorId("iceberg")
                             .setSourceId(SOURCE).setSourceSnapshot("paimon-publication-v1:a:1")
@@ -329,9 +327,7 @@ class GeneratedValueReadResolverIntegrationTest {
             handle = handle.withTimeTravelSnapshot(Long.toString(historicalVersion));
         }
         var binding = metadata.bindRead(session(), handle);
-        return List.of(new org.pangrova.planner.analysis.SplitSourceDescriptor(
-                "lake", "db", "documents", org.pangrova.connector.api.metadata.Constraint.EMPTY,
-                binding.declaration().metadata().columns(), java.util.Optional.of(binding)));
+        return List.of(new org.pangrova.planner.analysis.SplitSourceDescriptor(org.pangrova.planner.metadata.catalog.PlanningRelationAuthority.physical(new org.pangrova.connector.api.metadata.table.QualifiedTableName("lake", "db", "documents")), org.pangrova.connector.api.metadata.Constraint.EMPTY, binding.declaration().metadata().columns(), java.util.Optional.of(binding)));
     }
 
     private static ConnectorTableMetadata metadata(Fixture fixture, long snapshot) {

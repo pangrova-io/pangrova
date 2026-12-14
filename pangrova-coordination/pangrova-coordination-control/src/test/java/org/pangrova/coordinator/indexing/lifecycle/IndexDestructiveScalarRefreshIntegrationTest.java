@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
@@ -696,8 +697,7 @@ class IndexDestructiveScalarRefreshIntegrationTest {
             try {
                 var handle = metadata.getPhysicalTableHandle(session, RELATION).withTimeTravelSnapshot(snapshot);
                 var selected = metadata.bindRead(session, handle);
-                var source = new SplitSourceDescriptor("cat", "db", "items", Constraint.EMPTY,
-                        List.of("id"), Optional.of(selected));
+                var source = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("cat", "db", "items")), Constraint.EMPTY, List.of("id"), Optional.of(selected));
                 List<ConnectorSplit> splits = new ArrayList<>();
                 var planned = connector.getSplitManager().getBoundSplits(ConnectorTransactionHandle.empty(),
                         session, metadata, selected, DynamicFilter.ALL, Constraint.EMPTY, SplitPlanningBudget.standard());

@@ -110,9 +110,7 @@ class StageSplitFetcherTest {
 
     @Test
     void missingCatalogRegistryCannotProduceASuccessfulEmptyTableScan() {
-        var source = new org.pangrova.planner.analysis.SplitSourceDescriptor(
-                "lake", "public", "items", org.pangrova.connector.api.metadata.Constraint.EMPTY,
-                List.of("id"), Optional.empty());
+        var source = new org.pangrova.planner.analysis.SplitSourceDescriptor(org.pangrova.planner.metadata.catalog.PlanningRelationAuthority.physical(new org.pangrova.connector.api.metadata.table.QualifiedTableName("lake", "public", "items")), org.pangrova.connector.api.metadata.Constraint.EMPTY, List.of("id"), Optional.empty());
         assertThatThrownBy(() -> org.pangrova.coordinator.query.execution.split.SplitFetcher
                 .fetchRawConnectorSplits(List.of(source), null, Map.of(), List.of("id"), session(), FileGranularity.WHOLE_OBJECT))
                 .isInstanceOf(org.pangrova.common.exception.PangrovaException.class)

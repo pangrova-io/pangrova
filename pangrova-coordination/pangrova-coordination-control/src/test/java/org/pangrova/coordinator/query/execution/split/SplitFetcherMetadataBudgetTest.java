@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.execution.split;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
@@ -97,7 +99,7 @@ class SplitFetcherMetadataBudgetTest {
                 new ConnectorTableReadMetadata(new ConnectorTableMetadata(new SchemaTableName("db", name), List.of(), List.of(), Map.of()), TableDeclarationEvidence.EXACT),
                 TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(7), "selected-" + name,
                 Optional.empty(), Optional.empty(), Optional.empty());
-        return new SplitSourceDescriptor("lake", "db", name, Constraint.EMPTY, List.of(), Optional.of(selected));
+        return new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("lake", "db", name)), Constraint.EMPTY, List.of(), Optional.of(selected));
     }
 
     private static QuerySession session() {

@@ -44,8 +44,7 @@ class DAGDispatchEngineLineageIdentityTest {
         var dataBinding = new ConnectorReadSelection(handle, declaration, TableStatistics.UNKNOWN,
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(7), "paimon-publication-v1:revision:fingerprint",
                 Optional.empty(), Optional.empty(), Optional.empty());
-        var dataRelation = new SplitSourceDescriptor("lake", "db", "orders", Constraint.EMPTY,
-                List.of("snapshot_id"), Optional.of(dataBinding));
+        var dataRelation = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("lake", "db", "orders")), Constraint.EMPTY, List.of("snapshot_id"), Optional.of(dataBinding));
 
         assertThat(DAGDispatchEngine.metadataRelationRevisions(List.of(metadataRelation, dataRelation)))
                 .containsExactly(Map.entry("lake.db.docs$snapshots", "paimon-history:boundary"));

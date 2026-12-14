@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -295,9 +297,7 @@ class DispatchContextEnricherTest {
                 new ConnectorTableHandle() {}, declaration, TableStatistics.UNKNOWN,
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(11), "source-1",
                 Optional.of(identity), Optional.empty(), Optional.of(new PhysicalSourceOwner("a".repeat(64))));
-        return List.of(new SplitSourceDescriptor(
-                "catalog", "schema", "docs", Constraint.EMPTY,
-                List.of("content"), Optional.of(binding)));
+        return List.of(new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("catalog", "schema", "docs")), Constraint.EMPTY, List.of("content"), Optional.of(binding)));
     }
 
     private static ConnectorTableMetadata.Column content() {
