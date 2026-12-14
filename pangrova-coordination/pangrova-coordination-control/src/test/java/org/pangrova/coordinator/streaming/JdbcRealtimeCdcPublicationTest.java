@@ -67,10 +67,12 @@ class JdbcRealtimeCdcPublicationTest extends ContainerTestBase {
                 .tryBeginPublication()).isInstanceOf(IllegalStateException.class).hasMessageContaining("Lost execution");
         assertThat(journal.getEntry(execution).orElseThrow().commitFingerprint())
                 .isEqualTo(intent.commitFingerprint());
-        assertThat(journal.recordTerminalOutcome(intent, current.fencingToken(), WriteCommitState.COMMITTED)).isTrue();
-        assertThat(journal.isCommitted(execution)).isTrue();
-        assertThatThrownBy(() -> journal.realtimeEventPublicationContext(intent, current.fencingToken())
-                .tryBeginPublication()).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> journal.recordTerminalOutcome(
+                intent, current.fencingToken(), WriteCommitState.COMMITTED))
+                .rootCause().hasMessageContaining("complete immutable original terminal cohort");
+        assertThat(journal.isCommitted(execution)).isFalse();
+        assertThat(journal.realtimeEventPublicationContext(intent, current.fencingToken())
+                .tryBeginPublication()).isTrue();
 
         var ordinary = anchors.tryAcquire("ordinary-publication", "owner-a", "inc-a", Duration.ofMinutes(5))
                 .orElseThrow();
