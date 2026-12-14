@@ -40,7 +40,7 @@ struct MaterializedArtifact final {
  * Process-wide content-addressed artifact cache.
  *
  * The cache is quota-isolated from Velox's data-page SSD cache. Concurrent
- * misses for one checksum are coalesced, publication is atomic, every first
+ * misses for one tenant and immutable object are coalesced, publication is atomic, every first
  * use is verified against the canonical SHA-256, and LRU eviction skips
  * task-pinned entries.
  */

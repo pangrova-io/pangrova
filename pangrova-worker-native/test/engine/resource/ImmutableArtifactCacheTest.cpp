@@ -11,6 +11,7 @@
 #include "engine/resource/ImmutableArtifactCache.h"
 #include "engine/memory/ArrowMemoryResource.h"
 #include "engine/resource/TaskObjectReadBudget.h"
+#include "pangrova/protocol/v2/task.pb.h"
 
 namespace pangrova::resource::test {
 namespace {
@@ -72,6 +73,46 @@ size_t countCachedObjects(const std::filesystem::path& root) {
 }
 
 }  // namespace
+
+TEST(ImmutableArtifactCacheTest, TenantAndPhysicalKeyPartitionColdWarmAndParsedPaths) {
+  CacheTestDirectory directory;
+  auto& cache = ImmutableArtifactCache::instance();
+  const auto root = (directory.path() / "cache").string();
+  const std::string data(64, 'x');
+  const auto original = createObject(directory.path() / "original", data);
+  const auto sibling = createObject(directory.path() / "sibling", data);
+  auto left = std::make_shared<resource::TaskObjectReadBudget>(128, "tenant/one");
+  auto right = std::make_shared<resource::TaskObjectReadBudget>(64, "tenant/two");
+  cache.configure(root, 192);
+  const auto path = cache.materialize(original, 64, left).local_path;
+  EXPECT_EQ(path.find("tenant/one"), std::string::npos);
+  EXPECT_THROW(cache.materialize(original, 0, right), std::runtime_error);
+  EXPECT_THROW(cache.materialize(sibling, 0, left), std::runtime_error);
+  auto other = cache.materialize(original, 64, right);
+  EXPECT_NE(path, other.local_path);
+  EXPECT_EQ(other.downloaded_bytes, 64u);
+  EXPECT_NE(cache.materialize(sibling, 64, left).local_path, path);
+  EXPECT_EQ(cache.usedBytes(), 192u);
+  EXPECT_EQ(right->snapshot().cache_hits, 0u);
+  proto::ObjectStoreExecutionBinding wrong;
+  wrong.set_tenant_id("tenant/two");
+  EXPECT_THROW(cache.materialize(original, 0, left, wrong.SerializeAsString()), std::invalid_argument);
+  EXPECT_EQ(left->snapshot().cache_hits, 0u);
+  other = {};
+  cache.shutdown();
+  cache.configure(root, 192);
+  auto fresh = std::make_shared<resource::TaskObjectReadBudget>(0, "tenant/one");
+  EXPECT_EQ(cache.materialize(original, 0, fresh).local_path, path);
+  EXPECT_EQ(fresh->snapshot().cache_hits, 1u);
+  auto stranger = std::make_shared<resource::TaskObjectReadBudget>(0, "tenant/three");
+  EXPECT_THROW(cache.materialize(original, 0, stranger), std::runtime_error);
+  EXPECT_THROW(cache.materialize(original, 64, stranger), std::runtime_error);
+  EXPECT_EQ(stranger->snapshot().cache_hits, 0u);
+  EXPECT_EQ(stranger->snapshot().cache_rejections, 2u);
+  EXPECT_EQ(stranger->snapshot().cache_evictions, 0u);
+  EXPECT_EQ(cache.usedBytes(), 192u);
+  EXPECT_EQ(cache.materialize(original, 0, fresh).local_path, path);
+}
 
 TEST(ImmutableArtifactCacheTest, AttributesVerifiedReuseAndAdmissionToTheCallingTaskOnly) {
   CacheTestDirectory directory;

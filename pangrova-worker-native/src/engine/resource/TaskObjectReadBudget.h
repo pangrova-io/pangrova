@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 
 namespace facebook::velox {
 class IoStats;
@@ -92,7 +93,9 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
     uint64_t artifact_bytes_ = 0;
     uint64_t evictions_ = 0;
   };
-  explicit TaskObjectReadBudget(uint64_t limit);
+  explicit TaskObjectReadBudget(uint64_t limit, std::string tenant_id = {});
+  // Captured once from the admitted task, independent of rotating storage credentials.
+  const std::string& tenantId() const noexcept { return tenant_id_; }
   ~TaskObjectReadBudget();
   facebook::velox::IoStats* s3IoStats();
   // One exact task deadline shared across readers, splits and credential rotations.
@@ -123,6 +126,7 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
  private:
   Attempt beginAttempt(uint64_t requested_bytes, Operation operation, bool started);
   const uint64_t limit_;
+  const std::string tenant_id_;
   mutable std::mutex mutex_;
   std::condition_variable drained_;
   Counters counters_;

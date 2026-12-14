@@ -262,10 +262,16 @@ Workers that build or read immutable search artifacts require the Native cache
 to be enabled and a writable artifact path with a separate budget. Each Worker
 process must own its artifact-cache directory; sharing one directory between
 processes fails the Native ownership lock. This local content-addressed cache is
-rebuildable and is not the durable index store.
+rebuildable. The durable index remains in storage. A cache entry binds the
+admitted task tenant, object URI, SHA-256 and storage authority. Versioned
+reads also bind the original object receipt. Different tenants and different
+physical keys therefore occupy distinct files even for identical bytes.
+Parsed indexes use these scoped local paths. Capacity remains Worker-wide.
 
 The query profile attributes verified artifact hits, completed fills, evictions
-and capacity rejections to the task attempt that triggered each event. These
+and admission rejections to the task attempt that triggered each event.
+A cold miss exceeding the remaining read grant is rejected before eviction.
+A verified hit can still be served when the read grant is exhausted. These
 counters cover the immutable object files under `worker.native.cache.artifact-path`.
 Velox RAM and SSD page activity and parsed index reuse are outside this scope.
 

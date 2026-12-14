@@ -2,10 +2,12 @@
 #include "engine/resource/ScopedTaskReadDeadline.h"
 
 #include <stdexcept>
+#include <utility>
 
 namespace pangrova::resource {
 
-TaskObjectReadBudget::TaskObjectReadBudget(uint64_t limit) : limit_(limit) {}
+TaskObjectReadBudget::TaskObjectReadBudget(uint64_t limit, std::string tenant_id)
+    : limit_(limit), tenant_id_(std::move(tenant_id)) {}
 TaskObjectReadBudget::~TaskObjectReadBudget() = default;
 
 std::shared_ptr<const ScopedTaskReadDeadline> TaskObjectReadBudget::exactReadDeadline(uint64_t deadlineEpochMs) {

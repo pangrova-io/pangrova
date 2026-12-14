@@ -50,6 +50,25 @@ std::string toHex(std::string_view bytes) {
   return result;
 }
 
+// The materialized path also keys parsed indexes. Never merge reads for equal
+// payloads from different tenants, storage authorities or physical objects.
+std::string artifactKey(std::string_view tenant, std::string_view authority,
+    const protocol::v2::ArtifactObject& object, bool versioned) {
+  FileContentDigest identity;
+  identity.append("pangrova:artifact-cache:v2:");
+  const auto field = [&](std::string_view bytes) {
+    identity.append(std::to_string(bytes.size()));
+    identity.append(":");
+    identity.append(bytes);
+  };
+  field(tenant);
+  field(authority);
+  field(object.opaque_uri());
+  field(object.checksum().digest());
+  if (versioned) field(object.SerializeAsString());
+  return toHex(identity.finish().sha256);
+}
+
 std::string inspectLocal(const std::filesystem::path& path, uint64_t expected,
     OwnerMemoryResource& scratch_owner, const std::function<void()>& checkpoint) {
   checkpoint();
@@ -278,9 +297,14 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
   if (versioned && (storage_binding.empty() || storage_authority.empty() || !task_budget)) {
     throw std::invalid_argument("Versioned artifact read requires exact scoped storage authority");
   }
+  const std::string_view tenant = task_budget ? std::string_view(task_budget->tenantId()) : std::string_view{};
+  protocol::v2::ObjectStoreExecutionBinding storage;
+  if (!storage_binding.empty() && (!storage.ParseFromString(storage_binding) ||
+      (!tenant.empty() && storage.tenant_id() != tenant))) {
+    throw std::invalid_argument("Artifact storage binding differs from the admitted task tenant");
+  }
   if (oss) {
-    protocol::v2::ObjectStoreExecutionBinding storage;
-    if (!storage.ParseFromString(storage_binding) || object.size_bytes() > (64ULL << 20)) {
+    if (object.size_bytes() > (64ULL << 20)) {
       throw std::invalid_argument("Qualified OSS artifact requires its exact bounded storage route");
     }
     resource::requireQualifiedArtifactRevision(authority, object);
@@ -309,16 +333,7 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
   auto materialization = task_budget
       ? std::make_optional(task_budget->begin(0, resource::TaskObjectReadBudget::Operation::METADATA))
       : std::nullopt;
-  // A versioned receipt cannot be satisfied by a cache hit populated under
-  // another catalog/backend or object incarnation (even byte-identical).
-  std::string key = toHex(expected_digest);
-  if (versioned) {
-    resource::FileContentDigest identity;
-    const auto bytes = object.SerializeAsString();
-    const auto prefix = std::to_string(storage_authority.size()) + ":" + storage_authority + bytes;
-    identity.append(prefix);
-    key = toHex(identity.finish().sha256);
-  }
+  const auto key = artifactKey(tenant, storage_authority, object, versioned);
   std::shared_ptr<State::LoadState> load;
   MaterializedArtifact result;
   static_assert(std::is_nothrow_move_constructible_v<MaterializedArtifact>);
@@ -391,6 +406,17 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
     if (object.size_bytes() > book.capacity()) {
       if (materialization) materialization->artifactRejected();
       throw std::runtime_error("Artifact object exceeds cache capacity");
+    }
+    // A definite cold miss with no read grant cannot fill a reservation.
+    // Check before eviction. Warm verification and coalesced hits need no backend bytes.
+    if (!warm) {
+      const auto requested = task_budget ? task_budget->requestedBytes() : 0;
+      const auto admitted = task_budget ? task_budget->admittedReadBytes() : remaining_object_store_read_bytes;
+      if (object.size_bytes() > remaining_object_store_read_bytes || requested > admitted ||
+          object.size_bytes() > admitted - requested) {
+        if (materialization) materialization->artifactRejected();
+        throw std::runtime_error("Artifact cache miss exceeds task object-store read grant");
+      }
     }
     while (!warm && !book.fits(object.size_bytes())) {
       bool evicted = false;
