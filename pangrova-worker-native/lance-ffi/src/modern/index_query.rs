@@ -464,7 +464,51 @@ impl OfficialSearchQuery {
     }
 }
 
+/// Scope retained from the original manifest-only plan, not reconstructed
+/// from the caller's hydrated object list.
+#[derive(Clone, PartialEq, Eq)]
+struct IndexPlanScope {
+    manifest_sha256: [u8; 32],
+    version: u64,
+    membership: String,
+    manifest_path: Path,
+    budget: (u64, u64, usize),
+}
+
+impl IndexPlanScope {
+    fn require_current(&self, current: &Self) -> Result<()> {
+        if self != current {
+            return Err(invalid("Index plan differs from its original snapshot and read reservation"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod index_plan_scope_tests {
+    use super::*;
+
+    #[test]
+    fn retains_only_the_original_snapshot_path_membership_and_budget() {
+        let scope = IndexPlanScope { manifest_sha256: [7; 32], version: 9,
+            membership: "original".into(), manifest_path: Path::from("table/_versions/a.manifest"),
+            budget: (4096, 4096, 8192) };
+        assert!(scope.require_current(&scope.clone()).is_ok());
+        for different in [
+            IndexPlanScope { manifest_sha256: [8; 32], ..scope.clone() },
+            IndexPlanScope { version: 10, ..scope.clone() },
+            IndexPlanScope { membership: "another".into(), ..scope.clone() },
+            IndexPlanScope { manifest_path: Path::from("another/_versions/a.manifest"), ..scope.clone() },
+            IndexPlanScope { budget: (4095, 4096, 8192), ..scope.clone() },
+        ] {
+            assert!(scope.require_current(&different).is_err());
+        }
+    }
+}
+
 pub(crate) struct ExactIndexPlan {
+    scope: IndexPlanScope,
+    cohort: IndexCohort,
     pub(crate) segment_uuid: uuid::Uuid,
     pub(crate) rows: u64,
     pub(crate) objects: Vec<PartitionObjectRequirement>,
@@ -479,6 +523,21 @@ pub(crate) struct ExactIndexPlan {
 }
 
 pub(crate) type ScalarIndexPlan = ExactIndexPlan;
+
+/// Carries the exact manifest-derived scalar proposal through the physical
+/// receipt admission and into SDK execution. No second inventory selection.
+pub(crate) struct HydratedScalarIndex {
+    session: Arc<SnapshotReadSession>,
+    plan: ScalarIndexPlan,
+}
+
+impl HydratedScalarIndex {
+    pub(crate) async fn indexed_i64_addresses(self, value: i64) -> Result<IndexedRowAddresses> {
+        let manifest_sha256 = self.plan.scope.manifest_sha256;
+        let scope = self.session.open_planned_index(self.plan).await?;
+        self.session.collect_indexed_i64_addresses(manifest_sha256, scope, value).await
+    }
+}
 
 struct AcceptedIndexQuery {
     dataset: Dataset,
@@ -507,6 +566,16 @@ impl AcceptedIndexQuery {
 }
 
 impl SnapshotReadSession {
+    fn index_plan_scope(&self) -> IndexPlanScope {
+        IndexPlanScope {
+            manifest_sha256: self.manifest_sha256,
+            version: self.manifest.version,
+            membership: self.membership.id().to_owned(),
+            manifest_path: self.manifest_object.location().clone(),
+            budget: (self.row_budget, self.metadata_budget, self.decoded_budget),
+        }
+    }
+
     /// Select the single complete segment for this requested field, not
     /// the first segment in the dataset. Other independent field indexes
     /// remain ordinary declarations and are never granted read receipts.
@@ -721,6 +790,8 @@ impl SnapshotReadSession {
         }).collect::<Result<Vec<_>>>()?;
         self.manifest_object.verify().await?;
         Ok(ExactIndexPlan {
+            scope: self.index_plan_scope(),
+            cohort,
             segment_uuid: segment.uuid, segment_name: segment.name.clone(), field_name: field.name.clone(),
             index_details_sha256: match cohort {
                 IndexCohort::ScalarI64 => None,
@@ -735,12 +806,17 @@ impl SnapshotReadSession {
     /// the original selected members which belong to its existing joined task.
     /// No unrelated object callback may be opened before this plan is checked.
     pub(crate) fn hydrate_scalar_exact(self: Arc<Self>, task: &Arc<JoinedReadTask>,
-        planned: &ScalarIndexPlan, selected: HashMap<(Option<u32>, Path), ExactObject>) -> Result<Arc<Self>> {
-        self.hydrate_index_exact(task, planned, selected)
+        plan: ScalarIndexPlan, selected: HashMap<(Option<u32>, Path), ExactObject>) -> Result<HydratedScalarIndex> {
+        if !matches!(plan.cohort, IndexCohort::ScalarI64) {
+            return Err(invalid("Scalar hydration requires an original scalar plan"));
+        }
+        let session = self.hydrate_index_exact(task, &plan, selected)?;
+        Ok(HydratedScalarIndex { session, plan })
     }
 
     pub(crate) fn hydrate_index_exact(self: Arc<Self>, task: &Arc<JoinedReadTask>,
         planned: &ExactIndexPlan, selected: HashMap<(Option<u32>, Path), ExactObject>) -> Result<Arc<Self>> {
+        planned.scope.require_current(&self.index_plan_scope())?;
         if !self.objects.receipts.is_empty() || self.stable_rows.get().is_some()
             || selected.len() != planned.objects.len()
             || planned.objects.iter().any(|required| selected.get(&(required.base, required.path.clone()))
@@ -765,6 +841,11 @@ impl SnapshotReadSession {
     async fn open_exact_index(&self, manifest_sha256: [u8; 32], field_id: i32,
         cohort: IndexCohort) -> Result<AcceptedIndexQuery> {
         let plan = self.plan_exact_index(manifest_sha256, field_id, cohort).await?;
+        self.open_planned_index(plan).await
+    }
+
+    async fn open_planned_index(&self, plan: ExactIndexPlan) -> Result<AcceptedIndexQuery> {
+        plan.scope.require_current(&self.index_plan_scope())?;
         let mut objects = HashMap::with_capacity(plan.objects.len() + 1);
         objects.insert(self.manifest_object.location().clone(), self.manifest_object.clone());
         for requirement in &plan.objects {
@@ -799,7 +880,7 @@ impl SnapshotReadSession {
         let sdk = Arc::new(crate::storage_sdk::scoped_lance_store(owner.clone()));
         // BM25 verifies every posting against the original rows. Its prewarm
         // needs a resident cache within the same admitted decoded-byte grant.
-        let index_cache = match cohort {
+        let index_cache = match plan.cohort {
             IndexCohort::Search(OfficialSearchKind::Utf8Bm25SimpleEnglishV15) => self.decoded_budget / 4,
             _ => 0,
         };
@@ -1261,6 +1342,11 @@ impl SnapshotReadSession {
         value: i64,
     ) -> Result<IndexedRowAddresses> {
         let scope = self.open_indexed_i64(manifest_sha256, field_id).await?;
+        self.collect_indexed_i64_addresses(manifest_sha256, scope, value).await
+    }
+
+    async fn collect_indexed_i64_addresses(&self, manifest_sha256: [u8; 32],
+        scope: AcceptedIndexQuery, value: i64) -> Result<IndexedRowAddresses> {
         let index = scope.dataset.open_scalar_index(
             &scope.field_name, &scope.segment_uuid, &NoOpMetricsCollector,
         ).await?;

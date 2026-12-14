@@ -473,10 +473,9 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_scalar_open(
                 let opened = open_owned(task, original, slot).await?;
                 exact.insert((None, opened.location().clone()), opened);
             }
-            let session = session.hydrate_scalar_exact(&task.task, &plan, exact)
+            let hydrated = session.hydrate_scalar_exact(&task.task, plan, exact)
                 .map_err(|error| error.to_string())?;
-            let selected = session.indexed_i64_addresses(selection.manifest.sha256, selection.field, value)
-                .await.map_err(|error| error.to_string())?;
+            let selected = hydrated.indexed_i64_addresses(value).await.map_err(|error| error.to_string())?;
             let schema = selected.logical_projection_schema(&columns).map_err(|error| error.to_string())?;
             Ok::<_, String>(ScalarCursor { selected, schema, projection: selection.projection,
                 offset: Some(0), progress: ReadProgress::default() })
