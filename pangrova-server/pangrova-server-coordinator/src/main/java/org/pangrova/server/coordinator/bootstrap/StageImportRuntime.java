@@ -16,6 +16,7 @@ import org.pangrova.server.coordinator.http.endpoint.file.StageExactPublicationR
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.coordinator.file.importing.FrozenStageNativeInput;
 import org.pangrova.coordinator.file.importing.StageImportChildWriter;
 import org.pangrova.coordinator.file.importing.StageImportJobService;
 import org.pangrova.coordinator.file.importing.StageImportWriteAdmission;
@@ -229,6 +230,18 @@ final class StageImportRuntime implements AutoCloseable {
             throw new IllegalStateException("Original frozen FILE receipt is not durable");
         }
         return joined;
+    }
+
+    FrozenStageNativeInput.Prepared prepareFrozenNativeInput(TrustedExactStageRelease preparation,
+            RemoteTaskDispatcher dispatcher, QueryStateJournal journal, UserIdentity actor,
+            org.pangrova.file.api.importing.StageImportManifest manifest,
+            org.pangrova.execution.api.ownership.ExecutionAnchor anchor) {
+        var receipt = readFrozen(preparation, dispatcher, journal, actor, manifest, anchor);
+        var input = FrozenStageNativeInput.prepare(imports, manifest, actor, anchor, exactKeys);
+        if (!receipt.equals(input.read())) {
+            throw new IllegalStateException("Native Stage input requires the same original frozen FILE receipt");
+        }
+        return input;
     }
 
     synchronized StageImportsResource publicResource() {

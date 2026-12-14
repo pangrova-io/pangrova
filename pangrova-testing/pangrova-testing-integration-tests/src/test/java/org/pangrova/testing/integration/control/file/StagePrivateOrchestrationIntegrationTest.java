@@ -7,6 +7,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.MemoryPressure;
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
+import org.pangrova.coordinator.file.importing.FrozenStageNativeInput;
 import org.pangrova.coordinator.file.importing.FrozenStageReadCoordinator;
 import org.pangrova.coordinator.file.importing.FrozenStageReadIssuer;
 import org.pangrova.coordinator.file.importing.StageImportJobService;
@@ -15,6 +16,7 @@ import org.pangrova.coordinator.transport.ShuffleTlsConfig;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
@@ -26,6 +28,7 @@ import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionRetirement;
 import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
@@ -248,6 +251,9 @@ class StagePrivateOrchestrationIntegrationTest {
                 assertThat(store.observeFrozenRead(id, digest, USER, recovered))
                         .isInstanceOf(StageImportStore.FrozenReadObservation.Absent.class);
                 assertThat(store.frozenReadMayRelease(id, digest, USER, recovered)).isTrue();
+                assertThatThrownBy(() -> FrozenStageNativeInput.prepare(
+                        store, opened.manifest(), USER, recovered, keys))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("joined FILE receipt");
                 var acquired = readThroughPrivateListener(directory, readWorker, store, worker -> {
                     var inventory = worker.capabilityInventory();
                     var role = new FrozenStageReadQualification(destination.revisionScopeSha256(), "3".repeat(64),
@@ -270,6 +276,7 @@ class StagePrivateOrchestrationIntegrationTest {
                                 .isEqualTo(new StageImportStore.FrozenReadObservation.Pending(
                                         issued.event().context().eventId(), worker.workerId()));
                         assertThat(store.frozenReadMayRelease(id, digest, USER, recovered)).isFalse();
+                        assertRetirementGuard(db, recovered, false);
                         assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
                                 List.of(worker), 1, combinedBytes + 1)).isInstanceOf(RuntimeException.class);
                         return issued;
@@ -300,6 +307,7 @@ class StagePrivateOrchestrationIntegrationTest {
                         .isEqualTo(new StageImportStore.FrozenReadObservation.Joined(command.issuanceEventId(),
                                 "worker", combinedBytes, selected.rowManifestSha256()));
                 assertThat(store.frozenReadMayRelease(id, digest, USER, recovered)).isTrue();
+                assertRetirementGuard(db, recovered, true);
                 store.recordFrozenReadback(id, digest, issue, readback.verifiedBytes(), USER, recovered);
                 assertThat(durableReadback(db, recovered, issue)).contains(combinedBytes);
                 assertThatThrownBy(() -> store.requireLiveFrozenRead(id, digest, issue, USER, recovered))
@@ -355,6 +363,18 @@ class StagePrivateOrchestrationIntegrationTest {
                             keys, destination, exact, ignored -> {}, () -> {}, 2, new ByteArrayOutputStream()))
                             .isInstanceOf(org.pangrova.query.api.exception.ExecutionOwnerLostException.class);
                     assertThat(http.requestCount()).isEqualTo(beforeStaleRead);
+                    var successor = ownership.acquire(opened.manifest().executionId()).orElseThrow();
+                    assertThat(successor.fencingToken()).isGreaterThan(recovered.fencingToken());
+                    assertThat(store.observeFrozenRead(id, digest, USER, successor))
+                            .isEqualTo(new StageImportStore.FrozenReadObservation.Joined(command.issuanceEventId(),
+                                    "worker", combinedBytes, selected.rowManifestSha256()));
+                    var nativeInput = FrozenStageNativeInput.prepare(
+                            store, opened.manifest(), USER, successor, keys);
+                    assertThat(nativeInput.binding()).isEqualTo(frozen.write());
+                    assertThat(nativeInput.rows().sqlSha256()).isEqualTo(frozen.write().sqlSha256());
+                    assertThat(nativeInput.rows().rows().stream().map(StageImportRows.FileRow::uri))
+                            .containsExactly(selected.locator().uri(), different.locator().uri());
+                    assertThat(ownership.release(successor)).isTrue();
                     service.cancelPrivateExact(id, "tenant", USER);
                     assertThat(opened.jobs().find(id, "tenant", "alice").orElseThrow().cancelRequested()).isTrue();
                     assertThat(opened.jobs().find(id, "tenant", "alice").orElseThrow().terminal()).isEmpty();
@@ -456,6 +476,29 @@ class StagePrivateOrchestrationIntegrationTest {
                 seal.toByteArray());
         return new StageImportAccess.FrozenReadIssue(workerId, seal.getAttempt().getTaskId(),
                 assignment.maxReadBytes(), issuance);
+    }
+
+    private static void assertRetirementGuard(DataSource db, ExecutionAnchor owner, boolean shouldRetire) {
+        try (var connection = db.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                assertThat(JdbcExecutionRetirement.retireQuery(connection, owner)).isEqualTo(shouldRetire);
+                try (var retained = connection.prepareStatement("""
+                        SELECT COUNT(*) FROM task_state_journal
+                        WHERE query_id=? AND task_id LIKE 'stage-frozen-read-%'
+                        """)) {
+                    retained.setString(1, owner.executionId());
+                    try (var rows = retained.executeQuery()) {
+                        assertThat(rows.next()).isTrue();
+                        assertThat(rows.getInt(1)).isEqualTo(shouldRetire ? 3 : 1);
+                    }
+                }
+            } finally {
+                connection.rollback();
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Fixture could not observe the atomic retirement decision", failure);
+        }
     }
 
     private static Optional<Long> durableReadback(DataSource db, ExecutionAnchor owner,

@@ -35,7 +35,24 @@ public final class JdbcExecutionRetirement {
                         SELECT 1 FROM managed_source_task_read_roots pending
                         WHERE pending.execution_id=owner.execution_id AND
                             (pending.drained_at IS NULL OR pending.owner_fencing_token>owner.fencing_token)
-                    ) OR (m.enrolled AND NOT m.ready)) AS recover_read,
+                    ) OR (m.enrolled AND NOT m.ready) OR EXISTS (
+                        SELECT 1 FROM stage_import_manifests manifest
+                        JOIN stage_import_write_bindings stage ON stage.import_id=manifest.import_id
+                        JOIN task_state_journal issued ON issued.query_id=manifest.execution_id
+                        WHERE manifest.execution_id=owner.execution_id AND stage.publication_mode='EXACT_VERSIONED'
+                            AND issued.state='SCHEDULED'
+                            AND issued.task_id='stage-frozen-read-' || CAST(issued.event_id AS text)
+                            AND issued.admission_seal IS NOT NULL
+                            AND NOT EXISTS (
+                                SELECT 1 FROM task_state_journal joined
+                                WHERE joined.query_id=issued.query_id AND joined.task_id=issued.task_id
+                                    AND joined.worker_id=issued.worker_id
+                                    AND joined.coordinator_id=issued.coordinator_id
+                                    AND joined.owner_incarnation=issued.owner_incarnation
+                                    AND joined.owner_fencing_token=issued.owner_fencing_token
+                                    AND joined.state='FINISHED' AND joined.frozen_stage_read_bytes IS NOT NULL
+                            )
+                    )) AS recover_read,
                     CASE WHEN owner.local_drain AND j.staging_drain_token=0
                         THEN j.commit_fingerprint END AS staging_fingerprint,
                     m.admitted,m.terminal_event,m.retirement_kind,m.task_count,m.coordinator_token,
