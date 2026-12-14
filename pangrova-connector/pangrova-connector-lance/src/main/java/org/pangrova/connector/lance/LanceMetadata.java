@@ -639,7 +639,26 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
                 Math.incrementExact(selected.version()), Math.incrementExact(selected.revision()), remaining);
     }
 
-    /** The first private official BTree operation; no public SQL capability is opened by this method. */
+    @Override
+    public int scalarIndexFieldId(ConnectorSession session, ConnectorTableHandle table, long version, String field) {
+        var selected = requireTable(session, table);
+        LanceSchemaEvolutionPlan.requireUserColumnName(field);
+        if (!selected.requiresStableRowIdentity() || selected.version() != version || selected.rowCount() <= 0
+                || selected.columns().stream().noneMatch(column -> column.name().equals(field)
+                        && column.type() == org.pangrova.types.enums.PangrovaType.BIGINT)) {
+            throw new IllegalArgumentException("B-tree requires the current nonempty S3 snapshot and a BIGINT field");
+        }
+        var original = store.get().loadSnapshot(selected);
+        if (!original.table().equals(selected) || original.reference().exactRevisionScopeSha256().isEmpty()) {
+            throw new IllegalStateException("B-tree selection differs from its original accepted source");
+        }
+        return nativeControl().schemaEvolutionFields(session, original.reference(),
+                        org.pangrova.connector.api.metadata.SplitPlanningBudget.standard()).fields().stream()
+                .filter(column -> column.name().equals(field)).findFirst().orElseThrow(
+                        () -> new IllegalStateException("B-tree field is absent from its SDK manifest")).fieldId();
+    }
+
+    /** Submit to the independent producer and observer through the original catalog authority. */
     @Override
     public SourceSnapshot publishQualifiedScalarIndex(ConnectorSession session, ConnectorTableHandle table,
             int stableFieldId, String field, String index,

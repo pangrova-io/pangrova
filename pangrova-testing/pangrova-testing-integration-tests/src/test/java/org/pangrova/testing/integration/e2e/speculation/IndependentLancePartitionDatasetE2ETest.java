@@ -129,6 +129,49 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void formatBtreePublishesOnlyAfterIndependentWorkerObservation(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data");
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = versionedBucket(objects);
+            try (var s3 = client(endpoint)) {
+                processes.allowCatalog(CATALOG, "default");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
+                createLanceTable(processes, endpoint);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (1, 10, 100), (2, 22, 100)", FLIGHT);
+                var db = processes.metadataDataSource();
+                long before = acceptedVersion(db);
+                var original = PublishedLanceSchemaOracle.verifyBtree(db, CATALOG, before, s3, oracle, false);
+                processes.restartWithScalarIndexPair(original);
+                String ddl = "CREATE INDEX by_id ON " + SOURCE
+                        + " (id) USING BTREE WITH ('storage'='format','snapshot'='" + before + "')";
+                var result = processes.query(ddl, FLIGHT);
+                assertThat(result.output()).contains("by_id", "PUBLISHED");
+                assertThat(acceptedVersion(db)).isEqualTo(before + 1);
+                PublishedLanceSchemaOracle.verifyBtree(db, CATALOG, before + 1, s3, oracle, true);
+                processes.enrollOrdinaryWorkers();
+                assertThat(acceptedVersion(db)).isEqualTo(before + 1);
+                try (var jdbc = processes.openJdbc(); var sql = jdbc.createStatement();
+                        var rows = sql.executeQuery("SELECT score FROM " + SOURCE + " WHERE id = 2")) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getLong(1)).isEqualTo(22L);
+                    assertThat(rows.next()).isFalse();
+                }
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Lance B-tree diagnostics retained at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
     void publishedAlterPreservesHistoryAndAllocatesBeyondDroppedFields(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
         try (var objects = MinioContainer.create().withExposedPorts(9000)

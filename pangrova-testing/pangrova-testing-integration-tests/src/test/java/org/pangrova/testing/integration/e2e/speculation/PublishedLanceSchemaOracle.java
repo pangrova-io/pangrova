@@ -40,6 +40,55 @@ final class PublishedLanceSchemaOracle {
         assertThat(added.get(2)).isGreaterThan(java.util.Collections.max(original));
     }
 
+    static Path verifyBtree(DataSource database, String catalog, long version, S3Client s3,
+            Path parent, boolean indexed) throws Exception {
+        var names = List.of("id", "score", "payload");
+        var ids = read(database, catalog, version, s3, parent, names, true);
+        assertThat(ids).hasSize(3);
+        var root = parent.resolve(Long.toString(version));
+        // Java SDK 0.39 does not enumerate the Lance 15 scalar index. Check both generations
+        // with the pinned independent SDK, including fragment coverage and the executed predicate.
+        var python = System.getProperty("pangrova.e2e.lance.python", "python3");
+        var report = parent.resolve("btree-" + version + ".log");
+        var process = new ProcessBuilder(python, "-I", "-c", """
+                import lance, sys
+                assert lance.__version__ == "15.0.0"
+                ds = lance.dataset(sys.argv[1])
+                assert ds.version == int(sys.argv[2])
+                indexed = sys.argv[3] == "true"
+                indices = ds.list_indices()
+                assert len(indices) == int(indexed), indices
+                if indexed:
+                    index, = indices
+                    assert (index["name"], index["type"], index["fields"]) == ("by_id", "BTree", ["id"]), index
+                    assert set(index["fragment_ids"]) == {f.fragment_id for f in ds.get_fragments()}
+                scan = ds.scanner(columns=["score"], filter="id = 2")
+                plan = scan.explain_plan(True)
+                assert ("ScalarIndexQuery:" in plan) == indexed, plan
+                assert scan.to_table().to_pylist() == [{"score": 22}]
+                print("Lance SDK", lance.__version__, plan)
+                """, root.toString(), Long.toString(version), Boolean.toString(indexed))
+                .redirectErrorStream(true).redirectOutput(report.toFile()).start();
+        try {
+            assertThat(process.waitFor(60, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            var evidence = Files.readString(report);
+            assertThat(process.exitValue()).as("%s", evidence).isZero();
+            org.slf4j.LoggerFactory.getLogger(PublishedLanceSchemaOracle.class).info("{}", evidence);
+        } finally {
+            if (process.isAlive()) process.destroyForcibly().waitFor();
+        }
+        if (indexed) {
+            try (var paths = Files.walk(root.resolve("_indices"))) {
+                assertThat(paths.filter(Files::isRegularFile).count()).isPositive();
+            }
+        }
+        try (var manifests = Files.list(root.resolve("_versions"))) {
+            var files = manifests.toList();
+            assertThat(files).hasSize(1);
+            return files.get(0);
+        }
+    }
+
     static void verifyOriginalMediaHold(DataSource db, String parent, String execution) throws Exception {
         var owner = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(execution);
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""

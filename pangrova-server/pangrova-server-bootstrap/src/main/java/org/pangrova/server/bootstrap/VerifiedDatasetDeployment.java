@@ -18,7 +18,9 @@ public final class VerifiedDatasetDeployment {
     private static final Set<TrustedReleaseRole> ROLES = Set.of(TrustedReleaseRole.DATASET_PHYSICAL_VECTOR,
             TrustedReleaseRole.DATASET_TERMINAL_EXPORT, TrustedReleaseRole.DATASET_COMPUTE_EXPORT,
             TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED, TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ,
-            TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ, TrustedReleaseRole.OSS_RETAINED_BLOB_READ);
+            TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ, TrustedReleaseRole.OSS_RETAINED_BLOB_READ,
+            TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
+            TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE);
 
     private VerifiedDatasetDeployment() {}
 
@@ -33,6 +35,51 @@ public final class VerifiedDatasetDeployment {
             throw new IllegalArgumentException("Expected independent retained OSS Blob read Worker cohort");
         }
         return cohort.substring(prefix.length());
+    }
+
+    /** Producer and observer are separately signed, with distinct Worker IDs in the same manifest. */
+    public record ScalarPublication(VerifiedRole producer, VerifiedRole observer) {
+        public ScalarPublication {
+            if (producer.acceptance().role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD
+                    || observer.acceptance().role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE
+                    || scalarWorkerId(producer).equals(scalarWorkerId(observer))
+                    || !producer.acceptance().release().equals(observer.acceptance().release())
+                    || !producer.observedArtifacts().equals(observer.observedArtifacts())) {
+                throw new IllegalArgumentException("Expected two independently qualified S3 B-tree Workers");
+            }
+        }
+
+        /** Return only this process's independently signed grant. */
+        public VerifiedRole forWorker(String id) {
+            if (scalarWorkerId(producer).equals(id)) return producer;
+            if (scalarWorkerId(observer).equals(id)) return observer;
+            throw new IllegalArgumentException("Worker is absent from the signed S3 B-tree pair");
+        }
+    }
+
+    /** Require a signed publication role bound to a specific logical Worker. */
+    public static String scalarWorkerId(VerifiedRole proof) {
+        var acceptance = proof.acceptance();
+        String prefix = "LANCE15:S3:STABLE_ID:BTREE:";
+        String cohort = acceptance.cohorts().iterator().next();
+        if ((acceptance.role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD
+                && acceptance.role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE)
+                || acceptance.cohorts().size() != 1 || !cohort.startsWith(prefix)
+                || cohort.length() == prefix.length()) {
+            throw new IllegalArgumentException("Expected an independent exact S3 B-tree Worker cohort");
+        }
+        return cohort.substring(prefix.length());
+    }
+
+    /** Publication requires both original roles or neither, on every participating process. */
+    public static Optional<ScalarPublication> scalarPublication(Map<TrustedReleaseRole, VerifiedRole> grants) {
+        var build = grants.get(TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD);
+        var observe = grants.get(TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE);
+        if (build == null && observe == null) return Optional.empty();
+        if (build == null || observe == null) {
+            throw new IllegalArgumentException("Incomplete S3 B-tree publication pair");
+        }
+        return Optional.of(new ScalarPublication(build, observe));
     }
 
     public static Path runningArtifact(Class<?> entry) throws URISyntaxException, IOException {

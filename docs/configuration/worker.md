@@ -49,6 +49,12 @@ to the [enrolled mTLS port](security.md#private-native-file-receipts).
 Startup rejects a proof naming a different Worker. A replacement process
 needs fresh certificate and process enrollment on the Coordinator.
 
+For an S3 B-tree build, install the [signed pair](coordinator.md#signed-dataset-deployment)
+on the producer and observer using the same three arguments. Each Worker
+installs only the role matching its own `worker.id`. Both require the Native
+catalog runtime and enrolled mTLS receipt port. Keep the pair out of the
+manifest on unrelated Workers.
+
 ## Qualified compaction stage
 
 Separately qualified Lance planning, rewrite, and finalization Workers present their

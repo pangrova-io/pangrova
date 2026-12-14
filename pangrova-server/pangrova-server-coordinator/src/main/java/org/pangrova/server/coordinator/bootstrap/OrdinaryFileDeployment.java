@@ -68,7 +68,7 @@ final class OrdinaryFileDeployment {
         WorkerRegistrationIdentity requirePeer(String workerId) {
             var matches = peers.values().stream().filter(peer -> peer.workerId().equals(workerId)).toList();
             if (matches.size() != 1) {
-                throw new IllegalArgumentException("Expected one custody enrollment for the retained OSS Blob Worker");
+                throw new IllegalArgumentException("Expected one custody enrollment for the qualified Worker");
             }
             return matches.get(0);
         }

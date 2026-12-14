@@ -479,3 +479,8 @@ MemWAL initialization v2 under the same execution ID. PostgreSQL derives the
 second phase from the recorded initialization intent and the exact accepted
 parent. Each execution retains one publication per phase. Ordinary writes
 remain limited to one publication.
+
+V346 verifies the signed index publication against the write-commit reservations
+used by the producer. Acceptance requires the independently observed seal,
+original index members and exact manifest and transaction versions. Other
+mutations retain the original output checks.

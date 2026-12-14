@@ -189,13 +189,16 @@ public final class WorkerBootstrap {
 
     /** Installs the independently accepted scalar publication role before the Worker registers. */
     @org.pangrova.common.api.annotation.Internal
-    public void installQualifiedScalarIndex(
+    public void installQualifiedScalarIndex(String enrolledWorkerId,
             org.pangrova.protocol.catalog.LanceScalarIndexWorkerQualification role) {
         lifecycle.beginConfiguration();
         try {
             if (config.transportSecurityConfig().fileCustodyTlsPort() == 0
                     || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
                 throw new IllegalStateException("Scalar index roles require the original registered mTLS catalog");
+            }
+            if (!config.workerId().equals(enrolledWorkerId)) {
+                throw new IllegalArgumentException("Scalar index role belongs to another Worker");
             }
             refs.installScalarIndexQualification(role);
         } finally {

@@ -185,7 +185,7 @@ class SelectedOssPackagedStartupTest {
                 if (role.maxConcurrent() != 2) throw new IllegalStateException("Expected the original stage limit");
                 System.out.println("VERIFIED_ROLE=" + role.release().verified().acceptance().role());
             });
-            var roles = OssDatasetReleaseDeployment.load(args);
+            var roles = WorkerDatasetReleaseDeployment.load(args);
             roles.lanceSelected().ifPresent(proof -> System.out.println("VERIFIED_ROLE=" + proof.acceptance().role()));
             roles.paimonLogical().ifPresent(proof -> System.out.println("VERIFIED_ROLE=" + proof.acceptance().role()));
         }

@@ -58,9 +58,7 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
                 case OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE -> LanceIndexQualificationRole.INDEPENDENT_OBSERVE;
                 default -> throw new IllegalArgumentException("Expected an independent scalar Worker role");
             };
-            if (!acceptance.cohorts().equals(Set.of("LANCE15:S3:STABLE_ID:BTREE"))) {
-                throw new IllegalArgumentException("Expected the original exact S3 B-tree cohort");
-            }
+            org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarWorkerId(proof);
             return new LanceScalarIndexWorkerQualification(role, acceptance.acceptanceSha256(),
                     proof.observedArtifacts().inventorySha256());
         });

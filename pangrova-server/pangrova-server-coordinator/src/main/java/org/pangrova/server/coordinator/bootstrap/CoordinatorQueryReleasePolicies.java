@@ -20,7 +20,8 @@ record CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy>
         TrustedExternalTableMetadataRelease.Roles externalMetadata, Optional<TrustedExactStageRelease> exactStage,
         Optional<LanceOssSelectedReadQualification> selectedOssPartition,
         Optional<PaimonOssLogicalReadQualification> paimonOssLogicalRead,
-        Optional<org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole> retainedOssBlob) {
+        Optional<org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole> retainedOssBlob,
+        Optional<org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ScalarPublication> scalarPublication) {
     CoordinatorQueryReleasePolicies {
         Objects.requireNonNull(synchronousGeneratedWrites);
         Objects.requireNonNull(datasetPhysicalServing);
@@ -32,6 +33,7 @@ record CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy>
         Objects.requireNonNull(exactStage);
         Objects.requireNonNull(selectedOssPartition);
         Objects.requireNonNull(paimonOssLogicalRead);
+        Objects.requireNonNull(scalarPublication);
         Objects.requireNonNull(retainedOssBlob);
     }
 
@@ -43,7 +45,7 @@ record CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy>
         this(synchronousGeneratedWrites, datasetPhysicalServing, retainedRealtimeHistory, realtimeEvents,
                 generatedSource, externalRegistration.stream().toList(),
                 TrustedExternalTableMetadataRelease.unavailable().resolve(java.util.stream.Stream.empty()),
-                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites,

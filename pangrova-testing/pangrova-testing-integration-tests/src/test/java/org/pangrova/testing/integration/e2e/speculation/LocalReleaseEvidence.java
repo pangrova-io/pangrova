@@ -27,6 +27,12 @@ enum LocalReleaseEvidence {
 
     List<String> signedArguments(Path root, LocalRuntimeArtifacts artifacts, String source, String cohort,
             Map<TrustedReleaseRole, Path> reports, byte[] inventory) throws Exception {
+        return signedArguments(root, artifacts, source, role -> cohort, reports, inventory);
+    }
+
+    List<String> signedArguments(Path root, LocalRuntimeArtifacts artifacts, String source,
+            java.util.function.Function<TrustedReleaseRole, String> cohorts,
+            Map<TrustedReleaseRole, Path> reports, byte[] inventory) throws Exception {
         var mapper = JsonMapperFactory.shared();
         var keypair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var key = Files.write(root.resolve("fixture.der"), keypair.getPublic().getEncoded());
@@ -41,6 +47,7 @@ enum LocalReleaseEvidence {
         var proofs = new ArrayList<Map<String, Object>>();
         for (var item : reports.entrySet()) {
             var report = item.getValue();
+            String cohort = cohorts.apply(item.getKey());
             var accepted = new TrustedReleaseEvidence.Acceptance(item.getKey(), release, hashes, "private-replay",
                     LocalRuntimeArtifacts.hash(report), Set.of(cohort));
             var signer = Signature.getInstance("Ed25519");

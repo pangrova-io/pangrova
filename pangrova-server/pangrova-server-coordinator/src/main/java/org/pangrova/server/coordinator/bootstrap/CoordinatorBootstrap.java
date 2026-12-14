@@ -184,12 +184,12 @@ public final class CoordinatorBootstrap {
         releasePolicies.externalMetadata().requireDeployment(config);
         releasePolicies.exactStage().ifPresent(stage -> stage.requireDeployment(config));
         releasePolicies.selectedOssPartition().ifPresent(ignored -> requireSelectedOssDeployment(config));
-        releasePolicies.retainedOssBlob().ifPresent(ignored -> {
+        if (releasePolicies.retainedOssBlob().isPresent() || releasePolicies.scalarPublication().isPresent()) {
             requireSelectedOssDeployment(config);
             if (config.transport().fileCustodyPeerRoster().isEmpty()) {
-                throw new IllegalArgumentException("Retained OSS Blob reads require the custody peer roster");
+                throw new IllegalArgumentException("Qualified Dataset Workers require the custody peer roster");
             }
-        });
+        }
         if ((releasePolicies.synchronousGeneratedWrites().isPresent()
                 || releasePolicies.datasetPhysicalServing().isPresent()
                 || releasePolicies.retainedRealtimeHistory().isPresent()
@@ -917,7 +917,8 @@ public final class CoordinatorBootstrap {
         return nativeDatasetControl.forCatalog(catalog).orElseThrow();
     }
 
-    void enrollRetainedOssBlob(OrdinaryFileDeployment.Roster roster) {
+    void enrollDatasetWorkers(OrdinaryFileDeployment.Roster roster) {
+        releasePolicies.scalarPublication().ifPresent(pair -> nativeDatasetControl.enrollScalarIndex(pair, roster));
         releasePolicies.retainedOssBlob().ifPresent(verified -> {
             String id = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.retainedBlobWorkerId(verified);
             nativeDatasetControl.enrollRetainedOssBlob(verified, roster.requirePeer(id));

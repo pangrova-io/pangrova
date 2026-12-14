@@ -38,6 +38,24 @@ class OfficialIndexPublicationExecutorTest {
             new SourceOfficialIndexIntent.Budget(8, 16, 1, 4, 28);
 
     @Test
+    void formatIndexRequiresAnExactVersionAndRefusesUnimplementedOptions() {
+        var table = new org.pangrova.parser.api.ast.Identifier(java.util.List.of("lake", "db", "documents"));
+        var type = org.pangrova.indexing.api.enums.IndexType.BTREE;
+        var fields = java.util.List.of("id");
+        var valid = new org.pangrova.parser.api.ast.statement.CreateIndexStatement("by_id", table, fields,
+                "BTREE", false, Map.of("storage", "format", "snapshot", "13"), false);
+        assertThat(IndexDdlExecutor.formatSnapshot(valid, type, fields)).isEqualTo(13);
+        for (var bad : java.util.List.of(Map.of("storage", "format"),
+                Map.of("storage", "format", "snapshot", "01"), Map.of("storage", "format", "snapshot", "0"),
+                Map.of("storage", "format", "snapshot", "1", "extra", "true"))) {
+            var invalid = new org.pangrova.parser.api.ast.statement.CreateIndexStatement("by_id", table, fields,
+                    "BTREE", false, bad, false);
+            assertThatThrownBy(() -> IndexDdlExecutor.formatSnapshot(invalid, type, fields))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void authorizationRetainsOnlyTheOriginalRawColumnAndTarget() {
         var calls = new ArrayList<String>();
         var packed = OfficialIndexPublicationExecutor.authorize(access(calls, false, false), USER, request());

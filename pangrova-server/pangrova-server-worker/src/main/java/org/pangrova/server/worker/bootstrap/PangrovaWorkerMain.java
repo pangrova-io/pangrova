@@ -45,16 +45,16 @@ public final class PangrovaWorkerMain {
             validateProductionConfig(config);
             var history = VerifiedRealtimeDeployment.workerHistory(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaWorkerMain.class));
-            var ossRead = OssDatasetReleaseDeployment.load(args);
+            var datasets = WorkerDatasetReleaseDeployment.load(args);
             var lancePlanner = LancePlanningReleaseDeployment.load(args);
             var lanceFinalizer = LanceFinalizationReleaseDeployment.loadConfigured(args, pangrovaConfig);
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
             try {
                 installConfiguredRoles(pangrovaConfig, bootstrap, java.util.Optional.empty(),
-                        java.util.Optional.empty(), history, ossRead.retainedBlob(),
-                        TrustedOfficialIndexWorkerRelease.unavailable(), ossRead.paimonLogical(),
+                        java.util.Optional.empty(), history, datasets.retainedBlob(),
+                        datasets.indexRoles(config.workerId()), datasets.paimonLogical(),
                         java.util.Optional.empty(),
-                        new QualifiedLanceCatalogRoles(ossRead.lanceSelected(),
+                        new QualifiedLanceCatalogRoles(datasets.lanceSelected(),
                                 lancePlanner.map(deployment -> deployment.bind(bootstrap)), lanceFinalizer));
                 Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
                 bootstrap.start();
@@ -214,7 +214,9 @@ public final class PangrovaWorkerMain {
         exactStage.ifPresent(bootstrap::installQualifiedExactStagePreparation);
         selectedOss.ifPresent(bootstrap::installQualifiedOriginalOssSelectedRead);
         if (!officialQualifications.isEmpty()) bootstrap.installQualifiedOfficialIndex(officialQualifications);
-        scalarQualification.ifPresent(bootstrap::installQualifiedScalarIndex);
+        scalarQualification.ifPresent(role -> bootstrap.installQualifiedScalarIndex(
+                org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarWorkerId(
+                        officialIndex.scalar().orElseThrow()), role));
         scalarReadQualification.ifPresent(bootstrap::installQualifiedScalarIndexRead);
     }
 

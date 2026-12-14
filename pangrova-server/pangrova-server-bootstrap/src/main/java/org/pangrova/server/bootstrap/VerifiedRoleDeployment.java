@@ -25,7 +25,7 @@ import java.util.Optional;
 /** Strict operator-provisioned role evidence shared by Coordinator and Worker startup. */
 public final class VerifiedRoleDeployment {
     private static final int MAX_BYTES = 128 * 1024;
-    private static final int MAX_ROLES = 7;
+    private static final int MAX_ROLES = 9;
 
     private VerifiedRoleDeployment() {}
 

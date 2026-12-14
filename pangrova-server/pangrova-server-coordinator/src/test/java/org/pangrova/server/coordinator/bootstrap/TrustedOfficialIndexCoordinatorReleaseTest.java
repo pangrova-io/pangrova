@@ -58,11 +58,12 @@ class TrustedOfficialIndexCoordinatorReleaseTest {
             throws Exception {
         var producer = TestWorkerInfoBuilder.active("scalar-build", "worker-a", 8080, 9090);
         var observer = TestWorkerInfoBuilder.active("scalar-observe", "worker-b", 8081, 9091);
-        var cohort = Set.of("LANCE15:S3:STABLE_ID:BTREE");
+        var cohort = Set.of("LANCE15:S3:STABLE_ID:BTREE:scalar-build");
         var build = new TrustedScalarIndexCoordinatorRelease.WorkerRole(producer,
                 signed(root, producer, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD, cohort));
         var observe = new TrustedScalarIndexCoordinatorRelease.WorkerRole(observer,
-                signed(root, observer, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE, cohort));
+                signed(root, observer, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE,
+                        Set.of("LANCE15:S3:STABLE_ID:BTREE:scalar-observe")));
         var release = new TrustedScalarIndexCoordinatorRelease(build, observe);
         assertThat(release.producer().worker()).isSameAs(producer);
         assertThat(release.observer().worker()).isSameAs(observer);

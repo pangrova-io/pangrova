@@ -102,6 +102,38 @@ public final class OfficialIndexPublicationExecutor {
         });
     }
 
+    /** Resolve the admitted SQL target once, then use the same guarded publication as the trusted host. */
+    SourceSnapshot publishScalar(QuerySession session, QualifiedTableName table, long snapshot,
+            String field, String index) {
+        var owner = session.queryAuthority().orElseThrow();
+        try (var operation = owner.enterOperation()) {
+            if (!owner.queryId().equals(session.queryId()) || owner.isClosed()) {
+                throw new IllegalStateException("Scalar index requires its original query");
+            }
+            var scope = authorize(access, Objects.requireNonNull(session.userIdentity()), table, field);
+            var connector = SessionContextConverter.toConnectorSession(session, table.catalog(), table.schema());
+            var catalog = catalogs.queryCatalog(table.catalog(), connector);
+            if (!(catalog.metadata() instanceof ScalarIndexPublicationMetadata publication)) {
+                throw new UnsupportedOperationException("Catalog cannot publish format-owned B-trees");
+            }
+            var descriptor = catalog.handle().getDescriptor();
+            var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
+                    descriptor.revision());
+            var selected = Objects.requireNonNull(catalog.metadata().getTableHandle(connector,
+                    new SchemaTableName(table.schema(), table.table())), "Missing B-tree target");
+            var identity = selected.tableIdentity().orElseThrow();
+            int fieldId = publication.scalarIndexFieldId(connector, selected, snapshot, field);
+            var target = new ExactTarget(table, deployment, identity, snapshot, fieldId, field, index);
+            var accepted = publication.publishQualifiedScalarIndex(connector, selected, fieldId, field, index,
+                    SQL_BTREE_BUDGET, scope);
+            return requirePublished(target, session.tenantId(), accepted);
+        }
+    }
+
+    private static final long MIB = 1024L * 1024;
+    private static final SourceScalarIndexIntent.Budget SQL_BTREE_BUDGET =
+            new SourceScalarIndexIntent.Budget(8 * MIB, 8 * MIB, 8, 4 * MIB, 20 * MIB);
+
     /** Admits only the scalar-specific format SPI under the original protected source and query. */
     public SourceSnapshot publishScalar(QuerySession session, ScalarRequest request) {
         return publish(session, request.target(), (metadata, connector, selected, scope) -> {
@@ -182,13 +214,16 @@ public final class OfficialIndexPublicationExecutor {
     }
 
     private static byte[] authorize(AccessControl access, UserIdentity actor, ExactTarget request) {
-        var table = request.table();
-        var columns = Set.of(request.field());
+        return authorize(access, actor, request.table(), request.field());
+    }
+
+    private static byte[] authorize(AccessControl access, UserIdentity actor, QualifiedTableName table, String field) {
+        var columns = Set.of(field);
         access.checkCanAlterTable(actor, table.catalog(), table.schema(), table.table());
         access.checkCanSelectFromColumns(actor, table.catalog(), table.schema(), table.table(), columns);
         if (access.getRowFilter(actor, table.catalog(), table.schema(), table.table()).isPresent()
                 || access.getColumnMasks(actor, table.catalog(), table.schema(), table.table())
-                .mask(request.field()).isPresent()) {
+                .mask(field).isPresent()) {
             throw new AccessDeniedException("Official index requires an untransformed source column");
         }
         return DeferredAuthorizationScopeCodec.encode(DeferredAuthorizationScope.raw(table, columns, table));

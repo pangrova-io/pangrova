@@ -123,6 +123,21 @@ This role permits routing [current-version Blob reads](../getting-started/connec
 after checking the caller and publication. It grants no writes, general OSS
 scans or public Dataset exports.
 
+For a [format-owned B-tree](../getting-started/connectors/lance.md#publishing-a-format-owned-b-tree)
+on versioned S3, provision both accepted publication roles in the same signed
+manifest. Each proof must cover the same release, role artifacts and inventory.
+
+| Role | Exact signed cohort |
+|---|---|
+| `OFFICIAL_SCALAR_INDEX_BUILD` | `LANCE15:S3:STABLE_ID:BTREE:<producer worker.id>` |
+| `OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE` | `LANCE15:S3:STABLE_ID:BTREE:<observer worker.id>` |
+
+Enable the authenticated query service, durable catalog and private receipt
+channel described above. Enroll two distinct processes in the peer roster.
+A partial pair or reused ID is rejected. The operation checks both live
+registrations and their Native inventories before issuing the build.
+Publication and selected reads are separately authorized.
+
 ## Qualified Paimon compaction
 
 The distributed Paimon COMPACT deployment is opt-in through the Coordinator role

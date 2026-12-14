@@ -178,6 +178,14 @@ public final class IndexDdlExecutor implements AutoCloseable {
                 tableRef, stmt.columnNames(), indexType, tableMetadata);
         checkRawBuildRead(tableRef, user, columns);
         IndexDdlValidation.validateMultiColumnConstraints(indexType, columns);
+        if (stmt.properties().containsKey("storage")) {
+            long snapshot = formatSnapshot(stmt, indexType, columns);
+            var publication = new OfficialIndexPublicationExecutor(deps.catalogRegistry(), accessControl)
+                    .publishScalar(context, tableRef, snapshot, columns.get(0), stmt.indexName());
+            return List.of(TypedRow.builder().putString("index_name", stmt.indexName())
+                    .putString("state", "PUBLISHED").putRaw("source_snapshot", snapshot)
+                    .putRaw("published_snapshot", publication.reference().version()).build());
+        }
         IndexDdlValidation.checkNativeCapabilityOverlap(
                 tableRef.catalog(), columns, indexType, stmt.force(), accessors);
 
@@ -207,6 +215,16 @@ public final class IndexDdlExecutor implements AutoCloseable {
         LOG.info("action=create_index indexId={} index={} table={} type={}",
                 descriptor.indexId(), stmt.indexName(), tableRef, indexType);
         return buildCreateResult(descriptor.indexId(), IndexState.BUILDING);
+    }
+
+    static long formatSnapshot(CreateIndexStatement statement, IndexType type, List<String> columns) {
+        var options = statement.properties();
+        if (type != IndexType.BTREE || columns.size() != 1 || statement.ifNotExists() || statement.force()
+                || !"format".equals(options.get("storage")) || !options.keySet().equals(Set.of("storage", "snapshot"))
+                || !options.get("snapshot").matches("[1-9][0-9]{0,18}")) {
+            throw new IllegalArgumentException("Format index requires BTREE, one field and an exact source snapshot");
+        }
+        return Long.parseLong(options.get("snapshot"));
     }
 
     private List<TypedRow> registerIndexOrSkip(

@@ -79,10 +79,29 @@ class TrustedOfficialIndexWorkerReleaseTest {
         assertThat(read.proofs()).containsExactly(selected);
         assertThat(TrustedOfficialIndexWorkerRelease.unavailable().scalarReadQualification()).isEmpty();
         var producer = signed(root, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
-                Set.of("LANCE15:S3:STABLE_ID:BTREE"));
+                Set.of("LANCE15:S3:STABLE_ID:BTREE:worker-1"));
         var wrongRole = new TrustedOfficialIndexWorkerRelease(Optional.empty(), Optional.empty(),
                 Optional.empty(), Optional.empty(), Optional.of(producer));
         assertThatThrownBy(wrongRole::scalarReadQualification).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void scalarDeploymentRequiresBothDistinctNamedProcesses(@TempDir Path root) throws Exception {
+        var build = TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD;
+        var observe = TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE;
+        String prefix = "LANCE15:S3:STABLE_ID:BTREE:";
+        var producer = signed(root, build, Set.of(prefix + "one"));
+        var observer = signed(root, observe, Set.of(prefix + "two"));
+        var pair = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarPublication(
+                java.util.Map.of(build, producer, observe, observer)).orElseThrow();
+        assertThat(pair.forWorker("one")).isSameAs(producer);
+        assertThat(pair.forWorker("two")).isSameAs(observer);
+        assertThatThrownBy(() -> pair.forWorker("other")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarPublication(
+                java.util.Map.of(build, producer))).isInstanceOf(IllegalArgumentException.class);
+        var shared = signed(root, observe, Set.of(prefix + "one"));
+        assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarPublication(
+                java.util.Map.of(build, producer, observe, shared))).isInstanceOf(IllegalArgumentException.class);
     }
 
     static TrustedReleaseEvidence.VerifiedRole signed(Path root, TrustedReleaseRole role,

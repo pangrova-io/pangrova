@@ -414,6 +414,31 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return originalOssHeldRead;
     }
 
+    void restartWithScalarIndexPair(Path sourceManifest) throws Exception {
+        var build = TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD;
+        var observer = TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE;
+        var first = acceptedWorkers.get(workerId(1)).request();
+        var second = acceptedWorkers.get(workerId(2)).request();
+        var inventory = CapabilityInventoryCodec.decode(first.capabilityInventory());
+        if (!inventory.equals(CapabilityInventoryCodec.decode(second.capabilityInventory()))) {
+            throw new IllegalStateException("Expected the same registered Native build on both index Workers");
+        }
+        // Test trust only. Bind distinct roles to the original source independently reopened by the SDK.
+        var args = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts,
+                System.getProperty("pangrova.e2e.dataset.test-source"),
+                role -> "LANCE15:S3:STABLE_ID:BTREE:" + workerId(role == build ? 1 : 2),
+                Map.of(build, sourceManifest, observer, sourceManifest), inventory.toByteArray());
+        stopWorkers();
+        var workerArgs = new ArrayList<>(args);
+        workerArgs.add("--dataset-coordinator-artifact");
+        workerArgs.add(artifacts.roleArtifact("coordinator").toString());
+        workerReleaseArguments = List.copyOf(workerArgs);
+        startWorker(workerId(1));
+        startWorker(workerId(2));
+        coordinatorReleaseArguments = args;
+        enrollOrdinaryWorkers();
+    }
+
     /** Reopen the independently verified retained generation under packaged role entry points and real mTLS. */
     void restartWithRetainedBlobAcceptance(Path report) throws Exception {
         String id = originalOssHeldRead().workerId();
@@ -762,7 +787,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         if (inventory.getCapabilitiesCount() == 0) {
             throw new IllegalStateException("Worker registered no native capabilities: " + id);
         }
-        awaitHealth(id, process, registration.httpPort());
+        awaitHealth(id, process, registration.httpHost(), registration.httpPort());
         awaitWorkerCapacity(id, accepted.receivedNanos(), process);
         acceptedWorkers.put(id, accepted);
 
@@ -868,7 +893,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return http.send(request, HttpResponse.BodyHandlers.ofByteArray());
     }
     void awaitClusterReady() {
-        awaitHealth("Coordinator with registered Worker and catalog", coordinator, coordinatorPort);
+        awaitHealth("Coordinator with registered Worker and catalog", coordinator, COORDINATOR_HOST, coordinatorPort);
     }
     void enableMetadataStatementCounters() throws java.sql.SQLException {
         statementCounter = MetadataStatementCounter.open(security.dataSource(), cdcKafkaBootstrap != null);
@@ -1254,8 +1279,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 });
     }
 
-    private void awaitHealth(String role, OwnedProcess process, int port) {
-        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/v1/health"))
+    private void awaitHealth(String role, OwnedProcess process, String host, int port) {
+        var request = HttpRequest.newBuilder(URI.create("http://" + host + ":" + port + "/v1/health"))
                 .timeout(Duration.ofSeconds(2)).GET().build();
         Awaitility.await(role + " health")
                 .pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(200))

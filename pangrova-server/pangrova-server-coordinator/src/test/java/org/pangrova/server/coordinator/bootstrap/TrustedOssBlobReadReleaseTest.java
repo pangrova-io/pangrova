@@ -47,7 +47,7 @@ class TrustedOssBlobReadReleaseTest {
         var identity = worker.workerExecutionIdentity();
         var peer = new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(
                 worker.workerId(), identity.admissionDomainId(), identity.incarnationId());
-        var enrollment = new NativeDatasetControlBootstrap.RetainedBlobEnrollment(verified, peer);
+        var enrollment = new NativeDatasetControlBootstrap.EnrolledWorker(verified, peer);
         assertThat(enrollment.matches(worker)).isTrue();
         var replacement = TestWorkerInfoBuilder.active("original-reader", "worker.example.test", 8080, 9090,
                 TestWorkerInfoBuilder.executionIdentity("replacement"));

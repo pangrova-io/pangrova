@@ -49,7 +49,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final java.util.Map<StorageType, ExternalLanceRegistry.ReleaseAuthority> externalRegistrations =
             new java.util.EnumMap<>(StorageType.class);
     private WorkerNativeDatasetControl.OriginalOssBlobReader originalOssBlobReader;
-    private RetainedBlobEnrollment retainedBlobEnrollment;
+    private EnrolledWorker retainedBlobEnrollment;
+    private ScalarEnrollment scalarEnrollment;
     private org.pangrova.protocol.catalog.LanceOssSelectedReadQualification originalOssSelectedRead;
     private LanceGeneratedSourceQualification generatedSourceQualification;
     private java.util.List<WorkerNativeDatasetControl.OfficialIndexWorkerEnrollment> officialIndexRoles =
@@ -154,7 +155,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                         .anyMatch(worker -> supportsPaimonOssLogicalWorker(source, worker));
     }
 
-    record RetainedBlobEnrollment(org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole verified,
+    record EnrolledWorker(org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole verified,
             org.pangrova.coordination.api.membership.WorkerRegistrationIdentity peer) {
         boolean matches(org.pangrova.coordinator.worker.WorkerInfo worker) {
             var execution = worker.workerExecutionIdentity();
@@ -168,7 +169,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole verified,
             org.pangrova.coordination.api.membership.WorkerRegistrationIdentity peer) {
         requireUnassignedBlobReader();
-        retainedBlobEnrollment = new RetainedBlobEnrollment(verified, peer);
+        retainedBlobEnrollment = new EnrolledWorker(verified, peer);
     }
 
     private void requireUnassignedBlobReader() {
@@ -238,11 +239,42 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         officialIndexRoles = enrolled;
     }
 
-    /** Registers the independent B-tree pair without enabling any public publication route. */
-    synchronized void installScalarIndex(TrustedScalarIndexCoordinatorRelease release) {
-        if (closed || scalarIndexRelease != null) {
+    private record ScalarEnrollment(EnrolledWorker build, EnrolledWorker observe) {
+        TrustedScalarIndexCoordinatorRelease resolve(java.util.List<org.pangrova.coordinator.worker.WorkerInfo> live) {
+            return new TrustedScalarIndexCoordinatorRelease(resolve(build, live), resolve(observe, live));
+        }
+
+        private static TrustedScalarIndexCoordinatorRelease.WorkerRole resolve(EnrolledWorker role,
+                java.util.List<org.pangrova.coordinator.worker.WorkerInfo> live) {
+            var worker = live.stream().filter(role::matches).findFirst()
+                    .orElseThrow(() -> new IllegalStateException("Enrolled scalar index Worker is absent"));
+            return new TrustedScalarIndexCoordinatorRelease.WorkerRole(worker, role.verified());
+        }
+    }
+
+    synchronized void enrollScalarIndex(
+            org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ScalarPublication pair,
+            OrdinaryFileDeployment.Roster roster) {
+        requireUnassignedScalarIndex();
+        scalarEnrollment = new ScalarEnrollment(
+                scalarPeer(pair.producer(), roster), scalarPeer(pair.observer(), roster));
+    }
+
+    private static EnrolledWorker scalarPeer(org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole proof,
+            OrdinaryFileDeployment.Roster roster) {
+        var id = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarWorkerId(proof);
+        return new EnrolledWorker(proof, roster.requirePeer(id));
+    }
+
+    private void requireUnassignedScalarIndex() {
+        if (closed || scalarIndexRelease != null || scalarEnrollment != null) {
             throw new IllegalStateException("Original scalar index release cannot be replaced");
         }
+    }
+
+    /** Registers the independent B-tree pair supplied by a trusted embedded host. */
+    synchronized void installScalarIndex(TrustedScalarIndexCoordinatorRelease release) {
+        requireUnassignedScalarIndex();
         var workers = dependencies.workers().get();
         if (workers.stream().noneMatch(release.producer()::matches)
                 || workers.stream().noneMatch(release.observer()::matches)) {
@@ -274,6 +306,9 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     }
 
     synchronized boolean scalarIndexPublicationInstalled() {
+        if (!closed && scalarIndexRelease == null && scalarEnrollment != null) {
+            scalarIndexRelease = scalarEnrollment.resolve(dependencies.workers().get());
+        }
         return !closed && scalarIndexRelease != null;
     }
 

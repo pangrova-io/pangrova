@@ -64,7 +64,7 @@ class TrustedRealtimeHistoryStartupTest {
     @Test
     void retainedBlobRoleCannotEnrollAnotherWorker(@TempDir Path root) throws Exception {
         signedFixture(root, TrustedReleaseRole.OSS_RETAINED_BLOB_READ, "LANCE:OSS:RETAINED_BLOB_V1:other", true);
-        var roles = OssDatasetReleaseDeployment.verify(root.resolve("dataset.der"), root.resolve("dataset.json"),
+        var roles = WorkerDatasetReleaseDeployment.verify(root.resolve("dataset.der"), root.resolve("dataset.json"),
                 root.resolve("coordinator"), root.resolve("worker"));
         assertThat(roles.lanceSelected()).isEmpty();
         assertThat(roles.paimonLogical()).isEmpty();
@@ -82,17 +82,17 @@ class TrustedRealtimeHistoryStartupTest {
         Path coordinator = root.resolve("coordinator");
         Path worker = root.resolve("worker");
 
-        var defaults = OssDatasetReleaseDeployment.load(new String[0]);
+        var defaults = WorkerDatasetReleaseDeployment.load(new String[0]);
         assertThat(defaults.lanceSelected()).isEmpty();
         assertThat(defaults.paimonLogical()).isEmpty();
         assertThat(defaults.retainedBlob()).isEmpty();
-        assertThatThrownBy(() -> OssDatasetReleaseDeployment.load(new String[]{"--dataset-release",
+        assertThatThrownBy(() -> WorkerDatasetReleaseDeployment.load(new String[]{"--dataset-release",
                 manifest.toString()})).isInstanceOf(IllegalArgumentException.class);
-        var roles = OssDatasetReleaseDeployment.verify(key, manifest, coordinator, worker);
+        var roles = WorkerDatasetReleaseDeployment.verify(key, manifest, coordinator, worker);
         assertThat(roles.paimonLogical()).isEmpty();
         var role = roles.lanceSelected().orElseThrow();
         assertThat(role.acceptance()).isEqualTo(expected.acceptance());
-        assertThatThrownBy(() -> OssDatasetReleaseDeployment.verify(key, manifest, coordinator, coordinator))
+        assertThatThrownBy(() -> WorkerDatasetReleaseDeployment.verify(key, manifest, coordinator, coordinator))
                 .isInstanceOf(java.security.GeneralSecurityException.class);
         verifyComposition(root, Optional.empty(), Optional.empty(), Optional.of(role));
     }

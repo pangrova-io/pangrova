@@ -16,7 +16,6 @@ import java.util.Set;
 /** Independent original S3 B-tree producer and observer acceptance bound to registered processes. */
 @Internal
 public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRole observer) {
-    private static final Set<String> EXACT_COHORT = Set.of("LANCE15:S3:STABLE_ID:BTREE");
 
     public TrustedScalarIndexCoordinatorRelease {
         requireRole(producer, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD);
@@ -80,7 +79,8 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
     private static void requireRole(WorkerRole role, TrustedReleaseRole expected) {
         Objects.requireNonNull(role);
         if (role.proof().acceptance().role() != expected
-                || !role.proof().acceptance().cohorts().equals(EXACT_COHORT)) {
+                || !role.worker().workerId().equals(
+                        org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarWorkerId(role.proof()))) {
             throw new IllegalArgumentException("Expected an independent exact S3 B-tree publication role");
         }
     }

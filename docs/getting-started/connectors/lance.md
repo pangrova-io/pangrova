@@ -310,6 +310,39 @@ and stale versions are rejected. To read a small inline value, use
 `read_blob`.
 
 
+### Publishing a format-owned B-tree
+
+For a managed, nonempty table on versioned S3, a deployment with the
+[signed producer and independent observer](../../configuration/coordinator.md#signed-dataset-deployment)
+can publish a B-tree on one top-level BIGINT column. Use the exact current
+version of the table. For example, if the published version is 1:
+
+```sql
+CREATE INDEX by_id ON lake.default.records (id) USING BTREE
+WITH ('storage'='format', 'snapshot'='1');
+```
+
+The caller needs ALTER and unrestricted SELECT on the indexed column.
+The connector resolves the field ID from the retained manifest. The producer
+builds against the accepted data objects, and a separate Worker reopens the
+candidate before the catalog advances. This operation requires a bounded
+ordinary source with stable row IDs. Its limits are 8 MiB of source reads,
+8 MiB of index writes, eight index members and 4 MiB of metadata.
+Stale versions, `FORCE`, `IF NOT EXISTS` and extra options are rejected.
+
+This index belongs to the published format snapshot. The generic file-pruning
+index registry does not track it. Publication alone gives no assurance that
+a query used the index.
+
+To verify both generations independently, run the packaged
+`IndependentLancePartitionDatasetE2ETest` with
+`-Dpangrova.e2e.lance.python=/path/to/python` pointing to the
+[official Python SDK environment](../clients/python-acceptance.md)
+with `pylance==15.0.0`. The test reopens the exact object versions and
+checks the index name, type, field, complete fragment coverage, predicate
+plan and row result. The older Java reader can check ordinary rows but
+ignores the version 1 B-tree metadata.
+
 ### Deleting rows
 
 For a published ordinary S3 table, use an unqualified BIGINT column and an integer
