@@ -55,8 +55,11 @@ public final class PangrovaCoordinatorMain {
                 initialization.filter(role -> role.acceptance().cohorts().contains("S3")),
                 initialization.filter(role -> role.acceptance().cohorts().contains("OSS")),
                 java.util.Optional.ofNullable(roles.get(TrustedReleaseRole.REALTIME_EVENT_PUBLICATION)));
+        var exactStage = CoordinatorExactStageReleaseDeployment.load(args, coordinator);
         return new TrustedCoordinatorRelease(java.util.Optional.empty(), datasets,
-                java.util.Optional.ofNullable(roles.get(TrustedReleaseRole.REALTIME_HISTORY_READ)), events);
+                java.util.Optional.ofNullable(roles.get(TrustedReleaseRole.REALTIME_HISTORY_READ)), events,
+                java.util.Optional.empty(), TrustedExternalLanceRegistration.unavailable(),
+                TrustedExternalTableMetadataRelease.unavailable(), exactStage);
     }
 
     /** Starts the coordinator from its command-line configuration. */

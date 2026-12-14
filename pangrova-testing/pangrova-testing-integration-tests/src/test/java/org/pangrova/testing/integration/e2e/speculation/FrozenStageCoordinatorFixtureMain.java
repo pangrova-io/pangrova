@@ -2,18 +2,15 @@ package org.pangrova.testing.integration.e2e.speculation;
 
 import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.config.file.FileStorageConfig;
-import org.pangrova.coordinator.file.importing.FrozenStageReadIssuer;
 import org.pangrova.file.api.FileCapabilityKeys;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.security.api.authentication.AuthenticationRequest;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
 import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
-import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
+import org.pangrova.server.coordinator.bootstrap.CoordinatorExactStageReleaseDeployment;
 import org.pangrova.server.coordinator.bootstrap.PangrovaCoordinatorMain;
 import org.pangrova.server.coordinator.bootstrap.TrustedCoordinatorRelease;
 import org.pangrova.server.coordinator.bootstrap.TrustedDatasetRelease;
-import org.pangrova.server.coordinator.bootstrap.TrustedExactStageRelease;
 import org.pangrova.server.coordinator.bootstrap.TrustedExternalLanceRegistration;
 import org.pangrova.server.coordinator.bootstrap.TrustedExternalTableMetadataRelease;
 import org.pangrova.server.coordinator.bootstrap.TrustedRealtimeEventRelease;
@@ -40,17 +37,11 @@ public final class FrozenStageCoordinatorFixtureMain {
         var config = ServerConfigurationLoader.load(args, "coordinator.yml");
         Path root = Path.of(System.getProperty(DIRECTORY_PROPERTY)).toRealPath();
         var mapper = JsonMapperFactory.shared();
-        var deployment = mapper.readValue(root.resolve("deployment.json").toFile(), Deployment.class);
-        var roles = VerifiedRoleDeployment.verifiedExactStage(root.resolve("trust-key"),
-                root.resolve("coordinator-release.json"),
-                VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class), Optional.empty());
-        var original = new FrozenStageReadIssuer.AcceptedWorker(deployment.workerId(), deployment.execution());
-        var read = new TrustedExactStageRelease.FrozenRead(roles.get(TrustedReleaseRole.FILE_FROZEN_STAGE_READ),
-                original, deployment.maxConcurrent(), deployment.maxReadBytes());
-        var child = new TrustedExactStageRelease.FrozenNativeChild(roles.get(TrustedReleaseRole.FILE_FROZEN_NATIVE_CHILD),
-                original.id(), original.execution());
-        var stage = new TrustedExactStageRelease(roles.get(TrustedReleaseRole.FILE_EXACT_STAGE_PREPARATION),
-                new FileStorageConfig(deployment.storage()), deployment.keys(), Optional.of(read), Optional.of(child));
+        var stage = CoordinatorExactStageReleaseDeployment.load(new String[] {
+                "--exact-stage-coordinator-trust-key", root.resolve("trust-key").toString(),
+                "--exact-stage-coordinator-release", root.resolve("coordinator-release.json").toString(),
+                "--exact-stage-coordinator-settings", root.resolve("deployment.json").toString()},
+                VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class)).orElseThrow();
         var release = new TrustedCoordinatorRelease(Optional.empty(), TrustedDatasetRelease.unavailable(),
                 Optional.empty(), TrustedRealtimeEventRelease.unavailable(), Optional.empty(),
                 TrustedExternalLanceRegistration.unavailable(), TrustedExternalTableMetadataRelease.unavailable(),
