@@ -57,6 +57,63 @@ fn exact_index_coverage<'a>(
     Ok(IndexCoverageFacts { covered_rows, uncovered_fragments })
 }
 
+/// Exact row selection for one bounded physical contributor. The segment's
+/// immutable coverage, not a returned ID, determines which rows it may select.
+struct ScalarSegmentSelection<'a, F> {
+    fragments: &'a roaring::RoaringBitmap,
+    address_domain: bool,
+    matches: u64,
+    selected: F,
+}
+
+fn collect_exact_scalar_matches<F: Fn(u64) -> bool>(
+    population: Vec<u64>,
+    row_ids: Vec<u64>,
+    segments: &[ScalarSegmentSelection<'_, F>],
+) -> Result<(Vec<u64>, Vec<u64>)> {
+    if population.len() != row_ids.len() || population.len() > MAX_QUERY_ROWS as usize
+        || segments.is_empty() || segments.len() > MAX_QUERY_FRAGMENTS
+    {
+        return Err(invalid("Selected scalar population or contributor count exceeds its exact scope"));
+    }
+    let mut by_fragment = HashMap::new();
+    let mut expected = 0usize;
+    for (ordinal, segment) in segments.iter().enumerate() {
+        if segment.fragments.is_empty() || segment.fragments.len() > MAX_QUERY_FRAGMENTS as u64 {
+            return Err(invalid("Selected scalar contributor has invalid fragment coverage"));
+        }
+        for fragment in segment.fragments.iter() {
+            if by_fragment.insert(fragment, ordinal).is_some() || by_fragment.len() > MAX_QUERY_FRAGMENTS {
+                return Err(invalid("Selected scalar contributors do not have disjoint bounded coverage"));
+            }
+        }
+        expected = expected.checked_add(usize::try_from(segment.matches)
+            .map_err(|_| invalid("Selected scalar contributor cardinality exceeds its exact scope"))?)
+            .filter(|count| *count <= population.len())
+            .ok_or_else(|| invalid("Selected scalar cardinality exceeds its bounded population"))?;
+    }
+
+    let mut remaining = segments.iter().map(|segment| segment.matches).collect::<Vec<_>>();
+    let mut addresses = Vec::with_capacity(expected);
+    let mut selected_ids = Vec::with_capacity(expected);
+    for (address, id) in population.into_iter().zip(row_ids) {
+        let ordinal = *by_fragment.get(&((address >> 32) as u32))
+            .ok_or_else(|| invalid("Selected scalar population lacks its exact contributor"))?;
+        let segment = &segments[ordinal];
+        let query_id = if segment.address_domain { address } else { id };
+        if (segment.selected)(query_id) {
+            remaining[ordinal] = remaining[ordinal].checked_sub(1)
+                .ok_or_else(|| invalid("Selected scalar contributor exceeds its exact cardinality"))?;
+            addresses.push(address);
+            selected_ids.push(id);
+        }
+    }
+    if remaining.iter().any(|count| *count != 0) {
+        return Err(invalid("Selected scalar result differs from its accepted contributor population"));
+    }
+    Ok((addresses, selected_ids))
+}
+
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
@@ -80,6 +137,41 @@ mod coverage_tests {
         let complete = exact_index_coverage(&original, [(a, &first), (b, &second), (c, &third)]).unwrap();
         assert_eq!(complete.covered_rows, 24);
         assert!(complete.uncovered_fragments.is_empty());
+    }
+
+    #[test]
+    fn joins_contributors_in_physical_order_with_independent_row_domains() {
+        let first = RoaringBitmap::from_iter([4]);
+        let second = RoaringBitmap::from_iter([19]);
+        let a = 4u64 << 32;
+        let b = 19u64 << 32;
+        let physical: &dyn Fn(u64) -> bool = &|id| id == a;
+        let stable: &dyn Fn(u64) -> bool = &|id| id == 140;
+        let (addresses, ids) = collect_exact_scalar_matches(vec![b, a], vec![140, 240], &[
+            ScalarSegmentSelection { fragments: &first, address_domain: true,
+                matches: 1, selected: physical },
+            ScalarSegmentSelection { fragments: &second, address_domain: false,
+                matches: 1, selected: stable },
+        ]).unwrap();
+        assert_eq!(addresses, vec![b, a]);
+        assert_eq!(ids, vec![140, 240]);
+    }
+
+    #[test]
+    fn never_uses_another_contributors_row_to_satisfy_a_segment() {
+        let first = RoaringBitmap::from_iter([4]);
+        let second = RoaringBitmap::from_iter([19]);
+        let a = 4u64 << 32;
+        let b = 19u64 << 32;
+        let physical: &dyn Fn(u64) -> bool = &|id| id == b;
+        let stable: &dyn Fn(u64) -> bool = &|id| id == 240;
+        let result = collect_exact_scalar_matches(vec![a, b], vec![240, 140], &[
+            ScalarSegmentSelection { fragments: &first, address_domain: true,
+                matches: 1, selected: physical },
+            ScalarSegmentSelection { fragments: &second, address_domain: false,
+                matches: 1, selected: stable },
+        ]);
+        assert!(result.is_err());
     }
 }
 // Keep both bounded SDK row-domain conversion and the independently validated
@@ -380,6 +472,7 @@ pub(crate) struct ExactIndexPlan {
     pub(crate) field_name: String,
     pub(crate) index_details_sha256: Option<[u8; 32]>,
     segment_address_domain: bool,
+    segment_fragment_coverage: roaring::RoaringBitmap,
     stable: bool,
     fragments: Vec<(u32, u64)>,
     index_paths: Vec<Path>,
@@ -399,6 +492,7 @@ struct AcceptedIndexQuery {
     rows: u64,
     stable: bool,
     segment_address_domain: bool,
+    segment_fragment_coverage: roaring::RoaringBitmap,
 }
 
 impl AcceptedIndexQuery {
@@ -632,7 +726,8 @@ impl SnapshotReadSession {
                 IndexCohort::ScalarI64 => None,
                 IndexCohort::Search(_) => Some(official_index_details_sha256(&segment)?),
             },
-            segment_address_domain: segment.results_are_row_addrs(), stable, fragments, rows, objects, index_paths,
+            segment_address_domain: segment.results_are_row_addrs(), segment_fragment_coverage: coverage.clone(),
+            stable, fragments, rows, objects, index_paths,
         })
     }
 
@@ -740,6 +835,7 @@ impl SnapshotReadSession {
             segment_uuid: plan.segment_uuid,
             fragments: plan.fragments,
             rows: plan.rows, stable: plan.stable, segment_address_domain: plan.segment_address_domain,
+            segment_fragment_coverage: plan.segment_fragment_coverage,
         })
     }
 
@@ -1183,18 +1279,14 @@ impl SnapshotReadSession {
             .filter(|count| *count <= scope.rows)
             .ok_or_else(|| invalid("Selected scalar result lacks a bounded exact cardinality"))?;
         let (population, row_ids) = self.original_index_population(&scope).await?;
-        let mut addresses = Vec::with_capacity(matches as usize);
-        let mut selected_ids = Vec::with_capacity(matches as usize);
-        for (address, id) in population.into_iter().zip(row_ids) {
-            let query_id = if scope.segment_address_domain { address } else { id };
-            if selection.selected(query_id) {
-                addresses.push(address);
-                selected_ids.push(id);
-            }
-        }
-        if addresses.len() as u64 != matches {
-            return Err(invalid("Selected scalar result differs from accepted physical rows"));
-        }
+        let (addresses, selected_ids) = collect_exact_scalar_matches(population, row_ids, &[
+            ScalarSegmentSelection {
+                fragments: &scope.segment_fragment_coverage,
+                address_domain: scope.segment_address_domain,
+                matches,
+                selected: |id| selection.selected(id),
+            },
+        ])?;
         let decoded_budget = if scope.stable {
             self.decoded_budget - scope.rows as usize * STABLE_IDENTITY_ROW_BYTES
         } else { self.decoded_budget };
