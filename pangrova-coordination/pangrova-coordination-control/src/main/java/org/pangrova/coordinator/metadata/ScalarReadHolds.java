@@ -19,7 +19,7 @@ public final class ScalarReadHolds {
 
     private record Held(ConnectorQueryAuthority owner, SourceCatalogDeployment deployment, SourceTableKey key,
             SourceRetentionIdentity publication, SnapshotPinOwner pin, ManagedSourceCatalog catalog,
-            java.util.concurrent.atomic.AtomicBoolean pinned) {}
+            java.util.concurrent.atomic.AtomicBoolean releaseNeeded) {}
 
     /** Immutable selection tied to the original field and publication. */
     public record Selection(SourceRetentionIdentity publication, SnapshotPinOwner pin, int fieldId) {}
@@ -38,10 +38,18 @@ public final class ScalarReadHolds {
                     || !existing.key().equals(key) || !existing.publication().equals(identity))) {
                 throw new IllegalStateException("Scalar read differs from its original retained owner");
             }
-            return pinObserved.apply(pin).map(id -> {
-                (existing == null ? candidate : existing).pinned().set(true);
-                return new Selection(identity, pin, id);
-            });
+            var held = existing == null ? candidate : existing;
+            try {
+                return pinObserved.apply(pin).map(id -> {
+                    held.releaseNeeded().set(true);
+                    return new Selection(identity, pin, id);
+                });
+            } catch (RuntimeException unconfirmed) {
+                // The exact acquisition may have committed before its acknowledgement was lost.
+                // Use the existing idempotent release only after this query's physical drain.
+                held.releaseNeeded().set(true);
+                throw unconfirmed;
+            }
         }
     }
 
@@ -52,7 +60,7 @@ public final class ScalarReadHolds {
             throw new IllegalStateException("Scalar cleanup requires the original closed owner");
         }
         owner.requireDrained();
-        if (held.pinned().get()) {
+        if (held.releaseNeeded().get()) {
             held.catalog().unpinRetainedSnapshot(held.key(), held.publication(), held.pin());
         }
         reads.remove(owner.queryId(), held);

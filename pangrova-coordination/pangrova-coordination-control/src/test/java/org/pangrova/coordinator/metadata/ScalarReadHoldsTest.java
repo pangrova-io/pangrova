@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.metadata;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -33,6 +34,7 @@ class ScalarReadHoldsTest {
                 assertThat(method.getName()).isEqualTo("unpinRetainedSnapshot");
                 assertThat(args[0]).isEqualTo(key);
                 assertThat(args[1]).isEqualTo(SourceRetentionIdentity.from(source));
+                assertThat(args[2]).isEqualTo(new SnapshotPinOwner("scalar-read:" + owner.queryId(), 0, membership));
                 assertThat(owner.closed && owner.drained).isTrue();
                 releases.incrementAndGet();
                 return null;
@@ -64,6 +66,20 @@ class ScalarReadHoldsTest {
         owner.drained = true;
         holds.cleanup(owner, deployment);
         assertThat(releases).hasValue(0);
+    }
+
+    @Test
+    void unconfirmedAcquisitionStillReleasesItsOriginalHoldAfterDrain() {
+        assertThatThrownBy(() -> holds.acquire(owner, key, source, catalog, pin -> {
+            throw new IllegalStateException("Acquisition acknowledgement unavailable");
+        })).isInstanceOf(IllegalStateException.class);
+        owner.closed = true;
+        assertThatThrownBy(() -> holds.cleanup(owner, deployment)).isInstanceOf(IllegalStateException.class);
+        assertThat(releases).hasValue(0);
+        owner.drained = true;
+        holds.cleanup(owner, deployment);
+        holds.cleanup(owner, deployment);
+        assertThat(releases).hasValue(1);
     }
 
     private static final class Owner implements ConnectorQueryAuthority {
