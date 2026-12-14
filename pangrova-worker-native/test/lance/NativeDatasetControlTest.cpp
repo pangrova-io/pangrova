@@ -388,7 +388,15 @@ TEST_F(NativeDatasetControlTest, DeclaredOrdinaryVectorSchemaAndActualBatchShare
     ASSERT_TRUE(bound.ok()) << bound.status().ToString();
     ASSERT_TRUE((*bound)->schema()->Equals(*projection.schema(), true));
     ASSERT_GT(vectorPool->bytes_allocated(), 0);
-    const auto retained = pangrova::memory::retainColumnarBatch(*bound, vectorPool);
+    const auto stored = projection.bindStorage(batch, vectorPool.get(), 1024 * 1024);
+    ASSERT_TRUE(stored.ok()) << stored.status().ToString();
+    ASSERT_TRUE((*stored)->schema()->Equals(*projection.storageSchema(), true));
+    const auto& sdk = static_cast<const arrow::FixedSizeListType&>(*(*stored)->column(1)->type());
+    EXPECT_TRUE(sdk.value_field()->nullable());
+    EXPECT_EQ(sdk.value_field()->name(), "item");
+    EXPECT_EQ(sdk.value_type()->id(), arrow::Type::FLOAT);
+    EXPECT_EQ(sdk.list_size(), 4);
+    const auto retained = pangrova::memory::retainColumnarBatch(*stored, vectorPool);
     ASSERT_TRUE(arrow::ExportRecordBatch(*retained, &output.array, &output.schema).ok());
     const auto digest = lance::LanceDatasetPublication::schemaFingerprint(output.schema);
     EXPECT_EQ(observed.physical_schema_sha256().digest(),
@@ -409,6 +417,19 @@ TEST_F(NativeDatasetControlTest, DeclaredOrdinaryVectorSchemaAndActualBatchShare
     EXPECT_FALSE(allocatorOwner.expired());
   }
   EXPECT_TRUE(allocatorOwner.expired());
+
+  // A nullable SDK child must never permit NULL in a required visible component.
+  ASSERT_TRUE(ids.Append(1).ok());
+  ASSERT_TRUE(vectors.Append().ok());
+  ASSERT_TRUE(values->AppendNull().ok());
+  for (int i = 0; i < 3; ++i) ASSERT_TRUE(values->Append(2.0f).ok());
+  auto badIds = ids.Finish();
+  auto badVectors = vectors.Finish();
+  ASSERT_TRUE(badIds.ok());
+  ASSERT_TRUE(badVectors.ok());
+  auto invalid = arrow::RecordBatch::Make(*schema, 1, {*badIds, *badVectors});
+  EXPECT_THROW(static_cast<void>(projection.bindStorage(invalid, arrow::default_memory_pool(), 1024 * 1024)),
+      std::invalid_argument);
 }
 
 TEST_F(NativeDatasetControlTest, SchemaCommandUsesExecutionTypesAndRealPhysicalArrowFingerprint) {

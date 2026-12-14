@@ -23,6 +23,7 @@ class LanceOrdinaryVectorProjection final {
       : physical_(std::move(physical)), columns_(std::move(columns)) {
     if (!physical_ || columns_.empty()) throw std::invalid_argument("Ordinary VECTOR schema requires its declaration");
     auto fields = physical_->fields();
+    auto storageFields = fields;
     std::optional<uint32_t> previous;
     for (const auto& column : columns_) {
       const uint32_t index = column.column_ordinal();
@@ -49,12 +50,20 @@ class LanceOrdinaryVectorProjection final {
       auto target = field->WithType(arrow::fixed_size_list(valueField, static_cast<int32_t>(dimension)))
           ->WithNullable(list.nullability() == substrait::Type_Nullability_NULLABILITY_NULLABLE);
       capability::validateStorageLogicalType(column.type(), *target);
+      // Lance 15 persists primitive fixed-size lists as (element type, dimension).
+      // Reopening reconstructs a nullable "item" child, independently of the input
+      // name and constraints. Use that layout for both the physical fence and file.
+      storageFields[index] = target->WithType(arrow::fixed_size_list(
+          arrow::field("item", expected, true), static_cast<int32_t>(dimension)));
       fields[index] = std::move(target);
     }
     logical_ = arrow::schema(std::move(fields), physical_->metadata());
+    storage_ = arrow::schema(std::move(storageFields), physical_->metadata());
   }
 
   const std::shared_ptr<arrow::Schema>& schema() const noexcept { return logical_; }
+
+  const std::shared_ptr<arrow::Schema>& storageSchema() const noexcept { return storage_; }
 
   arrow::Result<std::shared_ptr<arrow::RecordBatch>> bind(
       const std::shared_ptr<arrow::RecordBatch>& physical, arrow::MemoryPool* pool, uint64_t maximumBytes) const {
@@ -85,7 +94,25 @@ class LanceOrdinaryVectorProjection final {
     return batch;
   }
 
+  arrow::Result<std::shared_ptr<arrow::RecordBatch>> bindStorage(
+      const std::shared_ptr<arrow::RecordBatch>& physical, arrow::MemoryPool* pool, uint64_t maximumBytes) const {
+    // Validate all visible elements against the declared nullability before
+    // rebinding only the SDK container metadata. The buffers remain task-owned.
+    ARROW_ASSIGN_OR_RAISE(auto checked, bind(physical, pool, maximumBytes));
+    auto arrays = checked->columns();
+    for (const auto& column : columns_) {
+      const auto index = column.column_ordinal();
+      auto data = arrays[index]->data()->Copy();
+      data->type = storage_->field(index)->type();
+      arrays[index] = arrow::MakeArray(std::move(data));
+    }
+    auto batch = arrow::RecordBatch::Make(storage_, checked->num_rows(), std::move(arrays));
+    ARROW_RETURN_NOT_OK(batch->ValidateFull());
+    return batch;
+  }
+
  private:
+  std::shared_ptr<arrow::Schema> storage_;
   std::shared_ptr<arrow::Schema> physical_;
   Declarations columns_;
   std::shared_ptr<arrow::Schema> logical_;

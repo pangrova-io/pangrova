@@ -67,6 +67,13 @@ and the presence of an ordinary file plan with the decoded connector allocation
 before admitting Native work. This check also applies to original Arrow writes
 and realtime CREATE.
 
+For ordinary VECTOR writes, the input Arrow schema retains the declared
+element nullability. Native validates the dimension, precision and visible
+components before writing. Lance 15 stores primitive fixed-size lists by
+element type and dimension and reopens the child as nullable `item`.
+The writer and the metadata fingerprint use this same persisted layout.
+A null parent remains distinct from a present vector with a null component.
+
 ### 1.3 Messages That Cross the JNI Boundary
 
 | Message family | Direction | Contract |

@@ -112,6 +112,7 @@ proto::RuntimeCommandResponse NativeDatasetControl::schemaFingerprint(
     facebook::velox::exportToArrow(empty, schema.schema);
     SchemaGuard realtime;
     SchemaGuard vectorSchema;
+    SchemaGuard vectorStorage;
     const auto eventProfile = request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT;
     const auto vectorProfile = request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR;
     if (vectorProfile) {
@@ -127,12 +128,16 @@ proto::RuntimeCommandResponse NativeDatasetControl::schemaFingerprint(
         *column.mutable_type() = request.column_types(ordinal);
       }
       lance::LanceOrdinaryVectorProjection projection(*imported, std::move(declarations));
-      auto exported = arrow::ExportSchema(*projection.schema(), &vectorSchema.schema);
+      auto exported = arrow::ExportSchema(*projection.storageSchema(), &vectorStorage.schema);
       if (!exported.ok()) throw std::invalid_argument(exported.ToString());
+      if (request.include_input_arrow_schema()) {
+        exported = arrow::ExportSchema(*projection.schema(), &vectorSchema.schema);
+        if (!exported.ok()) throw std::invalid_argument(exported.ToString());
+      }
     }
     const auto fingerprint = eventProfile
         ? lance::LanceDatasetPublication::realtimeEventTableSchema(schema.schema, realtime.schema)
-        : lance::LanceDatasetPublication::schemaFingerprint(vectorProfile ? vectorSchema.schema : schema.schema);
+        : lance::LanceDatasetPublication::schemaFingerprint(vectorProfile ? vectorStorage.schema : schema.schema);
     proto::DatasetSchemaFingerprintResult result;
     result.mutable_physical_schema_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
     result.mutable_physical_schema_sha256()->set_digest(fingerprint.data(), fingerprint.size());

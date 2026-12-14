@@ -431,7 +431,7 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
     vectorProjection = std::make_unique<lance::LanceOrdinaryVectorProjection>(*physical,
         lance::LanceOrdinaryVectorProjection::Declarations(original.ordinary_file_vectors().begin(),
             original.ordinary_file_vectors().end()));
-    auto exported = arrow::ExportSchema(*vectorProjection->schema(), &exact.schema);
+    auto exported = arrow::ExportSchema(*vectorProjection->storageSchema(), &exact.schema);
     if (!exported.ok() || lance::LanceDatasetPublication::schemaFingerprint(exact.schema)
             != output.schema_fence_sha256) {
       throw std::invalid_argument("Original ordinary VECTOR physical schema differs from its exact fence");
@@ -478,7 +478,7 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
           if (vectorProjection) {
             auto raw = arrow::ImportRecordBatch(&data.array, &data.schema);
             if (!raw.ok()) throw std::invalid_argument(raw.status().ToString());
-            auto bound = vectorProjection->bind(*raw, vectorPool.get(), options.native_memory_bytes);
+            auto bound = vectorProjection->bindStorage(*raw, vectorPool.get(), options.native_memory_bytes);
             if (!bound.ok()) throw std::invalid_argument(bound.status().ToString());
             // The SDK can retain the exported Arrow buffers after this callback.
             // Retain the actual task allocator until the last buffer is released.
