@@ -498,25 +498,33 @@ class IcebergRetainedFileIOTest {
                     Map.of(dataUri, originalData, deleteUri, originalDelete), WINDOW, 4)) {
                 var binding = IcebergEqualityKeyFields.bind(List.of(1), SCHEMA, selected);
                 var budget = new IcebergRetainedEqualityProjection.FooterBudget(65_536);
-                assertThat(IcebergRetainedEqualityProjection.read(retained, dataUri, originalData.sizeBytes(),
+                assertThat(readEqualityFields(retained, dataUri, originalData.sizeBytes(),
                         deleteUri, originalDelete.sizeBytes(), binding, budget))
                         .containsExactly(new IcebergRetainedEqualityProjection.PhysicalField(1, "id", "new_id"));
                 assertThat(wire.requests()).allSatisfy(request -> {
                     var expected = request.path().endsWith(DATA) ? originalData : originalDelete;
                     assertThat(request.query()).isEqualTo("versionId=" + expected.versionId());
                 });
-                assertThatThrownBy(() -> IcebergRetainedEqualityProjection.read(retained, dataUri,
+                assertThatThrownBy(() -> readEqualityFields(retained, dataUri,
                         originalData.sizeBytes(), deleteUri, originalDelete.sizeBytes(), binding,
                         new IcebergRetainedEqualityProjection.FooterBudget(1)))
                         .isInstanceOf(IOException.class).hasMessageContaining("budget exceeded");
                 var wrong = new Schema(Types.NestedField.required(7, "id", Types.LongType.get()));
                 var wrongBinding = IcebergEqualityKeyFields.bind(List.of(7), wrong, wrong);
-                assertThatThrownBy(() -> IcebergRetainedEqualityProjection.read(retained, dataUri,
+                assertThatThrownBy(() -> readEqualityFields(retained, dataUri,
                         originalData.sizeBytes(), deleteUri, originalDelete.sizeBytes(), wrongBinding,
                         new IcebergRetainedEqualityProjection.FooterBudget(65_536)))
                         .isInstanceOf(IOException.class).hasMessageContaining("Missing physical");
             }
         }
+    }
+
+    private static List<IcebergRetainedEqualityProjection.PhysicalField> readEqualityFields(
+            IcebergRetainedFileIO source, String dataUri, long dataSize, String deleteUri, long deleteSize,
+            List<IcebergEqualityKeyFields.EqualityFieldMapping> keys,
+            IcebergRetainedEqualityProjection.FooterBudget budget) throws IOException {
+        return IcebergRetainedEqualityProjection.readData(source, dataUri, dataSize, budget)
+                .resolveDelete(deleteUri, deleteSize, keys);
     }
 
     @Test
@@ -595,27 +603,84 @@ class IcebergRetainedFileIOTest {
         }
     }
 
+    @Test
+    @Timeout(90)
+    void twoExactDeletesReuseOneOriginalDataFooter() throws Exception {
+        try (var ca = new TestTlsAuthority(directory);
+                var wire = versionedWire(TestHttpsEndpoint.serverContext(
+                        ca.root(), ca.issue("sdk-two-equality-inputs", "localhost", false)));
+                var writer = provider(TestHttpsEndpoint.trustContext(ca.root()));
+                var staging = new StagedFileIO(directory.resolve("two-equality-deletes"))) {
+            var trust = TestHttpsEndpoint.trustContext(ca.root());
+            var declaration = new SourceCatalogDeclaration(new SourceCatalogDeployment("lake", "original", 1),
+                    "iceberg", Map.of("type", "jdbc", "warehouse", "oss://fixture-bucket/",
+                            "native.storage.oss.endpoint", wire.endpoint(), "native.storage.oss.region", "cn-hangzhou",
+                            "native.storage.oss.path-style-access", "true"), java.util.Set.of());
+            var location = IcebergReservedWritePlan.location(declaration, ROOT);
+            var retained = equalityCandidate(staging, writer.accessor(location.profile()), location, declaration, 2);
+            String dataUri = ROOT + "/" + DATA;
+            var original = retained.members().get(dataUri).revision();
+
+            wire.clearRequests();
+            try (var source = IcebergRetainedFileIO.open(ROOT, location, provider(trust), Map.of(dataUri, original),
+                    IcebergExactInputFile.MAX_WINDOW_BYTES, 4)) {
+                IcebergRetainedEqualityProjection.readData(source, dataUri, original.sizeBytes(),
+                        new IcebergRetainedEqualityProjection.FooterBudget(65_536));
+            }
+            long oneFooterRequests = dataGets(wire);
+            assertThat(oneFooterRequests).isPositive();
+            wire.clearRequests();
+            var result = IcebergRetainedFileScan.planEqualityQualification(retained,
+                    () -> provider(trust), SplitPlanningBudget.standard(), 65_536);
+            assertThat(result).singleElement().satisfies(candidate ->
+                    assertThat(candidate.inputs().deletes()).hasSize(2).allSatisfy(delete -> {
+                        assertThat(delete.fields()).containsExactly(
+                                new IcebergRetainedEqualityProjection.PhysicalField(1, "id", "id"));
+                        assertThat(delete.receipt().revision())
+                                .isEqualTo(retained.members().get(delete.receipt().uri()).revision());
+                    }));
+            assertThat(dataGets(wire)).isEqualTo(oneFooterRequests);
+        }
+    }
+
+    private static long dataGets(OssVersionedObjectFixture wire) {
+        return wire.requests().stream()
+                .filter(request -> request.method().equals("GET") && request.path().endsWith(DATA)).count();
+    }
+
     private static RetainedIcebergSnapshot equalityCandidate(StagedFileIO staging, ObjectStoreAccessor accessor,
             ObjectLocation location, SourceCatalogDeclaration declaration) throws IOException {
+        return equalityCandidate(staging, accessor, location, declaration, 1);
+    }
+
+    private static RetainedIcebergSnapshot equalityCandidate(StagedFileIO staging, ObjectStoreAccessor accessor,
+            ObjectLocation location, SourceCatalogDeclaration declaration, int deleteCount) throws IOException {
         var operations = new StagedOperations(staging);
         var table = new BaseTable(operations, "sdk-equality-candidate");
         String dataUri = ROOT + "/" + DATA;
         String replacementUri = ROOT + "/data/replacement.parquet";
-        String equalityUri = ROOT + "/data/original-equality.parquet";
         table.newFastAppend().appendFile(candidateData(staging, dataUri)).commit();
-        var equality = equalityWriter(staging.newOutputFile(equalityUri), SPEC);
-        try (equality) {
-            var key = GenericRecord.create(SCHEMA.select("id"));
-            key.setField("id", 41L);
-            equality.write(key);
+        var rowDelta = table.newRowDelta().addRows(candidateData(staging, replacementUri));
+        var deleteUris = new ArrayList<String>();
+        for (int ordinal = 0; ordinal < deleteCount; ordinal++) {
+            String name = ordinal == 0 ? "original-equality.parquet" : "extra-equality-" + ordinal + ".parquet";
+            String equalityUri = ROOT + "/data/" + name;
+            var equality = equalityWriter(staging.newOutputFile(equalityUri), SPEC);
+            try (equality) {
+                var key = GenericRecord.create(SCHEMA.select("id"));
+                key.setField("id", 41L + ordinal);
+                equality.write(key);
+            }
+            rowDelta.addDeletes(equality.toDeleteFile());
+            deleteUris.add(equalityUri);
         }
-        table.newRowDelta().addRows(candidateData(staging, replacementUri)).addDeletes(equality.toDeleteFile()).commit();
+        rowDelta.commit();
         var snapshot = table.currentSnapshot();
         String metadata = ROOT + "/metadata/equality-candidate.metadata.json";
         TableMetadataParser.write(operations.current(), staging.newOutputFile(metadata));
 
-        var paths = new ArrayList<>(List.of(metadata, snapshot.manifestListLocation(), dataUri,
-                replacementUri, equalityUri));
+        var paths = new ArrayList<>(List.of(metadata, snapshot.manifestListLocation(), dataUri, replacementUri));
+        paths.addAll(deleteUris);
         snapshot.allManifests(staging).forEach(manifest -> paths.add(manifest.path()));
         paths.sort(org.pangrova.common.text.Utf8Order::compareUnsigned);
         var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), ROOT);

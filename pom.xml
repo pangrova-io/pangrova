@@ -870,6 +870,11 @@
                 <artifactId>parquet-column</artifactId>
                 <version>1.17.1</version>
             </dependency>
+            <dependency>
+                <groupId>org.apache.parquet</groupId>
+                <artifactId>parquet-hadoop</artifactId>
+                <version>1.17.1</version>
+            </dependency>
 
             <!-- Apache Hadoop (required by Iceberg/Paimon filesystem catalogs) -->
             <!-- The older transitive annotation POM unconditionally requires JDK 8 tools.jar. -->

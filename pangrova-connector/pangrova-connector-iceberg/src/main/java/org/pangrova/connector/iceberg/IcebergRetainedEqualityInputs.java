@@ -38,6 +38,7 @@ record IcebergRetainedEqualityInputs(ExactReceipt data, long dataSequence,
         }
         var inputs = new ArrayList<DeleteInput>();
         var seen = new HashSet<String>();
+        IcebergRetainedEqualityProjection.DataFooter dataFooter = null;
         for (var delete : task.deletes()) {
             Long sequence = delete.dataSequenceNumber();
             if (delete.content() != FileContent.EQUALITY_DELETES || delete.format() != FileFormat.PARQUET
@@ -48,8 +49,11 @@ record IcebergRetainedEqualityInputs(ExactReceipt data, long dataSequence,
             var receipt = requireMember(retained, delete.location(), delete.fileSizeInBytes());
             files.requireRevision(receipt.uri(), receipt.revision());
             var keys = IcebergEqualityKeyFields.bind(delete.equalityFieldIds(), task.spec().schema(), schema);
-            var fields = IcebergRetainedEqualityProjection.read(files, data.uri(), data.revision().sizeBytes(),
-                    receipt.uri(), receipt.revision().sizeBytes(), keys, budget);
+            if (dataFooter == null) {
+                dataFooter = IcebergRetainedEqualityProjection.readData(
+                        files, data.uri(), data.revision().sizeBytes(), budget);
+            }
+            var fields = dataFooter.resolveDelete(receipt.uri(), receipt.revision().sizeBytes(), keys);
             inputs.add(new DeleteInput(receipt, sequence, delete.recordCount(), fields));
         }
         if (inputs.isEmpty()) {

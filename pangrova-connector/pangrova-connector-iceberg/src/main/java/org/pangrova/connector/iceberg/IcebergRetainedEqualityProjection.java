@@ -44,21 +44,38 @@ final class IcebergRetainedEqualityProjection {
         }
     }
 
-    static List<PhysicalField> read(IcebergRetainedFileIO source, String dataUri, long dataSize,
-            String deleteUri, long deleteSize, List<EqualityFieldMapping> keys, FooterBudget budget)
+    /** One immutable data-footer projection, reused only within the same SDK-selected task. */
+    static final class DataFooter {
+        private final IcebergRetainedFileIO source;
+        private final FooterBudget budget;
+        private final String uri;
+        private final MessageType schema;
+
+        private DataFooter(IcebergRetainedFileIO source, FooterBudget budget, String uri, MessageType schema) {
+            this.source = source;
+            this.budget = budget;
+            this.uri = uri;
+            this.schema = schema;
+        }
+
+        List<PhysicalField> resolveDelete(String deleteUri, long deleteSize, List<EqualityFieldMapping> keys)
+                throws IOException {
+            if (keys.isEmpty() || uri.equals(deleteUri)) {
+                throw new IllegalArgumentException(
+                        "Two original Iceberg files and declared equality keys are required");
+            }
+            var deletes = footer(source.newInputFile(deleteUri, deleteSize), budget);
+            var projection = new ArrayList<PhysicalField>();
+            for (var key : keys) {
+                projection.add(new PhysicalField(key.id(), field(schema, key), field(deletes, key)));
+            }
+            return List.copyOf(projection);
+        }
+    }
+
+    static DataFooter readData(IcebergRetainedFileIO source, String dataUri, long dataSize, FooterBudget budget)
             throws IOException {
-        if (keys.isEmpty() || dataUri.equals(deleteUri)) {
-            throw new IllegalArgumentException("Two original Iceberg files and declared equality keys are required");
-        }
-        var originalData = source.newInputFile(dataUri, dataSize);
-        var originalDelete = source.newInputFile(deleteUri, deleteSize);
-        var data = footer(originalData, budget);
-        var deletes = footer(originalDelete, budget);
-        var projection = new ArrayList<PhysicalField>();
-        for (var key : keys) {
-            projection.add(new PhysicalField(key.id(), field(data, key), field(deletes, key)));
-        }
-        return List.copyOf(projection);
+        return new DataFooter(source, budget, dataUri, footer(source.newInputFile(dataUri, dataSize), budget));
     }
 
     private static MessageType footer(InputFile input, FooterBudget budget) throws IOException {
