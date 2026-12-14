@@ -21,6 +21,7 @@ import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /** Strict operator-provisioned role evidence shared by Coordinator and Worker startup. */
 public final class VerifiedRoleDeployment {
@@ -121,6 +122,32 @@ public final class VerifiedRoleDeployment {
             throw new GeneralSecurityException("Missing independent Lance planning, producer or observer evidence");
         }
         return verified;
+    }
+
+    /**
+     * Load only the existing exact FILE roles for an explicit isolated deployment. The Worker needs
+     * preparation and read evidence only; the Coordinator also needs its independent Native child evidence.
+     * No default launcher calls this method, and role verification does not select a Worker or grant access.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public static Map<TrustedReleaseRole, VerifiedRole> verifiedExactStage(Path key, Path manifest,
+            Path coordinator, Optional<Path> runningWorker) throws IOException, GeneralSecurityException {
+        var preparation = TrustedReleaseRole.FILE_EXACT_STAGE_PREPARATION;
+        var read = TrustedReleaseRole.FILE_FROZEN_STAGE_READ;
+        var child = TrustedReleaseRole.FILE_FROZEN_NATIVE_CHILD;
+        var expected = runningWorker.isPresent() ? Set.of(preparation, read) : Set.of(preparation, read, child);
+        var roles = verify(key, manifest, coordinator, runningWorker, expected);
+        if (!roles.keySet().equals(expected)) {
+            throw new GeneralSecurityException("Missing independent exact FILE deployment evidence");
+        }
+        var prepared = roles.get(preparation);
+        var frozen = roles.get(read);
+        var reports = roles.values().stream().map(role -> role.acceptance().acceptanceSha256()).distinct().count();
+        if (reports != expected.size()
+                || !prepared.exactStageBackendSha256().equals(frozen.frozenStageReadBackendSha256())) {
+            throw new GeneralSecurityException("Exact FILE deployment requires independent reports for its storage");
+        }
+        return roles;
     }
 
     private static Path absolute(String name) {

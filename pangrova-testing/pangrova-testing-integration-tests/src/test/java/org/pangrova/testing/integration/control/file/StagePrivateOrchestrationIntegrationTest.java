@@ -396,6 +396,7 @@ class StagePrivateOrchestrationIntegrationTest {
                                     "worker", combinedBytes, selected.rowManifestSha256()));
                     var nativeInput = FrozenStageNativeInput.prepare(
                             store, opened.manifest(), USER, successor, keys);
+                    FrozenStagePlanAssertions.requireOneFileStage(nativeInput);
                     assertThat(store.observeCommittedFrozenWrite(id, digest, USER, successor)).isEmpty();
                     assertThatThrownBy(() -> store.requireStartedFrozenWrite(id, digest, USER, successor))
                             .isInstanceOf(AccessDeniedException.class);

@@ -95,6 +95,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private List<String> coordinatorReleaseArguments = List.of();
     private int ordinaryReceiptPort;
     private CoordinatorQualification coordinatorQualification;
+    private Path stageWorkerQualification;
     private String artifactRoot;
     private Path ossQualificationCa;
     private Path originalOssBlobTrustCa;
@@ -784,6 +785,123 @@ final class IndependentLocalProcesses implements AutoCloseable {
         launchQueryCoordinator();
     }
 
+    /**
+     * Stage qualification pins the real Worker incarnation. Replacing the Coordinator must not
+     * silently switch it to a new process or let a stale registration stand in for a live one.
+     */
+    void restartStageCoordinatorKeepingWorkers(WhileCoordinatorStopped whileStopped) throws Exception {
+        var original = Map.copyOf(acceptedWorkers);
+        if (original.isEmpty() || !original.keySet().equals(workers.keySet())) {
+            throw new IllegalStateException("Stage recovery requires the original registered Workers");
+        }
+        var surviving = Map.copyOf(workers);
+        long started;
+        reports.setMembershipUnavailable(true);
+        try {
+            restartQueryCoordinatorAfterCrash(whileStopped);
+            awaitCoordinatorControlPlane();
+            started = System.nanoTime();
+        } finally {
+            reports.setMembershipUnavailable(false);
+        }
+        for (var entry : surviving.entrySet()) {
+            String id = entry.getKey();
+            var process = entry.getValue();
+            if (workers.get(id) != process) {
+                throw new IllegalStateException("Stage recovery replaced its original Worker: " + id);
+            }
+            var live = awaitRegistration(id, started, process);
+            var previous = original.get(id).request();
+            if (!previous.workerExecutionIdentity().equals(live.request().workerExecutionIdentity())
+                    || !previous.capabilityInventory().equals(live.request().capabilityInventory())) {
+                throw new IllegalStateException("Stage recovery changed the original Worker installation: " + id);
+            }
+            awaitWorkerCapacity(id, live.receivedNanos(), process);
+            acceptedWorkers.put(id, live);
+        }
+    }
+
+    void writeFrozenStageBundles(Path root, Path preparedEvidence, Path readEvidence, Path childEvidence,
+            String backend, String nativeCohort) throws Exception {
+        var registration = stageWorkerRegistration();
+        var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
+        LocalReleaseEvidence.writeFrozenStageBundles(root, artifacts,
+                System.getProperty("pangrova.e2e.local.source-commit"), inventory, preparedEvidence, readEvidence,
+                childEvidence, backend, nativeCohort);
+    }
+
+    WorkerRegistrationRequest stageWorkerRegistration() {
+        String id = workerId(1);
+        requireAlive(Objects.requireNonNull(workers.get(id), "original Stage Worker process"));
+        return Objects.requireNonNull(acceptedWorkers.get(id), "original Stage Worker registration").request();
+    }
+
+    /** Reuse the observed Native inventory, then bind admission to the newly registered qualified process. */
+    WorkerRegistrationRequest installFrozenStageWorker(Path directory) throws Exception {
+        if (stageStorage == null || stageWorkerQualification != null) {
+            throw new IllegalStateException("Stage fixture requires one configured versioned storage and Worker");
+        }
+        var original = stageWorkerRegistration();
+        stageWorkerQualification = directory.toRealPath();
+        restartWorker(original.workerId());
+        var installed = stageWorkerRegistration();
+        if (!original.capabilityInventory().equals(installed.capabilityInventory())
+                || !original.workerExecutionIdentity().admissionDomainId().equals(
+                        installed.workerExecutionIdentity().admissionDomainId())
+                || original.workerExecutionIdentity().equals(installed.workerExecutionIdentity())
+                || installed.copyTaskTlsPort() <= 0) {
+            throw new IllegalStateException("Exact Stage Worker has no matching installed Native inventory and listener");
+        }
+        return installed;
+    }
+
+    /**
+     * Prepare both test-only transports around the existing sealed Worker evidence. The Coordinator
+     * manifest is written only after observing the qualified process's new registration.
+     */
+    WorkerRegistrationRequest bindFrozenStageWorkers(Path directory,
+            org.pangrova.file.api.FileCapabilityKeys keys, int maxConcurrent, long maxReadBytes) throws Exception {
+        var root = directory.toRealPath();
+        if (stageStorage == null || shuffleMode != ShuffleMode.NATIVE || maxReadBytes <= 0) {
+            throw new IllegalStateException("Exact Stage fixture requires native shuffle and configured versioned storage");
+        }
+        var credential = privateFile("stage-peer", ".token");
+        Files.writeString(credential, UUID.randomUUID().toString());
+        int port = availablePort();
+        var storage = stageStorage.workerProperties(workspace.resolve(workerId(1) + "-file-staging"));
+        var mapper = JsonMapperFactory.shared();
+        mapper.writeValue(root.resolve("worker-deployment.json").toFile(),
+                new FrozenStageWorkerFixtureMain.Deployment(artifacts.roleArtifact("coordinator").toString(),
+                        "https://localhost:" + port, coordinatorIdentity.certificateChain().toString(),
+                        tls.root().toString(), credential.toString(), storage, keys, maxConcurrent));
+        var worker = installFrozenStageWorker(root);
+        var leaf = FrozenStageWorkerFixtureMain.originalCertificateDigest(
+                workerIdentities.get(worker.workerId()).certificateChain());
+        mapper.writeValue(root.resolve("control-manifest.json").toFile(),
+                new FrozenStageFixtureControlProvider.Binding(port, coordinatorIdentity.certificateChain().toString(),
+                        coordinatorIdentity.privateKey().toString(), tls.root().toString(), leaf, credential.toString(),
+                        worker.workerId(), worker.workerExecutionIdentity()));
+        mapper.writeValue(root.resolve("deployment.json").toFile(), new FrozenStageCoordinatorFixtureMain.Deployment(
+                worker.workerId(), worker.workerExecutionIdentity(), storage, keys, maxConcurrent, maxReadBytes));
+        return worker;
+    }
+
+    /** Use the existing authenticated Coordinator entry and leave the exact Worker installed. */
+    void restartWithFrozenStageQualification(Path directory) throws Exception {
+        var root = directory.toRealPath();
+        var deployment = JsonMapperFactory.shared().readValue(root.resolve("deployment.json").toFile(),
+                FrozenStageCoordinatorFixtureMain.Deployment.class);
+        var live = Objects.requireNonNull(acceptedWorkers.get(deployment.workerId()), "original Stage Worker");
+        if (!live.request().workerExecutionIdentity().equals(deployment.execution())) {
+            throw new IllegalStateException("Stage fixture does not name the original registered Worker");
+        }
+        restartStageCoordinatorKeepingWorkers(() -> {
+            coordinatorReleaseArguments = List.of();
+            coordinatorQualification = new CoordinatorQualification(FrozenStageCoordinatorFixtureMain.class,
+                    FrozenStageCoordinatorFixtureMain.DIRECTORY_PROPERTY, root, List.of());
+        });
+    }
+
     void stopWorkers() {
         for (var worker : workers.values()) {
             terminateGracefully(worker, Duration.ofSeconds(60));
@@ -839,7 +957,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
         Path shuffleSpill = Files.createDirectories(workspace.resolve(id + "-shuffle-spill"));
         String classpath = artifacts.workerClasspath();
         String mainClass = "org.pangrova.server.worker.bootstrap.PangrovaWorkerMain";
-        if (ossQualificationCa != null) {
+        if (stageWorkerQualification != null && id.equals(workerId(1))) {
+            var fixture = FrozenStageWorkerFixtureMain.class;
+            classpath = ProcessFixtureClasspath.append(classpath, List.of(fixture));
+            mainClass = fixture.getName();
+        } else if (ossQualificationCa != null) {
             var fixture = org.pangrova.server.worker.bootstrap.OssMaterializedQualificationWorkerMain.class;
             classpath = ProcessFixtureClasspath.append(classpath, List.of(fixture));
             mainClass = fixture.getName();
@@ -1439,9 +1561,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
         if ("coordinator".equals(name) && coordinatorQualification != null) {
             command.add("-D" + coordinatorQualification.directoryProperty() + "=" + coordinatorQualification.directory());
         }
+        if (FrozenStageWorkerFixtureMain.class.getName().equals(mainClass)) {
+            command.add("-D" + FrozenStageWorkerFixtureMain.DIRECTORY_PROPERTY + "=" + stageWorkerQualification);
+        }
         if (stageStorage != null) {
             command.addAll(stageStorage.jvmOptions());
-            if ("coordinator".equals(name)) {
+            if ("coordinator".equals(name) && !FrozenStageCoordinatorFixtureMain.class.getName().equals(mainClass)) {
                 command.add("-Dpangrova.stage-import.managed-backend-sha256=" + stageStorage.backendSha256());
             }
         }
@@ -1557,7 +1682,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
                         + "coordinator.cdc.event-stage.write.max-bytes-per-task: 65536\n" : "")
                 + (ordinaryReceiptPort != 0 && Files.isRegularFile(ordinaryRoster())
                         ? "coordinator.task.file-custody.peer-roster: " + ordinaryRoster() + "\n" : "")
-                + (remoteShuffle == null ? "" : "coordinator.shuffle.endpoints: " + remoteShuffle.endpoint() + "\n");
+                + (remoteShuffle == null ? "" : "coordinator.shuffle.endpoints: " + remoteShuffle.endpoint() + "\n")
+                + (coordinatorQualification != null
+                        && coordinatorQualification.launcher() == FrozenStageCoordinatorFixtureMain.class
+                        ? "coordinator.compaction.deployment-provider: " + FrozenStageFixtureControlProvider.NAME + "\n"
+                            + "coordinator.compaction.deployment.properties." + FrozenStageFixtureControlProvider.MANIFEST
+                            + ": " + coordinatorQualification.directory().resolve("control-manifest.json") + "\n"
+                        : "");
     }
 
     private String coordinatorJdbcUrl() {
@@ -1578,7 +1709,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                   id: "%s"
                   host: 0.0.0.0
                   advertised-host: "%s"
-                  port: 0
+                  port: %d
                   coordinator-url: "%s"
                   internal-auth-secret: "%s"
                   transport:
@@ -1616,8 +1747,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
                       artifact-index-memory-bytes: 67108864
                   cdc:
                     enabled: %s
-                """.formatted(workspace.resolve("admission-" + id), id, advertisedAddress.getHostAddress(), reports.workerUrl(), internalSecret,
-                identity.certificateChain(), identity.privateKey(), tls.root(),
+                """.formatted(workspace.resolve("admission-" + id), id, advertisedAddress.getHostAddress(),
+                stageWorkerQualification != null && id.equals(workerId(1)) ? availablePort() : 0,
+                reports.workerUrl(), internalSecret, identity.certificateChain(), identity.privateKey(), tls.root(),
                 advertisedAddress.getHostAddress(),
                 artifactRoot == null ? 512L << 20 : 1280L << 20,
                 artifactRoot == null ? 1024L << 20 : 1280L << 20,

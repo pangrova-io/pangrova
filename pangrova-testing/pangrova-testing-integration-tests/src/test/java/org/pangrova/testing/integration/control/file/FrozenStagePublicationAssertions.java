@@ -1,6 +1,7 @@
 package org.pangrova.testing.integration.control.file;
 
 import org.pangrova.common.client.stage.StageImportRequest;
+import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
@@ -11,22 +12,24 @@ import org.pangrova.server.coordinator.bootstrap.TrustedExactStageRelease;
 import org.pangrova.server.coordinator.embedding.EmbeddedCoordinator;
 
 import javax.sql.DataSource;
+import java.io.IOException;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Observes the terminal database evidence left by the real qualified Native Stage deployment. */
-final class FrozenStagePublicationAssertions {
+public final class FrozenStagePublicationAssertions {
     private FrozenStagePublicationAssertions() {}
 
-    record RetainedSource(String sourceSha256, String provider, String scopeSha256, String key, String version,
+    public record RetainedSource(String sourceSha256, String provider, String scopeSha256, String key, String version,
             String contentSha256, long bytes) {}
 
-    record Published(String childId, String fingerprint, long version, String manifestSha256,
-            List<RetainedSource> sources) {}
+    public record Published(String childId, String fingerprint, long version, String manifestSha256,
+            StageImportStore.FrozenNativeClaim nativeClaim, List<RetainedSource> sources) {}
 
     /** The real embedded Coordinator authenticates the original request; assertions cannot submit SQL themselves. */
     static void submitAndAwait(EmbeddedCoordinator coordinator, TrustedExactStageRelease role,
@@ -59,6 +62,45 @@ final class FrozenStagePublicationAssertions {
         assertThat(observe(db, frozen, intent, first.sources())).isEqualTo(first);
     }
 
+    /** The independent process test observes one production result without issuing or changing any durable row. */
+    public static Published observePublished(DataSource db, UUID importId, String tenant, String principal)
+            throws IOException, SQLException {
+        try (var connection = db.getConnection()) {
+            connection.setReadOnly(true);
+            connection.setTransactionIsolation(java.sql.Connection.TRANSACTION_REPEATABLE_READ);
+            connection.setAutoCommit(false);
+            try (var rows = connection.prepareStatement("""
+                    SELECT m.manifest_json::text,b.binding_json::text
+                    FROM stage_import_manifests m JOIN stage_import_write_bindings b USING(import_id)
+                    JOIN stage_import_jobs j USING(import_id)
+                    WHERE m.import_id=? AND j.tenant_id=? AND j.principal=? AND j.terminal='PUBLISHED'
+                        AND b.publication_mode='EXACT_VERSIONED' AND m.manifest_sha256=j.manifest_sha256
+                    """)) {
+                rows.setObject(1, importId);
+                rows.setString(2, tenant);
+                rows.setString(3, principal);
+                StageImportManifest manifest;
+                StageImportStore.StageWriteIntent intent;
+                try (var record = rows.executeQuery()) {
+                    assertThat(record.next()).as("original terminal FILE deployment").isTrue();
+                    var mapper = JsonMapperFactory.shared();
+                    manifest = mapper.readValue(record.getString(1), StageImportManifest.class);
+                    intent = mapper.readValue(record.getString(2), StageImportStore.StageWriteIntent.class);
+                    assertThat(record.next()).isFalse();
+                }
+                var published = acceptance(connection, manifest, intent);
+                var roots = roots(connection, manifest, published);
+                assertThat(roots).hasSize(manifest.sources().size()).hasSize(intent.expectedRows());
+                assertThat(roots.stream().map(RetainedSource::sourceSha256)).containsExactlyInAnyOrderElementsOf(
+                        manifest.sources().stream().map(StageImportManifest.Source::sha256).toList());
+                return new Published(published.childId(), published.fingerprint(), published.version(),
+                        published.manifestSha256(), published.nativeClaim(), List.copyOf(roots));
+            } finally {
+                connection.rollback();
+            }
+        }
+    }
+
     /** Run before and after restarting the same qualified deployment; require exactly the same observation. */
     static Published observe(DataSource db, StageImportManifest original, StageImportStore.StageWriteIntent intent,
             List<RetainedSource> expected) throws SQLException {
@@ -74,7 +116,7 @@ final class FrozenStagePublicationAssertions {
                 assertThat(roots).containsExactlyInAnyOrderElementsOf(expected);
                 assertThat(roots).hasSize(intent.expectedRows());
                 return new Published(child, published.fingerprint(), published.version(),
-                        published.manifestSha256(), List.copyOf(roots));
+                        published.manifestSha256(), published.nativeClaim(), List.copyOf(roots));
             } finally {
                 connection.rollback();
             }
@@ -86,10 +128,15 @@ final class FrozenStagePublicationAssertions {
         try (var statement = connection.prepareStatement("""
                 SELECT v.fingerprint,v.published_version,encode(v.manifest_sha256,'hex'),
                     encode(v.frozen_stage_observed_sha256,'hex'),
-                    j.frozen_native_write_claim->>'physicalProjectionSha256'
+                    b.projection_sha256, b.worker_id, b.worker_domain, b.worker_incarnation,
+                    b.worker_inventory_sha256, (j.frozen_native_write_claim->>'readIssuanceId')::uuid,
+                    j.frozen_native_write_claim->>'qualificationSha256',
+                    j.frozen_native_write_claim->>'rowManifestSha256'
                 FROM stage_import_jobs j JOIN stage_import_manifests m USING(import_id)
                 JOIN stage_frozen_joined_source_v v ON v.execution_id=j.frozen_native_write_claim->>'childExecutionId'
                     AND v.fingerprint=m.commit_identity AND v.state='ACCEPTED'
+                JOIN stage_frozen_native_preparation_v b ON b.child_execution_id=v.execution_id
+                    AND b.tenant_id=j.tenant_id
                 JOIN write_commit_receipts r ON r.query_id=v.execution_id AND r.state='COMMITTED'
                     AND r.tenant_id=j.tenant_id AND r.commit_fingerprint=v.fingerprint
                     AND r.published_version=v.published_version AND r.manifest_sha256=v.manifest_sha256
@@ -113,10 +160,15 @@ final class FrozenStagePublicationAssertions {
             statement.setString(6, intent.sqlSha256());
             try (var row = statement.executeQuery()) {
                 assertThat(row.next()).as("expected one terminal write backed by the original Native receipt").isTrue();
+                var claim = new StageImportStore.FrozenNativeClaim(intent.childExecutionId(),
+                        row.getObject(10, UUID.class), row.getString(12), row.getString(5), row.getString(11),
+                        row.getString(6), UUID.fromString(row.getString(7)), UUID.fromString(row.getString(8)),
+                        row.getString(9));
                 var published = new Published(intent.childExecutionId(), row.getString(1), row.getLong(2),
-                        row.getString(3), List.of());
+                        row.getString(3), claim, List.of());
                 assertThat(published.version()).isEqualTo(Math.addExact(intent.baseVersion(), 1));
-                assertThat(row.getString(4)).isNotBlank().isEqualTo(row.getString(5));
+                assertThat(claim.rowManifestSha256()).isEqualTo(intent.rowManifestSha256());
+                assertThat(row.getString(4)).isNotBlank().isEqualTo(claim.physicalProjectionSha256());
                 assertThat(row.next()).isFalse();
                 return published;
             }

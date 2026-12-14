@@ -4,13 +4,14 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.file.importing.FrozenStageNativeInput;
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.file.api.importing.StageImportRows;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 
@@ -83,15 +84,11 @@ final class TrustedFrozenStageNativeChildRelease {
     }
 
     static String targetScope(String sourceScope, StageImportStore.StageWriteIntent target) {
-        Sha256Digests.requireSha256(sourceScope, "frozen FILE input storage scope");
-        var digest = Sha256Digests.sha256();
-        for (var field : List.of("pangrova.stage-frozen.native-child-target.v1", sourceScope,
-                target.destinationTableId(),
-                target.catalogName(), target.schemaName(), target.tableName(), target.fileColumn(),
-                target.physicalTableId(), target.catalogIncarnation(), Long.toString(target.catalogRevision()))) {
-            Sha256Digests.updateUtf8Frame(digest, field);
-        }
-        return HexFormat.of().formatHex(digest.digest());
+        var destination = new StageImportJobStore.Destination(target.destinationTableId(),
+                new StageImportRows.Target(target.catalogName(), target.schemaName(), target.tableName(),
+                        target.fileColumn()), target.physicalTableId(), target.catalogIncarnation(),
+                target.catalogRevision(), target.baseVersion());
+        return TrustedExactStageRelease.nativeChildTargetScope(sourceScope, destination);
     }
 
     private static boolean sharesReport(TrustedReleaseEvidence.VerifiedRole left,

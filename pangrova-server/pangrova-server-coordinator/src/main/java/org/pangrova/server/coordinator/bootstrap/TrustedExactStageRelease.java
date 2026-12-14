@@ -5,10 +5,13 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.coordinator.file.importing.FrozenStageReadIssuer;
 import org.pangrova.file.api.FileCapabilityKeys;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.storage.ExactStagePreparationQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 
+import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.stream.Stream;
@@ -62,6 +65,19 @@ public record TrustedExactStageRelease(TrustedReleaseEvidence.VerifiedRole verif
                 throw new IllegalArgumentException("Frozen FILE deployment requires explicit bounded resources");
             }
         }
+    }
+
+    /** Canonical deployment cohort from the authorized exact destination, not from request text or row data. */
+    public static String nativeChildTargetScope(String sourceScope, StageImportJobStore.Destination destination) {
+        Sha256Digests.requireSha256(sourceScope, "frozen FILE input storage scope");
+        var target = destination.target();
+        var digest = Sha256Digests.sha256();
+        for (var field : List.of("pangrova.stage-frozen.native-child-target.v1", sourceScope, destination.tableId(),
+                target.catalog(), target.schema(), target.table(), target.fileColumn(), destination.physicalTableId(),
+                destination.catalogIncarnation(), Long.toString(destination.catalogRevision()))) {
+            Sha256Digests.updateUtf8Frame(digest, field);
+        }
+        return HexFormat.of().formatHex(digest.digest());
     }
 
     void requireSameCoordinator(Stream<TrustedReleaseEvidence.VerifiedRole> others) {

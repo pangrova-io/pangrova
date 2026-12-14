@@ -4415,7 +4415,8 @@ artifacts:
       main:
         - pangrova-common
         - pangrova-config
-      test: []
+      test:
+        - pangrova-common
     exportedPackages:
       - org.pangrova.server.bootstrap
       - org.pangrova.server.bootstrap.enums

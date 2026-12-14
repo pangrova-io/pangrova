@@ -89,6 +89,20 @@ class IndependentStageStoragePilotE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void originalPrivateNativeWorkerPublishesAndReplaysTheSameFileSnapshot(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
+            try {
+                IndependentFrozenStageNativePublication.exercise(directory, storage, processes);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Private Native Stage diagnostics retained at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
     void jdbcImportsAnExactWorkerVersionAndVerifiesTheManagedObject(@org.junit.jupiter.api.io.TempDir
             java.nio.file.Path directory) throws Exception {
         try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
@@ -122,6 +136,16 @@ class IndependentStageStoragePilotE2ETest extends ContainerTestBase {
                         assertThat(imports.submitImport(request).importId()).isEqualTo(id);
                         var terminal = imports.await(id, java.time.Duration.ofSeconds(90));
                         assertThat(terminal.state()).as("Stage receipt %s", terminal).isEqualTo(StageImportState.PUBLISHED);
+                        // Governed-path baseline for the process harness; this is not private Native qualification.
+                        long originalCoordinator = processes.coordinatorPid();
+                        processes.restartStageCoordinatorKeepingWorkers(() -> {});
+                        assertThat(processes.coordinatorPid()).isNotEqualTo(originalCoordinator);
+                        try (var replayConnection = processes.openJdbc()) {
+                            var replay = replayConnection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class)
+                                    .stageImports();
+                            assertThat(replay.submitImport(request).importId()).isEqualTo(id);
+                            assertThat(replay.await(id, java.time.Duration.ofSeconds(90))).isEqualTo(terminal);
+                        }
                         assertThat(imports.sources(id, 1)).singleElement().satisfies(row -> {
                             assertThat(row.relativePath()).isEqualTo(location.path());
                             assertThat(row.contentSha256()).isEqualTo(digest);

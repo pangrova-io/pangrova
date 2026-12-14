@@ -14,6 +14,8 @@ import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.FileCapabilityKeys;
+import org.pangrova.file.api.importing.StageImportRows;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
@@ -96,6 +98,19 @@ class PrivateExactStageRuntimeTest {
         } finally {
             catalog.shutdown();
         }
+    }
+
+    @Test
+    void exactNativeTargetCohortPreservesTheExistingCanonicalDigest() {
+        var target = new StageImportRows.Target("lake", "default", "media", "attachment");
+        var destination = new StageImportJobStore.Destination("table", target, "format-table", "catalog-epoch", 7, 0);
+        String scope = "c".repeat(64);
+        String expected = "eede388306db6bbd070df73a1c210b10db2e1a92f39e272ad9e087375d440cf3";
+        assertThat(TrustedExactStageRelease.nativeChildTargetScope(scope, destination)).isEqualTo(expected);
+        var original = new org.pangrova.persistence.file.api.importing.StageImportStore.StageWriteIntent(
+                "child", "table", "lake", "default", "media", "attachment", "format-table", "catalog-epoch",
+                7, 10, "a".repeat(64), "b".repeat(64), 2);
+        assertThat(TrustedFrozenStageNativeChildRelease.targetScope(scope, original)).isEqualTo(expected);
     }
 
     @Test

@@ -1,0 +1,160 @@
+package org.pangrova.testing.integration.e2e.speculation;
+
+import org.awaitility.Awaitility;
+import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.common.client.stage.StageImportRequest;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.StageSourceSelection;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.config.file.FileStorageConfig;
+import org.pangrova.file.api.FileCapabilityKeys;
+import org.pangrova.file.api.enums.FileSpaceType;
+import org.pangrova.file.api.importing.StageImportRows;
+import org.pangrova.filesystem.api.blob.BlobStorageFactory;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore;
+import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
+import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore;
+import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
+import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
+import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
+import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.api.policy.PrivilegeGrant;
+import org.pangrova.security.api.secret.SecretReference;
+import org.pangrova.server.coordinator.bootstrap.TrustedExactStageRelease;
+import org.pangrova.testing.integration.control.file.FrozenStagePublicationAssertions;
+import software.amazon.awssdk.core.sync.RequestBody;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.ServiceLoader;
+import java.util.Set;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Candidate qualification of the original private Stage owner; never issues production acceptance. */
+final class IndependentFrozenStageNativePublication {
+    private static final String CATALOG = "lance_frozen_stage";
+    private static final String TABLE = "imported";
+    private static final String COLUMN = "attachment";
+    private static final Duration TIMEOUT = Duration.ofMinutes(3);
+
+    private IndependentFrozenStageNativePublication() {}
+
+    static void exercise(Path root, IndependentStageStorage storage, IndependentLocalProcesses processes)
+            throws Exception {
+        processes.allowCatalog(CATALOG);
+        processes.configureStageStorage(storage);
+        processes.enableOrdinaryWriteReceipts();
+        processes.startCoordinatorAndFirstWorker();
+        processes.enrollOrdinaryWorkers();
+        var destination = createSources(storage, processes);
+        var registration = processes.stageWorkerRegistration();
+        assertThat(registration.copyTaskTlsPort()).isPositive();
+
+        var config = new FileStorageConfig(storage.workerProperties(root.resolve("scope-only")));
+        String scope = BlobStorageFactory.requireExactManagedLocation(config.providerProperties(),
+                ServiceLoader.load(BlobStorageFactory.class)).revisionScopeSha256();
+        var cohort = TrustedExactStageRelease.nativeChildTargetScope(scope, destination.target());
+        var prepare = fixtureObservation(root, "preparation", scope, registration);
+        var read = fixtureObservation(root, "read", scope, registration);
+        var child = fixtureObservation(root, "native-child", cohort, registration);
+        processes.writeFrozenStageBundles(root, prepare, read, child, scope, cohort);
+        var generation = UUID.randomUUID();
+        var keys = new FileCapabilityKeys(generation, Map.of(generation,
+                SecretReference.of("ENV", "PANGROVA_E2E_FILE_CAPABILITY_KEY")));
+        var worker = processes.bindFrozenStageWorkers(root, keys, 1, 1 << 20);
+        processes.enrollOrdinaryWorkers();
+
+        byte[] input = {4, 7, 19, 86, 101};
+        String key = "media.bin";
+        var uploaded = storage.objects().putObject(builder -> builder.bucket(storage.sourceBucket())
+                .key("input/" + key).contentType("application/octet-stream"), RequestBody.fromBytes(input));
+        var request = new StageImportRequest(UUID.randomUUID(), destination.stageId(), destination.tableId(),
+                StageSourceSelection.expectedExact(List.of(
+                        new StageSourceSelection.Source(key, uploaded.versionId(), (long) input.length))));
+        processes.restartWithFrozenStageQualification(root);
+        var pending = root.resolve("request.pending");
+        JsonMapperFactory.shared().writeValue(pending.toFile(), request);
+        Files.move(pending, root.resolve("request.json"), StandardCopyOption.ATOMIC_MOVE);
+        awaitSubmission(processes, root);
+        var db = processes.metadataDataSource();
+        var jobs = new JdbcStageImportJobStore(db,
+                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence());
+        Awaitility.await("original private Native FILE publication").atMost(TIMEOUT).until(() ->
+                jobs.find(request.importId(), ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER)
+                        .flatMap(StageImportJobStore.Job::terminal).isPresent());
+        var job = jobs.find(request.importId(), ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER);
+        assertThat(job.orElseThrow().terminal()).contains(StageImportTerminal.PUBLISHED);
+        var first = FrozenStagePublicationAssertions.observePublished(db, request.importId(),
+                ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER);
+        assertThat(first.nativeClaim().workerId()).isEqualTo(worker.workerId());
+        assertThat(first.nativeClaim().workerIncarnationId().toString())
+                .isEqualTo(worker.workerExecutionIdentity().incarnationId());
+        assertThat(first.sources()).singleElement().satisfies(source -> {
+            assertThat(source.provider()).isEqualToIgnoringCase("s3");
+            assertThat(source.scopeSha256()).isEqualTo(scope);
+            assertThat(source.contentSha256()).isEqualTo(Sha256Digests.sha256Hex(input));
+            assertThat(storage.objects().getObjectAsBytes(builder -> builder.bucket(storage.managedBucket())
+                    .key(source.key()).versionId(source.version())).asByteArray()).containsExactly(input);
+        });
+        long previousCoordinator = processes.coordinatorPid();
+        processes.restartWithFrozenStageQualification(root);
+        assertThat(processes.coordinatorPid()).isNotEqualTo(previousCoordinator);
+        awaitSubmission(processes, root);
+        assertThat(FrozenStagePublicationAssertions.observePublished(db, request.importId(),
+                ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER)).isEqualTo(first);
+    }
+
+    private static void awaitSubmission(IndependentLocalProcesses processes, Path root) {
+        var receipt = root.resolve("submitted-" + processes.coordinatorPid());
+        Awaitility.await("original authenticated Stage submission").atMost(TIMEOUT)
+                .until(() -> processes.coordinatorReceiptReady(receipt));
+    }
+
+    private record Destination(UUID stageId, UUID tableId, StageImportJobStore.Destination target) {}
+
+    private static Destination createSources(IndependentStageStorage storage, IndependentLocalProcesses processes)
+            throws Exception {
+        var db = processes.metadataDataSource();
+        processes.createSourceCatalog();
+        var sql = ResultProtocol.GRPC_TLS;
+        processes.command("CREATE SCHEMA IF NOT EXISTS spec_catalog.default", sql);
+        assertThat(new JdbcStorageProfileRegistry(db).createIfAbsent(storage.sourceProfile())).isTrue();
+        for (Privilege privilege : Set.of(Privilege.READ_STORAGE_PROFILE, Privilege.VIEW_STORAGE_PROFILE)) {
+            new JdbcGrantStore(db).addGrant(PrivilegeGrant.of("spec_process_operator", privilege, "STORAGE_PROFILE",
+                    IndependentStageStorage.PROFILE, null, null, null));
+        }
+        processes.command("CREATE EXTERNAL STAGE spec_catalog.default.landing URL = '"
+                + storage.stageLocation() + "' STORAGE_PROFILE = '" + IndependentStageStorage.PROFILE + "'", sql);
+        var stage = new JdbcFileSpaceRegistry(db).find(FileSpaceType.STAGE, "spec_catalog", "default", "landing")
+                .orElseThrow();
+        var keys = storage.credentials().resolveCredentials();
+        processes.command("CREATE CATALOG " + CATALOG + " WITH ('connector'='lance','warehouse'='s3://"
+                + storage.managedBucket() + "/warehouse','native.storage.s3.endpoint'='"
+                + storage.sourceProfile().endpoint() + "','native.storage.s3.region'='us-east-1',"
+                + "'native.storage.s3.path-style-access'='true','native.storage.s3.tls-enabled'='true',"
+                + "'native.storage.s3.access-key'='" + keys.accessKeyId()
+                + "','native.storage.s3.secret-key'='" + keys.secretAccessKey() + "')", sql);
+        processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", sql);
+        processes.command("CREATE TABLE " + CATALOG + ".default." + TABLE + " (" + COLUMN + " FILE MANAGED)", sql);
+        var table = new JdbcTableControlStore(db).find(CATALOG, "default", TABLE).orElseThrow();
+        return new Destination(stage.id(), table.tableId(), new StageImportJobStore.Destination(
+                table.tableId().toString(), new StageImportRows.Target(CATALOG, "default", TABLE, COLUMN),
+                table.formatTableUuid(), table.catalogIncarnationId(), table.catalogRevision(), 0));
+    }
+
+    private static Path fixtureObservation(Path root, String role, String scope,
+            org.pangrova.protocol.rest.worker.WorkerRegistrationRequest worker) throws Exception {
+        // This records what the fixture is configured to exercise, not a fabricated successful production report.
+        var file = root.resolve(role + "-candidate.json");
+        JsonMapperFactory.shared().writeValue(file.toFile(), Map.of("purpose", "isolated-test-candidate", "role", role,
+                "scope", scope, "worker", worker.workerId(), "observedInventory", worker.capabilityInventory()));
+        return file;
+    }
+}

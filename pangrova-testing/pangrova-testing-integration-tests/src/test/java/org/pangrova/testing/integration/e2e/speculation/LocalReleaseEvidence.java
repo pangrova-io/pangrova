@@ -25,6 +25,47 @@ enum LocalReleaseEvidence {
         this.domain = domain;
     }
 
+    /** Issue the isolated Stage test's two exact bundles using one signer and the same observed package. */
+    static void writeFrozenStageBundles(Path root, LocalRuntimeArtifacts artifacts, String source,
+            byte[] inventory, Path preparedReport, Path readReport, Path childReport, String backend, String target)
+            throws Exception {
+        var mapper = JsonMapperFactory.shared();
+        var signer = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        Files.write(root.resolve("trust-key"), signer.getPublic().getEncoded());
+        var observed = Files.write(root.resolve("worker-inventory.pb"), inventory);
+        var worker = artifacts.roleArtifact("worker");
+        var nativeLibrary = Path.of(System.getProperty("pangrova.e2e.local.native-lib")).toRealPath();
+        var hashes = new TrustedReleaseEvidence.Artifacts(LocalRuntimeArtifacts.hash(
+                artifacts.roleArtifact("coordinator")), LocalRuntimeArtifacts.hash(worker), artifacts.nativeSha256(),
+                Sha256Digests.sha256Hex(inventory));
+        var release = new TrustedReleaseEvidence.Release(source, "local-stage-only",
+                LocalRuntimeArtifacts.classifier(), Long.toString(ProcessHandle.current().pid()), "1");
+        var prepare = stageProof(signer, new TrustedReleaseEvidence.Acceptance(
+                TrustedReleaseRole.FILE_EXACT_STAGE_PREPARATION, release, hashes, "exact-stage-preparation-fixture",
+                LocalRuntimeArtifacts.hash(preparedReport), Set.of(backend)), preparedReport);
+        var read = stageProof(signer, new TrustedReleaseEvidence.Acceptance(
+                TrustedReleaseRole.FILE_FROZEN_STAGE_READ, release, hashes, "exact-stage-read-fixture",
+                LocalRuntimeArtifacts.hash(readReport), Set.of("FILE:FROZEN_READ_V1:" + backend)), readReport);
+        var child = stageProof(signer, new TrustedReleaseEvidence.Acceptance(
+                TrustedReleaseRole.FILE_FROZEN_NATIVE_CHILD, release, hashes, "exact-stage-native-child-fixture",
+                LocalRuntimeArtifacts.hash(childReport), Set.of("FILE:FROZEN_NATIVE_CHILD_V1:" + target)), childReport);
+        for (var bundle : Map.of("worker-release.json", List.of(prepare, read),
+                "coordinator-release.json", List.of(prepare, read, child)).entrySet()) {
+            mapper.writeValue(root.resolve(bundle.getKey()).toFile(), Map.of("version", 1, "release", release,
+                    "workerArtifact", worker.toString(), "nativeLibrary", nativeLibrary.toString(),
+                    "registeredWorkerInventory", observed.toString(), "proofs", bundle.getValue()));
+        }
+    }
+
+    private static Map<String, Object> stageProof(java.security.KeyPair keypair,
+            TrustedReleaseEvidence.Acceptance acceptance, Path report) throws Exception {
+        var signature = Signature.getInstance("Ed25519");
+        signature.initSign(keypair.getPrivate());
+        signature.update(acceptance.canonicalPayload());
+        return Map.of("acceptance", acceptance, "signature", Base64.getEncoder().encodeToString(signature.sign()),
+                "report", report.toRealPath().toString());
+    }
+
     List<String> signedArguments(Path root, LocalRuntimeArtifacts artifacts, String source, String cohort,
             Map<TrustedReleaseRole, Path> reports, byte[] inventory) throws Exception {
         return signedArguments(root, artifacts, source, role -> cohort, reports, inventory);
