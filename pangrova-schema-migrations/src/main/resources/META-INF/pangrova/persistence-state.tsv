@@ -207,6 +207,9 @@ public	source_table_names	table	catalog	control
 public	sql_session_revisions	table	query-execution	control
 public	sql_session_tenant_admission	table	query-execution	control
 public	sql_sessions	table	query-execution	control
+public	stage_frozen_joined_source_v	view	file	derived-view
+public	stage_frozen_native_preparation_v	view	file	derived-view
+public	stage_published_exact_file_references	view	file	derived-view
 public	stage_import_copy_admissions	table	file	control
 public	stage_import_copy_receipts	table	file	control
 public	stage_import_copy_root_retirements	table	file	control
