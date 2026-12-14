@@ -52,6 +52,57 @@ class PaimonOriginalMembershipCaptureTest {
     }
 
     @Test
+    void pointCacheStaysBoundedAndRechecksTheOriginalOwnerEvenForHits() throws Exception {
+        var location = location(StorageType.OSS);
+        var scope = scope(location);
+        var members = rows(scope, 2);
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        var active = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var cache = new PaimonRetainedMemberLookup(scope, location, 1, 8_192, () -> {
+            if (!active.get()) throw new IllegalStateException("original owner retired");
+        }, key -> {
+            reads.incrementAndGet();
+            return members.stream().filter(row -> row.uri().equals(key)).findFirst();
+        });
+        var first = members.get(0);
+        var second = members.get(1);
+        assertThat(cache.find(first.uri()).orElseThrow().revision().versionId()).isEqualTo(first.version());
+        assertThat(cache.find(first.uri()).orElseThrow().sha256()).isEqualTo(first.sha256());
+        assertThat(reads.get()).isOne();
+        assertThat(cache.find(second.uri())).isPresent();
+        assertThat(cache.find(first.uri())).isPresent();
+        assertThat(reads.get()).isEqualTo(3);
+        active.set(false);
+        assertThatThrownBy(() -> cache.find(first.uri())).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("retired");
+        assertThat(reads.get()).isEqualTo(3);
+
+        var changed = new PaimonRetainedMemberLookup(scope, location, 1, 8_192, () -> {},
+                key -> java.util.Optional.of(second));
+        assertThatThrownBy(() -> changed.find(first.uri())).isInstanceOf(java.io.IOException.class)
+                .hasMessageContaining("original object key");
+    }
+
+    @Test
+    void pointSnapshotDoesNotOpenUntilTheEntireOriginalDigestIsProved() throws Exception {
+        var location = location(StorageType.S3);
+        var scope = scope(location);
+        var originals = rows(scope, 2);
+        var first = originals.get(0);
+        var digest = CatalogObjectMembership.retained(scope, originals.iterator()).digest(scope);
+        var opened = PaimonRetainedObjects.capturePointLookup(scope, originals.size(), digest, location,
+                originals.iterator(), () -> {}, key -> originals.stream()
+                        .filter(row -> row.uri().equals(key)).findFirst(), 1, 8_192);
+        opened.requirePublication(scope, originals.size(), digest, location, scope.tableRoot());
+        assertThat(opened.findMember(first.uri()).orElseThrow().sha256()).isEqualTo(first.sha256());
+        assertThatThrownBy(opened::members).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> PaimonRetainedObjects.capturePointLookup(scope, 1, digest, location,
+                originals.iterator(), () -> {}, key -> {
+                    throw new AssertionError("No point lookups before the original membership is sealed");
+                }, 1, 8_192)).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("count");
+    }
+
+    @Test
     void aBlockedMembershipPageCannotEscapeTheOriginalOwnerOrCancellationCheckpoint() {
         var scope = scope(location(StorageType.S3));
         var rows = rows(scope, 1);

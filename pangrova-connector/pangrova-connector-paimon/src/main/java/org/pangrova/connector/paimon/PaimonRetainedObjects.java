@@ -15,6 +15,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.common.file.StorageObjectScope;
 
@@ -28,6 +29,8 @@ final class PaimonRetainedObjects {
     private final Map<String, Member> exact;
     private final long identityBytes;
     private final CapturedPublication capturedPublication;
+    private final PaimonRetainedMemberLookup points;
+    private final long capturedCount;
 
     PaimonRetainedObjects(CatalogObjectMembership.Scope scope, Map<String, Member> source) {
         this.scope = Objects.requireNonNull(scope);
@@ -54,6 +57,8 @@ final class PaimonRetainedObjects {
         exact = Map.copyOf(copy);
         identityBytes = bytes;
         capturedPublication = null;
+        points = null;
+        capturedCount = exact.size();
     }
 
     private PaimonRetainedObjects(CatalogObjectMembership.Scope scope, ReceiptCapture capture,
@@ -63,6 +68,18 @@ final class PaimonRetainedObjects {
         this.exact = Map.copyOf(capture.members);
         this.identityBytes = capture.identityBytes;
         this.capturedPublication = proof;
+        this.points = null;
+        this.capturedCount = exact.size();
+    }
+
+    private PaimonRetainedObjects(CatalogObjectMembership.Scope scope, long count,
+            CapturedPublication proof, PaimonRetainedMemberLookup points) {
+        this.scope = scope;
+        this.capturedCount = count;
+        this.capturedPublication = proof;
+        this.points = points;
+        this.exact = null;
+        this.identityBytes = 0;
     }
 
     private record CapturedPublication(String route, String membership) {}
@@ -87,6 +104,40 @@ final class PaimonRetainedObjects {
         }
         return new PaimonRetainedObjects(scope, capture,
                 new CapturedPublication(location.revisionScopeSha256(), digest));
+    }
+
+    /**
+     * Verify the complete accepted membership by streaming its original ordinals once before
+     * installing a bounded point lookup. The iterator owns its existing per-page checks.
+     * This is not an enumerating publication inventory.
+     */
+    static PaimonRetainedObjects capturePointLookup(CatalogObjectMembership.Scope scope, long count,
+            String membership, ObjectLocation location, Iterator<CatalogObjectMembership.Receipt> rows,
+            Runnable requireOwner, Function<String, Optional<CatalogObjectMembership.Receipt>> original,
+            int cacheObjects, long cacheBytes) {
+        if (count <= 0 || count > PaimonManifestClosure.Budget.MAX_OBJECTS) {
+            throw new IllegalArgumentException("Paimon original catalog member inventory exceeds its bound");
+        }
+
+        PaimonCatalogAppendSession.requireRetainedRoute(scope, location);
+        requireOwner.run();
+        var bounded = new Iterator<CatalogObjectMembership.Receipt>() {
+            private long seen;
+            @Override public boolean hasNext() { return rows.hasNext(); }
+            @Override public CatalogObjectMembership.Receipt next() {
+                if (seen >= count) throw new IllegalArgumentException("Paimon member count exceeded");
+                ++seen;
+                return rows.next();
+            }
+        };
+        var sealed = CatalogObjectMembership.retained(scope, bounded);
+        String digest = sealed.digest(scope);
+        if (sealed.objectCount(scope) != count || !Sha256Digests.equalSha256(digest, membership)) {
+            throw new IllegalArgumentException("Paimon publication inventory does not match its accepted membership");
+        }
+        requireOwner.run();
+        return new PaimonRetainedObjects(scope, count, new CapturedPublication(location.revisionScopeSha256(), digest),
+                new PaimonRetainedMemberLookup(scope, location, cacheObjects, cacheBytes, requireOwner, original));
     }
 
     /** Builds a compact immutable lookup once; the caller still proves the original publication before use. */
@@ -146,7 +197,7 @@ final class PaimonRetainedObjects {
     void requirePublication(CatalogObjectMembership.Scope expected, long count, String membership,
             ObjectLocation location, String warehouse) {
         requireScope(expected);
-        if (count != exact.size()) throw new IllegalArgumentException("Paimon publication inventory count differs");
+        if (count != capturedCount) throw new IllegalArgumentException("Paimon publication inventory count differs");
         // A captured proof is reusable only for this exact immutable map and
         // the very same route and original root. Other callers continue to
         // verify every retained identity through the general inventory path.
@@ -157,6 +208,10 @@ final class PaimonRetainedObjects {
                         "Paimon publication inventory does not match its accepted membership");
             }
             return;
+        }
+
+        if (points != null) {
+            throw new IllegalArgumentException("Paged Paimon inventory requires its original accepted storage route");
         }
         var ordered = exact.entrySet().stream().map(entry -> {
             var item = entry.getValue();
@@ -194,10 +249,13 @@ final class PaimonRetainedObjects {
 
     /** Exact point read with no object HEAD, LIST or implicit fallback. */
     Optional<Member> findMember(String uri) throws IOException {
-        return Optional.ofNullable(exact.get(uri));
+        return points != null ? points.find(uri) : Optional.ofNullable(exact.get(uri));
     }
 
-    Map<String, Member> members() { return exact; }
+    Map<String, Member> members() {
+        if (points != null) throw new IllegalStateException("Paged Paimon lookup cannot enumerate a full memory map");
+        return exact;
+    }
     long identityBytes() { return identityBytes; }
 
     Verified verify(ObjectStoreAccessor store, ObjectLocation location, Path path, String relative)
