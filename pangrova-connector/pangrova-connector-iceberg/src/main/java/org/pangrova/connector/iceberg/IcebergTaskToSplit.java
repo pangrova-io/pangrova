@@ -3,8 +3,10 @@ package org.pangrova.connector.iceberg;
 import org.pangrova.connector.iceberg.handle.IcebergDeleteFile;
 import org.pangrova.connector.iceberg.handle.IcebergSplit;
 import org.pangrova.connector.iceberg.read.IcebergExpressionToSubstrait;
+import org.pangrova.connector.iceberg.read.IcebergEqualityKeyFields;
 import org.pangrova.connector.api.metadata.table.ColumnMapping;
 import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
@@ -72,7 +74,7 @@ final class IcebergTaskToSplit {
                 .readMode(readMode)
                 .fromSnapshotId(fromSnapshotId)
                 .toSnapshotId(toSnapshotId)
-                .deleteFiles(extractTypedDeleteFiles(task))
+                .deleteFiles(extractTypedDeleteFiles(task, tableSchema))
                 .columnMappings(columnMappings)
                 .residualPredicate(residualPredicate)
                 .build();
@@ -160,14 +162,17 @@ final class IcebergTaskToSplit {
      * <p>Maps Iceberg SDK DeleteFile objects to IcebergDeleteFile records,
      * preserving delete type, equality fields, and sequence numbers.</p>
      */
-    private List<IcebergDeleteFile> extractTypedDeleteFiles(FileScanTask task) {
+    private static List<IcebergDeleteFile> extractTypedDeleteFiles(FileScanTask task, Schema selectedSchema) {
         if (task.deletes().isEmpty()) {
             return List.of();
         }
         List<IcebergDeleteFile> result = new ArrayList<>();
         for (DeleteFile deleteFile : task.deletes()) {
             String deleteType = resolveDeleteType(deleteFile);
-            List<String> equalityFields = extractEqualityFields(deleteFile, task);
+            List<String> equalityFields = deleteFile.content() == FileContent.EQUALITY_DELETES
+                    ? IcebergEqualityKeyFields.stableNames(IcebergEqualityKeyFields.bind(
+                            deleteFile.equalityFieldIds(), task.spec().schema(), selectedSchema))
+                    : List.of();
             String dvFilePath = "DELETION_VECTOR".equals(deleteType)
                     ? deleteFile.path().toString() : "";
             result.add(new IcebergDeleteFile(
@@ -191,21 +196,6 @@ final class IcebergTaskToSplit {
             case EQUALITY_DELETES -> "EQUALITY";
             default -> "POSITION";
         };
-    }
-
-    private List<String> extractEqualityFields(DeleteFile deleteFile, FileScanTask task) {
-        if (deleteFile.equalityFieldIds() == null || deleteFile.equalityFieldIds().isEmpty()) {
-            return List.of();
-        }
-        Schema schema = task.spec().schema();
-        List<String> fieldNames = new ArrayList<>();
-        for (int fieldId : deleteFile.equalityFieldIds()) {
-            Types.NestedField field = schema.findField(fieldId);
-            if (field != null) {
-                fieldNames.add(field.name());
-            }
-        }
-        return fieldNames;
     }
 
     /**

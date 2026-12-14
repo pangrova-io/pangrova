@@ -16,6 +16,7 @@ import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.ResidualEvaluator;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
+import org.pangrova.connector.iceberg.read.IcebergEqualityKeyFields;
 import org.pangrova.connector.iceberg.read.IcebergPositionDeletes;
 
 import java.util.List;
@@ -62,17 +63,15 @@ record IcebergCompactionDeleteSelection(PositionDeleteIndex positions, Predicate
         long keyBytes = 0;
         long fileBytes = 0;
         for (var file : files) {
-            if (file.recordCount() < 0 || file.fileSizeInBytes() < 0 || file.equalityFieldIds().isEmpty()) {
+            if (file.recordCount() < 0 || file.fileSizeInBytes() < 0) {
                 throw new IllegalArgumentException("Iceberg equality delete lacks its SDK bounds");
             }
             records = Math.addExact(records, file.recordCount());
             fileBytes = Math.addExact(fileBytes, file.fileSizeInBytes());
             if (records > MAX_EQUALITY_RECORDS || fileBytes > MAX_EQUALITY_FILE_BYTES) throw unsupported();
             long width = 0;
-            for (int id : file.equalityFieldIds()) {
-                var field = schema.columns().stream().filter(column -> column.fieldId() == id)
-                        .findFirst().orElseThrow(IcebergCompactionDeleteSelection::unsupported);
-                width = Math.addExact(width, fixedWidth(field.type()));
+            for (var field : IcebergEqualityKeyFields.bind(file.equalityFieldIds(), schema, schema)) {
+                width = Math.addExact(width, fixedWidth(field.selected().type()));
             }
             keyBytes = Math.addExact(keyBytes, Math.multiplyExact(width, file.recordCount()));
             if (keyBytes > MAX_EQUALITY_KEY_BYTES) throw unsupported();
