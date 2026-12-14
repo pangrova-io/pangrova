@@ -447,6 +447,15 @@ message IcebergReadableMetricField {
   string iceberg_type = 3;
 }
 
+// Bounded SDK metadata from an accepted catalog receipt, not rows or a filesystem path.
+message PaimonAcceptedSnapshotMetadata {
+  string table_root = 1;
+  string tenant_id = 2;
+  string publication_revision = 3;
+  string publication_fingerprint = 4;
+  bytes snapshot_json = 5;
+}
+
 message SystemTableSplitDetail {
   enum Kind {
     KIND_UNSPECIFIED = 0;
@@ -462,6 +471,7 @@ message SystemTableSplitDetail {
     ICEBERG_ENTRIES = 10;
     ICEBERG_REFS = 11;
     PAIMON_FILES = 12;
+    PAIMON_ACCEPTED_SNAPSHOT = 13;
   }
   Kind kind = 1;
   // Positive for a Paimon snapshot object or selected Iceberg manifest-list
@@ -496,6 +506,7 @@ message SystemTableSplitDetail {
   int32 iceberg_child_content = 18;
   PaimonFilesReadContext paimon_files = 19;
   repeated IcebergReadableMetricField iceberg_readable_metric_fields = 20;
+  PaimonAcceptedSnapshotMetadata paimon_accepted_snapshot = 21;
 }
 
 // Immutable identity of the exact catalog deployment authorized by the

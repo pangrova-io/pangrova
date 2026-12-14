@@ -2514,6 +2514,14 @@ file {
     field { name: "iceberg_type" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "icebergType" }
   }
   message_type {
+    name: "PaimonAcceptedSnapshotMetadata"
+    field { name: "table_root" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tableRoot" }
+    field { name: "tenant_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenantId" }
+    field { name: "publication_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "publicationRevision" }
+    field { name: "publication_fingerprint" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "publicationFingerprint" }
+    field { name: "snapshot_json" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "snapshotJson" }
+  }
+  message_type {
     name: "SystemTableSplitDetail"
     field { name: "kind" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.SystemTableSplitDetail.Kind" json_name: "kind" }
     field { name: "snapshot_id" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "snapshotId" }
@@ -2535,6 +2543,7 @@ file {
     field { name: "iceberg_child_content" number: 18 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "icebergChildContent" }
     field { name: "paimon_files" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.PaimonFilesReadContext" json_name: "paimonFiles" }
     field { name: "iceberg_readable_metric_fields" number: 20 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.IcebergReadableMetricField" json_name: "icebergReadableMetricFields" }
+    field { name: "paimon_accepted_snapshot" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.PaimonAcceptedSnapshotMetadata" json_name: "paimonAcceptedSnapshot" }
     enum_type {
       name: "Kind"
       value { name: "KIND_UNSPECIFIED" number: 0 }
@@ -2550,6 +2559,7 @@ file {
       value { name: "ICEBERG_ENTRIES" number: 10 }
       value { name: "ICEBERG_REFS" number: 11 }
       value { name: "PAIMON_FILES" number: 12 }
+      value { name: "PAIMON_ACCEPTED_SNAPSHOT" number: 13 }
     }
   }
   message_type {

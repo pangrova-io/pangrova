@@ -1,6 +1,7 @@
 #include "engine/velox/connector/PaimonSnapshotJsonReader.h"
 
 #include <stdexcept>
+#include <string_view>
 #include <optional>
 #include <algorithm>
 #include <cctype>
@@ -22,6 +23,7 @@ namespace pangrova::velox {
 namespace {
 
 constexpr uint64_t kMaxSnapshotBytes = 64 * 1024 * 1024;
+constexpr uint64_t kMaxAcceptedSnapshotBytes = 4 * 1024 * 1024;
 
 int64_t requiredLong(const simdjson::dom::element& object, const char* key) {
   auto field = object[key];
@@ -233,6 +235,28 @@ PaimonSnapshotJsonReader::PaimonSnapshotJsonReader(const PaimonSnapshotReadUnit&
   validateOutputSchema();
 }
 
+PaimonSnapshotJsonReader::PaimonSnapshotJsonReader(PaimonAcceptedSnapshotReadUnit unit,
+    facebook::velox::RowTypePtr outputType, facebook::velox::memory::MemoryPool* pool,
+    const MetadataReadContext& reads)
+    : reads_(reads), output_type_(std::move(outputType)), pool_(pool),
+      expected_length_(unit.json.size()), expected_snapshot_id_(unit.snapshotId),
+      expected_sha256_(unit.sha256), schema_history_(false), accepted_(std::move(unit)) {
+  const auto& fingerprint = accepted_->fingerprint;
+  if (expected_length_ == 0 || expected_length_ > kMaxAcceptedSnapshotBytes ||
+      expected_snapshot_id_ == 0 || expected_sha256_.size() != 32 ||
+      fingerprint.size() != 64 ||
+      !std::all_of(fingerprint.begin(), fingerprint.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+      }) ||
+      !output_type_ || !pool_) {
+    throw std::invalid_argument("Invalid accepted Paimon snapshot reader input");
+  }
+  if (&reads_.requireMemoryPool() != pool_) {
+    throw std::invalid_argument("Accepted Paimon snapshot requires its task memory owner");
+  }
+  validateOutputSchema();
+}
+
 void PaimonSnapshotJsonReader::validateOutputSchema() const {
   for (size_t i = 0; i < output_type_->size(); ++i) {
     const auto& name = output_type_->nameOf(i);
@@ -295,8 +319,15 @@ facebook::velox::RowVectorPtr PaimonSnapshotJsonReader::next(uint64_t maxRows) {
   if (emitted_) {
     return nullptr;
   }
-  std::string json(expected_length_, '\0');
-  file_->pread(0, expected_length_, json.data());
+  std::string fileBytes;
+  std::string_view json;
+  if (accepted_) {
+    json = accepted_->json;
+  } else {
+    fileBytes.resize(expected_length_);
+    file_->pread(0, expected_length_, fileBytes.data());
+    json = fileBytes;
+  }
   std::string actualSha256(32, '\0');
   unsigned int digestSize = 0;
   if (EVP_Digest(json.data(), json.size(),
@@ -305,7 +336,7 @@ facebook::velox::RowVectorPtr PaimonSnapshotJsonReader::next(uint64_t maxRows) {
       actualSha256 != expected_sha256_) {
     throw std::runtime_error("Pinned Paimon snapshot object checksum changed");
   }
-  simdjson::padded_string padded(json);
+  simdjson::padded_string padded(json.data(), json.size());
   simdjson::dom::parser parser;
   auto parsed = parser.parse(padded);
   if (parsed.error() || !parsed.value().is_object()) {
@@ -340,6 +371,14 @@ facebook::velox::RowVectorPtr PaimonSnapshotJsonReader::next(uint64_t maxRows) {
       static_cast<uint64_t>(snapshotId) != expected_snapshot_id_)) {
     throw std::runtime_error("Pinned Paimon snapshot ID differs from JSON object");
   }
+  if (accepted_) {
+    const auto schemaId = requiredLong(object, "schemaId");
+    if (schemaId < 0 || static_cast<uint64_t>(schemaId) != accepted_->schemaId ||
+        requiredString(object, "commitUser") != accepted_->fingerprint) {
+      throw std::runtime_error("Paimon snapshot JSON differs from the accepted schema or publication");
+    }
+  }
+  reads_.checkpoint();
   auto vector = std::dynamic_pointer_cast<facebook::velox::RowVector>(
       facebook::velox::BaseVector::create(output_type_, 1, pool_));
   if (!tag_name_.empty()) {

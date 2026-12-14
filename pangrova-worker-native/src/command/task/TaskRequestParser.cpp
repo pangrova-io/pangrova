@@ -891,7 +891,56 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
     if (!paimonFiles && detail.system_table().has_paimon_files()) {
       throw std::runtime_error("Non-Paimon files split has Paimon manifest context");
     }
+    const bool acceptedSnapshot = detail.system_table().kind() ==
+        proto::SystemTableSplitDetail::PAIMON_ACCEPTED_SNAPSHOT;
+    if (acceptedSnapshot != detail.system_table().has_paimon_accepted_snapshot()) {
+      throw std::runtime_error("Paimon accepted metadata requires its distinct split kind");
+    }
     switch (detail.system_table().kind()) {
+      case proto::SystemTableSplitDetail::PAIMON_ACCEPTED_SNAPSHOT: {
+        const auto& system = detail.system_table();
+        const auto& accepted = system.paimon_accepted_snapshot();
+        const auto& json = accepted.snapshot_json();
+        const auto& fingerprint = accepted.publication_fingerprint();
+        const auto& revision = accepted.publication_revision();
+        const auto isLowerHex = [](char c) {
+          return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        };
+        if (request.task_kind() != proto::TASK_KIND_READ || originalAdmissionDigest.size() != 32 ||
+            !split.has_catalog() || split.catalog().connector_provider() != "paimon" ||
+            split.connector_id() != "paimon" || !split.source_id().ends_with("$snapshots") ||
+            !split.source_id().starts_with(split.catalog().catalog_name() + ".") ||
+            accepted.tenant_id().empty() || request.security().tenant_id() != accepted.tenant_id() ||
+            (!accepted.table_root().starts_with("s3://") && !accepted.table_root().starts_with("oss://")) ||
+            system.snapshot_id() == 0 || !system.tag_name().empty() ||
+            revision.size() != 36 || revision[8] != '-' || revision[13] != '-' ||
+            revision[18] != '-' || revision[23] != '-' ||
+            std::count(revision.begin(), revision.end(), '-') != 4 ||
+            !std::all_of(revision.begin(), revision.end(), [&](char c) { return c == '-' || isLowerHex(c); }) ||
+            fingerprint.size() != 64 || !std::all_of(fingerprint.begin(), fingerprint.end(), isLowerHex) ||
+            split.source_snapshot() != "paimon-publication-v1:" + revision + ":" + fingerprint ||
+            split.partition_values_size() != 0 || split.has_exact_source_revision() ||
+            split.has_paimon_exact_table_root() || split.has_iceberg_exact_table_root() ||
+            detail.has_paimon() || detail.has_iceberg() || detail.has_physical_file_scan() ||
+            json.empty() || json.size() > 4 * 1024 * 1024 || split.length() != json.size() ||
+            system.object_sha256() != sha256(json.data(), json.size())) {
+          throw std::runtime_error("Accepted Paimon snapshot differs from its catalog task");
+        }
+        const auto locator = "paimon-receipt:" + hex(system.object_sha256());
+        if (split.data_object_id() != locator || split.opaque_location() != locator) {
+          throw std::runtime_error("Accepted Paimon snapshot cannot name a storage path");
+        }
+        // Redeem the original Worker-local catalog scope, without opening the provider.
+        (void)resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+            split.catalog(), accepted.tenant_id(), accepted.table_root());
+        config.system_table = split::SystemTableKind::PAIMON_ACCEPTED_SNAPSHOT;
+        config.system_table_snapshot_id = system.snapshot_id();
+        config.system_table_schema_id = system.schema_id();
+        config.system_table_object_sha256 = system.object_sha256();
+        config.system_table_paimon_accepted_fingerprint = fingerprint;
+        config.system_table_paimon_accepted_json = json;
+        break;
+      }
       case proto::SystemTableSplitDetail::ICEBERG_SNAPSHOTS:
         if (split.connector_id() != "iceberg" ||
             split.source_snapshot() != split.opaque_location() ||
@@ -2401,9 +2450,17 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       std::shared_ptr<const facebook::velox::config::ConfigBase>> s3_read_configs;
   std::unordered_map<const proto::ObjectStoreExecutionBinding*,
       std::shared_ptr<const proto::ObjectStoreExecutionBinding>> exact_storage;
+  size_t acceptedPaimonMetadataBytes = 0;
   for (const auto& split : request.splits()) {
     if (!split_ids.emplace(split.split_id()).second) {
       throw std::runtime_error("TaskRequest contains duplicate DataSplit split_id");
+    }
+    if (split.file_detail().system_table().has_paimon_accepted_snapshot()) {
+      const auto bytes = split.file_detail().system_table().paimon_accepted_snapshot().snapshot_json().size();
+      if (bytes > 4 * 1024 * 1024 - acceptedPaimonMetadataBytes) {
+        throw std::runtime_error("Task exceeds its bounded accepted Paimon metadata inventory");
+      }
+      acceptedPaimonMetadataBytes += bytes;
     }
     auto parsed = parseSplit(split, request, originalAdmissionDigest, paimonOssLogicalRead);
     const auto& detail = split.file_detail();
