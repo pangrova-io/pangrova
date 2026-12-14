@@ -552,6 +552,15 @@ class IcebergRetainedFileIOTest {
                             new IcebergRetainedEqualityProjection.PhysicalField(1, "id", "id"));
                 });
             });
+            var encoded = org.pangrova.protocol.v2.DeleteFileDetail.parseFrom(
+                    result.get(0).dependencyDetails().get(0).toByteArray());
+            assertThat(encoded.getEqualityFieldIdsList()).containsExactly(1);
+            assertThat(encoded.getEqualityDependency().getFields(0).getDataColumn()).isEqualTo("id");
+            assertThat(encoded.getEqualityDependency().getFields(0).getDeleteColumn()).isEqualTo("id");
+            assertThat(org.pangrova.protocol.storage.ObjectRevisionCodec.decode(
+                    encoded.getEqualityDependency().getOriginalRevision()))
+                    .isEqualTo(retained.members().get(equalityUri).revision());
+            assertThat(encoded.getFileSize()).isEqualTo(retained.members().get(equalityUri).revision().sizeBytes());
             assertThat(planning.encodedMetadata().remainingBytes()).isBetween(before - 65_536, before - 1);
             assertThat(wire.requests()).noneSatisfy(request -> assertThat(request.path()).endsWith("replacement.parquet"));
 

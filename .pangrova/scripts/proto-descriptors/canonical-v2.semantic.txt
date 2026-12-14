@@ -2279,6 +2279,19 @@ file {
     field { name: "file_size" number: 6 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "fileSize" }
     field { name: "deletion_vector_location" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "deletionVectorLocation" }
     field { name: "equality_field_ids" number: 8 label: LABEL_REPEATED type: TYPE_INT32 json_name: "equalityFieldIds" }
+    field { name: "equality_dependency" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.IcebergEqualityDependency" json_name: "equalityDependency" }
+  }
+  message_type {
+    name: "IcebergEqualityDependency"
+    field { name: "original_revision" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "originalRevision" }
+    field { name: "content_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "contentSha256" }
+    field { name: "fields" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.IcebergEqualityPhysicalField" json_name: "fields" }
+  }
+  message_type {
+    name: "IcebergEqualityPhysicalField"
+    field { name: "field_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "fieldId" }
+    field { name: "data_column" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "dataColumn" }
+    field { name: "delete_column" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "deleteColumn" }
   }
   message_type {
     name: "IcebergSplitDetail"

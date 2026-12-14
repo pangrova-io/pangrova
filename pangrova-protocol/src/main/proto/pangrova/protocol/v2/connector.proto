@@ -143,6 +143,21 @@ message DeleteFileDetail {
   // Ordered original SDK equality-key IDs. Names are existing projection hints,
   // not proof of a matching historical physical column.
   repeated int32 equality_field_ids = 8;
+  // A retained dependency candidate is not a read grant. The Worker must
+  // observe its original task/storage admission before opening the revision.
+  IcebergEqualityDependency equality_dependency = 9;
+}
+
+message IcebergEqualityDependency {
+  ExactObjectRevisionRef original_revision = 1;
+  bytes content_sha256 = 2;
+  repeated IcebergEqualityPhysicalField fields = 3;
+}
+
+message IcebergEqualityPhysicalField {
+  int32 field_id = 1;
+  string data_column = 2;
+  string delete_column = 3;
 }
 
 enum IcebergReadMode {

@@ -7,6 +7,7 @@ import org.apache.iceberg.Schema;
 import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
 import org.pangrova.connector.iceberg.read.IcebergEqualityKeyFields;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.v2.DeleteFileDetail;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -19,6 +20,10 @@ record IcebergRetainedEqualityInputs(ExactReceipt data, long dataSequence,
 
     record DeleteInput(ExactReceipt receipt, long dataSequence, long records,
             List<IcebergRetainedEqualityProjection.PhysicalField> fields) {}
+
+    List<DeleteFileDetail> dependencyDetails() {
+        return IcebergRetainedEqualityWire.dependencies(this);
+    }
 
     static IcebergRetainedEqualityInputs inspect(FileScanTask task, Schema schema,
             RetainedIcebergSnapshot retained, IcebergRetainedFileIO files,
