@@ -65,6 +65,25 @@ public final class JdbcPaimonCompactionAuthority implements PaimonHostCompaction
         if (start < 0 || start > expected.memberCount() || limit < 1 || limit > MAX_ORIGINAL_MEMBERS_PER_PAGE) {
             throw new IllegalArgumentException("Invalid original Paimon compaction membership page");
         }
+        return withOriginalMembership(recorded,
+                (c, publication) -> JdbcPaimonAcceptedRequests.members(c, publication, start, limit));
+    }
+
+    @Override
+    public Optional<CatalogObjectMembership.Receipt> originalMember(Recorded recorded, String uri) {
+        Objects.requireNonNull(uri);
+        return withOriginalMembership(recorded,
+                (c, publication) -> JdbcPaimonAcceptedRequests.memberByUri(c, publication, uri));
+    }
+
+    @FunctionalInterface
+    private interface RetainedOperation<T> {
+        T run(Connection c, PaimonRetainedPublication publication) throws SQLException;
+    }
+
+    private <T> T withOriginalMembership(Recorded recorded, RetainedOperation<T> operation) {
+        var admission = Objects.requireNonNull(recorded).admission();
+        var expected = admission.publication();
         var key = admission.key();
         return selection.read(key.tenant(), (c, declaration) -> {
             var current = selection.activeTable(c, key).orElseThrow(() ->
@@ -82,7 +101,7 @@ public final class JdbcPaimonCompactionAuthority implements PaimonHostCompaction
                     || !JdbcPaimonCompactionAdmissions.reopen(c, admission).equals(recorded)) {
                 throw new IllegalStateException("Paimon member page differs from the recorded maintenance source");
             }
-            return JdbcPaimonAcceptedRequests.members(c, source, start, limit);
+            return operation.run(c, source);
         });
     }
 

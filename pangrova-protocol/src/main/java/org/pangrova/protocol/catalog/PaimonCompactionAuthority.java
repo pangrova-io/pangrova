@@ -64,6 +64,11 @@ public interface PaimonCompactionAuthority {
      */
     List<CatalogObjectMembership.Receipt> originalMembers(Recorded recorded, long start, int limit);
 
+    /** Exact immutable key lookup under the original maintenance admission, never discovery. */
+    default Optional<CatalogObjectMembership.Receipt> originalMember(Recorded recorded, String uri) {
+        throw new UnsupportedOperationException("Exact Paimon retained member lookup is unavailable");
+    }
+
     /** Narrow Worker port: a plugin can only reopen its original issued request, never publish or admit. */
     @FunctionalInterface
     interface WorkerAccess {
@@ -80,6 +85,11 @@ public interface PaimonCompactionAuthority {
         Recorded recorded();
         void requireActive();
         List<CatalogObjectMembership.Receipt> originalMembers(long start, int limit);
+
+        /** Same original immutable inventory, without loading every ordinal into an SDK lookup map. */
+        default Optional<CatalogObjectMembership.Receipt> originalMember(String uri) {
+            throw new UnsupportedOperationException("Exact Paimon retained member lookup is unavailable");
+        }
     }
 
     /**

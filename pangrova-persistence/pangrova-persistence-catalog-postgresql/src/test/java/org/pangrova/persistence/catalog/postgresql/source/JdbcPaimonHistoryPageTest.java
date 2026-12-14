@@ -22,6 +22,13 @@ class JdbcPaimonHistoryPageTest {
             "main", "db", "orders", new CatalogObjectMembership.Scope(HASH, "s3://bucket/lake/orders"), 0, HASH);
 
     @Test
+    void pointLookupRejectsTheTableRootBeforeOpeningJdbc() {
+        assertThatThrownBy(() -> JdbcPaimonAcceptedRequests.memberByUri(null, publication(root, 1),
+                root.scope().tableRoot())).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("object below");
+    }
+
+    @Test
     void historyUsesOnlyItsOwnOriginalS3Authority() {
         var jdbc = new org.postgresql.ds.PGSimpleDataSource();
         var declaration = new SourceCatalogDeclaration(root.deployment(), "paimon",

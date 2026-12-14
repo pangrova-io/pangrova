@@ -138,6 +138,10 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                 @Override public List<CatalogObjectMembership.Receipt> originalMembers(long start, int limit) {
                     return authority.originalMembers(recorded, start, limit);
                 }
+
+                @Override public java.util.Optional<CatalogObjectMembership.Receipt> originalMember(String uri) {
+                    return authority.originalMember(recorded, uri);
+                }
             };
             return open(source, location, stores, groupBudget, schemaBudget, null, 0, qualifiedMow, checkpoint);
         }

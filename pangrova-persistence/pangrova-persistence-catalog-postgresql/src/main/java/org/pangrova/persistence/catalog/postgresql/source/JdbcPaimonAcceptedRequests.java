@@ -8,6 +8,7 @@ import java.util.HexFormat;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -241,6 +242,33 @@ final class JdbcPaimonAcceptedRequests {
             throw new IllegalStateException("Incomplete accepted Paimon membership");
         }
         return List.copyOf(result);
+    }
+
+    /** Uses the existing canonical-key index only to narrow candidates; the original URI must still match. */
+    static Optional<CatalogObjectMembership.Receipt> memberByUri(Connection c, PaimonRetainedPublication expected,
+            String uri) throws SQLException {
+        var root = expected.root().scope().tableRoot();
+        var scheme = java.net.URI.create(root).getScheme();
+        if (!uri.equals(org.pangrova.common.file.StorageObjectScope.object(scheme, root, uri))) {
+            throw new IllegalArgumentException("Expected a canonical key inside the original Paimon table");
+        }
+        try (var query = c.prepareStatement("""
+                SELECT ordinal,uri,object_version,bytes,sha256 FROM paimon_catalog_members
+                WHERE fingerprint=? AND md5(uri)=md5(?) AND uri=? LIMIT 2
+                """)) {
+            query.setString(1, expected.fingerprint());
+            query.setString(2, uri);
+            query.setString(3, uri);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                long ordinal = rows.getLong("ordinal");
+                var exact = member(expected, rows);
+                if (ordinal < 0 || ordinal >= expected.memberCount() || !exact.uri().equals(uri) || rows.next()) {
+                    throw new IllegalStateException("Original Paimon member key has conflicting immutable receipts");
+                }
+                return Optional.of(exact);
+            }
+        }
     }
 
     /** Bounded sparse ordinal lookup for the already admitted immutable SDK-selected cohort. */

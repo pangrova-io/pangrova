@@ -401,6 +401,10 @@ final class PaimonSdkSessionTests {
                 originalMembers.addAll(page);
             }
             assertThat(maintenance.originalMembers(recorded, retained.memberCount(), 2)).isEmpty();
+            var firstMember = originalMembers.get(0);
+            assertThat(maintenance.originalMember(recorded, firstMember.uri())).contains(firstMember);
+            assertThat(maintenance.originalMember(recorded,
+                    root.scope().tableRoot() + "/unregistered-object")).isEmpty();
             assertThat(CatalogObjectMembership.retained(root.scope(), originalMembers.iterator()).digest(root.scope()))
                     .isEqualTo(retained.membershipSha256());
             assertThat(objects.puts()).isEqualTo(puts);
@@ -424,6 +428,7 @@ final class PaimonSdkSessionTests {
             }
             var latest = serving.select(key, OptionalLong.empty()).orElseThrow();
             assertThat(latest.publication().snapshot()).isEqualTo(2);
+            assertThat(maintenance.originalMember(recorded, firstMember.uri())).contains(firstMember);
             assertThat(serving.historyPage(key, retained, 0, 1)).containsExactly(retained);
             assertThat(serving.historyPage(key, retained, 1, 1)).isEmpty();
             assertThat(serving.historyPage(key, latest.publication(), 0, 1)).containsExactly(retained);
