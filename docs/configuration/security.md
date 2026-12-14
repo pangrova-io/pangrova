@@ -142,6 +142,10 @@ Enroll the Worker on the private receipt channel before dispatch. The Coordinato
 transfer settings in the terminal stage. The Worker requires its own credentials and a live
 registered process for the original attempt. The private `POST /v1/task/generation-multipart`
 operation carries bounded control messages. Payload bytes stay on the Worker and storage path.
+If the response to recording a provider receipt is lost, the Worker can confirm that receipt
+from the original task journal. It compares the committed upload, part, completion or readback
+with the evidence it sent. Missing or conflicting records stop the transfer. The Worker never
+repeats the provider write or a journal mutation to resolve a lost response.
 
 Chunks larger than 8 MiB use the journal and an independent read of the completed version.
 For S3 the Worker submits each acknowledged ETag and CRC32 in part order. After a restart it

@@ -32,6 +32,21 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
     private final TestTlsAuthority.Identity clientIdentity;
     private final java.nio.file.Path trustAnchor;
     private final String origin;
+    private final java.util.concurrent.atomic.AtomicBoolean loseReply = new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicBoolean loseRequest = new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.List<String> multipartCalls = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    void loseNextMultipartRequest() {
+        loseRequest.set(true);
+    }
+
+    void loseNextMultipartReply() {
+        loseReply.set(true);
+    }
+
+    java.util.List<String> multipartCalls() {
+        return java.util.List.copyOf(multipartCalls);
+    }
 
     OrdinaryFileCustodyTestTransport(TestTlsAuthority ca, WorkerRegistry registry,
             WorkerRegistrationIdentity assignment, OrdinaryFileCustodyExchange exchange) throws Exception {
@@ -113,8 +128,19 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
         }
         if (multipart.isPresent()) {
             server.createContext(org.pangrova.protocol.rest.task.GenerationMultipartWire.PATH, message ->
-                    publication(message, (peer, body) -> org.pangrova.protocol.http.GenerationMultipartReply
-                            .parseFrom(receiver.generationMultipart(peer, body))));
+                    publication(message, (peer, body) -> {
+                        byte[] bytes = body.readNBytes(org.pangrova.protocol.rest.task.GenerationMultipartWire.MAX_BYTES + 1);
+                        var request = org.pangrova.protocol.rest.task.GenerationMultipartWire.parseCall(bytes);
+                        multipartCalls.add(request.getOperationCase().name());
+                        if (loseRequest.getAndSet(false)) {
+                            return org.pangrova.protocol.http.GenerationMultipartReply.getDefaultInstance();
+                        }
+                        byte[] reply = receiver.generationMultipart(peer, new java.io.ByteArrayInputStream(bytes));
+                        if (loseReply.getAndSet(false)) {
+                            return org.pangrova.protocol.http.GenerationMultipartReply.getDefaultInstance();
+                        }
+                        return org.pangrova.protocol.http.GenerationMultipartReply.parseFrom(reply);
+                    }));
         }
         if (icebergReads.isPresent()) {
             server.createContext("/v1/task/iceberg-original-read", message ->

@@ -20,6 +20,15 @@ final class OriginalTaskControlExchange {
 
     private OriginalTaskControlExchange() {}
 
+    /** No reply bytes arrived. Only a read of the original journal can establish a committed receipt. */
+    static final class MissingReply extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+
+        MissingReply(Throwable cause) {
+            super("Original task outcome unknown", cause);
+        }
+    }
+
     static byte[] exchange(HttpClient client, BooleanSupplier active,
             BiFunction<String, HttpRequest.BodyPublisher, HttpRequest.Builder> privatePost,
             String path, byte[] body, int maxRequest, int maxReply, long deadline) {
@@ -47,7 +56,7 @@ final class OriginalTaskControlExchange {
         try {
             pending.get(remaining, TimeUnit.MILLISECONDS);
             if (bytes.size() == 0) {
-                throw new IllegalStateException("Empty original task reply");
+                throw new MissingReply(null);
             }
             return bytes.toByteString().toByteArray();
         } catch (InterruptedException interrupted) {
@@ -58,6 +67,10 @@ final class OriginalTaskControlExchange {
             pending.cancel(true);
             var cause = failure.getCause() == null ? failure : failure.getCause();
             LOG.warn("event=original_task_ack_unconfirmed type={}", cause.getClass().getSimpleName());
+            if (cause instanceof java.io.IOException && !(cause instanceof javax.net.ssl.SSLException)
+                    && !(cause instanceof java.net.http.HttpTimeoutException)) {
+                throw new MissingReply(failure);
+            }
             throw new IllegalStateException("Original task outcome unknown", failure);
         }
     }

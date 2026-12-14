@@ -1,6 +1,7 @@
 package org.pangrova.testing.integration.catalog;
 
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordination.api.membership.WorkerRegistrationIdentity;
@@ -40,8 +41,10 @@ import static org.pangrova.metadata.testinfra.GenerationMultipartFixtures.KEY;
 
 /** Real committed journal and mTLS callback round trip, with provider responses supplied by the test. */
 class GenerationMultipartControlIntegrationTest {
-    @Test
-    void onlyIssuedProcessCanRetainAndReopenOriginalReceipts(@TempDir Path directory) throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void onlyIssuedProcessCanRetainAndReopenOriginalReceipts(boolean loseReplies, @TempDir Path directory)
+            throws Exception {
         var db = MigratedPostgres.create();
         var stores = GenerationAuthorityFixtures.artifacts();
         var now = Instant.ofEpochMilli(System.currentTimeMillis());
@@ -92,21 +95,48 @@ class GenerationMultipartControlIntegrationTest {
             callbacks.beginInitiation(0);
             assertThat(stores.multipart(db).load(lease, 0, Instant.now()).phase()).isEqualTo(MultipartPhase.INITIATING);
             var upload = "upload-id".getBytes(UTF_8);
+            if (loseReplies) transport.loseNextMultipartReply();
             callbacks.recordUpload(0, upload);
             for (int number = 1; number <= 2; number++) {
                 callbacks.beginPart(0, number);
+                if (loseReplies && number == 1) transport.loseNextMultipartReply();
                 callbacks.recordPart(0, upload, number, number == 1 ? GenerationMultipart.PART_BYTES : 137,
                         ("etag-" + number).getBytes(UTF_8));
+                if (loseReplies && number == 1) {
+                    // An identical part count in the original journal cannot confirm a different ETag.
+                    transport.loseNextMultipartRequest();
+                    assertThatThrownBy(() -> callbacks.recordPart(0, upload, 1, GenerationMultipart.PART_BYTES,
+                            "different-etag".getBytes(UTF_8))).isInstanceOf(IllegalStateException.class)
+                            .hasMessageContaining("outcome unknown");
+                }
             }
             assertThat(callbacks.partsAfter(0, 0)).extracting(NativeMultipartCallbacks.PartReceipt::number)
                     .containsExactly(1, 2);
             assertThat(callbacks.partsAfter(0, 2)).isEmpty();
             callbacks.beginCompletion(0);
             byte[] version = "original-version".getBytes(UTF_8);
+            if (loseReplies) transport.loseNextMultipartReply();
             callbacks.recordCompletion(0, upload, version, "original-etag".getBytes(UTF_8));
             assertThat(callbacks.load(0).verifiedSha256()).isEmpty();
+            if (loseReplies) transport.loseNextMultipartReply();
             callbacks.recordVerified(0, "OSS".getBytes(UTF_8), target, version, size, digest);
             assertThat(callbacks.load(0).verifiedSha256()).isEqualTo(digest);
+            if (loseReplies) {
+                assertThat(transport.multipartCalls()).containsExactly("RESERVE", "BEGIN_INITIATION", "RECORD_UPLOAD",
+                        "LOAD", "BEGIN_PART", "RECORD_PART", "LOAD", "PARTS_AFTER",
+                        "RECORD_PART", "LOAD", "PARTS_AFTER", "BEGIN_PART", "RECORD_PART",
+                        "PARTS_AFTER", "PARTS_AFTER", "BEGIN_COMPLETION", "RECORD_COMPLETION", "LOAD", "LOAD",
+                        "RECORD_VERIFIED", "LOAD", "LOAD");
+            }
+            if (loseReplies) {
+                int before = transport.multipartCalls().size();
+                transport.loseNextMultipartRequest();
+                assertThatThrownBy(() -> callbacks.recordCompletion(0, upload, "different-version".getBytes(UTF_8),
+                        "original-etag".getBytes(UTF_8))).isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("outcome unknown");
+                assertThat(transport.multipartCalls().subList(before, before + 2))
+                        .containsExactly("RECORD_COMPLETION", "LOAD");
+            }
             var retained = stores.multipart(db).load(lease, 0, Instant.now());
             assertThat(retained.verification().orElseThrow().revision().versionId()).isEqualTo("original-version");
             assertThat(retained.verification().orElseThrow().observedSha256())
