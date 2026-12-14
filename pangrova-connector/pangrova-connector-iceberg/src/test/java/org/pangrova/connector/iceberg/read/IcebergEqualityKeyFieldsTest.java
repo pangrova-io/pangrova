@@ -19,7 +19,7 @@ class IcebergEqualityKeyFieldsTest {
         var selected = new Schema(optional(11, "second", Types.IntegerType.get()),
                 optional(7, "new", Types.LongType.get()));
         var fields = IcebergEqualityKeyFields.bind(List.of(11, 7), PLANNED, selected);
-        assertThat(fields).extracting(IcebergEqualityKeyFields.Binding::id).containsExactly(11, 7);
+        assertThat(fields).extracting(IcebergEqualityKeyFields.EqualityFieldMapping::id).containsExactly(11, 7);
         assertThat(fields.get(1).planned().name()).isEqualTo("old");
         assertThat(fields.get(1).selected().name()).isEqualTo("new");
         assertThatThrownBy(() -> IcebergEqualityKeyFields.stableNames(fields))

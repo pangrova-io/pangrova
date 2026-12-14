@@ -93,6 +93,15 @@ materialized reads require separate `DATASET_TERMINAL_EXPORT`,
 `DATASET_COMPUTE_EXPORT` and `DATASET_PUBLIC_MATERIALIZED` evidence.
 A physical grant never permits an unqualified export.
 
+`DATASET_PHYSICAL_SINGLETON` separately qualifies published, retained one-source
+snapshot reads on S3. Each accepted cohort is one format token: `ICEBERG`,
+`PAIMON`, or `LANCE`. A vector proof, even for a single format, is not a
+singleton proof. With a matching live Native inventory and current read
+authorization, a description can advertise the page contract without creating
+a read lease or a physical manifest. Member discovery seals the plan; page
+open rechecks the original snapshot, exact manifest and selected Worker.
+This role does not qualify any OSS source, export, or private Dataset read.
+
 An independently accepted `LANCE_OSS_SELECTED_PARTITION_READ` proof can be
 loaded into the private selected-partition route. Its cohort is
 `LANCE:OSS:SELECTED_PARTITION_V1:<exact cohort SHA-256>`. Use the cohort

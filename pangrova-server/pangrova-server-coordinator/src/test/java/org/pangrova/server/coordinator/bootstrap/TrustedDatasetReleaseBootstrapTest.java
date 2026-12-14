@@ -55,6 +55,35 @@ class TrustedDatasetReleaseBootstrapTest {
     }
 
     @Test
+    void signedSingletonRoleDoesNotBorrowVectorOrMaterializedApproval(@TempDir Path root) throws Exception {
+        var release = new TrustedReleaseEvidence.Release("f".repeat(40), "singleton-fixture",
+                "linux-x86_64", "9", "1");
+        var fixture = new EvidenceFixture(root, release);
+        var role = TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON;
+        var proof = fixture.verify(role, Set.of("ICEBERG"));
+        var signer = Signature.getInstance("Ed25519");
+        signer.initSign(fixture.keys.getPrivate());
+        signer.update(proof.acceptance().canonicalPayload());
+        var key = Files.write(root.resolve("key.der"), fixture.keys.getPublic().getEncoded());
+        var signed = Map.of("acceptance", proof.acceptance(),
+                "signature", java.util.Base64.getEncoder().encodeToString(signer.sign()),
+                "report", root.resolve(role.name()).toString());
+        var manifest = Files.write(root.resolve("singleton-release.json"),
+                org.pangrova.common.json.JsonMapperFactory.create().writeValueAsBytes(Map.of(
+                        "version", 1, "release", release, "workerArtifact", fixture.worker.toString(),
+                        "nativeLibrary", fixture.nativeArtifact.toString(),
+                        "registeredWorkerInventory", fixture.inventory.toString(),
+                        "proofs", java.util.List.of(signed))));
+        var datasets = DatasetReleaseDeployment.verify(key, manifest, fixture.coordinator);
+        assertThat(datasets.physicalSingleton()).isPresent();
+        assertThat(datasets.physicalVector()).isEmpty();
+        assertThat(datasets.publicMaterialized()).isEmpty();
+        assertThat(datasets.policy(Optional.empty())).isPresent();
+        assertThatThrownBy(() -> fixture.verify(role, Set.of("ICEBERG:PAIMON")))
+                .hasMessageContaining("canonical S3 singleton");
+    }
+
+    @Test
     void independentlyVerifiedHistoryRoleCarriesOnlyItsOwnOriginalReadBudget(@TempDir Path location)
             throws Exception {
         var release = new TrustedReleaseEvidence.Release("c".repeat(40), "history-fixture",

@@ -41,14 +41,16 @@ public final class DatasetPhysicalServingPolicy {
     }
 
     private final Optional<Qualification> release;
+    private final Optional<Qualification> singletonRelease;
     private final Optional<Qualification> terminalExportRelease;
     private final Optional<Qualification> computeExportRelease;
     private final Optional<Qualification> publicMaterializedRelease;
 
-    private DatasetPhysicalServingPolicy(Optional<Qualification> release,
+    private DatasetPhysicalServingPolicy(Optional<Qualification> release, Optional<Qualification> singletonRelease,
             Optional<Qualification> terminalExportRelease, Optional<Qualification> computeExportRelease,
             Optional<Qualification> publicMaterializedRelease) {
         this.release = release;
+        this.singletonRelease = singletonRelease;
         this.terminalExportRelease = terminalExportRelease;
         this.computeExportRelease = computeExportRelease;
         this.publicMaterializedRelease = publicMaterializedRelease;
@@ -56,7 +58,8 @@ public final class DatasetPhysicalServingPolicy {
 
     /** No public physical capability until independent release acceptance exists. */
     public static DatasetPhysicalServingPolicy unavailable() {
-        return new DatasetPhysicalServingPolicy(Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+        return new DatasetPhysicalServingPolicy(
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     /** Consumed by a release owner only, with the independently observed current artifact identity. */
@@ -67,7 +70,7 @@ public final class DatasetPhysicalServingPolicy {
             throw new IllegalArgumentException("Physical qualification belongs to another Coordinator artifact");
         }
         return new DatasetPhysicalServingPolicy(
-                Optional.of(proof), Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.of(proof), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     /** A separate positive same-release terminal export observation; it never enables public physical reads. */
@@ -76,12 +79,13 @@ public final class DatasetPhysicalServingPolicy {
         Objects.requireNonNull(proof);
         if (!Sha256Digests.equalSha256(runningCoordinatorArtifactSha256, proof.coordinatorArtifactSha256())
                 || differentArtifact(release, runningCoordinatorArtifactSha256)
+                || differentArtifact(singletonRelease, runningCoordinatorArtifactSha256)
                 || differentArtifact(computeExportRelease, runningCoordinatorArtifactSha256)
                 || differentArtifact(publicMaterializedRelease, runningCoordinatorArtifactSha256)) {
             throw new IllegalArgumentException("Terminal export qualification belongs to another Coordinator artifact");
         }
         return new DatasetPhysicalServingPolicy(
-                release, Optional.of(proof), computeExportRelease, publicMaterializedRelease);
+                release, singletonRelease, Optional.of(proof), computeExportRelease, publicMaterializedRelease);
     }
 
     /** Independent same-release retained compute evidence, not inferred from terminal output acceptance. */
@@ -90,12 +94,13 @@ public final class DatasetPhysicalServingPolicy {
         Objects.requireNonNull(proof);
         if (!Sha256Digests.equalSha256(runningCoordinatorArtifactSha256, proof.coordinatorArtifactSha256())
                 || differentArtifact(release, runningCoordinatorArtifactSha256)
+                || differentArtifact(singletonRelease, runningCoordinatorArtifactSha256)
                 || differentArtifact(terminalExportRelease, runningCoordinatorArtifactSha256)
                 || differentArtifact(publicMaterializedRelease, runningCoordinatorArtifactSha256)) {
             throw new IllegalArgumentException("Compute export qualification belongs to another Coordinator artifact");
         }
         return new DatasetPhysicalServingPolicy(
-                release, terminalExportRelease, Optional.of(proof), publicMaterializedRelease);
+                release, singletonRelease, terminalExportRelease, Optional.of(proof), publicMaterializedRelease);
     }
 
     /** Separate full-chain release evidence for the ordinary materialized Dataset serving route. */
@@ -104,12 +109,51 @@ public final class DatasetPhysicalServingPolicy {
         Objects.requireNonNull(proof);
         if (!Sha256Digests.equalSha256(runningCoordinatorArtifactSha256, proof.coordinatorArtifactSha256())
                 || differentArtifact(release, runningCoordinatorArtifactSha256)
+                || differentArtifact(singletonRelease, runningCoordinatorArtifactSha256)
                 || differentArtifact(terminalExportRelease, runningCoordinatorArtifactSha256)
                 || differentArtifact(computeExportRelease, runningCoordinatorArtifactSha256)) {
             throw new IllegalArgumentException("Materialized Dataset qualification belongs to another release");
         }
-        return new DatasetPhysicalServingPolicy(release, terminalExportRelease, computeExportRelease,
+        return new DatasetPhysicalServingPolicy(release, singletonRelease, terminalExportRelease, computeExportRelease,
                 Optional.of(proof));
+    }
+
+    /** Separate S3 singleton qualification; a same-format vector grant cannot stand in for it. */
+    public DatasetPhysicalServingPolicy withQualifiedSingleton(String runningCoordinatorArtifactSha256,
+            Qualification proof) {
+        Objects.requireNonNull(proof);
+        if (!Sha256Digests.equalSha256(runningCoordinatorArtifactSha256, proof.coordinatorArtifactSha256())
+                || differentArtifact(release, runningCoordinatorArtifactSha256)
+                || singletonRelease.isPresent()
+                || differentArtifact(terminalExportRelease, runningCoordinatorArtifactSha256)
+                || differentArtifact(computeExportRelease, runningCoordinatorArtifactSha256)
+                || differentArtifact(publicMaterializedRelease, runningCoordinatorArtifactSha256)
+                || proof.sourceCohorts().stream().anyMatch(cohort -> cohort.size() != 1)) {
+            throw new IllegalArgumentException(
+                    "Singleton Dataset qualification requires separate same-release evidence");
+        }
+        return new DatasetPhysicalServingPolicy(release, Optional.of(proof), terminalExportRelease,
+                computeExportRelease, publicMaterializedRelease);
+    }
+
+    boolean approvesSingleton(List<TrainingDatasetStatementService.SourceVersion> sources) {
+        if (sources.size() != 1 || singletonRelease.isEmpty()) return false;
+        try {
+            return singletonRelease.orElseThrow().sourceCohorts()
+                    .contains(Set.of(ConnectorFormat.fromFormatName(sources.get(0).format())));
+        } catch (IllegalArgumentException unsupported) {
+            return false;
+        }
+    }
+
+    boolean approvesRetainedSingleton(List<Source> sources) {
+        return sources.size() == 1 && sources.get(0).location().startsWith("s3://")
+                && approvesSingleton(List.of(new TrainingDatasetStatementService.SourceVersion(
+                        sources.get(0).id(), sources.get(0).format(), sources.get(0).snapshot())));
+    }
+
+    boolean supportsSingleton(CapabilityInventory inventory) {
+        return matches(inventory, singletonRelease);
     }
 
     private static boolean differentArtifact(Optional<Qualification> original, String artifact) {
@@ -174,10 +218,16 @@ public final class DatasetPhysicalServingPolicy {
 
     /** Requires the exact same inventory and real Native operators at dispatch time. */
     boolean supports(CapabilityInventory inventory) {
-        return release.filter(proof -> Sha256Digests.matchesSha256(
-                inventory.toByteArray(), proof.nativeInventorySha256())).isPresent()
+        return matches(inventory, release);
+    }
+
+    private static boolean matches(CapabilityInventory inventory, Optional<Qualification> proof) {
+        return inventory != null && proof.filter(accepted -> Sha256Digests.matchesSha256(
+                inventory.toByteArray(), accepted.nativeInventorySha256())).isPresent()
                 && PhysicalLocatorPagePlan.supportsPage(inventory);
     }
 
     boolean enabled() { return release.isPresent(); }
+
+    boolean publicPhysicalEnabled() { return release.isPresent() || singletonRelease.isPresent(); }
 }

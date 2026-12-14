@@ -190,7 +190,8 @@ public final class PangrovaCoordinatorMain {
         }
         String observedCoordinator = verified.observedArtifacts().coordinatorSha256();
         java.util.stream.Stream.of(release.synchronous(), release.datasets().physicalVector(),
-                release.datasets().terminalExport(), release.datasets().computeExport(),
+                release.datasets().physicalSingleton(), release.datasets().terminalExport(),
+                release.datasets().computeExport(),
                 release.datasets().publicMaterialized(), release.retainedHistory(),
                 release.realtimeEvents().initializeS3(), release.realtimeEvents().initializeOss(),
                 release.realtimeEvents().publishS3()).flatMap(java.util.Optional::stream).forEach(other -> {
@@ -213,7 +214,7 @@ public final class PangrovaCoordinatorMain {
                 release.synchronous(), release.retainedHistory(), release.generatedSource(),
                 release.externalRegistration().acceptance(),
                 release.externalRegistration().oss().map(TrustedExternalLanceRegistration.OssEvidence::acceptance),
-                datasets.physicalVector(), datasets.terminalExport(),
+                datasets.physicalVector(), datasets.physicalSingleton(), datasets.terminalExport(),
                 datasets.computeExport(), datasets.publicMaterialized(), datasets.paimonOssLogicalRead(),
                 datasets.retainedOssBlob(), datasets.scalarPublication().map(pair -> pair.producer()),
                 datasets.scalarRead(), datasets.searchPublication().map(pair -> pair.producer()), datasets.searchRead(),
@@ -232,7 +233,8 @@ public final class PangrovaCoordinatorMain {
 
     private static void requireSameHistoryCoordinatorRelease(TrustedReleaseEvidence.VerifiedRole history,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> synchronous, TrustedDatasetRelease datasets) {
-        java.util.stream.Stream.of(synchronous, datasets.physicalVector(), datasets.terminalExport(),
+        java.util.stream.Stream.of(synchronous, datasets.physicalVector(), datasets.physicalSingleton(),
+                datasets.terminalExport(),
                 datasets.computeExport(), datasets.publicMaterialized()).flatMap(java.util.Optional::stream)
                 .forEach(other -> {
                     String coordinator = history.observedArtifacts().coordinatorSha256();

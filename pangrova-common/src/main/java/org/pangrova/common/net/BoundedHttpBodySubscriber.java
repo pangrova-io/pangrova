@@ -24,7 +24,7 @@ public final class BoundedHttpBodySubscriber implements HttpResponse.BodySubscri
 
     @Override
     public CompletionStage<byte[]> getBody() {
-        return result;
+        return result.minimalCompletionStage();
     }
 
     @Override

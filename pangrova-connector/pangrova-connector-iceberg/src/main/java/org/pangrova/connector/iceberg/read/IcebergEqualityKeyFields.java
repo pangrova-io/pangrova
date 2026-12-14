@@ -14,15 +14,15 @@ public final class IcebergEqualityKeyFields {
     private IcebergEqualityKeyFields() {}
 
     /** SDK-declared order matters for the composite key, including when a field was renamed. */
-    public record Binding(int id, NestedField planned, NestedField selected) {}
+    public record EqualityFieldMapping(int id, NestedField planned, NestedField selected) {}
 
     /** Resolve every SDK-declared key ID without partial binding or name-based fallback. */
-    public static List<Binding> bind(List<Integer> ids, Schema plannedSchema, Schema selectedSchema) {
+    public static List<EqualityFieldMapping> bind(List<Integer> ids, Schema plannedSchema, Schema selectedSchema) {
         if (ids == null || ids.isEmpty()) {
             throw new IllegalArgumentException("Iceberg equality delete requires at least one declared field ID");
         }
         var seen = new HashSet<Integer>();
-        var fields = new ArrayList<Binding>();
+        var fields = new ArrayList<EqualityFieldMapping>();
         for (Integer id : ids) {
             if (id == null || id <= 0 || !seen.add(id)) {
                 throw new IllegalArgumentException("Invalid or duplicate Iceberg equality-delete field ID");
@@ -33,7 +33,7 @@ public final class IcebergEqualityKeyFields {
                 throw new UnsupportedOperationException(
                         "Iceberg equality delete requires the same qualified scalar type for field ID " + id);
             }
-            fields.add(new Binding(id, planned, selected));
+            fields.add(new EqualityFieldMapping(id, planned, selected));
         }
         return List.copyOf(fields);
     }
@@ -45,7 +45,7 @@ public final class IcebergEqualityKeyFields {
     }
 
     /** The existing name-only wire is not capable of carrying a historical rename. */
-    public static List<String> stableNames(List<Binding> fields) {
+    public static List<String> stableNames(List<EqualityFieldMapping> fields) {
         var names = new ArrayList<String>();
         for (var field : fields) {
             if (!field.planned().name().equals(field.selected().name())) {

@@ -398,17 +398,22 @@ public final class TrainingDatasetReadService {
     /** Public metadata observes only admitted current cohort capability, never creates a manifest or lease. */
     public Optional<DatasetPhysicalRead> describePhysicalRead(Key key, QuerySession caller,
             TrainingDatasetStatementService.VersionDescription description) {
-        if (!statements.servingPolicy().approves(description.sourceVersions())
-                || !qualifiedPhysicalWorker(caller.tenantId())) {
+        boolean singleton = description.sourceVersions().size() == 1;
+        var policy = statements.servingPolicy();
+        boolean approved = singleton ? policy.approvesSingleton(description.sourceVersions())
+                : policy.approves(description.sourceVersions());
+        if (!approved || !qualifiedPhysicalWorker(caller.tenantId(), singleton)) {
             return Optional.empty();
         }
-        return statements.describePhysicalVector(key, caller, description);
+        return statements.describePublicPhysical(key, caller, description);
     }
 
-    private boolean qualifiedPhysicalWorker(String tenant) {
+    private boolean qualifiedPhysicalWorker(String tenant, boolean singleton) {
         try {
-            workerPlacement.get().selectMatching(tenant, candidate ->
-                    statements.servingPolicy().supports(candidate.capabilityInventory()));
+            var policy = statements.servingPolicy();
+            workerPlacement.get().selectMatching(tenant, candidate -> singleton
+                    ? policy.supportsSingleton(candidate.capabilityInventory())
+                    : policy.supports(candidate.capabilityInventory()));
             return true;
         } catch (NoAvailableWorkerException unavailable) {
             return false;
@@ -417,15 +422,14 @@ public final class TrainingDatasetReadService {
 
     private void requirePublicPhysical(TrainingDatasetStatementService.SnapshotRead read) {
         var sources = read.members().stream().map(member -> member.hold().source()).toList();
-        if (!read.version().definition().publicSnapshotVector()
-                || !statements.servingPolicy().approvesRetained(sources)
-                || !qualifiedPhysicalWorker(read.session().tenantId())) {
+        if (!statements.publicPhysicalCohort(read.version(), sources)
+                || !qualifiedPhysicalWorker(read.session().tenantId(), sources.size() == 1)) {
             throw new IllegalStateException("Stable physical Dataset supply is not qualified for this deployment");
         }
     }
 
     private void requirePublicPhysicalPolicy() {
-        if (!statements.servingPolicy().enabled()) {
+        if (!statements.servingPolicy().publicPhysicalEnabled()) {
             throw new IllegalStateException("Stable physical Dataset supply is not qualified for this release");
         }
     }
@@ -1008,9 +1012,10 @@ public final class TrainingDatasetReadService {
             return dispatchVectorPage(state, read, lease, from, maxRows, projection, admittedScope, publicSupply);
         }
         return switch (TrainingDatasetStatementService.locatorDomain(read)) {
-            case OBJECT_REVISION -> dispatchPhysicalPage(state, read, lease, from, maxRows, projection, admittedScope);
+            case OBJECT_REVISION -> dispatchPhysicalPage(
+                    state, read, lease, from, maxRows, projection, admittedScope, publicSupply);
             case MANIFEST_PARTITION -> dispatchNativePartitionPage(
-                    state, read, lease, from, maxRows, projection, admittedScope);
+                    state, read, lease, from, maxRows, projection, admittedScope, publicSupply);
         };
     }
 
@@ -1036,7 +1041,7 @@ public final class TrainingDatasetReadService {
     private CompletionStage<QueryDispatchOutcome> dispatchPhysicalPage(QueryStateMachine state,
             TrainingDatasetStatementService.SnapshotRead read, ReadRequest lease,
             DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, PhysicalLocatorPagePlan.Projection projection,
-            Consumer<PhysicalPageScope> admittedScope) {
+            Consumer<PhysicalPageScope> admittedScope, boolean publicSupply) {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
         var plan = statements.physicalManifest(read, Optional.of(from.planSha256()));
         var page = plan.preparePage(from, read.relation(), maxRows, projection.columns());
@@ -1044,7 +1049,8 @@ public final class TrainingDatasetReadService {
                 page.from(), maxRows, projection.columns()));
         var selector = workerPlacement.get().bindStagePlacement(read.session().tenantId());
         var placement = selectPageWorker(selector, read.session().tenantId(),
-                page.member().file().revision().sizeBytes(), PhysicalLocatorPagePlan::supportsPage);
+                page.member().file().revision().sizeBytes(), publicSupply
+                        ? statements.servingPolicy()::supportsSingleton : PhysicalLocatorPagePlan::supportsPage);
         var worker = placement.worker();
         var grant = placement.grant();
         var logicalTypes = projection.logicalTypes(read.relation().stageGraph().stages().get(0).resultColumnTypes());
@@ -1055,19 +1061,21 @@ public final class TrainingDatasetReadService {
     private CompletionStage<QueryDispatchOutcome> dispatchNativePartitionPage(QueryStateMachine state,
             TrainingDatasetStatementService.SnapshotRead read, ReadRequest lease,
             DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, PhysicalLocatorPagePlan.Projection projection,
-            Consumer<PhysicalPageScope> admittedScope) {
+            Consumer<PhysicalPageScope> admittedScope, boolean publicSupply) {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
         var plan = statements.partitionManifest(read, Optional.of(from.planSha256()));
         var page = plan.preparePage(from, maxRows, projection.columns(), lease.expiresAt(), nativeReadReceipts);
         admittedScope.accept(PhysicalPageScope.of(lease, read.version().definition().outputSchemaSha256(),
                 page.from(), maxRows, projection.columns()));
         var selector = workerPlacement.get().bindStagePlacement(read.session().tenantId());
+        java.util.function.Predicate<CapabilityInventory> inventory = publicSupply
+                ? statements.servingPolicy()::supportsSingleton : PhysicalLocatorPagePlan::supportsPage;
         var placement = plan.worker().map(target -> {
             var exactWorker = selectPageCandidate(selector, read.session().tenantId(), page.exactObjectBytes(),
-                    PhysicalLocatorPagePlan::supportsPage, candidate -> matchesRetainedWorker(candidate, target));
+                    inventory, candidate -> matchesRetainedWorker(candidate, target));
             return recheckPageWorker(selector, exactWorker, page.exactObjectBytes());
         }).orElseGet(() -> selectPageWorker(selector, read.session().tenantId(),
-                page.exactObjectBytes(), PhysicalLocatorPagePlan::supportsPage));
+                page.exactObjectBytes(), inventory));
         var logicalTypes = projection.logicalTypes(read.relation().stageGraph().stages().get(0).resultColumnTypes());
         var exact = DatasetReadPageTasks.nativePartition(read.session(), page, placement.grant(),
                 lease, logicalTypes, clock.instant());

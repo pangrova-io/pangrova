@@ -6,7 +6,7 @@ import org.apache.parquet.format.Util;
 import org.apache.parquet.format.converter.ParquetMetadataConverter;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.Type;
-import org.pangrova.connector.iceberg.read.IcebergEqualityKeyFields.Binding;
+import org.pangrova.connector.iceberg.read.IcebergEqualityKeyFields.EqualityFieldMapping;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -45,7 +45,8 @@ final class IcebergRetainedEqualityProjection {
     }
 
     static List<PhysicalField> read(IcebergRetainedFileIO source, String dataUri, long dataSize,
-            String deleteUri, long deleteSize, List<Binding> keys, FooterBudget budget) throws IOException {
+            String deleteUri, long deleteSize, List<EqualityFieldMapping> keys, FooterBudget budget)
+            throws IOException {
         if (keys.isEmpty() || dataUri.equals(deleteUri)) {
             throw new IllegalArgumentException("Two original Iceberg files and declared equality keys are required");
         }
@@ -87,7 +88,7 @@ final class IcebergRetainedEqualityProjection {
         }
     }
 
-    private static String field(MessageType physical, Binding requested) throws IOException {
+    private static String field(MessageType physical, EqualityFieldMapping requested) throws IOException {
         Type match = null;
         for (Type field : physical.getFields()) {
             if (field.getId() == null || field.getId().intValue() != requested.id()) continue;

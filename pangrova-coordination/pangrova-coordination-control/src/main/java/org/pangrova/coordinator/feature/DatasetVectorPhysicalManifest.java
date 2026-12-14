@@ -162,7 +162,7 @@ final class DatasetVectorPhysicalManifest {
                 PhysicalLocatorPagePlan.MAX_PAGE_ROWS));
     }
 
-    private static ObjectLocation route(CatalogDescriptor descriptor, TrainingDatasetLifecycleStore.Source source) {
+    static ObjectLocation route(CatalogDescriptor descriptor, TrainingDatasetLifecycleStore.Source source) {
         if (ExactSourceReadContract.locatorKind(source.format()) == ExactSourceLocatorKind.MANIFEST_PARTITION) {
             return DatasetNativePartitionPlan.retainedSourceRoute(descriptor, source.location());
         }

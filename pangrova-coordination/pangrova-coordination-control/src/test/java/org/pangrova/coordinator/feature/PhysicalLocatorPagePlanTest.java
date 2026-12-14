@@ -225,6 +225,53 @@ class PhysicalLocatorPagePlanTest {
         assertThat(policy.supports(inventory)).isTrue();
     }
 
+    @Test
+    void independentSingletonEvidenceDoesNotReuseVectorProofOrAuthorizeOss() throws Exception {
+        var inventory = org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory();
+        String artifact = "a".repeat(64);
+        var proof = new DatasetPhysicalServingPolicy.Qualification(artifact, "b".repeat(64),
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(inventory.toByteArray()),
+                Set.of(Set.of(org.pangrova.connector.api.enums.ConnectorFormat.ICEBERG)));
+        var source = new TrainingDatasetStatementService.SourceVersion("lake.raw.events", "ICEBERG", "4");
+        var vectorOnly = DatasetPhysicalServingPolicy.forQualifiedRelease(artifact, proof);
+        assertThat(vectorOnly.approvesSingleton(List.of(source))).isFalse();
+        assertThat(vectorOnly.supportsSingleton(inventory)).isFalse();
+        var singletonOnly = DatasetPhysicalServingPolicy.unavailable().withQualifiedSingleton(artifact, proof);
+        assertThat(singletonOnly.publicPhysicalEnabled()).isTrue();
+        assertThat(singletonOnly.approves(List.of(source, source))).isFalse();
+        assertThat(singletonOnly.approvesSingleton(List.of(source))).isTrue();
+        assertThat(singletonOnly.approvesRetainedSingleton(List.of(retained(source, "s3://lake/events")))).isTrue();
+        assertThat(singletonOnly.approvesRetainedSingleton(List.of(retained(source, "oss://lake/events")))).isFalse();
+        assertThat(singletonOnly.supportsSingleton(inventory)).isTrue();
+        assertThat(singletonOnly.supportsSingleton(inventory.toBuilder()
+                .setImmutableArtifactCacheCapacityBytes(inventory.getImmutableArtifactCacheCapacityBytes() + 1)
+                .build())).isFalse();
+        assertThat(singletonOnly.supports(inventory)).isFalse();
+        assertThatThrownBy(() -> DatasetPhysicalServingPolicy.unavailable().withQualifiedSingleton("c".repeat(64),
+                proof)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void singletonMetadataAdvertisesWithoutSealingAndDoesNotReuseAnotherScope() throws Exception {
+        var original = compile("SELECT id FROM rows");
+        byte[] wire = original.toByteArray();
+        var source = sourceRead(original.getRelations(0).getRoot().getInput()).getNamedTable().getNamesList();
+        String logical = "a".repeat(64);
+        String scope = "b".repeat(64);
+        String sealed = "c".repeat(64);
+        var first = TrainingDatasetStatementService.inspectSingletonPhysicalDescription(
+                wire, source, logical, scope, java.util.Optional::empty).orElseThrow();
+        assertThat(first.planSha256()).isNull();
+        var prior = new org.pangrova.ai.control.feature.DatasetPhysicalManifest.Header(sealed, logical, scope, 1);
+        assertThat(TrainingDatasetStatementService.inspectSingletonPhysicalDescription(wire, source, logical, scope,
+                () -> java.util.Optional.of(prior)).orElseThrow().planSha256()).isEqualTo(sealed);
+        assertThat(TrainingDatasetStatementService.inspectSingletonPhysicalDescription(
+                wire, source, logical, "d".repeat(64), () -> java.util.Optional.of(prior))).isEmpty();
+        assertThat(TrainingDatasetStatementService.inspectSingletonPhysicalDescription(wire,
+                List.of("lake", "raw", "other"), logical, scope,
+                () -> { throw new AssertionError("Invalid source must not consult the stored manifest"); })).isEmpty();
+    }
+
     private static org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source retained(
             TrainingDatasetStatementService.SourceVersion source, String location) {
         return new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source(

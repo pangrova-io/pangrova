@@ -217,8 +217,9 @@ public final class TrainingDatasetStatementService {
                 read, catalogs, retention, lifecycle, lifecycleClock, expectedPlan);
         vectorManifestPlanner = (read, lifecycleClock, expectedPlan) -> DatasetVectorPhysicalManifest.prepare(
                 read, catalogs, retention, lifecycle, lifecycleClock, expectedPlan);
-        vectorManifestDescription = (version, logical, members) -> DatasetVectorPhysicalManifest.describe(
-                version, logical, members, catalogs, lifecycle, clock);
+        vectorManifestDescription = (version, logical, members) -> members.size() == 1
+                ? describeSingletonManifest(version, logical, members.get(0), catalogs, lifecycle, clock)
+                : DatasetVectorPhysicalManifest.describe(version, logical, members, catalogs, lifecycle, clock);
         this.clock = Objects.requireNonNull(clock);
         retentionMaintenance = new TrainingDatasetRetentionMaintenance(lifecycle, jobs, this::releaseSources,
                 this::manifest, new TrainingDatasetArtifactReclaimer(catalogs, secrets, lifecycle, clock)::reclaim,
@@ -1099,21 +1100,77 @@ public final class TrainingDatasetStatementService {
         return new VersionDescription(version, description.sourceVersions(), java.util.Optional.of(proof));
     }
 
-    java.util.Optional<DatasetPhysicalRead> describePhysicalVector(Key key, QuerySession caller,
+    java.util.Optional<DatasetPhysicalRead> describePublicPhysical(Key key, QuerySession caller,
             VersionDescription authorized) {
         var version = authorized.version();
-        if (version.state() != TrainingDatasetState.PUBLISHED || !version.definition().publicSnapshotVector()
+        if (version.state() != TrainingDatasetState.PUBLISHED
+                || version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT
                 || !version.definition().key().equals(key)
                 || !version.definition().retentionUntil().isAfter(clock.instant())) {
             return java.util.Optional.empty();
         }
         var logical = requireOwner(key, caller);
         var members = authorizePublicSources(version, logical, caller);
-        if (!servingPolicy().approvesRetained(members.stream().map(member -> member.hold().source()).toList())) {
-            return java.util.Optional.empty();
-        }
+        var sources = members.stream().map(member -> member.hold().source()).toList();
+        if (!publicPhysicalCohort(version, sources)) return Optional.empty();
         validateRetainedSource(version);
         return vectorManifestDescription.describe(version, logical, members);
+    }
+
+    boolean publicPhysicalCohort(Version version, List<Source> sources) {
+        var definition = version.definition();
+        if (sources.size() == 1) {
+            return definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT
+                    && !definition.privateSingletonQualification() && !definition.publicSnapshotVector()
+                    && definition.source().equals(sources.get(0))
+                    && servingPolicy.approvesRetainedSingleton(sources);
+        }
+        return definition.publicSnapshotVector() && servingPolicy.approvesRetained(sources);
+    }
+
+    // This GET-style capability probe never enumerates objects, seals a manifest, or creates a lease.
+    private static Optional<DatasetPhysicalRead> describeSingletonManifest(Version version,
+            TrainingDatasetVersion logical, SourceHoldStatus member, CatalogRegistry catalogs,
+            TrainingDatasetLifecycleStore lifecycle, Clock clock) {
+        var hold = member.hold();
+        var source = hold.source();
+        var name = TrainingDatasetSourceRetention.name(source);
+        var catalog = catalogs.getCatalog(name.catalog());
+        var descriptor = catalog.getDescriptor();
+        if (catalog.getState() != org.pangrova.metadata.api.enums.CatalogState.ACTIVE
+                || !Sha256Digests.matchesSha256(org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory
+                        .from(descriptor).toByteArray(), hold.catalogSha256())) {
+            return Optional.empty();
+        }
+        try {
+            var route = DatasetVectorPhysicalManifest.route(descriptor, source);
+            var intent = version.intent().orElseThrow();
+            var logicalManifest = version.readManifestSha256().orElseThrow();
+            return inspectSingletonPhysicalDescription(logical.normalizedPlan(),
+                    List.of(name.catalog(), name.schema(), name.table()), logicalManifest, route.revisionScopeSha256(),
+                    () -> lifecycle.physicalManifests().find(version.definition().key(), intent, clock.instant()));
+        } catch (IllegalArgumentException unsupported) {
+            return Optional.empty();
+        }
+    }
+
+    static Optional<DatasetPhysicalRead> inspectSingletonPhysicalDescription(byte[] protectedPlan, List<String> source,
+            String logicalManifest, String scope,
+            java.util.function.Supplier<Optional<org.pangrova.ai.control.feature.DatasetPhysicalManifest.Header>>
+                    existingManifest) {
+        try {
+            new PhysicalLocatorPagePlan(protectedPlan, source);
+        } catch (IllegalArgumentException unsupported) {
+            return Optional.empty();
+        }
+        var header = existingManifest.get();
+        if (header.isPresent() && (!Sha256Digests.equalSha256(header.orElseThrow().logicalManifestSha256(),
+                logicalManifest) || !Sha256Digests.equalSha256(header.orElseThrow().storageScopeSha256(), scope))) {
+            return Optional.empty();
+        }
+        return Optional.of(new DatasetPhysicalRead(DatasetPhysicalRead.CONTRACT_VERSION,
+                header.map(org.pangrova.ai.control.feature.DatasetPhysicalManifest.Header::planSha256).orElse(null),
+                PhysicalLocatorPagePlan.MAX_PAGE_ROWS));
     }
 
     /** Internal process-selected mode; no caller metadata or public route can select qualification. */
