@@ -117,6 +117,10 @@ class NativeOfficialIndexReadCodecTest {
                 new NativeDatasetReadReceiptPort.ReadPlanningLimits(System.currentTimeMillis() + 30_000, 65_536),
                 authority);
         assertThat(request.getManifestOnly().getObjectsCount()).isZero();
+        assertThat(request.getMetadataBudgetBytes()).isEqualTo(65_536);
+        var standard = NativeOfficialIndexReadCodec.plan(snapshot, catalog, declared,
+                NativeDatasetReadReceiptPort.ReadPlanningLimits.standard(), authority);
+        assertThat(standard.getMetadataBudgetBytes()).isEqualTo(8L << 20);
         var plan = LanceOfficialIndexReadPlanResult.newBuilder().setAcceptedSnapshot(request.getAcceptedSnapshot())
                 .setFieldId(7).setFieldName(field).setSpec(declared.getSpec())
                 .setIndexDetailsSha256(ByteString.copyFrom(new byte[32])).setSegmentUuid(ByteString.copyFrom(new byte[16]))

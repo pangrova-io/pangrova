@@ -131,13 +131,25 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     @Test
     void formatBtreePublishesOnlyAfterIndependentWorkerObservation(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
+        var target = new AtomicReference<URI>();
+        var peerTarget = new AtomicReference<URI>();
+        var observe = new java.util.concurrent.atomic.AtomicBoolean();
         try (var objects = MinioContainer.create().withExposedPorts(9000)
                 .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
                 .withCommand("server", "/data");
+             var reader = new ProcessWorkerHttpRelay(target::get);
+             var peer = new ProcessWorkerHttpRelay(peerTarget::get);
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var endpoint = versionedBucket(objects);
             try (var s3 = client(endpoint)) {
                 processes.allowCatalog(CATALOG, "default");
+                processes.reports().mapWorkerHttpPorts(worker -> {
+                    if (!observe.get()) return worker.httpPort();
+                    boolean selected = worker.workerId().equals("local-worker-1");
+                    (selected ? target : peerTarget).set(
+                            URI.create("http://" + worker.httpHost() + ":" + worker.httpPort()));
+                    return (selected ? reader : peer).port();
+                });
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 processes.startSecondWorker();
@@ -154,7 +166,8 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 assertThat(result.output()).contains("by_id", "PUBLISHED");
                 assertThat(acceptedVersion(db)).isEqualTo(before + 1);
                 PublishedLanceSchemaOracle.verifyBtree(db, CATALOG, before + 1, s3, oracle, true);
-                processes.enrollOrdinaryWorkers();
+                observe.set(true);
+                processes.restartWithScalarReader(oracle.resolve("btree-" + (before + 1) + ".log"));
                 assertThat(acceptedVersion(db)).isEqualTo(before + 1);
                 try (var jdbc = processes.openJdbc(); var sql = jdbc.createStatement();
                         var rows = sql.executeQuery("SELECT score FROM " + SOURCE + " WHERE id = 2")) {
@@ -162,6 +175,9 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     assertThat(rows.getLong(1)).isEqualTo(22L);
                     assertThat(rows.next()).isFalse();
                 }
+                assertThat(reader.forwardingFailures()).isEmpty();
+                assertThat(peer.forwardingFailures()).isEmpty();
+                verifySelectedBtree(reader, peer, db, before + 1);
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Lance B-tree diagnostics retained at "
@@ -559,6 +575,52 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         await("unconsumed Native partition endpoint closes and drains").atMost(Duration.ofSeconds(60))
                 .untilAsserted(() -> assertThat(IndependentPaimonDatasetSnapshotE2ETest.readState(
                         processes.metadataDataSource(), ProcessSecurityAuthority.TENANT, readId)).isEqualTo("DRAINED"));
+    }
+
+    private static void verifySelectedBtree(ProcessWorkerHttpRelay reader, ProcessWorkerHttpRelay peer,
+            DataSource db, long version)
+            throws Exception {
+        var selected = new ArrayList<String>();
+        var transfers = new ArrayList<>(reader.transfers());
+        transfers.addAll(peer.transfers());
+        for (var transfer : transfers) {
+            if (!transfer.isTaskSubmission()) continue;
+            var task = transfer.submittedTask().taskRequest();
+            for (var split : task.getSplitsList()) {
+                if (!split.getSourceId().equals(SOURCE)) continue;
+                assertThat(transfer.response().get().statusCode()).isEqualTo(200);
+                var plan = SubstraitPlanCodec.parse(task.getSubstraitPlan().toByteArray());
+                assertThat(org.pangrova.protocol.catalog.NativeScalarIndexReadCodec
+                        .inspectOriginalPredicate(plan, SOURCE)).as("Original predicate %s", plan).isPresent();
+                assertThat(split.getFileDetail().hasLanceScalarIndex()).as("Selected task %s", plan).isTrue();
+                assertThat(reader.transfers()).contains(transfer);
+                var index = split.getFileDetail().getLanceScalarIndex();
+                assertThat(index.getFieldName()).isEqualTo("id");
+                assertThat(index.getEqualsI64()).isEqualTo(2L);
+                assertThat(index.getAcceptedSnapshot().getVersion()).isEqualTo(version);
+                org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.requireOriginalPredicate(plan, SOURCE, index);
+                selected.add(task.getAttempt().getQueryOrJobId());
+            }
+        }
+        assertThat(selected).hasSize(1);
+        await("selected query releases its exact publication after draining").atMost(Duration.ofSeconds(30))
+                .untilAsserted(() -> {
+                    try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                            SELECT h.released_at FROM managed_source_retained_snapshot_pins h
+                            JOIN managed_source_publications p USING(fingerprint)
+                            WHERE h.owner_namespace=? AND h.owner_generation=0 AND h.owner_attempt=p.fingerprint
+                              AND p.published_version=? AND p.catalog_name=? AND p.state='ACCEPTED'
+                            """)) {
+                        query.setString(1, "scalar-read:" + selected.get(0));
+                        query.setLong(2, version);
+                        query.setString(3, CATALOG);
+                        try (var row = query.executeQuery()) {
+                            assertThat(row.next()).isTrue();
+                            assertThat(row.getTimestamp(1)).isNotNull();
+                            assertThat(row.next()).isFalse();
+                        }
+                    }
+                });
     }
 
     /** Read the actual ordinary task admitted over the passive test relay; never invent SDK requirements. */

@@ -377,6 +377,15 @@ public final class NativeDatasetReadPlanCodec {
                 || names.stream().anyMatch(name -> name.isBlank() || name.contains("."))) {
             throw new IllegalArgumentException("Final ReadRel requires an unambiguous physical source");
         }
+        var fields = physicalReadFields(read);
+        if (sources.size() >= MAX_STAGE_SOURCES || sources.putIfAbsent(String.join(".", names),
+                ScanProjection.from(names.get(0), fields)) != null) {
+            throw new IllegalArgumentException("Exact retained read requires distinct bounded scan identities");
+        }
+    }
+
+    static List<String> physicalReadFields(ReadRel read) {
+        var names = read.getNamedTable().getNamesList();
         var fields = SubstraitRelationLayout.topLevelNames(read.getBaseSchema());
         // Only a distinct emit on the ReadRel itself can prune the actual scan. A parent
         // Project or a filter still needs the original inputs. Match the Velox read lowering.
@@ -390,10 +399,7 @@ public final class NativeDatasetReadPlanCodec {
                 fields = ordinals.stream().map(fields::get).toList();
             }
         }
-        if (sources.size() >= MAX_STAGE_SOURCES || sources.putIfAbsent(String.join(".", names),
-                ScanProjection.from(names.get(0), fields)) != null) {
-            throw new IllegalArgumentException("Exact retained read requires distinct bounded scan identities");
-        }
+        return fields;
     }
 
     private static List<String> physicalFields(List<String> fields) {

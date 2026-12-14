@@ -208,12 +208,16 @@ public final class WorkerBootstrap {
 
     /** Explicit independently accepted scalar selected-read role, distinct from build and observe. */
     @org.pangrova.common.api.annotation.Internal
-    public void installQualifiedScalarIndexRead(org.pangrova.protocol.catalog.LanceScalarIndexReadQualification role) {
+    public void installQualifiedScalarIndexRead(String enrolledWorkerId,
+            org.pangrova.protocol.catalog.LanceScalarIndexReadQualification role) {
         lifecycle.beginConfiguration();
         try {
             if (config.transportSecurityConfig().fileCustodyTlsPort() == 0
                     || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
                 throw new IllegalStateException("Scalar index read requires the original registered mTLS catalog");
+            }
+            if (!config.workerId().equals(enrolledWorkerId)) {
+                throw new IllegalArgumentException("Scalar read role belongs to another Worker");
             }
             refs.installScalarReadQualification(role);
         } finally {

@@ -83,7 +83,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
 
     @Override
     public void cleanupQuery(org.pangrova.connector.api.query.ConnectorQueryAuthority authority) {
-        controlPlane.ifPresent(control -> control.cleanupOriginalRetainedMedia(authority));
+        controlPlane.ifPresent(control -> control.cleanupRetainedReads(authority));
     }
 
     boolean ownsReadContext(LanceSnapshotResolver expected) {

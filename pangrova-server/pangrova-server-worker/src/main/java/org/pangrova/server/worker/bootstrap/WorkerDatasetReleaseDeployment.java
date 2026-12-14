@@ -17,10 +17,16 @@ final class WorkerDatasetReleaseDeployment {
     private WorkerDatasetReleaseDeployment() {}
 
     record Roles(Optional<VerifiedRole> lanceSelected, Optional<VerifiedRole> paimonLogical,
-            Optional<VerifiedRole> retainedBlob, Optional<VerifiedDatasetDeployment.ScalarPublication> scalar) {
+            Optional<VerifiedRole> retainedBlob, Optional<VerifiedDatasetDeployment.ScalarPublication> scalar,
+            Optional<VerifiedRole> scalarRead) {
+        Roles {
+            scalarRead.ifPresent(VerifiedDatasetDeployment::scalarReadWorkerId);
+        }
+
         TrustedOfficialIndexWorkerRelease indexRoles(String workerId) {
             return new TrustedOfficialIndexWorkerRelease(Optional.empty(), Optional.empty(), Optional.empty(),
-                    scalar.map(pair -> pair.forWorker(workerId)));
+                    scalar.map(pair -> pair.forWorker(workerId)),
+                    scalarRead.filter(proof -> VerifiedDatasetDeployment.scalarReadWorkerId(proof).equals(workerId)));
         }
     }
 
@@ -29,7 +35,7 @@ final class WorkerDatasetReleaseDeployment {
         var manifest = VerifiedDatasetDeployment.argument(args, VerifiedDatasetDeployment.MANIFEST);
         var coordinator = VerifiedDatasetDeployment.argument(args, COORDINATOR);
         if (trust.isEmpty() && manifest.isEmpty() && coordinator.isEmpty()) {
-            return new Roles(Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+            return new Roles(Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
         }
         if (trust.isEmpty() || manifest.isEmpty() || coordinator.isEmpty()) {
             throw new IllegalArgumentException(
@@ -45,6 +51,7 @@ final class WorkerDatasetReleaseDeployment {
         return new Roles(Optional.ofNullable(roles.get(TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.OSS_RETAINED_BLOB_READ)),
-                VerifiedDatasetDeployment.scalarPublication(roles));
+                VerifiedDatasetDeployment.scalarPublication(roles),
+                Optional.ofNullable(roles.get(TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ)));
     }
 }

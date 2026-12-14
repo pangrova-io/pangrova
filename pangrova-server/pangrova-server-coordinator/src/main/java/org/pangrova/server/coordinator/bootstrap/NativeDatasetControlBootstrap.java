@@ -283,6 +283,31 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         scalarIndexRelease = release;
     }
 
+    /** Resolve the registered process lazily, after the authenticated roster and Worker registry are live. */
+    synchronized void enrollScalarRead(org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole proof,
+            OrdinaryFileDeployment.Roster roster,
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts ports) {
+        if (closed || scalarIndexReadRelease != null) {
+            throw new IllegalStateException("Original scalar index selected-read release cannot be replaced");
+        }
+        var id = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarReadWorkerId(proof);
+        var enrolled = new EnrolledWorker(proof, roster.requirePeer(id));
+        ports.bindPrivateScalarQualification((query, key, source, predicate) -> {
+            var worker = dependencies.workers().get().stream().filter(enrolled::matches).findFirst();
+            if (worker.isEmpty() || !query.tenantId().equals(source.tenant())) return Optional.empty();
+            var role = new TrustedScalarIndexCoordinatorRelease.WorkerRole(worker.orElseThrow(), proof);
+            if (!role.matches(worker.orElseThrow())) return Optional.empty();
+            var owner = query.queryAuthority().orElseThrow();
+            var catalog = catalogAuthority(source.deployment());
+            var target = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget(
+                    id, role.worker().workerExecutionIdentity().toProto(), role.worker().capabilityInventory());
+            return dependencies.scalarReads().acquire(owner, key, source, catalog,
+                    pin -> catalog.pinObservedScalarIndex(key, source, predicate.fieldName(), pin))
+                    .map(held -> new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts
+                            .ScalarQualification(owner, held.publication(), held.pin(), held.fieldId(), target));
+        });
+    }
+
     /** Preserves the original retained read resolver; only its enrolled process can supply the placement. */
     synchronized void installScalarIndexSelectedRead(TrustedScalarIndexCoordinatorRelease.SelectedRead release,
             org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts receiptPorts) {
@@ -292,8 +317,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         if (dependencies.workers().get().stream().noneMatch(release.reader()::matches)) {
             throw new IllegalStateException("Scalar index read requires its currently registered Worker");
         }
-        receiptPorts.bindPrivateScalarQualification((query, snapshot, predicate) ->
-                release.original().resolve(query, snapshot, predicate).filter(proof ->
+        receiptPorts.bindPrivateScalarQualification((query, key, snapshot, predicate) ->
+                release.original().resolve(query, key, snapshot, predicate).filter(proof ->
                         currentScalarIndexReadTargetMatches(release, proof.worker())));
         scalarIndexReadRelease = release;
     }

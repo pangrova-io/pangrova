@@ -70,13 +70,21 @@ class TrustedOfficialIndexWorkerReleaseTest {
     @Test
     void scalarReadProofCannotBeReplacedByPublicationOrRankedProof(@TempDir Path root) throws Exception {
         var selected = signed(root, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ,
-                Set.of(org.pangrova.protocol.catalog.LanceScalarIndexReadQualification.COHORT));
+                Set.of(org.pangrova.protocol.catalog.LanceScalarIndexReadQualification.COHORT + ":reader"));
         var read = new TrustedOfficialIndexWorkerRelease(Optional.empty(), Optional.empty(),
                 Optional.empty(), Optional.empty(), Optional.of(selected));
         assertThat(read.scalarReadQualification()).isPresent();
         assertThat(read.scalarQualification()).isEmpty();
         assertThat(read.qualifications()).isEmpty();
         assertThat(read.proofs()).containsExactly(selected);
+        var deployment = new WorkerDatasetReleaseDeployment.Roles(Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), Optional.of(selected));
+        assertThat(deployment.indexRoles("reader").scalarRead()).contains(selected);
+        assertThat(deployment.indexRoles("observer").proofs()).isEmpty();
+        var unnamed = signed(root, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ,
+                Set.of(org.pangrova.protocol.catalog.LanceScalarIndexReadQualification.COHORT));
+        assertThatThrownBy(() -> new WorkerDatasetReleaseDeployment.Roles(Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), Optional.of(unnamed))).isInstanceOf(IllegalArgumentException.class);
         assertThat(TrustedOfficialIndexWorkerRelease.unavailable().scalarReadQualification()).isEmpty();
         var producer = signed(root, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
                 Set.of("LANCE15:S3:STABLE_ID:BTREE:worker-1"));

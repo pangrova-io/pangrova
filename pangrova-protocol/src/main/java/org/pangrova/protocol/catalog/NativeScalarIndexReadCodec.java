@@ -51,7 +51,8 @@ public final class NativeScalarIndexReadCodec {
         var request = LanceScalarIndexReadPlanRequest.newBuilder()
                 .setAcceptedSnapshot(SourceSnapshotCodec.encode(snapshot, catalog)).setFieldId(fieldId)
                 .addAllPhysicalProjection(projection).setDeadlineEpochMs(limits.deadlineEpochMs())
-                .setMetadataBudgetBytes(limits.metadataBytes())
+                .setMetadataBudgetBytes(Math.min(limits.metadataBytes(),
+                        NativeDatasetReadReceiptPort.MAX_INDEX_METADATA_BYTES))
                 .setManifestOnly(NativeDatasetReadReceiptCodec.encodeSelected(snapshot, original, List.of()))
                 .build();
         requirePlan(request, catalog);
@@ -65,7 +66,7 @@ public final class NativeScalarIndexReadCodec {
         if (!request.getUnknownFields().asMap().isEmpty() || !request.hasAcceptedSnapshot()
                 || !request.hasManifestOnly() || !request.hasFieldId() || request.getFieldId() < 0
                 || request.getDeadlineEpochMs() <= 0 || request.getMetadataBudgetBytes() <= 0
-                || request.getMetadataBudgetBytes() > NativeDatasetReadPlanCodec.MAX_METADATA_BYTES
+                || request.getMetadataBudgetBytes() > NativeDatasetReadReceiptPort.MAX_INDEX_METADATA_BYTES
                 || request.getManifestOnly().getObjectsCount() != 0
                 || request.getManifestOnly().getPhysicalProjectionCount() != 0) {
             throw invalid("Scalar metadata planning requires its original manifest-only selection");
@@ -233,7 +234,7 @@ public final class NativeScalarIndexReadCodec {
     private static List<String> originalFields(io.substrait.proto.ReadRel read, String sourceId) {
         var names = read.getNamedTable().getNamesList();
         if (!read.hasNamedTable() || names.size() != 3 || !String.join(".", names).equals(sourceId)
-                || !read.hasBaseSchema() || read.getCommon().hasEmit() || read.hasProjection()
+                || !read.hasBaseSchema() || read.hasAdvancedExtension() || read.hasProjection()
                 || read.hasFilter() || read.hasBestEffortFilter()) {
             throw invalid("Scalar predicate differs from its original unmodified named physical source");
         }
@@ -243,7 +244,15 @@ public final class NativeScalarIndexReadCodec {
                 || read.getBaseSchema().getStruct().getTypesList().stream().anyMatch(type -> !type.hasI64())) {
             throw invalid("Scalar read differs from its original fixed-width base schema");
         }
-        return fields;
+        if (!read.getCommon().hasEmit()) return fields;
+        // The filter addresses emitted ordinals. Only select if they match the
+        // actual Velox scan projection exactly, including its field order.
+        var ordinals = SubstraitRelationLayout.outputMapping(read.getCommon(), fields.size());
+        var projected = NativeDatasetReadPlanCodec.physicalReadFields(read);
+        if (ordinals.isEmpty() || !ordinals.stream().map(fields::get).toList().equals(projected)) {
+            throw invalid("Scalar filter differs from the lowered physical scan projection");
+        }
+        return projected;
     }
 
     private static Expression.ScalarFunction requireEquality(Plan plan, Expression condition) {

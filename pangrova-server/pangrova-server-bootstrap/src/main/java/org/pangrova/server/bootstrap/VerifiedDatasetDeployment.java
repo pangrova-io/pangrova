@@ -20,7 +20,8 @@ public final class VerifiedDatasetDeployment {
             TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED, TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ,
             TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ, TrustedReleaseRole.OSS_RETAINED_BLOB_READ,
             TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
-            TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE);
+            TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE,
+            TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ);
 
     private VerifiedDatasetDeployment() {}
 
@@ -67,6 +68,19 @@ public final class VerifiedDatasetDeployment {
                 || acceptance.cohorts().size() != 1 || !cohort.startsWith(prefix)
                 || cohort.length() == prefix.length()) {
             throw new IllegalArgumentException("Expected an independent exact S3 B-tree Worker cohort");
+        }
+        return cohort.substring(prefix.length());
+    }
+
+    /** Read grants are independent of both publication roles and name exactly one registered process. */
+    public static String scalarReadWorkerId(VerifiedRole proof) {
+        var acceptance = proof.acceptance();
+        String prefix = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY:";
+        String cohort = acceptance.cohorts().iterator().next();
+        if (acceptance.role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ
+                || acceptance.cohorts().size() != 1 || !cohort.startsWith(prefix)
+                || cohort.length() == prefix.length()) {
+            throw new IllegalArgumentException("Expected an independent exact S3 B-tree selected-read role");
         }
         return cohort.substring(prefix.length());
     }

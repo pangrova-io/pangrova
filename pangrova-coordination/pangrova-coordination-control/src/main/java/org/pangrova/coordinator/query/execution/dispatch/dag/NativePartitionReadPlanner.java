@@ -118,7 +118,9 @@ final class NativePartitionReadPlanner {
         var equality = NativeScalarIndexReadCodec.inspectOriginalPredicate(original, source.first().getSourceId());
         if (equality.isEmpty()) return Optional.empty();
         var accepted = SourceSnapshotCodec.decode(source.snapshot(), source.first().getCatalog());
-        var qualification = ports.scalarQualification(session, accepted, equality.orElseThrow());
+        var key = new SourceTableKey(session.tenantId(),
+                new SchemaTableName(source.name().get(1), source.name().get(2)));
+        var qualification = ports.scalarQualification(session, key, accepted, equality.orElseThrow());
         if (qualification.isEmpty()) return Optional.empty();
         var proof = qualification.orElseThrow();
         // Use the existing tenant placement policy, not the qualifier's self-selected endpoint.
@@ -132,8 +134,7 @@ final class NativePartitionReadPlanner {
         var connectorSession = SessionContextConverter.toConnectorSession(
                 session, source.name().get(0), source.name().get(1));
         var request = new NativeDatasetReadReceiptPort.ScalarReadRequest(
-                new SourceTableKey(session.tenantId(), new SchemaTableName(source.name().get(1), source.name().get(2))),
-                proof.originalPin(), accepted, splits.stream().map(QuerySplit::data).toList(), original,
+                key, proof.originalPin(), accepted, splits.stream().map(QuerySplit::data).toList(), original,
                 proof.fieldId(), equality.orElseThrow(), NativeDatasetReadReceiptPort.ReadPlanningLimits.standard(),
                 proof.worker());
         // A failure after the actual qualified call cannot be hidden by issuing a second ordinary read.

@@ -55,6 +55,11 @@ installs only the role matching its own `worker.id`. Both require the Native
 catalog runtime and enrolled mTLS receipt port. Keep the pair out of the
 manifest on unrelated Workers.
 
+For indexed equality reads, the [separate reader grant](coordinator.md#signed-dataset-deployment)
+must name this `worker.id`. The Worker verifies the artifact and inventory at
+startup and requires the authenticated catalog runtime. Build and observation
+roles alone leave this read path disabled.
+
 ## Qualified compaction stage
 
 Separately qualified Lance planning, rewrite, and finalization Workers present their

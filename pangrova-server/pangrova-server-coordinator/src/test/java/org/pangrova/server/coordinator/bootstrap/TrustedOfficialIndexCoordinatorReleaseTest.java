@@ -88,8 +88,8 @@ class TrustedOfficialIndexCoordinatorReleaseTest {
         var reader = TestWorkerInfoBuilder.active("scalar-read", "worker-c", 8082, 9092);
         var source = new TrustedScalarIndexCoordinatorRelease.WorkerRole(reader,
                 signed(root, reader, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ,
-                        Set.of("LANCE15:S3:STABLE_ID:BTREE:EQUALITY")));
-        var role = new TrustedScalarIndexCoordinatorRelease.SelectedRead(source, (query, snapshot, predicate) ->
+                        Set.of("LANCE15:S3:STABLE_ID:BTREE:EQUALITY:" + reader.workerId())));
+        var role = new TrustedScalarIndexCoordinatorRelease.SelectedRead(source, (query, key, snapshot, predicate) ->
                 Optional.empty());
         var target = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget(
                 reader.workerId(), reader.workerExecutionIdentity().toProto(), reader.capabilityInventory());
@@ -100,7 +100,7 @@ class TrustedOfficialIndexCoordinatorReleaseTest {
                 signed(root, reader, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
                         Set.of("LANCE15:S3:STABLE_ID:BTREE")));
         assertThatThrownBy(() -> new TrustedScalarIndexCoordinatorRelease.SelectedRead(producer,
-                (query, snapshot, predicate) -> Optional.empty())).isInstanceOf(IllegalArgumentException.class);
+                (query, key, snapshot, predicate) -> Optional.empty())).isInstanceOf(IllegalArgumentException.class);
     }
 
     private static TrustedReleaseEvidence.VerifiedRole signed(Path root, WorkerInfo worker,

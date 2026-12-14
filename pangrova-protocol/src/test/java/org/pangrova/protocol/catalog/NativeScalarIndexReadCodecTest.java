@@ -74,6 +74,13 @@ class NativeScalarIndexReadCodecTest {
                 new NativeDatasetReadReceiptPort.ReadPlanningLimits(System.currentTimeMillis() + 30_000, 65_536),
                 authority);
         assertThat(request.getManifestOnly().getObjectsCount()).isZero();
+        assertThat(request.getMetadataBudgetBytes()).isEqualTo(65_536);
+        var standard = NativeScalarIndexReadCodec.plan(snapshot, catalog, 7, List.of("key", "payload"),
+                NativeDatasetReadReceiptPort.ReadPlanningLimits.standard(), authority);
+        assertThat(standard.getMetadataBudgetBytes()).isEqualTo(8L << 20);
+        var excessive = standard.toBuilder().setMetadataBudgetBytes((8L << 20) + 1).build();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                NativeScalarIndexReadCodec.requirePlan(excessive, catalog)).isInstanceOf(IllegalArgumentException.class);
         var plan = LanceScalarIndexReadPlanResult.newBuilder().setAcceptedSnapshot(request.getAcceptedSnapshot())
                 .setFieldId(7).setFieldName("key").setSegmentUuid(ByteString.copyFrom(new byte[16]))
                 .setPhysicalRows(514).addAllPhysicalProjection(request.getPhysicalProjectionList()).setSdkJoined(true)
@@ -96,6 +103,22 @@ class NativeScalarIndexReadCodecTest {
         var zero = NativeScalarIndexReadCodec.bind(request, plan, 0, authority);
         assertThat(NativeScalarIndexReadCodec.split("lake.data.table", zero, query(0))
                 .getDataObjectId()).isNotEqualTo(split.getDataObjectId());
+    }
+
+    @org.junit.jupiter.api.Test
+    void emittedPredicateUsesTheActualPhysicalFieldAndRejectsAmbiguousMappings() {
+        var plan = query(2).toBuilder();
+        var read = plan.getRelationsBuilder(0).getRootBuilder().getInputBuilder().getFilterBuilder()
+                .getInputBuilder().getReadBuilder();
+        var emit = read.getCommonBuilder().getEmitBuilder().addOutputMapping(1);
+        var selected = NativeScalarIndexReadCodec.inspectOriginalPredicate(plan.build(), "lake.data.table")
+                .orElseThrow();
+        assertThat(selected.fieldName()).isEqualTo("payload");
+        assertThat(selected.projection()).containsExactly("payload");
+        for (var mapping : List.of(List.<Integer>of(), List.of(0, 0), List.of(1, 0), List.of(2))) {
+            emit.clearOutputMapping().addAllOutputMapping(mapping);
+            assertThat(NativeScalarIndexReadCodec.inspectOriginalPredicate(plan.build(), "lake.data.table")).isEmpty();
+        }
     }
 
     private static Plan query(long value) {

@@ -428,6 +428,21 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 System.getProperty("pangrova.e2e.dataset.test-source"),
                 role -> "LANCE15:S3:STABLE_ID:BTREE:" + workerId(role == build ? 1 : 2),
                 Map.of(build, sourceManifest, observer, sourceManifest), inventory.toByteArray());
+        restartIndexWorkers(args);
+    }
+
+    /** Test-only independent selected-read proof for the actual externally observed version. */
+    void restartWithScalarReader(Path report) throws Exception {
+        String reader = workerId(1);
+        var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(reader).request().capabilityInventory());
+        var args = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts,
+                System.getProperty("pangrova.e2e.dataset.test-source"),
+                "LANCE15:S3:STABLE_ID:BTREE:EQUALITY:" + reader,
+                Map.of(TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ, report), inventory.toByteArray());
+        restartIndexWorkers(args);
+    }
+
+    private void restartIndexWorkers(List<String> args) throws Exception {
         stopWorkers();
         var workerArgs = new ArrayList<>(args);
         workerArgs.add("--dataset-coordinator-artifact");

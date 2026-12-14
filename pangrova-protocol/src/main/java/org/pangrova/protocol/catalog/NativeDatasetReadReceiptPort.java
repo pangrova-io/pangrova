@@ -32,6 +32,8 @@ import java.util.Optional;
 public interface NativeDatasetReadReceiptPort {
     long MAX_PARTITION_ROWS = 1_048_576;
     long MAX_INITIAL_INDEX_ROWS = 4096;
+    /** Both Native index control handlers admit at most 8 MiB, below the general partition limit. */
+    long MAX_INDEX_METADATA_BYTES = 8L * 1024 * 1024;
     long PARTITION_ID_LIMIT = Integer.toUnsignedLong(-1);
 
     /** A format-derived exact root-relative requirement; -1 means no recorded size. */

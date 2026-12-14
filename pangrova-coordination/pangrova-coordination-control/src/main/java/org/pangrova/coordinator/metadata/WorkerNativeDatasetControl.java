@@ -206,8 +206,14 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             return originalMediaHolds.begin(owner, key, deployment, identity, authority);
         }
 
-        void cleanupOriginalMedia(org.pangrova.connector.api.query.ConnectorQueryAuthority owner,
+        private final ScalarReadHolds scalarReads = new ScalarReadHolds();
+
+        /** Keep the publication pinned through dispatch and task drain, including repeated planning. */
+        public ScalarReadHolds scalarReads() { return scalarReads; }
+
+        void cleanupRetainedReads(org.pangrova.connector.api.query.ConnectorQueryAuthority owner,
                 org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment) {
+            scalarReads.cleanup(owner, deployment);
             originalMediaHolds.cleanup(owner, deployment);
         }
     }
@@ -1586,8 +1592,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     @Override
-    public void cleanupOriginalRetainedMedia(org.pangrova.connector.api.query.ConnectorQueryAuthority authority) {
-        dependencies.cleanupOriginalMedia(authority, new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
+    public void cleanupRetainedReads(org.pangrova.connector.api.query.ConnectorQueryAuthority authority) {
+        dependencies.cleanupRetainedReads(authority, new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
                 catalog.name(), catalog.incarnationId(), catalog.revision()));
     }
 

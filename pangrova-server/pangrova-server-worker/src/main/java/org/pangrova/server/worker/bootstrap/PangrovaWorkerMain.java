@@ -217,7 +217,9 @@ public final class PangrovaWorkerMain {
         scalarQualification.ifPresent(role -> bootstrap.installQualifiedScalarIndex(
                 org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarWorkerId(
                         officialIndex.scalar().orElseThrow()), role));
-        scalarReadQualification.ifPresent(bootstrap::installQualifiedScalarIndexRead);
+        scalarReadQualification.ifPresent(role -> bootstrap.installQualifiedScalarIndexRead(
+                org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarReadWorkerId(
+                        officialIndex.scalarRead().orElseThrow()), role));
     }
 
     /** Optional same-release catalog installations that never activate from defaults. */

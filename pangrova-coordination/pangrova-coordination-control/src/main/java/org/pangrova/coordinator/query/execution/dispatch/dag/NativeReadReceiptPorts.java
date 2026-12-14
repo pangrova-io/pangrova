@@ -8,6 +8,7 @@ import java.util.function.Function;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
@@ -57,11 +58,11 @@ public final class NativeReadReceiptPorts {
 
     @FunctionalInterface
     public interface ScalarQualificationResolver {
-        Optional<ScalarQualification> resolve(QuerySession query, AcceptedSourceSnapshot snapshot,
+        Optional<ScalarQualification> resolve(QuerySession query, SourceTableKey key, AcceptedSourceSnapshot snapshot,
                 OriginalEquality predicate);
     }
 
-    /** Explicit independently qualified host only. Normal application bootstrap never installs this resolver. */
+    /** Only a separately qualified host can bind a retained scalar reader. */
     public synchronized void bindPrivateScalarQualification(ScalarQualificationResolver authority) {
         if (scalarQualification != null) throw new IllegalStateException("Scalar qualification already installed");
         scalarQualification = Objects.requireNonNull(authority);
@@ -69,11 +70,11 @@ public final class NativeReadReceiptPorts {
 
     boolean hasScalarQualification() { return scalarQualification != null; }
 
-    Optional<ScalarQualification> scalarQualification(QuerySession query, AcceptedSourceSnapshot snapshot,
-            OriginalEquality equality) {
+    Optional<ScalarQualification> scalarQualification(QuerySession query, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot, OriginalEquality equality) {
         var current = scalarQualification;
         if (current == null || query.queryAuthority().isEmpty()) return Optional.empty();
-        var result = current.resolve(query, snapshot, equality);
+        var result = current.resolve(query, key, snapshot, equality);
         return result.filter(proof -> proof.owner() == query.queryAuthority().orElseThrow()
                 && !proof.owner().isClosed() && proof.publication().equals(SourceRetentionIdentity.from(snapshot)));
     }

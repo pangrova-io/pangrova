@@ -136,7 +136,13 @@ Enable the authenticated query service, durable catalog and private receipt
 channel described above. Enroll two distinct processes in the peer roster.
 A partial pair or reused ID is rejected. The operation checks both live
 registrations and their Native inventories before issuing the build.
-Publication and selected reads are separately authorized.
+Publication and selected reads are separately authorized. To allow exact
+BIGINT equality reads, sign `OFFICIAL_SCALAR_INDEX_SELECTED_READ` with
+`LANCE15:S3:STABLE_ID:BTREE:EQUALITY:<reader worker.id>` and enroll the
+named reader in the same authenticated peer roster. A reader can be deployed
+without either publication role. Selection requires the original observed
+publication, matching field, live Worker incarnation and signed inventory.
+The Coordinator pins that exact publication until the query drains.
 
 ## Qualified Paimon compaction
 

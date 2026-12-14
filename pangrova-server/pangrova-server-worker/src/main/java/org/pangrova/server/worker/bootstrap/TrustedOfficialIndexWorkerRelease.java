@@ -11,7 +11,6 @@ import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.stream.Stream;
 
 /** Independent signed exact profiles for the original S3 official index Worker roles. */
@@ -67,10 +66,7 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
     Optional<LanceScalarIndexReadQualification> scalarReadQualification() {
         return scalarRead.map(proof -> {
             var acceptance = proof.acceptance();
-            if (acceptance.role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ
-                    || !acceptance.cohorts().equals(Set.of(LanceScalarIndexReadQualification.COHORT))) {
-                throw new IllegalArgumentException("Expected the independent exact S3 B-tree selected-read role");
-            }
+            org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarReadWorkerId(proof);
             return new LanceScalarIndexReadQualification(acceptance.acceptanceSha256(),
                     proof.observedArtifacts().inventorySha256());
         });

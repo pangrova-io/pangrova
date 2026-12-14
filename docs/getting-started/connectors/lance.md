@@ -334,6 +334,14 @@ This index belongs to the published format snapshot. The generic file-pruning
 index registry does not track it. Publication alone gives no assurance that
 a query used the index.
 
+With the [separate reader grant](../../configuration/coordinator.md#signed-dataset-deployment)
+an ordinary single-source query such as
+`SELECT score FROM lake.default.records WHERE id = 2` can use the B-tree
+when the original read contains a direct BIGINT equality, a BIGINT projection
+and all partitions of the indexed publication. The predicate remains in the
+execution plan. Other predicates and later publications do not inherit the
+index grant. A failure during selected metadata planning fails the query.
+
 To verify both generations independently, run the packaged
 `IndependentLancePartitionDatasetE2ETest` with
 `-Dpangrova.e2e.lance.python=/path/to/python` pointing to the

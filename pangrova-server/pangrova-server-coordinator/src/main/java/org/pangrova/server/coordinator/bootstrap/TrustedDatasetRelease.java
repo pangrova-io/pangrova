@@ -27,7 +27,8 @@ public record TrustedDatasetRelease(
         Optional<TrustedReleaseEvidence.VerifiedRole> selectedOssPartition,
         Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalRead,
         Optional<TrustedReleaseEvidence.VerifiedRole> retainedOssBlob,
-        Optional<org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ScalarPublication> scalarPublication) {
+        Optional<org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ScalarPublication> scalarPublication,
+        Optional<org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole> scalarRead) {
     public TrustedDatasetRelease {
         Objects.requireNonNull(physicalVector);
         Objects.requireNonNull(terminalExport);
@@ -36,6 +37,7 @@ public record TrustedDatasetRelease(
         Objects.requireNonNull(selectedOssPartition);
         Objects.requireNonNull(paimonOssLogicalRead);
         Objects.requireNonNull(scalarPublication);
+        scalarRead.ifPresent(org.pangrova.server.bootstrap.VerifiedDatasetDeployment::scalarReadWorkerId);
         retainedOssBlob.ifPresent(org.pangrova.server.bootstrap.VerifiedDatasetDeployment::retainedBlobWorkerId);
     }
 
@@ -46,7 +48,7 @@ public record TrustedDatasetRelease(
             Optional<TrustedReleaseEvidence.VerifiedRole> publicMaterialized,
             Optional<TrustedReleaseEvidence.VerifiedRole> selectedOssPartition) {
         this(physicalVector, terminalExport, computeExport, publicMaterialized, selectedOssPartition,
-                Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     /** Existing Dataset release roles do not imply qualification of OSS selected partitions. */
@@ -80,6 +82,7 @@ public record TrustedDatasetRelease(
     Optional<TrustedReleaseEvidence.VerifiedRole> retainedBlobPolicy(
             Stream<TrustedReleaseEvidence.VerifiedRole> otherRoles) {
         otherRoles.forEach(other -> {
+            scalarRead.ifPresent(proof -> requireSameCoordinatorRelease(proof, other));
             retainedOssBlob.ifPresent(proof -> requireSameCoordinatorRelease(proof, other));
             scalarPublication.ifPresent(pair -> requireSameCoordinatorRelease(pair.producer(), other));
         });

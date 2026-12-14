@@ -1,0 +1,60 @@
+package org.pangrova.coordinator.metadata;
+
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
+
+/** One retained scalar source per ordinary whole-root query. A closed owner releases only after its tasks exit. */
+@org.pangrova.common.concurrency.ThreadSafe
+public final class ScalarReadHolds {
+    private final ConcurrentHashMap<String, Held> reads = new ConcurrentHashMap<>();
+
+    private record Held(ConnectorQueryAuthority owner, SourceCatalogDeployment deployment, SourceTableKey key,
+            SourceRetentionIdentity publication, SnapshotPinOwner pin, ManagedSourceCatalog catalog,
+            java.util.concurrent.atomic.AtomicBoolean pinned) {}
+
+    /** Immutable selection tied to the original field and publication. */
+    public record Selection(SourceRetentionIdentity publication, SnapshotPinOwner pin, int fieldId) {}
+
+    /** Overlapping stage attempts use the same deterministic pin for the same durable owner. */
+    public Optional<Selection> acquire(ConnectorQueryAuthority owner, SourceTableKey key,
+            AcceptedSourceSnapshot source, ManagedSourceCatalog catalog,
+            Function<SnapshotPinOwner, Optional<Integer>> pinObserved) {
+        try (var permit = owner.enterOperation()) {
+            var identity = SourceRetentionIdentity.from(source);
+            var pin = new SnapshotPinOwner("scalar-read:" + owner.queryId(), 0, identity.membershipId());
+            var candidate = new Held(owner, source.deployment(), key, identity, pin, catalog,
+                    new java.util.concurrent.atomic.AtomicBoolean());
+            var existing = reads.putIfAbsent(owner.queryId(), candidate);
+            if (existing != null && (existing.owner() != owner || !existing.deployment().equals(source.deployment())
+                    || !existing.key().equals(key) || !existing.publication().equals(identity))) {
+                throw new IllegalStateException("Scalar read differs from its original retained owner");
+            }
+            return pinObserved.apply(pin).map(id -> {
+                (existing == null ? candidate : existing).pinned().set(true);
+                return new Selection(identity, pin, id);
+            });
+        }
+    }
+
+    void cleanup(ConnectorQueryAuthority owner, SourceCatalogDeployment deployment) {
+        var held = reads.get(owner.queryId());
+        if (held == null || !held.deployment().equals(deployment)) return;
+        if (held.owner() != owner || !owner.isClosed()) {
+            throw new IllegalStateException("Scalar cleanup requires the original closed owner");
+        }
+        owner.requireDrained();
+        if (held.pinned().get()) {
+            held.catalog().unpinRetainedSnapshot(held.key(), held.publication(), held.pin());
+        }
+        reads.remove(owner.queryId(), held);
+    }
+}

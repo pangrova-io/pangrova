@@ -213,7 +213,9 @@ public final class NativeOfficialIndexReadCodec {
         var result = LanceOfficialIndexReadPlanRequest.newBuilder()
                 .setAcceptedSnapshot(SourceSnapshotCodec.encode(snapshot, catalog)).setFieldId(intent.getFieldId())
                 .addAllPhysicalProjection(intent.getPhysicalProjectionList()).setSpec(intent.getSpec())
-                .setDeadlineEpochMs(limits.deadlineEpochMs()).setMetadataBudgetBytes(limits.metadataBytes())
+                .setDeadlineEpochMs(limits.deadlineEpochMs())
+                .setMetadataBudgetBytes(Math.min(limits.metadataBytes(),
+                        NativeDatasetReadReceiptPort.MAX_INDEX_METADATA_BYTES))
                 .setManifestOnly(NativeDatasetReadReceiptCodec.encodeSelected(snapshot, selected, List.of())).build();
         requirePlan(result, catalog);
         limits.requireCurrent();
@@ -226,7 +228,7 @@ public final class NativeOfficialIndexReadCodec {
         if (!request.getUnknownFields().asMap().isEmpty() || !request.hasAcceptedSnapshot()
                 || !request.hasManifestOnly() || !request.hasFieldId() || request.getFieldId() < 0
                 || !request.hasSpec() || request.getDeadlineEpochMs() <= 0 || request.getMetadataBudgetBytes() <= 0
-                || request.getMetadataBudgetBytes() > NativeDatasetReadPlanCodec.MAX_METADATA_BYTES
+                || request.getMetadataBudgetBytes() > NativeDatasetReadReceiptPort.MAX_INDEX_METADATA_BYTES
                 || request.getManifestOnly().getObjectsCount() != 0
                 || request.getManifestOnly().getPhysicalProjectionCount() != 0) {
             throw invalid("Official metadata planning requires its original manifest-only exact selection");

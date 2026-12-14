@@ -48,7 +48,7 @@ public final class ScalarReadPlannerAcceptanceProbe {
         var bound = new BoundExecutionPlan(plan.toByteArray(), List.of());
         // The exact same original scan cannot select a scalar without the independently installed host.
         assertThat(planner.tryScalar(session, bound, original, placement)).isEmpty();
-        ports.bindPrivateScalarQualification((query, selected, equality) -> {
+        ports.bindPrivateScalarQualification((query, key, selected, equality) -> {
             assertThat(query.queryAuthority().orElseThrow()).isSameAs(session.queryAuthority().orElseThrow());
             assertThat(SourceRetentionIdentity.from(selected)).isEqualTo(SourceRetentionIdentity.from(snapshot));
             return Optional.of(new NativeReadReceiptPorts.ScalarQualification(
