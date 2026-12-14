@@ -685,35 +685,6 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
         return PaimonIndexAccessors.getFileStatistics(catalog, schemaName, tableName, dataFilePaths);
     }
 
-    /**
-     * Notifies the registered commit listener after a successful Paimon snapshot commit.
-     * Never fails the commit due to listener errors.
-     */
-    protected void notifyCommitListener(
-            String tenantId,
-            String schemaName,
-            String tableName,
-            java.util.List<String> addedFiles,
-            java.util.List<String> removedFiles,
-            String snapshotId,
-            org.pangrova.connector.api.enums.CommitEventType eventType) {
-        commitNotifier.notify(
-                tenantId, schemaName, tableName,
-                addedFiles, removedFiles, snapshotId, eventType);
-    }
-
-    /** Backward-compatible overload defaulting to APPEND. */
-    protected void notifyCommitListener(
-            String tenantId,
-            String schemaName,
-            String tableName,
-            java.util.List<String> addedFiles,
-            java.util.List<String> removedFiles,
-            String snapshotId) {
-        commitNotifier.notify(
-                tenantId, schemaName, tableName, addedFiles, removedFiles, snapshotId);
-    }
-
     // --- Branch/Tag SPI overrides ---
 
     @Override

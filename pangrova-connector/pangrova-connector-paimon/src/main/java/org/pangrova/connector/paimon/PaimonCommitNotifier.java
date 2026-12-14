@@ -25,20 +25,6 @@ final class PaimonCommitNotifier {
         this.listener = commitListener;
     }
 
-    /** Notifies the registered listener about a commit, defaulting to APPEND. */
-    void notify(String tenantId, String schemaName, String tableName, List<String> addedFiles,
-                List<String> removedFiles, String snapshotId) {
-        notify(tenantId, schemaName, tableName, addedFiles, removedFiles, snapshotId,
-                CommitEventType.APPEND);
-    }
-
-    /** Notifies the registered listener about a commit with an explicit event type. */
-    void notify(String tenantId, String schemaName, String tableName, List<String> addedFiles,
-                List<String> removedFiles, String snapshotId, CommitEventType eventType) {
-        notify(tenantId, schemaName, tableName, addedFiles, removedFiles,
-                snapshotId, eventType, null);
-    }
-
     void notify(String tenantId, String schemaName, String tableName, List<String> addedFiles,
                 List<String> removedFiles, String snapshotId, CommitEventType eventType,
                 String commitFingerprint) {
