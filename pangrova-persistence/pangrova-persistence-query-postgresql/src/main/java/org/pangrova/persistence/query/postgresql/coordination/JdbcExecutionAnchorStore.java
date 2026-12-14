@@ -89,8 +89,9 @@ public final class JdbcExecutionAnchorStore implements ExecutionAnchorStore {
                 WHERE p.reader_kind = 'QUERY' AND p.reader_id = t.query_id
             ), index_read_pins AS (
                 UPDATE managed_source_retained_snapshot_pins p SET released_at=CURRENT_TIMESTAMP FROM target t
-                WHERE p.owner_namespace='index-read:' || t.query_id AND p.owner_generation=0
-                  AND p.owner_attempt=p.fingerprint AND p.released_at IS NULL
+                -- A fenced predecessor may still hold the original scalar-only namespace.
+                WHERE p.owner_namespace IN ('index-read:' || t.query_id, 'scalar-read:' || t.query_id)
+                  AND p.owner_generation=0 AND p.owner_attempt=p.fingerprint AND p.released_at IS NULL
             ), tasks AS (
                 DELETE FROM task_state_journal j USING target t WHERE j.query_id = t.query_id
             ), writes AS (

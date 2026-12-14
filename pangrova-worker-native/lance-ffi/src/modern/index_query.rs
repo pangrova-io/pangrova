@@ -335,6 +335,14 @@ enum IndexCohort {
     Search(OfficialSearchKind),
 }
 
+struct ExactIndexContributor {
+    uuid: uuid::Uuid,
+    address_domain: bool,
+    fragments: roaring::RoaringBitmap,
+    rows: u64,
+    paths: Vec<Path>,
+}
+
 /// Digest of the SDK's actual typed index details. The external contract
 /// carries only this stable frame, never SDK-owned protobuf types.
 pub(crate) fn official_index_details_sha256(index: &IndexMetadata) -> Result<[u8; 32]> {
@@ -516,7 +524,7 @@ pub(crate) struct ExactIndexPlan {
     pub(crate) field_name: String,
     pub(crate) index_details_sha256: Option<[u8; 32]>,
     segment_address_domain: bool,
-    segment_fragment_coverage: roaring::RoaringBitmap,
+    contributors: Vec<ExactIndexContributor>,
     stable: bool,
     fragments: Vec<(u32, u64)>,
     index_paths: Vec<Path>,
@@ -551,7 +559,7 @@ struct AcceptedIndexQuery {
     rows: u64,
     stable: bool,
     segment_address_domain: bool,
-    segment_fragment_coverage: roaring::RoaringBitmap,
+    contributors: Vec<ExactIndexContributor>,
 }
 
 impl AcceptedIndexQuery {
@@ -562,6 +570,205 @@ impl AcceptedIndexQuery {
             }
         }
         Err(invalid("Selected scalar query did not consume its exact index bytes"))
+    }
+}
+
+/// A typed roster is selected by one original field and logical index name.
+struct ManifestIndexContributors<'a> {
+    field_id: i32,
+    limit: usize,
+    selected: BTreeMap<uuid::Uuid, (usize, &'a IndexMetadata)>,
+}
+
+impl<'a> ManifestIndexContributors<'a> {
+    fn new(field_id: i32, limit: usize) -> Result<Self> {
+        if limit == 0 || limit > MAX_QUERY_FRAGMENTS {
+            return Err(invalid("Selected index contributor limit exceeds the original scope"));
+        }
+        Ok(Self { field_id, limit, selected: BTreeMap::new() })
+    }
+
+    fn observe(&mut self, ordinal: usize, segment: &'a IndexMetadata) -> Result<()> {
+        if !segment.fields.contains(&self.field_id) {
+            return Ok(());
+        }
+        if segment.fields.as_slice() != [self.field_id] || !segment.covering_fields.is_empty()
+            || self.selected.len() >= self.limit
+            || self.selected.first_key_value().is_some_and(|(_, (_, first))| first.name != segment.name)
+        {
+            return Err(invalid("Selected field does not have one unambiguous logical index within its contributor limit"));
+        }
+        if self.selected.contains_key(&segment.uuid) {
+            return Err(invalid("Selected logical index repeats its physical contributor"));
+        }
+        self.selected.insert(segment.uuid, (ordinal, segment));
+        Ok(())
+    }
+
+    fn logical_name(&self) -> Result<&'a str> {
+        self.selected.first_key_value().map(|(_, (_, first))| first.name.as_str())
+            .ok_or_else(|| invalid("Selected field has no exact logical index"))
+    }
+
+    fn require_unaliased(&self, ordinal: usize, segment: &IndexMetadata, logical_name: &str) -> Result<()> {
+        if let Some((picked, _)) = self.selected.get(&segment.uuid) {
+            if *picked != ordinal {
+                return Err(invalid("Selected logical index has an aliased physical contributor"));
+            }
+        } else if segment.name == logical_name {
+            return Err(invalid("Selected logical index has an unrelated field contributor"));
+        }
+        Ok(())
+    }
+
+    fn into_canonical_order(self) -> Vec<&'a IndexMetadata> {
+        self.selected.into_values().map(|(_, segment)| segment).collect()
+    }
+}
+
+#[cfg(test)]
+mod contributor_roster_tests {
+    use super::*;
+
+    fn metadata(id: u128, field: i32, name: &str) -> IndexMetadata {
+        IndexMetadata {
+            uuid: uuid::Uuid::from_u128(id), fields: vec![field], covering_fields: Vec::new(),
+            name: name.to_owned(), dataset_version: 1, fragment_bitmap: None, index_details: None,
+            index_version: 0, created_at: None, base_id: None, files: None, clustering_id: None,
+            metadata: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn retains_same_logical_contributors_in_uuid_order() {
+        let first = metadata(3, 7, "key_index");
+        let second = metadata(1, 7, "key_index");
+        let other = metadata(2, 9, "other_index");
+        let mut chosen = ManifestIndexContributors::new(7, 2).unwrap();
+        chosen.observe(0, &first).unwrap();
+        chosen.observe(1, &other).unwrap();
+        chosen.observe(2, &second).unwrap();
+        let name = chosen.logical_name().unwrap();
+        for (ordinal, segment) in [&first, &other, &second].into_iter().enumerate() {
+            chosen.require_unaliased(ordinal, segment, name).unwrap();
+        }
+        assert_eq!(chosen.into_canonical_order(), vec![&second, &first]);
+    }
+
+    #[test]
+    fn leaves_unrelated_field_and_independent_index_outside_the_roster() {
+        let selected = metadata(1, 7, "key_index");
+        let other = metadata(2, 7, "alternate_index");
+        let same_name = metadata(3, 8, "key_index");
+        let same_uuid = metadata(1, 8, "other_index");
+        let mut roster = ManifestIndexContributors::new(7, 2).unwrap();
+        roster.observe(0, &selected).unwrap();
+        assert!(roster.observe(1, &other).is_err());
+        assert!(roster.observe(1, &selected).is_err());
+        let name = roster.logical_name().unwrap();
+        assert!(roster.require_unaliased(1, &same_name, name).is_err());
+        assert!(roster.require_unaliased(1, &same_uuid, name).is_err());
+    }
+
+    #[test]
+    fn existing_single_contributor_contract_stays_closed_to_multiple() {
+        let first = metadata(3, 7, "key_index");
+        let second = metadata(1, 7, "key_index");
+        let mut roster = ManifestIndexContributors::new(7, 1).unwrap();
+        roster.observe(0, &first).unwrap();
+        assert!(roster.observe(1, &second).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "qualification"))]
+pub(super) mod exact_multi_scalar_sdk_tests {
+    use super::*;
+    use arrow_array::RecordBatchIterator;
+    use lance::{dataset::WriteParams, index::DatasetIndexExt};
+    use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+    use lance_table::io::commit::write_manifest_file_to_path;
+    use object_store::{local::LocalFileSystem, ObjectStore};
+
+    struct OwnedFixture(std::path::PathBuf);
+
+    impl Drop for OwnedFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(crate) fn exact_scalar_plan_and_sdk_consume_both_original_contributors() {
+        let directory = OwnedFixture(std::env::temp_dir().join(format!("pangrova-scalar-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir(&directory.0).unwrap();
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("key", DataType::Int64, false),
+                Field::new("payload", DataType::Int64, false),
+            ]));
+            let first = RecordBatch::try_new(schema.clone(), vec![
+                Arc::new(Int64Array::from(vec![7, 1])), Arc::new(Int64Array::from(vec![10, 11])),
+            ]).unwrap();
+            let second = RecordBatch::try_new(schema.clone(), vec![
+                Arc::new(Int64Array::from(vec![7, 2])), Arc::new(Int64Array::from(vec![20, 21])),
+            ]).unwrap();
+            let reader = RecordBatchIterator::new([Ok(first), Ok(second)], schema.clone());
+            let mut dataset = Dataset::write(reader, directory.0.to_str().unwrap(), Some(WriteParams {
+                max_rows_per_file: 2, max_rows_per_group: 2, enable_stable_row_ids: true, ..Default::default()
+            })).await.unwrap();
+            let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+            let fragments = dataset.get_fragments();
+            assert_eq!(fragments.len(), 2);
+            let mut segments = Vec::new();
+            for fragment in &fragments {
+                segments.push(dataset.create_index_builder(&["key"], IndexType::BTree, &params)
+                    .name("key_index".into()).fragments(vec![fragment.id() as u32])
+                    .execute_uncommitted().await.unwrap());
+            }
+            dataset.commit_existing_index_segments("key_index", "key", segments).await.unwrap();
+            let segments = dataset.load_indices_by_name("key_index").await.unwrap();
+            assert_eq!(segments.len(), 2);
+            let field_id = segments[0].fields[0];
+            let root = Path::from_absolute_path(&directory.0).unwrap();
+            let membership = "a".repeat(64);
+            let mut manifest = dataset.manifest().clone();
+            manifest.tag = Some(membership.clone());
+            let relative = format!("_pangrova/prepared/{membership}.manifest");
+            let absolute = directory.0.join(&relative);
+            std::fs::create_dir_all(absolute.parent().unwrap()).unwrap();
+            let manifest_path = Path::from_absolute_path(&absolute).unwrap();
+            write_manifest_file_to_path(&LanceStore::local(), &mut manifest,
+                Some(segments.clone()), &manifest_path, None).await.unwrap();
+            let digest: [u8; 32] = Sha256::digest(std::fs::read(&absolute).unwrap()).into();
+            let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+            let observed = crate::control_metadata::observe(store.as_ref(), &manifest_path, None).await.unwrap();
+            let exact = ExactObject::new(store.clone(), observed, METADATA_BUDGET as usize).unwrap();
+            let mut session = SnapshotReadSession::open(SnapshotReadInput {
+                membership: ReadMembership::CatalogV1 { id: membership,
+                    schema_sha256: legacy_digest(&Schema::from(&manifest.schema)).unwrap() },
+                version: manifest.version, manifest_sha256: digest, manifest: exact, dataset_root: root,
+                bases: HashMap::new(), objects: HashMap::new(),
+            }, MAX_QUERY_ROWS, METADATA_BUDGET, MAX_DECODED_BYTES).await.unwrap();
+            assert!(session.plan_indexed_i64(digest, field_id).await.is_err());
+            let plan = session.plan_index_contributors(digest, field_id, IndexCohort::ScalarI64, 2).await.unwrap();
+            assert_eq!(plan.rows, 4);
+            assert_eq!(plan.contributors.iter().map(|item| item.rows).collect::<Vec<_>>(), vec![2, 2]);
+            let mut objects = HashMap::new();
+            for required in &plan.objects {
+                let observed = crate::control_metadata::observe(store.as_ref(), &required.path, None).await.unwrap();
+                let exact = ExactObject::new(store.clone(), observed, METADATA_BUDGET as usize).unwrap();
+                assert!(objects.insert((required.base, required.path.clone()), exact).is_none());
+            }
+            // Test-only local fixture owners. The live FFI installs only the already qualified singleton.
+            Arc::get_mut(&mut session).unwrap().objects.receipts = objects;
+            let active = session.open_planned_index(plan).await.unwrap();
+            let result = session.collect_indexed_i64_addresses(digest, active, 7).await.unwrap();
+            let page = result.read_page(digest, 0, 8, &["key", "payload"]).await.unwrap();
+            let keys = page.batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            let payloads = page.batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!(keys.values().as_ref(), &[7, 7]);
+            assert_eq!(payloads.values().as_ref(), &[10, 20]);
+            assert_eq!(page.total_matches, 2);
+        });
     }
 }
 
@@ -576,59 +783,45 @@ impl SnapshotReadSession {
         }
     }
 
-    /// Select the single complete segment for this requested field, not
-    /// the first segment in the dataset. Other independent field indexes
-    /// remain ordinary declarations and are never granted read receipts.
-    /// Keep both passes bounded by the original immutable metadata pages.
-    async fn select_single_field_segment(
+    /// Pick one exact logical index under the current release's contributor
+    /// limit. Validate sibling names and UUIDs against the whole bounded
+    /// inventory before returning any requirements to the catalog.
+    async fn select_field_contributors(
         &self,
         manifest_sha256: [u8; 32],
         field_id: i32,
-    ) -> Result<(usize, &IndexMetadata)> {
-        let mut selected = None;
+        limit: usize,
+    ) -> Result<Vec<&IndexMetadata>> {
+        let mut chosen = ManifestIndexContributors::new(field_id, limit)?;
         let mut offset = 0;
         loop {
             let page = self.index_inventory_page(
                 manifest_sha256, offset, MAX_INDEX_PAGE_SEGMENTS,
             ).await?;
             for (relative, segment) in page.segments.iter().enumerate() {
-                // System remapping/visibility indices are an unqualified
-                // dependency of this first bounded stable scalar cohort.
+                // Remapping/visibility indices still lack the same exact original contract.
                 if self.manifest.uses_stable_row_ids() && lance_index::is_system_index(segment) {
                     return Err(invalid("Stable scalar query has unqualified system index dependencies"));
                 }
-                if !segment.fields.contains(&field_id) {
-                    continue;
-                }
-                if segment.fields.as_slice() != [field_id] || !segment.covering_fields.is_empty() || selected.is_some() {
-                    return Err(invalid("Selected scalar field does not have one unambiguous segment"));
-                }
-                selected = Some((offset + relative, segment));
+                chosen.observe(offset + relative, segment)?;
             }
             let Some(next) = page.next_offset else { break; };
             offset = next;
         }
-        let (ordinal, segment) = selected
-            .ok_or_else(|| invalid("Selected scalar field has no complete index segment"))?;
 
-        // The key field can be independent of the other dataset indexes,
-        // but the requested logical index itself must still have exactly
-        // one contributor. Do not query a subset of similarly named
-        // or physically aliased segments.
+        let logical_name = chosen.logical_name()?;
         offset = 0;
         loop {
             let page = self.index_inventory_page(
                 manifest_sha256, offset, MAX_INDEX_PAGE_SEGMENTS,
             ).await?;
-            if page.segments.iter().enumerate().any(|(relative, other)|
-                offset + relative != ordinal && (other.name == segment.name || other.uuid == segment.uuid))
-            {
-                return Err(invalid("Selected scalar logical index has more than one segment contributor"));
+            for (relative, segment) in page.segments.iter().enumerate() {
+                chosen.require_unaliased(offset + relative, segment, logical_name)?;
             }
             let Some(next) = page.next_offset else { break; };
             offset = next;
         }
-        Ok((ordinal, segment))
+        Ok(chosen.into_canonical_order())
     }
 
     pub(crate) fn require_scalar_projection(&self, columns: &[&str]) -> Result<()> {
@@ -681,6 +874,15 @@ impl SnapshotReadSession {
     async fn plan_exact_index(
         &self, manifest_sha256: [u8; 32], field_id: i32, cohort: IndexCohort,
     ) -> Result<ExactIndexPlan> {
+        self.plan_index_contributors(manifest_sha256, field_id, cohort, 1).await
+    }
+
+    async fn plan_index_contributors(
+        &self, manifest_sha256: [u8; 32], field_id: i32, cohort: IndexCohort, limit: usize,
+    ) -> Result<ExactIndexPlan> {
+        if limit != 1 && !matches!(cohort, IndexCohort::ScalarI64) {
+            return Err(invalid("Only exact scalar queries can plan multiple index contributors"));
+        }
         if !self.manifest.base_paths.is_empty()
             || self.manifest.branch.is_some()
             || self.manifest.has_managed_blobs()
@@ -699,10 +901,11 @@ impl SnapshotReadSession {
         {
             return Err(invalid("Stable scalar query requires an ordinary unremapped snapshot"));
         }
-        let (_, segment) = self.select_single_field_segment(manifest_sha256, field_id).await?;
-        if segment.base_id.is_some()
-            || segment.dataset_version > self.manifest.version
-            || (stable && segment.index_details.is_none())
+        let segments = self.select_field_contributors(manifest_sha256, field_id, limit).await?;
+        let segment = segments.first().copied().ok_or_else(|| invalid("Missing original index contributor"))?;
+        if segments.iter().any(|item| item.base_id.is_some()
+            || item.dataset_version > self.manifest.version
+            || (stable && item.index_details.is_none()))
         {
             return Err(invalid("Selected index differs from the accepted scalar field"));
         }
@@ -758,23 +961,42 @@ impl SnapshotReadSession {
         {
             return Err(invalid("Stable scalar identity exceeds its original decoded reservation"));
         }
-        let coverage = segment.fragment_bitmap.as_ref()
-            .ok_or_else(|| invalid("Selected scalar segment has unknown coverage"))?;
-        let facts = exact_index_coverage(&fragments, [(segment.uuid, coverage)])?;
+        let declared_coverage = segments.iter().map(|item| {
+            item.fragment_bitmap.as_ref().map(|coverage| (item.uuid, coverage))
+                .ok_or_else(|| invalid("Selected index contributor has unknown coverage"))
+        }).collect::<Result<Vec<_>>>()?;
+        let facts = exact_index_coverage(&fragments, declared_coverage.iter().copied())?;
         if facts.covered_rows != rows || !facts.uncovered_fragments.is_empty() {
-            return Err(invalid("Selected scalar segment does not cover the whole snapshot"));
+            return Err(invalid("Selected index contributors do not cover the whole snapshot"));
         }
 
-        let declared_files = segment.files.as_ref().filter(|files|
-            !files.is_empty() && files.len() <= MAX_INDEX_FILE_PAGE)
-            .ok_or_else(|| invalid("Selected scalar index file declarations are unavailable or unbounded"))?;
-        let mut index_paths = Vec::with_capacity(declared_files.len());
-        for file in declared_files {
-            let path = self.objects.index_file_path(&self.manifest, segment, file)?;
-            if file.size_bytes == 0 || requirements.insert(path.clone(), Some(file.size_bytes)).is_some() {
-                return Err(invalid("Selected scalar scope repeats an invalid index object"));
+        let fragment_rows = fragments.iter().copied().collect::<BTreeMap<_, _>>();
+        let mut contributors = Vec::with_capacity(segments.len());
+        let mut index_paths = Vec::new();
+        for (item, (_, coverage)) in segments.into_iter().zip(declared_coverage) {
+            // Coverage already proves these IDs belong to the same immutable snapshot.
+            let contributor_rows = coverage.iter().try_fold(0u64, |total, fragment| {
+                fragment_rows.get(&fragment).and_then(|rows| total.checked_add(*rows))
+                    .ok_or_else(|| invalid("Selected contributor lacks its original physical row count"))
+            })?;
+            let declared_files = item.files.as_ref().filter(|files|
+                !files.is_empty() && files.len() <= MAX_INDEX_FILE_PAGE)
+                .ok_or_else(|| invalid("Selected index contributor file declarations are unavailable or unbounded"))?;
+            let mut paths = Vec::with_capacity(declared_files.len());
+            for file in declared_files {
+                let path = self.objects.index_file_path(&self.manifest, item, file)?;
+                if file.size_bytes == 0 || requirements.len() >= MAX_PARTITION_REQUIREMENTS
+                    || requirements.insert(path.clone(), Some(file.size_bytes)).is_some()
+                {
+                    return Err(invalid("Selected index contributor repeats or exceeds its original object scope"));
+                }
+                index_paths.push(path.clone());
+                paths.push(path);
             }
-            index_paths.push(path);
+            contributors.push(ExactIndexContributor {
+                uuid: item.uuid, address_domain: item.results_are_row_addrs(), fragments: coverage.clone(),
+                rows: contributor_rows, paths,
+            });
         }
         // The old exact query's bound includes its manifest owner. Keep the
         // same aggregate receipt limit and bound the serialized path metadata.
@@ -797,7 +1019,7 @@ impl SnapshotReadSession {
                 IndexCohort::ScalarI64 => None,
                 IndexCohort::Search(_) => Some(official_index_details_sha256(&segment)?),
             },
-            segment_address_domain: segment.results_are_row_addrs(), segment_fragment_coverage: coverage.clone(),
+            segment_address_domain: segment.results_are_row_addrs(), contributors,
             stable, fragments, rows, objects, index_paths,
         })
     }
@@ -916,7 +1138,7 @@ impl SnapshotReadSession {
             segment_uuid: plan.segment_uuid,
             fragments: plan.fragments,
             rows: plan.rows, stable: plan.stable, segment_address_domain: plan.segment_address_domain,
-            segment_fragment_coverage: plan.segment_fragment_coverage,
+            contributors: plan.contributors,
         })
     }
 
@@ -1347,32 +1569,40 @@ impl SnapshotReadSession {
 
     async fn collect_indexed_i64_addresses(&self, manifest_sha256: [u8; 32],
         scope: AcceptedIndexQuery, value: i64) -> Result<IndexedRowAddresses> {
-        let index = scope.dataset.open_scalar_index(
-            &scope.field_name, &scope.segment_uuid, &NoOpMetricsCollector,
-        ).await?;
-        if scope.stable && (!matches!(index.index_type(), IndexType::BTree | IndexType::Bitmap)
-            || index.results_are_row_addresses() != scope.segment_address_domain)
-        {
-            return Err(invalid("Stable scalar index lacks its qualified official row identity domain"));
-        }
         let query = SargableQuery::Equals(ScalarValue::Int64(Some(value)));
-        let SearchResult::Exact(selection) = index.search(&query, &NoOpMetricsCollector).await?
-        else {
-            return Err(invalid("Selected scalar query did not return an exact result"));
-        };
-        scope.require_index_consumption()?;
-        let matches = selection.len()
-            .filter(|count| *count <= scope.rows)
-            .ok_or_else(|| invalid("Selected scalar result lacks a bounded exact cardinality"))?;
+        let mut verified = Vec::with_capacity(scope.contributors.len());
+        for contributor in &scope.contributors {
+            let index = scope.dataset.open_scalar_index(
+                &scope.field_name, &contributor.uuid, &NoOpMetricsCollector,
+            ).await?;
+            if scope.stable && (!matches!(index.index_type(), IndexType::BTree | IndexType::Bitmap)
+                || index.results_are_row_addresses() != contributor.address_domain)
+            {
+                return Err(invalid("Stable scalar contributor lacks its qualified official row identity domain"));
+            }
+            let SearchResult::Exact(selection) = index.search(&query, &NoOpMetricsCollector).await?
+            else {
+                return Err(invalid("Selected scalar contributor did not return an exact result"));
+            };
+            let mut consumed = false;
+            for path in &contributor.paths {
+                consumed |= scope.owner.read_selected_bytes(path)?;
+            }
+            if !consumed {
+                return Err(invalid("Selected scalar contributor did not consume its exact index bytes"));
+            }
+            let matches = selection.len().filter(|count| *count <= contributor.rows)
+                .ok_or_else(|| invalid("Selected scalar result lacks a bounded contributor cardinality"))?;
+            verified.push((contributor, matches, selection));
+        }
         let (population, row_ids) = self.original_index_population(&scope).await?;
-        let (addresses, selected_ids) = collect_exact_scalar_matches(population, row_ids, &[
-            ScalarSegmentSelection {
-                fragments: &scope.segment_fragment_coverage,
-                address_domain: scope.segment_address_domain,
-                matches,
-                selected: |id| selection.selected(id),
-            },
-        ])?;
+        let selections = verified.iter().map(|(contributor, matches, selection)| ScalarSegmentSelection {
+            fragments: &contributor.fragments,
+            address_domain: contributor.address_domain,
+            matches: *matches,
+            selected: |id| selection.selected(id),
+        }).collect::<Vec<_>>();
+        let (addresses, selected_ids) = collect_exact_scalar_matches(population, row_ids, &selections)?;
         let decoded_budget = if scope.stable {
             self.decoded_budget - scope.rows as usize * STABLE_IDENTITY_ROW_BYTES
         } else { self.decoded_budget };
