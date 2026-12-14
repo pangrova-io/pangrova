@@ -567,6 +567,18 @@ IcebergConfig parseIceberg(const proto::IcebergSplitDetail& detail, const SplitC
     parsed.record_count = file.record_count();
     parsed.data_sequence_number = file.data_sequence_number();
     parsed.dv_file_path = file.deletion_vector_location();
+    if (!file.equality_field_ids().empty()) {
+      if (parsed.delete_type != "equality" || file.equality_field_ids_size() != file.equality_fields_size()) {
+        throw std::invalid_argument("Iceberg equality field IDs differ from the declared key arity");
+      }
+      std::unordered_set<int32_t> ids;
+      for (auto id : file.equality_field_ids()) {
+        if (id <= 0 || !ids.insert(id).second) {
+          throw std::invalid_argument("Invalid or duplicate Iceberg equality field ID");
+        }
+        parsed.equality_field_ids.push_back(id);
+      }
+    }
     config.delete_files.push_back(std::move(parsed));
   }
   return config;

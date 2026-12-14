@@ -944,6 +944,33 @@ TEST(ParseTaskConfigTest, RejectsInvalidParquetByteIntervals) {
   EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
 }
 
+TEST(ParseTaskConfigTest, ParsesCompleteOrderedIcebergEqualityFieldIds) {
+  auto request = validRequest();
+  auto* split = addFileSplit(request);
+  auto* iceberg = split->mutable_file_detail()->mutable_iceberg();
+  iceberg->set_read_mode(proto::ICEBERG_READ_MODE_SNAPSHOT);
+  iceberg->set_snapshot_id(12345);
+  iceberg->set_data_file_size_bytes(8192);
+  auto* deletion = iceberg->add_delete_files();
+  deletion->set_opaque_location("/delete/equality.parquet");
+  deletion->set_delete_type(proto::DELETE_FILE_TYPE_EQUALITY);
+  deletion->add_equality_fields("second");
+  deletion->add_equality_fields("id");
+  deletion->add_equality_field_ids(11);
+  deletion->add_equality_field_ids(7);
+  const auto config = parseTaskConfig(serializeRaw(request));
+  ASSERT_EQ(config.splits.size(), 1U);
+  ASSERT_TRUE(config.splits.front().iceberg);
+  const auto& files = config.splits.front().iceberg->delete_files;
+  ASSERT_EQ(files.size(), 1U);
+  EXPECT_EQ(files.front().equality_field_ids, (std::vector<int32_t>{11, 7}));
+  deletion->set_equality_field_ids(1, 11);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
+  deletion->clear_equality_field_ids();
+  deletion->add_equality_field_ids(11);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
+}
+
 TEST(ParseTaskConfigTest, RejectsRangeLargerThanSnapshotDataObject) {
   auto request = validRequest();
   auto* split = addFileSplit(request);

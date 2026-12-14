@@ -89,7 +89,7 @@ class IcebergSplitProtoSerializationTest {
                         new IcebergDeleteFile(
                                 "/delete/pos.parquet", "POSITION", List.of(), 200, 3),
                         new IcebergDeleteFile(
-                                "/delete/eq.parquet", "EQUALITY", List.of("id"), 50, 2),
+                                "/delete/eq.parquet", "EQUALITY", List.of("second", "id"), 50, 2, "", List.of(11, 7)),
                         new IcebergDeleteFile(
                                 "/delete/dv.puffin", "DELETION_VECTOR", List.of(), 0, 4,
                                 "/dv/bitmap.bin")))
@@ -102,8 +102,23 @@ class IcebergSplitProtoSerializationTest {
                         DeleteFileType.DELETE_FILE_TYPE_POSITION,
                         DeleteFileType.DELETE_FILE_TYPE_EQUALITY,
                         DeleteFileType.DELETE_FILE_TYPE_DELETION_VECTOR);
-        assertThat(deletes.get(1).getEqualityFieldsList()).containsExactly("id");
+        assertThat(deletes.get(1).getEqualityFieldsList()).containsExactly("second", "id");
+        assertThat(deletes.get(1).getEqualityFieldIdsList()).containsExactly(11, 7);
+        assertThat(deletes.get(0).getEqualityFieldIdsList()).isEmpty();
+        assertThat(deletes.get(2).getEqualityFieldIdsList()).isEmpty();
         assertThat(deletes.get(2).getDeletionVectorLocation()).isEqualTo("/dv/bitmap.bin");
+    }
+
+    @Test
+    void equalityKeyIdentityCannotBePartialOrAttachedToPositionDeletes() {
+        assertThatThrownBy(() -> new IcebergDeleteFile("/delete/eq.parquet", "EQUALITY",
+                List.of("id", "second"), 50, 2, "", List.of(7)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("arity");
+        assertThatThrownBy(() -> new IcebergDeleteFile("/delete/eq.parquet", "EQUALITY",
+                List.of("id", "second"), 50, 2, "", List.of(7, 7)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("duplicate");
+        assertThatThrownBy(() -> new IcebergDeleteFile("/delete/pos.parquet", "POSITION",
+                List.of("id"), 50, 2, "", List.of(7))).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

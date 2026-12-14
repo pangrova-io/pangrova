@@ -140,6 +140,9 @@ message DeleteFileDetail {
   int64 data_sequence_number = 5;
   int64 file_size = 6;
   string deletion_vector_location = 7;
+  // Ordered original SDK equality-key IDs. Names are existing projection hints,
+  // not proof of a matching historical physical column.
+  repeated int32 equality_field_ids = 8;
 }
 
 enum IcebergReadMode {

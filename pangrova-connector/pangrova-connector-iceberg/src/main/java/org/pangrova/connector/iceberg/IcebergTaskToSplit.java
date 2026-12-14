@@ -169,19 +169,19 @@ final class IcebergTaskToSplit {
         List<IcebergDeleteFile> result = new ArrayList<>();
         for (DeleteFile deleteFile : task.deletes()) {
             String deleteType = resolveDeleteType(deleteFile);
-            List<String> equalityFields = deleteFile.content() == FileContent.EQUALITY_DELETES
-                    ? IcebergEqualityKeyFields.stableNames(IcebergEqualityKeyFields.bind(
-                            deleteFile.equalityFieldIds(), task.spec().schema(), selectedSchema))
+            List<IcebergEqualityKeyFields.Binding> keys = deleteFile.content() == FileContent.EQUALITY_DELETES
+                    ? IcebergEqualityKeyFields.bind(deleteFile.equalityFieldIds(), task.spec().schema(), selectedSchema)
                     : List.of();
             String dvFilePath = "DELETION_VECTOR".equals(deleteType)
                     ? deleteFile.path().toString() : "";
             result.add(new IcebergDeleteFile(
                     deleteFile.path().toString(),
                     deleteType,
-                    equalityFields,
+                    IcebergEqualityKeyFields.stableNames(keys),
                     deleteFile.recordCount(),
                     deleteFile.dataSequenceNumber(),
-                    dvFilePath));
+                    dvFilePath,
+                    keys.stream().map(IcebergEqualityKeyFields.Binding::id).toList()));
         }
         return result;
     }

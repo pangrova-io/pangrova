@@ -59,6 +59,7 @@ struct DeleteFileConfig {
   // Deletion vector file path for Iceberg v3 / Paimon MOW DV support.
   // Only populated when delete_type == "deletion_vector".
   std::string dv_file_path;
+  std::vector<int32_t> equality_field_ids;
 
   bool operator==(const DeleteFileConfig&) const = default;
 };

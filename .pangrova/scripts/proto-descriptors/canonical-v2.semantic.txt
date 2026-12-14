@@ -2278,6 +2278,7 @@ file {
     field { name: "data_sequence_number" number: 5 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "dataSequenceNumber" }
     field { name: "file_size" number: 6 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "fileSize" }
     field { name: "deletion_vector_location" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "deletionVectorLocation" }
+    field { name: "equality_field_ids" number: 8 label: LABEL_REPEATED type: TYPE_INT32 json_name: "equalityFieldIds" }
   }
   message_type {
     name: "IcebergSplitDetail"
