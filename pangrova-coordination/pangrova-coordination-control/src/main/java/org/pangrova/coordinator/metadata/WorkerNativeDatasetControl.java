@@ -1797,7 +1797,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     .findFirst().orElseThrow(NativeDatasetWorkerUnavailableException::new);
             return Optional.of(planPrivateScalarRead(session, original.key(), original.pin(), snapshot,
                     new ScalarReadPlan(sourceId, original.fieldId(), original.equality().projection(),
-                            original.equality().value(), original.originalPlan(), original.limits()), current));
+                            original.equality().value(), original.originalPlan(), original.limits(), target.profile()),
+                    current));
         }
     }
 
@@ -1892,9 +1893,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     /** Exact private selection; the original physical predicate remains in the actual query. */
     record ScalarReadPlan(String sourceId, int fieldId, List<String> projection, long equality,
-            io.substrait.proto.Plan originalQuery, ReadPlanningLimits limits) {
+            io.substrait.proto.Plan originalQuery, ReadPlanningLimits limits,
+            NativeScalarIndexReadCodec.ReadProfile profile) {
         ScalarReadPlan {
             projection = List.copyOf(projection);
+            Objects.requireNonNull(profile);
         }
     }
 
@@ -1921,7 +1924,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var bounded = new ReadPlanningLimits(boundedDeadline, original.limits().metadataBytes());
             var authority = readReceiptAuthority.orElseThrow();
             var plan = org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.plan(
-                    snapshot, catalogBinding(), original.fieldId(), original.projection(), bounded, authority);
+                    snapshot, catalogBinding(), original.fieldId(), original.projection(), bounded, authority,
+                    original.profile());
             var request = org.pangrova.protocol.v2.LanceScalarIndexReadControlRequest.newBuilder()
                     .setCatalog(catalogBinding()).setSecurity(context.security()).setExecutionId(query.queryId())
                     .setExecutionOwner(context.owner()).setControlEpoch(context.epoch()).setPlan(plan)
@@ -1934,9 +1938,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             bounded.requireCurrent();
             requireOwner(context.fencer(), context.anchor(), query.queryId());
             var selected = org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.bind(
-                    plan, planned, original.equality(), authority);
+                    plan, planned, original.equality(), authority, original.profile());
             var split = org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.split(
-                    original.sourceId(), selected, original.originalQuery());
+                    original.sourceId(), selected, original.originalQuery(), original.profile());
             requireOwner(context.fencer(), context.anchor(), query.queryId());
             bounded.requireCurrent();
             return split;

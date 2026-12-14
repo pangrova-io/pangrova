@@ -109,6 +109,30 @@ class NativeScalarIndexReadCodecTest {
         assertThat(split.getDataObjectId()).startsWith("table:3:scalar:");
         assertThat(split.getFileDetail().getLanceScalarIndex()).isEqualTo(selection);
         assertThat(split.getFileDetail().hasScanPartition()).isFalse();
+
+        var profile = NativeScalarIndexReadCodec.ReadProfile.EXACT_TWO;
+        var multiRequest = NativeScalarIndexReadCodec.plan(snapshot, catalog, 7, List.of("key", "payload"),
+                NativeDatasetReadReceiptPort.ReadPlanningLimits.standard(), authority, profile);
+        assertThat(multiRequest.getMaxIndexContributors()).isEqualTo(2);
+        var first = ByteString.copyFromUtf8("contributor-0001");
+        var second = ByteString.copyFromUtf8("contributor-0002");
+        var joined = plan.toBuilder().clearSegmentUuid().addContributorUuids(first).addContributorUuids(second).build();
+        var multi = NativeScalarIndexReadCodec.bind(multiRequest, joined, -42, authority, profile);
+        var multiSplit = NativeScalarIndexReadCodec.split("lake.data.table", multi, query, profile);
+        assertThat(multiSplit.getFileDetail().getLanceScalarIndex().getContributorUuidsList())
+                .containsExactly(first, second);
+        assertThat(multiSplit.getDataObjectId()).isNotEqualTo(split.getDataObjectId());
+        assertThat(NativeScalarIndexReadCodec.requireSelection(multi, catalog, profile).objects())
+                .containsExactly(index, data);
+        for (var mismatch : List.of(plan,
+                joined.toBuilder().setSegmentUuid(first).build(),
+                joined.toBuilder().setContributorUuids(1, first).build(),
+                joined.toBuilder().setContributorUuids(0, second).setContributorUuids(1, first).build())) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    NativeScalarIndexReadCodec.bind(multiRequest, mismatch, -42, authority, profile))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+
         // Zero and negative typed signed values may be selected legitimately.
         var zero = NativeScalarIndexReadCodec.bind(request, plan, 0, authority);
         assertThat(NativeScalarIndexReadCodec.split("lake.data.table", zero, query(0))

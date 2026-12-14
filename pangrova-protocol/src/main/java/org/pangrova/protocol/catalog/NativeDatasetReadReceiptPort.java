@@ -276,12 +276,18 @@ public interface NativeDatasetReadReceiptPort {
         CapabilityInventory inventory();
     }
 
-    record ScalarReadTarget(String workerId, WorkerExecutionIdentity identity, CapabilityInventory inventory)
-            implements QualifiedIndexReadTarget {
+    record ScalarReadTarget(String workerId, WorkerExecutionIdentity identity, CapabilityInventory inventory,
+            NativeScalarIndexReadCodec.ReadProfile profile) implements QualifiedIndexReadTarget {
+        /** Bind the original, independently qualified single-segment reader. */
+        public ScalarReadTarget(String workerId, WorkerExecutionIdentity identity, CapabilityInventory inventory) {
+            this(workerId, identity, inventory, NativeScalarIndexReadCodec.ReadProfile.SINGLE);
+        }
+
         public ScalarReadTarget {
             if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Missing scalar Worker");
             Objects.requireNonNull(identity);
             Objects.requireNonNull(inventory);
+            Objects.requireNonNull(profile);
             if (identity.getAdmissionDomainId().isBlank() || identity.getIncarnationId().isBlank()
                     || !org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current()
                             .equals(inventory.getProtocol())) {
