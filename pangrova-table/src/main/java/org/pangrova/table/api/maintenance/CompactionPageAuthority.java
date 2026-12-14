@@ -58,8 +58,28 @@ public interface CompactionPageAuthority {
         /** Appends or observes an identical original metadata page, without issuing it. */
         void append(CompactionPlanPage page);
 
+        /** Persists a bounded contiguous window without creating physical attempts. */
+        default void appendWindow(List<CompactionPlanPage> pages) {
+            var original = List.copyOf(pages);
+            requirePreparationWindow(original);
+            original.forEach(this::append);
+        }
+
         /** Reads one exact page only from the sealed original plan. */
         CompactionPlanPage page(CompactionPlanPage.Cursor cursor);
+    }
+
+    /** Validate the bounded window before any append transaction may extend the original plan. */
+    static void requirePreparationWindow(List<CompactionPlanPage> pages) {
+        if (pages.isEmpty() || pages.size() > windowPageLimit(pages.get(0).cursor(), Math.min(16, pages.size()))) {
+            throw new IllegalArgumentException("Invalid compaction preparation window size");
+        }
+        for (int index = 1; index < pages.size(); index++) {
+            var previous = pages.get(index - 1);
+            if (!previous.next().equals(Optional.of(pages.get(index).cursor()))) {
+                throw new IllegalArgumentException("Compaction preparation window must continue its original cursor");
+            }
+        }
     }
 
     /**

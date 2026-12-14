@@ -12,7 +12,7 @@ import java.util.function.LongSupplier;
 
 /**
  * One run-owned resumable, metadata-only planning traversal. The coordinator
- * retains only its provider cursor and current page; the provider continues to
+ * retains only its provider cursor and a bounded page window; the provider continues to
  * enforce its own bounded metadata inventory. Every produced page is recorded
  * under the existing durable authority. A restart opens the original provider
  * cursor at zero and observes identical pages before extending that prefix.
@@ -110,24 +110,32 @@ public final class CompactionPlanPreparation implements AutoCloseable {
     }
 
     private void consumeQuantum(int pageLimit, long started, long quantum, Runnable requireAuthority) {
-        for (int i = 0; i < pageLimit; i++) {
-            if (i > 0 && monotonicNanos.getAsLong() - started >= quantum) break;
+        int limit = CompactionPageAuthority.windowPageLimit(expected, Math.min(16, pageLimit));
+        var pages = new java.util.ArrayList<CompactionPlanPage>(limit);
+        var cursor = expected;
+        for (int index = 0; index < limit; index++) {
+            if (index > 0 && monotonicNanos.getAsLong() - started >= quantum) break;
             requireAuthority.run();
             var page = source.next(requireAuthority);
-            if (!expected.equals(page.cursor())) {
+            if (!cursor.equals(page.cursor())) {
                 throw new IllegalStateException("Provider preparation differs from the original cursor chain");
             }
-            preparation.append(page);
+            pages.add(page);
             requireAuthority.run();
-            if (page.next().isEmpty()) {
-                if (!preparation.sealed()) {
-                    throw new IllegalStateException("Original compaction metadata preparation is incomplete");
-                }
-                close();
-                complete = true;
-                break;
+            if (page.next().isEmpty()) break;
+            cursor = page.next().orElseThrow();
+        }
+        preparation.appendWindow(pages);
+        requireAuthority.run();
+        var next = pages.get(pages.size() - 1).next();
+        if (next.isEmpty()) {
+            if (!preparation.sealed()) {
+                throw new IllegalStateException("Original compaction metadata preparation is incomplete");
             }
-            expected = page.next().orElseThrow();
+            close();
+            complete = true;
+        } else {
+            expected = next.orElseThrow();
         }
     }
 

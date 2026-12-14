@@ -43,6 +43,7 @@ class CompactionPlanPreparationTest {
             // next visit starts with a fresh elapsed and page-count budget.
             assertThat(preparation.prepareVisit(FIRST, 3, Duration.ofNanos(7), () -> {})).isTrue();
             assertThat(fixture.persisted.values()).containsExactlyElementsOf(PAGES.subList(0, 2));
+            assertThat(fixture.windowSizes).containsExactly(2);
             assertThat(fixture.opens).isOne();
             assertThat(fixture.closes).isZero();
             assertThat(preparation.prepareVisit(FIRST, 1, Duration.ofNanos(1), () -> {})).isTrue();
@@ -102,6 +103,16 @@ class CompactionPlanPreparationTest {
         }
     }
 
+    @Test
+    void aGapIsRejectedBeforeThePreparationWindowObservesAnyMember() {
+        var fixture = new Fixture();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                fixture.appendWindow(List.of(PAGES.get(0), PAGES.get(2))))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("original cursor");
+        assertThat(fixture.persisted).isEmpty();
+        assertThat(fixture.issued).isEmpty();
+    }
+
     private static CompactionPlanPage.Cursor cursor(long ordinal) {
         return new CompactionPlanPage.Cursor(PLAN, ordinal, Optional.of("page-" + ordinal));
     }
@@ -121,7 +132,9 @@ class CompactionPlanPreparationTest {
             CompactionPageAuthority.PlanPreparation {
         private final AtomicLong clock = new AtomicLong();
         private final Map<CompactionPlanPage.Cursor, CompactionPlanPage> persisted = new LinkedHashMap<>();
+
         private final Map<CompactionPlanPage.Cursor, State> issued = new LinkedHashMap<>();
+        private final java.util.List<Integer> windowSizes = new java.util.ArrayList<>();
         private int opens;
         private int issuedReads;
         private int closes;
@@ -144,6 +157,12 @@ class CompactionPlanPreparationTest {
             if (previous != null) {
                 assertThat(previous).isEqualTo(page);
             }
+        }
+
+        @Override
+        public void appendWindow(List<CompactionPlanPage> pages) {
+            CompactionPageAuthority.PlanPreparation.super.appendWindow(pages);
+            windowSizes.add(pages.size());
         }
 
         @Override

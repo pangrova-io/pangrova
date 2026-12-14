@@ -13,6 +13,7 @@ import org.pangrova.table.api.maintenance.CompactionPageAuthority;
 import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -56,25 +57,41 @@ final class JdbcCompactionPreparedPlan implements CompactionPageAuthority.PlanPr
 
     @Override
     public void append(CompactionPlanPage page) {
-        requirePlan(page.cursor());
+        appendWindow(List.of(page));
+    }
+
+    @Override
+    public void appendWindow(List<CompactionPlanPage> pages) {
+        var original = List.copyOf(pages);
+        CompactionPageAuthority.requirePreparationWindow(original);
+        original.forEach(page -> requirePlan(page.cursor()));
         transaction(conn -> {
             requireOriginalRunningRun(conn, plan.run());
-            var previous = loadAny(conn, page.cursor());
-            if (previous.isPresent()) {
-                requireSamePage(page, previous.orElseThrow());
-                return null;
-            }
-            requireExtension(page.cursor(), loadTail(conn, plan.run().runId()));
-            try (var statement = conn.prepareStatement(INSERT_PAGE)) {
-                statement.setObject(1, plan.run().runId());
-                statement.setLong(2, page.cursor().ordinal());
-                statement.setString(3, plan.identity().admissionSha256());
-                JdbcOperations.setJson(statement, 4, CompactionPlanPageCodec.toJson(page));
-                statement.setBoolean(5, page.next().isEmpty());
-                statement.executeUpdate();
+            Optional<CompactionPlanPage> tail = Optional.empty();
+            for (var page : original) {
+                var previous = loadAny(conn, page.cursor());
+                if (previous.isPresent()) {
+                    requireSamePage(page, previous.orElseThrow());
+                    continue;
+                }
+                if (tail.isEmpty()) tail = loadTail(conn, plan.run().runId());
+                requireExtension(page.cursor(), tail);
+                insertPage(conn, page);
+                tail = Optional.of(page);
             }
             return null;
         });
+    }
+
+    private void insertPage(Connection conn, CompactionPlanPage page) throws SQLException {
+        try (var statement = conn.prepareStatement(INSERT_PAGE)) {
+            statement.setObject(1, plan.run().runId());
+            statement.setLong(2, page.cursor().ordinal());
+            statement.setString(3, plan.identity().admissionSha256());
+            JdbcOperations.setJson(statement, 4, CompactionPlanPageCodec.toJson(page));
+            statement.setBoolean(5, page.next().isEmpty());
+            statement.executeUpdate();
+        }
     }
 
     @Override

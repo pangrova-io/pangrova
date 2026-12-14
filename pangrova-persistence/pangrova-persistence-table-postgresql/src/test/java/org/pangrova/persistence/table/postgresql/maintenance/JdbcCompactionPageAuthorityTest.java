@@ -135,10 +135,10 @@ class JdbcCompactionPageAuthorityTest extends ContainerTestBase {
         assertThrows(TableControlException.class, () -> reopened.append(new CompactionPlanPage(
                 new CompactionPlanPage.Cursor(plan, 1, Optional.of("different-next")), List.of(group1),
                 Optional.empty())));
-        reopened.append(last);
+        reopened.appendWindow(List.of(first, last));
         assertTrue(reopened.sealed());
         assertEquals(last, reopened.page(next));
-        reopened.append(last);
+        reopened.appendWindow(List.of(first, last));
     }
 
     @Test
@@ -220,8 +220,7 @@ class JdbcCompactionPageAuthorityTest extends ContainerTestBase {
         var last = new CompactionPlanPage(next, List.of(new CompactionPlan.Group(
                 1, scope, "e".repeat(64), "inventory-1", 1, 10, 10)), Optional.empty());
         var preparation = authority.planPreparation(plan).orElseThrow();
-        preparation.append(first);
-        preparation.append(last);
+        preparation.appendWindow(List.of(first, last));
         assertTrue(preparation.sealed());
         var issued = authority.issue(first);
         assertEquals(first, issued.issued().page());
