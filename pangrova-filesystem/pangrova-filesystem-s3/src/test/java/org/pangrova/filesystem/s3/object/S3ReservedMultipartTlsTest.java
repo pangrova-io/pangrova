@@ -70,6 +70,9 @@ class S3ReservedMultipartTlsTest {
             ExactObjectRevision acknowledgement;
             try (var client = fixture.client()) {
                 var store = fixture.store(client);
+                var missing = new UploadedPart(first.partNumber(), first.etag(), first.size());
+                assertThatThrownBy(() -> store.completeReservedMultipart(fixture.location, PATH, restored,
+                        List.of(missing, last))).hasMessageContaining("CRC32");
                 acknowledgement = store.completeReservedMultipart(fixture.location, PATH, restored, List.of(last, first));
                 assertThat(acknowledgement).isEqualTo(fixture.location.exactRevision(PATH, VERSION, TOTAL));
                 assertThat(fixture.protocol.calls()).containsExactly("versioning", "initiate", "part-1", "part-2", "complete");

@@ -577,8 +577,11 @@ endpoints are not qualified by that projection. Configuration is not live
 bucket qualification: issuance still requires enabled versioning, original
 acknowledgements and exact historical verification. S3 negotiates full-object
 CRC32, checks each originating part's acknowledged CRC32 against its consumed
-byte window, then retains immutable completion before verifying encryption and
-SHA-256 of that exact version. Ordinary and reserved S3 abort use the same
+byte window and submits the CRC32 alongside each original ETag at completion.
+The Worker streams the draft in order, including a resumed prefix, and checks
+its full SHA-256 before freezing completion. It only sends unacknowledged
+windows. The journal retains the immutable completion before the Worker
+verifies encryption and SHA-256 of that exact version. Ordinary and reserved S3 abort use the same
 bounded original-upload absence observation (AbortMultipartUpload followed by
 ListParts); it is not a proof that no completed object exists or a GC permit.
 The local official SDK TLS tests establish these transfer contracts and

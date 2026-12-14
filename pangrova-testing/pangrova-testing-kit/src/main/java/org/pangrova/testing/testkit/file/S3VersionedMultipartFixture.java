@@ -248,7 +248,8 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
         negotiated.add(headers.getFirst("x-amz-checksum-algorithm") + "/"
                 + headers.getFirst("x-amz-checksum-type"));
         String id = nextId(FIRST_UPLOAD, ++uploadSequence);
-        uploads.put(id, new Upload(key, policy(exchange), new TreeMap<>()));
+        uploads.put(id, new Upload(key, policy(exchange), new TreeMap<>(),
+                "CRC32".equals(headers.getFirst("x-amz-checksum-algorithm"))));
         xml(exchange, 200, "<InitiateMultipartUploadResult><Bucket>" + bucket + "</Bucket><Key>" + key
                 + "</Key><UploadId>" + id + "</UploadId></InitiateMultipartUploadResult>");
     }
@@ -270,13 +271,12 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
             S3UploadWire.read(exchange, output);
         }
         String etag = "\"part-" + number + "\"";
-        upload.parts().put(number, new Part(data, etag));
+        var encoded = Base64.getEncoder().encodeToString(
+                ByteBuffer.allocate(Integer.BYTES).putInt((int) checksum.getValue()).array());
+        upload.parts().put(number, new Part(data, etag, encoded));
         var headers = exchange.getResponseHeaders();
         headers.set("ETag", etag);
-        if (acknowledgeChecksum) {
-            headers.set("x-amz-checksum-crc32", Base64.getEncoder().encodeToString(
-                    ByteBuffer.allocate(Integer.BYTES).putInt((int) checksum.getValue()).array()));
-        }
+        if (acknowledgeChecksum) headers.set("x-amz-checksum-crc32", encoded);
         exchange.sendResponseHeaders(200, -1);
     }
 
@@ -292,7 +292,12 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
         try (var output = Files.newOutputStream(file)) {
             for (var part : upload.parts().entrySet()) {
                 position = request.indexOf("<PartNumber>" + part.getKey() + "</PartNumber>", position + 1);
-                if (position < 0 || !request.contains(part.getValue().etag())) {
+                int start = request.lastIndexOf("<Part>", position);
+                int end = request.indexOf("</Part>", position);
+                if (start < 0 || end < position) throw new IOException("Missing ordered part");
+                var entry = request.substring(start, end);
+                if (!entry.contains(part.getValue().etag()) || upload.crc32() && !entry.contains(
+                        "<ChecksumCRC32>" + part.getValue().crc32() + "</ChecksumCRC32>")) {
                     throw new IOException("Expected the complete ordered originally acknowledged fixture parts");
                 }
                 try (var input = Files.newInputStream(part.getValue().file())) {
@@ -459,9 +464,9 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
 
     private record Encryption(String algorithm, String key) {}
 
-    private record Part(Path file, String etag) {}
+    private record Part(Path file, String etag, String crc32) {}
 
-    private record Upload(String key, Encryption policy, Map<Integer, Part> parts) {}
+    private record Upload(String key, Encryption policy, Map<Integer, Part> parts, boolean crc32) {}
 
     private record Revision(String key, String version) {}
 

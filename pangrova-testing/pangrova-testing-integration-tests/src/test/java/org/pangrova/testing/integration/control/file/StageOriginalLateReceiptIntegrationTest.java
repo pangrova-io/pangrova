@@ -400,9 +400,11 @@ class StageOriginalLateReceiptIntegrationTest {
             var incoming = http.location("incoming");
             var destination = http.location("managed");
             var draft = sourceDraft(source.accessor(incoming.profile()), incoming, new byte[]{7, 8});
-            var old = open(db, destination, draft);
+            var current = MigratedPostgres.create();
+            var old = open(current, destination, draft);
             var accessor = provider.accessor(destination.profile());
             var selected = publish(old, accessor, destination, draft, new Budget());
+            seedOriginalPublication(current, db);
             var upgraded = Flyway.configure().dataSource(db).locations("classpath:db/migration").target("202").load();
             assertThat(upgraded.migrate().migrationsExecuted).isOne();
             upgraded.validate();
@@ -422,6 +424,29 @@ class StageOriginalLateReceiptIntegrationTest {
             assertThat(count(db, "stage_import_exact_late_observations")).isZero();
             assertThat(count(db, "stage_import_exact_publication_acks")).isOne();
             assertThat(count(db, "managed_file_exact_publication_selection")).isOne();
+        }
+    }
+
+    // The current discovery writer needs the later rejection table. Exercise that writer on its
+    // own schema, then use only V201 columns from the actual selected object as the historical fixture.
+    private static void seedOriginalPublication(DataSource current, DataSource previous) throws java.sql.SQLException {
+        try (var from = current.getConnection(); var into = previous.getConnection()) {
+            into.setAutoCommit(false);
+            for (String table : List.of("stage_import_manifests", "stage_import_manifest_sources",
+                    "stage_import_copy_admissions", "stage_import_copy_receipts",
+                    "stage_import_exact_publication_reservations", "stage_import_exact_publication_acks",
+                    "stage_import_exact_publication_verifications", "managed_file_exact_publication_selection")) {
+                try (var select = from.prepareStatement("SELECT row_to_json(t) FROM " + table + " t");
+                        var rows = select.executeQuery();
+                        var insert = into.prepareStatement("INSERT INTO " + table
+                                + " SELECT * FROM json_populate_record(NULL::" + table + ", ?::json)")) {
+                    assertThat(rows.next()).as(table).isTrue();
+                    insert.setString(1, rows.getString(1));
+                    assertThat(insert.executeUpdate()).as(table).isOne();
+                    assertThat(rows.next()).as(table).isFalse();
+                }
+            }
+            into.commit();
         }
     }
 

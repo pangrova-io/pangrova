@@ -34,6 +34,7 @@ import java.nio.ByteBuffer;
 import java.util.Base64;
 import java.util.List;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.zip.CRC32;
 import java.util.zip.CheckedInputStream;
 
@@ -80,8 +81,7 @@ final class S3ObjectMultipartTransfer {
         if (contentType != null && !contentType.isBlank()) request.contentType(contentType);
         if (reserved) {
             S3ReservedEncryption.from(profile).apply(request::serverSideEncryption, request::ssekmsKeyId);
-            // The durable handle retains original part ETags, not a negotiated composite checksum list.
-            // Full-object CRC can be computed by S3 from the part CRCs; the caller independently verifies SHA-256.
+            // FULL_OBJECT still requires a CRC32 on each completed part for some S3 implementations.
             request.checksumAlgorithm(ChecksumAlgorithm.CRC32).checksumType(ChecksumType.FULL_OBJECT);
         }
         try {
@@ -115,10 +115,11 @@ final class S3ObjectMultipartTransfer {
                 throw S3ObjectStoreAccessor.storageFailure("S3 multipart part has no original ETag ACK", null);
             }
             if (crc != null && (!validReservedEtag(response.eTag())
-                    || !crc32Value(crc).equals(response.checksumCRC32()))) {
+                    || !crc32Value(crc.getValue()).equals(response.checksumCRC32()))) {
                 throw S3ObjectStoreAccessor.storageFailure("S3 reserved part lacks its exact checksum ACK", null);
             }
-            return new UploadedPart(partNumber, response.eTag(), size);
+            return new UploadedPart(partNumber, response.eTag(), size,
+                    crc == null ? OptionalLong.empty() : OptionalLong.of(crc.getValue()));
         } catch (S3Exception failure) {
             throw S3ObjectStoreAccessor.translate("Failed to upload multipart part " + partNumber, failure);
         } catch (SdkException failure) {
@@ -128,8 +129,15 @@ final class S3ObjectMultipartTransfer {
 
     CompleteMultipartUploadResponse complete(MultipartUpload upload, MultipartPartManifest manifest,
             boolean reserved) {
-        List<CompletedPart> completed = manifest.parts().stream().map(part -> CompletedPart.builder()
-                .partNumber(part.partNumber()).eTag(part.etag()).build()).toList();
+        List<CompletedPart> completed = manifest.parts().stream().map(part -> {
+            var entry = CompletedPart.builder().partNumber(part.partNumber()).eTag(part.etag());
+            if (reserved) {
+                long crc = part.crc32().orElseThrow(() -> S3ObjectStoreAccessor.storageFailure(
+                        "S3 reserved completion requires each original part CRC32", null));
+                entry.checksumCRC32(crc32Value(crc));
+            }
+            return entry.build();
+        }).toList();
         var profile = upload.location().profile();
         var request = CompleteMultipartUploadRequest.builder().bucket(profile.bucket())
                 .expectedBucketOwner(profile.expectedBucketOwner()).key(upload.location().key(upload.path()))
@@ -192,9 +200,9 @@ final class S3ObjectMultipartTransfer {
                 && java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(value);
     }
 
-    private static String crc32Value(CRC32 checksum) {
+    private static String crc32Value(long checksum) {
         return Base64.getEncoder().encodeToString(ByteBuffer.allocate(Integer.BYTES)
-                .putInt((int) checksum.getValue()).array());
+                .putInt((int) checksum).array());
     }
 
     private static boolean successful(int status) {

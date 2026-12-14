@@ -120,6 +120,30 @@ class StageS3ExactMultipartIntegrationTest {
     }
 
     @Test
+    void changedDraftBytesCannotFreezeOrIssueCompletion() throws Exception {
+        var db = MigratedPostgres.create();
+        try (var fixture = new S3VersionedMultipartFixture(directory, "bucket", OWNER);
+                var ignored = fixture.trustInIsolatedJvm()) {
+            var incoming = location(fixture, "source-profile", "incoming");
+            var destination = location(fixture, "managed", "managed");
+            var draft = originalSource(incoming);
+            var issued = StageOriginalLateReceiptIntegrationTest.openIssuedOriginal(db, destination,
+                    incoming.profile().name(), draft.source(), draft.object(), 120_000);
+            try (var output = Files.newOutputStream(draft.path(), java.nio.file.StandardOpenOption.WRITE)) {
+                output.write(0xff);
+            }
+            try (var provider = provider()) {
+                var accessor = provider.accessor(destination.profile());
+                assertThatThrownBy(() -> publish(issued.attempt(), accessor, destination, draft, new Budget(SIZE)))
+                        .isInstanceOf(java.io.IOException.class).hasMessageContaining("differs from original content");
+            }
+            assertThat(fixture.calls()).doesNotContain("complete");
+            assertThat(count(db, "stage_import_exact_multipart_complete_intents")).isZero();
+            assertThat(count(db, "stage_import_exact_publication_acks")).isZero();
+        }
+    }
+
+    @Test
     void actualS3PositiveHeadWithoutImmutableMetadataRetainsOnlyDiscoveryRejection() throws Exception {
         var db = MigratedPostgres.create();
         var jobs = new JdbcStageImportJobStore(db, new JdbcExecutionTransactionFence());
