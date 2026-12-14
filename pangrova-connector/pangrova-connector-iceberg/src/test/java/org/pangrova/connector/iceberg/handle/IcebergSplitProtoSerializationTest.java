@@ -126,7 +126,7 @@ class IcebergSplitProtoSerializationTest {
         IcebergSplit split = IcebergSplit.builder("/data/file.orc", 0, 256, "ORC")
                 .tableName("catalog.schema.table")
                 .columnMappings(List.of(new ColumnMapping(1, 2, "old_id", "id")))
-                .typePromotions(List.of(new TypePromotion(2, "int", "long")))
+                .typePromotions(List.of(new TypePromotion(2, "int", "long", "")))
                 .residualPredicate(new byte[]{1, 2, 3})
                 .build();
 

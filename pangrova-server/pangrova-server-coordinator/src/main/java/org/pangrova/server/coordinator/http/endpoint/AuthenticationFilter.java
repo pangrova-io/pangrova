@@ -93,20 +93,6 @@ public final class AuthenticationFilter implements ContainerRequestFilter {
         this.queryPeerEnabled = queryPeerEnabled;
     }
 
-    /**
-     * Kept for source and binary compatibility. Forwarded headers cannot establish
-     * client identity; the transport peer is used regardless of the old proxy count.
-     *
-     * @deprecated use the constructor without the ignored proxy count
-     */
-    @Deprecated
-    public AuthenticationFilter(AuthenticationManager authenticationManager,
-                                String internalAuthSecret,
-                                BruteForceGuard bruteForceGuard,
-                                int trustedProxyCount) {
-        this(authenticationManager, internalAuthSecret, bruteForceGuard);
-    }
-
     @Override
     public void filter(ContainerRequestContext requestContext) {
         if (isHealthCheck(requestContext) || isQueryPeerRpc(requestContext)) {
