@@ -4735,6 +4735,7 @@ artifacts:
         - org.pangrova.server.coordinator.bootstrap.PaimonCompactionDeploymentFactory
         - org.pangrova.server.coordinator.bootstrap.IcebergCompactionDeploymentFactory
         - org.pangrova.server.coordinator.bootstrap.LanceCompactionDeploymentFactory
+        - org.pangrova.server.coordinator.bootstrap.MixedCompactionDeploymentFactory
   pangrova-server-worker:
     path: pangrova-server/pangrova-server-worker
     mainPackages:
