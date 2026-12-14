@@ -115,6 +115,8 @@ public enum ClientFailureCode {
      * the exception rather than encoded into a synthesized, unresolvable code.</p>
      */
     INVALID_FILE_RESPONSE,
+    /** A Blob window response did not match the requested exact byte range or manifest. */
+    INVALID_BLOB_WINDOW,
     /** A dataset metadata response did not match the version that was requested. */
     INVALID_DATASET_METADATA_RESPONSE,
     /** A paged dataset read returned a body the client cannot interpret as its own cursor state. */
