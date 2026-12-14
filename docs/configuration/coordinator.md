@@ -108,6 +108,21 @@ cohort from its independent acceptance report. The original read scope and
 a matching qualified Worker are required. Neither this role nor the Lance OSS
 role enables public Dataset serving.
 
+For a sealed managed Lance Blob on OSS, supply a separate
+`OSS_RETAINED_BLOB_READ` proof with exactly one cohort
+`LANCE:OSS:RETAINED_BLOB_V1:<worker.id>`. Use the exact identifier of the
+[Worker](worker.md) provisioned with that proof. Enable authenticated tenants,
+durable metadata, internal authentication and the
+[private receipt channel](security.md#private-native-file-receipts).
+The peer roster must contain exactly one certificate enrollment for that ID.
+The Coordinator will only send a read to the enrolled admission domain and
+process incarnation with the verified inventory. Refresh the roster when
+replacing that process. A missing or ambiguous enrollment prevents startup.
+
+This role permits routing [current-version Blob reads](../getting-started/connectors/lance.md#reading-a-sealed-oss-publication)
+after checking the caller and publication. It grants no writes, general OSS
+scans or public Dataset exports.
+
 ## Qualified Paimon compaction
 
 The distributed Paimon COMPACT deployment is opt-in through the Coordinator role

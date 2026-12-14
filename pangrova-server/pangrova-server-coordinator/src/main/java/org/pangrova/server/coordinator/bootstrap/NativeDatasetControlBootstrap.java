@@ -49,6 +49,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final java.util.Map<StorageType, ExternalLanceRegistry.ReleaseAuthority> externalRegistrations =
             new java.util.EnumMap<>(StorageType.class);
     private WorkerNativeDatasetControl.OriginalOssBlobReader originalOssBlobReader;
+    private RetainedBlobEnrollment retainedBlobEnrollment;
     private org.pangrova.protocol.catalog.LanceOssSelectedReadQualification originalOssSelectedRead;
     private LanceGeneratedSourceQualification generatedSourceQualification;
     private java.util.List<WorkerNativeDatasetControl.OfficialIndexWorkerEnrollment> officialIndexRoles =
@@ -153,11 +154,32 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                         .anyMatch(worker -> supportsPaimonOssLogicalWorker(source, worker));
     }
 
-    /** Existing trusted release owner only: enroll the exact registered read process once. */
-    synchronized void installOriginalOssBlobRead(WorkerNativeDatasetControl.OriginalOssBlobReader release) {
-        if (closed || originalOssBlobReader != null) {
+    record RetainedBlobEnrollment(org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole verified,
+            org.pangrova.coordination.api.membership.WorkerRegistrationIdentity peer) {
+        boolean matches(org.pangrova.coordinator.worker.WorkerInfo worker) {
+            var execution = worker.workerExecutionIdentity();
+            return execution != null && peer.workerId().equals(worker.workerId())
+                    && peer.admissionDomainId().equals(execution.admissionDomainId())
+                    && peer.incarnationId().equals(execution.incarnationId());
+        }
+    }
+
+    synchronized void enrollRetainedOssBlob(
+            org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole verified,
+            org.pangrova.coordination.api.membership.WorkerRegistrationIdentity peer) {
+        requireUnassignedBlobReader();
+        retainedBlobEnrollment = new RetainedBlobEnrollment(verified, peer);
+    }
+
+    private void requireUnassignedBlobReader() {
+        if (closed || originalOssBlobReader != null || retainedBlobEnrollment != null) {
             throw new IllegalStateException("Original retained OSS read release cannot be replaced");
         }
+    }
+
+    /** Existing trusted release owner only: enroll the exact registered read process once. */
+    synchronized void installOriginalOssBlobRead(WorkerNativeDatasetControl.OriginalOssBlobReader release) {
+        requireUnassignedBlobReader();
         var original = java.util.Objects.requireNonNull(release).worker();
         var actual = dependencies.workers().get().stream().filter(worker ->
                 worker.workerId().equals(original.workerId())
@@ -170,7 +192,15 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
 
     private synchronized Optional<WorkerNativeDatasetControl.OriginalOssBlobReader>
             currentOriginalOssBlobReadRelease() {
-        return closed ? Optional.empty() : Optional.ofNullable(originalOssBlobReader);
+        if (closed) return Optional.empty();
+        if (originalOssBlobReader == null && retainedBlobEnrollment != null) {
+            // Registration may follow HTTP bind. Only the process pinned before bind may supply its endpoint.
+            var current = dependencies.workers().get().stream().filter(retainedBlobEnrollment::matches)
+                    .findFirst().orElseThrow(() -> new IllegalStateException("Enrolled OSS Blob Worker is absent"));
+            originalOssBlobReader = CoordinatorBootstrap.verifiedOriginalOssBlobReader(
+                    retainedBlobEnrollment.verified(), current);
+        }
+        return Optional.ofNullable(originalOssBlobReader);
     }
 
     /** Same original trusted external release boundary, with no ordinary startup activation. */

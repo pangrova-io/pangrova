@@ -95,6 +95,9 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                             generations.appended(), generations.referenced()));
                     verifyHeldMedia(processes.metadataDataSource(), generations, wire);
                     verifyPublicWindows(processes, workspace, generations.referenced());
+                    processes.restartWithRetainedBlobAcceptance(receipt);
+                    verifyPublicWindows(processes, Files.createDirectory(workspace.resolve("signed")),
+                            generations.referenced());
                 } else if (append) {
                     var generations = JsonMapperFactory.shared().readValue(receipt.toFile(),
                             ManagedBlobQualificationMain.OssGenerations.class);

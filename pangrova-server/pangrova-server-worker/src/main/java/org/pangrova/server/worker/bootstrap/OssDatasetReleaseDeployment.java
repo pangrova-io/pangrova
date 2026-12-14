@@ -16,14 +16,15 @@ final class OssDatasetReleaseDeployment {
 
     private OssDatasetReleaseDeployment() {}
 
-    record Roles(Optional<VerifiedRole> lanceSelected, Optional<VerifiedRole> paimonLogical) {}
+    record Roles(Optional<VerifiedRole> lanceSelected, Optional<VerifiedRole> paimonLogical,
+            Optional<VerifiedRole> retainedBlob) {}
 
     static Roles load(String[] args) throws IOException, GeneralSecurityException, URISyntaxException {
         var trust = VerifiedDatasetDeployment.argument(args, VerifiedDatasetDeployment.KEY);
         var manifest = VerifiedDatasetDeployment.argument(args, VerifiedDatasetDeployment.MANIFEST);
         var coordinator = VerifiedDatasetDeployment.argument(args, COORDINATOR);
         if (trust.isEmpty() && manifest.isEmpty() && coordinator.isEmpty()) {
-            return new Roles(Optional.empty(), Optional.empty());
+            return new Roles(Optional.empty(), Optional.empty(), Optional.empty());
         }
         if (trust.isEmpty() || manifest.isEmpty() || coordinator.isEmpty()) {
             throw new IllegalArgumentException(
@@ -37,6 +38,7 @@ final class OssDatasetReleaseDeployment {
             throws IOException, GeneralSecurityException {
         var roles = VerifiedDatasetDeployment.verify(key, manifest, coordinator, Optional.of(runningWorker));
         return new Roles(Optional.ofNullable(roles.get(TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ)),
-                Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ)));
+                Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ)),
+                Optional.ofNullable(roles.get(TrustedReleaseRole.OSS_RETAINED_BLOB_READ)));
     }
 }

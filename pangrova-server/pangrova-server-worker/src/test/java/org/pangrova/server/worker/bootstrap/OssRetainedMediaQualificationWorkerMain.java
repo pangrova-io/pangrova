@@ -19,7 +19,7 @@ public final class OssRetainedMediaQualificationWorkerMain {
         var bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
         try {
             PangrovaWorkerMain.installConfiguredRoles(properties, bootstrap, java.util.Optional.empty());
-            bootstrap.installQualifiedOriginalOssBlobRead(new LanceOssBlobReadQualification(
+            bootstrap.installQualifiedOriginalOssBlobRead(config.workerId(), new LanceOssBlobReadQualification(
                     System.getProperty(EVIDENCE_PROPERTY), System.getProperty(INVENTORY_PROPERTY)));
             Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
             bootstrap.start();

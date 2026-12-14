@@ -31,7 +31,8 @@ class TrustedOssBlobReadReleaseTest {
         var artifacts = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(workerArtifact),
                 digest(nativeArtifact), digest(inventory));
         var statement = new TrustedReleaseEvidence.Acceptance(TrustedReleaseRole.OSS_RETAINED_BLOB_READ,
-                release, artifacts, "fixture-original-oss-read", digest(report), Set.of("OSS"));
+                release, artifacts, "fixture-original-oss-read", digest(report),
+                Set.of("LANCE:OSS:RETAINED_BLOB_V1:original-reader"));
         var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var signature = Signature.getInstance("Ed25519");
         signature.initSign(keys.getPrivate());
@@ -43,6 +44,19 @@ class TrustedOssBlobReadReleaseTest {
         assertThat(reader.worker()).isSameAs(worker);
         assertThat(reader.qualification().acceptanceEvidenceSha256()).isEqualTo(statement.acceptanceSha256());
         reader.qualification().requireInventory(worker.capabilityInventory());
+        var identity = worker.workerExecutionIdentity();
+        var peer = new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(
+                worker.workerId(), identity.admissionDomainId(), identity.incarnationId());
+        var enrollment = new NativeDatasetControlBootstrap.RetainedBlobEnrollment(verified, peer);
+        assertThat(enrollment.matches(worker)).isTrue();
+        var replacement = TestWorkerInfoBuilder.active("original-reader", "worker.example.test", 8080, 9090,
+                TestWorkerInfoBuilder.executionIdentity("replacement"));
+        assertThat(enrollment.matches(replacement)).isFalse();
+        var roster = new OrdinaryFileDeployment.Roster(1, 8443, java.util.Map.of("a", peer, "b", peer));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> roster.requirePeer(worker.workerId()))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> roster.requirePeer("missing"))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static String digest(Path path) throws Exception {

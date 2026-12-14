@@ -53,6 +53,7 @@ for suite in IndependentOssMaterializedDatasetE2ETest IndependentLanceOrdinaryPu
   mvn -B -Pnative-runtime,full-regression \
     -pl pangrova-testing/pangrova-testing-integration-tests \
     "${run_identity[@]}" -Dpangrova.e2e.excludedGroups=none \
+    -Dpangrova.e2e.dataset.test-source="$source_commit" \
     -Dtest="$suite" -DfailIfNoTests=true -Dsurefire.failIfNoSpecifiedTests=true \
     -Dpangrova.e2e.local.isolated-connector-candidate=true \
     -Dpangrova.e2e.local.lib-dir="$stage/lib" \

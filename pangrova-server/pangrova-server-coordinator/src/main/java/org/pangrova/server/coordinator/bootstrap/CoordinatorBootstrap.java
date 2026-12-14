@@ -184,6 +184,12 @@ public final class CoordinatorBootstrap {
         releasePolicies.externalMetadata().requireDeployment(config);
         releasePolicies.exactStage().ifPresent(stage -> stage.requireDeployment(config));
         releasePolicies.selectedOssPartition().ifPresent(ignored -> requireSelectedOssDeployment(config));
+        releasePolicies.retainedOssBlob().ifPresent(ignored -> {
+            requireSelectedOssDeployment(config);
+            if (config.transport().fileCustodyPeerRoster().isEmpty()) {
+                throw new IllegalArgumentException("Retained OSS Blob reads require the custody peer roster");
+            }
+        });
         if ((releasePolicies.synchronousGeneratedWrites().isPresent()
                 || releasePolicies.datasetPhysicalServing().isPresent()
                 || releasePolicies.retainedRealtimeHistory().isPresent()
@@ -911,6 +917,13 @@ public final class CoordinatorBootstrap {
         return nativeDatasetControl.forCatalog(catalog).orElseThrow();
     }
 
+    void enrollRetainedOssBlob(OrdinaryFileDeployment.Roster roster) {
+        releasePolicies.retainedOssBlob().ifPresent(verified -> {
+            String id = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.retainedBlobWorkerId(verified);
+            nativeDatasetControl.enrollRetainedOssBlob(verified, roster.requirePeer(id));
+        });
+    }
+
     /** Called only by the existing independent release owner after its actual Worker registration. */
     void installOriginalOssBlobReadRelease(
             org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.OriginalOssBlobReader qualification) {
@@ -1051,9 +1064,9 @@ public final class CoordinatorBootstrap {
     static WorkerNativeDatasetControl.OriginalOssBlobReader verifiedOriginalOssBlobReader(
             TrustedReleaseEvidence.VerifiedRole verified, WorkerInfo worker) {
         var acceptance = verified.acceptance();
-        if (acceptance.role() != TrustedReleaseRole.OSS_RETAINED_BLOB_READ
-                || !acceptance.cohorts().equals(java.util.Set.of("OSS"))) {
-            throw new IllegalArgumentException("Expected independent original OSS retained Blob read acceptance");
+        String id = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.retainedBlobWorkerId(verified);
+        if (!id.equals(worker.workerId())) {
+            throw new IllegalArgumentException("Retained OSS Blob read belongs to another Worker");
         }
         return new WorkerNativeDatasetControl.OriginalOssBlobReader(worker,
                 new LanceOssBlobReadQualification(acceptance.acceptanceSha256(),

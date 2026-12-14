@@ -38,7 +38,8 @@ class TrustedRealtimeHistoryStartupTest {
     @Test
     void separatelyVerifiedReadRolesUseTheSameWorkerArtifact(@TempDir Path root) throws Exception {
         var history = signedFixture(root, TrustedReleaseRole.REALTIME_HISTORY_READ, "S3");
-        var oss = signedFixture(root, TrustedReleaseRole.OSS_RETAINED_BLOB_READ, "OSS");
+        var oss = signedFixture(root, TrustedReleaseRole.OSS_RETAINED_BLOB_READ,
+                "LANCE:OSS:RETAINED_BLOB_V1:worker-1");
         var ossQualification = PangrovaWorkerMain.ossBlobReadQualification(oss);
         assertThat(ossQualification.acceptanceEvidenceSha256()).isEqualTo(oss.acceptance().acceptanceSha256());
         assertThat(ossQualification.nativeInventorySha256()).isEqualTo(oss.observedArtifacts().inventorySha256());
@@ -49,7 +50,8 @@ class TrustedRealtimeHistoryStartupTest {
     void selectedOssStartupRequiresItsOwnVerifiedRole(@TempDir Path root) throws Exception {
         String cohort = "LANCE:OSS:SELECTED_PARTITION_V1:" + "a".repeat(64);
         var selected = signedFixture(root, TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ, cohort);
-        var blob = signedFixture(root, TrustedReleaseRole.OSS_RETAINED_BLOB_READ, "OSS");
+        var blob = signedFixture(root, TrustedReleaseRole.OSS_RETAINED_BLOB_READ,
+                "LANCE:OSS:RETAINED_BLOB_V1:worker-1");
         var qualification = PangrovaWorkerMain.lanceOssSelectedPartitionProof(selected);
         assertThat(qualification.cohorts()).containsExactly(cohort);
         assertThat(qualification.acceptanceSha256()).isEqualTo(selected.acceptance().acceptanceSha256());
@@ -57,6 +59,18 @@ class TrustedRealtimeHistoryStartupTest {
         assertThatThrownBy(() -> PangrovaWorkerMain.lanceOssSelectedPartitionProof(blob))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("independent Lance OSS selected");
         verifyComposition(root, Optional.empty(), Optional.of(blob), Optional.of(selected));
+    }
+
+    @Test
+    void retainedBlobRoleCannotEnrollAnotherWorker(@TempDir Path root) throws Exception {
+        signedFixture(root, TrustedReleaseRole.OSS_RETAINED_BLOB_READ, "LANCE:OSS:RETAINED_BLOB_V1:other", true);
+        var roles = OssDatasetReleaseDeployment.verify(root.resolve("dataset.der"), root.resolve("dataset.json"),
+                root.resolve("coordinator"), root.resolve("worker"));
+        assertThat(roles.lanceSelected()).isEmpty();
+        assertThat(roles.paimonLogical()).isEmpty();
+        assertThat(roles.retainedBlob()).isPresent();
+        assertThatThrownBy(() -> verifyComposition(root, Optional.empty(), roles.retainedBlob()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("another Worker");
     }
 
     @Test
@@ -71,6 +85,7 @@ class TrustedRealtimeHistoryStartupTest {
         var defaults = OssDatasetReleaseDeployment.load(new String[0]);
         assertThat(defaults.lanceSelected()).isEmpty();
         assertThat(defaults.paimonLogical()).isEmpty();
+        assertThat(defaults.retainedBlob()).isEmpty();
         assertThatThrownBy(() -> OssDatasetReleaseDeployment.load(new String[]{"--dataset-release",
                 manifest.toString()})).isInstanceOf(IllegalArgumentException.class);
         var roles = OssDatasetReleaseDeployment.verify(key, manifest, coordinator, worker);

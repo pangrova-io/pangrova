@@ -31,13 +31,20 @@ final class OrdinaryFileDeployment {
     static CoordinatorHttpServer.FileControl load(Path file, ShuffleTlsConfig tls, WorkerRegistry workers,
             CoordinatorBootstrapConfig.WorkerHealthConfig health, OrdinaryFileCustodyExchange exchange,
             java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads) {
-        return load(file, tls, workers, health, exchange, paimonReads, java.util.Optional.empty());
+        return control(readRoster(file), tls, workers, health, exchange, paimonReads, java.util.Optional.empty());
     }
 
-    static CoordinatorHttpServer.FileControl load(Path file, ShuffleTlsConfig tls, WorkerRegistry workers,
+    static CoordinatorHttpServer.FileControl control(Roster roster, ShuffleTlsConfig tls, WorkerRegistry workers,
             CoordinatorBootstrapConfig.WorkerHealthConfig health, OrdinaryFileCustodyExchange exchange,
             java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
             java.util.Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads) {
+        return new CoordinatorHttpServer.FileControl(roster.port(),
+                PemMutualTls.context(tls.certificateChain(), tls.privateKey(), tls.rootCa()),
+                CoordinatorTaskResource.FileCustody.registered(roster.peers(), workers,
+                        Duration.ofMillis(health.suspectThresholdMs()), exchange, paimonReads, icebergReads));
+    }
+
+    static Roster readRoster(Path file) {
         try (var in = Files.newInputStream(file)) {
             byte[] bytes = in.readNBytes(MAX_BYTES + 1);
             if (bytes.length == 0 || bytes.length > MAX_BYTES) {
@@ -47,14 +54,23 @@ final class OrdinaryFileDeployment {
                     .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                     .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(bytes, Roster.class);
             if (roster.version() != 1) throw new IllegalArgumentException("Unknown task certificate enrollment");
-            return new CoordinatorHttpServer.FileControl(roster.port(),
-                    PemMutualTls.context(tls.certificateChain(), tls.privateKey(), tls.rootCa()),
-                    CoordinatorTaskResource.FileCustody.registered(roster.peers(), workers,
-                            Duration.ofMillis(health.suspectThresholdMs()), exchange, paimonReads, icebergReads));
+            return roster;
         } catch (IOException failure) {
             throw new IllegalArgumentException("Cannot load configured task certificate enrollment", failure);
         }
     }
 
-    private record Roster(int version, int port, Map<String, WorkerRegistrationIdentity> peers) {}
+    record Roster(int version, int port, Map<String, WorkerRegistrationIdentity> peers) {
+        Roster {
+            peers = Map.copyOf(peers);
+        }
+
+        WorkerRegistrationIdentity requirePeer(String workerId) {
+            var matches = peers.values().stream().filter(peer -> peer.workerId().equals(workerId)).toList();
+            if (matches.size() != 1) {
+                throw new IllegalArgumentException("Expected one custody enrollment for the retained OSS Blob Worker");
+            }
+            return matches.get(0);
+        }
+    }
 }

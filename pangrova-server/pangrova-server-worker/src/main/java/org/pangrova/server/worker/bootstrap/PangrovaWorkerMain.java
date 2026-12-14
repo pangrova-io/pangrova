@@ -51,7 +51,7 @@ public final class PangrovaWorkerMain {
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
             try {
                 installConfiguredRoles(pangrovaConfig, bootstrap, java.util.Optional.empty(),
-                        java.util.Optional.empty(), history, java.util.Optional.empty(),
+                        java.util.Optional.empty(), history, ossRead.retainedBlob(),
                         TrustedOfficialIndexWorkerRelease.unavailable(), ossRead.paimonLogical(),
                         java.util.Optional.empty(),
                         new QualifiedLanceCatalogRoles(ossRead.lanceSelected(),
@@ -188,7 +188,8 @@ public final class PangrovaWorkerMain {
                 verified.observedArtifacts().inventorySha256()));
         var paimonOssRead = paimonOssLogicalReadAcceptance.map(PangrovaWorkerMain::paimonOssLogicalReadQualification);
         var realtimeHistory = realtimeHistoryAcceptance.map(PangrovaWorkerMain::realtimeHistoryQualification);
-        var ossBlobRead = ossBlobReadAcceptance.map(PangrovaWorkerMain::ossBlobReadQualification);
+        var ossBlobWorker = ossBlobReadAcceptance.map(
+                org.pangrova.server.bootstrap.VerifiedDatasetDeployment::retainedBlobWorkerId);
         var officialQualifications = officialIndex.qualifications();
         var scalarQualification = officialIndex.scalarQualification();
         var scalarReadQualification = officialIndex.scalarReadQualification();
@@ -207,7 +208,8 @@ public final class PangrovaWorkerMain {
         WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap, lancePlanner, lanceFinalization);
         CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
         realtimeHistory.ifPresent(bootstrap::installQualifiedRealtimeHistoryRead);
-        ossBlobRead.ifPresent(bootstrap::installQualifiedOriginalOssBlobRead);
+        ossBlobReadAcceptance.ifPresent(verified -> bootstrap.installQualifiedOriginalOssBlobRead(
+                ossBlobWorker.orElseThrow(), ossBlobReadQualification(verified)));
         paimonOssRead.ifPresent(bootstrap::installQualifiedPaimonOssLogicalRead);
         exactStage.ifPresent(bootstrap::installQualifiedExactStagePreparation);
         selectedOss.ifPresent(bootstrap::installQualifiedOriginalOssSelectedRead);
@@ -256,11 +258,8 @@ public final class PangrovaWorkerMain {
     }
 
     static LanceOssBlobReadQualification ossBlobReadQualification(TrustedReleaseEvidence.VerifiedRole verified) {
+        org.pangrova.server.bootstrap.VerifiedDatasetDeployment.retainedBlobWorkerId(verified);
         var acceptance = verified.acceptance();
-        if (acceptance.role() != TrustedReleaseRole.OSS_RETAINED_BLOB_READ
-                || !acceptance.cohorts().equals(java.util.Set.of("OSS"))) {
-            throw new IllegalArgumentException("Expected independent original OSS retained Blob read acceptance");
-        }
         return new LanceOssBlobReadQualification(acceptance.acceptanceSha256(),
                 verified.observedArtifacts().inventorySha256());
     }

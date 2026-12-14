@@ -27,7 +27,8 @@ context is stopped directly instead of attempting graceful request drain.
 ## Private selected OSS Dataset reads
 
 The standalone Worker can load independently signed
-`LANCE_OSS_SELECTED_PARTITION_READ` and `PAIMON_OSS_LOGICAL_READ` proofs using
+`LANCE_OSS_SELECTED_PARTITION_READ`, `PAIMON_OSS_LOGICAL_READ` and
+`OSS_RETAINED_BLOB_READ` proofs using
 the same operator-provisioned Dataset manifest as the [Coordinator](coordinator.md),
 together with an absolute path to the exact Coordinator role artifact.
 
@@ -40,6 +41,13 @@ Set all three options or none. The manifest's Worker path must identify the
 running Worker artifact; the detached signature, artifacts, report and Native
 inventory must match. Public Dataset grants present in the manifest are not
 installed by the Worker. Each private route is disabled without its own proof.
+
+Install a retained Blob proof only on the Worker named by its
+`LANCE:OSS:RETAINED_BLOB_V1:<worker.id>` cohort. Use a Native build linked
+with the OSS reader and set `worker.task.file-custody.coordinator-tls-port`
+to the [enrolled mTLS port](security.md#private-native-file-receipts).
+Startup rejects a proof naming a different Worker. A replacement process
+needs fresh certificate and process enrollment on the Coordinator.
 
 ## Qualified compaction stage
 

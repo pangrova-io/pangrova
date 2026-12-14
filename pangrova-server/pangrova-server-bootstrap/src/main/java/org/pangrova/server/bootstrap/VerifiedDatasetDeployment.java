@@ -18,9 +18,22 @@ public final class VerifiedDatasetDeployment {
     private static final Set<TrustedReleaseRole> ROLES = Set.of(TrustedReleaseRole.DATASET_PHYSICAL_VECTOR,
             TrustedReleaseRole.DATASET_TERMINAL_EXPORT, TrustedReleaseRole.DATASET_COMPUTE_EXPORT,
             TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED, TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ,
-            TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ);
+            TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ, TrustedReleaseRole.OSS_RETAINED_BLOB_READ);
 
     private VerifiedDatasetDeployment() {}
+
+    /** Bind the independent private role to one logical Worker before resolving its pinned incarnation. */
+    public static String retainedBlobWorkerId(VerifiedRole proof) {
+        var acceptance = proof.acceptance();
+        String prefix = "LANCE:OSS:RETAINED_BLOB_V1:";
+        var cohort = acceptance.cohorts().iterator().next();
+        if (acceptance.role() != TrustedReleaseRole.OSS_RETAINED_BLOB_READ
+                || acceptance.cohorts().size() != 1 || !cohort.startsWith(prefix)
+                || cohort.length() == prefix.length()) {
+            throw new IllegalArgumentException("Expected independent retained OSS Blob read Worker cohort");
+        }
+        return cohort.substring(prefix.length());
+    }
 
     public static Path runningArtifact(Class<?> entry) throws URISyntaxException, IOException {
         return VerifiedRoleDeployment.runningArtifact(entry);

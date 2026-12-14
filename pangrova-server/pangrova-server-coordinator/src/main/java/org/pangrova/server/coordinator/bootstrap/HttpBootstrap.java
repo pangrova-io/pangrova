@@ -116,7 +116,9 @@ final class HttpBootstrap {
                                 || coordinatorBootstrap.metadataDataSource() == null) {
                             throw new IllegalStateException("Ordinary custody requires authenticated durable owners");
                         }
-                        return OrdinaryFileDeployment.load(path, config.transport().shuffleTls(),
+                        var roster = OrdinaryFileDeployment.readRoster(path);
+                        coordinatorBootstrap.enrollRetainedOssBlob(roster);
+                        return OrdinaryFileDeployment.control(roster, config.transport().shuffleTls(),
                                 new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(
                                         coordinatorBootstrap.metadataDataSource()), config.workerHealth(),
                                 coordinatorBootstrap.ordinaryFileExchange(),

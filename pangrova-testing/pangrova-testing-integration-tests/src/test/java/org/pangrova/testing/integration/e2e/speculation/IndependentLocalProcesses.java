@@ -414,6 +414,27 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return originalOssHeldRead;
     }
 
+    /** Reopen the independently verified retained generation under packaged role entry points and real mTLS. */
+    void restartWithRetainedBlobAcceptance(Path report) throws Exception {
+        String id = originalOssHeldRead().workerId();
+        var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(id).request().capabilityInventory());
+        var args = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts,
+                System.getProperty("pangrova.e2e.dataset.test-source"), "LANCE:OSS:RETAINED_BLOB_V1:" + id,
+                Map.of(TrustedReleaseRole.OSS_RETAINED_BLOB_READ, report), inventory.toByteArray());
+        stopWorkers();
+        originalOssHeldMedia = false;
+        originalOssHeldRead = null;
+        ordinaryReceiptPort = availablePort();
+        var workerArgs = new ArrayList<>(args);
+        workerArgs.add("--dataset-coordinator-artifact");
+        workerArgs.add(artifacts.roleArtifact("coordinator").toString());
+        workerReleaseArguments = List.copyOf(workerArgs);
+        startWorker(id);
+        coordinatorReleaseArguments = args;
+        coordinatorQualification = null;
+        enrollOrdinaryWorkers();
+    }
+
     org.pangrova.security.api.identity.UserIdentity authenticatedFixtureActor() {
         try (var directory = new org.pangrova.security.auth.ldap.LdapAuthenticator()) {
             directory.init(Map.of("ldapUrl", security.hostLdapUrl(), "baseDn", "dc=pangrova,dc=org",
