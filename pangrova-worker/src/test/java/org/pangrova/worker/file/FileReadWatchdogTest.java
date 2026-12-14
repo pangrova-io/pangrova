@@ -20,6 +20,39 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class FileReadWatchdogTest {
     @Test
+    void blockedProviderCleanupDoesNotPreventAnotherReadFromExpiring() throws Exception {
+        var slowCloseEntered = new CountDownLatch(1);
+        var releaseSlowClose = new CountDownLatch(1);
+        var otherClosed = new CountDownLatch(1);
+        try (var owner = new FileReadWatchdog()) {
+            var first = owner.open(new ByteArrayInputStream(new byte[]{1}) {
+                @Override public void close() throws IOException {
+                    slowCloseEntered.countDown();
+                    try {
+                        if (!releaseSlowClose.await(10, TimeUnit.SECONDS)) {
+                            throw new IOException("Test did not release the blocked close");
+                        }
+                    } catch (InterruptedException failure) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException(failure);
+                    }
+                }
+            }, System.currentTimeMillis() + 500, System::currentTimeMillis);
+            try {
+                assertThat(slowCloseEntered.await(5, TimeUnit.SECONDS)).isTrue();
+                var second = owner.open(new ByteArrayInputStream(new byte[]{2}) {
+                    @Override public void close() { otherClosed.countDown(); }
+                }, System.currentTimeMillis() + 500, System::currentTimeMillis);
+                assertThat(otherClosed.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(second::read).isInstanceOf(IOException.class).hasMessageContaining("expired");
+            } finally {
+                releaseSlowClose.countDown();
+                first.close();
+            }
+        }
+    }
+
+    @Test
     void expiryAbortsAnAlreadyBlockedSdkReadWithoutDrainingOrDeliveringBytes() throws Exception {
         var alarm = new ManualFileReadAlarm();
         var entered = new CountDownLatch(1);
