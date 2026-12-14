@@ -20,17 +20,17 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
     @Override
     public CoordinatorCompactionDeployment prepare(Map<String, String> properties,
             IndependentPeerCredentialPolicy credentials) {
-        var manifest = StaticCompactionTransport.readManifest(properties, Manifest.class);
+        return prepare(StaticCompactionTransport.readManifest(properties, Manifest.class), credentials);
+    }
+
+    static CoordinatorCompactionDeployment prepare(Manifest manifest, IndependentPeerCredentialPolicy credentials) {
         var policy = new StaticCompactionAdmission(ConnectorFormat.PAIMON, manifest.run().limits(),
                 manifest.catalogs(), manifest.workers());
         var lease = StaticCompactionTransport.millis(manifest.run().leaseTtlMs());
         return new CoordinatorCompactionDeployment(policy::qualify, policy::grant,
-                manifest.run().maxActiveRuns(), lease, roles -> {
-                    var operations = roles.require(PaimonWorkerStageOperations.class);
-                    return StaticCompactionTransport.start(manifest.listener(), manifest.workers(), credentials,
-                            List.of(new CompactionStageControlTransport.Endpoint<>(PaimonStageExchange.PATH,
-                                    PaimonStageMessages.Call.class, operations::execute)));
-                }, recoveryPolicy(policy, manifest));
+                manifest.run().maxActiveRuns(), lease, roles -> StaticCompactionTransport.start(
+                        manifest.listener(), manifest.workers(), credentials, List.of(endpoint(roles))),
+                recoveryPolicy(policy, manifest));
     }
 
     private static java.util.Optional<CoordinatorCompactionDeployment.PreparedRecoveryPolicy> recoveryPolicy(
@@ -52,6 +52,13 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
                         && preparation.filter(value -> value.test(catalog, tenant)).isPresent();
             }
         });
+    }
+
+    static CompactionStageControlTransport.Endpoint<PaimonStageMessages.Call> endpoint(
+            CoordinatorStageServices roles) {
+        var operations = roles.require(PaimonWorkerStageOperations.class);
+        return new CompactionStageControlTransport.Endpoint<>(PaimonStageExchange.PATH,
+                PaimonStageMessages.Call.class, operations::execute);
     }
 
     record Manifest(int version, StaticCompactionTransport.Listener listener, StaticCompactionTransport.Run run,

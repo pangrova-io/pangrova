@@ -1,3 +1,4 @@
 org.pangrova.server.coordinator.bootstrap.PaimonCompactionDeploymentFactory
 org.pangrova.server.coordinator.bootstrap.IcebergCompactionDeploymentFactory
 org.pangrova.server.coordinator.bootstrap.LanceCompactionDeploymentFactory
+org.pangrova.server.coordinator.bootstrap.MixedCompactionDeploymentFactory

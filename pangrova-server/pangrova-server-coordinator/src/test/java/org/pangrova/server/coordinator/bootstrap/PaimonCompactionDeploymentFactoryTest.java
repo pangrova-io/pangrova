@@ -16,6 +16,8 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
+import org.pangrova.coordinator.query.statement.IcebergWorkerStageOperations;
+import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
 import org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations;
 import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
@@ -75,8 +77,9 @@ class PaimonCompactionDeploymentFactoryTest {
     private static final StaticCompactionTransport.Run RUN =
             new StaticCompactionTransport.Run(2, 30000, BUDGET, 60000, 2, 2, 200, 100);
 
-    @Test
-    void roleClasspathLoadsConcreteConfiguredProviderAndStartsItsActualTlsOwner() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void roleClasspathLoadsConcreteConfiguredProviderAndStartsItsActualTlsOwner(boolean mixed) throws Exception {
         try (var ca = new TestTlsAuthority(directory)) {
             var identity = ca.issue("coordinator", "localhost", false);
             int port;
@@ -92,25 +95,70 @@ class PaimonCompactionDeploymentFactoryTest {
             var manifest = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN,
                     List.of(original.catalog()), List.of(worker), List.of());
             var file = directory.resolve("qualified-deployment.json");
-            JsonMapperFactory.writer().writeValue(file.toFile(), manifest);
+            var other = new StaticCompactionAdmission.CatalogScope(
+                    "ice", UUID.randomUUID().toString(), 1, "c".repeat(64), "tenant");
+            var ice = new IcebergCompactionDeploymentFactory.Manifest(1, listener, RUN,
+                    new IcebergCompactionDeploymentFactory.Metadata(directory.toString(), 1024, 2048, 1024, 1),
+                    List.of(other), List.of(worker), List.of());
+            Object deploymentManifest = mixed ? new MixedCompactionDeploymentFactory.Manifest(1, ice, manifest)
+                    : manifest;
+            JsonMapperFactory.writer().writeValue(file.toFile(), deploymentManifest);
             var configured = PangrovaConfiguration.fromYaml(Map.of(
-                    CoordinatorOptions.COMPACTION_DEPLOYMENT_PROVIDER.key(), "paimon-static",
+                    CoordinatorOptions.COMPACTION_DEPLOYMENT_PROVIDER.key(), mixed ? "mixed-static" : "paimon-static",
                     "coordinator.compaction.deployment.properties.manifest-file", file.toString()));
             var config = CoordinatorBootstrapConfig.withDefaults("coordinator", 0);
             var deployment = CoordinatorCompactionDeployments.prepare(configured, config).orElseThrow();
             assertThat(deployment.maxActiveRuns()).isEqualTo(2);
             // The local fixture contains immutable protocol evidence, not SDK-authored files.
             // Exercise the real stage control client and authority boundary without claiming a rewrite.
-            try (var operations = original.operations()) {
+            try (var operations = original.operations();
+                    var iceberg = new IcebergWorkerStageOperations(new IssuedCompactionStages(original.authority()),
+                            (scope, tenant) -> { throw new AssertionError("Unexpected Iceberg source"); },
+                            group -> { throw new AssertionError("Unexpected Iceberg group"); })) {
+                var services = mixed ? new CoordinatorStageServices(Map.of(
+                        PaimonWorkerStageOperations.class, () -> operations,
+                        IcebergWorkerStageOperations.class, () -> iceberg)) : services(operations);
+                if (mixed) {
+                    assertThat(deployment.ordinaryIceberg()).singleElement().satisfies(scope ->
+                            assertThat(scope.catalog()).isEqualTo(other.binding(ConnectorFormat.ICEBERG)));
+                    assertThatThrownBy(() -> deployment.stageControl().start(services(operations)))
+                            .isInstanceOf(IllegalStateException.class).hasMessageContaining("IcebergWorkerStageOperations");
+                } else {
+                    assertThat(deployment.ordinaryIceberg()).isEmpty();
+                }
                 var conflicting = new CoordinatorBootstrapConfig(config.core(), config.featureFlags(), config.query(),
                         config.transport(), config.workerHealth(), null,
                         CoordinatorBootstrapConfig.SecurityConfig.internalRequestsOnly(peerCredential), null);
                 var invalid = CoordinatorCompactionDeployments.prepare(configured, conflicting).orElseThrow();
-                assertThatThrownBy(() -> invalid.stageControl().start(services(operations)))
+                assertThatThrownBy(() -> invalid.stageControl().start(services))
                         .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("independently provisioned");
-                verifyControlRoundTrip(deployment, operations, original, port, peerCredential, ca.root());
+                verifyControlRoundTrip(deployment, services, original, port, peerCredential, ca.root());
             }
         }
+    }
+
+    @Test
+    void sharedListenerCannotCombineDifferentPeersOrOverlappingCatalogOwners() throws Exception {
+        StaticCompactionTransport.Listener listener;
+        try (var ca = new TestTlsAuthority(directory)) {
+            var identity = ca.issue("coordinator", "localhost", false);
+            listener = new StaticCompactionTransport.Listener("localhost", 8443,
+                    identity.certificateChain().toString(), identity.privateKey().toString(), ca.root().toString(),
+                    4, 2, 4, 5000);
+        }
+        var worker = worker(directory.resolve("worker"));
+        var same = catalog();
+        var ice = new IcebergCompactionDeploymentFactory.Manifest(1, listener, RUN,
+                new IcebergCompactionDeploymentFactory.Metadata(directory.toString(), 1024, 2048, 1024, 1),
+                List.of(same), List.of(worker), List.of());
+        var different = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN,
+                List.of(catalog()), List.of(worker(directory.resolve("other"))), List.of());
+        assertThatThrownBy(() -> new MixedCompactionDeploymentFactory.Manifest(1, ice, different))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Worker fleet");
+        var overlap = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN,
+                List.of(same), List.of(worker), List.of());
+        assertThatThrownBy(() -> new MixedCompactionDeploymentFactory.Manifest(1, ice, overlap))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("single format owner");
     }
 
     @Test
@@ -173,10 +221,10 @@ class PaimonCompactionDeploymentFactoryTest {
     }
 
     private static void verifyControlRoundTrip(CoordinatorCompactionDeployment deployment,
-            PaimonWorkerStageOperations operations, OriginalWire original, int port,
+            CoordinatorStageServices services, OriginalWire original, int port,
             String peerCredential, Path trustRoot) throws Exception {
         List<Thread> workers;
-        try (var transport = deployment.stageControl().start(services(operations));
+        try (var transport = deployment.stageControl().start(services);
                 var client = new PaimonStageControlClient(URI.create("https://localhost:" + port),
                         peerCredential, 1, PemTlsTrust.context(trustRoot))) {
             assertThat(transport).isInstanceOf(CompactionStageControlTransport.class);
@@ -308,7 +356,7 @@ class PaimonCompactionDeploymentFactoryTest {
     private record OriginalWire(StaticCompactionAdmission.CatalogScope catalog,
             SourceCatalogDeclaration declaration, PaimonCompactionAuthority.Recorded recorded,
             TaskRequest request, AtomicInteger checkpoints) {
-        PaimonWorkerStageOperations operations() {
+        CompactionWorkerTaskAuthority authority() {
             var attempt = request.getAttempt();
             var work = CompactionStageCodec.decodeTask(request);
             var event = new TaskStateEvent(new JournalEventContext(work.attempt().attemptId(),
@@ -316,7 +364,7 @@ class PaimonCompactionDeploymentFactoryTest {
                     attempt.getTaskId(), "worker", "SCHEDULED", 0, 0,
                     new TaskIssuance("localhost", 8080, "coordinator-incarnation", 1,
                             CanonicalTaskAdmissionSeals.create(request).toByteArray()));
-            var authority = (CompactionWorkerTaskAuthority) Proxy.newProxyInstance(getClass().getClassLoader(),
+            return (CompactionWorkerTaskAuthority) Proxy.newProxyInstance(getClass().getClassLoader(),
                     new Class<?>[] {CompactionWorkerTaskAuthority.class}, (proxy, method, arguments) -> {
                         return switch (method.getName()) {
                             case "original" -> Optional.of(new CompactionWorkerTaskAuthority.Original(
@@ -326,6 +374,9 @@ class PaimonCompactionDeploymentFactoryTest {
                             default -> throw new AssertionError("Unexpected stage lookup: " + method);
                         };
                     });
+        }
+
+        PaimonWorkerStageOperations operations() {
             var stage = (PaimonCompactionAuthority.StageReservations) Proxy.newProxyInstance(
                     getClass().getClassLoader(), new Class<?>[]{PaimonCompactionAuthority.StageReservations.class},
                     (proxy, method, arguments) -> switch (method.getName()) {
@@ -336,7 +387,7 @@ class PaimonCompactionDeploymentFactoryTest {
                         }
                         default -> throw new AssertionError("Unexpected stage operation: " + method);
                     });
-            return new PaimonWorkerStageOperations(authority, deployment -> {
+            return new PaimonWorkerStageOperations(authority(), deployment -> {
                 assertThat(deployment).isEqualTo(declaration.deployment());
                 return issued -> {
                     assertThat(issued).isEqualTo(request);

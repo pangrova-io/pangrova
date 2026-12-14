@@ -174,8 +174,19 @@ startup; it does not fall back silently.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `coordinator.compaction.deployment-provider` | string | `disabled` | Selects an installed deployment provider. Use `paimon-static` or `iceberg-static` for the corresponding provisioned fleet. |
+| `coordinator.compaction.deployment-provider` | string | `disabled` | Selects an installed deployment provider. Use `paimon-static` or `iceberg-static` for a single format. Use `mixed-static` for a shared Iceberg and Paimon fleet. |
 | `coordinator.compaction.deployment.properties.manifest-file` | string | — | Absolute path to the static deployment's versioned JSON manifest. Only the selected provider receives these scoped properties. |
+
+For `mixed-static`, supply a version 1 JSON object with `version`, `iceberg`
+and `paimon`. Each format section is its complete version 1 static manifest.
+Use identical `listener`, `run` and ordered `workers` values in both sections.
+Set `worker.compaction.stage.roles=iceberg-ordinary,paimon` on those Workers. The
+Coordinator binds one authenticated listener and enforces a single concurrent
+run limit. Catalog names must be disjoint. Each format checks its own catalog
+revision, configuration digest, tenant and resource limits. Only explicitly
+listed Paimon catalogs qualify for prepared recovery. Iceberg sort and delete
+handling still require their own peer declarations. Startup fails if a required
+format role is missing.
 
 The static providers are available to `QUERY` and `COMBINED` roles. The Paimon manifest
 uses version `1` and requires each of the following top-level entries:

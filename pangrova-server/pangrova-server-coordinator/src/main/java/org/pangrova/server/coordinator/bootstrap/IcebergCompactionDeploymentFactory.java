@@ -22,7 +22,10 @@ public final class IcebergCompactionDeploymentFactory implements CoordinatorComp
     @Override
     public CoordinatorCompactionDeployment prepare(Map<String, String> properties,
             IndependentPeerCredentialPolicy credentials) {
-        var manifest = StaticCompactionTransport.readManifest(properties, Manifest.class);
+        return prepare(StaticCompactionTransport.readManifest(properties, Manifest.class), credentials);
+    }
+
+    static CoordinatorCompactionDeployment prepare(Manifest manifest, IndependentPeerCredentialPolicy credentials) {
         var limits = manifest.run().limits();
         var metadata = manifest.metadata().resources();
         metadata.requireWithin(limits.budget());
@@ -41,12 +44,16 @@ public final class IcebergCompactionDeploymentFactory implements CoordinatorComp
                 deleteAware.getOrDefault(scope, Set.of()))).toList();
         var lease = StaticCompactionTransport.millis(manifest.run().leaseTtlMs());
         return new CoordinatorCompactionDeployment(admission::qualify, admission::grant,
-                manifest.run().maxActiveRuns(), lease, roles -> {
-                    var operations = roles.require(IcebergWorkerStageOperations.class);
-                    return StaticCompactionTransport.start(manifest.listener(), manifest.workers(), credentials,
-                            List.of(new CompactionStageControlTransport.Endpoint<>(IcebergStageExchange.PATH,
-                                    IcebergStageExchange.Call.class, operations::execute)));
-                }, Optional.empty(), scopes);
+                manifest.run().maxActiveRuns(), lease, roles -> StaticCompactionTransport.start(
+                        manifest.listener(), manifest.workers(), credentials, List.of(endpoint(roles))),
+                Optional.empty(), scopes);
+    }
+
+    static CompactionStageControlTransport.Endpoint<IcebergStageExchange.Call> endpoint(
+            CoordinatorStageServices roles) {
+        var operations = roles.require(IcebergWorkerStageOperations.class);
+        return new CompactionStageControlTransport.Endpoint<>(IcebergStageExchange.PATH,
+                IcebergStageExchange.Call.class, operations::execute);
     }
 
     record Manifest(int version, StaticCompactionTransport.Listener listener, StaticCompactionTransport.Run run,
