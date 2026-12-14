@@ -3901,7 +3901,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override
     public Optional<FrozenStagePreparation> frozenStagePreparation(String executionId, String tenant,
             String principal, SourcePublicationReservation reservation,
-            org.pangrova.protocol.v2.CatalogExecutionBinding catalog) {
+            FrozenStageCatalog catalog) {
         return transaction(c -> JdbcFrozenStagePreparation.read(c, executionId, tenant, principal, reservation,
                 catalog));
     }
@@ -3919,7 +3919,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             JdbcLanceOrdinaryPreparation.requirePublicationOwner(c, reservation);
             JdbcLanceOrdinaryPreparation.requireOriginal(original, reservation, intent, expected);
             var frozenStage = JdbcFrozenStagePreparation.read(c, original.executionId(), intent.tenantId(),
-                    intent.principal(), reservation, original.catalog());
+                    intent.principal(), reservation, FrozenStageCatalog.from(original.catalog()));
             original.requireFrozenStage(frozenStage);
             JdbcFrozenStagePreparation.requireRegisteredInventory(c, frozenStage);
             if (!original.invocationId().isEmpty()
@@ -3969,7 +3969,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         JdbcLanceOrdinaryPreparation.requirePublicationOwner(c, reservation);
         JdbcLanceOrdinaryPreparation.requireOriginal(original, reservation, intent, expected);
         var frozenStage = JdbcFrozenStagePreparation.read(c, original.executionId(), intent.tenantId(),
-                intent.principal(), reservation, original.catalog());
+                intent.principal(), reservation, FrozenStageCatalog.from(original.catalog()));
         original.requireFrozenStage(frozenStage);
         JdbcFrozenStagePreparation.requireRegisteredInventory(c, frozenStage);
         var issuance = JdbcSourcePreparationInvocations.requireOrdinaryCandidate(c, reservation, expected,

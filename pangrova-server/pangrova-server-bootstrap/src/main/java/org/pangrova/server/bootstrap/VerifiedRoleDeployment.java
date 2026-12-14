@@ -129,7 +129,6 @@ public final class VerifiedRoleDeployment {
      * preparation and read evidence only; the Coordinator also needs its independent Native child evidence.
      * No default launcher calls this method, and role verification does not select a Worker or grant access.
      */
-    @org.pangrova.common.api.annotation.Internal
     public static Map<TrustedReleaseRole, VerifiedRole> verifiedExactStage(Path key, Path manifest,
             Path coordinator, Optional<Path> runningWorker) throws IOException, GeneralSecurityException {
         var preparation = TrustedReleaseRole.FILE_EXACT_STAGE_PREPARATION;

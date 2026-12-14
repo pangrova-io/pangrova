@@ -27,7 +27,7 @@ public final class FrozenStageFixtureControlProvider implements CoordinatorCompa
     static final String NAME = "frozen-stage-fixture";
     static final String MANIFEST = "manifest";
 
-    record Binding(int port, String coordinatorChain, String coordinatorKey, String trustedRoot,
+    record StageControlManifest(int port, String coordinatorChain, String coordinatorKey, String trustedRoot,
             String workerLeaf, String peerCredentialFile, String workerId, WorkerExecutionIdentity execution) {}
 
     @Override public String providerId() { return NAME; }
@@ -41,7 +41,7 @@ public final class FrozenStageFixtureControlProvider implements CoordinatorCompa
         }
         try {
             var manifest = Path.of(properties.get(MANIFEST)).toRealPath();
-            var binding = JsonMapperFactory.shared().readValue(manifest.toFile(), Binding.class);
+            var binding = JsonMapperFactory.shared().readValue(manifest.toFile(), StageControlManifest.class);
             var peer = new IssuedCompactionStages.Peer(binding.workerId(), binding.execution());
             var token = FrozenStageWorkerFixtureMain.peerCredential(Path.of(binding.peerCredentialFile()).toRealPath());
             credentials.requireIndependent(token);

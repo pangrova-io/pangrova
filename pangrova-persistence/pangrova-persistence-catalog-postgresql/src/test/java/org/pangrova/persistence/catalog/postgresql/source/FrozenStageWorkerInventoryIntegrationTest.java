@@ -7,7 +7,6 @@ import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.FrozenStagePrepa
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.function.catalog.FunctionContractHashes;
 import org.pangrova.protocol.v2.CapabilityInventory;
-import org.pangrova.protocol.v2.FrozenStageWriteProjection;
 import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
@@ -30,8 +29,14 @@ class FrozenStageWorkerInventoryIntegrationTest {
     static void exercise(DataSource db) throws Exception {
         var actual = ActualNativeCatalogue.inventory();
         var process = new WorkerExecutionIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString());
-        var selection = Optional.of(new FrozenStagePreparation(FrozenStageWriteProjection.getDefaultInstance(),
-                "stage-writer", process, Sha256Digests.sha256Hex(actual.toByteArray())));
+        String projectionSha = "01".repeat(32);
+        var preparation = FrozenStagePreparation.fromPersisted("attachment", 7, projectionSha, "stage-writer",
+                process.admissionDomainId(), process.incarnationId(), Sha256Digests.sha256Hex(actual.toByteArray()));
+        assertThat(preparation.projection().getFileColumn()).isEqualTo("attachment");
+        assertThat(preparation.projection().getRows()).isEqualTo(7);
+        assertThat(preparation.projection().getPhysicalProjectionSha256().toByteArray())
+                .containsExactly(java.util.HexFormat.of().parseHex(projectionSha));
+        var selection = Optional.of(preparation);
         try (var connection = db.getConnection()) {
             JdbcFrozenStagePreparation.requireRegisteredInventory(connection, Optional.empty());
             assertThatThrownBy(() -> JdbcFrozenStagePreparation.requireRegisteredInventory(connection, selection))

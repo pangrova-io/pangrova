@@ -878,7 +878,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var leaf = FrozenStageWorkerFixtureMain.originalCertificateDigest(
                 workerIdentities.get(worker.workerId()).certificateChain());
         mapper.writeValue(root.resolve("control-manifest.json").toFile(),
-                new FrozenStageFixtureControlProvider.Binding(port, coordinatorIdentity.certificateChain().toString(),
+                new FrozenStageFixtureControlProvider.StageControlManifest(port, coordinatorIdentity.certificateChain().toString(),
                         coordinatorIdentity.privateKey().toString(), tls.root().toString(), leaf, credential.toString(),
                         worker.workerId(), worker.workerExecutionIdentity()));
         mapper.writeValue(root.resolve("deployment.json").toFile(), new FrozenStageCoordinatorFixtureMain.Deployment(

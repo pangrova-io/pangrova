@@ -39,7 +39,21 @@ public interface LanceOrdinaryFileAuthority extends LanceSourceDefinitions.Ordin
     default Optional<FrozenStagePreparation> frozenStagePreparation(String executionId, String tenant,
             String principal, org.pangrova.connector.api.metadata.SourcePublicationReservation reservation,
             org.pangrova.protocol.v2.CatalogExecutionBinding catalog) {
+        return frozenStagePreparation(executionId, tenant, principal, reservation, FrozenStageCatalog.from(catalog));
+    }
+
+    /** Catalog persistence receives the original binding without taking a generated-protocol dependency. */
+    default Optional<FrozenStagePreparation> frozenStagePreparation(String executionId, String tenant,
+            String principal, org.pangrova.connector.api.metadata.SourcePublicationReservation reservation,
+            FrozenStageCatalog catalog) {
         return Optional.empty();
+    }
+
+    record FrozenStageCatalog(String name, String incarnation, long revision) {
+        public static FrozenStageCatalog from(org.pangrova.protocol.v2.CatalogExecutionBinding original) {
+            return new FrozenStageCatalog(original.getCatalogName(), original.getCatalogIncarnationId(),
+                    original.getCatalogRevision());
+        }
     }
 
     record FrozenStagePreparation(org.pangrova.protocol.v2.FrozenStageWriteProjection projection,
@@ -47,6 +61,24 @@ public interface LanceOrdinaryFileAuthority extends LanceSourceDefinitions.Ordin
             String inventorySha256) {
         public FrozenStagePreparation {
             Sha256Digests.requireSha256(inventorySha256, "frozen Stage registered Worker inventory");
+        }
+
+        /** Materialize the persisted projection at the protocol owner, not inside Catalog storage. */
+        public static FrozenStagePreparation fromPersisted(String column, int rows, String projectionSha256,
+                String workerId, String workerDomain, String workerIncarnation, String inventorySha256) {
+            var projection = org.pangrova.protocol.v2.FrozenStageWriteProjection.newBuilder()
+                    .setFileColumn(column).setRows(rows)
+                    .setPhysicalProjectionSha256(com.google.protobuf.ByteString.copyFrom(
+                            java.util.HexFormat.of().parseHex(projectionSha256))).build();
+            return new FrozenStagePreparation(projection, workerId,
+                    new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                            workerDomain, workerIncarnation), inventorySha256);
+        }
+
+        /** Validate the original canonical registered inventory before comparing its identity. */
+        public boolean matchesRegisteredInventory(String persisted) {
+            return matchesInventory(
+                    org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(persisted));
         }
 
         /** Match observed registered capabilities, not just the stable Worker identity. */
