@@ -2,6 +2,7 @@ package org.pangrova.protocol.catalog;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
+import org.pangrova.protocol.v2.LanceScalarIndexPrepareRequest;
 import org.pangrova.protocol.v2.RuntimeCommandType;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -29,6 +30,18 @@ class LanceScalarIndexWorkerQualificationTest {
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> qualification(LanceIndexQualificationRole.SELECTED_READ))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void originalPublicationSegmentCountRequiresItsExactSignedCohort() {
+        var single = qualification(LanceIndexQualificationRole.BUILD);
+        var dual = new LanceScalarIndexWorkerQualification(LanceIndexQualificationRole.BUILD, DIGEST, DIGEST, 2);
+        var original = LanceScalarIndexPrepareRequest.getDefaultInstance();
+        var two = original.toBuilder().setSecondSegmentUuid("00000000-0000-4000-8000-000000000001").build();
+        single.requireOriginalProfile(original);
+        dual.requireOriginalProfile(two);
+        assertThatThrownBy(() -> single.requireOriginalProfile(two)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> dual.requireOriginalProfile(original)).isInstanceOf(IllegalStateException.class);
     }
 
     private static LanceScalarIndexWorkerQualification qualification(LanceIndexQualificationRole role) {

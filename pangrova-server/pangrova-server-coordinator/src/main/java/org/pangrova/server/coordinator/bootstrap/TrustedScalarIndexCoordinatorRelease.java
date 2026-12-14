@@ -23,6 +23,8 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
         var produced = producer.proof();
         var observed = observer.proof();
         if (!produced.acceptance().release().equals(observed.acceptance().release())
+                || VerifiedDatasetDeployment.scalarPublicationCohort(produced).segments()
+                        != VerifiedDatasetDeployment.scalarPublicationCohort(observed).segments()
                 || !Sha256Digests.equalSha256(produced.observedArtifacts().coordinatorSha256(),
                         observed.observedArtifacts().coordinatorSha256())
                 || producer.worker().workerId().equals(observer.worker().workerId())

@@ -91,6 +91,7 @@ public final class VerifiedDatasetDeployment {
             if (producer.acceptance().role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD
                     || observer.acceptance().role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE
                     || scalarWorkerId(producer).equals(scalarWorkerId(observer))
+                    || scalarPublicationCohort(producer).segments() != scalarPublicationCohort(observer).segments()
                     || !producer.acceptance().release().equals(observer.acceptance().release())
                     || !producer.observedArtifacts().equals(observer.observedArtifacts())) {
                 throw new IllegalArgumentException("Expected two independently qualified S3 B-tree Workers");
@@ -107,17 +108,30 @@ public final class VerifiedDatasetDeployment {
 
     /** Require a signed publication role bound to a specific logical Worker. */
     public static String scalarWorkerId(VerifiedRole proof) {
+        return scalarPublicationCohort(proof).workerId();
+    }
+
+    /** A signed publication cohort is either the original one segment or exactly two. */
+    public static ScalarPublicationCohort scalarPublicationCohort(VerifiedRole proof) {
         var acceptance = proof.acceptance();
-        String prefix = "LANCE15:S3:STABLE_ID:BTREE:";
-        String cohort = acceptance.cohorts().iterator().next();
         if ((acceptance.role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD
                 && acceptance.role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE)
-                || acceptance.cohorts().size() != 1 || !cohort.startsWith(prefix)
-                || cohort.length() == prefix.length()) {
+                || acceptance.cohorts().size() != 1) {
             throw new IllegalArgumentException("Expected an independent exact S3 B-tree Worker cohort");
         }
-        return cohort.substring(prefix.length());
+        String cohort = acceptance.cohorts().iterator().next();
+        String single = "LANCE15:S3:STABLE_ID:BTREE:";
+        String dual = "LANCE15:S3:STABLE_ID:BTREE_TWO:";
+        if (cohort.startsWith(single) && cohort.length() > single.length()) {
+            return new ScalarPublicationCohort(cohort.substring(single.length()), 1);
+        }
+        if (cohort.startsWith(dual) && cohort.length() > dual.length()) {
+            return new ScalarPublicationCohort(cohort.substring(dual.length()), 2);
+        }
+        throw new IllegalArgumentException("Expected an independent exact S3 B-tree Worker cohort");
     }
+
+    public record ScalarPublicationCohort(String workerId, int segments) {}
 
     /** Read grants are independent of both publication roles and name exactly one registered process. */
     public static String scalarReadWorkerId(VerifiedRole proof) {

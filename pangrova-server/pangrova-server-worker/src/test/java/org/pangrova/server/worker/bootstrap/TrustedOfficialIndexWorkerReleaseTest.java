@@ -122,6 +122,17 @@ class TrustedOfficialIndexWorkerReleaseTest {
         assertThatThrownBy(() -> pair.forWorker("other")).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarPublication(
                 java.util.Map.of(build, producer))).isInstanceOf(IllegalArgumentException.class);
+        var dualObserver = signed(root, observe, Set.of("LANCE15:S3:STABLE_ID:BTREE_TWO:two"));
+        assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarPublication(
+                Map.of(build, producer, observe, dualObserver))).isInstanceOf(IllegalArgumentException.class);
+        var dualProducer = signed(root, build, Set.of("LANCE15:S3:STABLE_ID:BTREE_TWO:one"));
+        var dualPair = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarPublication(
+                Map.of(build, dualProducer, observe, dualObserver));
+        var deployment = new WorkerDatasetReleaseDeployment.Roles(Optional.empty(), Optional.empty(),
+                Optional.empty(), dualPair, Optional.empty(), Optional.empty(), Optional.empty());
+        assertThat(deployment.indexRoles("one").scalarQualification().orElseThrow().segments()).isEqualTo(2);
+        assertThat(deployment.indexRoles("two").scalarQualification().orElseThrow().segments()).isEqualTo(2);
+        assertThatThrownBy(() -> deployment.indexRoles("other")).isInstanceOf(IllegalArgumentException.class);
         var shared = signed(root, observe, Set.of(prefix + "one"));
         assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarPublication(
                 java.util.Map.of(build, producer, observe, shared))).isInstanceOf(IllegalArgumentException.class);

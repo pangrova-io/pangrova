@@ -6,6 +6,7 @@ import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.v2.CapabilityInventory;
+import org.pangrova.protocol.v2.LanceScalarIndexPrepareRequest;
 import org.pangrova.protocol.v2.RuntimeCommandType;
 
 import java.util.Objects;
@@ -13,10 +14,16 @@ import java.util.Objects;
 /** One independently accepted original S3 B-tree role, bound to a Native capability inventory. */
 @Internal
 public record LanceScalarIndexWorkerQualification(LanceIndexQualificationRole role,
-        String acceptanceEvidenceSha256, String nativeInventorySha256) {
+        String acceptanceEvidenceSha256, String nativeInventorySha256, int segments) {
+    public LanceScalarIndexWorkerQualification(LanceIndexQualificationRole role,
+            String acceptanceEvidenceSha256, String nativeInventorySha256) {
+        this(role, acceptanceEvidenceSha256, nativeInventorySha256, 1);
+    }
+
     public LanceScalarIndexWorkerQualification {
         Objects.requireNonNull(role);
         if ((role != LanceIndexQualificationRole.BUILD && role != LanceIndexQualificationRole.INDEPENDENT_OBSERVE)
+                || segments < 1 || segments > 2
                 || !Sha256Digests.isSha256Hex(acceptanceEvidenceSha256)
                 || !Sha256Digests.isSha256Hex(nativeInventorySha256)) {
             throw new IllegalArgumentException("Expected a signed original scalar publication role");
@@ -29,6 +36,14 @@ public record LanceScalarIndexWorkerQualification(LanceIndexQualificationRole ro
         if (!CanonicalProtocolIdentity.current().equals(actual.getProtocol())
                 || !Sha256Digests.equalSha256(nativeInventorySha256, Sha256Digests.sha256Hex(actual.toByteArray()))) {
             throw new IllegalStateException("Scalar index acceptance belongs to another registered Native release");
+        }
+    }
+
+    /** A previously signed one-segment process cannot serve a two-segment request, or vice versa. */
+    public void requireOriginalProfile(LanceScalarIndexPrepareRequest original) {
+        int requested = original.getSecondSegmentUuid().isEmpty() ? 1 : 2;
+        if (requested != segments) {
+            throw new IllegalStateException("Original scalar request differs from this signed Worker cohort");
         }
     }
 

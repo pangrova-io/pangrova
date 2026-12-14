@@ -58,9 +58,9 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
                 case OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE -> LanceIndexQualificationRole.INDEPENDENT_OBSERVE;
                 default -> throw new IllegalArgumentException("Expected an independent scalar Worker role");
             };
-            org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarWorkerId(proof);
+            var cohort = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarPublicationCohort(proof);
             return new LanceScalarIndexWorkerQualification(role, acceptance.acceptanceSha256(),
-                    proof.observedArtifacts().inventorySha256());
+                    proof.observedArtifacts().inventorySha256(), cohort.segments());
         });
     }
 
