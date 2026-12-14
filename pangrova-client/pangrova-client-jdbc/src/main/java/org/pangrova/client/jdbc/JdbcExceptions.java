@@ -124,7 +124,8 @@ final class JdbcExceptions {
                     DATASET_READ_CARDINALITY_MISMATCH,
                     // The peer answered in a way its own published contract does not allow, which is a
                     // wire defect regardless of which exchange observed it.
-                    INVALID_FILE_RESPONSE, INVALID_DATASET_METADATA_RESPONSE, INVALID_DATASET_READ_RESPONSE,
+                    INVALID_FILE_RESPONSE, INVALID_BLOB_WINDOW, INVALID_DATASET_METADATA_RESPONSE,
+                    INVALID_DATASET_READ_RESPONSE,
                     INVALID_QUERY_DIAGNOSTICS_RESPONSE, INVALID_SQL_SESSION_RESPONSE, INVALID_CANCEL_RESPONSE,
                     INVALID_QUERY_STATUS_RESPONSE, INVALID_QUERY_RECOVERY_RESPONSE,
                     INVALID_SERVER_INFO_RESPONSE,

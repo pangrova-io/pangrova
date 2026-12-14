@@ -109,6 +109,17 @@ class JdbcExceptionClassificationTest {
         }
     }
 
+    @Test
+    void invalidBlobWindowPreservesProtocolStateAndCode() {
+        var cause = new PangrovaProtocolException("INVALID_BLOB_WINDOW", "Invalid Blob window", -1);
+        Throwable translated = JdbcExceptions.toSqlException(cause);
+        assertThat(translated).isInstanceOfSatisfying(PangrovaSQLException.class, error -> {
+            assertThat(error.getSQLState()).isEqualTo("08P01");
+            assertThat(error.errorCode()).isEqualTo("INVALID_BLOB_WINDOW");
+            assertThat(error.getCause()).isSameAs(cause);
+        });
+    }
+
     /**
      * An owner projection always reports its live version and drain evidence, so a status that
      * claims durable retirement on the live route is a wire defect rather than a result state.
