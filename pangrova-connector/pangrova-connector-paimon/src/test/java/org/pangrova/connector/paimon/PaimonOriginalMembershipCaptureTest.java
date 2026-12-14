@@ -58,7 +58,9 @@ class PaimonOriginalMembershipCaptureTest {
         var members = rows(scope, 2);
         var reads = new java.util.concurrent.atomic.AtomicInteger();
         var active = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var ownerChecks = new java.util.concurrent.atomic.AtomicInteger();
         var cache = new PaimonRetainedMemberLookup(scope, location, 1, 8_192, () -> {
+            ownerChecks.incrementAndGet();
             if (!active.get()) throw new IllegalStateException("original owner retired");
         }, key -> {
             reads.incrementAndGet();
@@ -69,6 +71,7 @@ class PaimonOriginalMembershipCaptureTest {
         assertThat(cache.find(first.uri()).orElseThrow().revision().versionId()).isEqualTo(first.version());
         assertThat(cache.find(first.uri()).orElseThrow().sha256()).isEqualTo(first.sha256());
         assertThat(reads.get()).isOne();
+        assertThat(ownerChecks.get()).isEqualTo(3); // Two on a miss, one on the following hit.
         assertThat(cache.find(second.uri())).isPresent();
         assertThat(cache.find(first.uri())).isPresent();
         assertThat(reads.get()).isEqualTo(3);

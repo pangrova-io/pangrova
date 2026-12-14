@@ -47,15 +47,13 @@ final class PaimonRetainedMemberLookup {
     }
 
     Optional<PaimonRetainedObjects.Member> find(String uri) throws IOException {
-        requireOwner.run();
         String key = StorageObjectScope.object(scheme, scope.tableRoot(), uri);
         if (!key.equals(uri)) throw new IOException("Paimon member lookup requires an exact canonical object key");
         var cached = cached(key);
-        if (cached.isPresent()) {
-            requireOwner.run();
-            return cached;
-        }
-        // Never hold the cache lock across a potentially remote admitted lookup.
+        // Cache access is local only. Validate ownership once before exposing a hit;
+        // the potentially blocking catalog point read must still be fenced on both sides.
+        requireOwner.run();
+        if (cached.isPresent()) return cached;
         var receipt = original.apply(key);
         requireOwner.run();
         if (receipt.isEmpty()) return Optional.empty();

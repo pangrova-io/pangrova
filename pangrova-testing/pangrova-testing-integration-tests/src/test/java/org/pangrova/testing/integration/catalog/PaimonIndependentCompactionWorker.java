@@ -38,6 +38,8 @@ import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
 import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
 import org.pangrova.protocol.catalog.PaimonStageMessages;
 import org.pangrova.protocol.catalog.PaimonStageExchange;
+import org.pangrova.protocol.catalog.enums.PaimonStageOperation;
+import org.pangrova.protocol.catalog.CompactionStageLocator;
 import org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations;
 import org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority;
 import org.pangrova.server.coordinator.bootstrap.CompactionStageControlTransport;
@@ -54,7 +56,10 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -188,6 +193,7 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
             String stageCredential) {
         var stages = new PaimonWorkerStageOperations(new JdbcCompactionWorkerAuthority(db),
                 revision -> new JdbcPaimonCompactionAuthority(db, revision)::openIssuedStage);
+        var originalReads = new ConcurrentHashMap<CompactionStageLocator, Set<PaimonStageOperation>>();
         try {
             var settings = new CompactionStageControlTransport.Settings(
                     new java.net.InetSocketAddress("127.0.0.1", 0),
@@ -197,16 +203,24 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
                     ("Bearer " + stageCredential).equals(authorization)
                             ? java.util.Optional.ofNullable(peer.get()) : java.util.Optional.empty(), java.util.List.of(
                                 new CompactionStageControlTransport.Endpoint<>(PaimonStageExchange.PATH,
-                                    PaimonStageMessages.Call.class, stages::execute)));
-            return new StageControl(transport, stages);
+                                    PaimonStageMessages.Call.class, (owner, call) -> {
+                                        var reply = stages.execute(owner, call);
+                                        if (call.operation() == PaimonStageOperation.MEMBERS
+                                                || call.operation() == PaimonStageOperation.MEMBER) {
+                                            originalReads.computeIfAbsent(call.ref(), ignored ->
+                                                    ConcurrentHashMap.newKeySet()).add(call.operation());
+                                        }
+                                        return reply;
+                                    })));
+            return new StageControl(transport, stages, originalReads);
         } catch (RuntimeException | Error failure) {
             stages.close();
             throw failure;
         }
     }
 
-    private record StageControl(CompactionStageControlTransport transport, PaimonWorkerStageOperations operations)
-            implements AutoCloseable {
+    private record StageControl(CompactionStageControlTransport transport, PaimonWorkerStageOperations operations,
+            ConcurrentMap<CompactionStageLocator, Set<PaimonStageOperation>> originalReads) implements AutoCloseable {
         @Override
         public void close() {
             transport.close();
@@ -231,6 +245,8 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
     }
 
     TaskReport stage(TaskRequest request) throws Exception {
+        var locator = CompactionStageLocator.of(request);
+        stageControl.originalReads().remove(locator); // Do not count any earlier preflight activity.
         var submitted = send("POST", "", SubmitTaskRequest.from(request).encode());
         assertThat(submitted.statusCode()).withFailMessage(() -> diagnostic(directory))
                 .isEqualTo(HttpURLConnection.HTTP_OK);
@@ -248,6 +264,9 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
                         .map(report -> report.terminalEvidence().report().getError().getMessage()).toList()
                         + "\n" + diagnostic(directory)));
         assertThat(actual.workerId()).isEqualTo(endpoint.workerId());
+        assertThat(stageControl.originalReads().getOrDefault(locator, Set.of()))
+                .as("the original independent Worker used both membership pages and exact point reads")
+                .containsExactlyInAnyOrder(PaimonStageOperation.MEMBERS, PaimonStageOperation.MEMBER);
         return actual.terminalEvidence().report();
     }
 
