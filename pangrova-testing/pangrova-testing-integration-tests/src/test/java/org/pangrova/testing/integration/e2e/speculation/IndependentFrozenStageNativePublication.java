@@ -71,6 +71,12 @@ final class IndependentFrozenStageNativePublication {
                 SecretReference.of("ENV", "PANGROVA_E2E_FILE_CAPABILITY_KEY")));
         var worker = processes.bindFrozenStageWorkers(root, keys, 1, 1 << 20);
         processes.enrollOrdinaryWorkers();
+        long bootstrapCoordinator = processes.coordinatorPid();
+        processes.bootCanonicalFrozenStageCoordinator(root);
+        assertThat(processes.coordinatorPid()).isNotEqualTo(bootstrapCoordinator);
+        assertThat(processes.stageWorkerRegistration().workerExecutionIdentity())
+                .isEqualTo(worker.workerExecutionIdentity());
+        assertThat(processes.query("SELECT 42", ResultProtocol.GRPC_TLS).output()).contains("42");
 
         byte[] input = {4, 7, 19, 86, 101};
         String key = "media.bin";

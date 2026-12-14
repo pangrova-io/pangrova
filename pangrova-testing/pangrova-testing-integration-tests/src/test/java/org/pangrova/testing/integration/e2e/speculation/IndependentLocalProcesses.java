@@ -95,6 +95,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private List<String> coordinatorReleaseArguments = List.of();
     private int ordinaryReceiptPort;
     private CoordinatorQualification coordinatorQualification;
+    private boolean canonicalFrozenStageCoordinator;
     private List<String> stageWorkerReleaseArguments = List.of();
     private String artifactRoot;
     private Path ossQualificationCa;
@@ -634,7 +635,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             fixtures.add(fixture);
             fixtures.addAll(coordinatorQualification.supportingFixtures());
             classpath = ProcessFixtureClasspath.append(classpath, fixtures);
-            main = fixture.getName();
+            if (!canonicalFrozenStageCoordinator) main = fixture.getName();
         }
         coordinator = launch("coordinator", classpath, main,
                 artifacts.coordinatorPlugins(), coordinatorYaml(cdcKafkaBootstrap != null || indexing ? "COMBINED" : "QUERY"),
@@ -892,8 +893,17 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return worker;
     }
 
-    /** Use the existing authenticated Coordinator entry and leave the exact Worker installed. */
+    /** Boots the production Coordinator main with the existing exact FILE control fixture. */
+    void bootCanonicalFrozenStageCoordinator(Path directory) throws Exception {
+        restartFrozenStageCoordinator(directory, true);
+    }
+
+    /** Replays through the authenticated typed submission hook, with no public exact FILE endpoint. */
     void restartWithFrozenStageQualification(Path directory) throws Exception {
+        restartFrozenStageCoordinator(directory, false);
+    }
+
+    private void restartFrozenStageCoordinator(Path directory, boolean canonicalMain) throws Exception {
         var root = directory.toRealPath();
         var deployment = JsonMapperFactory.shared().readValue(root.resolve("deployment.json").toFile(),
                 FrozenStageCoordinatorFixtureMain.Deployment.class);
@@ -902,7 +912,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
             throw new IllegalStateException("Stage fixture does not name the original registered Worker");
         }
         restartStageCoordinatorKeepingWorkers(() -> {
-            coordinatorReleaseArguments = List.of();
+            canonicalFrozenStageCoordinator = canonicalMain;
+            coordinatorReleaseArguments = canonicalMain ? List.of(
+                    "--exact-stage-coordinator-trust-key", root.resolve("trust-key").toString(),
+                    "--exact-stage-coordinator-release", root.resolve("coordinator-release.json").toString(),
+                    "--exact-stage-coordinator-settings", root.resolve("deployment.json").toString()) : List.of();
             coordinatorQualification = new CoordinatorQualification(FrozenStageCoordinatorFixtureMain.class,
                     FrozenStageCoordinatorFixtureMain.DIRECTORY_PROPERTY, root, List.of());
         });
@@ -1565,7 +1579,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
         }
         if (stageStorage != null) {
             command.addAll(stageStorage.jvmOptions());
-            if ("coordinator".equals(name) && !FrozenStageCoordinatorFixtureMain.class.getName().equals(mainClass)) {
+            if ("coordinator".equals(name) && !canonicalFrozenStageCoordinator
+                    && !FrozenStageCoordinatorFixtureMain.class.getName().equals(mainClass)) {
                 command.add("-Dpangrova.stage-import.managed-backend-sha256=" + stageStorage.backendSha256());
             }
         }
