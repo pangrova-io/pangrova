@@ -34,6 +34,26 @@ import org.junit.jupiter.api.Test;
 class LeafStageDispatcherPartitionAlignmentTest {
 
     @Test
+    void retainedPaimonHistoryRequiresItsOwnExactPlacementRole() {
+        var ports = new NativeReadReceiptPorts();
+        var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("lake").build();
+        var accepted = new org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource(
+                catalog, "tenant", "s3://bucket/warehouse/table", "lake.db.table$snapshots");
+        var other = new org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource(
+                catalog, "other", "s3://bucket/warehouse/table", "lake.db.table$snapshots");
+        var worker = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active("history", "worker.test", 8080, 9090);
+        var unrelated = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active("ordinary", "other.test", 8080, 9090);
+        ports.bindPrivatePaimonOssLogicalRead((source, candidate) -> true);
+        assertThat(ports.supportsPaimonSnapshotHistory(accepted, worker)).isFalse();
+        ports.bindPrivatePaimonSnapshotHistory((scope, candidate) -> scope.equals(accepted) && candidate == worker);
+        assertThat(ports.supportsPaimonSnapshotHistory(accepted, worker)).isTrue();
+        assertThat(ports.supportsPaimonSnapshotHistory(other, worker)).isFalse();
+        assertThat(ports.supportsPaimonSnapshotHistory(accepted, unrelated)).isFalse();
+        assertThatThrownBy(() -> ports.bindPrivatePaimonSnapshotHistory((scope, candidate) -> true))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("already installed");
+    }
+
+    @Test
     void everyMaterializedDistributionStartsTheNativeProducer() {
         for (ShuffleType distribution : List.of(
                 ShuffleType.HASH, ShuffleType.BROADCAST,

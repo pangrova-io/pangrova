@@ -43,6 +43,8 @@ import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.execution.BoundExecutionPlan;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract;
+import org.pangrova.protocol.source.PaimonOssLogicalReadContract;
 import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
@@ -447,7 +449,7 @@ final class LeafStageDispatcher {
     private WorkerInfo selectCohortWorker(LeafDispatch input, PreparedDispatch prepared, int partition, long work,
             List<OperatorBinding> bindings, Map<WorkerExecutionIdentity, Double> windowWork,
             Map<WorkerExecutionIdentity, Integer> assigned) {
-        var retained = paimonOssLogicalPlacement(input, prepared, partition);
+        var retained = retainedPaimonPlacement(input, prepared, partition);
         if (retained.isPresent()) {
             return prepared.placement().selectMatchingCohortWorker(input.session().tenantId(),
                     prepared.partitionFilePaths().get(partition), bindings, work, windowWork, assigned,
@@ -463,11 +465,31 @@ final class LeafStageDispatcher {
                 bindings, work, windowWork, assigned);
     }
 
+    private Optional<java.util.function.Predicate<WorkerInfo>> retainedPaimonPlacement(
+            LeafDispatch input, PreparedDispatch prepared, int partition) {
+        var splits = prepared.partitionedSplits().get(partition);
+        if (splits.stream().noneMatch(PaimonAcceptedSnapshotReadContract::isCandidate)) {
+            return paimonOssLogicalPlacement(input, prepared, partition);
+        }
+        if (input.writeConfig() != null || input.indexReadWorker().isPresent()
+                || !input.boundPlan().operatorBindings().isEmpty()) {
+            throw new IllegalArgumentException("Paimon snapshot history requires its original READ stage");
+        }
+        var tenant = input.session().tenantId();
+        var history = splits.stream().filter(PaimonAcceptedSnapshotReadContract::isCandidate)
+                .map(split -> PaimonAcceptedSnapshotReadContract.placementSource(split, tenant)).distinct().toList();
+        if (splits.stream().anyMatch(PaimonOssLogicalReadContract::isCandidate)) {
+            throw new IllegalArgumentException("Paimon OSS logical tasks cannot include snapshot history splits");
+        }
+        return Optional.of(worker -> history.stream()
+                .allMatch(scope -> retainedReadPlacement.supportsPaimonSnapshotHistory(scope, worker)));
+    }
+
     private Optional<java.util.function.Predicate<WorkerInfo>> paimonOssLogicalPlacement(
             LeafDispatch input, PreparedDispatch prepared, int partition) {
         var splits = prepared.partitionedSplits().get(partition);
         if (splits.stream().noneMatch(
-                org.pangrova.protocol.source.PaimonOssLogicalReadContract::isCandidate)) {
+                PaimonOssLogicalReadContract::isCandidate)) {
             return Optional.empty();
         }
         if (input.writeConfig() != null || input.indexReadWorker().isPresent()
@@ -475,9 +497,9 @@ final class LeafStageDispatcher {
             throw new IllegalArgumentException("Paimon OSS logical placement requires its original READ stage");
         }
         var tenant = input.session().tenantId();
-        var source = org.pangrova.protocol.source.PaimonOssLogicalReadContract.source(splits.get(0), tenant);
+        var source = PaimonOssLogicalReadContract.source(splits.get(0), tenant);
         for (var split : splits) {
-            if (!source.equals(org.pangrova.protocol.source.PaimonOssLogicalReadContract.source(split, tenant))) {
+            if (!source.equals(PaimonOssLogicalReadContract.source(split, tenant))) {
                 throw new IllegalArgumentException("Paimon OSS logical placement requires one original retained scope");
             }
         }
@@ -486,7 +508,7 @@ final class LeafStageDispatcher {
 
     private WorkerInfo selectWorker(LeafDispatch input, PreparedDispatch prepared, int partition, long work,
             Map<WorkerExecutionIdentity, Double> windowWork) {
-        var retained = paimonOssLogicalPlacement(input, prepared, partition);
+        var retained = retainedPaimonPlacement(input, prepared, partition);
         if (retained.isPresent()) {
             return prepared.placement().selectMatchingScanWorker(input.session().tenantId(),
                     prepared.partitionFilePaths().get(partition), input.boundPlan().operatorBindings(),

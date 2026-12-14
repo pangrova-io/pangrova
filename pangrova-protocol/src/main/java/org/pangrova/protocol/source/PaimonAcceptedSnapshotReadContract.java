@@ -6,6 +6,7 @@ import java.util.UUID;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.FileFormat;
@@ -39,6 +40,14 @@ public final class PaimonAcceptedSnapshotReadContract {
             bytes += payload;
             requireRoot(split, task.getSecurity().getTenantId());
         }
+    }
+
+    /** Stable placement scope; each split continues to prove its own immutable publication separately. */
+    public record PlacementSource(CatalogExecutionBinding catalog, String tenant, String tableRoot,
+            String relation) {}
+
+    public static PlacementSource placementSource(DataSplit split, String tenant) {
+        return new PlacementSource(split.getCatalog(), tenant, requireRoot(split, tenant), split.getSourceId());
     }
 
     /** Return the original table root for lease validation, never the virtual read-unit locator. */
