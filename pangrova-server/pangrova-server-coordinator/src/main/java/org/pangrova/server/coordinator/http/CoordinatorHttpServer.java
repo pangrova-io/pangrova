@@ -112,40 +112,6 @@ public final class CoordinatorHttpServer {
         handler.addServlet(new ServletHolder(new ServletContainer(config)), "/*");
     }
 
-    /**
-     * Convenience constructor for callers that pass individual parameters.
-     * Delegates to the primary constructor via CoordinatorHttpServerDependencies.
-     */
-    public CoordinatorHttpServer(int port, TaskStatusReceiver receiver,
-                                  QueryManager queryManager, TracingHttpFilter tracingHttpFilter) {
-        this(port, new CoordinatorHttpServerContext(
-                receiver, queryManager, tracingHttpFilter, null, null, null, null, null, null, null, null, null,
-                null, null, null, null, null, null, null, null, null, null, null));
-    }
-
-    /**
-     * Convenience constructor with authentication support.
-     */
-    public CoordinatorHttpServer(int port, TaskStatusReceiver receiver,
-                                  QueryManager queryManager, TracingHttpFilter tracingHttpFilter,
-                                  AuthenticationManager authenticationManager) {
-        this(port, new CoordinatorHttpServerContext(
-                receiver, queryManager, tracingHttpFilter, authenticationManager, null, null, null, null, null, null,
-                null, null, null, null, null, null, null, null, null, null, null, null, null));
-    }
-
-    /**
-     * Convenience constructor with health check endpoint.
-     */
-    public CoordinatorHttpServer(int port, TaskStatusReceiver receiver,
-                                  QueryManager queryManager, TracingHttpFilter tracingHttpFilter,
-                                  AuthenticationManager authenticationManager,
-                                  HealthCheckEndpoint healthCheckEndpoint) {
-        this(port, new CoordinatorHttpServerContext(
-                receiver, queryManager, tracingHttpFilter, authenticationManager, healthCheckEndpoint, null, null,
-                null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null));
-    }
-
     /** Reserves the real endpoint while the Coordinator prepares its execution authority. */
     public void bind() throws java.io.IOException {
         try {

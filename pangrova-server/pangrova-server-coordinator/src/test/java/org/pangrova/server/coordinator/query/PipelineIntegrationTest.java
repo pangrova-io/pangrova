@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.query;
 
+import org.pangrova.server.coordinator.http.CoordinatorHttpServerContext;
 import org.pangrova.coordinator.testinfra.QueryManagerTestContexts;
 
 import org.pangrova.query.api.enums.QueryState;
@@ -86,7 +87,9 @@ class PipelineIntegrationTest {
         // 3. Start CoordinatorHttpServer on random port to receive status reports
         taskStatusReceiver = new TaskStatusReceiver(
                 TaskStatusReceiverContext.withoutSpeculation(queryManager, taskTracker, workerManager, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
-        coordinatorHttpServer = new CoordinatorHttpServer(0, taskStatusReceiver, queryManager, TRACING_FILTER);
+        coordinatorHttpServer = new CoordinatorHttpServer(0, new CoordinatorHttpServerContext(
+                taskStatusReceiver, queryManager, TRACING_FILTER, null, null, null, null, null, null, null, null,
+                () -> 1L, null, null, null, null, null, null, null, null, null, null, null));
         coordinatorHttpServer.start();
 
         var dagEngine = orchestrator.dagEngine();
