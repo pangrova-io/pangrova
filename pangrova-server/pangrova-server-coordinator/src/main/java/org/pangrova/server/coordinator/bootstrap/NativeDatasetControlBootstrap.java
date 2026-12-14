@@ -411,8 +411,17 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
 
     private synchronized Optional<WorkerNativeDatasetControl.ScalarIndexWorkerQualification>
             currentScalarIndexQualification() {
-        return !scalarIndexPublicationInstalled() ? Optional.empty()
-                : Optional.of(this::currentScalarIndexWorkerMatches);
+        if (!scalarIndexPublicationInstalled()) return Optional.empty();
+        int segments = scalarIndexRelease.segmentCount();
+        return Optional.of(new WorkerNativeDatasetControl.ScalarIndexWorkerQualification() {
+            @Override
+            public boolean qualifies(org.pangrova.coordinator.worker.WorkerInfo worker, boolean observer) {
+                return currentScalarIndexWorkerMatches(worker, observer);
+            }
+
+            @Override
+            public int segmentCount() { return segments; }
+        });
     }
 
     private synchronized boolean currentScalarIndexWorkerMatches(

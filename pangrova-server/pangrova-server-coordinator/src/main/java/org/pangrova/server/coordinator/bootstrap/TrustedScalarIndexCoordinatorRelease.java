@@ -33,6 +33,10 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
         }
     }
 
+    public int segmentCount() {
+        return VerifiedDatasetDeployment.scalarPublicationCohort(producer.proof()).segments();
+    }
+
     /** A signed role cannot be reused with an inventory from another registered process. */
     public record WorkerRole(WorkerInfo worker, VerifiedRole proof) {
         public WorkerRole {

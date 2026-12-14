@@ -175,6 +175,12 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
         return HexFormat.of().formatHex(digest.digest());
     }
 
+    /** Select a qualified profile without changing any of the original source or budget facts. */
+    public LanceScalarIndexProposal withSegmentCount(int segments) {
+        return segments == segmentCount ? this : new LanceScalarIndexProposal(executionId, principal, source, target,
+                closure, sourceData, fieldId, fieldName, indexName, kind, budget, segments);
+    }
+
     /**
      * Restore the profile of a previously issued operation without deriving it
      * from the current release configuration. All other proposal facts stay fixed.
@@ -184,8 +190,7 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
             return this;
         }
         if (segmentCount == 2 || (kind == SourceScalarIndexKind.BTREE && budget.indexMembers() >= 2)) {
-            var alternate = new LanceScalarIndexProposal(executionId, principal, source, target, closure, sourceData,
-                    fieldId, fieldName, indexName, kind, budget, segmentCount == 1 ? 2 : 1);
+            var alternate = withSegmentCount(segmentCount == 1 ? 2 : 1);
             if (Sha256Digests.equalSha256(alternate.fingerprint(), recorded)) {
                 return alternate;
             }

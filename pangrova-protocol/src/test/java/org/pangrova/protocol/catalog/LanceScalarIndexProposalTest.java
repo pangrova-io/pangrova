@@ -101,6 +101,9 @@ class LanceScalarIndexProposalTest {
         var dual = new LanceScalarIndexProposal("query", "alice", source, target, closure, data,
                 17, "id", "id_idx", SourceScalarIndexKind.BTREE, budget, 2);
         assertThat(dual.fingerprint()).isNotEqualTo(proposal.fingerprint());
+        assertThat(proposal.withSegmentCount(2)).isEqualTo(dual);
+        assertThat(dual.withSegmentCount(1)).isEqualTo(proposal);
+        assertThat(proposal.withSegmentCount(1)).isSameAs(proposal);
         assertThat(proposal.forRecordedFingerprint(dual.fingerprint())).isEqualTo(dual);
         assertThat(dual.forRecordedFingerprint(proposal.fingerprint())).isEqualTo(proposal);
         assertThat(proposal.forRecordedFingerprint(proposal.fingerprint())).isSameAs(proposal);

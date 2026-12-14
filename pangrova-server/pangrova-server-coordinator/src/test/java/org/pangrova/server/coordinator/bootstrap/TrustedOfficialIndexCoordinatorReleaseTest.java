@@ -69,6 +69,16 @@ class TrustedOfficialIndexCoordinatorReleaseTest {
         var release = new TrustedScalarIndexCoordinatorRelease(build, observe);
         assertThat(release.producer().worker()).isSameAs(producer);
         assertThat(release.observer().worker()).isSameAs(observer);
+        assertThat(release.segmentCount()).isEqualTo(1);
+        var dualBuild = new TrustedScalarIndexCoordinatorRelease.WorkerRole(producer,
+                signed(root, producer, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
+                        Set.of("LANCE15:S3:STABLE_ID:BTREE_TWO:scalar-build")));
+        var dualObserve = new TrustedScalarIndexCoordinatorRelease.WorkerRole(observer,
+                signed(root, observer, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE,
+                        Set.of("LANCE15:S3:STABLE_ID:BTREE_TWO:scalar-observe")));
+        assertThat(new TrustedScalarIndexCoordinatorRelease(dualBuild, dualObserve).segmentCount()).isEqualTo(2);
+        assertThatThrownBy(() -> new TrustedScalarIndexCoordinatorRelease(dualBuild, observe))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThat(release.producer().matches(producer)).isTrue();
         assertThat(release.producer().matches(observer)).isFalse();
         assertThat(release.observer().matches(observer.withHealthState(

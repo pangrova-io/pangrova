@@ -331,6 +331,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     @FunctionalInterface
     public interface ScalarIndexWorkerQualification {
         boolean qualifies(WorkerInfo worker, boolean independentObserver);
+
+        /** Existing independently qualified releases remain single-segment. */
+        default int segmentCount() { return 1; }
     }
 
     /** The original private installation must qualify each registered process for this exact SDK profile. */
@@ -2558,7 +2561,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     @Override
     public SourceSnapshot publishScalarIndex(ConnectorSession session,
             SourceScalarIndexIntent intent, byte[] originalAuthorizationScope) {
-        dependencies.requireScalarIndexQualification();
+        int segments = dependencies.requireScalarIndexQualification().segmentCount();
         if (StorageObjectScope.remoteProvider(intent.base().table().datasetUri())
                 .filter(provider -> provider == StorageType.S3).isEmpty()) {
             throw new UnsupportedOperationException("Scalar index release covers only retained S3 sources");
@@ -2582,6 +2585,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 if (!principal.equals(issued.request().wire().getSecurity())) {
                     throw new IllegalArgumentException("Scalar index retry differs from its original principal");
                 }
+                if (issued.request().proposal().segmentCount() != segments) {
+                    throw new IllegalStateException("Scalar retry needs the signed pair for its original segment mode");
+                }
             } else {
                 var selected = selectScalarIndexWorker(false, Optional.empty());
                 selectScalarIndexWorker(true, Optional.of(selected.worker()));
@@ -2589,7 +2595,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 var now = java.time.Instant.now();
                 long timestamp = Math.addExact(Math.multiplyExact(now.getEpochSecond(), NANOS_PER_SECOND),
                         now.getNano());
-                var request = LanceScalarIndexEvidence.request(proposal,
+                var request = LanceScalarIndexEvidence.request(proposal.withSegmentCount(segments),
                         catalogBinding(), principal, ScalarIndexDispatcher.evidenceLease(lease),
                         selected.worker(), timestamp);
                 issued = authority.issueIndex(request, selected.endpoint().toString(), originalAuthorizationScope);
