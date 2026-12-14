@@ -26,6 +26,8 @@ class PaimonOriginalMembershipCaptureTest {
             var general = PaimonCatalogAppendSession.retained(scope, location, rows.iterator());
             assertThat(captured.members()).isEqualTo(general.members());
             assertThat(captured.identityBytes()).isEqualTo(general.identityBytes());
+            assertThatThrownBy(() -> captured.members().clear()).isInstanceOf(UnsupportedOperationException.class);
+            assertThatThrownBy(() -> general.members().clear()).isInstanceOf(UnsupportedOperationException.class);
             // Independently open the original read view and its borrowed staging view
             // against the same canonical source; no provider lookup is necessary.
             for (int i = 0; i < 2; i++) {
@@ -34,6 +36,19 @@ class PaimonOriginalMembershipCaptureTest {
             }
             assertThat(captured.members()).hasSize(rows.size());
         }
+    }
+
+    @Test
+    void compactLookupRejectsDuplicateAndForeignMembershipRatherThanFallingBack() {
+        var location = location(StorageType.S3);
+        var scope = scope(location);
+        var original = rows(scope, 1).get(0);
+        var foreign = new CatalogObjectMembership.Receipt("foreign", original.uri(),
+                original.version(), original.bytes(), original.sha256());
+        assertThatThrownBy(() -> PaimonCatalogAppendSession.retained(scope, location,
+                List.of(original, original).iterator())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> PaimonCatalogAppendSession.retained(scope, location,
+                List.of(foreign).iterator())).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

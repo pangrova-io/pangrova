@@ -55,12 +55,13 @@ final class PaimonRetainedObjects {
         capturedPublication = null;
     }
 
-    private PaimonRetainedObjects(CatalogObjectMembership.Scope scope, OrderedCapture capture,
-            ObjectLocation location, CatalogObjectMembership sealed) {
+    private PaimonRetainedObjects(CatalogObjectMembership.Scope scope, ReceiptCapture capture,
+            CapturedPublication proof) {
         this.scope = scope;
+        if (capture.members.isEmpty()) throw new IllegalArgumentException("Invalid pin size");
         this.exact = Map.copyOf(capture.members);
         this.identityBytes = capture.identityBytes;
-        this.capturedPublication = new CapturedPublication(location.revisionScopeSha256(), sealed.digest(scope));
+        this.capturedPublication = proof;
     }
 
     private record CapturedPublication(String route, String membership) {}
@@ -77,17 +78,26 @@ final class PaimonRetainedObjects {
         if (count <= 0 || count > PaimonManifestClosure.Budget.MAX_OBJECTS) {
             throw new IllegalArgumentException("Paimon original catalog member inventory exceeds its bound");
         }
-        var capture = new OrderedCapture(scope, count, location, rows);
+        var capture = new ReceiptCapture(scope, count, location, rows);
         var sealed = CatalogObjectMembership.retained(scope, capture);
-        if (sealed.objectCount(scope) != count
-                || !Sha256Digests.equalSha256(sealed.digest(scope), membership)) {
+        String digest = sealed.digest(scope);
+        if (sealed.objectCount(scope) != count || !Sha256Digests.equalSha256(digest, membership)) {
             throw new IllegalArgumentException("Paimon publication inventory does not match its accepted membership");
         }
-        return new PaimonRetainedObjects(scope, capture, location, sealed);
+        return new PaimonRetainedObjects(scope, capture,
+                new CapturedPublication(location.revisionScopeSha256(), digest));
     }
 
-    /** Every row is checked as it enters the same digest and the same exact SDK lookup. */
-    private static final class OrderedCapture implements Iterator<CatalogObjectMembership.Receipt> {
+    /** Builds a compact immutable lookup once; the caller still proves the original publication before use. */
+    static PaimonRetainedObjects captureReceipts(CatalogObjectMembership.Scope scope, ObjectLocation location,
+            Iterator<CatalogObjectMembership.Receipt> rows) {
+        var capture = new ReceiptCapture(scope, PaimonManifestClosure.Budget.MAX_OBJECTS, location, rows);
+        while (capture.hasNext()) capture.next();
+        return new PaimonRetainedObjects(scope, capture, null);
+    }
+
+    /** Builds one bounded SDK lookup and feeds the original rows to the optional ordered digest. */
+    private static final class ReceiptCapture implements Iterator<CatalogObjectMembership.Receipt> {
         private final CatalogObjectMembership.Scope scope;
         private final long count;
         private final String scheme;
@@ -96,7 +106,7 @@ final class PaimonRetainedObjects {
         private final Map<String, Member> members = new HashMap<>();
         private long identityBytes;
 
-        private OrderedCapture(CatalogObjectMembership.Scope scope, long count, ObjectLocation location,
+        private ReceiptCapture(CatalogObjectMembership.Scope scope, long count, ObjectLocation location,
                 Iterator<CatalogObjectMembership.Receipt> rows) {
             this.scope = scope;
             this.count = count;

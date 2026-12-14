@@ -22,7 +22,6 @@ import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
-import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
@@ -34,7 +33,6 @@ import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.Serial;
 import java.net.URI;
-import java.util.HashMap;
 import java.util.Objects;
 import java.util.Iterator;
 import java.util.Optional;
@@ -505,22 +503,7 @@ public final class PaimonCatalogAppendSession {
 
     static PaimonRetainedObjects retained(CatalogObjectMembership.Scope scope, ObjectLocation location,
             Iterator<CatalogObjectMembership.Receipt> rows) {
-        var map = new HashMap<String, PaimonRetainedObjects.Member>();
-        long used = 0;
-        while (rows.hasNext()) {
-            var row = rows.next();
-            StorageObjectScope.object(URI.create(scope.tableRoot()).getScheme(), scope.tableRoot(), row.uri());
-            var version = location.exactRevision(row.uri().substring(scope.tableRoot().length() + 1),
-                    row.version(), row.bytes());
-            var member = new PaimonRetainedObjects.Member(row.namespaceId(), version, row.sha256());
-            used += member.identityBytes() + row.uri().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
-            if (used > PaimonManifestClosure.Budget.MAX_PATH_BYTES
-                    || map.size() >= PaimonManifestClosure.Budget.MAX_OBJECTS
-                    || map.putIfAbsent(row.uri(), member) != null) {
-                throw new IllegalArgumentException("Paimon original catalog member inventory exceeds its bound");
-            }
-        }
-        return new PaimonRetainedObjects(scope, map);
+        return PaimonRetainedObjects.captureReceipts(scope, location, rows);
     }
 
     @FunctionalInterface private interface Open {
