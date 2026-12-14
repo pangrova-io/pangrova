@@ -39,6 +39,10 @@ import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
+import org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract;
+import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
 import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
@@ -255,6 +259,21 @@ class PaimonRetainedCompactionPagesTest {
             PaimonAcceptedRequest current, PaimonInitialSchema seed, SourceCatalogDeclaration catalog) {
         var key = new SourceTableKey("tenant", new SchemaTableName("db", "events"));
         var upper = new PaimonServingCatalog.Selected(current.accepted(), seed, catalog);
+        var scope = PaimonSnapshotHistoryQualification.source(upper);
+        assertThat(scope).isEqualTo(PaimonAcceptedSnapshotReadContract.placementSource(
+                PaimonAcceptedSnapshot.metadataSplit(first, catalog), "tenant"));
+        var worker = new WorkerExecutionIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString());
+        var replacement = new WorkerExecutionIdentity(worker.admissionDomainId(), UUID.randomUUID().toString());
+        var inventory = ActualNativeCatalogue.inventory();
+        var qualification = new PaimonSnapshotHistoryQualification(
+                Set.of(PaimonSnapshotHistoryQualification.cohort(scope, worker)),
+                Sha256Digests.sha256Hex(inventory.toByteArray()));
+        qualification.requireInventory(inventory);
+        assertThat(qualification.supports(scope, worker, inventory)).isTrue();
+        assertThat(qualification.supports(scope, replacement, inventory)).isFalse();
+        assertThat(qualification.supports(scope, worker, inventory.toBuilder()
+                .setNativeEngineVersion("different-release").build())).isFalse();
+
         var source = new PaimonSnapshotHistorySplitSource(host, key, upper, authority, pins::get,
                 SplitPlanningBudget.standard());
         assertThat(source.isFinished()).isFalse();
