@@ -36,6 +36,8 @@ final class IcebergRetainedEqualityProjection {
             this.available = available;
         }
 
+        int remaining() { return available; }
+
         private void reserve(int bytes) throws IOException {
             if (bytes <= 0 || bytes > available) throw new IOException("Iceberg equality footer budget exceeded");
             available -= bytes;

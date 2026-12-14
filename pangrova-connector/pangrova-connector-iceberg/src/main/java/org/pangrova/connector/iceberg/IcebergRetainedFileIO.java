@@ -179,6 +179,14 @@ final class IcebergRetainedFileIO implements IcebergOriginalFileIO, IcebergExact
         }
     }
 
+    /** Pin the exact receipt from the accepted publication, not only its path and size. */
+    synchronized void requireRevision(String path, ExactObjectRevision revision) {
+        requireOpen();
+        if (metadataMembers != null || !revision.equals(members.get(path))) {
+            throw new IllegalArgumentException("Iceberg dependency disagrees with the admitted file revision");
+        }
+    }
+
     @Override
     public InputFile newInputFile(String path, long length) {
         var file = newInputFile(path);

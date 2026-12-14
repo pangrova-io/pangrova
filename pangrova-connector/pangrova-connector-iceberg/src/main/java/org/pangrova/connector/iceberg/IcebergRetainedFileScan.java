@@ -3,6 +3,7 @@ package org.pangrova.connector.iceberg;
 import java.util.HashMap;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.FileContent;
 import org.apache.iceberg.StaticTableOperations;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -146,6 +147,47 @@ public final class IcebergRetainedFileScan {
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, io);
             throw failure;
+        }
+    }
+
+    /** Private candidate planning only; it does not issue a split or authorize a Worker. */
+    static List<IcebergRetainedEqualityInputs> planEqualityQualification(RetainedIcebergSnapshot retained,
+            Supplier<ObjectStoreAccessorProvider> stores, SplitPlanningBudget planning, int maximumFooterBytes)
+            throws IOException {
+        planning.check(0);
+        var footers = new IcebergRetainedEqualityProjection.FooterBudget(maximumFooterBytes);
+        int granted = planning.encodedMetadata().reserve(maximumFooterBytes);
+        if (granted != maximumFooterBytes) {
+            planning.encodedMetadata().refund(granted);
+            throw new IOException("Iceberg equality qualification lacks the requested footer budget");
+        }
+        try (var view = openTable(retained, stores)) {
+            var table = view.table();
+            var snapshot = table.snapshot(retained.snapshot());
+            var schemaId = snapshot.schemaId();
+            var schema = schemaId == null ? null : table.schemas().get(schemaId);
+            if (schema == null) throw new IllegalStateException("Retained Iceberg snapshot lacks its selected schema");
+            var candidates = new ArrayList<IcebergRetainedEqualityInputs>();
+            var seen = new HashSet<String>();
+            long references = 0L;
+            try (var tasks = table.newScan().useSnapshot(retained.snapshot()).planFiles()) {
+                for (var task : tasks) {
+                    references = Math.addExact(references, 1L + task.deletes().size());
+                    planning.check(references);
+                    if (!seen.add(task.file().location())) {
+                        throw new IllegalStateException("Duplicate data file in the original Iceberg SDK plan");
+                    }
+                    if (task.deletes().stream().anyMatch(file -> file.content() == FileContent.EQUALITY_DELETES)) {
+                        candidates.add(IcebergRetainedEqualityInputs.inspect(
+                                task, schema, retained, view.io(), footers));
+                        planning.check(references);
+                    }
+                }
+            }
+            planning.check(references);
+            return List.copyOf(candidates);
+        } finally {
+            planning.encodedMetadata().refund(footers.remaining());
         }
     }
 
