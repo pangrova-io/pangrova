@@ -10,6 +10,9 @@ import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordination.api.membership.WorkerRegistrationIdentity;
 import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
+import org.pangrova.protocol.http.TaskStatusAck;
+import org.pangrova.protocol.rest.task.TaskStatusReport;
+import org.pangrova.protocol.rest.task.TaskStatusWire;
 import org.pangrova.server.coordinator.http.endpoint.CoordinatorTaskResource;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.transport.http.tls.PemMutualTls;
@@ -68,6 +71,8 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
                 parameters.setSSLParameters(tls);
             }
         });
+        server.createContext("/v1/task/status-report", message ->
+                acknowledgeReport((HttpsExchange) message, expected, assignment));
         server.createContext("/v1/task/file-custody", message -> {
             try (message) {
                 var tls = ((HttpsExchange) message).getSSLSession();
@@ -127,6 +132,34 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
             message.getResponseHeaders().set("Content-Type", "application/x-protobuf");
             message.sendResponseHeaders(200, response.length);
             message.getResponseBody().write(response);
+        }
+    }
+
+    /** The same mTLS endpoint owns delivery acknowledgements for the enrolled process's selected reads. */
+    private static void acknowledgeReport(HttpsExchange message, java.security.cert.Certificate expected,
+            WorkerRegistrationIdentity worker) throws java.io.IOException {
+        try (message) {
+            if (!"POST".equals(message.getRequestMethod())
+                    || !expected.equals(message.getSSLSession().getPeerCertificates()[0])
+                    || !"Bearer fixture-task-service".equals(message.getRequestHeaders().getFirst("Authorization"))
+                    || !TaskStatusWire.MEDIA_TYPE.equals(message.getRequestHeaders().getFirst("Content-Type"))) {
+                message.sendResponseHeaders(403, -1);
+                return;
+            }
+            var body = message.getRequestBody().readNBytes(TaskStatusReport.MAX_HTTP_BODY_BYTES + 1);
+            var report = TaskStatusWire.decode(body);
+            var process = report.reportedAttempt().getWorkerExecutionIdentity();
+            if (!worker.workerId().equals(report.workerId())
+                    || !worker.admissionDomainId().equals(process.getAdmissionDomainId())
+                    || !worker.incarnationId().equals(process.getIncarnationId())) {
+                message.sendResponseHeaders(409, -1);
+                return;
+            }
+            var ack = TaskStatusAck.newBuilder().setTaskId(report.taskId()).setSequence(report.reportSequence())
+                    .setDirective(TaskStatusAck.Directive.CONTINUE).build().toByteArray();
+            message.getResponseHeaders().set("Content-Type", TaskStatusWire.MEDIA_TYPE);
+            message.sendResponseHeaders(200, ack.length);
+            message.getResponseBody().write(ack);
         }
     }
 

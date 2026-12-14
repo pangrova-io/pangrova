@@ -162,7 +162,15 @@ final class OfficialIndexSameRunnerQualification {
                     throw new IllegalStateException("Independent Native observer did not join");
                 }
             }
-            assertThat(child.exitValue()).isZero();
+            if (child.exitValue() != 0) {
+                try (var log = Files.lines(observerDirectory.resolve("observer.log"))) {
+                    var failure = log.filter(line -> line.startsWith("Exception in thread")
+                            || line.startsWith("Caused by:") || line.startsWith("\tat org.pangrova."))
+                            .limit(12).toList();
+                    throw new AssertionError("Independent official observer exited " + child.exitValue()
+                            + " " + failure);
+                }
+            }
         }
     }
 
@@ -187,7 +195,9 @@ final class OfficialIndexSameRunnerQualification {
                             throw new IllegalStateException("Original official execution changed owner");
                         }
                     }, secret, producerEndpoint, producer, observerEndpoint, observer, authorizationScope,
-                    provider.accessor(original.location().profile()), original.location(), 32 * MIB);
+                    provider.accessor(original.location().profile()), original.location(),
+                    Math.addExact(proposal.budget().sourceReadBytes(), Math.addExact(
+                            proposal.budget().indexBytes(), proposal.budget().metadataBytes())));
             var requests = wire.requests();
             assertThat(requests.subList(first, requests.size()).stream()
                     .filter(request -> request.method().equals("PUT")).count()).isGreaterThanOrEqualTo(3);
