@@ -24,7 +24,7 @@ final class ProcessQueryResults {
     private ProcessQueryResults() { }
 
     static void assertBothWorkersFinishedAndDrained(IndependentLocalProcesses processes, String queryId) {
-        Awaitility.await("two real Native Worker terminal receipts for " + queryId)
+        Awaitility.await("two Native Worker releases and the coordinator drain for " + queryId)
                 .pollInterval(Duration.ofMillis(200)).atMost(Duration.ofSeconds(60))
                 .until(() -> {
                     Set<String> workers = new HashSet<>();
@@ -49,10 +49,15 @@ final class ProcessQueryResults {
                         workers.add(report.workerId());
                         stages.add(report.stageId());
                     }
-                    return workers.containsAll(Set.of("local-worker-1", "local-worker-2"))
-                            && stages.size() >= 2;
+                    if (!workers.containsAll(Set.of("local-worker-1", "local-worker-2"))
+                            || stages.size() < 2) {
+                        return false;
+                    }
+                    var status = processes.status(queryId);
+                    assertThat(status.queryId()).isEqualTo(queryId);
+                    assertThat(status.state()).isEqualTo("FINISHED");
+                    return Boolean.TRUE.equals(status.drained());
                 });
-        assertThat(processes.status(queryId).state()).isEqualTo("FINISHED");
     }
 
     static ResultEndpoint awaitResult(QueryExecution query, long deadline) {
