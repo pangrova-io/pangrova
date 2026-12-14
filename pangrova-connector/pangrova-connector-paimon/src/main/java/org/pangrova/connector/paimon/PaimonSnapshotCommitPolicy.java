@@ -227,6 +227,18 @@ public final class PaimonSnapshotCommitPolicy {
                 bound.table(), snapshot, historical, bound.remaining(), checkpoint);
     }
 
+    record VerifiedSegments(VerifiedSelection proof, Map<String, org.apache.paimon.io.DataFileMeta> sdkFiles) {}
+
+    static VerifiedSegments segmentedSelection(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
+            PaimonSharedObjectFileIO historical, boolean compactHistory, Runnable checkpoint) throws IOException {
+        checkpoint.run();
+        historical.requireRetainedScope(head.scope());
+        var selected = PaimonManifestClosure.inspectSegmented(
+                bound.table(), snapshot, historical, bound.remaining(), compactHistory, checkpoint);
+        return new VerifiedSegments(sealSelection(head, snapshot, selected.physical(), historical, checkpoint),
+                selected.sdkFiles());
+    }
+
     private static VerifiedSelection sealSelection(Head head, Snapshot snapshot,
             PaimonManifestClosure.Selection selected, PaimonSharedObjectFileIO historical, Runnable checkpoint)
             throws IOException {

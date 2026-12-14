@@ -37,6 +37,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification;
@@ -328,6 +329,9 @@ class PaimonRetainedCompactionPagesTest {
         var files = captured.receipts().stream().filter(receipt -> receipt.uri().endsWith(".parquet")).toList();
         long bytes = files.stream().mapToLong(CatalogObjectMembership.Receipt::bytes).sum();
         var receipts = captured.receipts();
+        var declaration = new SourceCatalogDeclaration(publication.root().deployment(), "paimon",
+                Map.of("metastore", "pangrova", "warehouse", "s3://bucket/root"), Set.of(publication.root().tenant()));
+        var expected = new java.util.ArrayList<PaimonRetainedFileRead.Candidate>();
         var members = publication.sdkMembers(start -> receipts.subList(start, Math.min(start + 5, receipts.size())),
                 () -> {});
         try (var scan = PaimonRetainedFileScan.openOrdered(request, members, location,
@@ -338,6 +342,7 @@ class PaimonRetainedCompactionPagesTest {
             assertThat(selected.snapshotId()).hasValue(publication.snapshot());
             assertThat(selected.statistics()).isEqualTo(new TableStatistics(rows, bytes, files.size(), Map.of()));
             assertThat(scan.readSelection()).isSameAs(selected);
+            scan.visitNativeCandidates(declaration, () -> {}, expected::addAll);
         }
         var original = publication.sdkMembers(
                 start -> receipts.subList(start, Math.min(start + 5, receipts.size())), () -> {});
@@ -353,6 +358,9 @@ class PaimonRetainedCompactionPagesTest {
             assertThat(scan.readSelection().statistics())
                     .isEqualTo(new TableStatistics(rows, bytes, files.size(), Map.of()));
             assertThat(pointReads.get()).isPositive();
+            var actual = new java.util.ArrayList<PaimonRetainedFileRead.Candidate>();
+            scan.visitNativeCandidates(declaration, () -> {}, actual::addAll);
+            assertThat(actual).containsExactlyElementsOf(expected);
         }
         var reordered = new java.util.ArrayList<>(receipts);
         java.util.Collections.swap(reordered, 4, 5);

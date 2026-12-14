@@ -26,7 +26,7 @@ import java.util.UUID;
  */
 @Internal
 public interface PaimonCompactionAuthority {
-    int MAX_ORIGINAL_MEMBERS_PER_PAGE = 256;
+    int MAX_ORIGINAL_MEMBERS_PER_PAGE = PaimonRetainedFileRead.MAX_BATCH;
 
     /** Exposes this private authority from the catalog assembly. */
     interface Provider {

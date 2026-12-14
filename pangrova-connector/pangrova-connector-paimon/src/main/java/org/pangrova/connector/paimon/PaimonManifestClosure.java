@@ -70,16 +70,18 @@ final class PaimonManifestClosure {
     private final TreeMap<String, CatalogObjectMembership.Required> selected =
             new TreeMap<>(PaimonManifestClosure::utf8Order);
     private final TreeMap<String, DataFile> dataFiles = new TreeMap<>(PaimonManifestClosure::utf8Order);
-    private final Map<String, DataFileMeta> fixedPrimaryKeyFiles = new LinkedHashMap<>();
+    private final Map<String, DataFileMeta> sdkSelectedFiles = new LinkedHashMap<>();
     private final Map<String, org.apache.paimon.table.source.DeletionFile> mowVectors = new LinkedHashMap<>();
     private final Map<Integer, org.apache.paimon.index.IndexFileMeta> mowIndexes = new LinkedHashMap<>();
+    private final boolean retainOrdinarySdkFiles;
     private long pathBytes;
     private long encoded;
     private int opens;
     private int records;
 
     private PaimonManifestClosure(FileStoreTable table, FileIO reader, Budget budget, Runnable checkpoint,
-            PaimonManifestSelectionKind kind) {
+            PaimonManifestSelectionKind kind, boolean retainOrdinarySdkFiles) {
+        this.retainOrdinarySdkFiles = retainOrdinarySdkFiles;
         this.table = Objects.requireNonNull(table);
         this.reader = Objects.requireNonNull(reader);
         this.budget = Objects.requireNonNull(budget);
@@ -175,7 +177,7 @@ final class PaimonManifestClosure {
         };
         var walk = walk(table, snapshot, reader, budget, checkpoint, kind);
         return new FixedPrimaryKeySelection(table.location().toString(), snapshot.id(), snapshot.schemaId(),
-                walk.selection(), walk.fixedPrimaryKeyFiles);
+                walk.selection(), walk.sdkSelectedFiles);
     }
 
     /** Independent original fixed MOW closure: data and official DV-index members are both mandatory. */
@@ -237,7 +239,7 @@ final class PaimonManifestClosure {
         };
         var closure = walk(table, snapshot, reader, budget, checkpoint, kind);
         return new MowSelection(table.location().toString(), snapshot.id(), snapshot.schemaId(),
-                closure.selection(), closure.fixedPrimaryKeyFiles, closure.mowVectors, closure.mowIndexes);
+                closure.selection(), closure.sdkSelectedFiles, closure.mowVectors, closure.mowIndexes);
     }
 
     static Selection inspectAppendSelection(FileStoreTable table, Snapshot s, FileIO reader, Budget budget)
@@ -265,6 +267,33 @@ final class PaimonManifestClosure {
         return inspect(table, s, reader, budget, checkpoint, PaimonManifestSelectionKind.COMPACT);
     }
 
+    record SegmentedSelection(Selection physical, Map<String, DataFileMeta> sdkFiles) {
+        SegmentedSelection {
+            sdkFiles = Map.copyOf(sdkFiles);
+            if (!physical.dataFiles().keySet().equals(sdkFiles.keySet())) {
+                throw new UnsupportedOperationException("Paimon segmented plan requires an exact ordinary closure");
+            }
+        }
+    }
+
+    static SegmentedSelection inspectSegmented(FileStoreTable table, Snapshot snapshot, FileIO reader,
+            Budget budget, boolean compactHistory, Runnable checkpoint) throws IOException {
+        var kind = switch (snapshot.commitKind()) {
+            case APPEND -> compactHistory ? PaimonManifestSelectionKind.APPEND_COMPACTED_BASE
+                    : PaimonManifestSelectionKind.APPEND;
+            case COMPACT -> PaimonManifestSelectionKind.COMPACT;
+            default -> throw new UnsupportedOperationException("Unsupported Paimon segmented snapshot kind");
+        };
+        if (!ordinaryCompaction(table.coreOptions())) {
+            throw new UnsupportedOperationException("Paimon segmented plan requires an exact ordinary closure");
+        }
+        checkpoint.run();
+        var walk = new PaimonManifestClosure(table, reader, budget, checkpoint, kind, true);
+        walk.inspect(snapshot);
+        checkpoint.run();
+        return new SegmentedSelection(walk.selection(), walk.sdkSelectedFiles);
+    }
+
     private static Selection inspect(FileStoreTable table, Snapshot s, FileIO reader, Budget budget,
             Runnable checkpoint, PaimonManifestSelectionKind kind) throws IOException {
         return walk(table, s, reader, budget, checkpoint, kind).selection();
@@ -273,7 +302,7 @@ final class PaimonManifestClosure {
     private static PaimonManifestClosure walk(FileStoreTable table, Snapshot s, FileIO reader, Budget budget,
             Runnable checkpoint, PaimonManifestSelectionKind kind) throws IOException {
         checkpoint.run();
-        var walk = new PaimonManifestClosure(table, reader, budget, checkpoint, kind);
+        var walk = new PaimonManifestClosure(table, reader, budget, checkpoint, kind, false);
         walk.inspect(s);
         checkpoint.run();
         return walk;
@@ -402,7 +431,7 @@ final class PaimonManifestClosure {
             throw unsupported();
         }
         String dataUri = new Path(bucketPath, vector.dataFileName()).toString();
-        var selectedFile = fixedPrimaryKeyFiles.get(dataUri);
+        var selectedFile = sdkSelectedFiles.get(dataUri);
         if (selectedFile == null || selectedFile.level() <= 0 || (vector.cardinality() != null
                 && (vector.cardinality() < 0 || vector.cardinality() > selectedFile.rowCount()))) {
             throw unsupported();
@@ -503,7 +532,10 @@ final class PaimonManifestClosure {
         String primary = members.get(0).toString();
         dataFiles.put(primary, new DataFile(primary, file.fileSize(), file.rowCount(), file.schemaId(),
                 entry.partition(), entry.bucket(), entry.totalBuckets(), physicalFingerprint(entry), aligned));
-        if (kind.fixedPrimaryKey() || kind.fixedMow()) fixedPrimaryKeyFiles.put(primary, file);
+        if (retainOrdinarySdkFiles && !kind.mergesHistory()) accountMergedIdentity(entry);
+        if (kind.fixedPrimaryKey() || kind.fixedMow() || retainOrdinarySdkFiles) {
+            sdkSelectedFiles.put(primary, retainOrdinarySdkFiles ? file.copyWithoutStats() : file);
+        }
     }
 
     private org.apache.paimon.io.DataFilePathFactory requireFile(ManifestEntry entry) {

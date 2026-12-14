@@ -5,6 +5,9 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonFrozenMemberPages;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 
 import java.util.List;
@@ -154,6 +157,45 @@ class PaimonOriginalMembershipCaptureTest {
         assertThat(calls).containsExactly("require original owner", "read membership page", "require original owner");
     }
 
+    @Test
+    void frozenMembershipDigestStreamsAcrossTheSeparateSdkCohortLimit() {
+        var scope = scope(location(StorageType.S3));
+        int count = PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS + 1;
+        var expected = CatalogObjectMembership.retained(scope,
+                IntStream.range(0, count).mapToObj(index -> receipt(scope, index)).iterator());
+        var requests = new java.util.concurrent.atomic.AtomicInteger();
+        var cursor = PaimonFrozenMemberPages.open(count, (start, limit) -> {
+            assertThat(limit).isBetween(1, PaimonRetainedFileRead.MAX_BATCH);
+            assertThat(start).isEqualTo((long) requests.getAndIncrement() * PaimonRetainedFileRead.MAX_BATCH);
+            return IntStream.range(0, limit).mapToObj(index -> receipt(scope, Math.toIntExact(start) + index)).toList();
+        }, () -> {});
+        var streamed = CatalogObjectMembership.retained(scope, cursor);
+        assertThat(streamed.objectCount(scope)).isEqualTo(count);
+        assertThat(streamed.digest(scope)).isEqualTo(expected.digest(scope));
+        assertThat(requests.get()).isEqualTo((count + PaimonRetainedFileRead.MAX_BATCH - 1)
+                / PaimonRetainedFileRead.MAX_BATCH);
+    }
+
+    @Test
+    void truncatedPageFailsClosedAndOnlyANewCursorCanReplayFromZero() {
+        var scope = scope(location(StorageType.OSS));
+        var requested = new java.util.ArrayList<Long>();
+        int count = PaimonRetainedFileRead.MAX_BATCH + 1;
+        var invalid = PaimonFrozenMemberPages.open(count, (start, limit) -> {
+            requested.add(start);
+            return start == 0 ? rows(scope, limit) : List.of();
+        }, () -> {});
+        assertThatThrownBy(() -> CatalogObjectMembership.retained(scope, invalid))
+                .hasMessageContaining("page is incomplete");
+        assertThatThrownBy(invalid::hasNext).hasMessageContaining("cursor failed");
+        var restarted = PaimonFrozenMemberPages.open(count, (start, limit) -> {
+            requested.add(start);
+            return IntStream.range(0, limit).mapToObj(index -> receipt(scope, Math.toIntExact(start) + index)).toList();
+        }, () -> {});
+        assertThat(CatalogObjectMembership.retained(scope, restarted).objectCount(scope)).isEqualTo(count);
+        assertThat(requested).containsExactly(0L, (long) count - 1, 0L, (long) count - 1);
+    }
+
     static ObjectLocation location(StorageType provider) {
         String scheme = provider == StorageType.S3 ? "s3" : "oss";
         return ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE, provider,
@@ -169,8 +211,12 @@ class PaimonOriginalMembershipCaptureTest {
     }
 
     static List<CatalogObjectMembership.Receipt> rows(CatalogObjectMembership.Scope scope, int count) {
-        return IntStream.range(0, count).mapToObj(index -> new CatalogObjectMembership.Receipt(
-                scope.namespaceId(), scope.tableRoot() + "/bucket-0/data-" + (100_000 + index) + ".parquet",
-                "fixture-version-" + index, 4_096L, "a".repeat(64))).toList();
+        return IntStream.range(0, count).mapToObj(index -> receipt(scope, index)).toList();
+    }
+
+    private static CatalogObjectMembership.Receipt receipt(CatalogObjectMembership.Scope scope, int index) {
+        return new CatalogObjectMembership.Receipt(scope.namespaceId(),
+                scope.tableRoot() + "/bucket-0/data-" + (100_000 + index) + ".parquet",
+                "fixture-version-" + index, 4_096L, "a".repeat(64));
     }
 }

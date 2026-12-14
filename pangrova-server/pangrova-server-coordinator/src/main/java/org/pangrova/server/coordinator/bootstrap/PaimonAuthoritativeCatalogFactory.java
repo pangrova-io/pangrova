@@ -43,6 +43,7 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTrans
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
+import org.pangrova.protocol.catalog.PaimonFrozenMemberPages;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.catalog.PaimonAppendSelection;
@@ -678,7 +679,7 @@ public final class PaimonAuthoritativeCatalogFactory {
         private ConnectorReadSelection inspect(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner,
                 Runnable checkpoint, Consumer<PaimonRetainedFileRead> visitor) throws Exception {
             Objects.requireNonNull(visitor);
-            var input = retainedInput(reference, owner, checkpoint);
+            var input = retainedInput(reference, owner, checkpoint, true);
             var publication = input.accepted().accepted();
             var callbacks = new PaimonHostCallbacks();
             var lookup = new PaimonRetainedMemberWindow(key -> retained.memberWindow(publication, owner, key));
@@ -713,11 +714,11 @@ public final class PaimonAuthoritativeCatalogFactory {
         }
 
         private RetainedInput retainedInput(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner) {
-            return retainedInput(reference, owner, () -> {});
+            return retainedInput(reference, owner, () -> {}, false);
         }
 
         private RetainedInput retainedInput(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner,
-                Runnable checkpoint) {
+                Runnable checkpoint, boolean forInspection) {
             checkpoint.run();
             var publication = restore(reference, owner);
             var declaration = requireEnrolled(publication.root());
@@ -726,8 +727,12 @@ public final class PaimonAuthoritativeCatalogFactory {
             }
             checkpoint.run();
             var accepted = retained.acceptedRequest(publication, owner);
-            var members = publication.sdkMembers(
-                    start -> retained.members(publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), checkpoint);
+            var members = forInspection ? publication.boundSdkMembers(
+                    PaimonFrozenMemberPages.open(publication.memberCount(),
+                            (start, limit) -> retained.members(publication, owner, start, limit),
+                            checkpoint), checkpoint)
+                    : publication.sdkMembers(start -> retained.members(publication, owner, start,
+                            PaimonRetainedFileRead.MAX_BATCH), checkpoint);
             return new RetainedInput(accepted, members, declaration,
                     resolved(current(deployment), publication.root().tenant()));
         }

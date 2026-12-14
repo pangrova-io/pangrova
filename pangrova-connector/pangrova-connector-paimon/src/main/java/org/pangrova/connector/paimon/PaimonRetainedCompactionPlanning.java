@@ -14,6 +14,7 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonFrozenMemberPages;
 import org.pangrova.protocol.catalog.PaimonObjectReservationAuthority;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonStageOutputCommitment;
@@ -24,7 +25,6 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
-import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
@@ -610,46 +610,12 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         source.requireActive();
     }
 
-    private static List<CatalogObjectMembership.Receipt> readOriginalMembersPage(
-            PaimonCompactionAuthority.OriginalSource source, Runnable checkpoint, long start, int limit) {
-        checkpoint.run();
-        source.requireActive();
-        var rows = source.originalMembers(start, limit);
-        // A blocking lookup can outlive ownership or cancellation. Recheck before exposing the page.
-        checkpoint.run();
-        source.requireActive();
-        return rows;
-    }
-
     static Iterator<CatalogObjectMembership.Receipt> originalMembers(long count,
             PaimonCompactionAuthority.OriginalSource source, Runnable checkpoint) {
-        // Reads at most one durable page at a time. The shared SDK view enforces the
-        // existing aggregate inventory budget and validates the complete membership digest.
-        return new Iterator<>() {
-            private long start;
-            private Iterator<CatalogObjectMembership.Receipt> page =
-                    List.<CatalogObjectMembership.Receipt>of().iterator();
-
-            @Override
-            public boolean hasNext() {
-                if (page.hasNext()) return true;
-                if (start == count) return false;
-                int limit = (int) Math.min(count - start, PaimonCompactionAuthority.MAX_ORIGINAL_MEMBERS_PER_PAGE);
-                var rows = readOriginalMembersPage(source, checkpoint, start, limit);
-                if (rows.size() != limit) {
-                    throw new IllegalStateException("Paimon original maintenance membership page is incomplete");
-                }
-                start += rows.size();
-                page = List.copyOf(rows).iterator();
-                return true;
-            }
-
-            @Override
-            public CatalogObjectMembership.Receipt next() {
-                if (!hasNext()) throw new NoSuchElementException();
-                return page.next();
-            }
-        };
+        return PaimonFrozenMemberPages.open(count, source::originalMembers, () -> {
+            checkpoint.run();
+            source.requireActive();
+        });
     }
 
     @Override

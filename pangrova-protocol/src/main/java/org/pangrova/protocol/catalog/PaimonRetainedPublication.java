@@ -42,7 +42,7 @@ public record PaimonRetainedPublication(Root root, UUID revision, long snapshot,
 
     /** Canonical table-root route for retained SDK and private Native file preparation. */
 
-    private static final long MAX_MEMBERS = 1_048_576;
+    static final long MAX_FROZEN_MEMBERS = 1_048_576;
     public static final int MAX_SDK_INVENTORY_OBJECTS = 32768;
     public static final long MAX_SDK_IDENTITY_BYTES = 16L * 1024 * 1024;
 
@@ -83,10 +83,7 @@ public record PaimonRetainedPublication(Root root, UUID revision, long snapshot,
                 }
                 checkpoint.run();
                 var receipt = page.next();
-                bytes = Math.addExact(bytes, sdkIdentityBytes(receipt));
-                if (bytes > MAX_SDK_IDENTITY_BYTES) {
-                    throw new IllegalStateException("Paimon retained membership exceeds its identity budget");
-                }
+                bytes = chargeSdkIdentity(bytes, receipt);
                 if (!page.hasNext()) page = java.util.Collections.emptyIterator();
                 if (delivered + 1 == memberCount) checkpoint.run();
                 delivered++;
@@ -95,12 +92,41 @@ public record PaimonRetainedPublication(Root root, UUID revision, long snapshot,
         };
     }
 
+    /** Enforce the SDK cohort budget independently of the original ordinal page boundaries. */
+    public Iterator<CatalogObjectMembership.Receipt> boundSdkMembers(
+            Iterator<CatalogObjectMembership.Receipt> original, Runnable checkpoint) {
+        Objects.requireNonNull(original);
+        Objects.requireNonNull(checkpoint);
+        if (memberCount > MAX_SDK_INVENTORY_OBJECTS) {
+            throw new IllegalStateException("Paimon retained membership exceeds SDK limits");
+        }
+        return new Iterator<>() {
+            private long bytes;
+            @Override public boolean hasNext() { return original.hasNext(); }
+            @Override public CatalogObjectMembership.Receipt next() {
+                checkpoint.run();
+                var receipt = original.next();
+                bytes = chargeSdkIdentity(bytes, receipt);
+                checkpoint.run();
+                return receipt;
+            }
+        };
+    }
+
+    private static long chargeSdkIdentity(long previous, CatalogObjectMembership.Receipt receipt) {
+        long charged = Math.addExact(previous, sdkIdentityBytes(receipt));
+        if (charged > MAX_SDK_IDENTITY_BYTES) {
+            throw new IllegalStateException("Paimon retained membership exceeds its identity budget");
+        }
+        return charged;
+    }
+
     private static int utf8(String value) { return value.getBytes(StandardCharsets.UTF_8).length; }
 
     public PaimonRetainedPublication {
         Objects.requireNonNull(root);
         Objects.requireNonNull(revision);
-        if (snapshot <= 0 || memberCount <= 0 || memberCount > MAX_MEMBERS
+        if (snapshot <= 0 || memberCount <= 0 || memberCount > MAX_FROZEN_MEMBERS
                 || !Sha256Digests.isSha256Hex(fingerprint) || !Sha256Digests.isSha256Hex(requestSha256)
                 || !Sha256Digests.isSha256Hex(membershipSha256)) {
             throw new IllegalArgumentException("Invalid accepted Paimon publication evidence");
