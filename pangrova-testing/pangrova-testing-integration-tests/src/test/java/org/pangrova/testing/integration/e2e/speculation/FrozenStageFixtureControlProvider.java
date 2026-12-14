@@ -43,7 +43,7 @@ public final class FrozenStageFixtureControlProvider implements CoordinatorCompa
             var manifest = Path.of(properties.get(MANIFEST)).toRealPath();
             var binding = JsonMapperFactory.shared().readValue(manifest.toFile(), StageControlManifest.class);
             var peer = new IssuedCompactionStages.Peer(binding.workerId(), binding.execution());
-            var token = FrozenStageWorkerFixtureMain.peerCredential(Path.of(binding.peerCredentialFile()).toRealPath());
+            var token = FrozenStageFixturePeer.peerCredential(Path.of(binding.peerCredentialFile()).toRealPath());
             credentials.requireIndependent(token);
             byte[] expectedAuthorization = ("Bearer " + token).getBytes(StandardCharsets.UTF_8);
             Sha256Digests.requireSha256(binding.workerLeaf(), "registered Stage Worker TLS leaf");
@@ -71,7 +71,7 @@ public final class FrozenStageFixtureControlProvider implements CoordinatorCompa
         try {
             var certificates = session.getPeerCertificates();
             return certificates.length > 0 && certificates[0] instanceof X509Certificate leaf
-                    && FrozenStageWorkerFixtureMain.matchesCertificate(leaf, workerLeaf);
+                    && FrozenStageFixturePeer.matchesCertificate(leaf, workerLeaf);
         } catch (SSLPeerUnverifiedException unavailable) {
             return false;
         }

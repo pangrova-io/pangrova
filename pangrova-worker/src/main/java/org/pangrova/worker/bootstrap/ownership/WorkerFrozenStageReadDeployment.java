@@ -10,6 +10,7 @@ import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.storage.FrozenStageReadQualification;
+import org.pangrova.security.api.secret.SecretReference;
 import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.worker.catalog.CompactionStageChannel;
 import org.pangrova.worker.copy.WorkerFrozenStageReadOwner;
@@ -19,8 +20,10 @@ import org.pangrova.worker.http.endpoint.FrozenStageReadResource;
 
 import java.security.cert.X509Certificate;
 import java.time.Clock;
+import java.util.Map;
 import java.util.Objects;
 import java.util.ServiceLoader;
+import java.util.UUID;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -37,6 +40,32 @@ public record WorkerFrozenStageReadDeployment(FrozenStageReadQualification quali
         if (maxConcurrent <= 0 || maxConcurrent > MAX_CONCURRENT_READS) {
             throw new IllegalArgumentException("Frozen FILE read requires bounded Worker concurrency");
         }
+    }
+
+    /** Worker-owned configuration; carries only external key references. */
+    public record KeyReferences(UUID activeGeneration, Map<UUID, SecretReference> generations) {
+        public KeyReferences {
+            Objects.requireNonNull(activeGeneration);
+            generations = Map.copyOf(generations);
+        }
+
+        private FileCapabilityKeys fileKeys() {
+            return new FileCapabilityKeys(activeGeneration, generations);
+        }
+
+        @Override
+        public String toString() {
+            return "KeyReferences[generationCount=" + generations.size() + ", references=REDACTED]";
+        }
+    }
+
+    /** Discovers the Worker-owned resolver for explicitly qualified process startup. */
+    public static Factory configuredFactory(FileStorageConfig file, KeyReferences keyReferences,
+            Supplier<CompactionStageChannel> control, Predicate<X509Certificate> trustedCoordinator) {
+        var loader = WorkerFrozenStageReadDeployment.class.getClassLoader();
+        return configuredFactory(file, keyReferences.fileKeys(),
+                org.pangrova.security.secret.resolution.SecretResolverRegistry.discover(loader),
+                control, trustedCoordinator);
     }
 
     /** Real provider and authenticated transport composition stays inside Worker ownership. */

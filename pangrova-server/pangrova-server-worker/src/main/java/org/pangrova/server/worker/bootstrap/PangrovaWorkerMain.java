@@ -49,14 +49,16 @@ public final class PangrovaWorkerMain {
             var datasets = WorkerDatasetReleaseDeployment.load(args);
             var lancePlanner = LancePlanningReleaseDeployment.load(args);
             var lanceFinalizer = LanceFinalizationReleaseDeployment.loadConfigured(args, pangrovaConfig);
+            var exactStage = FrozenStageWorkerReleaseDeployment.load(args, pangrovaConfig, config.fileStorageConfig());
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
             try {
                 installConfiguredRoles(pangrovaConfig, bootstrap, java.util.Optional.empty(),
                         java.util.Optional.empty(), history, datasets.retainedBlob(),
                         datasets.indexRoles(config.workerId()), datasets.paimonLogical(),
-                        java.util.Optional.empty(),
+                        exactStage.map(TrustedFrozenStageReadWorkerRelease.Enrollment::preparation),
                         new QualifiedLanceCatalogRoles(datasets.lanceSelected(),
                                 lancePlanner.map(deployment -> deployment.bind(bootstrap)), lanceFinalizer));
+                exactStage.ifPresent(role -> role.install(bootstrap));
                 datasets.paimonSnapshotHistory().map(PangrovaWorkerMain::paimonSnapshotHistoryQualification)
                         .ifPresent(bootstrap::installQualifiedPaimonSnapshotHistory);
                 datasets.icebergEqualityRead().map(PangrovaWorkerMain::icebergEqualityReadQualification)

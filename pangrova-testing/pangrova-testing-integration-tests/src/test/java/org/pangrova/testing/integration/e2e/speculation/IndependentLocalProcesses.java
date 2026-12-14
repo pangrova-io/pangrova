@@ -95,7 +95,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private List<String> coordinatorReleaseArguments = List.of();
     private int ordinaryReceiptPort;
     private CoordinatorQualification coordinatorQualification;
-    private Path stageWorkerQualification;
+    private List<String> stageWorkerReleaseArguments = List.of();
     private String artifactRoot;
     private Path ossQualificationCa;
     private Path originalOssBlobTrustCa;
@@ -838,11 +838,16 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     /** Reuse the observed Native inventory, then bind admission to the newly registered qualified process. */
     WorkerRegistrationRequest installFrozenStageWorker(Path directory) throws Exception {
-        if (stageStorage == null || stageWorkerQualification != null) {
+        if (stageStorage == null || !stageWorkerReleaseArguments.isEmpty()) {
             throw new IllegalStateException("Stage fixture requires one configured versioned storage and Worker");
         }
         var original = stageWorkerRegistration();
-        stageWorkerQualification = directory.toRealPath();
+        Path qualification = directory.toRealPath();
+        stageWorkerReleaseArguments = List.of(
+                "--exact-stage-worker-trust-key", qualification.resolve("trust-key").toString(),
+                "--exact-stage-worker-release", qualification.resolve("worker-release.json").toString(),
+                "--exact-stage-coordinator-artifact", artifacts.roleArtifact("coordinator").toString(),
+                "--exact-stage-worker-settings", qualification.resolve("worker-deployment.json").toString());
         restartWorker(original.workerId());
         var installed = stageWorkerRegistration();
         if (!original.capabilityInventory().equals(installed.capabilityInventory())
@@ -856,7 +861,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     /**
-     * Prepare both test-only transports around the existing sealed Worker evidence. The Coordinator
+     * Start the packaged Worker with its exact FILE qualification. The test Coordinator
      * manifest is written only after observing the qualified process's new registration.
      */
     WorkerRegistrationRequest bindFrozenStageWorkers(Path directory,
@@ -871,11 +876,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var storage = stageStorage.workerProperties(workspace.resolve(workerId(1) + "-file-staging"));
         var mapper = JsonMapperFactory.shared();
         mapper.writeValue(root.resolve("worker-deployment.json").toFile(),
-                new FrozenStageWorkerFixtureMain.Deployment(artifacts.roleArtifact("coordinator").toString(),
-                        "https://localhost:" + port, coordinatorIdentity.certificateChain().toString(),
-                        tls.root().toString(), credential.toString(), storage, keys, maxConcurrent));
+                Map.of("controlOrigin", "https://localhost:" + port,
+                        "coordinatorCertificate", coordinatorIdentity.certificateChain().toString(),
+                        "rootCa", tls.root().toString(), "peerCredentialFile", credential.toString(),
+                        "keys", keys, "maxConcurrent", maxConcurrent));
         var worker = installFrozenStageWorker(root);
-        var leaf = FrozenStageWorkerFixtureMain.originalCertificateDigest(
+        var leaf = FrozenStageFixturePeer.originalCertificateDigest(
                 workerIdentities.get(worker.workerId()).certificateChain());
         mapper.writeValue(root.resolve("control-manifest.json").toFile(),
                 new FrozenStageFixtureControlProvider.StageControlManifest(port, coordinatorIdentity.certificateChain().toString(),
@@ -957,11 +963,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         Path shuffleSpill = Files.createDirectories(workspace.resolve(id + "-shuffle-spill"));
         String classpath = artifacts.workerClasspath();
         String mainClass = "org.pangrova.server.worker.bootstrap.PangrovaWorkerMain";
-        if (stageWorkerQualification != null && id.equals(workerId(1))) {
-            var fixture = FrozenStageWorkerFixtureMain.class;
-            classpath = ProcessFixtureClasspath.append(classpath, List.of(fixture));
-            mainClass = fixture.getName();
-        } else if (ossQualificationCa != null) {
+        if (ossQualificationCa != null && (stageWorkerReleaseArguments.isEmpty() || !id.equals(workerId(1)))) {
             var fixture = org.pangrova.server.worker.bootstrap.OssMaterializedQualificationWorkerMain.class;
             classpath = ProcessFixtureClasspath.append(classpath, List.of(fixture));
             mainClass = fixture.getName();
@@ -1561,9 +1563,6 @@ final class IndependentLocalProcesses implements AutoCloseable {
         if ("coordinator".equals(name) && coordinatorQualification != null) {
             command.add("-D" + coordinatorQualification.directoryProperty() + "=" + coordinatorQualification.directory());
         }
-        if (FrozenStageWorkerFixtureMain.class.getName().equals(mainClass)) {
-            command.add("-D" + FrozenStageWorkerFixtureMain.DIRECTORY_PROPERTY + "=" + stageWorkerQualification);
-        }
         if (stageStorage != null) {
             command.addAll(stageStorage.jvmOptions());
             if ("coordinator".equals(name) && !FrozenStageCoordinatorFixtureMain.class.getName().equals(mainClass)) {
@@ -1589,6 +1588,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "-cp", classpath, mainClass, "--config", config.toString()));
         if ("coordinator".equals(name)) command.addAll(coordinatorReleaseArguments);
         if (name.startsWith(nodeName + "-worker-")) command.addAll(workerReleaseArguments);
+        if (name.equals(workerId(1))) command.addAll(stageWorkerReleaseArguments);
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
         if (stageStorage != null) {
             stageStorage.configureEnvironment(builder.environment());
@@ -1748,7 +1748,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                   cdc:
                     enabled: %s
                 """.formatted(workspace.resolve("admission-" + id), id, advertisedAddress.getHostAddress(),
-                stageWorkerQualification != null && id.equals(workerId(1)) ? availablePort() : 0,
+                !stageWorkerReleaseArguments.isEmpty() && id.equals(workerId(1)) ? availablePort() : 0,
                 reports.workerUrl(), internalSecret, identity.certificateChain(), identity.privateKey(), tls.root(),
                 advertisedAddress.getHostAddress(),
                 artifactRoot == null ? 512L << 20 : 1280L << 20,
