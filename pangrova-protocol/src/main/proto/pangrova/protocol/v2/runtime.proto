@@ -376,6 +376,9 @@ message LanceScalarIndexReadPlanRequest {
   repeated string physical_projection = 4;
   uint64 deadline_epoch_ms = 5;
   uint64 metadata_budget_bytes = 6;
+  // Reserved for a separately qualified same-version multi-contributor reader.
+  // An absent limit is the original strictly single-segment contract.
+  optional uint32 max_index_contributors = 7;
 }
 message LanceScalarIndexReadPlanResult {
   AcceptedSourceSnapshotRef accepted_snapshot = 1;
@@ -386,6 +389,9 @@ message LanceScalarIndexReadPlanResult {
   repeated LancePartitionObjectRequirement objects = 6;
   bool sdk_joined = 7;
   string field_name = 8;
+  // Canonical UUID-byte order from one logical index in the exact manifest.
+  // Set only under the multi-contributor contract, never alongside segment_uuid.
+  repeated bytes contributor_uuids = 9;
 }
 
 message LancePartitionObjectRequirement {

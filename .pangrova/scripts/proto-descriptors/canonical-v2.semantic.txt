@@ -2404,6 +2404,7 @@ file {
     field { name: "physical_rows" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "physicalRows" }
     field { name: "exact_read_receipts" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "exactReadReceipts" }
     field { name: "field_name" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldName" }
+    field { name: "contributor_uuids" number: 8 label: LABEL_REPEATED type: TYPE_BYTES json_name: "contributorUuids" }
     oneof_decl { name: "_field_id" }
     oneof_decl { name: "_equals_i64" }
   }
@@ -5185,7 +5186,9 @@ file {
     field { name: "physical_projection" number: 4 label: LABEL_REPEATED type: TYPE_STRING json_name: "physicalProjection" }
     field { name: "deadline_epoch_ms" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
     field { name: "metadata_budget_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
+    field { name: "max_index_contributors" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "maxIndexContributors" proto3_optional: true }
     oneof_decl { name: "_field_id" }
+    oneof_decl { name: "_max_index_contributors" }
   }
   message_type {
     name: "LanceScalarIndexReadPlanResult"
@@ -5197,6 +5200,7 @@ file {
     field { name: "objects" number: 6 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionObjectRequirement" json_name: "objects" }
     field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
     field { name: "field_name" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldName" }
+    field { name: "contributor_uuids" number: 9 label: LABEL_REPEATED type: TYPE_BYTES json_name: "contributorUuids" }
     oneof_decl { name: "_field_id" }
   }
   message_type {

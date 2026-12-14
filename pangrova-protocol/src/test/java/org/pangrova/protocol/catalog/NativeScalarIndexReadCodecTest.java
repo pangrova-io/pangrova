@@ -89,6 +89,16 @@ class NativeScalarIndexReadCodecTest {
                 .addObjects(LancePartitionObjectRequirement.newBuilder().setRelativePath("data/part-a.lance")
                         .setExpectedSizeBytes(data.revision().sizeBytes())).build();
         var selection = NativeScalarIndexReadCodec.bind(request, plan, -42, authority);
+        var contributor = ByteString.copyFromUtf8("contributor-0001");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NativeScalarIndexReadCodec.requirePlan(
+                request.toBuilder().setMaxIndexContributors(2).build(), catalog))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NativeScalarIndexReadCodec.bind(
+                request, plan.toBuilder().addContributorUuids(contributor).build(), -42, authority))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NativeScalarIndexReadCodec.requireSelection(
+                selection.toBuilder().addContributorUuids(contributor).build(), catalog))
+                .isInstanceOf(IllegalArgumentException.class);
         var actual = NativeScalarIndexReadCodec.requireSelection(selection, catalog);
         assertThat(actual.manifest()).isEqualTo(manifest);
         assertThat(actual.objects()).containsExactly(index, data);

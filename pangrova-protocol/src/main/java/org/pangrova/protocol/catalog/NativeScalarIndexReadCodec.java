@@ -65,6 +65,7 @@ public final class NativeScalarIndexReadCodec {
             CatalogExecutionBinding catalog) {
         if (!request.getUnknownFields().asMap().isEmpty() || !request.hasAcceptedSnapshot()
                 || !request.hasManifestOnly() || !request.hasFieldId() || request.getFieldId() < 0
+                || request.hasMaxIndexContributors()
                 || request.getDeadlineEpochMs() <= 0 || request.getMetadataBudgetBytes() <= 0
                 || request.getMetadataBudgetBytes() > NativeDatasetReadReceiptPort.MAX_INDEX_METADATA_BYTES
                 || request.getManifestOnly().getObjectsCount() != 0
@@ -93,7 +94,8 @@ public final class NativeScalarIndexReadCodec {
         if (!result.getUnknownFields().asMap().isEmpty() || !result.getSdkJoined()
                 || !result.getAcceptedSnapshot().equals(original.getAcceptedSnapshot())
                 || !result.hasFieldId() || result.getFieldId() != original.getFieldId()
-                || result.getSegmentUuid().size() != 16 || result.getPhysicalRows() <= 0
+                || result.getSegmentUuid().size() != 16 || result.getContributorUuidsCount() != 0
+                || result.getPhysicalRows() <= 0
                 || result.getPhysicalRows() > MAX_ROWS || result.getObjectsCount() <= 0
                 || result.getObjectsCount() > MAX_SELECTED_OBJECTS
                 || !result.getPhysicalProjectionList().equals(original.getPhysicalProjectionList())
@@ -154,7 +156,8 @@ public final class NativeScalarIndexReadCodec {
         if (!selection.getUnknownFields().asMap().isEmpty() || !selection.hasAcceptedSnapshot()
                 || !selection.hasExactReadReceipts() || !selection.hasFieldId() || selection.getFieldId() < 0
                 || !validField(selection.getFieldName()) || !selection.hasEqualsI64()
-                || selection.getSegmentUuid().size() != 16 || selection.getPhysicalRows() <= 0
+                || selection.getSegmentUuid().size() != 16 || selection.getContributorUuidsCount() != 0
+                || selection.getPhysicalRows() <= 0
                 || selection.getPhysicalRows() > MAX_ROWS || selection.getExactReadReceipts().getObjectsCount() <= 0
                 || selection.getExactReadReceipts().getObjectsCount() > MAX_SELECTED_OBJECTS
                 || !selection.getExactReadReceipts().getPhysicalProjectionList().contains(selection.getFieldName())) {

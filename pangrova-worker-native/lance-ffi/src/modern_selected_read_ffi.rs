@@ -444,6 +444,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_scalar_open(
             .map_err(|_| "Malformed canonical scalar selection")?;
         if request.encode_to_vec().as_slice() != bytes || request.physical_rows == 0
             || request.physical_rows > task.row_bound.min(MAX_INDEX_ROWS) || request.segment_uuid.len() != 16
+            || !request.contributor_uuids.is_empty()
         { return Err("Invalid original scalar selection identity or row bound".into()); }
         let value = request.equals_i64.ok_or("Scalar query lacks its typed equality value")?;
         let accepted = request.accepted_snapshot.as_ref().ok_or("Missing original scalar accepted snapshot")?;
@@ -569,8 +570,8 @@ pub(crate) unsafe extern "C" fn lance_ffi_plan_scalar_index_read(
         let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
         let request = LanceScalarIndexReadPlanRequest::decode(bytes).map_err(|_| "Malformed scalar metadata plan")?;
         if request.encode_to_vec().as_slice() != bytes || request.metadata_budget_bytes == 0
-            || request.metadata_budget_bytes > METADATA_BUDGET
-        { return Err("Invalid original scalar metadata plan bound".into()); }
+            || request.metadata_budget_bytes > METADATA_BUDGET || request.max_index_contributors.is_some()
+        { return Err("Invalid original single-segment scalar metadata plan bound".into()); }
         remaining_commit_time(request.deadline_epoch_ms)?;
         let task = LanceCSelectedReadTask { task: Arc::new(JoinedReadTask::default()), runtime: runtime()?,
             deadline: request.deadline_epoch_ms, row_bound: MAX_INDEX_ROWS,
@@ -601,7 +602,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_plan_scalar_index_read(
             Ok::<_, String>(LanceScalarIndexReadPlanResult { accepted_snapshot: Some(selection.accepted),
                 field_id: Some(selection.field), segment_uuid: plan.segment_uuid.as_bytes().to_vec(),
                 physical_rows: plan.rows, physical_projection: selection.projection, objects, sdk_joined: false,
-                field_name: plan.field_name })
+                field_name: plan.field_name, contributor_uuids: Vec::new() })
         });
         let joined = task.runtime.block_on(task.task.close()).map_err(|error| error.to_string());
         joined?;

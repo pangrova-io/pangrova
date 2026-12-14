@@ -278,6 +278,7 @@ proto::RuntimeCommandResponse readPlan(const proto::RuntimeCommand& command) {
   if (!plan.has_accepted_snapshot() || !plan.has_manifest_only() || !plan.has_field_id() ||
       plan.field_id() < 0 || plan.deadline_epoch_ms() == 0 ||
       plan.metadata_budget_bytes() == 0 || plan.metadata_budget_bytes() > kMetadataBytes ||
+      plan.has_max_index_contributors() ||
       accepted.size_bytes() == 0 || accepted.size_bytes() > plan.metadata_budget_bytes() ||
       !accepted.has_catalog() || accepted.catalog().SerializeAsString() != request.catalog().SerializeAsString() ||
       accepted.tenant_id() != request.security().tenant_id() || accepted.tenant_id().empty() ||
@@ -319,7 +320,7 @@ proto::RuntimeCommandResponse readPlan(const proto::RuntimeCommand& command) {
   lease->revokeAndDrain();
   budget->stopAndDrain();
   auto result = decode<proto::LanceScalarIndexReadPlanResult>(returned.bytes());
-  if (!result.sdk_joined() || !result.has_accepted_snapshot() ||
+  if (!result.sdk_joined() || !result.has_accepted_snapshot() || result.contributor_uuids_size() != 0 ||
       result.accepted_snapshot().SerializeAsString() != accepted.SerializeAsString()) {
     throw std::runtime_error("Scalar metadata result lacks its original joined manifest");
   }

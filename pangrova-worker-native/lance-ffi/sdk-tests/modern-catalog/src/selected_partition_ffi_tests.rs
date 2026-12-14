@@ -398,7 +398,7 @@ fn actual_host_scalar_index_c_abi_projects_original_stable_rows() {
         objects: Vec::new(), physical_projection: Vec::new() };
     let plan = LanceScalarIndexReadPlanRequest { accepted_snapshot: Some(accepted.clone()), manifest_only: Some(manifest_only),
         field_id: Some(field), physical_projection: receipts.physical_projection.clone(), deadline_epoch_ms: now + 60_000,
-        metadata_budget_bytes: METADATA_BUDGET }.encode_to_vec();
+        metadata_budget_bytes: METADATA_BUDGET, max_index_contributors: None }.encode_to_vec();
     let mut result = LanceCBuffer::empty();
     assert_eq!(unsafe { lance_ffi_plan_scalar_index_read(plan.as_ptr(), plan.len(), metadata_owner.as_mut_ptr(), &mut result) }, 0);
     assert!(metadata_owner[0].owner.is_null());
@@ -414,7 +414,7 @@ fn actual_host_scalar_index_c_abi_projects_original_stable_rows() {
     assert!(!task.is_null());
     let request = LanceScalarIndexReadSelection { accepted_snapshot: Some(accepted), field_id: Some(field), segment_uuid,
         equals_i64: Some(42), physical_rows: planned.physical_rows, exact_read_receipts: Some(receipts),
-        field_name: planned.field_name }.encode_to_vec();
+        field_name: planned.field_name, contributor_uuids: Vec::new() }.encode_to_vec();
     let mut owners = callbacks(&data, &closed);
     let cursor = unsafe { lance_ffi_selected_scalar_open(task, request.as_ptr(), request.len(), owners.as_mut_ptr(), owners.len()) };
     assert!(!cursor.is_null());
