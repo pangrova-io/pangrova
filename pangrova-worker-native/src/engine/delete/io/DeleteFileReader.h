@@ -28,6 +28,8 @@ class MetadataReadContext;
 
 namespace pangrova::delete_filter {
 
+class EqualityDeleteKeyBudget;
+
 // Reads Iceberg v2/v3 delete files (Parquet format) to extract
 // position, equality key, or deletion vector data for delete filtering.
 //
@@ -45,12 +47,19 @@ class DeleteFileReader {
       const std::string& dataFilePath,
       const pangrova::velox::MetadataReadContext* reads = nullptr);
 
-  // Read equality delete file, return serialized key strings.
-  // Equality delete files contain columns matching the equality field IDs.
-  // Each row is serialized as "col1|col2|..." for set-based lookup.
+  // Standalone fixture/format inspection, not an executing task.
+  // Rows use the framed in-memory key format shared with the scan filter.
   static std::unordered_set<std::string> readEqualityKeys(
       const std::string& deleteFilePath,
       const std::vector<std::string>& equalityColumns);
+
+  // Read only through a current task's admitted storage and decoding pool.
+  // Reuse the same bounds when reading more than one admitted delete file.
+  static std::unordered_set<std::string> readTaskEqualityKeys(
+      const std::string& deleteFilePath,
+      const std::vector<std::string>& equalityColumns,
+      const pangrova::velox::MetadataReadContext& reads,
+      EqualityDeleteKeyBudget& keys);
 
   // Read Iceberg V3 deletion vector (Puffin file Roaring Bitmap).
   // Returns a Roaring bitmap of deleted row positions.

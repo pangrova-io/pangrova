@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "engine/delete/EqualityDeleteKey.h"
+#include "engine/delete/EqualityDeleteKeyBudget.h"
 #include "engine/delete/io/DeleteFileReader.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/velox/connector/MetadataReadContext.h"
@@ -278,6 +279,36 @@ TEST(DeleteFileReaderTest, EncodedSdkEqualityDeleteDoesNotRequireFlatVectors) {
   appendEqualityKey(expected, "41");
   EXPECT_EQ(DeleteFileReader::readEqualityKeys(file.string(), {"id"}),
             std::unordered_set<std::string>({expected}));
+}
+
+TEST(DeleteFileReaderTest, ScopedEqualityDecodeUsesTaskPoolAndRetainsCumulativeKeyBudget) {
+  pangrova::test::testMemoryManager();
+  const auto file = std::filesystem::path(__FILE__).parent_path()
+      / "fixtures/iceberg-equality-id-41.parquet";
+  std::string expected;
+  appendEqualityKey(expected, "41");
+  auto root = pangrova::test::testRootPool("EqualityDeleteScopedDecode");
+  auto decoder = root->addLeafChild("equality-delete-decode");
+  auto owner = std::make_shared<resource::TaskObjectReadBudget>(
+      std::numeric_limits<uint64_t>::max());
+  pangrova::velox::MetadataReadContext reads(owner, {}, nullptr, decoder);
+  EqualityDeleteKeyBudget oneKey(1, expected.size());
+  EXPECT_EQ(DeleteFileReader::readTaskEqualityKeys(file.string(), {"id"}, reads, oneKey),
+            std::unordered_set<std::string>({expected}));
+  EXPECT_THROW(DeleteFileReader::readTaskEqualityKeys(file.string(), {"id"}, reads, oneKey), std::length_error);
+  EqualityDeleteKeyBudget tooFewBytes(1, expected.size() - 1);
+  EXPECT_THROW(DeleteFileReader::readTaskEqualityKeys(file.string(), {"id"}, reads, tooFewBytes), std::length_error);
+  EXPECT_GT(owner->requestedBytes(), 0);
+  EXPECT_EQ(owner->activeReads(), 0);
+  EXPECT_EQ(decoder->usedBytes(), 0);
+
+  auto missingOwner = std::make_shared<resource::TaskObjectReadBudget>(
+      std::numeric_limits<uint64_t>::max());
+  pangrova::velox::MetadataReadContext missingPool(missingOwner, {});
+  EqualityDeleteKeyBudget unread(1, expected.size());
+  EXPECT_THROW(DeleteFileReader::readTaskEqualityKeys(file.string(), {"id"}, missingPool, unread),
+      std::invalid_argument);
+  EXPECT_EQ(missingOwner->snapshot().metadata_calls, 0);
 }
 
 // --- Equality Delete edge cases ---

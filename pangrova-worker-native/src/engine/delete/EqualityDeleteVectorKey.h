@@ -14,52 +14,54 @@ namespace pangrova::delete_filter {
 inline void appendEqualityVectorKey(
     std::string& key,
     const facebook::velox::BaseVector& field,
-    facebook::velox::vector_size_t row) {
+    facebook::velox::vector_size_t row,
+    size_t limit = std::numeric_limits<size_t>::max()) {
   using namespace facebook::velox;
   if (field.isNullAt(row)) {
-    appendNullEqualityKey(key);
+    appendNullEqualityKey(key, limit);
     return;
   }
+  auto append = [&](std::string_view value) { appendEqualityKey(key, value, limit); };
   switch (field.typeKind()) {
     case TypeKind::VARCHAR:
     case TypeKind::VARBINARY: {
       auto value = field.asFlatVector<StringView>()->valueAt(row);
-      appendEqualityKey(key, std::string_view(value.data(), value.size()));
+      append(std::string_view(value.data(), value.size()));
       return;
     }
     case TypeKind::BIGINT:
-      appendEqualityKey(key, std::to_string(field.asFlatVector<int64_t>()->valueAt(row)));
+      append(std::to_string(field.asFlatVector<int64_t>()->valueAt(row)));
       return;
     case TypeKind::INTEGER:
-      appendEqualityKey(key, std::to_string(field.asFlatVector<int32_t>()->valueAt(row)));
+      append(std::to_string(field.asFlatVector<int32_t>()->valueAt(row)));
       return;
     case TypeKind::SMALLINT:
-      appendEqualityKey(key, std::to_string(field.asFlatVector<int16_t>()->valueAt(row)));
+      append(std::to_string(field.asFlatVector<int16_t>()->valueAt(row)));
       return;
     case TypeKind::TINYINT:
-      appendEqualityKey(key, std::to_string(field.asFlatVector<int8_t>()->valueAt(row)));
+      append(std::to_string(field.asFlatVector<int8_t>()->valueAt(row)));
       return;
     case TypeKind::BOOLEAN:
-      appendEqualityKey(key, field.asFlatVector<bool>()->valueAt(row) ? "true" : "false");
+      append(field.asFlatVector<bool>()->valueAt(row) ? "true" : "false");
       return;
     case TypeKind::DOUBLE: {
       char text[32];
       std::snprintf(text, sizeof(text), "%.17g", field.asFlatVector<double>()->valueAt(row));
-      appendEqualityKey(key, text);
+      append(text);
       return;
     }
     case TypeKind::REAL: {
       char text[32];
       std::snprintf(text, sizeof(text), "%.9g", field.asFlatVector<float>()->valueAt(row));
-      appendEqualityKey(key, text);
+      append(text);
       return;
     }
     case TypeKind::TIMESTAMP:
-      appendEqualityKey(key, std::to_string(field.asFlatVector<Timestamp>()->valueAt(row).toMicros()));
+      append(std::to_string(field.asFlatVector<Timestamp>()->valueAt(row).toMicros()));
       return;
     case TypeKind::HUGEINT: {
       auto value = field.asFlatVector<folly::int128_t>()->valueAt(row);
-      appendEqualityKey(key, std::string_view(reinterpret_cast<const char*>(&value), sizeof(value)));
+      append(std::string_view(reinterpret_cast<const char*>(&value), sizeof(value)));
       return;
     }
     default:
