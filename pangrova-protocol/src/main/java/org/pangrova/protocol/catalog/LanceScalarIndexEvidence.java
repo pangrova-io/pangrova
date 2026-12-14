@@ -108,6 +108,9 @@ public final class LanceScalarIndexEvidence {
     public static Request request(LanceScalarIndexProposal proposal, CatalogExecutionBinding catalog,
             SecurityContext security, Lease lease, Worker worker, long timestamp) {
         requireCatalog(proposal, catalog, security);
+        if (proposal.segmentCount() != 1) {
+            throw new IllegalArgumentException("The existing scalar Worker request is single-segment only");
+        }
         if (timestamp <= 0) throw new IllegalArgumentException("Original index requires its immutable SDK timestamp");
         var root = proposal.source().table().datasetUri();
         var closure = proposal.closure();

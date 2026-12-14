@@ -19,13 +19,13 @@ import java.util.Optional;
 import java.util.UUID;
 
 /**
- * Pure immutable proposal for the first private official BTree build.
+ * Pure immutable proposal for a bounded private official BTree build.
  * It describes the original accepted source; it grants neither I/O, publication nor index qualification.
  */
 @Internal
 public record LanceScalarIndexProposal(String executionId, String principal, SourceSnapshot source,
         SourceTableState target, AcceptedSourceClosure closure, List<CatalogObjectMembership.ExactReceipt> sourceData,
-        int fieldId, String fieldName, String indexName, SourceScalarIndexKind kind, Budget budget) {
+        int fieldId, String fieldName, String indexName, SourceScalarIndexKind kind, Budget budget, int segmentCount) {
     public static final int MAX_MEMBERS = SourceExactClosureAuthority.MAX_SELECTED_MEMBERS;
     public static final long MAX_METADATA_BYTES = 8L * 1024 * 1024;
     public static final long MAX_INDEX_BYTES = 64L * 1024 * 1024;
@@ -48,6 +48,14 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
         }
     }
 
+    public LanceScalarIndexProposal(String executionId, String principal, SourceSnapshot source,
+            SourceTableState target, AcceptedSourceClosure closure,
+            List<CatalogObjectMembership.ExactReceipt> sourceData,
+            int fieldId, String fieldName, String indexName, SourceScalarIndexKind kind, Budget budget) {
+        this(executionId, principal, source, target, closure, sourceData,
+                fieldId, fieldName, indexName, kind, budget, 1);
+    }
+
     public LanceScalarIndexProposal {
         requireText(executionId);
         requireText(principal);
@@ -58,6 +66,10 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
         Objects.requireNonNull(closure);
         Objects.requireNonNull(kind);
         Objects.requireNonNull(budget);
+        if (segmentCount < 1 || segmentCount > 2 || segmentCount > budget.indexMembers()
+                || (segmentCount == 2 && kind != SourceScalarIndexKind.BTREE)) {
+            throw new IllegalArgumentException("Unsupported exact scalar index segment count");
+        }
         if (fieldId < 0 || "_pangrova_logical_row_id".equalsIgnoreCase(fieldName)) {
             throw new IllegalArgumentException("Original scalar index requires one user field identity");
         }
@@ -141,7 +153,11 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
         var base = source.table();
         var reference = source.reference();
         var digest = Sha256Digests.sha256();
-        for (String value : new String[] {"pangrova-lance-scalar-index-proposal-v1", executionId, principal,
+        // Keep previously persisted requests byte-identifiable. A two-segment
+        // proposal must never share the single-segment reservation identity.
+        String domain = segmentCount == 1 ? "pangrova-lance-scalar-index-proposal-v1"
+                : "pangrova-lance-scalar-index-proposal-exact-two-v1";
+        for (String value : new String[] {domain, executionId, principal,
                 reference.deployment().catalog(), reference.deployment().incarnation(),
                 Long.toString(reference.deployment().revision()), reference.tenant(), base.key().table().schema(),
                 base.key().table().table(), base.tableId(), base.datasetUri(), Long.toString(base.generation()),
@@ -161,6 +177,20 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
 
     /** The official index and its transaction use separate deterministic IDs of the same original proposal. */
     public UUID indexId() { return uuid("pangrova-lance-scalar-index-uuid-v1"); }
+
+    /** Canonical byte order is hexadecimal UUID spelling, not Java's signed UUID comparison. */
+    public List<UUID> segmentIds() {
+        UUID primary = indexId();
+        if (segmentCount == 1) {
+            return List.of(primary);
+        }
+        UUID second = uuid("pangrova-lance-scalar-index-second-uuid-v1");
+        if (second.equals(primary) || second.equals(transactionId())) {
+            throw new IllegalStateException("Exact scalar index proposal has conflicting segment identities");
+        }
+        return primary.toString().compareTo(second.toString()) < 0
+                ? List.of(primary, second) : List.of(second, primary);
+    }
 
     public UUID transactionId() { return uuid("pangrova-lance-scalar-index-transaction-v1"); }
 
@@ -186,5 +216,9 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
     }
 
     public String indexDirectory() { return "_indices/" + indexId(); }
+
+    public List<String> segmentDirectories() {
+        return segmentIds().stream().map(id -> "_indices/" + id).toList();
+    }
 
 }

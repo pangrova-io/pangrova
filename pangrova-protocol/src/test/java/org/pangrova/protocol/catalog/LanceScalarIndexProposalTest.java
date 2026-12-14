@@ -92,6 +92,26 @@ class LanceScalarIndexProposalTest {
         assertThat(candidate.metadataBytes(outputs.get(2))).contains(candidate.transaction());
         assertThat(candidate.metadataBytes(outputs.get(3))).contains(candidate.manifest());
         assertThat(outputs.get(1).target().objectKey()).endsWith("/pages.lance");
+
+        var dual = new LanceScalarIndexProposal("query", "alice", source, target, closure, data,
+                17, "id", "id_idx", SourceScalarIndexKind.BTREE, budget, 2);
+        assertThat(dual.fingerprint()).isNotEqualTo(proposal.fingerprint());
+        assertThat(dual.segmentIds()).contains(dual.indexId()).doesNotHaveDuplicates().hasSize(2);
+        assertThat(dual.segmentDirectories()).isSorted();
+        var left = new LanceScalarIndexCandidate.IndexMember(
+                dual.segmentDirectories().get(0) + "/pages.lance", 300, "c".repeat(64));
+        var right = new LanceScalarIndexCandidate.IndexMember(
+                dual.segmentDirectories().get(1) + "/pages.lance", 199, "d".repeat(64));
+        assertThat(new LanceScalarIndexCandidate(dual, dual.indexId(), dual.transactionId(),
+                17, base.rows(), candidate.manifest(), candidate.transaction(), List.of(right, left)).indexMembers())
+                .containsExactly(left, right);
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                new LanceScalarIndexCandidate(dual, dual.indexId(), dual.transactionId(), 17, base.rows(),
+                        candidate.manifest(), candidate.transaction(), List.of(left)));
+        var oversized = new LanceScalarIndexCandidate.IndexMember(right.relativePath(), 213, right.sha256());
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                new LanceScalarIndexCandidate(dual, dual.indexId(), dual.transactionId(), 17, base.rows(),
+                        candidate.manifest(), candidate.transaction(), List.of(left, oversized)));
     }
 
     private static CatalogObjectMembership.ExactReceipt receipt(String path, long size, String version) {

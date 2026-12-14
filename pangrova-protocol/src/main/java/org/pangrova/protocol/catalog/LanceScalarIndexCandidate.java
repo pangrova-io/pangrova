@@ -75,12 +75,17 @@ public record LanceScalarIndexCandidate(LanceScalarIndexProposal proposal, UUID 
         }
         long bytes = 0;
         var paths = new HashSet<String>();
+        var coveredSegments = new HashSet<String>();
+        var directories = proposal.segmentDirectories();
         for (var member : indexMembers) {
-            requireMember(proposal, indexId, member);
+            coveredSegments.add(requireMember(proposal, directories, member));
             bytes = Math.addExact(bytes, member.bytes());
             if (!paths.add(member.relativePath()) || bytes > proposal.budget().indexBytes()) {
                 throw new IllegalArgumentException("SDK index output exceeds its unique bounded original extent");
             }
+        }
+        if (coveredSegments.size() != directories.size()) {
+            throw new IllegalArgumentException("Official index candidate lacks a member of an original segment");
         }
     }
 
@@ -89,7 +94,7 @@ public record LanceScalarIndexCandidate(LanceScalarIndexProposal proposal, UUID 
         var result = new ArrayList<Output>(indexMembers.size() + 2);
         for (var member : indexMembers) {
             result.add(new Output(LanceIndexObjectRole.INDEX, member.relativePath(),
-                    indexTarget(proposal, indexId, member), member.sha256()));
+                    indexTarget(proposal, member), member.sha256()));
         }
         result.add(metadata(LanceIndexObjectRole.TRANSACTION, proposal.transactionRelativePath(), transaction));
         result.add(metadata(LanceIndexObjectRole.MANIFEST, proposal.reservation().manifestRelativePath(), manifest));
@@ -108,16 +113,19 @@ public record LanceScalarIndexCandidate(LanceScalarIndexProposal proposal, UUID 
         };
     }
 
-    private static void requireMember(LanceScalarIndexProposal proposal, UUID id, IndexMember member) {
-        if (!member.relativePath().startsWith("_indices/" + id + "/")
-                || member.bytes() > proposal.budget().indexBytes()) {
-            throw new IllegalArgumentException("Official index member differs from its original bounded segment");
+    private static String requireMember(LanceScalarIndexProposal proposal, List<String> directories,
+            IndexMember member) {
+        if (member.bytes() <= proposal.budget().indexBytes()) {
+            for (String directory : directories) {
+                if (member.relativePath().startsWith(directory + "/")) {
+                    return directory;
+                }
+            }
         }
+        throw new IllegalArgumentException("Official index member differs from its original bounded segments");
     }
 
-    private static ExactObjectRevision.Target indexTarget(LanceScalarIndexProposal proposal, UUID id,
-            IndexMember member) {
-        requireMember(proposal, id, member);
+    private static ExactObjectRevision.Target indexTarget(LanceScalarIndexProposal proposal, IndexMember member) {
         String key = URI.create(proposal.source().table().datasetUri() + "/" + member.relativePath())
                 .getRawPath().substring(1);
         return new ExactObjectRevision.Target(StorageType.S3,
