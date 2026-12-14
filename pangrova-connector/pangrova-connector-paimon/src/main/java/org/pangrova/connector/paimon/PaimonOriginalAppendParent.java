@@ -90,30 +90,13 @@ final class PaimonOriginalAppendParent implements SnapshotLoader {
                 || !planned.revision().equals(accepted.revision())) {
             throw new IllegalArgumentException("Paimon accepted reference is not the originally planned parent");
         }
-        String json = new String(receipt.original().requestWire(), StandardCharsets.UTF_8);
-        var request = decode(json);
-        if (!matchesSnapshot(planned, accepted, request, receipt.kind()) || !PaimonSnapshotCommitPolicy.attests(
-                PaimonSnapshotCommitPolicy.originalParent(receipt.original()), receipt.original(),
-                request.getSnapshot())) {
-            throw new IllegalArgumentException("Paimon SDK parent disagrees with the exact accepted catalog decision");
-        }
-        boolean markedHistory = PaimonSnapshotCommitPolicy.markedCompactionHistory(request.getSnapshot());
+        byte[] wire = receipt.original().requestWire();
+        var snapshot = PaimonAcceptedSnapshot.require(receipt, wire);
+        String json = new String(wire, StandardCharsets.UTF_8);
+        boolean markedHistory = PaimonSnapshotCommitPolicy.markedCompactionHistory(snapshot);
         return new PaimonOriginalAppendParent(planned, json, expected, accepted,
-                request.getSnapshot().timeMillis(), receipt.kind(),
+                snapshot.timeMillis(), receipt.kind(),
                 receipt.kind() == PaimonAcceptedRequestKind.COMPACT || markedHistory);
-    }
-
-    private static boolean matchesSnapshot(PaimonSnapshotCommitPolicy.Head planned, PaimonRetainedPublication accepted,
-            CommitTableRequest request, PaimonAcceptedRequestKind kind) {
-        var snapshot = request.getSnapshot();
-        if (snapshot == null) return false;
-        PaimonSnapshotCommitPolicy.requireAcceptedSdkIdentity(snapshot, kind);
-        return planned.tableId().toString().equals(request.getTableId())
-                && Sha256Digests.equalSha256(PaimonSnapshotCommitPolicy.requestDigest(request),
-                        accepted.requestSha256())
-                && snapshot.id() == planned.snapshotId()
-                && snapshot.schemaId() == accepted.root().schemaId()
-                && accepted.fingerprint().equals(snapshot.commitUser());
     }
 
     private static CommitTableRequest decode(String json) {
