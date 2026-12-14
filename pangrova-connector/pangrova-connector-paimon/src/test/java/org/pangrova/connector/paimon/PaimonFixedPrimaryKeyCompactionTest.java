@@ -328,7 +328,11 @@ class PaimonFixedPrimaryKeyCompactionTest {
             var declaration = new SourceCatalogDeclaration(publication.root().deployment(), "paimon",
                     Map.of("warehouse", "s3://bucket/root"), Set.of("tenant"));
             var candidates = new ArrayList<PaimonRetainedFileRead>();
-            var selection = PaimonRetainedMergeScan.inspect(request, owner.retained.iterator(), route,
+            int membersPerPage = 2;
+            // Use the same bounded catalog ordinal iterator as the serving split manager.
+            var original = publication.sdkMembers(start -> owner.retained.subList(start,
+                    Math.min(start + membersPerPage, owner.retained.size())), () -> {});
+            var selection = PaimonRetainedMergeScan.inspect(request, original, route,
                     () -> new PaimonSharedObjectFileIOTest.Owner(StorageType.S3, fixture.owner().store),
                     declaration, false, proof -> assertThat(proof).isEqualTo(publication), () -> {}, batch -> {
                         for (var item : batch) {
@@ -339,6 +343,17 @@ class PaimonFixedPrimaryKeyCompactionTest {
                     });
             assertThat(selection.snapshotId()).hasValue(snapshot.id());
             assertThat(candidates).isNotEmpty();
+            assertThat(original.hasNext()).isFalse();
+            var permuted = new ArrayList<>(owner.retained);
+            java.util.Collections.swap(permuted, membersPerPage - 1, membersPerPage);
+            var reordered = publication.sdkMembers(start -> permuted.subList(start,
+                    Math.min(start + membersPerPage, permuted.size())), () -> {});
+            assertThatThrownBy(() -> PaimonRetainedMergeScan.inspect(request, reordered, route,
+                    () -> { throw new AssertionError("Misordered receipts opened the SDK provider"); },
+                    declaration, false, proof -> assertThat(proof).isEqualTo(publication), () -> {},
+                    ignoredBatch -> { throw new AssertionError("Misordered receipts emitted a split"); }))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("unique ordered object identities");
             var statistics = selection.statistics();
             assertThat(statistics.sourceWorkUnits()).isEqualTo(candidates.size());
             assertThat(statistics.rowCount()).isEqualTo(-1);

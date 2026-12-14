@@ -105,7 +105,7 @@ final class PaimonRetainedMowScan {
         var publication = accepted.accepted();
         PaimonCatalogAppendSession.requireRetainedRoute(publication.root().scope(), location);
         owner.accept(publication);
-        try (var input = PaimonCatalogAppendSession.openAccepted(
+        try (var input = PaimonCatalogAppendSession.openOrderedAccepted(
                 accepted, originalMembers, location, stores, checkpoint)) {
             var snapshot = input.loader().load().orElseThrow();
             var bound = PaimonRetainedSchema.open(input.head(), publication.root().schemaFingerprint(), snapshot,

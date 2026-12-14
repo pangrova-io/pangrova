@@ -36,6 +36,7 @@ import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.protocol.catalog.PaimonMowCompactionReference;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 import org.pangrova.protocol.source.ExactSourceReadContract;
@@ -117,6 +118,7 @@ class PaimonMowPageSdkIntegrationTest {
         var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), tableRoot);
         var members = transferSdkMembers(table, selected, scope, fixture.store);
         var recorded = retainedOwner(table, snapshot, scope, members);
+        verifyRetainedServingPages(recorded.admission(), location, fixture, members);
         var authority = new PaimonStagedFileIOTest.OriginalCompactionOwner(recorded, members);
         var limits = new PaimonCompactionGroupBudget(16, FILE_BOUND, 16, FILE_BOUND);
         var schema = PaimonManifestClosure.Budget.maximum();
@@ -140,6 +142,37 @@ class PaimonMowPageSdkIntegrationTest {
         opening.close();
         assertThat(closes).hasValue(1);
         assertThat(fixture.store.reservedPuts).isZero();
+    }
+
+    private static void verifyRetainedServingPages(PaimonCompactionAuthority.Admission admitted,
+            ObjectLocation location, PaimonSharedObjectFileIOTest.Owner fixture,
+            List<CatalogObjectMembership.Receipt> members) throws Exception {
+        var publication = admitted.publication();
+        String warehouse = location.profile().type() == StorageType.S3 ? "s3://bucket/root" : "oss://bucket/root";
+        var declaration = new SourceCatalogDeclaration(admitted.declaration().deployment(), "paimon",
+                Map.of("metastore", "pangrova", "warehouse", warehouse), Set.of(publication.root().tenant()));
+        var requestedPages = new ArrayList<Integer>();
+        var ordered = publication.sdkMembers(start -> {
+            requestedPages.add(start);
+            return members.subList(start, Math.min(start + 2, members.size()));
+        }, () -> {});
+        var splits = new ArrayList<PaimonRetainedFileRead>();
+        var selection = PaimonRetainedMowScan.inspect(admitted.source(), ordered, location,
+                () -> new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),
+                declaration, fixture.storageType() == StorageType.OSS,
+                proof -> assertThat(proof).isEqualTo(publication), () -> {}, batch -> {
+                    for (var candidate : batch) {
+                        var selected = candidate.ordinals().stream().map(Math::toIntExact).map(members::get).toList();
+                        splits.add(new PaimonRetainedFileRead(publication, candidate, selected));
+                    }
+                });
+        assertThat(requestedPages).hasSize((members.size() + 1) / 2).startsWith(0, 2);
+        assertThat(ordered.hasNext()).isFalse();
+        // This write-only fixture contains pending Level-0 files. The catalog
+        // must verify every member, but the official MOW reader exposes none.
+        assertThat(splits).isEmpty();
+        assertThat(selection.statistics().sourceWorkUnits()).isZero();
+        assertThat(selection.statistics().rowCount()).isZero();
     }
 
     private static void verifyWorkerGroupConstruction(PaimonSharedObjectFileIOTest.Owner fixture,

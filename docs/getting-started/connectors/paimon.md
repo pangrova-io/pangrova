@@ -405,6 +405,9 @@ Byte size, work units, and column statistics are not inferred from that summary;
 primary-key tables do not use its physical record count as a logical estimate.
 After the reader holds the original publication and verifies its complete
 SDK plan, scan statistics count primary data bytes and independent work units.
+Append and qualified primary-key scans validate the catalog's canonical
+receipt pages without sorting a second copy. The SDK still opens the complete
+selected inventory within its original limits.
 Append scans count rows and files. Merge-on-read scans count complete buckets
 and leave logical rows unknown until the merge. Merge-on-write scans count
 visible files and subtract the selected deletion vectors from physical rows.
