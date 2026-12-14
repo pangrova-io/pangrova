@@ -134,7 +134,7 @@ public final class WorkerTaskBootstrap {
         });
         installOfficialIndexReadQualification(refs, ordinaryFileOwner, tm);
         installPaimonOssLogicalReadQualification(refs, ordinaryFileOwner, tm);
-        installPaimonSnapshotHistoryQualification(refs, ordinaryFileOwner, tm);
+        installPaimonSnapshotHistoryQualification(config.workerId(), refs, ordinaryFileOwner, tm);
         refs.originalOssSelectedQualification().ifPresent(role -> {
             if (ordinaryFileOwner == null) {
                 throw new IllegalStateException("No original registered Native OSS Dataset read owner");
@@ -150,7 +150,7 @@ public final class WorkerTaskBootstrap {
         LOG.info("event=task_manager_initialized transport=native");
     }
 
-    private static void installPaimonSnapshotHistoryQualification(WorkerComponentRefs refs,
+    private static void installPaimonSnapshotHistoryQualification(String workerId, WorkerComponentRefs refs,
             NativeTaskExecutor original, TaskManager tasks) {
         refs.paimonSnapshotHistory().ifPresent(role -> {
             if (original == null) {
@@ -160,7 +160,7 @@ public final class WorkerTaskBootstrap {
                     refs.nativeCapabilityInventory());
             original.installPaimonSnapshotHistory(
                     new org.pangrova.worker.catalog.NativePaimonSnapshotHistoryQualification(
-                            tasks.currentAdmissionOwner(), role, actual));
+                            workerId, tasks.currentAdmissionOwner(), role, actual));
         });
     }
 
