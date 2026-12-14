@@ -45,7 +45,7 @@ class IndexBuildFileCancellationTest {
     @EnumSource(Point.class)
     void partialBuildNeverPublishesAfterCancelledOrFailedSource(Point point) throws Exception {
         var serializer = new IndexSerializer(TypeSerializerRegistry.builder()
-                .register(IndexType.HASH, new HashSerializer()).build());
+                .register(IndexType.HASH, new HashSerializer()).build(), true);
         var config = new IndexingConfig(root.toString(), true,
                 new RuntimeConfig(new BuildConfig(1, 1, 1, 2, 64), null, null), null);
         var fs = new RecordingFileSystem();

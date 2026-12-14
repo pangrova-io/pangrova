@@ -87,12 +87,12 @@ class IcebergSplitProtoSerializationTest {
                 .tableName("catalog.schema.table")
                 .deleteFiles(List.of(
                         new IcebergDeleteFile(
-                                "/delete/pos.parquet", "POSITION", List.of(), 200, 3),
+                                "/delete/pos.parquet", "POSITION", List.of(), 200, 3, "", List.of()),
                         new IcebergDeleteFile(
                                 "/delete/eq.parquet", "EQUALITY", List.of("second", "id"), 50, 2, "", List.of(11, 7)),
                         new IcebergDeleteFile(
                                 "/delete/dv.puffin", "DELETION_VECTOR", List.of(), 0, 4,
-                                "/dv/bitmap.bin")))
+                                "/dv/bitmap.bin", List.of())))
                 .build();
 
         var deletes = detail(split).getIceberg().getDeleteFilesList();

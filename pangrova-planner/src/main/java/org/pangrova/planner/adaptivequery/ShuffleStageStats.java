@@ -32,13 +32,4 @@ public record ShuffleStageStats(
         Objects.requireNonNull(stageId, "stageId must not be null");
         partitionStats = partitionStats != null ? Map.copyOf(partitionStats) : Map.of();
     }
-
-    /**
-     * Backward-compatible constructor without partition stats.
-     * Delegates to the canonical constructor with an empty partition map.
-     */
-    public ShuffleStageStats(String stageId, long actualDataSize, long actualRowCount,
-                             long estimatedDataSize, long estimatedRowCount) {
-        this(stageId, actualDataSize, actualRowCount, estimatedDataSize, estimatedRowCount, Map.of());
-    }
 }

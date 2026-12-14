@@ -40,7 +40,7 @@ class LiveStatisticsOwnershipTest {
         var feedback = new CardinalityFeedbackStore();
         var coordinator = new StageReplanCoordinator(new PartitionCoalescer(),
                 new AdaptiveQueryExecutor(statistics), statistics, feedback, AdaptiveQueryConfig.ENABLED, null);
-        coordinator.onShuffleStageCompleted(new ShuffleStageStats("stage", 1000, 1000, 100, 100),
+        coordinator.onShuffleStageCompleted(new ShuffleStageStats("stage", 1000, 1000, 100, 100, Map.of()),
                 JoinStrategy.HASH_JOIN, new QualifiedTableName("test", "db", "documents"));
         assertThat(feedback.correctionFactor(new QualifiedTableName("test", "db", "documents").canonicalKey())).hasValue(10);
         assertThat(statistics.getStatistics(new QualifiedTableName("test", "db", "documents")).orElseThrow()
@@ -51,7 +51,7 @@ class LiveStatisticsOwnershipTest {
     void adaptiveExecutorPublishesToTheSuppliedStatisticsStore() {
         var statistics = statistics(100);
         var executor = new AdaptiveQueryExecutor(statistics);
-        executor.processStageCompletion(new ShuffleStageStats("stage", 1000, 1000, 100, 100),
+        executor.processStageCompletion(new ShuffleStageStats("stage", 1000, 1000, 100, 100, Map.of()),
                 JoinStrategy.HASH_JOIN, 1024, new QualifiedTableName("test", "db", "documents"));
         assertThat(statistics.getStatistics(new QualifiedTableName("test", "db", "documents")).orElseThrow()
                 .columns().get("id").rowCount()).isGreaterThan(100);

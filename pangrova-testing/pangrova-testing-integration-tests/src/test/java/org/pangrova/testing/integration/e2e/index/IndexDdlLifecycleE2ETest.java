@@ -353,7 +353,7 @@ class IndexDdlLifecycleE2ETest extends SqlE2ETestBase {
                     + " (user_id, description, amount, status) VALUES (5, 'partial null', 500.0, NULL)");
             sqlRunner.executeDdl("CREATE INDEX idx_mc_btree ON " + fqn() + "(user_id, status) USING BTREE FORCE");
             awaitReadyIndex("idx_mc_btree");
-            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(ServiceLoader.load(IndexStrategyProvider.class)));
+            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(ServiceLoader.load(IndexStrategyProvider.class)), true);
             var keys = new java.util.ArrayList<Comparable<?>>();
             try (var connection = stateStoreDataSource().getConnection();
                     var statement = connection.prepareStatement("""

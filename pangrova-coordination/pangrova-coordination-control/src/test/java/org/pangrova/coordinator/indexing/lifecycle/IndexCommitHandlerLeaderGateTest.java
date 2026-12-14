@@ -218,7 +218,7 @@ class IndexCommitHandlerLeaderGateTest {
         var config = new IndexingConfig("/tmp/test-index", false, null, null);
         var engineRegistry = new IndexEngineRegistry(List.of());
         var storageManager = new IndexStorageManager();
-        var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(ServiceLoader.load(IndexStrategyProvider.class)));
+        var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(ServiceLoader.load(IndexStrategyProvider.class)), true);
         var buildCtx = new IndexBuildContext(
                 config, engineRegistry, storageManager, serializer);
         var buildCoordinator = new IndexBuildCoordinator(buildCtx, null);

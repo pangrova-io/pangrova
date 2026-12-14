@@ -18,7 +18,7 @@ class IndexStrategyDiscoveryTest {
     void productionDiscoveryBindsEveryScalarStrategyToItsPayloadCodec() {
         var strategies = new IndexEngineRegistry();
         var codecs = TypeSerializerRegistry.fromStrategies(strategies.providers());
-        var serializer = new IndexSerializer(codecs);
+        var serializer = new IndexSerializer(codecs, true);
         var scalarTypes = EnumSet.of(IndexType.BTREE, IndexType.BLOOM_FILTER, IndexType.PREFIX,
                 IndexType.NGRAM_BLOOM_FILTER, IndexType.BITMAP, IndexType.HASH, IndexType.SPARSE,
                 IndexType.R_TREE, IndexType.GIN);

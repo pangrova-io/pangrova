@@ -73,7 +73,7 @@ class IndexBuildAdmissionBoundTest {
 
     private IndexBuildCoordinator coordinator(BuildConfig build) {
         var serializer = new IndexSerializer(TypeSerializerRegistry.builder()
-                .register(IndexType.HASH, new HashSerializer()).build());
+                .register(IndexType.HASH, new HashSerializer()).build(), true);
         var config = new IndexingConfig(root.toString(), true,
                 new RuntimeConfig(build, null, null), null);
         return new IndexBuildCoordinator(new IndexBuildContext(config,

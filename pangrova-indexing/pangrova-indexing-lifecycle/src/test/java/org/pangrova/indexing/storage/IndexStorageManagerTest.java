@@ -74,7 +74,7 @@ class IndexStorageManagerTest {
     void actualHashArtifactRoundTripsThroughBorrowedIcebergFileIo() throws Exception {
         var strategy = new HashStrategyProvider();
         var serializer = new IndexSerializer(TypeSerializerRegistry.builder()
-                .register(IndexType.HASH, new HashSerializer()).build());
+                .register(IndexType.HASH, new HashSerializer()).build(), true);
         var storage = new IndexStorageManager();
         var data = strategy.build(
                 List.<List<Comparable<?>>>of(List.of(17L), List.of(23L)).iterator(), Map.of());

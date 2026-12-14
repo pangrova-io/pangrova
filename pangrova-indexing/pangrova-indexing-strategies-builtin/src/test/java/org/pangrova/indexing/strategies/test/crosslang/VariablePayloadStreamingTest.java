@@ -153,7 +153,7 @@ class VariablePayloadStreamingTest {
         assertThat(payload.sizeBytes()).isEqualTo(expectedPayload.length);
         assertThat(codec.serialize(data)).containsExactly(expectedPayload);
         var serializer = new IndexSerializer(TypeSerializerRegistry.builder()
-                .register(data.indexType(), codec).build());
+                .register(data.indexType(), codec).build(), true);
         var expected = ByteBuffer.allocate(16 + expectedPayload.length + 4)
                 .putInt(0x41455448).putShort((short) 1).putShort((short) data.indexType().getStableId())
                 .putInt(0).putInt(expectedPayload.length).put(expectedPayload);

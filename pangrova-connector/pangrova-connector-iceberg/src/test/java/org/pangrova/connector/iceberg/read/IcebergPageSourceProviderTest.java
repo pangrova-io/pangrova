@@ -196,7 +196,7 @@ class IcebergPageSourceProviderTest {
         var task = table.newScan().planFiles().iterator().next();
         var committedDelete = task.deletes().get(0);
         var descriptor = new IcebergDeleteFile(committedDelete.path().toString(), "POSITION", List.of(),
-                committedDelete.recordCount(), committedDelete.dataSequenceNumber());
+                committedDelete.recordCount(), committedDelete.dataSequenceNumber(), "", List.of());
         var original = IcebergSplit.builder(data.path().toString(), 0, data.fileSizeInBytes(), "PARQUET")
                 .tableName("db.range_rows").snapshotId(table.currentSnapshot().snapshotId())
                 .deleteFiles(List.of(descriptor)).build();
@@ -272,7 +272,7 @@ class IcebergPageSourceProviderTest {
         var split = IcebergSplit.builder(task.file().path().toString(), task.start(), task.length(), "ORC")
                 .tableName("db.orc_rows").snapshotId(snapshot)
                 .deleteFiles(List.of(new IcebergDeleteFile(actualDelete.path().toString(), "POSITION", List.of(),
-                        actualDelete.recordCount(), actualDelete.dataSequenceNumber()))).build();
+                        actualDelete.recordCount(), actualDelete.dataSequenceNumber(), "", List.of()))).build();
         table.updateSchema().deleteColumn("name").commit();
         var metadata = new org.pangrova.connector.iceberg.IcebergMetadata(catalog, "test");
         var current = metadata.getTableHandle(SESSION,
@@ -606,7 +606,7 @@ class IcebergPageSourceProviderTest {
                 "EQUALITY",
                 List.of("id"),
                 committedDelete.recordCount(),
-                committedDelete.dataSequenceNumber());
+                committedDelete.dataSequenceNumber(), "", List.of());
         IcebergSplit split = IcebergSplit.builder(
                         dataTask.file().path().toString(),
                         dataTask.start(),

@@ -115,7 +115,7 @@ class ScalarSourceDrainIntegrationTest {
         var resolver = new ConnectorAccessorResolver(registry);
         var observedRow = new AtomicReference<List<Comparable<?>>>();
         var strategies = new IndexEngineRegistry(List.of(failingStrategy(observedRow)));
-        var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(strategies.providers()));
+        var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(strategies.providers()), true);
         Path indexDirectory = directory.resolve("indexes");
         var config = new IndexingConfig(indexDirectory.toUri().toString(), false, null, null);
         try (var builds = new IndexBuildCoordinator(new IndexBuildContext(config, strategies,

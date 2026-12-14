@@ -798,7 +798,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         var config = new IndexingConfig("/tmp/native-coverage-build", false, null, null);
         return new IndexBuildCoordinator(new IndexBuildContext(
                 config, new IndexEngineRegistry(List.of()), new IndexStorageManager(),
-                new IndexSerializer(TypeSerializerRegistry.fromStrategies(List.of()))), null);
+                new IndexSerializer(TypeSerializerRegistry.fromStrategies(List.of()), true)), null);
     }
 
 

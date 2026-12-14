@@ -255,7 +255,7 @@ class IndexSelectedSnapshotIntegrationTest {
             try {
                 var resolver = new ConnectorAccessorResolver(registry);
                 var providers = new IndexEngineRegistry(List.of(new BTreeStrategyProvider()));
-                var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()));
+                var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()), true);
                 var config = new IndexingConfig(directory.resolve("indexes").toUri().toString(), false, null, null);
                 try (var builds = new IndexBuildCoordinator(new IndexBuildContext(config, providers,
                         new IndexStorageManager(), serializer, new JdbcIndexBuildClaimRepository(source),
@@ -482,7 +482,7 @@ class IndexSelectedSnapshotIntegrationTest {
                              String indexName) {
         var resolver = new ConnectorAccessorResolver(registry);
         var providers = new IndexEngineRegistry(List.of(new BloomFilterStrategyProvider()));
-        var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()));
+        var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()), true);
         var config = new IndexingConfig(directory.resolve("indexes").toUri().toString(), false, null, null);
         try (var builds = new IndexBuildCoordinator(new IndexBuildContext(config, providers, new IndexStorageManager(),
                 serializer, new JdbcIndexBuildClaimRepository(dataSource), new MetadataBackedGenerationChecker(indexes),

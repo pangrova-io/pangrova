@@ -39,7 +39,7 @@ class SparseDataOwnershipTest {
         var data = (SparseIndexData) provider.build(rows.iterator(), Map.of("sparse.stride", "1"));
         assertThat(data.entries()).containsExactly(new SparseEntry(10L, 1L), new SparseEntry(20L, 3L),
                 new SparseEntry(30L, 2L), new SparseEntry(40L, 0L));
-        var codec = new IndexSerializer(TypeSerializerRegistry.fromStrategies(strategies));
+        var codec = new IndexSerializer(TypeSerializerRegistry.fromStrategies(strategies), true);
         assertThat(codec.serialize(data)).containsExactly(DENSE_SAMPLE_V1);
         var prepared = codec.prepare(data);
         assertThat(prepared.sizeBytes()).isEqualTo(DENSE_SAMPLE_V1.length);

@@ -151,7 +151,7 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
                     Map.of(), "", Set.of(TENANT)));
             var resolver = new ConnectorAccessorResolver(registry);
             var providers = new IndexEngineRegistry(STRATEGIES);
-            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()));
+            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()), true);
             try (var builds = new IndexBuildCoordinator(new IndexBuildContext(config(true), providers,
                     new IndexStorageManager(), serializer, new JdbcIndexBuildClaimRepository(dataSource),
                     new MetadataBackedGenerationChecker(indexes),
@@ -232,7 +232,7 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
             var resolver = new ConnectorAccessorResolver(registry);
             var config = config(true);
             var providers = new IndexEngineRegistry(STRATEGIES);
-            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()));
+            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()), true);
             try (var builds = new IndexBuildCoordinator(new IndexBuildContext(config, providers,
                     new IndexStorageManager(), serializer, new JdbcIndexBuildClaimRepository(dataSource),
                     new MetadataBackedGenerationChecker(indexes),

@@ -96,7 +96,7 @@ class IndexBuildSnapshotPinTest {
         provider.fail = true;
         var context = new IndexBuildContext(new IndexingConfig("test-index", false, null, null),
                 new IndexEngineRegistry(List.of()), new IndexStorageManager(),
-                new IndexSerializer(null), null, null, provider, null);
+                new IndexSerializer(null, true), null, null, provider, null);
         try (var builder = new IndexBuildCoordinator(context, null)) {
             var file = new DataFileInfo("/data/source.parquet", 1, 100, "parquet");
             assertThatThrownBy(() -> builder.submitBuildTask(
@@ -111,7 +111,7 @@ class IndexBuildSnapshotPinTest {
         var provider = new RecordingPinProvider();
         var context = new IndexBuildContext(new IndexingConfig("test-index", false, null, null),
                 new IndexEngineRegistry(List.of()), new IndexStorageManager(),
-                new IndexSerializer(null), null, null, provider, null);
+                new IndexSerializer(null, true), null, null, provider, null);
         try (var builder = new IndexBuildCoordinator(context, null)) {
             var file = new DataFileInfo("/data/source.parquet", 1, 100, "parquet");
             var result = builder.submitBuildTask(descriptor("42"), List.of(file), null, null).join();
@@ -166,7 +166,7 @@ class IndexBuildSnapshotPinTest {
         var context = new IndexBuildContext(new IndexingConfig(storage.toString(), true, null, null),
                 new IndexEngineRegistry(List.of(strategy)), new IndexStorageManager(),
                 new IndexSerializer(TypeSerializerRegistry.builder()
-                        .register(IndexType.BLOOM_FILTER, new BloomFilterSerializer()).build()),
+                        .register(IndexType.BLOOM_FILTER, new BloomFilterSerializer()).build(), true),
                 null, null, provider, null);
         var reader = scenarioReader(scenario, active, closed);
         boolean multiple = scenario == DrainScenario.UNKNOWN_THEN_SUCCESS
@@ -326,7 +326,7 @@ class IndexBuildSnapshotPinTest {
         var context = new IndexBuildContext(new IndexingConfig(storage.toString(), true, null, null),
                 new IndexEngineRegistry(List.of(strategy)), new IndexStorageManager(),
                 new IndexSerializer(TypeSerializerRegistry.builder()
-                        .register(IndexType.BLOOM_FILTER, new BloomFilterSerializer()).build()),
+                        .register(IndexType.BLOOM_FILTER, new BloomFilterSerializer()).build(), true),
                 null, null, new DurableRecordingPinProvider(), null);
         var reader = new ColumnValueReader() {
             @Override public RowCursor readColumns(String path, List<String> columns) {

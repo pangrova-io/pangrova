@@ -84,7 +84,7 @@ class PartitionCoalescerEvaluateTest {
     void mixedSizes_keepAdjacentOriginalPartitionRanges() {
         long mb = 1024L * 1024;
         // target = 100MB (custom config)
-        AdaptiveQueryConfig config = new AdaptiveQueryConfig(true, 100 * mb, 5.0, 256 * mb, 2);
+        AdaptiveQueryConfig config = new AdaptiveQueryConfig(true, 100 * mb, 5.0, 256 * mb, 2, 10L * 1024 * 1024);
         Map<Integer, ShufflePartitionStats> partitions = Map.of(
                 0, new ShufflePartitionStats(0, 50 * mb, 500),
                 1, new ShufflePartitionStats(1, 10 * mb, 100),
@@ -132,7 +132,7 @@ class PartitionCoalescerEvaluateTest {
 
     @Test
     void alignedJoinUsesCombinedBytesAndChecksEachInputsCoverage() {
-        var config = new AdaptiveQueryConfig(true, 100, 5.0, 256, 2);
+        var config = new AdaptiveQueryConfig(true, 100, 5.0, 256, 2, 10L * 1024 * 1024);
         var left = receipt(1, 45, 20, 30, 0);
         var right = receipt(2, 15, 10, 20, 20);
         assertThat(coalescer.evaluateAligned(List.of(left, right), 4, config, 4).groups()).containsExactly(
@@ -144,7 +144,7 @@ class PartitionCoalescerEvaluateTest {
 
     @Test
     void combinedPartitionBytesSaturateWithoutCombiningAnOversizePartition() {
-        var config = new AdaptiveQueryConfig(true, 100, 5.0, 256, 2);
+        var config = new AdaptiveQueryConfig(true, 100, 5.0, 256, 2, 10L * 1024 * 1024);
         var left = receipt(1, Long.MAX_VALUE, 0, 1);
         var right = receipt(2, 1, 0, 1);
         assertThat(coalescer.evaluateAligned(List.of(left, right), 3, config, 3).groups()).containsExactly(
@@ -165,7 +165,7 @@ class PartitionCoalescerEvaluateTest {
     @Test
     void customMinPartitions_respected() {
         long mb = 1024L * 1024;
-        AdaptiveQueryConfig config = new AdaptiveQueryConfig(true, 256 * mb, 5.0, 256 * mb, 5);
+        AdaptiveQueryConfig config = new AdaptiveQueryConfig(true, 256 * mb, 5.0, 256 * mb, 5, 10L * 1024 * 1024);
         // Only 3 partitions, but minPartitionsForCoalesce = 5
         Map<Integer, ShufflePartitionStats> partitions = Map.of(
                 0, new ShufflePartitionStats(0, 1 * mb, 10),

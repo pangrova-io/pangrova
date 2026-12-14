@@ -2,6 +2,8 @@ package org.pangrova.planner.adaptivequery;
 
 import org.pangrova.planner.api.enums.JoinStrategy;
 
+import java.util.Map;
+
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -128,6 +130,6 @@ class AdaptiveQueryExecutorTest {
     // --- Helpers ---
 
     private ShuffleStageStats stats(long estimated, long actual) {
-        return new ShuffleStageStats("stage-1", actual, actual, estimated, estimated);
+        return new ShuffleStageStats("stage-1", actual, actual, estimated, estimated, Map.of());
     }
 }

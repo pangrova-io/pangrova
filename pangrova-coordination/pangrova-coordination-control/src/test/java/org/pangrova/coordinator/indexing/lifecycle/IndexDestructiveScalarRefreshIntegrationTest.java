@@ -580,7 +580,7 @@ class IndexDestructiveScalarRefreshIntegrationTest {
                     Map.of(), "", Set.of(TENANT)));
             resolver = new ConnectorAccessorResolver(registry);
             var providers = new IndexEngineRegistry(List.of(strategy));
-            serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()));
+            serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()), true);
             indexBasePath = indexDirectory.toUri().toString();
             var config = new IndexingConfig(indexBasePath, false, null, null);
             builds = new IndexBuildCoordinator(new IndexBuildContext(config, providers, new IndexStorageManager(),

@@ -596,7 +596,7 @@ class IndexStatusSqlIntegrationTest {
                     Map.of(), "", Set.of(TENANT, OTHER_TENANT)));
             resolver = new ConnectorAccessorResolver(registry);
             var engines = new IndexEngineRegistry(List.of(new BTreeStrategyProvider()));
-            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(engines.providers()));
+            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(engines.providers()), true);
             var config = new IndexingConfig(directory.toUri().toString(), false, null, null);
             builds = new IndexBuildCoordinator(new IndexBuildContext(config, engines, new IndexStorageManager(),
                     serializer, claims, new MetadataBackedGenerationChecker(indexes),

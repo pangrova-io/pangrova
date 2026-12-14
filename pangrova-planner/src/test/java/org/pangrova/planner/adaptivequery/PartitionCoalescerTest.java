@@ -61,7 +61,7 @@ class PartitionCoalescerTest {
 
     @Test
     void noGroupExceedsTargetSize() {
-        var config = new AdaptiveQueryConfig(true, 128 * MB, 5.0, 256 * MB, 2);
+        var config = new AdaptiveQueryConfig(true, 128 * MB, 5.0, 256 * MB, 2, 10L * 1024 * 1024);
         var partitions = Map.of(
                 0, new ShufflePartitionStats(0, 60 * MB, 100),
                 1, new ShufflePartitionStats(1, 60 * MB, 100),
@@ -77,7 +77,7 @@ class PartitionCoalescerTest {
 
     @Test
     void alreadyOptimalPartitions_returnsNoOp() {
-        var config = new AdaptiveQueryConfig(true, 64 * MB, 5.0, 256 * MB, 2);
+        var config = new AdaptiveQueryConfig(true, 64 * MB, 5.0, 256 * MB, 2, 10L * 1024 * 1024);
         var partitions = Map.of(
                 0, new ShufflePartitionStats(0, 64 * MB, 100),
                 1, new ShufflePartitionStats(1, 64 * MB, 100));
@@ -89,7 +89,7 @@ class PartitionCoalescerTest {
 
     @Test
     void ascendingSortOrder_smallPartitionsPackedFirst() {
-        var config = new AdaptiveQueryConfig(true, 100 * MB, 5.0, 256 * MB, 2);
+        var config = new AdaptiveQueryConfig(true, 100 * MB, 5.0, 256 * MB, 2, 10L * 1024 * 1024);
         var partitions = Map.of(
                 0, new ShufflePartitionStats(0, 10 * MB, 100),
                 1, new ShufflePartitionStats(1, 20 * MB, 100),

@@ -342,7 +342,7 @@ class CommitLogPollerDeduplicationTest {
         var engineRegistry = new org.pangrova.indexing.strategy.IndexEngineRegistry(List.of());
         var storageManager = new org.pangrova.indexing.storage.IndexStorageManager();
         var serializer = new org.pangrova.indexing.codec.data.IndexSerializer(
-                TypeSerializerRegistry.fromStrategies(ServiceLoader.load(IndexStrategyProvider.class)));
+                TypeSerializerRegistry.fromStrategies(ServiceLoader.load(IndexStrategyProvider.class)), true);
         var buildCtx = new org.pangrova.indexing.build.IndexBuildContext(
                 config, engineRegistry, storageManager, serializer);
         var buildCoordinator = new org.pangrova.indexing.build.IndexBuildCoordinator(buildCtx, null);

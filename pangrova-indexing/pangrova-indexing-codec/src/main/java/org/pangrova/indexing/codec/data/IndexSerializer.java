@@ -40,11 +40,6 @@ public final class IndexSerializer {
     private final TypeSerializerRegistry registry;
     private final boolean checksumEnabled;
 
-    /** Backward-compatible constructor — checksum enabled by default. */
-    public IndexSerializer(TypeSerializerRegistry registry) {
-        this(registry, true);
-    }
-
     /**
      * Creates a serializer with explicit checksum control.
      *

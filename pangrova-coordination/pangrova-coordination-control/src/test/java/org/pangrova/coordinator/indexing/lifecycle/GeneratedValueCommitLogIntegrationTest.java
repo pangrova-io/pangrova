@@ -78,7 +78,7 @@ class GeneratedValueCommitLogIntegrationTest {
         IndexBuildContext buildContext = new IndexBuildContext(
                 config, new IndexEngineRegistry(List.of()),
                 new IndexStorageManager(),
-                new IndexSerializer(TypeSerializerRegistry.fromStrategies(ServiceLoader.load(IndexStrategyProvider.class))));
+                new IndexSerializer(TypeSerializerRegistry.fromStrategies(ServiceLoader.load(IndexStrategyProvider.class)), true));
         return new IndexBuildCoordinator(buildContext, null);
     }
 

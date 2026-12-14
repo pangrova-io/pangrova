@@ -56,7 +56,7 @@ class ScalarArtifactReclamationTest extends ContainerTestBase {
                 new RuntimeConfig(new BuildConfig(1, 1, 1, 2, 64), null, null),
                 new LifecycleConfig(new GcConfig(1, 0), null, null));
         var serializer = new IndexSerializer(TypeSerializerRegistry.builder()
-                .register(IndexType.HASH, new HashSerializer()).build());
+                .register(IndexType.HASH, new HashSerializer()).build(), true);
         var fs = new LocalFileSystemAccessor();
         Instant start = Instant.now().minusSeconds(10);
         var descriptor = new IndexDescriptor("scalar-reclaim", "idx", "lake", "raw", "events", List.of("value"),

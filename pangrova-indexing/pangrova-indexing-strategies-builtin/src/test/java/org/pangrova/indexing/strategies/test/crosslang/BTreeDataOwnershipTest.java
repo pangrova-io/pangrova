@@ -85,7 +85,7 @@ class BTreeDataOwnershipTest {
         var provider = providers.get(0);
         var data = (BTreeIndexData) provider.build(rows.iterator(), Map.of("btree.page_size", "2",
                 "btree.store_positions", Boolean.toString(positions)));
-        var codec = new IndexSerializer(TypeSerializerRegistry.fromStrategies(strategies));
+        var codec = new IndexSerializer(TypeSerializerRegistry.fromStrategies(strategies), true);
         assertThat(codec.serialize(data)).containsExactly(expectedWire);
         var prepared = codec.prepare(data);
         assertThat(prepared.sizeBytes()).isEqualTo(expectedWire.length);

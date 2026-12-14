@@ -171,7 +171,7 @@ class StageReplanCoordinatorTest {
 
     @Test
     void nullJoinStrategy_throwsNullPointerException() {
-        ShuffleStageStats stats = new ShuffleStageStats("s1", 100, 10, 100, 10);
+        ShuffleStageStats stats = new ShuffleStageStats("s1", 100, 10, 100, 10, Map.of());
         assertThatThrownBy(() -> coordinator.onShuffleStageCompleted(stats, null))
                 .isInstanceOf(NullPointerException.class)
                 .hasMessageContaining("currentJoinStrategy");

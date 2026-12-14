@@ -111,7 +111,7 @@ class IndexSchemaMaintenanceIntegrationTest {
             var config = new IndexingConfig(directory.resolve("indexes").toUri().toString(), false, null,
                     new LifecycleConfig(null, new ConsistencyConfig(30, 0.8, true, 2), null));
             var providers = new IndexEngineRegistry(List.of(new BTreeStrategyProvider()));
-            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()));
+            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()), true);
             try (var builds = new IndexBuildCoordinator(new IndexBuildContext(config, providers,
                     new IndexStorageManager(), serializer, new JdbcIndexBuildClaimRepository(dataSource),
                     new MetadataBackedGenerationChecker(indexes),

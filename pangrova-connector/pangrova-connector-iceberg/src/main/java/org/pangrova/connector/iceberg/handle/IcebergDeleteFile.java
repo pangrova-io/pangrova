@@ -56,22 +56,4 @@ public record IcebergDeleteFile(
             }
         }
     }
-
-    /** Constructor for legacy descriptors which do not carry an ID-qualified key. */
-    public IcebergDeleteFile(String filePath, String deleteType, List<String> equalityFields, long recordCount,
-            long dataSequenceNumber, String dvFilePath) {
-        this(filePath, deleteType, equalityFields, recordCount, dataSequenceNumber, dvFilePath, List.of());
-    }
-
-    /**
-     * Backward-compatible constructor for callers that do not supply dvFilePath.
-     */
-    public IcebergDeleteFile(
-            String filePath,
-            String deleteType,
-            List<String> equalityFields,
-            long recordCount,
-            long dataSequenceNumber) {
-        this(filePath, deleteType, equalityFields, recordCount, dataSequenceNumber, "");
-    }
 }

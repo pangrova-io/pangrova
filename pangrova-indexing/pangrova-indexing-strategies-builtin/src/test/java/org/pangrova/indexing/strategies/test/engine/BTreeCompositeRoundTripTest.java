@@ -31,7 +31,7 @@ class BTreeCompositeRoundTripTest {
         List<List<Comparable<?>>> rows = List.of(List.of(2L, "b"), List.of(1L, "a"), List.of(2L, "a"));
         var data = (BTreeIndexData) provider.build(rows.iterator(),
                 Map.of("btree.page_size", "2", "btree.store_positions", "true"));
-        var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(ServiceLoader.load(IndexStrategyProvider.class)));
+        var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(ServiceLoader.load(IndexStrategyProvider.class)), true);
         var restored = serializer.deserialize(serializer.serialize(data)).orElseThrow();
         assertThat(restored).isEqualTo(data);
         assertThat(data.leafPages().get(0).rowPositions()).containsExactly(List.of(1), List.of(2));

@@ -89,7 +89,7 @@ class SkewJoinHandlerDetectSkewTest {
     void customThresholds_respected() {
         long mb = 1024L * 1024;
         // Custom: ratio=2.0, minBytes=10MB
-        AdaptiveQueryConfig config = new AdaptiveQueryConfig(true, 256 * mb, 2.0, 10 * mb, 2);
+        AdaptiveQueryConfig config = new AdaptiveQueryConfig(true, 256 * mb, 2.0, 10 * mb, 2, 10L * 1024 * 1024);
         // Median = 50MB, partition 0 = 120MB → 120/50 = 2.4x > 2.0x, 120MB > 10MB → skewed
         Map<Integer, ShufflePartitionStats> partitions = Map.of(
                 0, new ShufflePartitionStats(0, 120 * mb, 1200),

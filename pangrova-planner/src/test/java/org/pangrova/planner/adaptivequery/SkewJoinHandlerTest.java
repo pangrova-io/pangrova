@@ -88,7 +88,7 @@ class SkewJoinHandlerTest {
 
     @Test
     void customConfig_lowerThresholds_detectsMoreSkew() {
-        var config = new AdaptiveQueryConfig(true, 256 * MB, 2.0, 10 * MB, 2);
+        var config = new AdaptiveQueryConfig(true, 256 * MB, 2.0, 10 * MB, 2, 10L * 1024 * 1024);
         var partitions = Map.of(
                 0, new ShufflePartitionStats(0, 50 * MB, 500),
                 1, new ShufflePartitionStats(1, 50 * MB, 500),
