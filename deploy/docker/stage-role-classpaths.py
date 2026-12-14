@@ -163,6 +163,7 @@ import java.util.Map;
 import java.util.Optional;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 
 public class ReleaseConnectorProbe {
     public static void main(String[] args) throws Exception {
@@ -170,7 +171,8 @@ public class ReleaseConnectorProbe {
         ClassLoader loader = ConnectorPluginInventory.class.getClassLoader();
         for (int i = 1; i < args.length; i++) {
             ConnectorRole role = ConnectorRole.valueOf(args[i]);
-            try (var inventory = ConnectorPluginInventory.open(loader, role, Optional.empty())) {
+            try (var inventory = ConnectorPluginInventory.open(loader, role, Optional.empty(),
+                    ConnectorServiceContracts.INSTANCE)) {
                 // This is the distribution's explicit bundled inventory, not a
                 // runtime connector routing decision.
                 Map<String, String> bundled = Map.of(
@@ -333,6 +335,7 @@ import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 
 public class ReleaseIsolatedLanceProbe {
@@ -416,7 +419,8 @@ public class ReleaseIsolatedLanceProbe {
                 }
             };
             ClassLoader plugin;
-            try (var inventory = ConnectorPluginInventory.open(host, role, Optional.of(pluginRoot))) {
+            try (var inventory = ConnectorPluginInventory.open(host, role, Optional.of(pluginRoot),
+                    ConnectorServiceContracts.INSTANCE)) {
                 // Verify the actual artifact-owned service in its private scope, independently of host callbacks.
                 try (var lease = inventory.acquireService("lance", LanceCompactionCatalogFormat.class).orElseThrow()) {
                     plugin = lease.call(format -> {
@@ -514,6 +518,7 @@ import org.pangrova.connector.api.plugin.ConnectorFactory;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.metadata.Constraint;
@@ -849,7 +854,8 @@ public class ReleaseIsolatedCatalogProbe {
         for (; position < args.length; position++) {
             ConnectorRole role = ConnectorRole.valueOf(args[position]);
             var owners = new ArrayList<ClassLoader>(count);
-            try (var inventory = ConnectorPluginInventory.open(host, role, Optional.of(pluginRoot))) {
+            try (var inventory = ConnectorPluginInventory.open(host, role, Optional.of(pluginRoot),
+                    ConnectorServiceContracts.INSTANCE)) {
                 var active = new ArrayList<CatalogOwner>(count);
                 Throwable primary = null;
                 try {

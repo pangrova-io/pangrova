@@ -82,6 +82,7 @@ final class IndependentFrozenStageNativePublication {
         String key = "media.bin";
         var uploaded = storage.objects().putObject(builder -> builder.bucket(storage.sourceBucket())
                 .key("input/" + key).contentType("application/octet-stream"), RequestBody.fromBytes(input));
+        assertThat(uploaded.versionId()).isNotBlank();
         var request = new StageImportRequest(UUID.randomUUID(), destination.stageId(), destination.tableId(),
                 StageSourceSelection.expectedExact(List.of(
                         new StageSourceSelection.Source(key, uploaded.versionId(), (long) input.length))));
@@ -105,6 +106,13 @@ final class IndependentFrozenStageNativePublication {
                 .isEqualTo(worker.workerExecutionIdentity().incarnationId());
         requireExactBytes(storage, scope, input, first);
         var objectsBeforeRestart = observeOutputObjects(storage);
+        // After discovery and publication, a normal update must not change the exact version on replay.
+        byte[] updatedInput = {8, 10, 23, 90, 103};
+        var updated = storage.objects().putObject(builder -> builder.bucket(storage.sourceBucket())
+                .key("input/" + key).contentType("application/octet-stream"), RequestBody.fromBytes(updatedInput));
+        assertThat(updated.versionId()).isNotBlank().isNotEqualTo(uploaded.versionId());
+        assertThat(storage.objects().getObjectAsBytes(builder -> builder.bucket(storage.sourceBucket())
+                .key("input/" + key)).asByteArray()).containsExactly(updatedInput);
         long previousCoordinator = processes.coordinatorPid();
         processes.restartWithFrozenStageQualification(root);
         assertThat(processes.coordinatorPid()).isNotEqualTo(previousCoordinator);

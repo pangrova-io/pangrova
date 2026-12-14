@@ -2,6 +2,7 @@ package org.pangrova.testing.integration.control.file;
 
 import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.file.api.importing.StageImportAccess.FrozenReadIdentity;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
@@ -89,6 +90,7 @@ public final class FrozenStagePublicationAssertions {
                     assertThat(record.next()).isFalse();
                 }
                 var published = acceptance(connection, manifest, intent);
+                requireOriginalWorkerRead(connection, manifest, published.nativeClaim());
                 var roots = roots(connection, manifest, published);
                 assertThat(roots).hasSize(manifest.sources().size()).hasSize(intent.expectedRows());
                 assertThat(roots.stream().map(RetainedSource::sourceSha256)).containsExactlyInAnyOrderElementsOf(
@@ -171,6 +173,35 @@ public final class FrozenStagePublicationAssertions {
                 assertThat(row.getString(4)).isNotBlank().isEqualTo(claim.physicalProjectionSha256());
                 assertThat(row.next()).isFalse();
                 return published;
+            }
+        }
+    }
+
+    private static void requireOriginalWorkerRead(java.sql.Connection connection, StageImportManifest manifest,
+            StageImportStore.FrozenNativeClaim claim) throws SQLException {
+        var issuance = FrozenReadIdentity.issue(manifest.importId(), manifest.sha256(), claim.rowManifestSha256());
+        assertThat(claim.readIssuanceId()).isEqualTo(issuance);
+        long bytes = manifest.sources().stream().mapToLong(StageImportManifest.Source::sizeBytes)
+                .reduce(0L, Math::addExact);
+        try (var statement = connection.prepareStatement("""
+                SELECT issued.worker_id, terminal.frozen_stage_read_bytes
+                FROM task_state_journal issued JOIN task_state_journal terminal
+                    ON terminal.query_id=issued.query_id AND terminal.task_id=issued.task_id
+                    AND terminal.worker_id=issued.worker_id AND terminal.coordinator_id=issued.coordinator_id
+                    AND terminal.owner_incarnation=issued.owner_incarnation
+                    AND terminal.owner_fencing_token=issued.owner_fencing_token
+                WHERE issued.event_id=? AND issued.query_id=? AND issued.task_id=? AND issued.state='SCHEDULED'
+                    AND terminal.event_id=? AND terminal.state='FINISHED'
+                """)) {
+            statement.setObject(1, issuance);
+            statement.setString(2, manifest.executionId());
+            statement.setString(3, FrozenReadIdentity.task(issuance));
+            statement.setObject(4, FrozenReadIdentity.result(issuance));
+            try (var row = statement.executeQuery()) {
+                assertThat(row.next()).as("durable completion of the original frozen FILE read").isTrue();
+                assertThat(row.getString(1)).isEqualTo(claim.workerId());
+                assertThat(row.getObject(2, Long.class)).isEqualTo(bytes);
+                assertThat(row.next()).isFalse();
             }
         }
     }
