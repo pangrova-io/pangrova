@@ -30,7 +30,6 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
         throw new UnsupportedOperationException("Original private OSS Blob definition lookup is unavailable");
     }
 
-    /** Original same-source private APPEND metadata, only its exact current accepted Blob parent. */
     /** Reopen and pin only the current original accepted OSS Blob APPEND parent. */
     default org.pangrova.connector.api.metadata.SourceSnapshot pinOriginalOssBlobMedia(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,
@@ -38,12 +37,21 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
         throw new UnsupportedOperationException("No original OSS Blob held-source owner");
     }
 
-    default org.pangrova.connector.api.metadata.SourceSnapshot validateOriginalOssBlobMedia(
+    /** Pin a read-only window and select its single field from the same sealed publication. */
+    default LanceBlobStageEvidence.AcceptedField pinOriginalOssBlobWindow(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,
             org.pangrova.connector.api.metadata.SourceRetentionIdentity identity) {
+        throw new UnsupportedOperationException("No qualified OSS Blob window authority");
+    }
+
+    default org.pangrova.connector.api.metadata.SourceSnapshot validateOriginalOssBlobMedia(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,
+            org.pangrova.connector.api.metadata.SourceRetentionIdentity identity,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
         throw new UnsupportedOperationException("No original OSS Blob held-source owner");
     }
 
+    /** Original same-source private APPEND metadata, only its exact current accepted Blob parent. */
     default Optional<org.pangrova.connector.api.metadata.SourceSnapshot> loadOriginalOssBlobAppendDefinition(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
         return Optional.empty();

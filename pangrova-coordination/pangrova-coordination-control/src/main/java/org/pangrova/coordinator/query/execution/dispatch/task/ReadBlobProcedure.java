@@ -39,9 +39,15 @@ final class ReadBlobProcedure {
         try (var operation = query.enterOperation()) {
             var catalog = catalogs.queryCatalog(target.catalog(), connector);
             var metadata = catalog.metadata();
-            var handle = metadata.getTableHandle(connector, table).withTimeTravelSnapshot(Long.toString(version));
-            var selected = metadata.bindRead(connector, handle);
-            var snapshot = metadata.retainedPublication(connector, selected).orElseThrow();
+            context.stateMachine().bindOriginalInputDefinition(
+                    new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(
+                            query.queryId(), session.tenantId(), target));
+            var handle = metadata.getTableHandle(connector, table);
+            var original = metadata.originalRetainedMediaSelection(connector, handle);
+            var selected = original.isPresent() ? original.orElseThrow().selection()
+                    : metadata.bindRead(connector, handle.withTimeTravelSnapshot(Long.toString(version)));
+            var snapshot = original.isPresent() ? original.orElseThrow().snapshot()
+                    : metadata.retainedPublication(connector, selected).orElseThrow();
             if (snapshot.version() != version || !snapshot.tenant().equals(session.tenantId())) {
                 throw new IllegalArgumentException("Blob source differs from the requested version");
             }
@@ -51,16 +57,21 @@ final class ReadBlobProcedure {
             }
             var identity = selected.schemaIdentity().map(field -> field.tableIdentity())
                     .or(selected.handle()::tableIdentity).orElseThrow();
-            var pins = metadata.getRetainedSnapshotPinProvider(connector).orElseThrow();
             var port = dispatcher.nativeReadReceipts(catalog.handle().getDescriptor()).orElseThrow();
-            var owner = SnapshotPinOwner.forBlobRead(query.queryId());
             var key = new SourceTableKey(session.tenantId(), table);
-            pins.pinRetainedSnapshot(target.catalog(), target.schema(), target.table(), Long.toString(version),
-                    owner, identity);
-            // Uncertain Worker outcomes retain the hold. Release only after a confirmed join.
-            var page = port.readBlobWindow(connector, key, owner, snapshot, window);
-            pins.unpinRetainedSnapshot(target.catalog(), target.schema(), target.table(), Long.toString(version),
-                    owner, identity);
+            java.util.Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobPage> page;
+            if (original.isPresent()) {
+                page = port.readOriginalBlobWindow(connector, key, snapshot, window, identity);
+            } else {
+                var pins = metadata.getRetainedSnapshotPinProvider(connector).orElseThrow();
+                var owner = SnapshotPinOwner.forBlobRead(query.queryId());
+                pins.pinRetainedSnapshot(target.catalog(), target.schema(), target.table(), Long.toString(version),
+                        owner, identity);
+                // Uncertain Worker outcomes retain the hold. Release only after a confirmed join.
+                page = port.readBlobWindow(connector, key, owner, snapshot, window);
+                pins.unpinRetainedSnapshot(target.catalog(), target.schema(), target.table(), Long.toString(version),
+                        owner, identity);
+            }
             if (page.isEmpty() ? window.offset() != 0 || window.length() != 0
                     : window.offset() + window.length() > page.get().size()
                             || page.get().bytes().size() != window.length()) {

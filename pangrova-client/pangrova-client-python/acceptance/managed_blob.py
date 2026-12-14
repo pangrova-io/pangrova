@@ -1,4 +1,4 @@
-"""Run the installed SDK against the independent managed S3 SQL fixture."""
+"""Run the installed SDK against the independent managed Blob fixtures."""
 
 import hashlib
 import io
@@ -9,13 +9,33 @@ import unittest
 from pangrova import Client, MediaRef
 
 
+def connect():
+    return Client(os.environ["PANGROVA_URL"], allow_insecure=True,
+                  username=os.environ["PANGROVA_USERNAME"], password=os.environ["PANGROVA_PASSWORD"],
+                  flight_ca_file=os.environ["PANGROVA_FLIGHT_CA"],
+                  flight_certificate_file=os.environ["PANGROVA_FLIGHT_CERT"],
+                  flight_key_file=os.environ["PANGROVA_FLIGHT_KEY"])
+
+
+def verify_current_oss():
+    check = unittest.TestCase()
+    with connect() as client:
+        media = client.media_ref(("blob_qualification", "default"), "retained_media", "payload",
+                                 version=3, row_id=2)
+        check.assertIsInstance(media, MediaRef)
+        check.assertEqual(media.size, 128 * 1024 - 29)
+        digest = hashlib.sha256()
+        with media.open() as stream:
+            while page := stream.read(65536):
+                digest.update(page)
+            check.assertEqual(stream.tell(), media.size)
+        print("Lance Python manifest=" + media.manifest_sha256 + " media=" + digest.hexdigest(),
+              "python=" + sys.version.split()[0])
+
+
 class ManagedMedia(unittest.TestCase):
     def test_selected_windows(self):
-        with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
-                    username=os.environ["PANGROVA_USERNAME"], password=os.environ["PANGROVA_PASSWORD"],
-                    flight_ca_file=os.environ["PANGROVA_FLIGHT_CA"],
-                    flight_certificate_file=os.environ["PANGROVA_FLIGHT_CERT"],
-                    flight_key_file=os.environ["PANGROVA_FLIGHT_KEY"]) as client:
+        with connect() as client:
             def resolve(version, row):
                 return client.media_ref(("lance_physical", "default"), "records", "payload",
                                         version=version, row_id=row)
@@ -56,4 +76,7 @@ class ManagedMedia(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["--current-oss"]:
+        verify_current_oss()
+    else:
+        unittest.main()

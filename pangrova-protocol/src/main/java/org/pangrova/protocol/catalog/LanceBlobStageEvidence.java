@@ -233,7 +233,8 @@ public final class LanceBlobStageEvidence {
     public static AcceptedField acceptedField(org.pangrova.connector.api.metadata.AcceptedSourceSnapshot source,
             byte[] inventoryBytes) {
         var report = parseInventory(inventoryBytes);
-        if (!qualifiedField(report) || !source.datasetUri().startsWith("s3://")
+        if (!qualifiedField(report)
+                || !(source.datasetUri().startsWith("s3://") || source.datasetUri().startsWith("oss://"))
                 || source.exactRevisionScopeSha256().isBlank() || report.getVersion() != source.version()
                 || !report.getPhysicalSchemaSha256().equals(ByteString.copyFrom(source.schemaSha256()))
                 || !report.getPublicationIntentSha256().equals(

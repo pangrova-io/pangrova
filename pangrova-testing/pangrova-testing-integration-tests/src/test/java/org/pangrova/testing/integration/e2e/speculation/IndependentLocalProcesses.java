@@ -934,9 +934,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return new QueryResult(queryId, outcome.output());
     }
 
-    void verifyInstalledMediaClient(String manifest, String digest) throws Exception {
+    void verifyInstalledMediaClient(String manifest, String digest, String... arguments) throws Exception {
         String evidence = "Lance Python manifest=" + manifest + " media=" + digest + " python=[0-9.]+";
-        runArrowAcceptance("managed_blob.py", "--managed-blob", evidence);
+        runArrowAcceptance("managed_blob.py", "--managed-blob", evidence, arguments);
     }
 
     void verifyInstalledHistoryClient(Path python, String definition, String execution, String event,

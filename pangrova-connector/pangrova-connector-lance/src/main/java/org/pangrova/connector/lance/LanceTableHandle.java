@@ -37,7 +37,8 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
     }
 
     @Override public boolean supportsBlobWindow(String column, long stableRowId) {
-        return version > 0 && datasetUri.startsWith("s3://") && stableRowId >= 0 && stableRowId < rowCount
+        return version > 0 && (datasetUri.startsWith("s3://") || datasetUri.startsWith("oss://"))
+                && stableRowId >= 0 && stableRowId < rowCount
                 && LanceManagedBlobDeclaration.declared(properties)
                 && LanceManagedBlobDeclaration.qualifiedWriteColumns(properties, columns).contains(column);
     }

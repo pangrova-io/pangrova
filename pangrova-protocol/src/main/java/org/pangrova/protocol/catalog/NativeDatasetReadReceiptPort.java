@@ -205,6 +205,13 @@ public interface NativeDatasetReadReceiptPort {
         throw new UnsupportedOperationException("No retained Blob reader");
     }
 
+    /** Pin and read the current sealed original through its independently enrolled Worker. */
+    default Optional<BlobPage> readOriginalBlobWindow(ConnectorSession session, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot, BlobWindow window,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+        throw new UnsupportedOperationException("No qualified original Blob window reader");
+    }
+
     /** Only an already-authorized raw read owner and its original live pin can supply this private input. */
     default OriginalArrowRetainedMediaInput originalRetainedMedia(ConnectorSession session,
             SourceTableKey table, SnapshotPinOwner owner, AcceptedSourceSnapshot source, MediaSelection cell) {

@@ -99,6 +99,11 @@ class LanceManagedBlobDeclarationTest {
         assertThat(accepted.supportsBlobWindow("payload", 2)).isTrue();
         assertThat(accepted.supportsBlobWindow("payload", 3)).isFalse();
         assertThat(accepted.supportsBlobWindow("id", 0)).isFalse();
+        var oss = new LanceTableHandle(table.catalog(), table.tenantId(), table.table(),
+                table.tableId(), "oss://warehouse/table.lance", columns, properties, table.schemaFence(), 2, 2, 3);
+        assertThat(oss.supportsBlobWindow("payload", 2)).isTrue();
+        assertThat(oss.supportsBlobWindow("payload", 3)).isFalse();
+        assertThat(oss.sqlOriginalInputLimits()).isEmpty();
         var budget = table.sqlOriginalInputLimits().orElseThrow();
         assertThat(budget.maximumRows()).isEqualTo(org.pangrova.protocol.catalog.LanceBlobAppendParent.MAX_ROWS);
         assertThat(LanceManagedBlobDeclaration.sqlLimits(budget.maximumRows() - 1).maximumRows()).isOne();

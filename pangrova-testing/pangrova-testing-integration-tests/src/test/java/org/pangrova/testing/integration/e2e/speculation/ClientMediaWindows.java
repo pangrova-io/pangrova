@@ -36,8 +36,15 @@ final class ClientMediaWindows {
             assertThat(media.readAt(65529, 47)).containsExactly(Arrays.copyOfRange(expected, 65529, 65576));
         }
 
-        var cell = List.of("--media-catalog", catalog, "--media-schema", "default", "--media-table", "records",
-                "--media-column", "payload", "--media-version", "5", "--media-row-id", "4");
+        verifyCli(processes, directory, catalog, "records", 5, 4, manifest, expected);
+        processes.verifyInstalledMediaClient(manifest, Sha256Digests.sha256Hex(expected));
+    }
+
+    static void verifyCli(IndependentLocalProcesses processes, Path directory, String catalog, String table,
+            long version, long row, String manifest, byte[] expected) throws Exception {
+        var cell = List.of("--media-catalog", catalog, "--media-schema", "default", "--media-table", table,
+                "--media-column", "payload", "--media-version", Long.toString(version),
+                "--media-row-id", Long.toString(row));
         var describe = new ArrayList<>(cell);
         describe.addAll(List.of("--media-action", "describe"));
         var descriptor = processes.cliReceipt(describe, true);
@@ -59,7 +66,6 @@ final class ClientMediaWindows {
         assertThat(receipt.path("bytes").asLong()).isEqualTo(expected.length);
         assertThat(receipt.path("sha256").asText()).isEqualTo(Sha256Digests.sha256Hex(expected));
         assertThat(Files.readAllBytes(path)).containsExactly(expected);
-        processes.verifyInstalledMediaClient(manifest, Sha256Digests.sha256Hex(expected));
     }
 
     private static String acceptedManifest(DataSource db, String catalog) throws Exception {

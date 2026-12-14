@@ -1129,6 +1129,57 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
+    private org.pangrova.connector.api.metadata.OriginalInputDefinitionScope requireOriginalOssSelection(
+            ConnectorSession session, SourceTableKey key, AcceptedSourceSnapshot snapshot,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+        var query = session.getQueryAuthority().orElseThrow();
+        var scope = org.pangrova.connector.api.metadata.ConnectorMetadataScope.require(query)
+                .originalInputDefinition().orElseThrow();
+        if (!scope.executionId().equals(query.queryId()) || !scope.tenant().equals(key.tenant())
+                || !scope.tenant().equals(snapshot.tenant()) || !scope.table().catalog().equals(catalog.name())
+                || !scope.table().schema().equals(key.table().schema())
+                || !scope.table().table().equals(key.table().table())
+                || !session.getCatalog().filter(scope.table().catalog()::equals).isPresent()
+                || !session.getSchema().filter(scope.table().schema()::equals).isPresent()
+                || !snapshot.datasetUri().startsWith("oss://") || !"LANCE".equals(identity.format())
+                || !identity.hasFormatUuid() || !identity.location().equals(snapshot.datasetUri())
+                || !identity.formatTableUuid().equals(snapshot.tableId())
+                || !org.pangrova.common.crypto.Sha256Digests.equalSha256(identity.schemaFingerprint(),
+                        java.util.HexFormat.of().formatHex(snapshot.schemaSha256()))) {
+            throw new IllegalArgumentException("Original OSS media differs from its current exact table and read hold");
+        }
+        return scope;
+    }
+
+    @Override
+    public Optional<BlobPage> readOriginalBlobWindow(ConnectorSession session, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot, BlobWindow window,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+        var query = session.getQueryAuthority().orElseThrow();
+        var scope = requireOriginalOssSelection(session, key, snapshot, identity);
+        var qualified = currentOriginalOssBlobReadWorker();
+        var authority = (org.pangrova.protocol.catalog.LanceBlobStageAuthority) sourceCatalog;
+        var pin = SnapshotPinOwner.forBlobRead(query.queryId());
+        var publication = SourceRetentionIdentity.from(snapshot);
+        try (var operation = query.enterOperation()) {
+            var field = authority.pinOriginalOssBlobWindow(scope, publication);
+            var owner = retainedReadOwner(session, key, pin, snapshot);
+            var budget = SplitPlanningBudget.standard();
+            var located = RetainedBlobPartitionLookup.locate(window.rowId(), field.rows(), budget,
+                    (after, limit) -> scanOriginalOssBlobManifest(snapshot, after, budget, query.queryId(),
+                            owner, qualified));
+            var descriptor = blobPartition(snapshot, located.page(), located.partition());
+            var cell = openRetainedBlobCell(session, key, pin, snapshot, descriptor, located.offset(),
+                    window.rowId(), field.id(), window.column(), Optional.of(qualified));
+            var result = cell.window(session, window);
+            requireOwner(owner.fencer(), owner.anchor(), query.queryId());
+            // The window owns a separate hold. Never release the parent write's media pin.
+            // An unconfirmed Native operation must keep its hold until recovery proves drain.
+            sourceCatalog.unpinRetainedSnapshot(key, publication, pin);
+            return result;
+        }
+    }
+
     private BlobCell locateBlob(ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin,
             AcceptedSourceSnapshot snapshot, org.pangrova.protocol.catalog.LanceBlobStageAuthority stages,
             long stableRowId, String column) {
@@ -1155,22 +1206,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot,
             RetainedMediaCell requested, org.pangrova.connector.api.metadata.table.TableIdentity identity) {
         var query = session.getQueryAuthority().orElseThrow();
-        var scope = org.pangrova.connector.api.metadata.ConnectorMetadataScope.require(query)
-                .originalInputDefinition().orElseThrow();
-        if (!scope.executionId().equals(query.queryId()) || !scope.tenant().equals(key.tenant())
-                || !scope.tenant().equals(snapshot.tenant()) || !scope.table().catalog().equals(catalog.name())
-                || !scope.table().schema().equals(key.table().schema())
-                || !scope.table().table().equals(key.table().table())
-                || !session.getCatalog().filter(scope.table().catalog()::equals).isPresent()
-                || !session.getSchema().filter(scope.table().schema()::equals).isPresent()
-                || !SnapshotPinOwner.forOriginalRetainedMedia(query.queryId()).equals(pin)
-                || !snapshot.datasetUri().startsWith("oss://") || !"LANCE".equals(identity.format())
-                || !identity.hasFormatUuid() || !identity.location().equals(snapshot.datasetUri())
-                || !identity.formatTableUuid().equals(snapshot.tableId())
-                || !org.pangrova.common.crypto.Sha256Digests.equalSha256(identity.schemaFingerprint(),
-                        java.util.HexFormat.of().formatHex(snapshot.schemaSha256()))) {
-            throw new IllegalArgumentException("Original OSS media differs from its current exact table and read hold");
+        if (!SnapshotPinOwner.forOriginalRetainedMedia(query.queryId()).equals(pin)) {
+            throw new IllegalArgumentException("Original OSS retained media requires its write hold");
         }
+        var scope = requireOriginalOssSelection(session, key, snapshot, identity);
         var qualified = currentOriginalOssBlobReadWorker();
         try (var permit = query.enterOperation()) {
             var authority = (org.pangrova.protocol.catalog.LanceBlobStageAuthority) sourceCatalog;
@@ -1994,7 +2033,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         if (snapshot.datasetUri().startsWith("oss://")) {
             var scope = org.pangrova.connector.api.metadata.ConnectorMetadataScope.require(query)
                     .originalInputDefinition().orElseThrow();
-            if (!SnapshotPinOwner.forOriginalRetainedMedia(query.queryId()).equals(pin)
+            if ((!SnapshotPinOwner.forOriginalRetainedMedia(query.queryId()).equals(pin)
+                    && !SnapshotPinOwner.forBlobRead(query.queryId()).equals(pin))
                     || !scope.executionId().equals(query.queryId()) || !scope.tenant().equals(key.tenant())
                     || !scope.table().catalog().equals(catalog.name())
                     || !scope.table().schema().equals(key.table().schema())
@@ -2003,7 +2043,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         "Original OSS retained media requires its same-source current owner");
             }
             held = ((org.pangrova.protocol.catalog.LanceBlobStageAuthority) sourceCatalog)
-                    .validateOriginalOssBlobMedia(scope, identity);
+                    .validateOriginalOssBlobMedia(scope, identity, pin);
         } else {
             held = sourceCatalog.validateRetainedSnapshot(key, identity, pin);
         }

@@ -232,6 +232,20 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(inherited).hasSize(2);
         var pin = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(execution);
         var identity = org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(parent.reference());
+        var window = org.pangrova.connector.api.index.SnapshotPinOwner.forBlobRead(execution);
+        var field = authority.pinOriginalOssBlobWindow(scope, identity);
+        assertThat(field.id()).isZero();
+        assertThat(field.rows()).isEqualTo(parent.table().rows());
+        assertThat(authority.validateOriginalOssBlobMedia(scope, identity, window).reference().membershipId())
+                .isEqualTo(parent.reference().membershipId());
+        assertThatThrownBy(() -> authority.validateOriginalOssBlobMedia(scope, identity, pin))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("no active pin");
+        var foreign = org.pangrova.connector.api.index.SnapshotPinOwner.forBlobRead("other");
+        assertThatThrownBy(() -> authority.validateOriginalOssBlobMedia(scope, identity, foreign))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("current query owner");
+        authority.unpinRetainedSnapshot(KEY, identity, window);
+        assertThatThrownBy(() -> authority.validateOriginalOssBlobMedia(scope, identity, window))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("no active pin");
         var media = heldMedia ? Optional.of(heldOriginalOssMedia(authority, parent.reference(), prior.catalog(),
                 execution, pin, inherited)) : Optional.<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput>empty();
         var input = originalFixture(prior.source(), owner, prior.catalog(), parent.table().datasetUri(), execution,
@@ -256,7 +270,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(original.wireRequest().getRows()).isEqualTo(heldMedia ? 1 : 2);
         if (heldMedia) {
             assertThat(original.wireRequest().getAllocation().getRetainedMedia()).isEqualTo(media.orElseThrow());
-            authority.validateOriginalOssBlobMedia(scope, identity);
+            authority.validateOriginalOssBlobMedia(scope, identity, pin);
         }
         var issued = authority.issueBlobStage(reservation, grant, "https://worker.invalid", original.sha256());
         var evidence = authority.observeBlobStage(reservation, issued.invocation(),

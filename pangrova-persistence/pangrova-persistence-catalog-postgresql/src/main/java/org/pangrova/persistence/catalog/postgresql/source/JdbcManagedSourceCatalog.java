@@ -1563,30 +1563,49 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public SourceSnapshot pinOriginalOssBlobMedia(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity) {
-        return originalOssBlobMedia(scope, identity, RetainedSourceSnapshotOperation.PIN);
+        return originalOssBlobMedia(scope, identity, SnapshotPinOwner.forOriginalRetainedMedia(scope.executionId()),
+                RetainedSourceSnapshotOperation.PIN, (connection, held) -> held);
+    }
+
+    @Override public LanceBlobStageEvidence.AcceptedField pinOriginalOssBlobWindow(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity) {
+        return originalOssBlobMedia(scope, identity, SnapshotPinOwner.forBlobRead(scope.executionId()),
+                RetainedSourceSnapshotOperation.PIN,
+                (connection, held) -> JdbcLanceBlobStages.acceptedField(connection, held.reference()));
     }
 
     @Override public SourceSnapshot validateOriginalOssBlobMedia(
-            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity) {
-        return originalOssBlobMedia(scope, identity, RetainedSourceSnapshotOperation.VALIDATE);
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity,
+            SnapshotPinOwner owner) {
+        if (!owner.equals(SnapshotPinOwner.forOriginalRetainedMedia(scope.executionId()))
+                && !owner.equals(SnapshotPinOwner.forBlobRead(scope.executionId()))) {
+            throw new IllegalArgumentException("OSS Blob hold differs from its current query owner");
+        }
+        return originalOssBlobMedia(scope, identity, owner, RetainedSourceSnapshotOperation.VALIDATE,
+                (connection, held) -> held);
     }
 
-    private SourceSnapshot originalOssBlobMedia(
+    @FunctionalInterface
+    private interface HeldBlobRead<T> {
+        T read(Connection connection, SourceSnapshot held) throws SQLException;
+    }
+
+    private <T> T originalOssBlobMedia(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity,
-            RetainedSourceSnapshotOperation operation) {
+            SnapshotPinOwner owner, RetainedSourceSnapshotOperation operation, HeldBlobRead<T> read) {
         var key = initialOssDefinitionKey(scope);
         var expected = currentOwner.apply(scope.executionId());
         return transaction(connection -> {
             requireExecutionOwner(connection, expected);
             guard.requireCatalog(connection, key.tenant());
-            var owner = SnapshotPinOwner.forOriginalRetainedMedia(scope.executionId());
             var reads = new JdbcRetainedSourceSnapshotAuthority.ReadAccess(
                     (c, selected) -> head(c, selected, false), this::mapSnapshot,
                     (c, selected) -> requireOriginalOssBlobSeal(c, selected.reference(), true));
             var held = JdbcRetainedSourceSnapshotAuthority.byCurrentOriginalOssBlob(connection, deployment,
                     new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, operation), identity, reads);
+            var result = read.read(connection, held);
             requireExecutionOwner(connection, expected);
-            return held;
+            return result;
         });
     }
 

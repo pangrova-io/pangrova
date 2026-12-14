@@ -777,6 +777,9 @@ not a published job, and the response never authorizes reading media bytes.
 Use an open `PangrovaRestClient` with the required result transport credentials.
 The last two coordinates are the exact table version and stable row ID.
 Resolution uses the catalog's `read_blob` procedure and fetches only a descriptor.
+An [enrolled OSS reader](../connectors/lance.md#reading-a-sealed-oss-publication)
+accepts only the current sealed version. Each window verifies that same
+version, so a concurrent append may terminate a read.
 
 ```java
 var value = client.mediaRef("lake_lance", "sales", "assets", "payload", 5, 4,
