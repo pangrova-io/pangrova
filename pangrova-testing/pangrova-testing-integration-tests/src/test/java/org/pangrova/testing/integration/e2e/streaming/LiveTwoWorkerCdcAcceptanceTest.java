@@ -391,6 +391,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
         private final AtomicInteger nextWorker = new AtomicInteger();
         private final AtomicInteger executedTasks = new AtomicInteger();
         private final AtomicReference<String> lastFailure = new AtomicReference<>();
+        private boolean crashedWorkerB;
 
         private WorkerFleet(
                 CdcSourceRegistry sources,
@@ -440,7 +441,11 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
                 String workerId = index % 2 == 0 ? "worker-a" : "worker-b";
                 CdcWorkerTaskBackend backend = index % 2 == 0 ? workerA : workerB;
                 if (workerId.equals("worker-b") && crashWorkerB.compareAndSet(true, false)) {
+                    crashedWorkerB = true;
                     backend.close();
+                    return;
+                }
+                if (workerId.equals("worker-b") && crashedWorkerB) {
                     return;
                 }
                 long handle = backend.create(request);
