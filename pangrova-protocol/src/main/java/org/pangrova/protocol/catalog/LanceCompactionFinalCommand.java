@@ -46,8 +46,8 @@ public record LanceCompactionFinalCommand(int version, Role role, UUID run, Stri
     }
 
     /** Bounded transport payload; the receiver must still fetch its original role from the current authority. */
-    public CompactionStageFrames.Frame encode() throws IOException {
-        return CompactionStageFrames.encode(this, MAX_BYTES);
+    public void writeTo(java.io.OutputStream output) throws IOException {
+        CompactionStageFrames.encode(this, MAX_BYTES).writeTo(output);
     }
 
     /** Parse only the locator, before resolving any original execution scope or touching the filesystem. */

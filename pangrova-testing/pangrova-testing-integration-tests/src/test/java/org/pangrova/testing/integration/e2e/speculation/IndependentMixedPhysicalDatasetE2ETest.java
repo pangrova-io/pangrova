@@ -83,20 +83,27 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
 
     @Test
     void threeFormatMaterializationRetainsTheOriginalSelections() throws Exception {
-        qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"), Probe.TERMINAL);
+        qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"), Scenario.TERMINAL);
     }
 
     @Test
     @ResourceLock("pangrova-shuffle-acceptance-aws-properties")
     void threeFormatGroupedMaterializationUsesRetainedShuffleProducers() throws Exception {
-        qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"), Probe.COMPUTE);
+        qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"), Scenario.COMPUTE);
     }
+
+    @Test
+    void joinsAndAggregatesThreeHistoricalFormatsAfterAllHeadsAdvance() throws Exception {
+        qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"), Scenario.HISTORICAL_JOIN);
+    }
+
+    private enum Scenario { PHYSICAL, TERMINAL, COMPUTE, HISTORICAL_JOIN }
 
     private void qualify(Map<String, String> wholeCatalogs) throws Exception {
-        qualify(wholeCatalogs, null);
+        qualify(wholeCatalogs, Scenario.PHYSICAL);
     }
 
-    private void qualify(Map<String, String> wholeCatalogs, Probe mode) throws Exception {
+    private void qualify(Map<String, String> wholeCatalogs, Scenario scenario) throws Exception {
         var expected = new ArrayList<>(LANCE_ROWS);
         wholeCatalogs.forEach((name, format) -> expected.add(7L));
         var firstTarget = new AtomicReference<URI>();
@@ -106,7 +113,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 .withCommand("server", "/data");
              var firstWorker = new ProcessWorkerHttpRelay(firstTarget::get);
              var secondWorker = new ProcessWorkerHttpRelay(secondTarget::get);
-             var processes = mode == Probe.COMPUTE ? IndependentLocalProcesses.indexedRemoteShuffle()
+             var processes = scenario == Scenario.COMPUTE ? IndependentLocalProcesses.indexedRemoteShuffle()
                      : IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var relays = List.of(firstWorker, secondWorker);
             objects.start();
@@ -121,7 +128,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
             try {
                 wholeCatalogs.keySet().forEach(name -> processes.allowCatalog(name, "db"));
                 processes.allowCatalog("lance_physical", "default");
-                if (mode == null) processes.enablePhysicalDatasetQualification();
+                if (scenario == Scenario.PHYSICAL) processes.enablePhysicalDatasetQualification();
                 var observeReads = new java.util.concurrent.atomic.AtomicBoolean();
                 processes.reports().mapWorkerHttpPorts(worker -> {
                     if (!observeReads.get()) return worker.httpPort();
@@ -141,8 +148,17 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                     snapshots.put(item.getKey() + ".db.docs", Long.toString(version));
                 }
                 snapshots.put(PARTITION_SOURCE, Long.toString(publishLanceSource(processes, db, endpoint)));
+                if (scenario == Scenario.HISTORICAL_JOIN) {
+                    processes.startSecondWorker();
+                    processes.enrollOrdinaryWorkers();
+                    verifyJoin(processes, snapshots, List.of(List.of(7L, 3L, 309L)));
+                    verifyJoin(processes, Map.of(), List.of(List.of(7L, 4L, 1308L), List.of(9L, 4L, 1308L)));
+                    assertThat(processes.reports().forwardingFailures()).isEmpty();
+                    return;
+                }
                 observeReads.set(true);
-                if (mode != null) {
+                if (scenario == Scenario.COMPUTE || scenario == Scenario.TERMINAL) {
+                    var mode = scenario == Scenario.COMPUTE ? Probe.COMPUTE : Probe.TERMINAL;
                     var oracle = mode == Probe.COMPUTE ? expected.stream().distinct().toList() : expected;
                     var replay = verifyMaterialization(processes, snapshots, oracle, relays, mode);
                     if (mode == Probe.COMPUTE) {
@@ -202,6 +218,34 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 throw failure;
             }
         }
+    }
+
+    private static void verifyJoin(IndependentLocalProcesses processes, Map<String, String> snapshots,
+            List<List<Long>> expected) throws Exception {
+        String sql = "SELECT p.id, COUNT(l.id), SUM(l.id) FROM " + relation(WHOLE_SOURCE, snapshots)
+                + " AS p JOIN " + relation(ARCHIVE, snapshots) + " AS i ON i.id = p.id JOIN "
+                + relation(PARTITION_SOURCE, snapshots) + " AS l ON MOD(l.id, 2) = MOD(p.id, 2)"
+                + " WHERE l.id > 100 GROUP BY p.id ORDER BY p.id";
+        try (var jdbc = processes.openJdbc();
+             var statement = jdbc.createStatement().unwrap(org.pangrova.client.jdbc.PangrovaStatement.class)) {
+            statement.setQueryTimeout(90);
+            var actual = new ArrayList<List<Long>>();
+            try (var rows = statement.executeQuery(sql)) {
+                while (rows.next()) {
+                    actual.add(List.of(rows.getLong(1), rows.getLong(2), rows.getLong(3)));
+                }
+            }
+            String query = statement.lastAcceptedSubmission().orElseThrow().queryId();
+            org.slf4j.LoggerFactory.getLogger(IndependentMixedPhysicalDatasetE2ETest.class)
+                    .info("Three-format join query={} snapshots={} rows={}", query, snapshots, actual);
+            assertThat(actual).isEqualTo(expected);
+            ProcessQueryResults.assertBothWorkersFinishedAndDrained(processes, query);
+        }
+    }
+
+    private static String relation(String table, Map<String, String> snapshots) {
+        if (snapshots.isEmpty()) return table;
+        return table + " FOR VERSION AS OF " + java.util.Objects.requireNonNull(snapshots.get(table));
     }
 
     private static Path verifyMaterialization(IndependentLocalProcesses processes, Map<String, String> snapshots,

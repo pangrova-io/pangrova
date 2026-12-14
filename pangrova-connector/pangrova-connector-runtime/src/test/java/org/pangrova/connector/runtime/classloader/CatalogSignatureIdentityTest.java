@@ -44,19 +44,25 @@ class CatalogSignatureIdentityTest {
                 "IcebergCompactionTerminalEvidence", "IcebergInitialSeed", "IcebergIssuedWrite",
                 "IcebergOriginalSdkWriteFormat", "IcebergOriginalWriteIntent",
                 "IcebergOriginalWriteParent", "IcebergTaskReadAccess",
-                "LanceCompactionAuthority", "LanceCompactionCatalogFormat", "LanceSourceDefinitions",
+                "LanceCompactionAuthority", "LanceCompactionCatalogFormat", "LanceCompactionFinalAssignment",
+                "LanceCompactionFinalCommand", "LanceCompactionFinalJoin", "LanceCompactionFinalWorkerLease",
+                "LanceCompactionVerifiedClosure", "LanceFinalizationReadPlan", "LanceOrdinaryPlanResult",
+                "LanceOrdinaryRewriteGroup", "LanceRecordedPlanObservation", "LanceRecordedPlanningCommand",
+                "LanceSourceDefinitions",
                 "MaintenanceStageObjectAuthority",
                 "NativeLanceRewriteLease", "OriginalSdkWriteAdmission", "OriginalSdkWriteIssuance",
                 "PaimonAcceptedRequest", "PaimonAppendAuthority", "PaimonAppendSelection", "PaimonCatalogCommit",
                 "PaimonCatalogFormat", "PaimonCatalogProposal", "PaimonCompactionAuthority",
                 "PaimonFixedIssuedOutputs", "PaimonFixedWorkerWriteReceipt", "PaimonInitialSchema",
-                "PaimonIssuedWrite", "PaimonObjectReservationAuthority", "PaimonRetainedFileRead",
+                "PaimonIssuedWrite", "PaimonObjectReservationAuthority", "PaimonOssLogicalReadSource",
+                "PaimonRetainedFileRead",
                 "PaimonRetainedPublication", "PaimonServingCatalog", "PaimonStageOutputCommitment",
                 "PaimonStagedObject", "PaimonTaskReadAccess", "PaimonWorkerWriteReceipt",
                 "RecordedCompactionPlanningFactory", "CatalogWriteObjectState", "PaimonAcceptedRequestKind");
         Path jar = root.resolve("catalog-signatures.jar");
         try (var output = new JarOutputStream(Files.newOutputStream(jar))) {
             for (var type : types) writeClass(output, type);
+            writeClass(output, org.pangrova.protocol.catalog.CompactionStageFrames.class);
             writeClass(output, CatalogStorageRoutingContract.class);
             writeClass(output, PaimonHostCompactionAuthority.class);
             writeClass(output, PaimonCompactionStageRequest.class);
@@ -71,7 +77,8 @@ class CatalogSignatureIdentityTest {
                 verifyIdentity(loader, type);
                 verifyPublicSignature(type);
             }
-            for (var hostOnly : List.of(CatalogStorageRoutingContract.class, PaimonHostCompactionAuthority.class,
+            for (var hostOnly : List.of(org.pangrova.protocol.catalog.CompactionStageFrames.class,
+                    CatalogStorageRoutingContract.class, PaimonHostCompactionAuthority.class,
                     PaimonHostCompactionAuthority.PublicationRecoveryGrant.class,
                     PaimonCompactionStageRequest.class, LanceBlobCandidateCodec.class, LanceBlobStageAuthority.class,
                     LanceOrdinaryFileAuthority.class, SourceRealtimeEventInitializationAuthority.class,

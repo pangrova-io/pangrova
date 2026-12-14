@@ -244,7 +244,7 @@ class LanceOrdinaryPlanResultTest {
         var profile = profile();
         var evidence = original.prepare(fixture.request(), fixture.source(), profile);
         var bytes = new ByteArrayOutputStream();
-        evidence.observation().encode().writeTo(bytes);
+        CompactionStageFrames.encode(evidence.observation(), CompactionStageFrames.MAX_COMMAND_BYTES).writeTo(bytes);
         var decoded = LanceRecordedPlanObservation.decode(new ByteArrayInputStream(bytes.toByteArray()));
         assertThat(decoded.requireOriginal(fixture.request(), fixture.source(), profile).pages())
                 .isEqualTo(evidence.pages());
@@ -262,7 +262,7 @@ class LanceOrdinaryPlanResultTest {
         var profile = profile();
         var command = LanceRecordedPlanningCommand.from(request, fixture.source(), profile);
         var bytes = new ByteArrayOutputStream();
-        command.encode().writeTo(bytes);
+        bytes.write(CompactionStageFrames.write(command, LanceRecordedPlanningCommand.MAX_BYTES));
         var decoded = LanceRecordedPlanningCommand.decode(new ByteArrayInputStream(bytes.toByteArray()));
         assertThat(decoded).isEqualTo(command);
         assertThat(CompactionStageFrames.value(command).properties()).extracting(java.util.Map.Entry::getKey)

@@ -80,11 +80,6 @@ public record LanceRecordedPlanningCommand(int version, UUID run, String origina
         return digest.digest();
     }
 
-    /** Sends no credential or provider descriptor in the selector. */
-    public CompactionStageFrames.Frame encode() throws IOException {
-        return CompactionStageFrames.encode(this, MAX_BYTES);
-    }
-
     /** Checks the exact existing bound before command resolution. */
     public static LanceRecordedPlanningCommand decode(InputStream input) throws IOException {
         var command = CompactionStageFrames.read(input, MAX_BYTES, LanceRecordedPlanningCommand.class);

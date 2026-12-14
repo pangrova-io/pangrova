@@ -1,20 +1,59 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
+import org.awaitility.Awaitility;
 import org.pangrova.client.http.PangrovaRestClient;
 import org.pangrova.client.http.QueryExecution;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.enums.ResultDisposition;
+import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskState;
 
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Waits for real Native results and the query owner's physical release. */
 final class ProcessQueryResults {
     private ProcessQueryResults() { }
+
+    static void assertBothWorkersFinishedAndDrained(IndependentLocalProcesses processes, String queryId) {
+        Awaitility.await("two real Native Worker terminal receipts for " + queryId)
+                .pollInterval(Duration.ofMillis(200)).atMost(Duration.ofSeconds(60))
+                .until(() -> {
+                    Set<String> workers = new HashSet<>();
+                    Set<Integer> stages = new HashSet<>();
+                    for (var delivery : processes.reports().deliveries()) {
+                        var report = delivery.report();
+                        if (!queryId.equals(report.queryId())
+                                || !"FINISHED".equals(report.state())
+                                || report.canonicalTaskReport() == null
+                                || delivery.response().get() == null
+                                || delivery.response().get().statusCode() != 200) continue;
+                        TaskReport canonical = TaskReport.parseFrom(report.canonicalTaskReport());
+                        if (!canonical.getAttempt().getTaskId().equals(report.taskId())
+                                || !canonical.getAttempt().getQueryOrJobId().equals(queryId)
+                                || canonical.getAttempt().getStageId() != report.stageId()
+                                || canonical.getAttempt().getPartitionId() != report.partitionId()
+                                || canonical.getState() != TaskState.TASK_STATE_FINISHED
+                                || canonical.getExecutionDrainState()
+                                        != ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED) {
+                            continue;
+                        }
+                        workers.add(report.workerId());
+                        stages.add(report.stageId());
+                    }
+                    return workers.containsAll(Set.of("local-worker-1", "local-worker-2"))
+                            && stages.size() >= 2;
+                });
+        assertThat(processes.status(queryId).state()).isEqualTo("FINISHED");
+    }
 
     static ResultEndpoint awaitResult(QueryExecution query, long deadline) {
         var endpoint = query.submission().resultEndpoint();

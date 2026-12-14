@@ -426,6 +426,15 @@ public class ReleaseIsolatedLanceProbe {
                         return owner;
                     });
                 }
+                // Resolving just the service class misses lazy JVM linkage of its parameter types.
+                for (Class<?> contractType : List.of(
+                        org.pangrova.protocol.catalog.LanceRecordedPlanningCommand.class,
+                        org.pangrova.protocol.catalog.LanceCompactionFinalAssignment.class,
+                        org.pangrova.protocol.execution.identity.WorkerExecutionIdentity.class,
+                        org.pangrova.execution.api.ownership.ExecutionAnchor.class)) {
+                    require(plugin.loadClass(contractType.getName()) == contractType,
+                            "Lance contract type has a second owner: " + contractType.getName());
+                }
                 var factory = inventory.registry().require("lance");
                 var contract = factory.storageContract();
                 require(contract.provider().equals("lance"), "Unexpected Lance storage contract");
@@ -617,8 +626,12 @@ public class ReleaseIsolatedCatalogProbe {
                 var plugin = Thread.currentThread().getContextClassLoader();
                 require(plugin == owner, "Paimon metadata and private format service have different owners");
                 try {
-                    require(plugin.loadClass(PaimonCatalogFormat.class.getName()) == PaimonCatalogFormat.class,
-                            "Paimon internal format service does not share the host contract");
+                    for (Class<?> contractType : List.of(PaimonCatalogFormat.class,
+                            org.pangrova.protocol.catalog.PaimonServingCatalog.class,
+                            org.pangrova.protocol.catalog.PaimonOssLogicalReadSource.class)) {
+                        require(plugin.loadClass(contractType.getName()) == contractType,
+                                "Paimon contract type has a second owner: " + contractType.getName());
+                    }
                 } catch (ClassNotFoundException failure) {
                     throw new IllegalStateException("Cannot resolve Paimon format contract", failure);
                 }

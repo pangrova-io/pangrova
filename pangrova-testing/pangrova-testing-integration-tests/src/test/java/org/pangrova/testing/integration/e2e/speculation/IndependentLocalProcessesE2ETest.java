@@ -4,9 +4,6 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.pangrova.protocol.v2.ExecutionDrainState;
-import org.pangrova.protocol.v2.TaskReport;
-import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.client.http.QueryExecution;
 import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.enums.ResultProtocol;
@@ -221,7 +218,7 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
 
         var baseline = processes.query(joinSql(), ResultProtocol.GRPC_TLS);
         assertExactRows(baseline.output());
-        assertBothWorkersFinishedAndDrained(baseline.queryId());
+        ProcessQueryResults.assertBothWorkersFinishedAndDrained(processes, baseline.queryId());
 
         var unqualified = joinSql().replace("spec_catalog.default.", "");
         var scoped = processes.requireSuccessfulExecution(
@@ -229,7 +226,7 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
                         Map.of("catalog", "spec_catalog", "schema", "default")),
                 ResultDisposition.STREAM, ResultProtocol.GRPC_TLS);
         assertExactRows(scoped.output());
-        assertBothWorkersFinishedAndDrained(scoped.queryId());
+        ProcessQueryResults.assertBothWorkersFinishedAndDrained(processes, scoped.queryId());
         org.slf4j.LoggerFactory.getLogger(IndependentLocalProcessesE2ETest.class)
                 .info("CLI scoped join query={} baseline={} rows=10", scoped.queryId(), baseline.queryId());
 
@@ -239,43 +236,11 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
         assertThat(processes.pid("local-worker-2")).isEqualTo(secondPid);
         var afterRestart = processes.query(joinSql(), ResultProtocol.GRPC_TLS);
         assertExactRows(afterRestart.output());
-        assertBothWorkersFinishedAndDrained(afterRestart.queryId());
+        ProcessQueryResults.assertBothWorkersFinishedAndDrained(processes, afterRestart.queryId());
         Awaitility.await("persisted tenant query owner release")
                 .atMost(Duration.ofSeconds(60))
                 .until(() -> processes.activeTenantReservations() == 0);
         assertThat(processes.reports().forwardingFailures()).isEmpty();
-    }
-
-    private static void assertBothWorkersFinishedAndDrained(String queryId) {
-        Awaitility.await("two real Native Worker terminal receipts for " + queryId)
-                .pollInterval(Duration.ofMillis(200)).atMost(Duration.ofSeconds(60))
-                .until(() -> {
-                    Set<String> workers = new HashSet<>();
-                    Set<Integer> stages = new HashSet<>();
-                    for (var delivery : processes.reports().deliveries()) {
-                        var report = delivery.report();
-                        if (!queryId.equals(report.queryId())
-                                || !"FINISHED".equals(report.state())
-                                || report.canonicalTaskReport() == null
-                                || delivery.response().get() == null
-                                || delivery.response().get().statusCode() != 200) continue;
-                        TaskReport canonical = TaskReport.parseFrom(report.canonicalTaskReport());
-                        if (!canonical.getAttempt().getTaskId().equals(report.taskId())
-                                || !canonical.getAttempt().getQueryOrJobId().equals(queryId)
-                                || canonical.getAttempt().getStageId() != report.stageId()
-                                || canonical.getAttempt().getPartitionId() != report.partitionId()
-                                || canonical.getState() != TaskState.TASK_STATE_FINISHED
-                                || canonical.getExecutionDrainState()
-                                        != ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED) {
-                            continue;
-                        }
-                        workers.add(report.workerId());
-                        stages.add(report.stageId());
-                    }
-                    return workers.containsAll(Set.of("local-worker-1", "local-worker-2"))
-                            && stages.size() >= 2;
-                });
-        assertThat(processes.status(queryId).state()).isEqualTo("FINISHED");
     }
 
     private static List<List<String>> outputRows(String output) {

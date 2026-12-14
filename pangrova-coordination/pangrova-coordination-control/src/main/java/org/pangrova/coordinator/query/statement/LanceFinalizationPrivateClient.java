@@ -83,7 +83,7 @@ final class LanceFinalizationPrivateClient implements LanceFinalizationSequence.
     private LanceFinalizationSequence.AuthenticatedReply exchange(FinalizationDispatch dispatch,
             LanceCompactionFinalCommand command, URI endpoint) throws IOException {
         var payload = new ByteArrayOutputStream();
-        command.encode().writeTo(payload);
+        command.writeTo(payload);
         long remaining = dispatch.lease().deadlineEpochMs() - clock.millis();
         if (remaining <= 0) throw new IOException("The original Lance Worker deadline elapsed");
         var request = HttpRequest.newBuilder(endpoint).timeout(Duration.ofMillis(remaining))

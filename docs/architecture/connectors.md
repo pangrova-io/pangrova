@@ -266,8 +266,12 @@ not Native backend availability; the current dispatch and persistent catalog ide
 remain unchanged until the deployment-level contract integration is qualified.
 
 The host owns engine `types`, batch, connector, function and streaming contracts.
-Protocol sharing covers the AI task lifecycle port, generated v2 wire messages and
-their Protobuf runtime. Query exposes its execution identity, trace context and the
+Protocol sharing covers the AI task lifecycle port, generated v2 wire messages,
+their Protobuf runtime and the explicit types in catalog service signatures.
+Paimon logical read selections and Lance planning and finalization records must
+resolve to the same classes in the plugin and host. Staging checks these
+identities on both roles before accepting the isolated artifacts. The compaction
+HTTP frame codec stays outside the shared signatures. Query exposes its execution identity, trace context and the
 governance column derivation enum. Those types retain host identity when a plugin
 bundles its own copy. Shared Common classes are limited to API annotations, the
 types used by contract signatures, and their causal exceptions. Common algorithms,

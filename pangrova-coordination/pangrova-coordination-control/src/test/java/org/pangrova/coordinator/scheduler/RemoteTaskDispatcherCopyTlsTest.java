@@ -120,7 +120,7 @@ class RemoteTaskDispatcherCopyTlsTest {
         }, 1));
         worker.start();
         var content = new ByteArrayOutputStream();
-        LanceCompactionFinalCommand.from(Role.PRODUCER, invocation).encode().writeTo(content);
+        LanceCompactionFinalCommand.from(Role.PRODUCER, invocation).writeTo(content);
         var request = HttpRequest.newBuilder(URI.create("https://localhost:" + worker.getCopyTaskTlsPort()
                         + LanceCompactionFinalCommand.PATH)).timeout(Duration.ofSeconds(10))
                 .header("Content-Type", "application/json").header("X-Internal-Auth", "test-secret")
@@ -174,7 +174,7 @@ class RemoteTaskDispatcherCopyTlsTest {
         worker.start();
         var path = LanceCompactionFinalCommand.PATH + LanceCompactionFinalCommand.REPLY_SUFFIX;
         var content = new ByteArrayOutputStream();
-        LanceCompactionFinalCommand.from(Role.OBSERVER, invocation).encode().writeTo(content);
+        LanceCompactionFinalCommand.from(Role.OBSERVER, invocation).writeTo(content);
         var secure = HttpRequest.newBuilder(URI.create("https://localhost:" + worker.getCopyTaskTlsPort() + path))
                 .header("Content-Type", "application/json").header("X-Internal-Auth", "test-secret")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(content.toByteArray())).build();
@@ -188,7 +188,7 @@ class RemoteTaskDispatcherCopyTlsTest {
         var missing = new LanceCompactionFinalCommand(1, Role.OBSERVER, new UUID(1, 1), intent,
                 "b".repeat(32), digest);
         var missingContent = new ByteArrayOutputStream();
-        missing.encode().writeTo(missingContent);
+        missing.writeTo(missingContent);
         var unavailable = HttpRequest.newBuilder(secure.uri())
                 .header("Content-Type", "application/json").header("X-Internal-Auth", "test-secret")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(missingContent.toByteArray())).build();

@@ -104,7 +104,7 @@ class LanceCompactionFinalJoinTest {
         var role = LanceCompactionFinalWorkerLease.Role.PRODUCER;
         var command = LanceCompactionFinalCommand.from(role, ISSUED);
         var output = new ByteArrayOutputStream();
-        command.encode().writeTo(output);
+        command.writeTo(output);
         var decoded = LanceCompactionFinalCommand.decode(new ByteArrayInputStream(output.toByteArray()));
         assertThat(decoded).isEqualTo(command);
         decoded.requireOriginal(role, ISSUED);

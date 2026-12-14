@@ -25,11 +25,6 @@ public record LanceRecordedPlanObservation(int version, String scopeSha256, Lanc
         return new LanceRecordedPlanObservation(VERSION, scopeDigest(request, original, profile), result);
     }
 
-    /** Serialize only bounded SDK group facts. Deployment credentials and original provider receipts stay private. */
-    public CompactionStageFrames.Frame encode() throws IOException {
-        return CompactionStageFrames.encode(this, CompactionStageFrames.MAX_COMMAND_BYTES);
-    }
-
     /** Read the original bounded response before creating any candidate page or mutating the maintenance journal. */
     public static LanceRecordedPlanObservation decode(InputStream input) throws IOException {
         var response = CompactionStageFrames.read(input, CompactionStageFrames.MAX_COMMAND_BYTES,

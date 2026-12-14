@@ -10,6 +10,7 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceRecordedPlanObservation;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
 
@@ -64,7 +65,7 @@ public final class LanceRecordedPlanningResource {
             if (!Sha256Digests.equalSha256(planned.scopeSha256(), command.originalScopeSha256())) {
                 throw new IllegalStateException("The planning response differs from the original source scope");
             }
-            var encoded = planned.encode();
+            var encoded = CompactionStageFrames.encode(planned, CompactionStageFrames.MAX_COMMAND_BYTES);
             response.setContentType(MediaType.APPLICATION_JSON);
             response.setContentLength(encoded.size());
             encoded.writeTo(response.getOutputStream());
