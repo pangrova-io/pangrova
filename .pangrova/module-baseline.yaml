@@ -882,6 +882,7 @@ artifacts:
       - org.pangrova.coordinator.feature
       - org.pangrova.coordinator.feature.enums
       - org.pangrova.coordinator.file.importing
+      - org.pangrova.coordinator.file.importing.enums
       - org.pangrova.coordinator.generation
       - org.pangrova.coordinator.generation.read
       - org.pangrova.coordinator.generation.runtime
@@ -913,6 +914,7 @@ artifacts:
       - org.pangrova.coordinator.query.execution.dispatch.task.branch
       - org.pangrova.coordinator.query.execution.dispatch.task.catalog
       - org.pangrova.coordinator.query.execution.dispatch.task.file
+      - org.pangrova.coordinator.query.execution.dispatch.task.file.enums
       - org.pangrova.coordinator.query.execution.dispatch.task.semanticview
       - org.pangrova.coordinator.query.execution.dispatch.task.storage
       - org.pangrova.coordinator.query.execution.dispatch.task.stream
@@ -1197,6 +1199,7 @@ artifacts:
       - org.pangrova.coordinator.feature
       - org.pangrova.coordinator.file
       - org.pangrova.coordinator.file.importing
+      - org.pangrova.coordinator.file.importing.enums
       - org.pangrova.coordinator.generation
       - org.pangrova.coordinator.generation.read
       - org.pangrova.coordinator.indexing
