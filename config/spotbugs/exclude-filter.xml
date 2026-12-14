@@ -129,6 +129,28 @@
         <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2" />
     </Match>
 
+    <!-- Worker ownership records share built, immutable Protobuf messages; no Builder or provider is excluded. -->
+    <Match>
+        <Class name="org.pangrova.worker.catalog.CatalogLanceFinalizationOwner$Issued"/>
+        <Field name="seal" type="org.pangrova.protocol.v2.TaskAdmissionSealRequest"/>
+        <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.worker.catalog.CatalogLanceRecordedPlanningOwner$Issued"/>
+        <Field name="seal" type="org.pangrova.protocol.v2.TaskAdmissionSealRequest"/>
+        <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.worker.catalog.NativeLanceOssSelectedReadTask"/>
+        <Field name="inventory" type="org.pangrova.protocol.v2.CapabilityInventory"/>
+        <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="org.pangrova.worker.dataset.NativeLanceOssSelectedPlanningControl"/>
+        <Field name="inventory" type="org.pangrova.protocol.v2.CapabilityInventory"/>
+        <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>
+    </Match>
+
     <!-- Cross-stage bindings share only immutable Protobuf values. -->
     <Match>
         <Class name="org.pangrova.planner.exchange.AggregateExchangeBinding"/>

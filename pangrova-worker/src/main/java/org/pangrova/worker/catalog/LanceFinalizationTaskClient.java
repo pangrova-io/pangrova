@@ -100,13 +100,30 @@ public final class LanceFinalizationTaskClient {
                 throws IOException;
     }
 
+    /** The only transfer operation exposed by the already selected local provider. */
+    @FunctionalInterface
+    interface ProducerTransfer {
+        CatalogLanceFinalizationOwner.Produce prepare(LanceFinalizationObjectClient objects,
+                LanceCompactionFinalCommand locator, LanceFinalizationPlanContext.Expected expected);
+    }
+
     /** Only the admitted local provider route; source authority remains with the Coordinator. */
-    public record OriginalSource(ObjectStoreAccessor accessor, ObjectLocation location,
-            Runnable requireLiveRegistration) {
+    public record OriginalSource(ObjectLocation location, Runnable requireLiveRegistration,
+            ProducerTransfer transfer) {
         public OriginalSource {
-            Objects.requireNonNull(accessor);
             Objects.requireNonNull(location);
             Objects.requireNonNull(requireLiveRegistration);
+            Objects.requireNonNull(transfer);
+        }
+
+        static OriginalSource from(ObjectStoreAccessor accessor, ObjectLocation location, Runnable current) {
+            Objects.requireNonNull(accessor);
+            if (!accessor.supportsExactVersionReads() || accessor.storageType() != location.profile().type()) {
+                throw new IllegalArgumentException("Lance Worker provider differs from the exact accepted source");
+            }
+            // Borrow the registered provider only inside the same final-slot transfer. Do not expose its handle.
+            return new OriginalSource(location, current,
+                    (objects, locator, expected) -> objects.producer(locator, expected, accessor, location, current));
         }
     }
 
@@ -117,16 +134,13 @@ public final class LanceFinalizationTaskClient {
         return (certificate, locator) -> {
             var expected = readOriginalContext(channel, locator);
             var source = local.open(certificate, expected);
-            if (!expected.source().exactRevisionScopeSha256().equals(source.location().revisionScopeSha256())
-                    || !source.accessor().supportsExactVersionReads()
-                    || source.accessor().storageType() != source.location().profile().type()) {
+            if (!expected.source().exactRevisionScopeSha256().equals(source.location().revisionScopeSha256())) {
                 throw new IllegalArgumentException("Lance Worker provider differs from the exact accepted source");
             }
             var current = source.requireLiveRegistration();
             current.run();
             CatalogLanceFinalizationOwner.Completion completion = locator.role() == Role.PRODUCER
-                    ? objects.producer(locator, expected, source.accessor(),
-                            source.location(), current)
+                    ? source.transfer().prepare(objects, locator, expected)
                     : objects.observer(locator, expected, current);
             return new LocalRole(expected, completion, () -> {
                 try {

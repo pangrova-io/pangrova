@@ -605,7 +605,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                         accepted.getExactRevisionScopeSha256(), storage);
                 var accessor = accessors.accessor(location.profile());
                 current.run();
-                return new LanceFinalizationTaskClient.OriginalSource(accessor, location, current);
+                return LanceFinalizationTaskClient.OriginalSource.from(accessor, location, current);
             }
         };
     }
