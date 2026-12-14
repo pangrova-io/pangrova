@@ -72,14 +72,18 @@ final class PaimonRetainedReadSelection {
                 new SchemaTableName(root.schema(), root.table()),
                 fields.stream().map(ConnectorTableMetadata.Column::name).toList(), fields, options),
                 TableDeclarationEvidence.EXACT);
-        var identity = new TableIdentity("PAIMON", root.tableUuid().toString(), root.scope().tableRoot(),
-                root.schemaFingerprint());
+        var identity = tableIdentity(root);
         var handle = new Handle(identity, selectedIdentity, snapshot.orElse(-1), schema.partitionKeys());
         var schemaIdentity = new ConnectorReadSchemaIdentity(identity, "paimon.branch-fields.v1:" + root.branch(),
                 fields, FieldIdStability.SELECTED_SOURCE);
         return new ConnectorReadSelection(handle, declaration, statistics, state, snapshot, handle.readIdentity(),
                 Optional.of(schemaIdentity), Optional.empty(),
                 snapshot.isPresent() ? Optional.of(PaimonRetainedPhysicalOwners.owner(root)) : Optional.empty());
+    }
+
+    static TableIdentity tableIdentity(PaimonRetainedPublication.Root root) {
+        return new TableIdentity("PAIMON", root.tableUuid().toString(), root.scope().tableRoot(),
+                root.schemaFingerprint());
     }
 
     /** No mutable catalog operation or ordinary SDK dispatch capability is attached to this handle. */

@@ -227,6 +227,12 @@ class PaimonRetainedCompactionPagesTest {
         assertThatThrownBy(() -> history.withTimeTravelSnapshot("2"))
                 .isInstanceOf(ConnectorException.class).hasMessageContaining("time travel");
         var binding = reads.bindRead(session, history);
+        var root = first.accepted().root();
+        var identity = new org.pangrova.connector.api.metadata.table.TableIdentity("PAIMON",
+                root.tableUuid().toString(), root.scope().tableRoot(), root.schemaFingerprint());
+        assertThat(history.tableIdentity()).contains(identity);
+        assertThat(binding.handle().tableIdentity()).contains(identity);
+        assertThat(reads.getTableIdentity(session, history)).contains(identity);
         assertThat(reads.getTableReadMetadata(session, history)).isEqualTo(binding.declaration());
         assertThat(binding.state()).isEqualTo(ReadSnapshotState.METADATA);
         assertThat(binding.declaration().metadata().table()).isEqualTo(new SchemaTableName("db", "events$snapshots"));

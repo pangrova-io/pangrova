@@ -149,6 +149,9 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     private record HistoryHandle(SourceTableKey table, Selected boundary) implements ConnectorTableHandle {
+        @Override public Optional<TableIdentity> tableIdentity() {
+            return Optional.of(PaimonRetainedReadSelection.tableIdentity(boundary.publication().root()));
+        }
         @Override public String toString() { return "PaimonAcceptedSnapshotHistory"; }
         @Override public ConnectorTableHandle withTimeTravelSnapshot(String token) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
