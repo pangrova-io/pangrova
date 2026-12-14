@@ -94,10 +94,10 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                     verifyInherited(processes.metadataDataSource(), new ManagedBlobQualificationMain.OssGenerations(
                             generations.appended(), generations.referenced()));
                     verifyHeldMedia(processes.metadataDataSource(), generations, wire);
-                    verifyPublicWindows(processes, workspace, generations.referenced());
+                    verifyPublicWindows(processes, workspace, generations.referenced(), wire);
                     processes.restartWithRetainedBlobAcceptance(receipt);
                     verifyPublicWindows(processes, Files.createDirectory(workspace.resolve("signed")),
-                            generations.referenced());
+                            generations.referenced(), wire);
                 } else if (append) {
                     var generations = JsonMapperFactory.shared().readValue(receipt.toFile(),
                             ManagedBlobQualificationMain.OssGenerations.class);
@@ -119,15 +119,24 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
     }
 
     private static void verifyPublicWindows(IndependentLocalProcesses processes, Path workspace,
-            ManagedBlobQualificationMain.InitialOss latest) throws Exception {
+            ManagedBlobQualificationMain.InitialOss latest, OssVersionedObjectFixture wire) throws Exception {
         String manifest;
+        String manifestPath;
+        String manifestVersion;
         try (var db = processes.metadataDataSource().getConnection();
-             var lookup = db.prepareStatement("SELECT manifest_sha256 FROM managed_source_publications "
-                     + "WHERE fingerprint=? AND state='ACCEPTED' AND published_version=3")) {
+             var lookup = db.prepareStatement("""
+                     SELECT p.manifest_sha256, r.object_key, r.version_id
+                       FROM managed_source_publications p
+                       JOIN managed_source_exact_closure_receipts r
+                         ON r.fingerprint=p.fingerprint AND r.relative_path=p.manifest_relative_path
+                      WHERE p.fingerprint=? AND p.state='ACCEPTED' AND p.published_version=3 AND r.provider='OSS'
+                     """)) {
             lookup.setString(1, latest.fingerprint());
             try (var rows = lookup.executeQuery()) {
                 assertThat(rows.next()).isTrue();
                 manifest = java.util.HexFormat.of().formatHex(rows.getBytes(1));
+                manifestPath = "/" + BUCKET + "/" + rows.getString(2);
+                manifestVersion = rows.getString(3);
                 assertThat(rows.next()).isFalse();
             }
         }
@@ -136,13 +145,17 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.mediaRef(CATALOG, "default",
                     ManagedBlobQualificationMain.TABLE, "payload", 2, 0, java.util.Map.of(), Duration.ofSeconds(45)))
                     .isInstanceOf(org.pangrova.common.client.exception.PangrovaClientException.class);
+            int firstStart = wire.requests().size();
             var media = client.mediaRef(CATALOG, "default", ManagedBlobQualificationMain.TABLE,
                     "payload", 3, 0, java.util.Map.of(), Duration.ofSeconds(45)).orElseThrow();
+            var firstLocation = manifestReads(wire, firstStart, manifestPath, manifestVersion);
             assertThat(media.manifestSha256()).isEqualTo(manifest);
             assertThat(media.size()).isEqualTo(expected.length);
             assertThat(media.readAt(65530, 24)).containsExactly(java.util.Arrays.copyOfRange(expected, 65530, 65554));
+            int laterStart = wire.requests().size();
             var copy = client.mediaRef(CATALOG, "default", ManagedBlobQualificationMain.TABLE,
                     "payload", 3, 2, java.util.Map.of(), Duration.ofSeconds(45)).orElseThrow();
+            var laterLocation = manifestReads(wire, laterStart, manifestPath, manifestVersion);
             assertThat(copy.manifestSha256()).isEqualTo(manifest);
             int start = Math.toIntExact(ManagedBlobQualificationMain.HELD_OSS_OFFSET);
             int end = start + Math.toIntExact(ManagedBlobQualificationMain.HELD_OSS_BYTES);
@@ -168,6 +181,9 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
             org.slf4j.LoggerFactory.getLogger(IndependentOssManagedBlobPublicationE2ETest.class)
                     .info("Public OSS window version=3 execution={} manifest={} sha256={}",
                             latest.executionId(), manifest, Sha256Digests.sha256Hex(actual));
+            org.slf4j.LoggerFactory.getLogger(IndependentOssManagedBlobPublicationE2ETest.class)
+                    .info("Versioned manifest GETs during public mediaRef: early={} later={}",
+                            firstLocation, laterLocation);
         }
         try (var db = processes.metadataDataSource().getConnection();
              var pins = db.prepareStatement("SELECT count(*), count(released_at) "
@@ -180,6 +196,21 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                 assertThat(rows.getLong(2)).isEqualTo(rows.getLong(1));
             }
         }
+    }
+
+    private record ManifestReads(long gets, long bytes) {}
+
+    private static ManifestReads manifestReads(
+            OssVersionedObjectFixture wire, int from, String path, String version) {
+        var requests = wire.requests();
+        var matching = requests.subList(from, requests.size()).stream()
+                .filter(request -> request.method().equals("GET") && request.path().equals(path)
+                        && request.bytes() > 0)
+                .toList();
+        assertThat(matching).isNotEmpty().allSatisfy(
+                request -> assertThat(request.query()).isEqualTo("versionId=" + version));
+        return new ManifestReads(matching.size(), matching.stream()
+                .mapToLong(OssVersionedObjectFixture.Request::bytes).sum());
     }
 
     private static void verifyOriginal(DataSource db, ManagedBlobQualificationMain.InitialOss initial,
