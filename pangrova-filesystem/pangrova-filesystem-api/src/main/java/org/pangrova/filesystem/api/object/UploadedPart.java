@@ -1,6 +1,5 @@
 package org.pangrova.filesystem.api.object;
 
-import java.util.Objects;
 import java.util.OptionalLong;
 
 import org.pangrova.common.api.annotation.Experimental;
@@ -22,7 +21,8 @@ public record UploadedPart(int partNumber, String etag, long size, OptionalLong 
     }
 
     public UploadedPart {
-        if ((Objects.requireNonNull(crc32).orElse(0) >>> Integer.SIZE) != 0) {
+        crc32 = crc32 == null ? OptionalLong.empty() : crc32;
+        if ((crc32.orElse(0) >>> Integer.SIZE) != 0) {
             throw new IllegalArgumentException("Invalid unsigned multipart CRC32");
         }
         if (partNumber < 1) {
