@@ -48,7 +48,7 @@ public record QueryAuditRecord(
      * reduction stays with the profiling owner so this published record has no telemetry dependency, and peak
      * memory is deliberately absent: it is not summable across operators that coexist in one pipeline.
      */
-    public QueryAuditRecord withNativeTelemetry(long retainedAttempts, long cpuTimeMs, long spilledBytes) {
+    public QueryAuditRecord withNativeTelemetry(long retainedAttempts, Long cpuTimeMs, Long spilledBytes) {
         return new QueryAuditRecord(queryId, userId, sql, tenantId, stageCount, retainedAttempts,
                 cpuTimeMs, spilledBytes, outputRows, wallTimeMs, completedAt, success);
     }

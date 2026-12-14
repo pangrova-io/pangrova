@@ -128,12 +128,14 @@ void PlanExecutionDriver::release() {
   if (runner->hasResultOutput() && !runner->resultDrainEvidence().drained()) {
     throw std::runtime_error("Result RPC readers or exported buffers still own task resources");
   }
+  // Completed artifact lookups publish their counters as they leave the
+  // read fence. Freeze the task sample only after every such owner exits.
+  if (read_budget) read_budget->stopAndDrain();
   auto stats = collectTaskStats();
   {
     std::lock_guard<std::mutex> lock(runner_mutex_);
     if (stats) final_task_stats_ = std::move(stats);
   }
-  if (read_budget) read_budget->stopAndDrain();
   runner->releaseTaskAndWaitForDeletion();
 }
 
@@ -165,7 +167,22 @@ std::optional<protocol::v2::NativeTaskStats> PlanExecutionDriver::collectTaskSta
   // The runner fence also protects the final snapshot published before deletion.
   std::lock_guard<std::mutex> lock(runner_mutex_);
   if (final_task_stats_) return final_task_stats_;
-  return active_runner_ ? active_runner_->collectTaskStats(&metrics_) : std::nullopt;
+  auto stats = active_runner_ ? active_runner_->collectTaskStats(&metrics_) : std::nullopt;
+  if (task_read_budget_) {
+    const auto sample = task_read_budget_->snapshot();
+    // Artifact admission and verification can fail during plan conversion,
+    // before Velox has a task. Preserve real events without fabricating a sample.
+    if (!sample.cache_hits && !sample.cache_misses && !sample.cache_evictions &&
+        !sample.cache_rejections) return stats;
+    if (!stats) stats.emplace();
+    stats->set_cache_hit_count(sample.cache_hits);
+    stats->set_cache_hit_bytes(sample.cache_hit_bytes);
+    stats->set_cache_miss_count(sample.cache_misses);
+    stats->set_cache_miss_bytes(sample.cache_miss_bytes);
+    stats->set_cache_eviction_count(sample.cache_evictions);
+    stats->set_cache_admission_rejection_count(sample.cache_rejections);
+  }
+  return stats;
 }
 
 std::optional<protocol::v2::NativeObjectReadStats> PlanExecutionDriver::objectReadStats() const {

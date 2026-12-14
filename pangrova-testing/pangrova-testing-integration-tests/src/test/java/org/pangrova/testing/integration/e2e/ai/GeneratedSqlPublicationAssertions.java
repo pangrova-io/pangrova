@@ -19,7 +19,7 @@ final class GeneratedSqlPublicationAssertions {
         requireColumnPublished(dataSource, table, "embedding");
     }
 
-    record PublicationReceipt(String snapshot, String commitFingerprint) {}
+    record PublicationReceipt(String snapshot, String commitFingerprint, long totalBytes) {}
 
     /** Each generated target must have its own actual publication while retaining the original commit identity. */
     static PublicationReceipt requireColumnPublished(DataSource dataSource, String table, String target)
@@ -64,7 +64,7 @@ final class GeneratedSqlPublicationAssertions {
                 assertThat(rows.getInt(9)).isEqualTo(rows.getInt(8));
                 assertThat(rows.getString(10)).matches("[0-9a-f]{64}");
                 assertThat(rows.getBoolean(11)).isTrue();
-                receipt = new PublicationReceipt(rows.getString(2), rows.getString(10));
+                receipt = new PublicationReceipt(rows.getString(2), rows.getString(10), rows.getLong(6));
                 assertThat(rows.next()).as("Exactly one generation/event identity for this target and write").isFalse();
             }
         }

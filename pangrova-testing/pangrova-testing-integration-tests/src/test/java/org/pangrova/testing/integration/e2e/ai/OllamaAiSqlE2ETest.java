@@ -20,6 +20,10 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
+import org.pangrova.client.http.PangrovaRestClient;
+import org.pangrova.client.http.enums.QueryProfileSource;
+import org.pangrova.common.client.session.RetryPolicy;
+import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.integration.e2e.PangrovaE2ETestBase;
@@ -371,9 +375,17 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
             queries = generatedPublicationReads();
             assertQueryReturnsRows("SELECT id FROM " + qualified + " WHERE id=1", 1);
             assertThat(generatedPublicationReads() - queries).as("ordinary filter publication reads").isZero();
-            queries = generatedPublicationReads();
-            assertQueryReturnsRows("SELECT id FROM " + qualified + " WHERE embedding IS NOT NULL", 1);
-            assertThat(generatedPublicationReads() - queries).as("generated filter publication reads").isOne();
+            var published = GeneratedSqlPublicationAssertions.requireColumnPublished(
+                    stateStoreDataSource(), table, "embedding");
+            try (var client = PangrovaRestClient.builder().coordinatorHost("localhost")
+                    .coordinatorPort(coordinatorHttpPort()).bearerToken(E2E_USER_BEARER_TOKEN)
+                    .retryPolicy(RetryPolicy.NONE).build()) {
+                String filter = "SELECT id FROM " + qualified + " WHERE embedding IS NOT NULL";
+                queries = generatedPublicationReads();
+                requireArtifactProfile(client, filter, published.totalBytes(), false);
+                assertThat(generatedPublicationReads() - queries).as("generated filter publication reads").isOne();
+                requireArtifactProfile(client, filter, published.totalBytes(), true);
+            }
             queries = generatedPublicationReads();
             var visible = executeQuery("SELECT embedding FROM " + qualified + " WHERE id=1");
             assertThat(visible).hasSize(1);
@@ -470,6 +482,48 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
             assertThat(row.getString("source_snapshot")).isEqualTo(snapshot);
             assertThat(row.getString("state")).isEqualTo("PUBLISHED");
             assertThat(row.getInt("completed_pages")).isPositive().isEqualTo(row.getInt("expected_pages"));
+        });
+    }
+
+    private static void requireArtifactProfile(PangrovaRestClient client, String sql, long expectedBytes,
+            boolean repeated) throws Exception {
+        long deadline = System.currentTimeMillis() + Duration.ofSeconds(45).toMillis();
+        var execution = client.beginQuery(sql, java.util.Map.of());
+        var endpoint = execution.submission().resultEndpoint();
+        while (endpoint == null) {
+            var status = execution.awaitStatus(QueryWaitTarget.RESULT_OR_TERMINAL, deadline);
+            assertThat(status.state()).isNotIn("FAILED", "CANCELLED");
+            assertThat(status.resultDisposition().name()).isIn("PENDING", "STREAM");
+            endpoint = status.resultEndpoint();
+        }
+        try (var cursor = client.openResult(endpoint, deadline)) {
+            assertThat(cursor.next()).isTrue();
+            assertThat(((Number) cursor.value(0)).longValue()).isOne();
+            assertThat(cursor.next()).isFalse();
+        }
+        var status = execution.awaitStatus(QueryWaitTarget.DRAINED, deadline);
+        while (!Boolean.TRUE.equals(status.drained())) {
+            assertThat(status.state()).isNotIn("FAILED", "CANCELLED");
+            status = execution.awaitStatus(QueryWaitTarget.DRAINED, deadline);
+        }
+        assertThat(status.state()).isEqualTo("FINISHED");
+        String queryId = execution.submission().queryId();
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            var profile = client.queryDiagnostics().profile(queryId, QueryProfileSource.CURRENT_COORDINATOR);
+            var caches = profile.taskAttempts().stream().map(a -> a.get("nativeArtifactCache"))
+                    .filter(java.util.Objects::nonNull).toList();
+            assertThat(caches).singleElement().satisfies(event -> {
+                var cache = (java.util.Map<?, ?>) event;
+                long hits = (Long) cache.get("hitCount");
+                long hitBytes = (Long) cache.get("hitBytes");
+                // Content addressing can reuse identical locator bytes across tables.
+                assertThat(hits + (Long) cache.get("missCount")).isEqualTo(2);
+                assertThat(hitBytes + (Long) cache.get("missBytes")).isEqualTo(expectedBytes);
+                if (repeated) {
+                    assertThat(hits).isEqualTo(2);
+                    assertThat(hitBytes).isEqualTo(expectedBytes);
+                }
+            });
         });
     }
 

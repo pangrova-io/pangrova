@@ -62,6 +62,22 @@ TaskObjectReadBudget::Attempt::~Attempt() {
   }
   counts.failed_calls += calls_ - completed_calls_;
   counts.returned_bytes += returned_bytes_;
+  counts.cache_evictions += evictions_;
+  switch (lookup_) {
+    case Lookup::HIT:
+      ++counts.cache_hits;
+      counts.cache_hit_bytes += artifact_bytes_;
+      break;
+    case Lookup::MISS:
+      ++counts.cache_misses;
+      counts.cache_miss_bytes += artifact_bytes_;
+      break;
+    case Lookup::REJECTED:
+      ++counts.cache_rejections;
+      break;
+    case Lookup::NONE:
+      break;
+  }
   --owner_->active_;
   if (owner_->active_ == 0) owner_->drained_.notify_all();
 }

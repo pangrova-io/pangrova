@@ -64,12 +64,16 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
         if (attempts.isEmpty()) {
             return frozen;
         }
-        long cpuTimeMs = 0;
-        long spilledBytes = 0;
+        Long cpuTimeMs = null;
+        Long spilledBytes = null;
         for (var attempt : attempts) {
-            cpuTimeMs = Math.addExact(cpuTimeMs, attempt.cpuTimeMs());
+            // Storage and delivery events can arrive before Velox creates any operators.
+            if (attempt.cpuTimeMs() != null) {
+                cpuTimeMs = cpuTimeMs == null ? attempt.cpuTimeMs() : Math.addExact(cpuTimeMs, attempt.cpuTimeMs());
+            }
             for (var operator : attempt.operators()) {
-                spilledBytes = Math.addExact(spilledBytes, operator.spillBytes());
+                spilledBytes = spilledBytes == null ? operator.spillBytes()
+                        : Math.addExact(spilledBytes, operator.spillBytes());
             }
         }
         return frozen.withNativeTelemetry(attempts.size(), cpuTimeMs, spilledBytes);

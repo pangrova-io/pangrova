@@ -116,6 +116,19 @@ backpressure and per-operator counters in nanoseconds, bytes, and rows. Attempts
 retry and its predecessor appear separately. If the Coordinator retains no attempt
 counters, `attempts` is empty and `telemetryAvailable` is false.
 
+When an attempt uses the immutable artifact cache, `nativeArtifactCache`
+reports `hitCount` and `hitBytes` for verified reuse, including readers that
+waited for another attempt to populate the file. `missCount` and `missBytes`
+count successful fills by this attempt. Bytes refer to complete artifacts.
+`evictions` and `admissionRejections` count displaced entries and denied
+admissions. A cancelled transfer contributes no completed fill. The field is
+null or absent when no cache event was recorded.
+
+An attempt may have storage or delivery evidence before any operator runs.
+In that case its operator timing fields are null or absent. Audit totals for
+Native CPU and spill remain absent unless the Coordinator retained measurements
+from at least one attempt with operators.
+
 An attempt with a Native read owner reports `nativeObjectReads`. This includes
 `requestedBytes` reserved for Native file reads and `returnedBytes` reported by
 the file adapter, together with `payloadCalls`, `metadataCalls` and

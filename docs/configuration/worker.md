@@ -264,6 +264,11 @@ process must own its artifact-cache directory; sharing one directory between
 processes fails the Native ownership lock. This local content-addressed cache is
 rebuildable and is not the durable index store.
 
+The query profile attributes verified artifact hits, completed fills, evictions
+and capacity rejections to the task attempt that triggered each event. These
+counters cover the immutable object files under `worker.native.cache.artifact-path`.
+Velox RAM and SSD page activity and parsed index reuse are outside this scope.
+
 ## worker.registration
 
 | Key | Type | Default | Description |

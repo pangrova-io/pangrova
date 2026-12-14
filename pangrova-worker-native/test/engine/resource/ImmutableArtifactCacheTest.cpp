@@ -73,6 +73,39 @@ size_t countCachedObjects(const std::filesystem::path& root) {
 
 }  // namespace
 
+TEST(ImmutableArtifactCacheTest, AttributesVerifiedReuseAndAdmissionToTheCallingTaskOnly) {
+  CacheTestDirectory directory;
+  auto& cache = ImmutableArtifactCache::instance();
+  const auto root = (directory.path() / "cache").string();
+  const auto left = createObject(directory.path() / "left", std::string(64, 'x'));
+  const auto right = createObject(directory.path() / "right", std::string(64, 'y'));
+  auto cold = std::make_shared<resource::TaskObjectReadBudget>(64);
+  auto reader = std::make_shared<resource::TaskObjectReadBudget>(0);
+  auto replacement = std::make_shared<resource::TaskObjectReadBudget>(64);
+  cache.configure(root, 64);
+  auto pinned = cache.materialize(left, 64, cold);
+  EXPECT_EQ(cache.materialize(left, 0, reader).downloaded_bytes, 0u);
+  EXPECT_THROW(cache.materialize(right, 64, replacement), std::runtime_error);
+  EXPECT_EQ(replacement->snapshot().cache_rejections, 1u);
+  EXPECT_EQ(replacement->snapshot().cache_misses, 0u);
+  pinned = {};
+  cache.shutdown();
+  cache.configure(root, 64);
+  EXPECT_EQ(cache.materialize(left, 0, reader).downloaded_bytes, 0u);
+  EXPECT_EQ(cache.materialize(right, 64, replacement).downloaded_bytes, 64u);
+  EXPECT_EQ(cold->snapshot().cache_misses, 1u);
+  EXPECT_EQ(cold->snapshot().cache_miss_bytes, 64u);
+  EXPECT_EQ(cold->snapshot().cache_hits, 0u);
+  EXPECT_EQ(cold->snapshot().cache_evictions, 0u);
+  EXPECT_EQ(reader->snapshot().cache_hits, 2u);
+  EXPECT_EQ(reader->snapshot().cache_hit_bytes, 128u);
+  EXPECT_EQ(reader->snapshot().cache_misses, 0u);
+  EXPECT_EQ(reader->requestedBytes(), 0u);
+  EXPECT_EQ(replacement->snapshot().cache_evictions, 1u);
+  EXPECT_EQ(replacement->snapshot().cache_misses, 1u);
+  EXPECT_EQ(replacement->snapshot().cache_rejections, 1u);
+}
+
 TEST(ImmutableArtifactCacheTest, RestoresAndVerifiesWarmObjectAfterRestart) {
   CacheTestDirectory directory;
   const std::string contents = "verified immutable artifact";
@@ -276,6 +309,8 @@ TEST(ImmutableArtifactCacheTest, StoppedLeaderDoesNotAdmitAnotherRangeOrPublishI
   EXPECT_THROW(cache.materialize(object, contents.size(), budget, {}, {},
       [&] { return budget->requestedBytes() >= window; }), std::runtime_error);
   const auto stopped = budget->snapshot();
+  EXPECT_EQ(stopped.cache_misses, 0u);
+  EXPECT_EQ(stopped.cache_hits, 0u);
   EXPECT_EQ(stopped.requested_bytes, window);
   EXPECT_EQ(stopped.returned_bytes, window);
   EXPECT_EQ(stopped.payload_calls, 1u);

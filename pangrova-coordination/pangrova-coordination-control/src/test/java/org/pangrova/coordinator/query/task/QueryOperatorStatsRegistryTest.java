@@ -76,6 +76,7 @@ class QueryOperatorStatsRegistryTest {
         assertThat(registry.attemptStats("query")).singleElement().satisfies(sample -> {
             assertThat(sample.reportSequence()).isEqualTo(2L);
             assertThat(sample.operators()).isEmpty();
+            assertThat(sample.nativeArtifactCache()).isNull();
             assertThat(sample.nativeObjectReads().metadataCalls()).isOne();
             assertThat(sample.nativeObjectReads().failedCalls()).isOne();
         });
@@ -134,6 +135,33 @@ class QueryOperatorStatsRegistryTest {
                 assertThat(metric.waitForSplitNanos()).isEqualTo(7_000_000L);
                 assertThat(metric.waitForConnectorNanos()).isEqualTo(2_000_000L);
             });
+        });
+    }
+
+    @Test
+    void cacheActivitySurvivesEmptyOperatorsAndStaleSupplementalReports() {
+        var registry = new QueryOperatorStatsRegistry();
+        var issued = attempt(1, 2, 0, "reader");
+        var sample = NativeTaskStats.newBuilder().setCacheHitCount(2).setCacheMissCount(1)
+                .setCacheHitBytes(128).setCacheMissBytes(64).setCacheEvictionCount(3)
+                .setCacheAdmissionRejectionCount(4).build();
+        var canonical = org.pangrova.protocol.v2.TaskReport.newBuilder().setAttempt(issued)
+                .setNativeTaskStats(sample).build();
+        registry.record(issued, report(issued, 2, "FINISHED", null), canonical);
+        registry.record(issued, report(issued, 1, "RUNNING", stats(9)), null);
+        assertThat(registry.attemptStats("query")).singleElement().satisfies(profile -> {
+            assertThat(profile.operators()).isEmpty();
+            assertThat(profile.reportSequence()).isEqualTo(2);
+            assertThat(profile.elapsedTimeMs()).isNull();
+            assertThat(profile.cpuTimeMs()).isNull();
+            assertThat(profile.backpressureWaitMs()).isNull();
+            var cache = profile.nativeArtifactCache();
+            assertThat(cache.hitCount()).isEqualTo(2);
+            assertThat(cache.missCount()).isOne();
+            assertThat(cache.hitBytes()).isEqualTo(128);
+            assertThat(cache.missBytes()).isEqualTo(64);
+            assertThat(cache.evictions()).isEqualTo(3);
+            assertThat(cache.admissionRejections()).isEqualTo(4);
         });
     }
 

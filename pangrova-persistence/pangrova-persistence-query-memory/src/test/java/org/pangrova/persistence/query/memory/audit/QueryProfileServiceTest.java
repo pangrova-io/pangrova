@@ -115,8 +115,9 @@ class QueryProfileServiceTest {
                 "TableScan", "node-1", 100, 50, 200, 100, 2_000_000, 3_000_000, 4096, 0,
                 1_500_000, 0, 0, 300_000, 1_200_000);
         var attempt = new OperatorStatsSource.Attempt(2, 1, 4, 0, "task-1", "worker-1",
-                "FINISHED", 7, 3, 2, 1, List.of(metric),
-                new OperatorStatsSource.ObjectReads(160, 128, 2, 1, 1, 4, 1, 144), null);
+                "FINISHED", 7, 3L, 2L, 1L, List.of(metric),
+                new OperatorStatsSource.ObjectReads(160, 128, 2, 1, 1, 4, 1, 144), null,
+                new OperatorStatsSource.ArtifactCache(1, 2, 64, 120, 0, 0));
         var service = new QueryProfileService(auditService, queryId -> List.of(attempt));
 
         auditService.persist(record("q-telemetry-1", "SELECT 1", 1, 300L, 1L, 2L, 1L, 1L));
@@ -124,6 +125,7 @@ class QueryProfileServiceTest {
         var profile = service.getProfile("q-telemetry-1", "user-1").orElseThrow();
         assertThat(profile.telemetryAvailable()).isTrue();
         assertThat(profile.attempts()).containsExactly(attempt);
+        assertThat(profile.attempts().get(0).nativeArtifactCache().hitBytes()).isEqualTo(64L);
         assertThat(profile.attempts().get(0).operators()).containsExactly(metric);
         assertThat(profile.attempts().get(0).operators().get(0).waitForConnectorNanos()).isEqualTo(1_200_000);
     }
@@ -138,7 +140,7 @@ class QueryProfileServiceTest {
         var service = new QueryProfileService(auditService, queryId -> List.of(first, second));
         var frozen = record("q-native-1", "SELECT 1", 3, 900L, null, null, null, 42L);
 
-        auditService.persist(frozen.withNativeTelemetry(2, 350, 12));
+        auditService.persist(frozen.withNativeTelemetry(2, 350L, 12L));
 
         var profile = service.getProfile("q-native-1", "user-1").orElseThrow();
 
@@ -153,7 +155,7 @@ class QueryProfileServiceTest {
     void nativeTelemetryKeepsTheCoordinatorProvenIdentityAndFacts() {
         var frozen = record("q-native-2", "SELECT 1", 1, 100L, null, null, null, 11L);
 
-        var enriched = frozen.withNativeTelemetry(3, 7, 9);
+        var enriched = frozen.withNativeTelemetry(3, 7L, 9L);
 
         assertThat(enriched.nativeAttemptCount()).isEqualTo(3L);
         assertThat(enriched.nativeCpuTimeMs()).isEqualTo(7L);
@@ -175,7 +177,7 @@ class QueryProfileServiceTest {
     private static OperatorStatsSource.Attempt attempt(String taskId, long cpuMs,
             List<OperatorStatsSource.Metric> operators) {
         return new OperatorStatsSource.Attempt(0, 1, 1, 0, taskId, "worker", "FINISHED",
-                5, 1, cpuMs, 0, operators, null, null);
+                5, 1L, cpuMs, 0L, operators, null, null, null);
     }
 
     private static OperatorStatsSource.Metric metric(String type, String nodeId, long cpuNanos,

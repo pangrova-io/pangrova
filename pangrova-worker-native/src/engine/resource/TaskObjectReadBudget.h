@@ -44,6 +44,12 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
     uint64_t s3_sdk_attempts = 0;
     uint64_t s3_sdk_retries = 0;
     uint64_t s3_response_body_bytes = 0;
+    uint64_t cache_hit_bytes = 0;
+    uint64_t cache_miss_bytes = 0;
+    uint64_t cache_hits = 0;
+    uint64_t cache_misses = 0;
+    uint64_t cache_evictions = 0;
+    uint64_t cache_rejections = 0;
   };
 
   // Each owner issues calls serially and publishes their outcomes when its
@@ -59,6 +65,14 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
     // still complete and publish its real byte count after cancellation.
     void startCall();
     void completeCall(uint64_t bytes);
+    // Only the materialization owner publishes a lookup. Range attempts inside
+    // that lookup remain independent physical I/O and never count as misses.
+    void artifactServed(uint64_t bytes, bool downloaded) noexcept {
+      lookup_ = downloaded ? Lookup::MISS : Lookup::HIT;
+      artifact_bytes_ = bytes;
+    }
+    void artifactEvicted() noexcept { ++evictions_; }
+    void artifactRejected() noexcept { lookup_ = Lookup::REJECTED; }
     // One whole-file prospective allowance, consumed exactly once by its
     // already admitted read owner after the original write completes.
     void requireUnusedPayloadReservation(const TaskObjectReadBudget& owner, uint64_t bytes) const;
@@ -73,6 +87,10 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
     uint64_t calls_ = 0;
     uint64_t completed_calls_ = 0;
     uint64_t returned_bytes_ = 0;
+    enum class Lookup { NONE, HIT, MISS, REJECTED };
+    Lookup lookup_ = Lookup::NONE;
+    uint64_t artifact_bytes_ = 0;
+    uint64_t evictions_ = 0;
   };
   explicit TaskObjectReadBudget(uint64_t limit);
   ~TaskObjectReadBudget();

@@ -342,6 +342,7 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
       if (load->failure) std::rethrow_exception(load->failure);
       MaterializedArtifact hit{load->entry->path, load->entry->size, 0};
       hit.lease_ = load->entry;
+      if (materialization) materialization->artifactServed(hit.size_bytes, false);
       return hit;
     }
 
@@ -354,6 +355,7 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
       book.touch(entry);
       MaterializedArtifact cached{entry->path, entry->size, 0};
       cached.lease_ = entry;
+      if (materialization) materialization->artifactServed(cached.size_bytes, false);
       return cached;
     }
 
@@ -387,6 +389,7 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
     }
 
     if (object.size_bytes() > book.capacity()) {
+      if (materialization) materialization->artifactRejected();
       throw std::runtime_error("Artifact object exceeds cache capacity");
     }
     while (!warm && !book.fits(object.size_bytes())) {
@@ -399,10 +402,12 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
         std::filesystem::remove(victim->path, error);
         if (error) continue;  // Physical retirement is unconfirmed; keep its charge.
         book.retire(*it);
+        if (materialization) materialization->artifactEvicted();
         evicted = true;
         break;
       }
       if (!evicted) {
+        if (materialization) materialization->artifactRejected();
         throw std::runtime_error("Artifact cache capacity is exhausted by pinned or unreleased objects");
       }
     }
@@ -534,6 +539,7 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
     // cache lock keeps the result invisible until the verified load commits.
     requireLive();
     state_->book.publish(load);
+    if (materialization) materialization->artifactServed(result.size_bytes, downloaded);
     return result;
   } catch (...) {
     failure = std::current_exception();

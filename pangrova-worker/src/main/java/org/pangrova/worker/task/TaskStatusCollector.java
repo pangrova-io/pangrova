@@ -362,14 +362,12 @@ final class TaskStatusCollector {
             TaskInfo info, String state, org.pangrova.protocol.v2.TaskReport canonical) {
         if (canonical != null && canonical.hasNativeTaskStats()) {
             var stats = canonical.getNativeTaskStats();
-            logCacheUsage(info.taskId(), stats.getCacheHitCount(), stats.getCacheMissCount(),
-                    stats.getCacheEvictionCount(), stats.getCacheAdmissionRejectionCount());
+            logCacheUsage(info.taskId(), stats);
             return null;
         }
         var captured = info.terminalTaskStats();
         if (captured != null && captured.getSerializedSize() > 0) {
-            logCacheUsage(info.taskId(), captured.getCacheHitCount(), captured.getCacheMissCount(),
-                    captured.getCacheEvictionCount(), captured.getCacheAdmissionRejectionCount());
+            logCacheUsage(info.taskId(), captured);
             return captured.getBuildKeySummariesCount() == 0
                     ? captured : captured.toBuilder().clearBuildKeySummaries().build();
         }
@@ -394,11 +392,14 @@ final class TaskStatusCollector {
                 && ("FINISHED".equals(state) || "FAILED".equals(state) || "CANCELLED".equals(state));
     }
 
-    private static void logCacheUsage(String taskId, long hits, long misses, long evictions, long rejected) {
-        LOG.info("event=native_task_stats taskId={} cache_hit_count={} "
-                        + "cache_miss_count={} cache_eviction_count={} "
+    private static void logCacheUsage(String taskId, NativeTaskStats stats) {
+        if (stats.getCacheHitCount() == 0 && stats.getCacheMissCount() == 0
+                && stats.getCacheEvictionCount() == 0 && stats.getCacheAdmissionRejectionCount() == 0) return;
+        LOG.info("event=native_task_stats taskId={} cache_hit_count={} cache_miss_count={} "
+                        + "cache_hit_bytes={} cache_miss_bytes={} cache_eviction_count={} "
                         + "cache_admission_rejection_count={}",
-                taskId, hits, misses, evictions, rejected);
+                taskId, stats.getCacheHitCount(), stats.getCacheMissCount(), stats.getCacheHitBytes(),
+                stats.getCacheMissBytes(), stats.getCacheEvictionCount(), stats.getCacheAdmissionRejectionCount());
     }
 
     private NativeTaskStats collectInProgressTaskStats(TaskInfo info) {
