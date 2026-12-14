@@ -81,7 +81,11 @@ Worker retains HTTP authorization/deadlines and its directory execution componen
 
 Each provider caches by the complete immutable profile, including credentials and
 options. Delimiter-containing fields cannot collide, and a rotated secret or token
-cannot reuse an earlier client or presigner. Invalid explicit S3 credentials fail
+cannot reuse an earlier client or presigner. The S3 accessor checks the complete
+profile again when it receives a location or multipart handle, including before
+presigning and empty reads. A range read without an immutable S3 version requires
+a nonblank ETag on HEAD, sends it in If-Match and checks it on the returned window.
+Invalid explicit S3 credentials fail
 before use. The host stops active reads and closes every owned provider; each
 provider closes its resources and preserves cleanup failure on repeated calls.
 SDK clients receive a credential view that delegates resolution without exposing

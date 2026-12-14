@@ -110,6 +110,34 @@ class S3ObjectStoreAccessorMinioTest extends ContainerTestBase {
     }
 
     @Test
+    void sharedProviderKeepsSiblingProfilesSeparateAcrossReadsAndMultipart() throws IOException {
+        try (S3Client oracle = client();
+                var providers = org.pangrova.filesystem.api.object.ObjectStoreProviders.open(StorageType.S3)) {
+            String bucket = bucket(oracle, true);
+            var left = location(bucket, "left");
+            var right = location(bucket, "right");
+            var first = providers.accessor(left.profile());
+            var second = providers.accessor(right.profile());
+            var written = first.put(left, "same", stream("left"), 4, "text/plain");
+            second.put(right, "same", stream("right"), 5, "text/plain");
+            assertThatThrownBy(() -> first.openRange(right, "same", 0, 4, null))
+                    .isInstanceOf(PangrovaException.class).hasMessageContaining("profile");
+            assertThatThrownBy(() -> first.delete(right, "same", null))
+                    .isInstanceOf(PangrovaException.class).hasMessageContaining("profile");
+            var upload = second.beginMultipart(right, "next", "text/plain");
+            try {
+                assertThatThrownBy(() -> first.abortMultipart(upload))
+                        .isInstanceOf(PangrovaException.class).hasMessageContaining("profile");
+            } finally {
+                second.abortMultipart(upload);
+            }
+            assertThat(read(first.openRange(left, "same", 0, 4, written.providerVersion()))).isEqualTo("left");
+            assertThat(oracle.getObjectAsBytes(r -> r.bucket(bucket).key(right.key("same"))).asUtf8String())
+                    .isEqualTo("right");
+        }
+    }
+
+    @Test
     void putHeadRangeAndDeleteRoundTrip() throws IOException {
         try (S3Client client = client()) {
             String bucket = bucket(client, true);

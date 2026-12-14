@@ -132,6 +132,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public PresignedObjectUrl presign(ObjectLocation location, String path, java.time.Duration ttl,
             boolean read) {
+        requireProfile(location);
         if (location.profile().expectedBucketOwner() != null) {
             throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
                     "Signed URL does not carry the required S3 bucket owner header");
@@ -198,6 +199,17 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     public boolean supportsReservedPut(ObjectLocation location) {
         if (exactProfile == null || !exactProfile.equals(location.profile())) return false;
         return S3ReservedEncryption.from(exactProfile).supported();
+    }
+
+    private boolean matchesProfile(ObjectLocation location) {
+        return location.profile().type() == StorageType.S3
+                && (exactProfile == null || exactProfile.equals(location.profile()));
+    }
+
+    private void requireProfile(ObjectLocation location) {
+        if (!matchesProfile(location)) {
+            throw precondition("S3 operation differs from the accessor storage profile");
+        }
     }
 
     private void requireExactProfile(ObjectLocation location) {
@@ -305,18 +317,24 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                 .range("bytes=" + offset + "-" + end);
         if (current.versionId() != null) {
             request.versionId(current.versionId());
-        } else if (current.etag() != null) {
+        } else if (current.etag() != null && !current.etag().isBlank()) {
             request.ifMatch(current.etag());
+        } else {
+            throw precondition("S3 byte range requires an immutable version or ETag");
         }
         if (exactReceipt) request.overrideConfiguration(S3ObjectStoreAccessor::singleAttempt);
         try {
             ResponseInputStream<GetObjectResponse> stream = client.getObject(request.build());
-            if (exactReceipt && stream.response().sdkHttpResponse().statusCode() != HTTP_PARTIAL_CONTENT) {
-                abort(stream);
-                throw precondition("Exact S3 response was not partial content");
+            try {
+                if (exactReceipt && stream.response().sdkHttpResponse().statusCode() != HTTP_PARTIAL_CONTENT) {
+                    throw precondition("Exact S3 response was not partial content");
+                }
+                verifyRangeResponse(stream, current, offset, end, expectedLength);
+                return new ExactObjectReadStream(stream, stream::abort, expectedLength);
+            } catch (RuntimeException | Error failure) {
+                abortOnFailure(stream, failure);
+                throw failure;
             }
-            verifyRangeResponse(stream, current, offset, end, expectedLength);
-            return new ExactObjectReadStream(stream, stream::abort, expectedLength);
         } catch (S3Exception failure) {
             throw translate("Failed to read '" + path + "'", failure);
         } catch (SdkException failure) {
@@ -338,17 +356,13 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         String versionId = current.versionId();
         if (Boolean.TRUE.equals(response.deleteMarker())
                 || (versionId != null && !versionId.equals(response.versionId()))) {
-            abort(stream);
             throw precondition("Object version changed while opening '" + current.path() + "'");
         }
-        if (versionId == null && current.etag() != null
-                && response.eTag() != null && !current.etag().equals(response.eTag())) {
-            abort(stream);
+        if (versionId == null && !current.etag().equals(response.eTag())) {
             throw precondition("Object ETag changed while opening '" + current.path() + "'");
         }
         if (!Long.valueOf(expectedLength).equals(response.contentLength())
                 || !matchesRange(response.contentRange(), offset, end, current.size())) {
-            abort(stream);
             throw precondition("Object response did not prove the requested byte window");
         }
     }
@@ -367,7 +381,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
 
     @Override
     public boolean supportsExactConditionalCreate(ObjectLocation location) {
-        return conditionalCreateClient != null
+        return conditionalCreateClient != null && matchesProfile(location)
                 && qualifiesConditionalCreate(location.profile(), conditionalCreateEndpoints);
     }
 
@@ -487,6 +501,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public FileStat put(ObjectLocation location, String path, InputStream data, long size,
             String contentType) throws IOException {
+        requireProfile(location);
         requireUploadSize(path, size);
         var input = new ExactUploadStream(data, size);
         var request = putRequest(location.profile(), location.key(path), size, contentType)
@@ -549,17 +564,20 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
 
     @Override
     public MultipartUpload beginMultipart(ObjectLocation location, String path, String contentType) {
+        requireProfile(location);
         return multipart.begin(location, path, contentType);
     }
 
     @Override
     public UploadedPart uploadPart(MultipartUpload upload, int partNumber, InputStream data, long size)
             throws IOException {
+        requireProfile(upload.location());
         return multipart.part(upload, partNumber, data, size, false);
     }
 
     @Override
     public FileStat completeMultipart(MultipartUpload upload, List<UploadedPart> parts) {
+        requireProfile(upload.location());
         var manifest = MultipartPartManifest.of(parts);
         var response = multipart.complete(upload, manifest, false);
         return committedStat(upload.location(), upload.path(), response.versionId(), response.eTag(),
@@ -568,11 +586,13 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
 
     @Override
     public void abortMultipart(MultipartUpload upload) {
+        requireProfile(upload.location());
         multipart.abort(upload);
     }
 
     @Override
     public FileListing list(ObjectLocation location, String prefix, String pageToken, int pageSize) {
+        requireProfile(location);
         if (pageSize < 1) {
             throw new IllegalArgumentException("pageSize must be positive");
         }
@@ -744,8 +764,9 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                 || Boolean.TRUE.equals(response.deleteMarker())
                 || !receipt.versionId().equals(realVersionId(response.versionId()))
                 || !java.util.Objects.equals(response.contentLength(), receipt.sizeBytes())) {
-            abort(data);
-            throw precondition("Exact S3 reclaim object version or size differs");
+            var failure = precondition("Exact S3 reclaim object version or size differs");
+            abortOnFailure(data, failure);
+            throw failure;
         }
         try (var stream = new ExactObjectReadStream(data, data::abort, receipt.sizeBytes())) {
             if (!ExactObjectReclaimVerifier.matches(stream, receipt.sizeBytes(), sha256, requireOwner)) {
@@ -785,6 +806,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     private HeadObjectResponse headObject(ObjectLocation location, String key) {
+        requireProfile(location);
         try {
             return client.headObject(HeadObjectRequest.builder()
                     .bucket(location.profile().bucket()).expectedBucketOwner(location.profile().expectedBucketOwner())
@@ -863,11 +885,11 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                 ? null : versionId;
     }
 
-    private static void abort(ResponseInputStream<?> stream) {
+    private static void abortOnFailure(ResponseInputStream<?> stream, Throwable failure) {
         try {
             stream.abort();
-        } catch (RuntimeException ignored) {
-            // Rejecting the response is best-effort; the precondition error wins.
+        } catch (RuntimeException | Error cleanup) {
+            if (failure != cleanup) failure.addSuppressed(cleanup);
         }
     }
 
