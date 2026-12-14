@@ -569,6 +569,15 @@ struct AcceptedIndexQuery {
 }
 
 impl AcceptedIndexQuery {
+    fn require_contributor_consumption(&self, contributor: &ExactIndexContributor) -> Result<()> {
+        for path in &contributor.paths {
+            if self.owner.read_selected_bytes(path)? {
+                return Ok(());
+            }
+        }
+        Err(invalid("Selected scalar contributor did not consume its exact index bytes"))
+    }
+
     fn require_index_consumption(&self) -> Result<()> {
         for path in &self.index_paths {
             if self.owner.read_selected_bytes(path)? {
@@ -709,11 +718,11 @@ pub(super) mod exact_multi_scalar_sdk_tests {
         let (version, field_id, schema_sha, manifest_bytes, files, roster) =
             tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
             let schema = Arc::new(Schema::new(vec![
-                Field::new("key", DataType::Int64, false),
+                Field::new("key", DataType::Int64, true),
                 Field::new("payload", DataType::Int64, false),
             ]));
             let first = RecordBatch::try_new(schema.clone(), vec![
-                Arc::new(Int64Array::from(vec![7, 1])), Arc::new(Int64Array::from(vec![10, 11])),
+                Arc::new(Int64Array::from(vec![Some(7), None])), Arc::new(Int64Array::from(vec![10, 11])),
             ]).unwrap();
             let second = RecordBatch::try_new(schema.clone(), vec![
                 Arc::new(Int64Array::from(vec![7, 2])), Arc::new(Int64Array::from(vec![20, 21])),
@@ -775,6 +784,11 @@ pub(super) mod exact_multi_scalar_sdk_tests {
             }
             // Test-only local fixture owners. The live FFI installs only the already qualified singleton.
             Arc::get_mut(&mut session).unwrap().objects.receipts = objects;
+            #[cfg(feature = "official-candidate")]
+            {
+                let ids = roster.iter().map(|bytes| uuid::Uuid::from_slice(bytes).unwrap()).collect::<Vec<_>>();
+                assert_eq!(session.observe_scalar_i64_roster(digest, field_id, &ids).await.unwrap(), 4);
+            }
             let active = session.open_planned_index(plan).await.unwrap();
             let result = session.collect_indexed_i64_addresses(digest, active, 7).await.unwrap();
             let page = result.read_page(digest, 0, 8, &["key", "payload"]).await.unwrap();
@@ -1508,16 +1522,25 @@ impl SnapshotReadSession {
     pub(crate) async fn observe_scalar_i64_coverage(
         &self, manifest_sha256: [u8; 32], field_id: i32, expected_segment: uuid::Uuid,
     ) -> Result<u64> {
-        let scope = self.open_indexed_i64(manifest_sha256, field_id).await?;
-        if !scope.stable || !scope.segment_address_domain || scope.segment_uuid != expected_segment {
-            return Err(invalid("Scalar observation requires its original stable full BTree"));
+        self.observe_scalar_i64_roster(manifest_sha256, field_id, &[expected_segment]).await
+    }
+
+    /// Verify all original values by physical contributor, not a sampled or merged count.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) async fn observe_scalar_i64_roster(
+        &self, manifest_sha256: [u8; 32], field_id: i32, expected_segments: &[uuid::Uuid],
+    ) -> Result<u64> {
+        let plan = match expected_segments.len() {
+            1 => self.plan_indexed_i64(manifest_sha256, field_id).await?,
+            2 => self.plan_scalar_contributors(manifest_sha256, field_id, 2).await?,
+            _ => return Err(invalid("Scalar observation lacks an exact qualified contributor count")),
+        };
+        if !plan.stable || plan.contributors.iter().any(|contributor| !contributor.address_domain)
+            || !plan.scalar_contributor_uuids().eq(expected_segments.iter().map(uuid::Uuid::as_bytes))
+        {
+            return Err(invalid("Scalar observation requires its original stable full BTree contributors"));
         }
-        let index = scope.dataset.open_scalar_index(
-            &scope.field_name, &scope.segment_uuid, &NoOpMetricsCollector,
-        ).await?;
-        if index.index_type() != IndexType::BTree || !index.results_are_row_addresses() {
-            return Err(invalid("Scalar observation differs from the official BTree row domain"));
-        }
+        let scope = self.open_planned_index(plan).await?;
         let (population, row_ids) = self.original_index_population(&scope).await?;
         let projection = select_schema(scope.dataset.manifest(), &[scope.field_name.as_str()])?;
         let batch = TakeBuilder::try_new_from_ids(Arc::new(scope.dataset.clone()),
@@ -1533,28 +1556,53 @@ impl SnapshotReadSession {
             || batch.get_array_memory_size() > self.decoded_budget {
             return Err(invalid("Scalar observation differs from its complete bounded population"));
         }
-        let mut groups = BTreeMap::<Option<i64>, Vec<u64>>::new();
-        for (offset, address) in population.iter().enumerate() {
-            let value = (!values.is_null(offset)).then(|| values.value(offset));
-            groups.entry(value).or_default().push(*address);
-        }
-        let mut covered = 0u64;
-        for (value, expected) in groups {
-            let query = match value {
-                Some(value) => SargableQuery::Equals(ScalarValue::Int64(Some(value))),
-                None => SargableQuery::IsNull(),
-            };
-            let SearchResult::Exact(result) = index.search(&query, &NoOpMetricsCollector).await? else {
-                return Err(invalid("Scalar observation did not return a complete exact result"));
-            };
-            if result.len() != Some(expected.len() as u64)
-                || expected.iter().any(|address| !result.selected(*address)) {
-                return Err(invalid("Official BTree coverage differs from original visible values"));
+        let mut contributor_by_fragment = HashMap::new();
+        let mut expected = Vec::with_capacity(scope.contributors.len());
+        for (ordinal, contributor) in scope.contributors.iter().enumerate() {
+            expected.push(BTreeMap::<Option<i64>, Vec<u64>>::new());
+            for original in contributor.fragments.iter() {
+                if contributor_by_fragment.insert(original, ordinal).is_some() {
+                    return Err(invalid("Observed scalar contributors repeat an original fragment"));
+                }
             }
-            covered = covered.checked_add(expected.len() as u64)
+        }
+        for (offset, address) in population.iter().enumerate() {
+            let ordinal = *contributor_by_fragment.get(&((*address >> 32) as u32))
+                .ok_or_else(|| invalid("Scalar observation lacks the row's original contributor"))?;
+            let value = (!values.is_null(offset)).then(|| values.value(offset));
+            expected[ordinal].entry(value).or_default().push(*address);
+        }
+
+        let mut covered = 0u64;
+        for (contributor, groups) in scope.contributors.iter().zip(expected) {
+            let index = scope.dataset.open_scalar_index(
+                &scope.field_name, &contributor.uuid, &NoOpMetricsCollector,
+            ).await?;
+            if index.index_type() != IndexType::BTree || !index.results_are_row_addresses() {
+                return Err(invalid("Scalar observation differs from the official BTree row domain"));
+            }
+            let mut observed_rows = 0u64;
+            for (value, exact) in groups {
+                let query = match value {
+                    Some(value) => SargableQuery::Equals(ScalarValue::Int64(Some(value))),
+                    None => SargableQuery::IsNull(),
+                };
+                let SearchResult::Exact(result) = index.search(&query, &NoOpMetricsCollector).await? else {
+                    return Err(invalid("Scalar observation did not return a complete exact result"));
+                };
+                if result.len() != Some(exact.len() as u64) || exact.iter().any(|address| !result.selected(*address)) {
+                    return Err(invalid("Official BTree contributor differs from its original visible values"));
+                }
+                observed_rows = observed_rows.checked_add(exact.len() as u64)
+                    .ok_or_else(|| invalid("Scalar contributor coverage count overflow"))?;
+            }
+            scope.require_contributor_consumption(contributor)?;
+            if observed_rows != contributor.rows {
+                return Err(invalid("Official BTree contributor differs from its original population"));
+            }
+            covered = covered.checked_add(observed_rows)
                 .ok_or_else(|| invalid("Scalar coverage count overflow"))?;
         }
-        scope.require_index_consumption()?;
         if covered != scope.rows {
             return Err(invalid("Scalar candidate coverage differs from the original accepted population"));
         }
@@ -1619,13 +1667,7 @@ impl SnapshotReadSession {
             else {
                 return Err(invalid("Selected scalar contributor did not return an exact result"));
             };
-            let mut consumed = false;
-            for path in &contributor.paths {
-                consumed |= scope.owner.read_selected_bytes(path)?;
-            }
-            if !consumed {
-                return Err(invalid("Selected scalar contributor did not consume its exact index bytes"));
-            }
+            scope.require_contributor_consumption(contributor)?;
             let matches = selection.len().filter(|count| *count <= contributor.rows)
                 .ok_or_else(|| invalid("Selected scalar result lacks a bounded contributor cardinality"))?;
             verified.push((contributor, matches, selection));
