@@ -1,5 +1,6 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
 
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
@@ -244,7 +245,7 @@ public final class WorkerNativeStorageTasks {
         boolean retainedExport = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
                 || request.getTaskKind() == TaskKind.TASK_KIND_SHUFFLE_WRITE;
         if ((!readTask && !retainedExport)
-                || !"lance".equals(split.getConnectorId())
+                || !ConnectorFormat.LANCE.connectorId().equals(split.getConnectorId())
                 || split.getFileDetail().getFileFormat() != FileFormat.FILE_FORMAT_LANCE
                 || !source.getTenantId().equals(request.getSecurity().getTenantId())
                 || !source.getDatasetUri().equals(split.getOpaqueLocation())

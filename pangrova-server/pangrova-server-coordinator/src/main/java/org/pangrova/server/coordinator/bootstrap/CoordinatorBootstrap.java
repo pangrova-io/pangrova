@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.security.api.authentication.AuthenticationRequest;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
@@ -616,7 +617,7 @@ public final class CoordinatorBootstrap {
                         deployment -> nativeDatasetControl.catalogAuthority(deployment)::openIcebergCompactionStage));
             }
             paimonFormatLease = originalSdkWriteDeployment == null
-                    ? connectorHandleFactory.acquireRequiredServiceIfInstalled("paimon",
+                    ? connectorHandleFactory.acquireRequiredServiceIfInstalled(ConnectorFormat.PAIMON.connectorId(),
                             org.pangrova.protocol.catalog.PaimonCatalogFormat.class).orElse(null)
                     : originalSdkWriteDeployment.acquireFormat(connectorHandleFactory);
             paimonCatalogFactory = PaimonAuthoritativeCatalogFactory.create(metadataDataSource, secretResolver,

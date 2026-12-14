@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.coordinator.query.statement.WorkerCompactionAdmissionSelector;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
@@ -51,7 +52,7 @@ final class PaimonMowPlacement {
     }
 
     private static boolean originalMow(CompactionStageCodec.Work work) {
-        return "paimon".equals(work.catalog().getConnectorProvider())
+        return ConnectorFormat.PAIMON.connectorId().equals(work.catalog().getConnectorProvider())
                 && PaimonMowCompactionReference.fromOriginalGroup(work.attempt().group()).isPresent();
     }
 

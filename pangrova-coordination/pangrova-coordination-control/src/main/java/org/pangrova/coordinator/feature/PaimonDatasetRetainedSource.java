@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import java.util.UUID;
 import java.util.function.BiFunction;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
@@ -53,7 +54,7 @@ public final class PaimonDatasetRetainedSource {
                 .requireExpected(hold.catalogSha256());
         if (materialized) TrainingDatasetSourceRetention.requireServingPaimon(catalog);
         var descriptor = catalog.descriptor();
-        if (!"paimon".equals(descriptor.provider())) {
+        if (!ConnectorFormat.PAIMON.connectorId().equals(descriptor.provider())) {
             throw new IllegalStateException("Dataset source requires its exact Paimon catalog");
         }
         long snapshot = Long.parseLong(hold.source().snapshot());
@@ -82,7 +83,7 @@ public final class PaimonDatasetRetainedSource {
         var definition = version.definition();
         var hold = member.hold();
         if ((!materialized && definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT)
-                || !"PAIMON".equals(hold.source().format())
+                || !ConnectorFormat.PAIMON.formatName().equals(hold.source().format())
                 || (version.state() != TrainingDatasetState.PUBLISHING
                     && version.state() != TrainingDatasetState.PUBLISHED)
                 || version.pinState() != TrainingDatasetPinState.PINNED

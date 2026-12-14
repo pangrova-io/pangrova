@@ -1,5 +1,6 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
@@ -52,8 +53,9 @@ final class IcebergIssuedTaskRuntime implements AutoCloseable {
 
     static IcebergIssuedTaskRuntime qualifyScoped(ConnectorPluginInventory plugins, ClassLoader host,
             IcebergTaskReadAccess authority, Path drafts, long spoolLimit, boolean cdcQualified) {
-        var format = plugins.acquireService("iceberg", IcebergOriginalSdkWriteFormat.class).orElseThrow(
-                () -> new IllegalStateException("Expected one private original Iceberg SDK write service"));
+        var format = plugins.acquireService(ConnectorFormat.ICEBERG.connectorId(),
+                IcebergOriginalSdkWriteFormat.class).orElseThrow(
+                    () -> new IllegalStateException("Expected one private original Iceberg SDK write service"));
         try {
             if (format.call(service -> service.getClass().getClassLoader()) == host) {
                 throw new IllegalStateException("Scoped original Iceberg requires its installed private provider");

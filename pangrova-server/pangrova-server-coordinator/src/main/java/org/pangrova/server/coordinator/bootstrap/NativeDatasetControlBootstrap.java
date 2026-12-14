@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.metadata.NativeDatasetControlClient;
@@ -118,7 +119,9 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
 
     private Optional<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService> externalRegistrationFor(
             CatalogDescriptor catalog, JdbcManagedSourceCatalog source) {
-        if (externalRegistrations.isEmpty() || !"lance".equals(catalog.provider())) return Optional.empty();
+        if (externalRegistrations.isEmpty() || !ConnectorFormat.LANCE.connectorId().equals(catalog.provider())) {
+            return Optional.empty();
+        }
         var storage = StorageObjectScope.remoteProvider(catalog.properties().get("external_read_root"));
         return storage.flatMap(provider -> Optional.ofNullable(externalRegistrations.get(provider)).map(release ->
                 new ExternalLanceRegistry(catalog, source, release, this::observeExternalLance,

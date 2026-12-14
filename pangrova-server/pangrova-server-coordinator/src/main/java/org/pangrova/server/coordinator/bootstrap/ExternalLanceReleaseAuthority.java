@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
@@ -116,7 +117,7 @@ final class ExternalLanceReleaseAuthority implements ExternalLanceRegistry.Relea
 
     private ExternalRegistrationQuery.Original original(CatalogDescriptor catalog, ConnectorSession session,
             SourceTableKey key) {
-        if (!"lance".equals(catalog.provider())) {
+        if (!ConnectorFormat.LANCE.connectorId().equals(catalog.provider())) {
             throw new IllegalStateException("External Lance registration requires its original format");
         }
         return originalQueries.open(catalog, session, key);

@@ -595,10 +595,11 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
 
     private static void requireConnectorManagedWriteFormat(WriteDescriptor descriptor) {
         String format = descriptor.properties().get(WriteDescriptor.FILE_FORMAT_PROPERTY);
-        if (format != null && "LANCE".equalsIgnoreCase(format)) {
+        // The Native descriptor names a physical file encoding, never a table connector.
+        if (format != null && !"PARQUET".equals(format) && !"ORC".equals(format)) {
             throw new IllegalArgumentException(
-                    "Lance writes require Native output allocation and external-file commit metadata; "
-                            + "the connector PageSink path cannot write Lance");
+                    "Connector PageSink requires PARQUET or ORC. Lance writes require Native output "
+                            + "allocation and external-file commit metadata");
         }
     }
 

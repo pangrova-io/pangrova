@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -38,7 +39,7 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
     }
 
     @Override public boolean qualifies(CatalogDescriptor catalog, String tenant) {
-        return tenant != null && !tenant.isBlank() && "paimon".equals(catalog.provider())
+        return tenant != null && !tenant.isBlank() && ConnectorFormat.PAIMON.connectorId().equals(catalog.provider())
                 && catalog.state() == CatalogState.ACTIVE && catalog.deploymentUse() == CatalogDeploymentUse.SERVING
                 && "pangrova".equals(catalog.properties().get("metastore"))
                 && (catalog.allowedTenants().isEmpty() || catalog.allowedTenants().contains(tenant))
@@ -66,7 +67,8 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
         var output = task.getExecutionOptions().getWrite().getOutputBinding();
         var binding = output.getConnector().getCatalog();
         String tenant = task.getSecurity().getTenantId();
-        if (!output.hasConnector() || tenant.isBlank() || !"paimon".equals(binding.getConnectorProvider())
+        if (!output.hasConnector() || tenant.isBlank() || !ConnectorFormat.PAIMON.connectorId()
+                .equals(binding.getConnectorProvider())
                 || !deployment.qualification().test(binding, tenant)) {
             throw new IllegalArgumentException("Original Paimon task lacks its explicit read role");
         }
@@ -177,7 +179,8 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
                 || !java.util.List.of("INSERT", "DELETE", "MERGE").contains(handle.writeMode())) {
             throw new IllegalArgumentException("Expected the exact original SDK write handle");
         }
-        var identity = handle.tableIdentity().filter(value -> "PAIMON".equals(value.format())).orElseThrow();
+        var identity = handle.tableIdentity().filter(value ->
+                ConnectorFormat.PAIMON.formatName().equals(value.format())).orElseThrow();
         return UUID.fromString(identity.formatTableUuid());
     }
 

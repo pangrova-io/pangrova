@@ -1,5 +1,6 @@
 package org.pangrova.metadata.catalog.registry;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.metadata.api.exception.CatalogAccessDeniedException;
 import org.pangrova.metadata.api.resolution.CatalogPropertyMutation;
 import org.pangrova.connector.api.index.CommitListener;
@@ -507,7 +508,8 @@ public class CatalogRegistry implements CatalogReadAccess {
         var expected = new CatalogDeploymentIdentity(deployment.incarnation(), deployment.revision());
         return tableControl.borrowRetainedMetadataAuthority(table, expected, () -> {
             var descriptor = requireRetainedSourceDescriptor(deployment.catalog(), tenant);
-            if (!"paimon".equals(descriptor.provider()) || descriptor.state() != CatalogState.ACTIVE) {
+            if (!ConnectorFormat.PAIMON.connectorId().equals(descriptor.provider())
+                    || descriptor.state() != CatalogState.ACTIVE) {
                 throw new CatalogAccessDeniedException("Exact metadata-only Paimon catalog is unavailable");
             }
             return new CatalogDeploymentIdentity(descriptor.incarnationId(), descriptor.revision());

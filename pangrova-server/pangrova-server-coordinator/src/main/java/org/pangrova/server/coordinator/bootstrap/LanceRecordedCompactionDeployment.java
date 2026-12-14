@@ -56,7 +56,8 @@ public final class LanceRecordedCompactionDeployment {
             Objects.requireNonNull(profile);
             originalOptions = Map.copyOf(originalOptions);
             var id = declaration.deployment();
-            if (tenant == null || tenant.isBlank() || !"lance".equals(declaration.provider())
+            if (tenant == null || tenant.isBlank() || !ConnectorFormat.LANCE.connectorId()
+                    .equals(declaration.provider())
                     || !declaration.provider().equals(catalog.getConnectorProvider())
                     || !id.catalog().equals(catalog.getCatalogName())
                     || !id.incarnation().equals(catalog.getCatalogIncarnationId())

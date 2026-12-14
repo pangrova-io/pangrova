@@ -38,6 +38,19 @@ without depending on the plugin host. `PartitionDiscoveryCache` and
 proof of a wired capability. `IndexPredicateCodec` belongs to `indexing-codec` and
 is not currently used by a production transport.
 
+The connector API owns the canonical table formats and their provider IDs in
+`ConnectorFormat`. A retained Dataset split must match the exact format recorded
+at enrollment and the corresponding provider ID. For example, a source enrolled
+as `PAIMON` requires provider `paimon`, the original catalog digest and the exact
+source proof. Unknown or mixed-case format names fail validation. Lance splits
+also require the original catalog. Iceberg checks the catalog digest whenever a
+catalog is attached.
+
+A Native write descriptor uses a separate physical encoding. The connector
+PageSink accepts explicit `PARQUET` and `ORC` encodings. Lance writes use the
+allocated Native output and its external-file commit metadata. A read-only
+metadata encoding cannot open a PageSink.
+
 Published archives and Docker images install Iceberg, Paimon and Lance
 under `lib/<role>/plugins/<provider>`. Each Coordinator, Worker and Standalone
 launcher uses its own ordered host classpath. The provider JARs and private

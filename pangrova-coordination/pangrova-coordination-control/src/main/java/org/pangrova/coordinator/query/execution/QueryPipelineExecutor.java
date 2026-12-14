@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.security.api.authorization.TableReadPolicySource;
@@ -243,7 +244,7 @@ final class QueryPipelineExecutor {
             if (descriptor.state() != CatalogState.ACTIVE) {
                 throw new IllegalStateException("Exact selected catalog is not active: " + table.catalog());
             }
-            if (expected != null && (!"paimon".equals(descriptor.provider())
+            if (expected != null && (!ConnectorFormat.PAIMON.connectorId().equals(descriptor.provider())
                     || !expected.catalog().equals(table.catalog())
                     || !expected.incarnation().equals(descriptor.incarnationId())
                     || expected.revision() != descriptor.revision())) {
@@ -588,7 +589,7 @@ final class QueryPipelineExecutor {
     private boolean originalInitialOssTarget(QuerySession session, OriginalInputInsertAdmission admission) {
         if (catalogRegistry == null) return false;
         var deployment = catalogRegistry.requireVisibleDescriptor(admission.target().catalog(), session.tenantId());
-        return "lance".equals(deployment.provider())
+        return ConnectorFormat.LANCE.connectorId().equals(deployment.provider())
                 && deployment.properties().getOrDefault("warehouse", "").startsWith("oss://");
     }
 

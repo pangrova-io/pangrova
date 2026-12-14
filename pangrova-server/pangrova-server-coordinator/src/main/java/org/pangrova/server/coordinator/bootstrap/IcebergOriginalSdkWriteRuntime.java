@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceTableKey;
@@ -85,7 +86,7 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
 
     @Override
     public boolean qualifies(CatalogDescriptor catalog, String tenant) {
-        return tenant != null && !tenant.isBlank() && "iceberg".equals(catalog.provider())
+        return tenant != null && !tenant.isBlank() && ConnectorFormat.ICEBERG.connectorId().equals(catalog.provider())
                 && catalog.state() == CatalogState.ACTIVE && catalog.deploymentUse() == CatalogDeploymentUse.SERVING
                 && (catalog.allowedTenants().isEmpty() || catalog.allowedTenants().contains(tenant))
                 && deployment.qualification().test(CatalogExecutionBindingFactory.from(catalog), tenant);
@@ -501,7 +502,8 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
             throw new IllegalArgumentException("Expected typed original Iceberg output");
         }
         var table = handle.targetTable().orElseThrow();
-        var identity = handle.tableIdentity().filter(value -> "ICEBERG".equals(value.format())).orElseThrow();
+        var identity = handle.tableIdentity().filter(value ->
+                ConnectorFormat.ICEBERG.formatName().equals(value.format())).orElseThrow();
         var selected = reads.parent(descriptor.sourceDeclaration().deployment(),
                 new SourceTableKey(tenant, table), snapshot);
         var observed = selected.parent().identity();
@@ -551,8 +553,9 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
     }
 
     private ConnectorServiceLease<IcebergOriginalSdkWriteFormat> acquireFormat() {
-        var lease = plugins.acquireService("iceberg", IcebergOriginalSdkWriteFormat.class).orElseThrow(
-                () -> new IllegalStateException("No installed private original Iceberg SDK service"));
+        var lease = plugins.acquireService(ConnectorFormat.ICEBERG.connectorId(),
+                IcebergOriginalSdkWriteFormat.class).orElseThrow(
+                    () -> new IllegalStateException("No installed private original Iceberg SDK service"));
         try {
             if (lease.call(format -> format.getClass().getClassLoader()) == getClass().getClassLoader()) {
                 throw new IllegalStateException("Original Iceberg requires its independent private plugin");

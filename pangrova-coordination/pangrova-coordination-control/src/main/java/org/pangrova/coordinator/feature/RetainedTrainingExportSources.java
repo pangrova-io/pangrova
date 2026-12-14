@@ -18,6 +18,7 @@
  */
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetPhysicalLocator;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -125,7 +126,8 @@ final class RetainedTrainingExportSources {
                 throw invalid("Retained export requires its principal, tenant and exact serving deployment");
             }
             DatasetSelectedSourceEvidence.requireSelection(hold, scans.get(id), relation.requireSourceSchema(id));
-            if ("PAIMON".equals(hold.source().format()) != member.authoritative().isPresent()) {
+            if (ConnectorFormat.PAIMON.formatName().equals(hold.source().format())
+                    != member.authoritative().isPresent()) {
                 throw invalid("Exact Paimon export requires its authoritative retained publication reader");
             }
             if (member.authoritative().isPresent()) {

@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.client.dataset.DatasetPhysicalRead;
 import org.pangrova.coordinator.enums.DatasetCreationMode;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
@@ -1468,7 +1469,8 @@ public final class TrainingDatasetStatementService {
             throw invalid("Dataset snapshot publication is not readable");
         }
         var source = version.definition().source();
-        boolean heldOss = privatePhysical && members.size() == 1 && "LANCE".equals(source.format())
+        boolean heldOss = privatePhysical && members.size() == 1
+                && ConnectorFormat.LANCE.formatName().equals(source.format())
                 && source.location().startsWith("oss://");
         Consumer<DatasetSourceHold> validateOwner;
         if (heldOss) {

@@ -1,5 +1,6 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
@@ -33,15 +34,17 @@ final class PaimonIssuedTaskRuntime implements AutoCloseable {
 
     static PaimonIssuedTaskRuntime discover(ConnectorPluginInventory plugins, PaimonTaskReadAccess authority,
             Path drafts, long spoolLimit) {
-        var format = plugins.acquireBundledService("paimon", PaimonCatalogFormat.class).orElseThrow(
-                () -> new IllegalStateException("Expected one bundled authoritative Paimon format service"));
+        var format = plugins.acquireBundledService(ConnectorFormat.PAIMON.connectorId(),
+                PaimonCatalogFormat.class).orElseThrow(
+                    () -> new IllegalStateException("Expected one bundled authoritative Paimon format service"));
         return open(format, authority, drafts, spoolLimit);
     }
 
     static PaimonIssuedTaskRuntime qualifyScoped(ConnectorPluginInventory plugins, ClassLoader host,
             PaimonTaskReadAccess authority, Path drafts, long spoolLimit) {
-        var format = plugins.acquireService("paimon", PaimonCatalogFormat.class).orElseThrow(
-                () -> new IllegalStateException("Expected one installed authoritative Paimon format service"));
+        var format = plugins.acquireService(ConnectorFormat.PAIMON.connectorId(),
+                PaimonCatalogFormat.class).orElseThrow(
+                    () -> new IllegalStateException("Expected one installed authoritative Paimon format service"));
         try {
             if (format.call(service -> service.getClass().getClassLoader()) == host) {
                 throw new IllegalStateException("Scoped qualification requires the installed private Paimon service");

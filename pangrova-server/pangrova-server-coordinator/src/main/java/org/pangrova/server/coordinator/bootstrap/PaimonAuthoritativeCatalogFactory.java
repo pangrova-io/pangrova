@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -198,7 +199,8 @@ public final class PaimonAuthoritativeCatalogFactory {
             throw new IllegalArgumentException("Expected a canonical Training Dataset snapshot owner");
         }
         var source = hold.source();
-        if (!"PAIMON".equals(source.format()) || !UUID.fromString(source.uuid()).toString().equals(source.uuid())) {
+        if (!ConnectorFormat.PAIMON.formatName().equals(source.format())
+                || !UUID.fromString(source.uuid()).toString().equals(source.uuid())) {
             throw new IllegalStateException("Expected an exact retained Paimon source for revocation");
         }
         long snapshot = Long.parseLong(source.snapshot());
@@ -211,7 +213,7 @@ public final class PaimonAuthoritativeCatalogFactory {
         var historical = catalogs.findCatalogDescriptorRevision(
                 original.catalog(), original.incarnation(), original.revision())
                 .orElseThrow(() -> new IllegalStateException("Original Paimon catalog declaration is unavailable"));
-        if (!tenant.equals(root.tenant()) || !"paimon".equals(historical.provider())
+        if (!tenant.equals(root.tenant()) || !ConnectorFormat.PAIMON.connectorId().equals(historical.provider())
                 || historical.state() != CatalogState.ACTIVE
                 || (!historical.allowedTenants().isEmpty() && !historical.allowedTenants().contains(tenant))
                 || !source.id().equals(original.catalog() + "." + root.schema() + "." + root.table())
@@ -301,7 +303,7 @@ public final class PaimonAuthoritativeCatalogFactory {
             org.pangrova.table.api.ownership.TableControlRecord table,
             org.pangrova.table.api.maintenance.TableMaintenanceRun run,
             CoordinatorCompactionDeployment.PreparedRecoveryPolicy qualification, boolean metadataPreparation) {
-        if (!"PAIMON".equals(table.format()) || table.catalogIncarnationId() == null
+        if (!ConnectorFormat.PAIMON.formatName().equals(table.format()) || table.catalogIncarnationId() == null
                 || table.catalogRevision() == null || !table.tableId().equals(run.tableId())) {
             return Optional.empty();
         }
@@ -369,7 +371,8 @@ public final class PaimonAuthoritativeCatalogFactory {
     }
 
     private static boolean matchesDeployment(CatalogDescriptor descriptor, SourceCatalogDeployment deployment) {
-        return descriptor.name().equals(deployment.catalog()) && "paimon".equals(descriptor.provider())
+        return descriptor.name().equals(deployment.catalog())
+                && ConnectorFormat.PAIMON.connectorId().equals(descriptor.provider())
                 && descriptor.state() == CatalogState.ACTIVE
                 && descriptor.incarnationId().equals(deployment.incarnation())
                 && descriptor.revision() == deployment.revision();
@@ -500,7 +503,8 @@ public final class PaimonAuthoritativeCatalogFactory {
 
                 @Override public void register(java.sql.Connection connection, PaimonRetainedPublication.Root root,
                         UserIdentity actor) throws java.sql.SQLException {
-                    var identity = new TableIdentity("PAIMON", root.tableUuid().toString(), root.scope().tableRoot(),
+                    var identity = new TableIdentity(ConnectorFormat.PAIMON.formatName(),
+                            root.tableUuid().toString(), root.scope().tableRoot(),
                             root.schemaFingerprint());
                     var record = TableRegistrations.freshCreatedRecord(deployment.catalog(), root.schema(),
                             root.table(), actor.principal(), identity, java.time.Instant.now(),

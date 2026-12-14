@@ -1,5 +1,6 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
@@ -10,7 +11,7 @@ import java.nio.file.Path;
 /** The original registered Worker channel, projected into the separately installed Paimon format role. */
 @Internal
 public final class PaimonWorkerCompactionStageRole implements WorkerCompactionStageRole {
-    @Override public String name() { return "paimon"; }
+    @Override public String name() { return ConnectorFormat.PAIMON.connectorId(); }
 
     @Override
     public CompactionWorkerResources resources(WorkerCatalogRuntime catalogs, CompactionStageChannel channel,

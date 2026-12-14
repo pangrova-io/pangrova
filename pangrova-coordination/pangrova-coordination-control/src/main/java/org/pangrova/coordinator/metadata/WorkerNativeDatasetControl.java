@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.write.LanceWriteOperationCodec;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
@@ -1147,7 +1148,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 || !scope.table().table().equals(key.table().table())
                 || !session.getCatalog().filter(scope.table().catalog()::equals).isPresent()
                 || !session.getSchema().filter(scope.table().schema()::equals).isPresent()
-                || !snapshot.datasetUri().startsWith("oss://") || !"LANCE".equals(identity.format())
+                || !snapshot.datasetUri().startsWith("oss://")
+                || !ConnectorFormat.LANCE.formatName().equals(identity.format())
                 || !identity.hasFormatUuid() || !identity.location().equals(snapshot.datasetUri())
                 || !identity.formatTableUuid().equals(snapshot.tableId())
                 || !org.pangrova.common.crypto.Sha256Digests.equalSha256(identity.schemaFingerprint(),

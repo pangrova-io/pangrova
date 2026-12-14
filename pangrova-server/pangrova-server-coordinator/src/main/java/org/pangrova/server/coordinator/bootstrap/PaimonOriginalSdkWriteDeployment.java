@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
@@ -25,7 +26,8 @@ public record PaimonOriginalSdkWriteDeployment(BiPredicate<CatalogExecutionBindi
     }
     /** Borrow the exact installed artifact for this pre-existing trusted role. */
     public ConnectorServiceLease<PaimonCatalogFormat> acquireFormat(ConnectorServiceAccess services) {
-        return Objects.requireNonNull(services).acquireService("paimon", PaimonCatalogFormat.class)
+        return Objects.requireNonNull(services).acquireService(ConnectorFormat.PAIMON.connectorId(),
+                PaimonCatalogFormat.class)
                 .orElseThrow(() -> new IllegalStateException(
                         "Original SDK writes require the installed Paimon format"));
     }

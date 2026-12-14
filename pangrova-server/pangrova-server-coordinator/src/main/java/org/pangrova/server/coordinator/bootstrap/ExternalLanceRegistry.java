@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Objects;
@@ -134,7 +135,7 @@ final class ExternalLanceRegistry implements ExternalSourceRegistrationService {
 
     private SourceTableKey key(ConnectorSession session, SchemaTableName table) {
         requireCurrent.run();
-        if (!"lance".equals(catalog.provider())) {
+        if (!ConnectorFormat.LANCE.connectorId().equals(catalog.provider())) {
             throw new SecurityException("External Lance registration requires its original format");
         }
         return ExternalRegistrationQuery.sessionKey(catalog, session, table);

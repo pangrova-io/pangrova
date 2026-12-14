@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
@@ -16,7 +17,8 @@ public record PaimonMowCompactionQualification(CatalogExecutionBinding catalog, 
     public PaimonMowCompactionQualification {
         Objects.requireNonNull(catalog);
         workers = Set.copyOf(workers);
-        if (!"paimon".equals(catalog.getConnectorProvider()) || catalog.getCatalogName().isBlank()
+        if (!ConnectorFormat.PAIMON.connectorId().equals(catalog.getConnectorProvider())
+                || catalog.getCatalogName().isBlank()
                 || catalog.getCatalogRevision() <= 0 || catalog.getCatalogIncarnationId().isBlank()
                 || catalog.getConfigurationFingerprint().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || catalog.getConfigurationFingerprint().getDigest().size() != 32

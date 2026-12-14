@@ -13,6 +13,7 @@
  */
 package org.pangrova.planner.analysis;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.planner.exchange.DistributedAggregateSignature;
 import org.pangrova.planner.exchange.DecimalAggregateExchange;
 import org.pangrova.planner.exchange.StageAggregate;
@@ -922,9 +923,10 @@ final class PlanFragmenter {
             return selectedRead(scan)
                     .filter(read -> read.snapshotId().isPresent() && read.handle().incrementalRange().isEmpty())
                     .flatMap(read -> read.schemaIdentity()
-                            .filter(schema -> switch (schema.tableIdentity().format()) {
-                                case "ICEBERG", "PAIMON" -> true;
-                                default -> false;
+                            .filter(schema -> {
+                                String format = schema.tableIdentity().format();
+                                return ConnectorFormat.ICEBERG.formatName().equals(format)
+                                        || ConnectorFormat.PAIMON.formatName().equals(format);
                             })
                             .stream().flatMap(schema -> schema.fields().stream())
                             .filter(field -> field.name().equals(name))

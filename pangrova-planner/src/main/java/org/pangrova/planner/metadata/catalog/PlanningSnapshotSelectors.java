@@ -1,6 +1,7 @@
 package org.pangrova.planner.metadata.catalog;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
@@ -81,7 +82,8 @@ public final class PlanningSnapshotSelectors {
             var identity = requireExactTableIdentity(selection);
             var deployment = metadata.get(table);
             if (deployment != null && (!table.catalog().equals(deployment.catalog())
-                    || !"PAIMON".equals(identity.format()) || selection.schemaIdentity().isEmpty())) {
+                    || !ConnectorFormat.PAIMON.formatName().equals(identity.format())
+                    || selection.schemaIdentity().isEmpty())) {
                 throw new IllegalArgumentException("Metadata-only source lacks its exact physical deployment proof");
             }
         });

@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
@@ -71,7 +72,8 @@ final class TrainingDatasetSourceRetention {
         var name = selector.name();
         var source = hold.source();
         if (!name.equals(name(source)) || !selector.snapshot().equals(source.snapshot())
-                || !"LANCE".equals(source.format()) || !source.location().startsWith("oss://")) {
+                || !ConnectorFormat.LANCE.formatName().equals(source.format())
+                || !source.location().startsWith("oss://")) {
             throw new IllegalStateException("Held selection differs from the original OSS Dataset source");
         }
         var budget = SplitPlanningBudget.standard();
@@ -216,7 +218,7 @@ final class TrainingDatasetSourceRetention {
         var name = selector.name();
         var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
         var deployment = qualification ? qualificationDeployment(name, connector) : deployment(name, connector, null);
-        boolean paimon = "paimon".equals(deployment.descriptor().provider());
+        boolean paimon = ConnectorFormat.PAIMON.connectorId().equals(deployment.descriptor().provider());
         if (paimon && !qualification) requireServingPaimon(deployment);
         Optional<ObservedMetadata> observed = paimon
                 ? Optional.of(observePaimon(selector, connector, deployment)) : Optional.empty();
@@ -297,7 +299,7 @@ final class TrainingDatasetSourceRetention {
     static void requireServingPaimon(RetainedCatalogDeployment deployment) {
         var descriptor = deployment.descriptor();
         var properties = descriptor.properties();
-        if (!"paimon".equals(descriptor.provider())
+        if (!ConnectorFormat.PAIMON.connectorId().equals(descriptor.provider())
                 || descriptor.deploymentUse()
                         != org.pangrova.metadata.api.enums.CatalogDeploymentUse.SERVING
                 || !"pangrova".equals(properties.get("metastore"))
@@ -354,7 +356,7 @@ final class TrainingDatasetSourceRetention {
     RetainedCatalogDeployment qualificationDeployment(QualifiedTableName name, ConnectorSession session) {
         String tenant = session.getProperties().get("tenant_id");
         var descriptor = catalogs.requireRetainedSourceDescriptor(name.catalog(), tenant);
-        return "paimon".equals(descriptor.provider())
+        return ConnectorFormat.PAIMON.connectorId().equals(descriptor.provider())
                 ? RetainedCatalogDeployment.openPaimonMetadata(catalogs, name.catalog(), tenant)
                 : deployment(name, session, null);
     }
@@ -405,7 +407,7 @@ final class TrainingDatasetSourceRetention {
                 || !name.table().equals(root.table()) || !snapshot.equals(Long.toString(publication.snapshot()))) {
             throw new IllegalStateException("Dataset Paimon source differs from its exact observation");
         }
-        return new Source(name.toString(), snapshot, "PAIMON", root.tableUuid().toString(),
+        return new Source(name.toString(), snapshot, ConnectorFormat.PAIMON.formatName(), root.tableUuid().toString(),
                 root.scope().tableRoot(), root.schemaFingerprint());
     }
 
@@ -482,7 +484,7 @@ final class TrainingDatasetSourceRetention {
         // format name is only a cohort/identity fence and cannot select an ordinary pin.
         var observed = context.paimon();
         if (observed.isEmpty()) {
-            if ("PAIMON".equals(hold.source().format())) {
+            if (ConnectorFormat.PAIMON.formatName().equals(hold.source().format())) {
                 throw new IllegalStateException("Authoritative Paimon Dataset observation is unavailable");
             }
             pin(hold.source(), hold.owner(), context.connector(), hold.catalogSha256());
@@ -513,7 +515,8 @@ final class TrainingDatasetSourceRetention {
 
     /** Select the existing retained-publication authority for this enrolled owner. */
     boolean usesAuthoritativePublication(DatasetSourceHold hold) {
-        return "PAIMON".equals(Objects.requireNonNull(hold, "enrolled Dataset source").source().format());
+        return ConnectorFormat.PAIMON.formatName().equals(Objects.requireNonNull(hold,
+                "enrolled Dataset source").source().format());
     }
 
     void validate(Version version, SourceHoldStatus member) {
@@ -636,7 +639,7 @@ final class TrainingDatasetSourceRetention {
 
     boolean release(Version version, SourceReleaseClaim claim) {
         var hold = claim.hold();
-        if ("PAIMON".equals(hold.source().format())) {
+        if (ConnectorFormat.PAIMON.formatName().equals(hold.source().format())) {
             requirePaimonAuthority().revoke(version.definition().key().id().tenantId(), hold);
             return true;
         }

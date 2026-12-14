@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.statement;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import org.pangrova.common.api.annotation.Internal;
@@ -51,7 +52,8 @@ public final class LanceWorkerStageOperations implements AutoCloseable {
             var task = issued.reopen(peer, call.ref());
             var original = CompactionStageRequest.admitted(task);
             var plan = original.attempt().plan();
-            if (!"LANCE".equals(plan.table().format()) || !plan.table().location().startsWith("s3://")) {
+            if (!ConnectorFormat.LANCE.formatName().equals(plan.table().format())
+                    || !plan.table().location().startsWith("s3://")) {
                 throw new IllegalArgumentException("Original task does not belong to the installed Lance S3 stage");
             }
             var key = new Key(peer, call.ref());

@@ -2,6 +2,8 @@ package org.pangrova.connector.api.enums;
 
 import java.util.Locale;
 import java.util.Map;
+import java.util.Arrays;
+import java.util.stream.Collectors;
 
 /**
  * Canonical table-format identity for every connector admitted by the engine.
@@ -13,10 +15,10 @@ public enum ConnectorFormat {
     PAIMON("paimon"),
     LANCE("lance");
 
-    private static final Map<String, ConnectorFormat> BY_FORMAT = Map.of(
-            "ICEBERG", ICEBERG, "PAIMON", PAIMON, "LANCE", LANCE);
-    private static final Map<String, ConnectorFormat> BY_CONNECTOR = Map.of(
-            "iceberg", ICEBERG, "paimon", PAIMON, "lance", LANCE);
+    private static final Map<String, ConnectorFormat> BY_FORMAT = Arrays.stream(values())
+            .collect(Collectors.toUnmodifiableMap(ConnectorFormat::formatName, format -> format));
+    private static final Map<String, ConnectorFormat> BY_CONNECTOR = Arrays.stream(values())
+            .collect(Collectors.toUnmodifiableMap(ConnectorFormat::connectorId, format -> format));
 
     private final String connectorId;
 
@@ -40,7 +42,7 @@ public enum ConnectorFormat {
      * @throws IllegalArgumentException if the format is not admitted
      */
     public static ConnectorFormat fromFormatName(String format) {
-        var resolved = BY_FORMAT.get(format);
+        var resolved = format == null ? null : BY_FORMAT.get(format);
         if (resolved == null) {
             throw new IllegalArgumentException("Unsupported connector format: " + format);
         }
@@ -55,7 +57,7 @@ public enum ConnectorFormat {
      * @throws IllegalArgumentException if the connector is not admitted
      */
     public static ConnectorFormat fromConnectorId(String connectorId) {
-        var resolved = BY_CONNECTOR.get(connectorId);
+        var resolved = connectorId == null ? null : BY_CONNECTOR.get(connectorId);
         if (resolved == null) {
             throw new IllegalArgumentException("Unsupported connector identifier: " + connectorId);
         }
@@ -63,11 +65,11 @@ public enum ConnectorFormat {
     }
 
     public static boolean isSupportedFormat(String format) {
-        return BY_FORMAT.containsKey(format);
+        return format != null && BY_FORMAT.containsKey(format);
     }
 
     public static boolean isSupportedConnector(String connectorId) {
-        return BY_CONNECTOR.containsKey(connectorId);
+        return connectorId != null && BY_CONNECTOR.containsKey(connectorId);
     }
 
     /**

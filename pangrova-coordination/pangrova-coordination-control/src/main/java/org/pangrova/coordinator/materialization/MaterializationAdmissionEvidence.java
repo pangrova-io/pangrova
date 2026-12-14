@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.materialization.AffectedKeyMembership;
@@ -358,7 +359,7 @@ final class MaterializationAdmissionEvidence {
     }
 
     static MaterializationPlanAdmission.PhysicalIdentity physical(String catalog, TableIdentity identity) {
-        if (!"ICEBERG".equals(identity.format())) {
+        if (!ConnectorFormat.ICEBERG.formatName().equals(identity.format())) {
             throw new IllegalArgumentException("Unsupported output format identity");
         }
         return new MaterializationPlanAdmission.PhysicalIdentity(catalog, UUID.fromString(identity.formatTableUuid()),

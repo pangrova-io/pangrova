@@ -1,5 +1,6 @@
 package org.pangrova.metadata.api.catalog;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogType;
@@ -75,7 +76,7 @@ public record CatalogDescriptor(
             throw new IllegalArgumentException("Storage contract does not belong to the connector declaration");
         }
         if (deploymentUse == CatalogDeploymentUse.PRIVATE_RETAINED_METADATA
-                && (type != CatalogType.CONNECTOR || !"paimon".equals(provider))) {
+                && (type != CatalogType.CONNECTOR || !ConnectorFormat.PAIMON.connectorId().equals(provider))) {
             throw new IllegalArgumentException("Private retained metadata requires an authoritative Paimon descriptor");
         }
         properties = properties == null ? Map.of() : Map.copyOf(properties);

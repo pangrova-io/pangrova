@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import java.util.Locale;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.common.api.annotation.Internal;
@@ -36,7 +37,8 @@ public final class DatasetSelectedSourceEvidence {
                 || selected.snapshotId().isEmpty()
                 || !Long.toString(selected.snapshotId().orElseThrow()).equals(source.snapshot())
                 || !expected.equals(physical)
-                || ("PAIMON".equals(source.format()) && selected.schemaIdentity().isEmpty())) {
+                || (ConnectorFormat.fromFormatName(source.format()) == ConnectorFormat.PAIMON
+                        && selected.schemaIdentity().isEmpty())) {
             throw new IllegalStateException("Dataset compiled selected member differs from its retained source");
         }
         ProtectedSourceSchemaVerifier.verifySelectedMember(
@@ -85,17 +87,21 @@ public final class DatasetSelectedSourceEvidence {
      */
     public static void requireSplit(DatasetSourceHold hold, DataSplit split) {
         var source = hold.source();
-        boolean catalogRequired = "LANCE".equals(source.format()) || "PAIMON".equals(source.format());
+        var format = ConnectorFormat.fromFormatName(source.format());
+        boolean catalogRequired = switch (format) {
+            case LANCE, PAIMON -> true;
+            case ICEBERG -> false;
+        };
         if (!source.id().equals(split.getSourceId()) || split.getSplitId().isBlank()
                 || !split.getUnknownFields().asMap().isEmpty()
                 || !source.snapshot().equals(split.getSourceSnapshot())
-                || !source.format().toLowerCase(Locale.ROOT).equals(split.getConnectorId())
+                || !format.connectorId().equals(split.getConnectorId())
                 || (catalogRequired && !split.hasCatalog())
                 || (split.hasCatalog() && !Sha256Digests.matchesSha256(
                         split.getCatalog().toByteArray(), hold.catalogSha256()))) {
             throw new IllegalStateException("Dataset candidate split differs from exact retained member");
         }
-        if ("PAIMON".equals(source.format())) {
+        if (format == ConnectorFormat.PAIMON) {
             ExactSourceReadContract.require(split);
         }
     }

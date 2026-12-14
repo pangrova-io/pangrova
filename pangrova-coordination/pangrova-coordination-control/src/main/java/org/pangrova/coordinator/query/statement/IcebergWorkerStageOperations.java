@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.statement;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import org.pangrova.common.api.annotation.Internal;
@@ -54,7 +55,7 @@ public final class IcebergWorkerStageOperations implements AutoCloseable {
             if (closed) throw new IllegalStateException("Iceberg stage control is closed");
             var task = issued.reopen(worker, call.ref());
             var original = CompactionStageRequest.admitted(task);
-            if (!"ICEBERG".equals(original.attempt().plan().table().format())) {
+            if (!ConnectorFormat.ICEBERG.formatName().equals(original.attempt().plan().table().format())) {
                 throw new IllegalArgumentException("Original task does not belong to the Iceberg stage role");
             }
             var access = stages.apply(original.deployment(), original.key().tenant());

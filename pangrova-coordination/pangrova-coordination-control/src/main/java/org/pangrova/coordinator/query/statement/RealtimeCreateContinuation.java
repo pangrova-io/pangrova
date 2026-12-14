@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.statement;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import java.util.HexFormat;
 import java.util.Set;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -74,7 +75,8 @@ final class RealtimeCreateContinuation {
         // Lookup obtains the format handle; only the immutable returned CREATE identity can authorize the callback.
         var table = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
         var live = metadata.getTableIdentity(session, table).orElseThrow();
-        if (!"LANCE".equals(live.format()) || !original.tableId().equals(live.formatTableUuid())
+        if (!ConnectorFormat.LANCE.formatName().equals(live.format())
+                || !original.tableId().equals(live.formatTableUuid())
                 || !original.datasetUri().equals(live.location())
                 || !Sha256Digests.equalSha256(HexFormat.of().formatHex(original.schemaSha256()),
                         live.schemaFingerprint())
