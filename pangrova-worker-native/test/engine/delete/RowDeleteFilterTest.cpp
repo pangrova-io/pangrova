@@ -7,11 +7,14 @@
 
 #include <gtest/gtest.h>
 
+#include <initializer_list>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
 #include "TestMemoryHelper.h"
+
+#include "engine/delete/EqualityDeleteKey.h"
 #include "engine/delete/RowDeleteFilter.h"
 
 #include "velox/type/Type.h"
@@ -185,10 +188,42 @@ TEST_F(RowDeleteFilterTest, PositionDeletePreservesPriorInvalid) {
 // EqualityDeleteFilter
 // =====================================================================
 
+namespace {
+
+std::string framedKey(std::initializer_list<std::string_view> fields) {
+  std::string key;
+  for (auto field : fields) {
+    pangrova::delete_filter::appendEqualityKey(key, field);
+  }
+  return key;
+}
+
+} // namespace
+
+TEST(EqualityDeleteKeyTest, FieldBoundariesDoNotAliasEmbeddedZeroBytes) {
+  EXPECT_NE(framedKey({std::string_view("left\0", 5), "right"}),
+            framedKey({"left", std::string_view("\0right", 6)}));
+  std::string null;
+  pangrova::delete_filter::appendNullEqualityKey(null);
+  EXPECT_NE(null, framedKey({""}));
+  EXPECT_NE(null, framedKey({"__NULL__"}));
+}
+
+TEST_F(RowDeleteFilterTest, EqualityDeleteNullDoesNotMatchLiteralNullToken) {
+  auto batch = makeIdNameBatch({1, 2}, {"__NULL__", "anything"});
+  batch->childAt(1)->setNull(1, true);
+  std::string nullKey;
+  pangrova::delete_filter::appendNullEqualityKey(nullKey);
+  EqualityDeleteFilter filter({"name"}, {nullKey});
+  SelectivityVector rows(2, true);
+  filter.apply(*batch, rows, 0);
+  EXPECT_TRUE(rows.isValid(0));
+  EXPECT_FALSE(rows.isValid(1));
+}
+
 TEST_F(RowDeleteFilterTest, EqualityDeleteSingleColumn) {
   // Delete rows where name = "Alice" or name = "Charlie".
-  // Key format: just the column value (single column, no separator).
-  std::unordered_set<std::string> deletedKeys = {"Alice", "Charlie"};
+  std::unordered_set<std::string> deletedKeys = {framedKey({"Alice"}), framedKey({"Charlie"})};
   EqualityDeleteFilter filter({"name"}, std::move(deletedKeys));
 
   auto batch = makeIdNameBatch(
@@ -207,10 +242,9 @@ TEST_F(RowDeleteFilterTest, EqualityDeleteSingleColumn) {
 
 TEST_F(RowDeleteFilterTest, EqualityDeleteCompositeKey) {
   // Delete rows where (id, name) = (1, "Alice") or (3, "Charlie").
-  // Composite key uses null separator: "1\0Alice", "3\0Charlie".
   std::unordered_set<std::string> deletedKeys;
-  deletedKeys.insert(std::string("1") + '\0' + "Alice");
-  deletedKeys.insert(std::string("3") + '\0' + "Charlie");
+  deletedKeys.insert(framedKey({"1", "Alice"}));
+  deletedKeys.insert(framedKey({"3", "Charlie"}));
   EqualityDeleteFilter filter({"id", "name"}, std::move(deletedKeys));
 
   auto batch = makeIdNameBatch(
@@ -266,7 +300,7 @@ TEST_F(RowDeleteFilterTest, EqualityDeleteMissingColumn) {
 TEST_F(RowDeleteFilterTest, EqualityDeleteAcceptsConstantEncodedColumns) {
   auto batch = makeIdNameBatch({1, 2}, {"Alice", "Bob"});
   batch->childAt(0) = BaseVector::wrapInConstant(2, 0, batch->childAt(0));
-  EqualityDeleteFilter filter({"id"}, {"1"});
+  EqualityDeleteFilter filter({"id"}, {framedKey({"1"})});
   SelectivityVector rows(2, true);
   filter.apply(*batch, rows, 0);
   EXPECT_FALSE(rows.isValid(0));
@@ -274,7 +308,7 @@ TEST_F(RowDeleteFilterTest, EqualityDeleteAcceptsConstantEncodedColumns) {
 }
 
 TEST_F(RowDeleteFilterTest, EqualityDeleteAllRowsMatch) {
-  std::unordered_set<std::string> deletedKeys = {"Alice", "Bob"};
+  std::unordered_set<std::string> deletedKeys = {framedKey({"Alice"}), framedKey({"Bob"})};
   EqualityDeleteFilter filter({"name"}, std::move(deletedKeys));
 
   auto batch = makeIdNameBatch({1, 2}, {"Alice", "Bob"});

@@ -12,6 +12,10 @@
 #include "engine/observability/PangrovaLog.h"
 #include "engine/split/PathUtils.h"
 
+#if PANGROVA_HAS_VELOX_DELETE_READER
+#include "engine/delete/EqualityDeleteVectorKey.h"
+#endif
+
 namespace pangrova::delete_filter {
 
 // ============================================================
@@ -184,7 +188,7 @@ std::unordered_set<std::string> DeleteFileReader::readEqualityKeys(
   // Parquet file stores non-string columns (INT, BIGINT, etc.).
   //
   // Build output type from equality columns — use the reader's schema
-  // to resolve actual types. Fall back to VARCHAR if column not found.
+  // to resolve actual types. A missing field is not a deleted NULL.
   std::vector<std::string> names(equalityColumns);
   std::vector<facebook::velox::TypePtr> types;
   types.reserve(equalityColumns.size());
@@ -207,8 +211,7 @@ std::unordered_set<std::string> DeleteFileReader::readEqualityKeys(
     if (it != schemaTypes.end()) {
       types.push_back(it->second);
     } else {
-      // Fallback to VARCHAR if column not found in schema.
-      types.push_back(facebook::velox::VARCHAR());
+      throw std::runtime_error("Missing equality delete file column: " + colName);
     }
   }
   auto outputType = facebook::velox::ROW(std::move(names), std::move(types));
@@ -230,7 +233,7 @@ std::unordered_set<std::string> DeleteFileReader::readEqualityKeys(
 
   auto rowReader = reader->createRowReader(rowOpts);
 
-  // Read batches and serialize each row as "col1|col2|..." key.
+  // Read batches and frame each row using the same codec as the scan filter.
   std::unordered_set<std::string> keys;
   constexpr uint64_t kBatchSize = 4096;
 
@@ -254,73 +257,8 @@ std::unordered_set<std::string> DeleteFileReader::readEqualityKeys(
     for (facebook::velox::vector_size_t row = 0;
          row < rowVector->size(); ++row) {
       std::string key;
-      // P0-TC-1: Use null byte separator consistent with EqualityDeleteFilter::apply().
       for (size_t col = 0; col < equalityColumns.size(); ++col) {
-        if (col > 0) key += '\0';
-        auto child = rowVector->childAt(col);
-        if (child->isNullAt(row)) {
-          key += "__NULL__";
-        } else {
-          // P1-TC-14: Serialize value based on actual column type.
-          auto kind = child->typeKind();
-          switch (kind) {
-            case facebook::velox::TypeKind::VARCHAR:
-            case facebook::velox::TypeKind::VARBINARY: {
-              auto* strVector =
-                  child->asFlatVector<facebook::velox::StringView>();
-              if (strVector) {
-                auto sv = strVector->valueAt(row);
-                key.append(sv.data(), sv.size());
-              }
-              break;
-            }
-            case facebook::velox::TypeKind::BIGINT: {
-              auto val = child->asFlatVector<int64_t>()->valueAt(row);
-              key += std::to_string(val);
-              break;
-            }
-            case facebook::velox::TypeKind::INTEGER: {
-              auto val = child->asFlatVector<int32_t>()->valueAt(row);
-              key += std::to_string(val);
-              break;
-            }
-            case facebook::velox::TypeKind::SMALLINT: {
-              auto val = child->asFlatVector<int16_t>()->valueAt(row);
-              key += std::to_string(val);
-              break;
-            }
-            case facebook::velox::TypeKind::TINYINT: {
-              auto val = child->asFlatVector<int8_t>()->valueAt(row);
-              key += std::to_string(val);
-              break;
-            }
-            case facebook::velox::TypeKind::BOOLEAN: {
-              auto val = child->asFlatVector<bool>()->valueAt(row);
-              key += val ? "true" : "false";
-              break;
-            }
-            case facebook::velox::TypeKind::DOUBLE: {
-              auto val = child->asFlatVector<double>()->valueAt(row);
-              key += std::to_string(val);
-              break;
-            }
-            case facebook::velox::TypeKind::REAL: {
-              auto val = child->asFlatVector<float>()->valueAt(row);
-              key += std::to_string(val);
-              break;
-            }
-            default: {
-              // Fallback: try as StringView (works if Velox cast to VARCHAR).
-              auto* strVector =
-                  child->asFlatVector<facebook::velox::StringView>();
-              if (strVector) {
-                auto sv = strVector->valueAt(row);
-                key.append(sv.data(), sv.size());
-              }
-              break;
-            }
-          }
-        }
+        appendEqualityVectorKey(key, *rowVector->childAt(col), row);
       }
       keys.insert(std::move(key));
     }

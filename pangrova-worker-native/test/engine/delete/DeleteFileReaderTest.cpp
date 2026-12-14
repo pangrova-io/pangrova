@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "engine/delete/EqualityDeleteKey.h"
 #include "engine/delete/io/DeleteFileReader.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/velox/connector/MetadataReadContext.h"
@@ -273,8 +274,10 @@ TEST(DeleteFileReaderTest, EncodedSdkEqualityDeleteDoesNotRequireFlatVectors) {
   pangrova::test::testMemoryManager();
   const auto file = std::filesystem::path(__FILE__).parent_path()
       / "fixtures/iceberg-equality-id-41.parquet";
+  std::string expected;
+  appendEqualityKey(expected, "41");
   EXPECT_EQ(DeleteFileReader::readEqualityKeys(file.string(), {"id"}),
-            std::unordered_set<std::string>({"41"}));
+            std::unordered_set<std::string>({expected}));
 }
 
 // --- Equality Delete edge cases ---
