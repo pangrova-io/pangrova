@@ -157,6 +157,8 @@ public final class PangrovaCoordinatorMain {
                 release.exactStage().stream().map(TrustedExactStageRelease::verified)));
         var paimonOss = datasets.paimonOssPolicy(java.util.stream.Stream.concat(originalProofs.stream(),
                 release.exactStage().stream().map(TrustedExactStageRelease::verified)));
+        var paimonHistory = datasets.paimonSnapshotHistoryPolicy(java.util.stream.Stream.concat(
+                originalProofs.stream(), release.exactStage().stream().map(TrustedExactStageRelease::verified)));
         var retainedBlob = datasets.retainedBlobPolicy(java.util.stream.Stream.concat(originalProofs.stream(),
                 release.exactStage().stream().map(TrustedExactStageRelease::verified)));
         var roles = new CoordinatorQueryReleasePolicies(
@@ -166,7 +168,7 @@ public final class PangrovaCoordinatorMain {
                 release.externalRegistration().resolveRoles(release),
                 externalMetadataRoles(release, originalProofs), release.exactStage(), selectedOss, paimonOss,
                 retainedBlob, datasets.scalarPublication(), datasets.scalarRead(), datasets.searchPublication(),
-                datasets.searchRead());
+                datasets.searchRead(), paimonHistory);
         var deployment = CoordinatorCompactionDeployments.prepareLaunch(configuration, config);
         return new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),

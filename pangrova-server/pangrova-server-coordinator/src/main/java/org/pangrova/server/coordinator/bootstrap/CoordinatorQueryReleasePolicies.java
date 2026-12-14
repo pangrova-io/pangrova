@@ -6,6 +6,7 @@ import org.pangrova.coordinator.feature.TrainingDatasetReadService.HistoryReadRo
 import org.pangrova.protocol.catalog.LanceGeneratedSourceQualification;
 import org.pangrova.protocol.catalog.LanceOssSelectedReadQualification;
 import org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification;
+import org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification;
 
 import java.util.List;
 import java.util.Objects;
@@ -24,7 +25,8 @@ record CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy>
         Optional<org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ScalarPublication> scalarPublication,
         Optional<org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole> scalarRead,
         Optional<org.pangrova.server.bootstrap.VerifiedDatasetDeployment.SearchPublication> searchPublication,
-        Optional<org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole> searchRead) {
+        Optional<org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole> searchRead,
+        Optional<PaimonSnapshotHistoryQualification> paimonSnapshotHistory) {
     CoordinatorQueryReleasePolicies {
         Objects.requireNonNull(synchronousGeneratedWrites);
         Objects.requireNonNull(datasetPhysicalServing);
@@ -36,6 +38,7 @@ record CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy>
         Objects.requireNonNull(exactStage);
         Objects.requireNonNull(selectedOssPartition);
         Objects.requireNonNull(paimonOssLogicalRead);
+        Objects.requireNonNull(paimonSnapshotHistory);
         Objects.requireNonNull(scalarPublication);
         Objects.requireNonNull(searchPublication);
         searchRead.ifPresent(org.pangrova.server.bootstrap.VerifiedDatasetDeployment::searchWorkerId);
@@ -52,7 +55,7 @@ record CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy>
                 generatedSource, externalRegistration.stream().toList(),
                 TrustedExternalTableMetadataRelease.unavailable().resolve(java.util.stream.Stream.empty()),
                 Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites,

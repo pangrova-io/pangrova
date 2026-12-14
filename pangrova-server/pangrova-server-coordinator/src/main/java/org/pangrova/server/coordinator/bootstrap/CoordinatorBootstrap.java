@@ -185,6 +185,7 @@ public final class CoordinatorBootstrap {
         releasePolicies.externalMetadata().requireDeployment(config);
         releasePolicies.exactStage().ifPresent(stage -> stage.requireDeployment(config));
         releasePolicies.selectedOssPartition().ifPresent(ignored -> requireSelectedOssDeployment(config));
+        releasePolicies.paimonSnapshotHistory().ifPresent(ignored -> requirePaimonSnapshotHistoryDeployment(config));
         if (releasePolicies.retainedOssBlob().isPresent() || releasePolicies.scalarPublication().isPresent()
                 || releasePolicies.scalarRead().isPresent() || releasePolicies.searchPublication().isPresent()
                 || releasePolicies.searchRead().isPresent()) {
@@ -212,6 +213,15 @@ public final class CoordinatorBootstrap {
                 || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
             throw new IllegalArgumentException(
                     "Selected OSS Dataset reads require an authenticated durable query owner");
+        }
+        config.requireAuthenticatedTenancy();
+    }
+
+    private static void requirePaimonSnapshotHistoryDeployment(CoordinatorBootstrapConfig config) {
+        if (!config.role().isQuery() || !config.metadataEnabled() || !config.tenantEnabled()
+                || config.shuffleTlsConfig() == null || config.transport().fileCustodyPeerRoster().isEmpty()
+                || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+            throw new IllegalArgumentException("Paimon snapshot history requires authenticated durable query control");
         }
         config.requireAuthenticatedTenancy();
     }
@@ -599,6 +609,8 @@ public final class CoordinatorBootstrap {
             releasePolicies.selectedOssPartition().ifPresent(nativeDatasetControl::installOriginalOssSelectedRead);
             releasePolicies.paimonOssLogicalRead().ifPresent(proof ->
                     nativeDatasetControl.installPaimonOssLogicalRead(proof, nativeReadReceiptPorts));
+            releasePolicies.paimonSnapshotHistory().ifPresent(proof ->
+                    nativeDatasetControl.installPaimonSnapshotHistory(proof, nativeReadReceiptPorts));
             releasePolicies.externalRegistrations().forEach(role -> role.install(nativeDatasetControl,
                     java.time.Duration.ofSeconds(config.queryTimeoutSeconds()), externalRegistrationDependencies(),
                     java.time.Clock.systemUTC()));
@@ -956,9 +968,18 @@ public final class CoordinatorBootstrap {
                 || verified.acceptance().role() != TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY) {
             throw new IllegalStateException("Paimon snapshot history requires its verified original Coordinator role");
         }
-        var proof = new org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification(
-                verified.acceptance().cohorts(), verified.observedArtifacts().inventorySha256());
-        nativeDatasetControl.installPaimonSnapshotHistory(proof, nativeReadReceiptPorts);
+        requirePaimonSnapshotHistoryDeployment(config);
+        nativeDatasetControl.installPaimonSnapshotHistory(paimonSnapshotHistoryProof(verified), nativeReadReceiptPorts);
+    }
+
+    static org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification paimonSnapshotHistoryProof(
+            TrustedReleaseEvidence.VerifiedRole verified) {
+        var acceptance = verified.acceptance();
+        if (acceptance.role() != TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY) {
+            throw new IllegalArgumentException("Expected independent Paimon snapshot history evidence");
+        }
+        return new org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification(
+                acceptance.cohorts(), verified.observedArtifacts().inventorySha256());
     }
 
     /** Independent verified Paimon OSS authority; default startup never supplies this read role. */

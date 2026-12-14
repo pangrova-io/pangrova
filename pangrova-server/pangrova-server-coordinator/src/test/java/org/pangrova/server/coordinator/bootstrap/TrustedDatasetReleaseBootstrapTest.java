@@ -170,6 +170,37 @@ class TrustedDatasetReleaseBootstrapTest {
     }
 
     @Test
+    void signedHistoryRoleDoesNotOpenWithoutAuthenticatedQueryControl(@TempDir Path root) throws Exception {
+        var release = new TrustedReleaseEvidence.Release("f".repeat(40), "paimon-history-fixture",
+                "linux-x86_64", "9", "1");
+        var fixture = new EvidenceFixture(root, release);
+        var role = TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY;
+        var proof = fixture.verify(role, Set.of("PAIMON211:S3:ACCEPTED_HISTORY_V1:" + "d".repeat(64)));
+        var signer = Signature.getInstance("Ed25519");
+        signer.initSign(fixture.keys.getPrivate());
+        signer.update(proof.acceptance().canonicalPayload());
+        var key = Files.write(root.resolve("key.der"), fixture.keys.getPublic().getEncoded());
+        var signed = Map.of("acceptance", proof.acceptance(),
+                "signature", java.util.Base64.getEncoder().encodeToString(signer.sign()),
+                "report", root.resolve(role.name()).toString());
+        var manifest = Files.write(root.resolve("history-release.json"),
+                org.pangrova.common.json.JsonMapperFactory.create().writeValueAsBytes(Map.of(
+                        "version", 1, "release", release, "workerArtifact", fixture.worker.toString(),
+                        "nativeLibrary", fixture.nativeArtifact.toString(),
+                        "registeredWorkerInventory", fixture.inventory.toString(),
+                        "proofs", java.util.List.of(signed))));
+        var datasets = DatasetReleaseDeployment.verify(key, manifest, fixture.coordinator);
+        assertThat(datasets.paimonSnapshotHistoryPolicy(java.util.stream.Stream.empty())).isPresent();
+        assertThat(datasets.paimonOssLogicalRead()).isEmpty();
+        var trusted = new TrustedCoordinatorRelease(Optional.empty(), datasets, Optional.empty(),
+                TrustedRealtimeEventRelease.unavailable());
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.configuredBootstrap(
+                org.pangrova.config.PangrovaConfiguration.fromYaml(Map.of()),
+                CoordinatorBootstrapConfig.withDefaults("history", 0), Optional.empty(), Optional.empty(), trusted))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("authenticated durable query");
+    }
+
+    @Test
     void lanceCoordinatorPreflightRequiresAllSeparateProofsBeforeBindingLiveRoles(@TempDir Path root)
             throws Exception {
         var release = new TrustedReleaseEvidence.Release("f".repeat(40), "lance-fixture",

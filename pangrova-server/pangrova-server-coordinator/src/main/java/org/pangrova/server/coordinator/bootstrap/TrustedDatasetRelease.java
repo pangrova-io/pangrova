@@ -30,7 +30,8 @@ public record TrustedDatasetRelease(
         Optional<org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ScalarPublication> scalarPublication,
         Optional<org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole> scalarRead,
         Optional<org.pangrova.server.bootstrap.VerifiedDatasetDeployment.SearchPublication> searchPublication,
-        Optional<org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole> searchRead) {
+        Optional<org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole> searchRead,
+        Optional<TrustedReleaseEvidence.VerifiedRole> paimonSnapshotHistory) {
     public TrustedDatasetRelease {
         Objects.requireNonNull(physicalVector);
         Objects.requireNonNull(terminalExport);
@@ -38,11 +39,38 @@ public record TrustedDatasetRelease(
         Objects.requireNonNull(publicMaterialized);
         Objects.requireNonNull(selectedOssPartition);
         Objects.requireNonNull(paimonOssLogicalRead);
+        Objects.requireNonNull(paimonSnapshotHistory);
+        paimonSnapshotHistory.ifPresent(CoordinatorBootstrap::paimonSnapshotHistoryProof);
         Objects.requireNonNull(scalarPublication);
         Objects.requireNonNull(searchPublication);
         searchRead.ifPresent(org.pangrova.server.bootstrap.VerifiedDatasetDeployment::searchWorkerId);
         scalarRead.ifPresent(org.pangrova.server.bootstrap.VerifiedDatasetDeployment::scalarReadWorkerId);
         retainedOssBlob.ifPresent(org.pangrova.server.bootstrap.VerifiedDatasetDeployment::retainedBlobWorkerId);
+    }
+
+    /** Previously installed Dataset roles do not imply the independent history role. */
+    public TrustedDatasetRelease(Optional<TrustedReleaseEvidence.VerifiedRole> physicalVector,
+            Optional<TrustedReleaseEvidence.VerifiedRole> terminalExport,
+            Optional<TrustedReleaseEvidence.VerifiedRole> computeExport,
+            Optional<TrustedReleaseEvidence.VerifiedRole> publicMaterialized,
+            Optional<TrustedReleaseEvidence.VerifiedRole> selectedOssPartition,
+            Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalRead,
+            Optional<TrustedReleaseEvidence.VerifiedRole> retainedOssBlob,
+            Optional<org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ScalarPublication> scalarPublication,
+            Optional<TrustedReleaseEvidence.VerifiedRole> scalarRead,
+            Optional<org.pangrova.server.bootstrap.VerifiedDatasetDeployment.SearchPublication> searchPublication,
+            Optional<TrustedReleaseEvidence.VerifiedRole> searchRead) {
+        this(physicalVector, terminalExport, computeExport, publicMaterialized, selectedOssPartition,
+                paimonOssLogicalRead, retainedOssBlob, scalarPublication, scalarRead, searchPublication, searchRead,
+                Optional.empty());
+    }
+
+    Optional<org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification> paimonSnapshotHistoryPolicy(
+            Stream<TrustedReleaseEvidence.VerifiedRole> otherRoles) {
+        return paimonSnapshotHistory.map(verified -> {
+            otherRoles.forEach(other -> requireSameCoordinatorRelease(verified, other));
+            return CoordinatorBootstrap.paimonSnapshotHistoryProof(verified);
+        });
     }
 
     /** Existing proof construction never infers Paimon qualification from the Lance role. */

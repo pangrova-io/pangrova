@@ -19,9 +19,18 @@ final class WorkerDatasetReleaseDeployment {
     record Roles(Optional<VerifiedRole> lanceSelected, Optional<VerifiedRole> paimonLogical,
             Optional<VerifiedRole> retainedBlob, Optional<VerifiedDatasetDeployment.ScalarPublication> scalar,
             Optional<VerifiedRole> scalarRead,
-            Optional<VerifiedDatasetDeployment.SearchPublication> search, Optional<VerifiedRole> searchRead) {
+            Optional<VerifiedDatasetDeployment.SearchPublication> search, Optional<VerifiedRole> searchRead,
+            Optional<VerifiedRole> paimonSnapshotHistory) {
         Roles {
+            java.util.Objects.requireNonNull(paimonSnapshotHistory);
             scalarRead.ifPresent(VerifiedDatasetDeployment::scalarReadWorkerId);
+        }
+
+        Roles(Optional<VerifiedRole> lanceSelected, Optional<VerifiedRole> paimonLogical,
+                Optional<VerifiedRole> retainedBlob, Optional<VerifiedDatasetDeployment.ScalarPublication> scalar,
+                Optional<VerifiedRole> scalarRead, Optional<VerifiedDatasetDeployment.SearchPublication> search,
+                Optional<VerifiedRole> searchRead) {
+            this(lanceSelected, paimonLogical, retainedBlob, scalar, scalarRead, search, searchRead, Optional.empty());
         }
 
         TrustedOfficialIndexWorkerRelease indexRoles(String workerId) {
@@ -61,6 +70,7 @@ final class WorkerDatasetReleaseDeployment {
                 VerifiedDatasetDeployment.scalarPublication(roles),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ)),
                 VerifiedDatasetDeployment.searchPublication(roles),
-                Optional.ofNullable(roles.get(TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ)));
+                Optional.ofNullable(roles.get(TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ)),
+                Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY)));
     }
 }

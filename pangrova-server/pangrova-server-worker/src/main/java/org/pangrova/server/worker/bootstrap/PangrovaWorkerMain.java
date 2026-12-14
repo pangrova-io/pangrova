@@ -1,5 +1,6 @@
 package org.pangrova.server.worker.bootstrap;
 
+import org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification;
 import org.pangrova.protocol.storage.ExactStagePreparationQualification;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.security.audit.LoggingAuditEventWriter;
@@ -56,6 +57,8 @@ public final class PangrovaWorkerMain {
                         java.util.Optional.empty(),
                         new QualifiedLanceCatalogRoles(datasets.lanceSelected(),
                                 lancePlanner.map(deployment -> deployment.bind(bootstrap)), lanceFinalizer));
+                datasets.paimonSnapshotHistory().map(PangrovaWorkerMain::paimonSnapshotHistoryQualification)
+                        .ifPresent(bootstrap::installQualifiedPaimonSnapshotHistory);
                 Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
                 bootstrap.start();
             } catch (RuntimeException | Error failure) {
@@ -251,6 +254,16 @@ public final class PangrovaWorkerMain {
         }
         return new org.pangrova.protocol.catalog.LanceOssSelectedReadQualification(
                 acceptance.cohorts(), acceptance.acceptanceSha256(), verified.observedArtifacts().inventorySha256());
+    }
+
+    static PaimonSnapshotHistoryQualification paimonSnapshotHistoryQualification(
+            TrustedReleaseEvidence.VerifiedRole verified) {
+        var acceptance = verified.acceptance();
+        if (acceptance.role() != TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY) {
+            throw new IllegalArgumentException("Expected independent Paimon snapshot history acceptance");
+        }
+        return new PaimonSnapshotHistoryQualification(acceptance.cohorts(),
+                verified.observedArtifacts().inventorySha256());
     }
 
     static org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification paimonOssLogicalReadQualification(
