@@ -119,20 +119,29 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
 
     @Override
     public List<UUID> runnable(StagePublicationMode mode, int limit) {
+        return runnable(mode, limit, false);
+    }
+
+    @Override
+    public List<UUID> runnable(StagePublicationMode mode, int limit, boolean includeFrozenWrites) {
         Objects.requireNonNull(mode, "Stage publication mode");
+        if (includeFrozenWrites && mode != StagePublicationMode.EXACT_VERSIONED) {
+            throw new IllegalArgumentException("Only the private exact Stage queue can include frozen writes");
+        }
         if (limit < 1 || limit > MAX_RUNNABLE) throw new IllegalArgumentException("Invalid Stage poll bound");
         return transaction(null, connection -> {
             try (var query = connection.prepareStatement("""
                     SELECT job.import_id FROM stage_import_jobs job
                     WHERE job.terminal IS NULL AND job.next_poll_at<=clock_timestamp()
                         AND job.submission_json->>'publicationMode'=?
-                        AND (job.submission_json->>'publicationMode'<>'EXACT_VERSIONED' OR NOT EXISTS (
+                        AND (? OR job.submission_json->>'publicationMode'<>'EXACT_VERSIONED' OR NOT EXISTS (
                             SELECT 1 FROM stage_import_write_bindings frozen WHERE frozen.import_id=job.import_id
                                 AND frozen.publication_mode='EXACT_VERSIONED'))
                     ORDER BY job.next_poll_at,job.created_at,job.import_id LIMIT ?
                     """)) {
                 query.setString(1, mode.name());
-                query.setInt(2, limit);
+                query.setBoolean(2, includeFrozenWrites);
+                query.setInt(3, limit);
                 try (var rows = query.executeQuery()) {
                     var ids = new ArrayList<UUID>();
                     while (rows.next()) ids.add(rows.getObject(1, UUID.class));

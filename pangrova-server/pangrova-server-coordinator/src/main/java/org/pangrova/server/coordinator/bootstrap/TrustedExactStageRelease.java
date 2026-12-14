@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.coordinator.file.importing.FrozenStageReadIssuer;
 import org.pangrova.file.api.FileCapabilityKeys;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.storage.ExactStagePreparationQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 
@@ -15,10 +16,15 @@ import java.util.stream.Stream;
 /** The deployment owner supplies references and independent preparation evidence, never a public FILE grant. */
 @Internal
 public record TrustedExactStageRelease(TrustedReleaseEvidence.VerifiedRole verified, FileStorageConfig file,
-        FileCapabilityKeys keys, Optional<FrozenRead> frozenRead) {
+        FileCapabilityKeys keys, Optional<FrozenRead> frozenRead, Optional<FrozenNativeChild> frozenNativeChild) {
     public TrustedExactStageRelease(TrustedReleaseEvidence.VerifiedRole verified, FileStorageConfig file,
             FileCapabilityKeys keys) {
-        this(verified, file, keys, Optional.empty());
+        this(verified, file, keys, Optional.empty(), Optional.empty());
+    }
+
+    public TrustedExactStageRelease(TrustedReleaseEvidence.VerifiedRole verified, FileStorageConfig file,
+            FileCapabilityKeys keys, Optional<FrozenRead> frozenRead) {
+        this(verified, file, keys, frozenRead, Optional.empty());
     }
 
     public TrustedExactStageRelease {
@@ -27,6 +33,21 @@ public record TrustedExactStageRelease(TrustedReleaseEvidence.VerifiedRole verif
         Objects.requireNonNull(keys);
         Objects.requireNonNull(frozenRead).ifPresent(
                 installed -> requireSameFrozenRead(verified, installed.verified()));
+        Objects.requireNonNull(frozenNativeChild).ifPresent(child -> {
+            var reader = frozenRead.orElseThrow(() -> new IllegalArgumentException(
+                    "Native FILE child requires an installed original frozen read"));
+            TrustedFrozenStageNativeChildRelease.requireIndependent(verified, reader.verified(), child.verified());
+        });
+    }
+
+    /** The operator independently enrolls the physical Native write owner; there is no default enrollment. */
+    public record FrozenNativeChild(TrustedReleaseEvidence.VerifiedRole verified, String workerId,
+                                    WorkerExecutionIdentity execution) {
+        public FrozenNativeChild {
+            Objects.requireNonNull(verified).frozenNativeChildScopeSha256();
+            if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Missing FILE write Worker");
+            Objects.requireNonNull(execution);
+        }
     }
 
     /** Separate, independently evidenced read role, with explicit physical Worker and a bounded runtime. */

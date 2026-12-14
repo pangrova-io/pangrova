@@ -835,6 +835,13 @@ class StageOriginalLateReceiptIntegrationTest {
             StageExactIntentFixture.requireCurrentIntent(c, state, intent, joined, exactKeys, initial);
         }
 
+        @Override public void requireCurrentFrozenWriteBase(Connection c, StageImportManifest manifest,
+                StageImportStore.StageWriteIntent binding, UserIdentity actor) throws java.sql.SQLException {
+            if (issuance == null || exactKeys == null) throw new AccessDeniedException("No test write authority");
+            requireCurrent(c, manifest, actor);
+            StageExactIntentFixture.requireOriginalWriteBase(c, manifest, binding);
+        }
+
         @Override public void requireBinding(Connection c, StageImportStore.State state,
                 StageImportStore.StageWriteIntent binding, UserIdentity actor) {
             throw new AccessDeniedException("Private fixture has no child publication");

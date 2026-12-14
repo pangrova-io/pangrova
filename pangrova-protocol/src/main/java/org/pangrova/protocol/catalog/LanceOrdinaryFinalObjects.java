@@ -71,6 +71,8 @@ public final class LanceOrdinaryFinalObjects {
         public static OrdinaryInitialCandidate requireValue(OrdinaryInitialCandidate value) {
             if (!value.getUnknownFields().asMap().isEmpty() || value.getManifest().isEmpty()
                     || value.getTransaction().isEmpty() || value.getRows() < 0
+                    || (!value.getObservedStageProjectionSha256().isEmpty()
+                            && value.getObservedStageProjectionSha256().size() != 32)
                     || (long) value.getManifest().size() + value.getTransaction().size() > MAX_CANDIDATE_BYTES
                     || !ProtocolChecksums.sha256(value.getManifest()).getDigest().equals(value.getManifestSha256())
                     || !ProtocolChecksums.sha256(value.getTransaction()).getDigest()
@@ -101,6 +103,10 @@ public final class LanceOrdinaryFinalObjects {
             throw new IllegalArgumentException("Final metadata input differs from its original output");
         }
 
+        public com.google.protobuf.ByteString observedStageProjection() {
+            return value.getObservedStageProjectionSha256();
+        }
+
         /** Exact bytes of the authenticated joined SDK response, not a synthetic historical ACK. */
         public byte[] joinedSha256() { return Sha256Digests.sha256().digest(value.toByteArray()); }
 
@@ -109,14 +115,16 @@ public final class LanceOrdinaryFinalObjects {
     /** Current original owner may only reopen the two already acknowledged immutable metadata objects. */
     public record RecoveryPlan(LanceOrdinaryPublicationInvocation original,
             org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
-            List<Recorded> objects, byte[] joinedSha256) {
+            List<Recorded> objects, byte[] joinedSha256, com.google.protobuf.ByteString observedStageProjection) {
         public RecoveryPlan {
             Objects.requireNonNull(original);
             Objects.requireNonNull(deployment);
             objects = List.copyOf(objects);
             joinedSha256 = Objects.requireNonNull(joinedSha256).clone();
             var publication = original.publication();
+            Objects.requireNonNull(observedStageProjection);
             if (joinedSha256.length != 32 || objects.size() != 2
+                    || (!observedStageProjection.isEmpty() && observedStageProjection.size() != 32)
                     || !objects.get(0).slot().output().relativePath().equals(publication.transactionRelativePath())
                     || !objects.get(1).slot().output().relativePath().equals(
                             publication.reservation().manifestRelativePath())
@@ -131,6 +139,7 @@ public final class LanceOrdinaryFinalObjects {
         /** Compare actual recovered bytes to the already joined original SDK digest and declared extents. */
         public void requireCandidate(Candidate candidate) {
             if (!java.security.MessageDigest.isEqual(joinedSha256, candidate.joinedSha256())
+                    || !observedStageProjection.equals(candidate.observedStageProjection())
                     || !candidate.outputs(original.publication()).equals(objects.stream()
                             .map(value -> value.slot().output()).toList())) {
                 throw new IllegalStateException("Recovered candidate differs from its original joined SDK bytes");

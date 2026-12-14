@@ -35,6 +35,16 @@ public interface LanceOrdinaryFileAuthority extends LanceSourceDefinitions.Ordin
     LanceOrdinaryPublication reopenOrdinaryPublication(
             org.pangrova.connector.api.metadata.SourcePublicationReservation reservation);
 
+    /** Read the original Stage expectation; missing is permitted only for non-Stage executions. */
+    default Optional<FrozenStagePreparation> frozenStagePreparation(String executionId, String tenant,
+            String principal, org.pangrova.connector.api.metadata.SourcePublicationReservation reservation,
+            org.pangrova.protocol.v2.CatalogExecutionBinding catalog) {
+        return Optional.empty();
+    }
+
+    record FrozenStagePreparation(org.pangrova.protocol.v2.FrozenStageWriteProjection projection,
+            String workerId, org.pangrova.protocol.execution.identity.WorkerExecutionIdentity worker) {}
+
     /** Persist the exact original request and its selected registered Worker before dispatch. */
     org.pangrova.connector.api.metadata.SourcePrepareInvocation issueOrdinaryPreparation(
             org.pangrova.connector.api.metadata.SourcePublicationReservation reservation,

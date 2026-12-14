@@ -96,13 +96,18 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativePrepareOrdinaryInitialCandidate
     auto byteArrayClass = env->FindClass("[B");
     check(env);
     require(byteArrayClass != nullptr);
-    auto output = env->NewObjectArray(2, byteArrayClass, nullptr);
+    auto output = env->NewObjectArray(result.observedStageProjection.empty() ? 2 : 3, byteArrayClass, nullptr);
     check(env);
     require(output != nullptr);
     env->SetObjectArrayElement(output, 0, outgoing(env, result.transaction));
     check(env);
     env->SetObjectArrayElement(output, 1, outgoing(env, result.manifest));
     check(env);
+    if (!result.observedStageProjection.empty()) {
+      require(result.observedStageProjection.size() == 32);
+      env->SetObjectArrayElement(output, 2, outgoing(env, result.observedStageProjection));
+      check(env);
+    }
     return static_cast<jobjectArray>(frame.popWithResult(output));
   } catch (const std::exception& error) {
     if (!env->ExceptionCheck()) pangrova::jni::throwJniCallException(env, error.what());

@@ -295,6 +295,11 @@ final class LeafStageDispatcher {
         if (input.synchronousInsert().isPresent() && taskCount != 1) {
             throw new IllegalStateException("Synchronous generated INSERT requires one qualified original writer");
         }
+        if (frozenStageWriter(input).isPresent()
+                && (taskCount != 1 || input.writeConfig() == null || shuffleConfig != null
+                        || input.indexReadWorker().isPresent() || input.synchronousInsert().isPresent())) {
+            throw new IllegalStateException("Frozen FILE requires one original Native INSERT writer");
+        }
         requireOriginalIndexPlacement(input, taskCount, shuffleConfig);
         var assigned = hasArtifactBindings
                 ? partitionArtifactSplits(artifactGroups, taskCount)
@@ -450,6 +455,8 @@ final class LeafStageDispatcher {
     private WorkerInfo selectCohortWorker(LeafDispatch input, PreparedDispatch prepared, int partition, long work,
             List<OperatorBinding> bindings, Map<WorkerExecutionIdentity, Double> windowWork,
             Map<WorkerExecutionIdentity, Integer> assigned) {
+        var stageWriter = frozenStageWriter(input);
+        if (stageWriter.isPresent()) return selectFrozenStageWriter(input, prepared, stageWriter.orElseThrow());
         var retained = retainedFormatPlacement(input, prepared, partition);
         if (retained.isPresent()) {
             return prepared.placement().selectMatchingCohortWorker(input.session().tenantId(),
@@ -519,6 +526,8 @@ final class LeafStageDispatcher {
 
     private WorkerInfo selectWorker(LeafDispatch input, PreparedDispatch prepared, int partition, long work,
             Map<WorkerExecutionIdentity, Double> windowWork) {
+        var stageWriter = frozenStageWriter(input);
+        if (stageWriter.isPresent()) return selectFrozenStageWriter(input, prepared, stageWriter.orElseThrow());
         var retained = retainedFormatPlacement(input, prepared, partition);
         if (retained.isPresent()) {
             return prepared.placement().selectMatchingScanWorker(input.session().tenantId(),
@@ -533,6 +542,31 @@ final class LeafStageDispatcher {
                     tenantId, prepared.partitionFilePaths().get(partition), bindings, work, windowWork);
         }
         return prepared.placement().selectForBindings(tenantId, List.of(), bindings);
+    }
+
+    private static Optional<org.pangrova.query.api.session.StageImportWritePermit.FrozenNativeWriter>
+            frozenStageWriter(LeafDispatch input) {
+        return input.session().stageImportWrite().flatMap(
+                org.pangrova.query.api.session.StageImportWritePermit::frozenNativeWriter);
+    }
+
+    private static WorkerInfo selectFrozenStageWriter(LeafDispatch input, PreparedDispatch prepared,
+            org.pangrova.query.api.session.StageImportWritePermit.FrozenNativeWriter target) {
+        return prepared.placement().selectMatching(input.session().tenantId(), candidate ->
+                matchesFrozenStageWriter(target, candidate)
+                        && org.pangrova.scheduler.placement.WorkerCapabilityMatcher.supports(
+                                candidate.capabilityInventory(), input.boundPlan().operatorBindings()));
+    }
+
+    static boolean matchesFrozenStageWriter(
+            org.pangrova.query.api.session.StageImportWritePermit.FrozenNativeWriter target, WorkerInfo worker) {
+        var identity = worker.workerExecutionIdentity();
+        return worker.workerId().equals(target.workerId())
+                && identity.admissionDomainId().equals(target.admissionDomainId())
+                && identity.incarnationId().equals(target.incarnationId())
+                && worker.healthState() == org.pangrova.scheduler.api.enums.HealthState.ACTIVE
+                && org.pangrova.common.crypto.Sha256Digests.matchesSha256(
+                        worker.capabilityInventory().toByteArray(), target.inventorySha256());
     }
 
     private static WorkerInfo selectIndexReadWorker(LeafDispatch input, PreparedDispatch prepared) {

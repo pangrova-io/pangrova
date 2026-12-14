@@ -1239,6 +1239,7 @@ mod tests {
                 invocation_id: "b".repeat(32),
                 ordinary_target_worker: None,
                 ordinary_target_worker_id: String::new(),
+                frozen_stage_projection: None,
             };
             let runtime = crate::modern_read_ffi::runtime().expect("runtime");
             let expected_inputs = request.clone();

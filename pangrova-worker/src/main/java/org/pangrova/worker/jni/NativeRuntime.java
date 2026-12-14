@@ -368,11 +368,18 @@ public final class NativeRuntime {
             byte[][] candidate = nativePrepareOrdinaryInitialCandidate0(requestBytes, storage,
                     data, transaction, attempts, rows, confirmed.publication().timestampMs(),
                     confirmed.publication().rows());
-            if (candidate == null || candidate.length != 2) {
+            boolean frozenStage = request.hasFrozenStageProjection();
+            if (candidate == null || candidate.length != (frozenStage ? 3 : 2)) {
                 throw new IllegalStateException("Original SDK returned no joined candidate");
             }
+            var observed = frozenStage ? com.google.protobuf.ByteString.copyFrom(candidate[2])
+                    : com.google.protobuf.ByteString.EMPTY;
+            if (frozenStage && !java.security.MessageDigest.isEqual(observed.toByteArray(),
+                    request.getFrozenStageProjection().getPhysicalProjectionSha256().toByteArray())) {
+                throw new IllegalStateException("Original SDK returned a different frozen Stage FILE projection");
+            }
             return org.pangrova.protocol.rest.task.OrdinaryPublicationWire.encodeCandidate(
-                    candidate[0], candidate[1], confirmed.publication().rows()).toByteArray();
+                    candidate[0], candidate[1], confirmed.publication().rows(), observed).toByteArray();
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed original ordinary publication proof", malformed);
         }

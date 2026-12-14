@@ -5301,9 +5301,16 @@ file {
     field { name: "invocation_id" number: 17 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "invocationId" }
     field { name: "ordinary_target_worker" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "ordinaryTargetWorker" }
     field { name: "ordinary_target_worker_id" number: 19 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "ordinaryTargetWorkerId" }
+    field { name: "frozen_stage_projection" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.FrozenStageWriteProjection" json_name: "frozenStageProjection" }
     reserved_range { start: 9 end: 10 }
     reserved_range { start: 10 end: 11 }
     reserved_range { start: 11 end: 12 }
+  }
+  message_type {
+    name: "FrozenStageWriteProjection"
+    field { name: "file_column" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fileColumn" }
+    field { name: "physical_projection_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "physicalProjectionSha256" }
+    field { name: "rows" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "rows" }
   }
   message_type {
     name: "SourcePublicationReservation"

@@ -199,6 +199,7 @@ async fn require_original_initial_data(
     rows: u64,
     schema_fence: [u8; 32],
     metadata_budget: u64,
+    frozen_rows: Option<&mut crate::frozen_stage_rows::FrozenStageRowExpectation<'_>>,
 ) -> Result<()> {
     use futures::TryStreamExt;
     use lance_file::{version::ConcreteFileVersion, versions};
@@ -241,13 +242,17 @@ async fn require_original_initial_data(
     if <[u8; 32]>::from(digest.finalize()) != *data_sha256 {
         return Err(invalid("Original initial DATA differs from its retained content digest"));
     }
+    if let Some(projection) = frozen_rows {
+        projection.observe(&reader).await?;
+    }
     Ok(())
 }
 
 #[cfg(feature = "official-candidate")]
 async fn require_original_winner_data(root: &object_store::path::Path, winner: &OriginalInitialWinner,
         schema: &lance_core::datatypes::Schema, fragments: &[lance_table::format::Fragment],
-        schema_fence: [u8; 32], metadata_budget: u64) -> Result<()> {
+        schema_fence: [u8; 32], metadata_budget: u64,
+        mut frozen_rows: Option<&mut crate::frozen_stage_rows::FrozenStageRowExpectation<'_>>) -> Result<()> {
     if fragments.len() != winner.data.len() || winner.data.len() > 256
         || fragments.is_empty() != (winner.rows == 0) {
         return Err(invalid("Original transaction files differ from their ordered durable DATA receipts"));
@@ -255,7 +260,8 @@ async fn require_original_winner_data(root: &object_store::path::Path, winner: &
     let mut total = 0u64;
     for (data, fragment) in winner.data.iter().zip(fragments) {
         let rows = fragment.physical_rows.ok_or_else(|| invalid("Original DATA has no SDK row extent"))? as u64;
-        require_original_initial_data(root, data, schema, fragment, rows, schema_fence, metadata_budget).await?;
+        require_original_initial_data(root, data, schema, fragment, rows, schema_fence, metadata_budget,
+            frozen_rows.as_deref_mut()).await?;
         total = total.checked_add(rows).ok_or_else(|| invalid("Original file row total overflow"))?;
     }
     if total != winner.rows { return Err(invalid("Original DATA row total differs from its elected task")); }
@@ -273,6 +279,21 @@ pub(crate) async fn prepare_initial_from_original_winners(
     transaction_id: Uuid,
     timestamp_nanos: u128,
     metadata_budget: u64,
+) -> Result<PreparedSnapshotChange> {
+    prepare_initial_with_frozen_stage_rows(root, winners, schema_fence, intent_id, transaction_id,
+        timestamp_nanos, metadata_budget, None).await
+}
+
+#[cfg(feature = "official-candidate")]
+pub(crate) async fn prepare_initial_with_frozen_stage_rows(
+    root: &object_store::path::Path,
+    winners: &[OriginalInitialWinner],
+    schema_fence: [u8; 32],
+    intent_id: &str,
+    transaction_id: Uuid,
+    timestamp_nanos: u128,
+    metadata_budget: u64,
+    mut frozen_rows: Option<&mut crate::frozen_stage_rows::FrozenStageRowExpectation<'_>>,
 ) -> Result<PreparedSnapshotChange> {
     use lance_file::version::ConcreteFileVersion;
     use std::collections::HashSet;
@@ -302,7 +323,7 @@ pub(crate) async fn prepare_initial_from_original_winners(
             }
         }
         require_original_winner_data(root, winner, &original_schema, &original_files,
-            schema_fence, metadata_budget).await?;
+            schema_fence, metadata_budget, frozen_rows.as_deref_mut()).await?;
         if original_files.len() > 256 - fragments.len() || original_files.iter().any(|fragment| {
             !names.insert(fragment.files[0].path.clone())
         }) {
@@ -351,6 +372,25 @@ pub(crate) async fn prepare_existing_from_original_winners(
     timestamp_nanos: u128,
     metadata_budget: u64,
 ) -> Result<(PreparedSnapshotChange, u64)> {
+    prepare_existing_with_frozen_stage_rows(operation, root, base, source_manifest_sha256, base_manifest_bytes,
+        winners, schema_fence, intent_id, transaction_id, timestamp_nanos, metadata_budget, None).await
+}
+
+#[cfg(feature = "official-candidate")]
+pub(crate) async fn prepare_existing_with_frozen_stage_rows(
+    operation: crate::canonical::pangrova::protocol::v2::LanceWriteOperation,
+    root: &object_store::path::Path,
+    base: &Manifest,
+    source_manifest_sha256: [u8; 32],
+    base_manifest_bytes: u64,
+    winners: &[OriginalInitialWinner],
+    schema_fence: [u8; 32],
+    intent_id: &str,
+    transaction_id: Uuid,
+    timestamp_nanos: u128,
+    metadata_budget: u64,
+    mut frozen_rows: Option<&mut crate::frozen_stage_rows::FrozenStageRowExpectation<'_>>,
+) -> Result<(PreparedSnapshotChange, u64)> {
     if winners.is_empty() || winners.len() > 256 || metadata_budget == 0 || metadata_budget > 8 * 1024 * 1024 {
         return Err(invalid("Original APPEND exceeds its bounded metadata grant"));
     }
@@ -378,7 +418,8 @@ pub(crate) async fn prepare_existing_from_original_winners(
             }) if staged.fields == schema.fields && staged.metadata == schema.metadata => fragments,
             _ => return Err(invalid("Ordinary winner differs from the original operation or field allocation")),
         };
-        require_original_winner_data(root, winner, &schema, &original_files, schema_fence, metadata_budget).await?;
+        require_original_winner_data(root, winner, &schema, &original_files, schema_fence, metadata_budget,
+            frozen_rows.as_deref_mut()).await?;
         if original_files.len() > 256 - fragments.len() {
             return Err(invalid("Original APPEND exceeds its bounded DATA file cohort"));
         }
@@ -397,7 +438,7 @@ pub(crate) async fn prepare_existing_from_original_winners(
 }
 
 #[cfg(all(test, feature = "official-candidate"))]
-mod initial_ordinary_tests {
+pub(crate) mod initial_ordinary_tests {
     use super::*;
     use crate::canonical::pangrova::protocol::v2::LanceWriteOperation;
     use arrow_array::{Int64Array, RecordBatch, StringArray};
@@ -441,11 +482,108 @@ mod initial_ordinary_tests {
         }
     }
 
+    pub(crate) async fn require_official_stage_candidate_file_projection() {
+        use crate::frozen_stage_rows::{FrozenStageRowExpectation, FrozenStageRows};
+        use crate::modern_staged_writer::ModernStagedWriter;
+        use arrow_array::{StructArray, TimestampMicrosecondArray};
+        use arrow_schema::{Fields, TimeUnit};
+        use lance_file::version::ConcreteFileVersion;
+
+        let fields: Fields = vec![
+            Field::new("uri", DataType::Utf8, false),
+            Field::new("mime_type", DataType::Utf8, false),
+            Field::new("size", DataType::Int64, false),
+            Field::new("checksum", DataType::Utf8, false),
+            Field::new("created_at", DataType::Timestamp(TimeUnit::Microsecond, None), false),
+        ].into();
+        let arrow = Arc::new(ArrowSchema::new(vec![
+            Field::new("file_value", DataType::Struct(fields.clone()), false),
+        ]));
+        let uri = format!(
+            "pangrova-blob://exact/{}/00000000-0000-0000-0000-000000000011/00000000-0000-0000-0000-000000000022/{}/{}",
+            "b".repeat(64), "c".repeat(64), "a".repeat(64),
+        );
+        let checksum = "a".repeat(64);
+        let files = StructArray::try_new(fields, vec![
+            Arc::new(StringArray::from(vec![uri.as_str(); 2])),
+            Arc::new(StringArray::from(vec!["application/octet-stream"; 2])),
+            Arc::new(Int64Array::from(vec![15, 15])),
+            Arc::new(StringArray::from(vec![checksum.as_str(); 2])),
+            Arc::new(TimestampMicrosecondArray::from(vec![-1, -1])),
+        ], None).unwrap();
+        let batch = RecordBatch::try_new(arrow.clone(), vec![Arc::new(files)]).unwrap();
+        let schema = ModernStagedWriter::initial_dataset_schema(arrow.as_ref()).unwrap();
+        let schema_fence = crate::physical_file::legacy_digest(arrow.as_ref()).unwrap();
+        let mut writer = ModernStagedWriter::open_for_accepted_schema(&std::env::temp_dir(),
+            1024 * 1024, 64 * 1024, ConcreteFileVersion::V2_0, &schema).unwrap();
+        writer.write(&batch).await.unwrap();
+        writer.finish().await.unwrap().unwrap();
+        let (stage, facts) = writer.into_completed_local_file()
+            .unwrap_or_else(|_| panic!("Official Stage FILE writer did not close"));
+        let mut bytes = Vec::new();
+        stage.transfer_into(&mut bytes, &mut [0; 257]).unwrap();
+        let digest = Sha256::digest(&bytes).into();
+        let filename = "frozen-stage.lance";
+        let fragment = facts.fragment_after_readback(&schema, ConcreteFileVersion::V2_0, filename, digest)
+            .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let root = Path::from("stage-file");
+        let data_path = root.clone().join("data").join(filename);
+        store.put(&data_path, bytes.into()).await.unwrap();
+        let data = crate::exact_object::ExactObject::new(store.clone(),
+            crate::control_metadata::observe(store.as_ref(), &data_path, None).await.unwrap(),
+            64 * 1024).unwrap();
+        stage.close().unwrap();
+
+        let attempt = Uuid::new_v4();
+        let transaction = TransactionBuilder::new(0, Operation::Overwrite {
+            fragments: vec![fragment], schema, config_upsert_values: None, initial_bases: None,
+        }).uuid(attempt.hyphenated().to_string()).build();
+        let bytes = pb::Transaction::try_from(&transaction).unwrap().encode_to_vec();
+        let transaction_sha256 = Sha256::digest(&bytes).into();
+        let transaction_path = root.clone().join("original-stage.pb");
+        store.put(&transaction_path, bytes.into()).await.unwrap();
+        let transaction = crate::exact_object::ExactObject::new(store.clone(),
+            crate::control_metadata::observe(store.as_ref(), &transaction_path, None).await.unwrap(),
+            64 * 1024).unwrap();
+        let winners = [OriginalInitialWinner { data: vec![(data, digest)], transaction,
+            transaction_sha256, expected_uuid: attempt, rows: 2 }];
+
+        let mut expected = [0u8; 32];
+        let hex = "1fb0a2cab952effa01b54ed195941c09f7d97cc75a090ed8f948459049a9f123";
+        for (index, item) in expected.iter_mut().enumerate() {
+            *item = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap();
+        }
+        for (column, rows, projection, matches) in [
+            ("file_value", 2, expected, true),
+            ("file_value", 2, [0; 32], false),
+            ("file_value", 1, expected, false),
+            ("not_in_original_schema", 2, expected, false),
+        ] {
+            let mut frozen = FrozenStageRowExpectation {
+                column, expected_sha256: projection, rows: FrozenStageRows::new(rows).unwrap(),
+            };
+            let candidate = prepare_initial_with_frozen_stage_rows(&root, &winners, schema_fence,
+                &"a".repeat(64), Uuid::new_v4(), 1_765_000_000_000_000_000, 8 * 1024 * 1024,
+                Some(&mut frozen)).await;
+            let result = candidate.and_then(|prepared| {
+                assert_eq!(prepared.manifest.next_row_id, 2);
+                frozen.require_match()
+            });
+            if matches {
+                assert_eq!(result.unwrap(), expected);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
     #[test]
     fn official_v20_initial_candidate_reopens_original_two_file_transaction_cohort() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2).enable_all().build().unwrap();
         runtime.block_on(async {
+            require_official_stage_candidate_file_projection().await;
             use crate::modern_staged_writer::ModernStagedWriter;
             use lance_file::version::ConcreteFileVersion;
             let arrow = Arc::new(ArrowSchema::new(vec![

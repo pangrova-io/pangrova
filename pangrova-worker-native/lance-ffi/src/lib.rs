@@ -96,6 +96,9 @@ mod modern_dataset_stage;
 #[cfg(any(feature = "qualification", feature = "official-candidate"))]
 #[path = "modern_snapshot_change.rs"]
 mod modern_snapshot_change;
+#[cfg(feature = "official-candidate")]
+#[path = "frozen_stage_rows.rs"]
+mod frozen_stage_rows;
 #[cfg(feature = "catalog")]
 #[cfg_attr(not(any(test, feature = "qualification")), allow(dead_code))]
 #[path = "modern/physical_file.rs"]

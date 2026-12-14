@@ -120,10 +120,17 @@ public final class OrdinaryPublicationWire {
 
     /** Capture the actual joined SDK output and its independently bounded byte identity. */
     public static OrdinaryInitialCandidate encodeCandidate(byte[] transaction, byte[] manifest, long rows) {
+        return encodeCandidate(transaction, manifest, rows, ByteString.EMPTY);
+    }
+
+    /** Captures the original Native observation, if present, in the joined candidate identity. */
+    public static OrdinaryInitialCandidate encodeCandidate(byte[] transaction, byte[] manifest, long rows,
+            ByteString observedStageProjection) {
         return requireCandidate(OrdinaryInitialCandidate.newBuilder().setManifest(ByteString.copyFrom(manifest))
                 .setTransaction(ByteString.copyFrom(transaction))
                 .setManifestSha256(ProtocolChecksums.sha256(manifest).getDigest())
-                .setTransactionSha256(ProtocolChecksums.sha256(transaction).getDigest()).setRows(rows).build());
+                .setTransactionSha256(ProtocolChecksums.sha256(transaction).getDigest()).setRows(rows)
+                .setObservedStageProjectionSha256(observedStageProjection).build());
     }
 
     /** Raw metadata bytes are returned only by the synchronous, actual SDK producer. */

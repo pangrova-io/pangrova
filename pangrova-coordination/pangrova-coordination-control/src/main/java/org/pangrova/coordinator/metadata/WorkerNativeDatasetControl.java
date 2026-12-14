@@ -2,6 +2,7 @@ package org.pangrova.coordinator.metadata;
 
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.write.LanceWriteOperationCodec;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.enums.NativeWritePreparationOutcome;
@@ -2191,10 +2192,17 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 || !catalogBinding().equals(request.getOutputBinding().getLance().getCatalog())) {
             throw new SecurityException("Preparation deployment or tenant differs from durable intent");
         }
-        if (request.getOutputBinding().getLance().hasOrdinaryFile()
-                && org.pangrova.common.file.StorageObjectScope.remoteProvider(
-                        request.getOutputBinding().getLance().getDatasetUri()).isPresent()) {
-            return prepareOrdinaryInitial(request, reservation, context, deadline);
+        var lance = request.getOutputBinding().getLance();
+        Optional<LanceOrdinaryFileAuthority.FrozenStagePreparation> frozenStage =
+                sourceCatalog instanceof LanceOrdinaryFileAuthority ordinary
+                        ? ordinary.frozenStagePreparation(intent.queryId(), intent.tenantId(), intent.principal(),
+                                reservation, lance.getCatalog()) : Optional.empty();
+        if (lance.hasOrdinaryFile() && org.pangrova.common.file.StorageObjectScope.remoteProvider(
+                lance.getDatasetUri()).isPresent()) {
+            return prepareOrdinaryInitial(request, reservation, context, deadline, frozenStage);
+        }
+        if (frozenStage.isPresent()) {
+            throw new IllegalStateException("Frozen Stage requires the original remote ordinary publication");
         }
         var receiptAdmission = sourceReceiptAdmission(reservation, request);
         Set<WorkerExecutionIdentity> stagedBy = request.getFragmentsList().stream()
@@ -2266,9 +2274,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     /** Ordinary metadata uses the original terminal elected writer and separately verified final owner. */
     private NativeWritePreparation prepareOrdinaryInitial(PrepareDistributedWriteRequest request,
-            SourcePublicationReservation reservation, DistributedWriteCommitContext context, long deadline) {
+            SourcePublicationReservation reservation, DistributedWriteCommitContext context, long deadline,
+            Optional<LanceOrdinaryFileAuthority.FrozenStagePreparation> frozenStage) {
         var binding = request.getOutputBinding().getLance();
-        if (!(sourceCatalog instanceof org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority ordinary)
+        if (!(sourceCatalog instanceof LanceOrdinaryFileAuthority ordinary)
                 || (reservation.base().version() == 0) != reservation.baseSnapshot().isEmpty()
                 || binding.getExpectedReadVersion() != reservation.base().version()
                 || binding.getOrdinaryFile().hasBaseManifest() != reservation.baseSnapshot().isPresent()) {
@@ -2299,14 +2308,18 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var worker = dependencies.workers().get().stream()
                 .filter(candidate -> candidate.healthState() == HealthState.ACTIVE
                         && candidate.workerExecutionIdentity() != null
-                        && stagedBy.contains(candidate.workerExecutionIdentity().toProto()))
+                        && stagedBy.contains(candidate.workerExecutionIdentity().toProto())
+                        && frozenStage.map(stage -> stage.workerId().equals(candidate.workerId())
+                                && stage.worker().equals(candidate.workerExecutionIdentity())).orElse(true))
                 .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);
         URI endpoint = workerEndpoint(worker);
-        var original = request.toBuilder().setObjectPageIndex(0).setAfterObjectPath("")
+        var originalBuilder = request.toBuilder().setObjectPageIndex(0).setAfterObjectPath("")
                 .setObjectPageSize(SourceObjectPage.MAX_PAGE_OBJECTS)
                 .setOrdinaryTargetWorker(worker.workerExecutionIdentity().toProto())
-                .setOrdinaryTargetWorkerId(worker.workerId()).build();
+                .setOrdinaryTargetWorkerId(worker.workerId());
+        frozenStage.ifPresent(stage -> originalBuilder.setFrozenStageProjection(stage.projection()));
+        var original = originalBuilder.build();
         var invocation = ordinary.issueOrdinaryPreparation(reservation, original, endpoint.toString());
         try {
             var response = client.call(endpoint, command(

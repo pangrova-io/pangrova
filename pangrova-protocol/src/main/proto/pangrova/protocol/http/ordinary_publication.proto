@@ -58,6 +58,8 @@ message OrdinaryInitialCandidate {
   bytes manifest_sha256 = 3;
   bytes transaction_sha256 = 4;
   uint64 rows = 5;
+  // Digest from the joined Native reread, not the digest supplied in the request.
+  bytes observed_stage_projection_sha256 = 6;
 }
 
 message OrdinaryPublicationCandidateSubmission {

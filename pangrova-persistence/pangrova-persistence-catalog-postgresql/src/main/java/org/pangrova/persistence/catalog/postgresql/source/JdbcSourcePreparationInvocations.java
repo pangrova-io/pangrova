@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import com.google.protobuf.ByteString;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -82,7 +83,7 @@ final class JdbcSourcePreparationInvocations {
         }
     }
 
-    record OriginalOrdinary(SourcePrepareInvocation issuance, Optional<byte[]> joined) {
+    record OriginalOrdinary(SourcePrepareInvocation issuance, Optional<byte[]> joined, ByteString observedStage) {
         OriginalOrdinary {
             joined = joined.map(byte[]::clone);
         }
@@ -107,11 +108,14 @@ final class JdbcSourcePreparationInvocations {
                         row.getBytes("request_sha256"));
                 String state = row.getString("state");
                 byte[] joined = row.getBytes("response_sha256");
-                if (!("ISSUED".equals(state) && joined == null
-                        || "DRAINED".equals(state) && joined != null && joined.length == 32) || row.next()) {
+                byte[] stage = row.getBytes("frozen_stage_observed_sha256");
+                if (!("ISSUED".equals(state) && joined == null && stage == null
+                        || "DRAINED".equals(state) && joined != null && joined.length == 32
+                            && (stage == null || stage.length == 32)) || row.next()) {
                     throw new IllegalStateException("Original ordinary invocation has ambiguous retained facts");
                 }
-                return Optional.of(new OriginalOrdinary(issuance, Optional.ofNullable(joined)));
+                return Optional.of(new OriginalOrdinary(issuance, Optional.ofNullable(joined),
+                        stage == null ? ByteString.EMPTY : ByteString.copyFrom(stage)));
             }
         }
     }
@@ -124,9 +128,15 @@ final class JdbcSourcePreparationInvocations {
 
     static void acknowledge(Connection connection, SourcePublicationReservation reservation,
         SourcePrepareInvocation invocation, byte[] responseSha256) throws SQLException {
+        acknowledge(connection, reservation, invocation, responseSha256, ByteString.EMPTY);
+    }
+
+    static void acknowledge(Connection connection, SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] responseSha256, ByteString observedStage) throws SQLException {
         if (!reservation.executionId().equals(invocation.executionId())
-            || !reservation.fingerprint().equals(invocation.fingerprint())
-            || responseSha256 == null || responseSha256.length != 32) {
+                || !reservation.fingerprint().equals(invocation.fingerprint())
+                || responseSha256 == null || responseSha256.length != 32
+                || (!observedStage.isEmpty() && observedStage.size() != 32)) {
             throw new IllegalArgumentException("SDK join receipt differs from its source invocation");
         }
         try (var statement = connection.prepareStatement("SELECT * FROM managed_source_prepare_invocations "
@@ -137,7 +147,10 @@ final class JdbcSourcePreparationInvocations {
                     throw new IllegalArgumentException("SDK join receipt has no exact durable issuance");
                 }
                 if (result.getString("state").equals("DRAINED")) {
-                    if (!MessageDigest.isEqual(responseSha256, result.getBytes("response_sha256"))) {
+                    byte[] retained = result.getBytes("frozen_stage_observed_sha256");
+                    if (!MessageDigest.isEqual(responseSha256, result.getBytes("response_sha256"))
+                            || !MessageDigest.isEqual(observedStage.toByteArray(),
+                                    retained == null ? new byte[0] : retained)) {
                         throw new IllegalArgumentException("SDK join replay conflicts with its exact response");
                     }
                     return;
@@ -145,10 +158,11 @@ final class JdbcSourcePreparationInvocations {
             }
         }
         try (var statement = connection.prepareStatement("UPDATE managed_source_prepare_invocations "
-            + "SET state='DRAINED',response_sha256=?,drained_at=clock_timestamp() WHERE invocation_id=? "
-            + "AND state='ISSUED'")) {
+            + "SET state='DRAINED',response_sha256=?,drained_at=clock_timestamp(),"
+            + "frozen_stage_observed_sha256=? WHERE invocation_id=? AND state='ISSUED'")) {
             statement.setBytes(1, responseSha256);
-            statement.setString(2, invocation.invocationId());
+            statement.setBytes(2, observedStage.isEmpty() ? null : observedStage.toByteArray());
+            statement.setString(3, invocation.invocationId());
             if (statement.executeUpdate() != 1) throw new IllegalStateException("SDK join receipt lost its issuance");
         }
     }

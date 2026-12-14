@@ -34,6 +34,30 @@ import org.junit.jupiter.api.Test;
 class LeafStageDispatcherPartitionAlignmentTest {
 
     @Test
+    void frozenStageWriteOnlySelectsItsExactQualifiedActiveNativeProcess() {
+        var candidate = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active(
+                "stage", "worker.test", 8080, 9090);
+        var identity = candidate.workerExecutionIdentity();
+        String inventory = org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                candidate.capabilityInventory().toByteArray());
+        var target = new org.pangrova.query.api.session.StageImportWritePermit.FrozenNativeWriter(
+                candidate.workerId(), identity.admissionDomainId(), identity.incarnationId(), inventory);
+        assertThat(LeafStageDispatcher.matchesFrozenStageWriter(target, candidate)).isTrue();
+        var replacementIdentity = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                identity.admissionDomainId(), java.util.UUID.randomUUID().toString());
+        var restarted = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active(
+                candidate.workerId(), candidate.host(), 8080, 9090, replacementIdentity);
+        assertThat(LeafStageDispatcher.matchesFrozenStageWriter(target, restarted)).isFalse();
+        var saturated = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.withState(
+                candidate.workerId(), candidate.host(), 8080, 9090,
+                org.pangrova.scheduler.api.enums.HealthState.SUSPECT);
+        assertThat(LeafStageDispatcher.matchesFrozenStageWriter(target, saturated)).isFalse();
+        var differentInventory = new org.pangrova.query.api.session.StageImportWritePermit.FrozenNativeWriter(
+                candidate.workerId(), identity.admissionDomainId(), identity.incarnationId(), "0".repeat(64));
+        assertThat(LeafStageDispatcher.matchesFrozenStageWriter(differentInventory, candidate)).isFalse();
+    }
+
+    @Test
     void retainedPaimonHistoryRequiresItsOwnExactPlacementRole() {
         var ports = new NativeReadReceiptPorts();
         var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("lake").build();

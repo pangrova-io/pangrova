@@ -34,6 +34,11 @@ public interface StageImportJobStore {
     Job cancel(UUID importId, String tenantId, UserIdentity identity);
     /** Bounded durable runnable jobs; ownership comes from the existing execution authority. */
     List<UUID> runnable(StagePublicationMode mode, int limit);
+    /** Uses the existing queue for frozen rows only on a separately installed exact write owner. */
+    default List<UUID> runnable(StagePublicationMode mode, int limit, boolean includeFrozenWrites) {
+        if (includeFrozenWrites) throw new IllegalStateException("Stage job store cannot schedule frozen writes");
+        return runnable(mode, limit);
+    }
     /** Read exact job under a current parent anchor. */
     Job owned(UUID importId, ExecutionAnchor anchor);
     /** Persist a single exact HEAD result without replacing an earlier checkpoint. */

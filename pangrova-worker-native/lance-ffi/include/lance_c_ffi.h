@@ -474,6 +474,18 @@ int32_t lance_ffi_ordinary_initial_prepare(const char* dataset_uri,
     LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out_transaction,
     LanceCBuffer* out_manifest, uint64_t* out_rows);
 
+// Optional frozen Stage variant: the physical readback witness must match before SDK candidate bytes return.
+int32_t lance_ffi_stage_ordinary_initial_prepare(const char* dataset_uri,
+    const uint8_t* scope, const uint8_t* schema_fence, const char* fingerprint,
+    uint64_t timestamp_ms, uint64_t deadline, uint64_t metadata_budget, uint32_t schema_profile, uint32_t operation,
+    const LanceCOrdinaryInitialInput* inputs, size_t count,
+    const uint8_t* base_reference, size_t base_reference_len,
+    const uint8_t* base_manifest, size_t base_manifest_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out_transaction,
+    LanceCBuffer* out_manifest, uint64_t* out_rows,
+    const char* frozen_column, const uint8_t* frozen_projection_sha256, uint64_t frozen_rows,
+    uint8_t* out_observed_projection_sha256);
+
 
 // Distinct selected cursor on the same pinned official SDK and ABI. It
 // consumes the original frozen ScanPartitionDetail and its host-owned

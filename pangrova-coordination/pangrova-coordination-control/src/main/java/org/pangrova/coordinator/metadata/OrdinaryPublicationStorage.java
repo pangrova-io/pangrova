@@ -109,7 +109,7 @@ public final class OrdinaryPublicationStorage {
             }
         }
         var candidate = LanceOrdinaryFinalObjects.Candidate.from(OrdinaryPublicationWire.encodeCandidate(
-                bytes.get(0), bytes.get(1), publication.rows()));
+                bytes.get(0), bytes.get(1), publication.rows(), plan.observedStageProjection()));
         plan.requireCandidate(candidate);
         session.requireCurrent();
         return session.finish(candidate, observations);

@@ -418,7 +418,7 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
     /** Return only two existing immutable slots, in their original SDK transaction/manifest order. */
     static Optional<LanceOrdinaryFinalObjects.RecoveryPlan> recovery(Connection c,
             LanceOrdinaryPublicationInvocation original, SourceCatalogDeployment deployment, UUID table,
-            byte[] joined) throws SQLException {
+            byte[] joined, com.google.protobuf.ByteString observedStage) throws SQLException {
         var retained = read(c, original, deployment, table);
         if (retained.size() != 2 || retained.stream().anyMatch(value -> value.revision().isEmpty())) {
             return Optional.empty();
@@ -428,7 +428,8 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                 .stream().map(path -> retained.stream()
                         .filter(value -> value.slot().output().relativePath().equals(path)).findFirst().orElseThrow(
                                 () -> new IllegalStateException("Original recovery final slot is absent"))).toList();
-        return Optional.of(new LanceOrdinaryFinalObjects.RecoveryPlan(original, deployment, ordered, joined));
+        return Optional.of(new LanceOrdinaryFinalObjects.RecoveryPlan(original, deployment, ordered, joined,
+                observedStage));
     }
 
     private void insert(Connection c, Slot slot) throws SQLException {

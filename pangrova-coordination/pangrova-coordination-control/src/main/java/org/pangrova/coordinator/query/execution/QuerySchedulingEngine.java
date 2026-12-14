@@ -20,6 +20,7 @@ import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAd
 import org.pangrova.execution.authority.MaterializationScanScope;
 import java.util.Optional;
 
+import org.pangrova.parser.api.ast.InsertStatement;
 import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Literal;
@@ -170,9 +171,10 @@ final class QuerySchedulingEngine {
                 session.queryId(),
                 session.userIdentity() != null
                         ? session.userIdentity() : "anonymous",
-                ctx.originalSql() != null && ctx.originalSql().length() > SQL_PREVIEW_LIMIT
-                        ? ctx.originalSql().substring(0, SQL_PREVIEW_LIMIT) + "..."
-                        : ctx.originalSql());
+                session.stageImportWrite().isPresent() ? "[Stage FILE values redacted]"
+                        : ctx.originalSql() != null && ctx.originalSql().length() > SQL_PREVIEW_LIMIT
+                                ? ctx.originalSql().substring(0, SQL_PREVIEW_LIMIT) + "..."
+                                : ctx.originalSql());
         DispatchQueryContext effectiveCtx = enricher.enrichWithVectorSearch(
                 plannedQuery, ctx, session.queryId(), session.tenantId());
         effectiveCtx = enricher.enrichWithReranker(
@@ -229,6 +231,13 @@ final class QuerySchedulingEngine {
                 throw new IllegalArgumentException("Stable DELETE requires an ordinary protected statement");
             }
             return CompletableFuture.completedFuture(deleteStableRows(sm, session, plannedQuery, write, delete));
+        }
+        if (session.stageImportWrite().flatMap(
+                org.pangrova.query.api.session.StageImportWritePermit::frozenNativeWriter).isPresent()
+                && (!(statement instanceof InsertStatement) || !write.partitionSpec().isEmpty()
+                        || materialization.isPresent() || originalInput.isPresent()
+                        || ctx.vectorSearchNode().isPresent() || ctx.rerankerPlan().isPresent())) {
+            throw new IllegalStateException("Frozen FILE intent requires its original relational Native INSERT");
         }
         var admitted = ensureWriteContextRegistered(
                 session, ctx.dmlWriteContext().orElseThrow(), materialization, originalInput);
@@ -706,6 +715,11 @@ final class QuerySchedulingEngine {
                 "event=vector_retrieval_plan queryId={} indexId={} intentCount={} stageCount={}",
                 session.queryId(), vector.indexId(), artifactIntents.size(),
                 fragments.stages().size()));
+        if (session.stageImportWrite().flatMap(
+                org.pangrova.query.api.session.StageImportWritePermit::frozenNativeWriter).isPresent()
+                && (ctx.dmlWriteContext().isEmpty() || fragments.stages().size() != 1)) {
+            throw new IllegalStateException("Frozen FILE intent requires one original Native execution stage");
+        }
         StageDAG rawDag = StageDAG.fromFragmentedPlan(fragments);
         StageDAG dag = rawDag.withStages(session.queryId());
         registerStageListeners(dag, sm);

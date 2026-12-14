@@ -66,6 +66,19 @@ public interface StageImportTransactionAuthority {
             boolean initial) throws SQLException {
         throw new AccessDeniedException("Stage import exact source, ownership or authority is not established");
     }
+    /** Proves the current official table is still at the original frozen base; it does not move that base. */
+    default void requireCurrentFrozenWriteBase(Connection connection, StageImportManifest manifest,
+            StageImportStore.StageWriteIntent binding, UserIdentity identity) throws SQLException {
+        throw new AccessDeniedException("Stage import exact write base is not established");
+    }
+
+    /** Observes only the original accepted SQL and connector commit; may not change the Stage or file lifecycle. */
+    default Optional<StageImportStore.SnapshotPublication> observeCommittedFrozenWrite(Connection connection,
+            StageImportManifest manifest, StageImportStore.FrozenExactIntent frozen,
+            List<StageImportManifest.JoinedExactCopy> joined, UserIdentity identity) throws SQLException {
+        throw new AccessDeniedException("Stage import exact committed write is not established");
+    }
+
     void requireBinding(Connection connection, StageImportStore.State state,
             StageImportStore.StageWriteIntent binding, UserIdentity identity) throws SQLException;
     void requireCommitted(Connection connection, StageImportStore.State state,

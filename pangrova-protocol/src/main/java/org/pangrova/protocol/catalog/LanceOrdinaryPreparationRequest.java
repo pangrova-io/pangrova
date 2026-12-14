@@ -60,6 +60,29 @@ public final class LanceOrdinaryPreparationRequest {
     public String workerIncarnation() {
         return WorkerExecutionIdentity.from(request.getOrdinaryTargetWorker()).incarnationId();
     }
+    public org.pangrova.protocol.v2.CatalogExecutionBinding catalog() {
+        return request.getOutputBinding().getLance().getCatalog();
+    }
+
+    /** Rechecks the exact retained Stage authority and physical Worker at issuance and replay. */
+    public void requireFrozenStage(java.util.Optional<LanceOrdinaryFileAuthority.FrozenStagePreparation> expected) {
+        if (request.hasFrozenStageProjection() != expected.isPresent()
+                || expected.filter(stage -> !stage.projection().equals(request.getFrozenStageProjection())
+                        || !stage.workerId().equals(workerId())
+                        || !stage.worker().toProto().equals(request.getOrdinaryTargetWorker())).isPresent()) {
+            throw new SecurityException("Ordinary preparation differs from the original frozen Stage projection");
+        }
+    }
+
+    /** A Stage candidate must carry the actual Native reread witness in its joined receipt. */
+    public void requireObservedProjection(LanceOrdinaryFinalObjects.Candidate candidate) {
+        var expected = request.getFrozenStageProjection().getPhysicalProjectionSha256();
+        var actual = candidate.observedStageProjection();
+        if (!java.security.MessageDigest.isEqual(expected.toByteArray(), actual.toByteArray())) {
+            throw new SecurityException("Joined SDK response differs from its original frozen Stage projection");
+        }
+    }
+
     /** Digests the original request before the catalog assigns its invocation ID. */
     public byte[] digest() {
         var digest = Sha256Digests.sha256();

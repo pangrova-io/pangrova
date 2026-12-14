@@ -48,6 +48,7 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -151,6 +152,7 @@ class PrivateExactStageRuntimeTest {
         var readRole = new TrustedExactStageRelease.FrozenRead(frozen, enrolled, 1, 255);
         var deployment = new TrustedExactStageRelease(verified, file, exact.keys(), Optional.of(readRole));
         assertThat(deployment.frozenRead()).contains(readRole);
+        assertIndependentFrozenNativeWrite(deployment, keys, observed, scope, actual);
         assertThatThrownBy(() -> new TrustedExactStageRelease.FrozenRead(verified, enrolled, 1, 255))
                 .isInstanceOf(IllegalArgumentException.class);
 
@@ -174,6 +176,73 @@ class PrivateExactStageRuntimeTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("accepted installation");
         assertThatThrownBy(() -> TrustedReleaseEvidence.verify(keys.getPublic(), acceptance, frozenSignature, observed))
                 .isInstanceOf(java.security.GeneralSecurityException.class);
+    }
+
+    private void assertIndependentFrozenNativeWrite(TrustedExactStageRelease deployment,
+            java.security.KeyPair keys, TrustedReleaseEvidence.Observation original,
+            String backend, org.pangrova.protocol.v2.CapabilityInventory actual) throws Exception {
+        var write = new org.pangrova.persistence.file.api.importing.StageImportStore.StageWriteIntent(
+                "child", "table", "lake", "public", "images", "object", "physical", "catalog-incarnation",
+                7, 21, "a".repeat(64), "b".repeat(64), 2);
+        var scope = TrustedFrozenStageNativeChildRelease.targetScope(backend, write);
+        var report = Files.writeString(directory.resolve("native-child-report"), "independent Native write fixture");
+        var read = deployment.frozenRead().orElseThrow().verified();
+        var accepted = new TrustedReleaseEvidence.Acceptance(TrustedReleaseRole.FILE_FROZEN_NATIVE_CHILD,
+                read.acceptance().release(), read.observedArtifacts(), "native-frozen-file-fixture", digest(report),
+                java.util.Set.of("FILE:FROZEN_NATIVE_CHILD_V1:" + scope));
+        var signature = java.security.Signature.getInstance("Ed25519");
+        signature.initSign(keys.getPrivate());
+        signature.update(accepted.canonicalPayload());
+        byte[] signed = signature.sign();
+        var observed = new TrustedReleaseEvidence.Observation(original.release(), original.coordinatorArtifact(),
+                original.workerArtifact(), original.nativeLibrary(), original.registeredWorkerInventory(), report);
+        var verified = TrustedReleaseEvidence.verify(keys.getPublic(), accepted, signed, observed);
+        var worker = TestWorkerInfoBuilder.active("frozen-write", "worker.test", 8080, 8081);
+        var installed = new TrustedExactStageRelease.FrozenNativeChild(
+                verified, worker.workerId(), worker.workerExecutionIdentity());
+        var withChild = new TrustedExactStageRelease(deployment.verified(), deployment.file(), deployment.keys(),
+                deployment.frozenRead(), Optional.of(installed));
+        assertThat(deployment.frozenNativeChild()).isEmpty();
+        assertThat(withChild.frozenNativeChild()).contains(installed);
+        assertThatThrownBy(() -> new TrustedExactStageRelease(deployment.verified(), deployment.file(),
+                deployment.keys(), Optional.empty(), Optional.of(installed)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new TrustedFrozenStageNativeChildRelease(deployment))
+                .isInstanceOf(IllegalArgumentException.class);
+        var qualified = new TrustedFrozenStageNativeChildRelease(withChild);
+        qualified.requireTarget(backend, write, actual);
+        assertThat(qualified.requireWorker(List.of(worker))).isSameAs(worker);
+        var restarted = TestWorkerInfoBuilder.active(worker.workerId(), worker.host(), 8080, 8081,
+                new WorkerExecutionIdentity(worker.workerExecutionIdentity().admissionDomainId(),
+                        UUID.randomUUID().toString()));
+        assertThatThrownBy(() -> qualified.requireWorker(List.of(restarted))).isInstanceOf(IllegalStateException.class);
+        var draining = TestWorkerInfoBuilder.withState(worker.workerId(), worker.host(), 8080, 8081,
+                org.pangrova.scheduler.api.enums.HealthState.SUSPECT);
+        assertThatThrownBy(() -> qualified.requireWorker(List.of(draining))).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> qualified.requireWorker(List.of())).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> new TrustedExactStageRelease.FrozenNativeChild(
+                read, worker.workerId(), worker.workerExecutionIdentity()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> qualified.requireTarget("f".repeat(64), write, actual))
+                .isInstanceOf(IllegalStateException.class);
+        var other = new org.pangrova.persistence.file.api.importing.StageImportStore.StageWriteIntent(
+                "child", "table", "lake", "public", "images", "object", "other-physical", "catalog-incarnation",
+                7, 21, "a".repeat(64), "b".repeat(64), 2);
+        assertThatThrownBy(() -> qualified.requireTarget(backend, other, actual))
+                .isInstanceOf(IllegalStateException.class);
+        String otherBuild = "different-native-engine";
+        var catalogue = actual.getFunctionCatalog().toBuilder()
+                .setImplementationBuildId("pangrova-native-" + otherBuild).clearManifestSha256();
+        catalogue.setManifestSha256(org.pangrova.protocol.function.catalog.FunctionContractHashes.digest(
+                catalogue.build()));
+        var otherInventory = actual.toBuilder().setNativeEngineVersion(otherBuild).setFunctionCatalog(catalogue)
+                .clearFunctions().addAllFunctions(actual.getFunctionsList().stream()
+                        .map(function -> function.toBuilder()
+                                .setImplementationBuildId(catalogue.getImplementationBuildId()).build())
+                        .toList()).build();
+        org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.validate(otherInventory);
+        assertThatThrownBy(() -> qualified.requireTarget(backend, write, otherInventory))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("target or Worker");
     }
 
     @Test

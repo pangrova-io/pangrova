@@ -1,12 +1,10 @@
-package org.pangrova.testing.testkit.file;
+package org.pangrova.file.api.importing;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.enums.StagePublicationMode;
-import org.pangrova.file.api.importing.StageImportManifest;
-import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 import org.pangrova.filesystem.api.blob.ManagedFileRevision;
@@ -23,6 +21,18 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Pure canonical verifier tests; actual provider and format rows are qualified separately. */
 class StageExactRowInventoryTest {
     @Test
+    void canonicalNativeVectorKeepsSignedTimestampAndDuplicateMultiplicity() {
+        String uri = "pangrova-blob://exact/" + "b".repeat(64)
+                + "/00000000-0000-0000-0000-000000000011/00000000-0000-0000-0000-000000000022/"
+                + "c".repeat(64) + "/" + "a".repeat(64);
+        String row = StageExactRowInventory.rowIdentity(uri, "application/octet-stream", 15, "a".repeat(64),
+                Instant.ofEpochSecond(-1, 999_999_000));
+        assertThat(row).isEqualTo("6ffe272d3e4fc3c4ddab71213b94c1dbe33c803d4300108555d8934b23ab4ae2");
+        assertThat(StageExactRowInventory.multisetDigest(List.of(row, row)))
+                .isEqualTo("1fb0a2cab952effa01b54ed195941c09f7d97cc75a090ed8f948459049a9f123");
+    }
+
+    @Test
     void duplicatePhysicalRowsAreCountedRatherThanDeduplicated() {
         try (var fixture = Fixture.create()) {
             var inventory = fixture.inventory();
@@ -30,7 +40,9 @@ class StageExactRowInventoryTest {
             assertThat(row.uri()).isEqualTo(fixture.plan().rows().get(1).uri());
             observe(inventory, row);
             observe(inventory, row);
-            inventory.verifyComplete(2);
+            var matched = inventory.verifyComplete(2);
+            assertThat(matched.rowManifestSha256()).isEqualTo(fixture.plan().rowManifestSha256());
+            assertThat(matched.rows()).isEqualTo(2);
             assertThatThrownBy(() -> inventory.verifyComplete(2)).isInstanceOf(IllegalStateException.class);
         }
     }

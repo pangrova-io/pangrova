@@ -472,6 +472,14 @@ message PrepareDistributedWriteRequest {
   // frozen in the original issuance SHA before choosing its nonce.
   WorkerExecutionIdentity ordinary_target_worker = 18;
   string ordinary_target_worker_id = 19;
+  // Present only for an original authenticated frozen Stage child. Included in the issuance hash.
+  FrozenStageWriteProjection frozen_stage_projection = 20;
+}
+
+message FrozenStageWriteProjection {
+  string file_column = 1;
+  bytes physical_projection_sha256 = 2;
+  uint32 rows = 3;
 }
 
 message SourcePublicationReservation {

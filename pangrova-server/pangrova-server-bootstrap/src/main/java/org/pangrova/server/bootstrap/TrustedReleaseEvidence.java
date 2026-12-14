@@ -89,7 +89,7 @@ public final class TrustedReleaseEvidence {
                 case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
                         OSS_RETAINED_BLOB_READ, LANCE_GENERATED_SOURCE, LANCE_EXTERNAL_REGISTRATION,
                         LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION, FILE_FROZEN_STAGE_READ,
-                        LANCE_COMPACT_RECORDED_PLANNER, LANCE_COMPACT_FINAL_PRODUCER,
+                        FILE_FROZEN_NATIVE_CHILD, LANCE_COMPACT_RECORDED_PLANNER, LANCE_COMPACT_FINAL_PRODUCER,
                         LANCE_COMPACT_FINAL_OBSERVER -> 1;
                 case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
                 case OFFICIAL_SCALAR_INDEX_BUILD, OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE,
@@ -122,6 +122,10 @@ public final class TrustedReleaseEvidence {
             if (role == TrustedReleaseRole.FILE_FROZEN_STAGE_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("FILE:FROZEN_READ_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Frozen FILE read requires an independent exact storage cohort");
+            }
+            if (role == TrustedReleaseRole.FILE_FROZEN_NATIVE_CHILD && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("FILE:FROZEN_NATIVE_CHILD_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Native FILE write requires an independently accepted cohort");
             }
             var externalCohort = ExternalMetadataReleaseCohort.forRole(role);
             if (externalCohort.isPresent() && !cohorts.equals(Set.of(externalCohort.orElseThrow().name()))) {
@@ -217,6 +221,16 @@ public final class TrustedReleaseEvidence {
             String backend = cohort.substring("FILE:FROZEN_READ_V1:".length());
             requireDigest(backend);
             return backend;
+        }
+
+        /** An independently witnessed Native target scope; ordinary FILE read evidence cannot supply it. */
+        public String frozenNativeChildScopeSha256() {
+            if (acceptance.role() != TrustedReleaseRole.FILE_FROZEN_NATIVE_CHILD) {
+                throw new IllegalArgumentException("Expected independent frozen FILE Native write acceptance");
+            }
+            String scope = acceptance.cohorts().iterator().next().substring("FILE:FROZEN_NATIVE_CHILD_V1:".length());
+            requireDigest(scope);
+            return scope;
         }
 
         public Artifacts observedArtifacts() { return observed; }

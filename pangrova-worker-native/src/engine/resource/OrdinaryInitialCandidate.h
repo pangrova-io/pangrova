@@ -20,6 +20,7 @@ struct OrdinaryInitialCandidate {
   std::string transaction;
   std::string manifest;
   uint64_t rows;
+  std::string observedStageProjection;
 };
 
 OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& originalRequest,

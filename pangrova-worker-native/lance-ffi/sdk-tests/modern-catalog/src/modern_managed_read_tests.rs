@@ -23,6 +23,9 @@ fn ordinary_catalog_dataset_reads_original_sdk_partition_and_row_addresses() {
     verify_original_dataset("legacy-dataset", 1, false);
     verify_original_dataset("legacy-deleted-dataset", 2, true);
     #[cfg(all(feature = "official-candidate", feature = "qualification"))]
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+        .block_on(crate::modern_snapshot_change::initial_ordinary_tests::require_official_stage_candidate_file_projection());
+    #[cfg(all(feature = "official-candidate", feature = "qualification"))]
     crate::modern_selected_read_ffi::tests::actual_host_selected_partition_reads_original_values_and_retains_arrow_after_close();
     #[cfg(all(feature = "official-candidate", feature = "qualification", not(feature = "native-owner-fixtures")))]
     crate::modern_selected_read_ffi::tests::actual_host_oss_selected_partition_reads_original_sdk_values();

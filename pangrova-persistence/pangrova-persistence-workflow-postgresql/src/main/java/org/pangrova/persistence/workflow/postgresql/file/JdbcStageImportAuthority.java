@@ -32,6 +32,7 @@ import org.pangrova.table.api.ownership.TableControlRecord;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -462,6 +463,62 @@ public final class JdbcStageImportAuthority implements StageImportTransactionAut
     }
 
     @Override
+    public void requireCurrentFrozenWriteBase(Connection connection, StageImportManifest manifest,
+            StageImportStore.StageWriteIntent binding, UserIdentity identity) throws SQLException {
+        if (publicationMode != StagePublicationMode.EXACT_VERSIONED
+                || manifest.publicationMode() != StagePublicationMode.EXACT_VERSIONED) throw denied();
+        var selected = current.resolveCurrent(manifest, identity);
+        var target = selected.table();
+        requireTarget(target, binding);
+        var base = JdbcAcceptedSourceWriteProof.captureCurrentBase(connection, deployment(target),
+                key(target, manifest.tenantId()), target.formatTableUuid());
+        if (binding.baseVersion() != base.version()) throw denied();
+    }
+
+    @Override
+    public Optional<StageImportStore.SnapshotPublication> observeCommittedFrozenWrite(Connection connection,
+            StageImportManifest manifest, StageImportStore.FrozenExactIntent frozen,
+            List<StageImportManifest.JoinedExactCopy> joined, UserIdentity identity) throws SQLException {
+        if (publicationMode != StagePublicationMode.EXACT_VERSIONED || exactKeys == null
+                || manifest.publicationMode() != StagePublicationMode.EXACT_VERSIONED) throw denied();
+        var write = frozen.write();
+        var receipt = committedFrozenReceipt(connection, manifest, write);
+        if (receipt.isEmpty()) return receipt;
+        var selected = current.resolveCurrent(manifest, identity);
+        var target = selected.table();
+        requireTarget(target, write);
+        var resolved = current.describe(selected, write.baseVersion());
+        var plan = StageImportRows.replayExactPlan(manifest, joined, frozen.rows(), exactKeys, resolved.target());
+        requirePlan(write, plan);
+        requireAcceptedSql(connection, manifest, write, plan);
+        requireAcceptedPublication(connection, manifest, write, target, receipt.orElseThrow());
+        return receipt;
+    }
+
+    private static Optional<StageImportStore.SnapshotPublication> committedFrozenReceipt(Connection connection,
+            StageImportManifest manifest, StageImportStore.StageWriteIntent write) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT tenant_id,catalog_name,table_name,write_mode,base_snapshot_id,commit_fingerprint,
+                       copy_write,cdc_write,published_version,manifest_sha256
+                FROM write_commit_receipts WHERE query_id=? AND state='COMMITTED'
+                """)) {
+            query.setString(1, write.childExecutionId());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                long version = rows.getLong(9);
+                byte[] sha256 = rows.getBytes(10);
+                if (!manifest.tenantId().equals(rows.getString(1)) || !write.catalogName().equals(rows.getString(2))
+                        || !(write.schemaName() + "." + write.tableName()).equals(rows.getString(3))
+                        || !"INSERT".equals(rows.getString(4)) || write.baseVersion() != rows.getLong(5)
+                        || rows.getBoolean(7) || rows.getBoolean(8) || version != Math.addExact(write.baseVersion(), 1)
+                        || sha256 == null || sha256.length != 32) throw denied();
+                return Optional.of(new StageImportStore.SnapshotPublication(write.destinationTableId(), version,
+                        rows.getString(6), manifest.sha256(), HexFormat.of().formatHex(sha256)));
+            }
+        }
+    }
+
+    @Override
     public void requireBinding(Connection connection, StageImportStore.State state,
             StageImportStore.StageWriteIntent binding, UserIdentity identity) throws SQLException {
         if (state.manifest().publicationMode() != StagePublicationMode.GOVERNED_CONTENT) throw denied();
@@ -481,9 +538,15 @@ public final class JdbcStageImportAuthority implements StageImportTransactionAut
         var target = current.resolveCurrent(state.manifest(), identity).table();
         requireTarget(target, binding);
         requireAcceptedSql(connection, state, binding);
+        requireAcceptedPublication(connection, state.manifest(), binding, target, publication);
+    }
+
+    private static void requireAcceptedPublication(Connection connection, StageImportManifest manifest,
+            StageImportStore.StageWriteIntent binding, TableControlRecord target,
+            StageImportStore.SnapshotPublication publication) throws SQLException {
         var accepted = JdbcAcceptedSourceWriteProof.requireCommitted(connection,
                 new JdbcAcceptedSourceWriteProof.Expectation(deployment(target),
-                        key(target, state.manifest().tenantId()),
+                        key(target, manifest.tenantId()),
                         binding.physicalTableId(), binding.childExecutionId(), publication.commitFingerprint(),
                         binding.baseVersion()));
         if (accepted.rowsWritten() != binding.expectedRows()
@@ -500,9 +563,9 @@ public final class JdbcStageImportAuthority implements StageImportTransactionAut
         if (state.writeBinding().isEmpty()) return;
         var binding = state.writeBinding().orElseThrow();
         // Cancellation and child-dispatch reservation share the durable V165 job row lock.
-        // Only a cancelled job whose submission barrier has never been crossed can prove absence.
+        // Exact pre-acceptance recovery also joins the original query-admission lock used by V351.
         try (var query = connection.prepareStatement("""
-                SELECT cancel_requested AND NOT child_submission_started
+                SELECT cancel_requested,child_submission_started
                 FROM stage_import_jobs WHERE import_id=? AND tenant_id=? AND principal=?
                     AND manifest_sha256=? FOR UPDATE
                 """)) {
@@ -512,8 +575,14 @@ public final class JdbcStageImportAuthority implements StageImportTransactionAut
             query.setString(4, state.manifest().sha256());
             try (var rows = query.executeQuery()) {
                 if (rows.next() && rows.getBoolean(1)) {
-                    requireNoChildEvidence(connection, binding.childExecutionId());
-                    return;
+                    if (!rows.getBoolean(2)) {
+                        requireNoChildEvidence(connection, binding.childExecutionId());
+                        return;
+                    }
+                    if (state.manifest().publicationMode() == StagePublicationMode.EXACT_VERSIONED
+                            && cancelledBeforeExactChildAdmission(connection, binding.childExecutionId())) {
+                        return;
+                    }
                 }
             }
         }
@@ -585,7 +654,22 @@ public final class JdbcStageImportAuthority implements StageImportTransactionAut
         }
     }
 
+    private static boolean cancelledBeforeExactChildAdmission(Connection connection, String child)
+            throws SQLException {
+        try (var lock = connection.prepareStatement("SELECT pg_advisory_xact_lock(207578820,hashtext(?))")) {
+            lock.setString(1, child);
+            lock.execute();
+        }
+        // The same cancelled Stage row is still locked, so admission can only observe cancellation
+        // once the original gate obtains this lock. Absence is never inferred from a timed-out request.
+        return !hasChildEvidence(connection, child);
+    }
+
     private static void requireNoChildEvidence(Connection connection, String child) throws SQLException {
+        if (hasChildEvidence(connection, child)) throw denied();
+    }
+
+    private static boolean hasChildEvidence(Connection connection, String child) throws SQLException {
         try (var query = connection.prepareStatement("""
                 SELECT EXISTS(SELECT 1 FROM execution_anchor WHERE execution_id=?)
                     OR EXISTS(SELECT 1 FROM query_state_journal WHERE query_id=?)
@@ -595,14 +679,19 @@ public final class JdbcStageImportAuthority implements StageImportTransactionAut
                 """)) {
             for (int i = 1; i <= 5; i++) query.setString(i, child);
             try (var rows = query.executeQuery()) {
-                if (!rows.next() || rows.getBoolean(1)) throw denied();
+                if (!rows.next()) throw denied();
+                return rows.getBoolean(1);
             }
         }
     }
 
     private static void requireAcceptedSql(Connection connection, StageImportStore.State state,
             StageImportStore.StageWriteIntent binding) throws SQLException {
-        var plan = requireRows(state, binding);
+        requireAcceptedSql(connection, state.manifest(), binding, requireRows(state, binding));
+    }
+
+    private static void requireAcceptedSql(Connection connection, StageImportManifest manifest,
+            StageImportStore.StageWriteIntent binding, StageImportRows.Plan plan) throws SQLException {
         try (var query = connection.prepareStatement("""
                 SELECT sql_text,principal,idempotency_key_digest,request_fingerprint
                 FROM query_state_journal WHERE query_id=? AND state='QUEUED' FOR SHARE
@@ -611,9 +700,9 @@ public final class JdbcStageImportAuthority implements StageImportTransactionAut
             try (var rows = query.executeQuery()) {
                 if (!rows.next() || rows.getString(1) == null
                         || !binding.sqlSha256().equals(Sha256Digests.sha256Hex(rows.getString(1)))
-                        || !state.manifest().principal().equals(rows.getString(2))
-                        || !StageImportRows.idempotencyKeyDigest(state.manifest().importId()).equals(rows.getString(3))
-                        || !StageImportRows.requestFingerprint(state.manifest(), plan).equals(rows.getString(4))
+                        || !manifest.principal().equals(rows.getString(2))
+                        || !StageImportRows.idempotencyKeyDigest(manifest.importId()).equals(rows.getString(3))
+                        || !StageImportRows.requestFingerprint(manifest, plan).equals(rows.getString(4))
                         || rows.next()) {
                     throw denied();
                 }

@@ -8,6 +8,7 @@ import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.FrozenStageFile;
 import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
@@ -67,6 +68,30 @@ public interface StageImportStore {
             UserIdentity identity, ExecutionAnchor anchor);
     /** Returns only the original frozen intent after current authority verifies its retained generation. */
     FrozenExactIntent requireFrozenExactIntent(UUID id, String manifestSha256,
+            UserIdentity identity, ExecutionAnchor anchor);
+
+    /** Revalidates the original frozen write at its exact current table base, without authorizing its submission. */
+    FrozenExactIntent requireCurrentFrozenWrite(UUID id, String manifestSha256,
+            UserIdentity identity, ExecutionAnchor anchor);
+
+    /** Freezes the qualified write target once in the original Stage job; does not submit or publish the child. */
+    FrozenNativeClaim claimFrozenNativeWrite(UUID id, String manifestSha256, FrozenNativeClaim claim,
+            UserIdentity identity, ExecutionAnchor anchor);
+
+    /** Reads the original private child claim under current Stage ownership without advancing it. */
+    Optional<FrozenNativeClaim> observeFrozenNativeClaim(UUID id, String manifestSha256,
+            UserIdentity identity, ExecutionAnchor anchor);
+
+    /** Revalidates an already issued, non-cancelled child against its original exact table base and read proof. */
+    FrozenExactIntent requireStartedFrozenWrite(UUID id, String manifestSha256, UserIdentity identity,
+            ExecutionAnchor anchor);
+
+    /** Returns only the original Stage manifest's durable terminal decision, without reopening file objects. */
+    Optional<StageImportTerminal> observeFrozenWriteTerminal(StageImportManifest manifest,
+            UserIdentity identity, ExecutionAnchor anchor);
+
+    /** Observes a frozen child's exact durable commit, without publishing the Stage or releasing its FILE holds. */
+    Optional<SnapshotPublication> observeCommittedFrozenWrite(UUID id, String manifestSha256,
             UserIdentity identity, ExecutionAnchor anchor);
 
     /**
@@ -156,8 +181,33 @@ public interface StageImportStore {
     /** Associates exact accepted physical snapshot evidence and retains its content roots. */
     State publish(UUID id, String manifestSha256, SnapshotPublication publication,
             UserIdentity identity, ExecutionAnchor anchor);
+    /** Joins exact source publication and independently matched immutable FILE rows before releasing the child hold. */
+    State publishFrozenWrite(UUID id, String manifestSha256, SnapshotPublication publication,
+            UserIdentity identity, ExecutionAnchor anchor);
+
     /** Establishes an unpublished terminal barrier only after actual owner drain. */
     State abort(UUID id, String manifestSha256, UserIdentity identity, ExecutionAnchor anchor);
+
+    /** Exact independently enrolled writer, qualified release and completed original read bound to one child. */
+    record FrozenNativeClaim(String childExecutionId, UUID readIssuanceId, String rowManifestSha256,
+            String physicalProjectionSha256, String qualificationSha256, String workerId,
+            UUID workerAdmissionDomainId, UUID workerIncarnationId, String workerInventorySha256) {
+        private static final int MAX_JOURNAL_WORKER_ID_LENGTH = 64;
+
+        public FrozenNativeClaim {
+            Objects.requireNonNull(readIssuanceId);
+            Objects.requireNonNull(workerAdmissionDomainId);
+            Objects.requireNonNull(workerIncarnationId);
+            if (childExecutionId == null || !UUID.fromString(childExecutionId).toString().equals(childExecutionId)
+                    || workerId == null || workerId.isBlank() || workerId.length() > MAX_JOURNAL_WORKER_ID_LENGTH
+                    || !Sha256Digests.isSha256Hex(rowManifestSha256)
+                    || !Sha256Digests.isSha256Hex(physicalProjectionSha256)
+                    || !Sha256Digests.isSha256Hex(qualificationSha256)
+                    || !Sha256Digests.isSha256Hex(workerInventorySha256)) {
+                throw new IllegalArgumentException("Invalid frozen Stage Native claim");
+            }
+        }
+    }
 
     record StageWriteIntent(String childExecutionId, String destinationTableId, String catalogName, String schemaName,
                         String tableName, String fileColumn, String physicalTableId, String catalogIncarnation,
