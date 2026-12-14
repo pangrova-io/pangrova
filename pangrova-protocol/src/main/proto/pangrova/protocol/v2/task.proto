@@ -329,6 +329,9 @@ message QualifiedLanceOfficialIndexRead {
 message QualifiedLanceScalarRead {
   bytes task_sha256 = 1;
   bytes selection_sha256 = 2;
+  // Worker-local only, for the independently qualified exact-two planning
+  // request. Never supplied together with a physical task admission seal.
+  bytes metadata_request_sha256 = 3;
 }
 
 // Projected from the immutable original Catalog revision, never a write grant.

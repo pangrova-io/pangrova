@@ -1180,7 +1180,7 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
       const auto scalarDigest = sha256(wire.data(), wire.size());
       const auto expected = accepted.table_id() + ":" + std::to_string(accepted.version()) + ":scalar:" + hex(scalarDigest);
       if (!local.has_s3() || local.has_oss() || !local.has_qualified_lance_scalar_read() ||
-          !marker.GetReflection()->GetUnknownFields(marker).empty() ||
+          !marker.GetReflection()->GetUnknownFields(marker).empty() || !marker.metadata_request_sha256().empty() ||
           !constantTimeEqual(marker.task_sha256(), std::string(originalAdmissionDigest)) ||
           !constantTimeEqual(marker.selection_sha256(), scalarDigest) || split.data_object_id() != expected) {
         throw std::runtime_error("Private scalar scan differs from its original admitted local qualification");

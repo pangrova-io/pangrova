@@ -3394,6 +3394,7 @@ file {
     name: "QualifiedLanceScalarRead"
     field { name: "task_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
     field { name: "selection_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "selectionSha256" }
+    field { name: "metadata_request_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "metadataRequestSha256" }
   }
   message_type {
     name: "OrdinaryOssWritePolicy"

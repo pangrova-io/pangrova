@@ -121,15 +121,34 @@ public final class VerifiedDatasetDeployment {
 
     /** Read grants are independent of both publication roles and name exactly one registered process. */
     public static String scalarReadWorkerId(VerifiedRole proof) {
+        return scalarReadCohort(proof).workerId();
+    }
+
+    /** The signed read cohort chooses one named Worker and exactly one wire profile. */
+    public static ScalarReadCohort scalarReadCohort(VerifiedRole proof) {
         var acceptance = proof.acceptance();
-        String prefix = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY:";
-        String cohort = acceptance.cohorts().iterator().next();
         if (acceptance.role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ
-                || acceptance.cohorts().size() != 1 || !cohort.startsWith(prefix)
-                || cohort.length() == prefix.length()) {
+                || acceptance.cohorts().size() != 1) {
             throw new IllegalArgumentException("Expected an independent exact S3 B-tree selected-read role");
         }
-        return cohort.substring(prefix.length());
+        String cohort = acceptance.cohorts().iterator().next();
+        String single = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY:";
+        String dual = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY_TWO:";
+        if (cohort.startsWith(single) && cohort.length() > single.length()) {
+            return new ScalarReadCohort(cohort.substring(single.length()), ScalarReadKind.SINGLE);
+        }
+        if (cohort.startsWith(dual) && cohort.length() > dual.length()) {
+            return new ScalarReadCohort(cohort.substring(dual.length()), ScalarReadKind.EXACT_TWO);
+        }
+        throw new IllegalArgumentException("Unknown exact S3 B-tree selected-read cohort");
+    }
+
+    /** Profile and process extracted together from one independently signed cohort. */
+    public record ScalarReadCohort(String workerId, ScalarReadKind kind) {}
+
+    public enum ScalarReadKind {
+        SINGLE,
+        EXACT_TWO
     }
 
     /** Publication requires both original roles or neither, on every participating process. */

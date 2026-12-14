@@ -508,6 +508,12 @@ LanceCSelectedPartition* lance_ffi_selected_scalar_open(LanceCSelectedReadTask* 
     LanceCJoinedReadOwner* owners, size_t owner_count);
 int32_t lance_ffi_plan_scalar_index_read(const uint8_t* canonical_request,
     size_t request_len, LanceCJoinedReadOwner* manifest_owner, LanceCBuffer* out_plan);
+// Separate private, exact-two entrypoints. The Native host verifies Worker-local evidence first.
+LanceCSelectedPartition* lance_ffi_selected_exact_two_scalar_open(LanceCSelectedReadTask* task,
+    const uint8_t* canonical_selection, size_t selection_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count);
+int32_t lance_ffi_plan_exact_two_scalar_index_read(const uint8_t* canonical_request,
+    size_t request_len, LanceCJoinedReadOwner* manifest_owner, LanceCBuffer* out_plan);
 // Original independently qualified typed official stable ranked selection.
 // The same original joined owner slots and retained byte grants apply.
 LanceCSelectedPartition* lance_ffi_selected_official_index_open(LanceCSelectedReadTask* task,

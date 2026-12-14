@@ -5,9 +5,11 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.protocol.catalog.LanceScalarIndexReadQualification;
 import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.v2.LanceScalarIndexReadControlRequest;
 import org.pangrova.protocol.v2.LanceScalarIndexReadPlanResult;
+import org.pangrova.protocol.v2.QualifiedLanceScalarRead;
 import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 import org.pangrova.worker.catalog.CatalogControlLease;
@@ -31,6 +33,7 @@ public final class NativeScalarIndexReadControl implements AutoCloseable {
     private final NativeDatasetTaskAuthority taskAuthority;
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener allocation;
+    private final NativeScalarIndexReadCodec.ReadProfile profile;
     private CatalogControlLease unconfirmed;
 
     /** Must be installed only by the independent scalar retained-read qualification host. */
@@ -43,13 +46,14 @@ public final class NativeScalarIndexReadControl implements AutoCloseable {
         this.taskAuthority = new NativeDatasetTaskAuthority(tasks);
         this.catalogs = Objects.requireNonNull(catalogs);
         this.allocation = Objects.requireNonNull(allocation);
+        this.profile = qualification.profile();
     }
 
     synchronized byte[] plan(RuntimeCommand command) throws InvalidProtocolBufferException {
         if (unconfirmed != null) throw new IllegalStateException("Original scalar planning drain is unconfirmed");
         var request = requireRequest(command);
         var plan = request.getPlan();
-        var source = NativeScalarIndexReadCodec.requirePlan(plan, request.getCatalog());
+        var source = NativeScalarIndexReadCodec.requirePlan(plan, request.getCatalog(), profile);
         requireCurrent(request);
         var lease = catalogs.leaseControl(request.getCatalog(), request.getSecurity(), Optional.empty());
         long granted = 0;
@@ -66,15 +70,20 @@ public final class NativeScalarIndexReadControl implements AutoCloseable {
             if (granted != requested) throw new ControlAdmissionRejectedException();
             requireCurrent(request);
             joined = false;
+            var storage = lease.storageBinding().toBuilder();
+            if (profile == NativeScalarIndexReadCodec.ReadProfile.EXACT_TWO) {
+                storage.setQualifiedLanceScalarRead(QualifiedLanceScalarRead.newBuilder()
+                        .setMetadataRequestSha256(ProtocolChecksums.sha256(request.toByteArray()).getDigest()));
+            }
             byte[] bytes = NativeRuntime.nativeCommand(0, command.toBuilder()
-                    .addWorkerLocalStorageBindings(lease.storageBinding()).build().toByteArray());
+                    .addWorkerLocalStorageBindings(storage).build().toByteArray());
             if (bytes == null || bytes.length == 0 || bytes.length > NativeDatasetControlService.MAX_REQUEST_BYTES) {
                 throw new IllegalStateException("Scalar planning response exceeds its canonical bound");
             }
             var response = RuntimeCommandResponse.parseFrom(bytes);
             if (response.getSuccess()) {
                 var result = response.getPayload().unpack(LanceScalarIndexReadPlanResult.class);
-                NativeScalarIndexReadCodec.requireResult(plan, result);
+                NativeScalarIndexReadCodec.requireResult(plan, result, profile);
                 joined = result.getSdkJoined();
                 requireCurrent(request);
             } else if (!response.hasError()) {
@@ -105,7 +114,7 @@ public final class NativeScalarIndexReadControl implements AutoCloseable {
         }
         var request = command.getPayload().unpack(LanceScalarIndexReadControlRequest.class);
         var plan = request.getPlan();
-        var source = NativeScalarIndexReadCodec.requirePlan(plan, request.getCatalog());
+        var source = NativeScalarIndexReadCodec.requirePlan(plan, request.getCatalog(), profile);
         if (!request.getUnknownFields().asMap().isEmpty() || !request.hasTargetWorker()
                 || !workerId.equals(request.getTargetWorkerId())
                 || !taskAuthority.workerExecutionIdentity().toProto().equals(request.getTargetWorker())

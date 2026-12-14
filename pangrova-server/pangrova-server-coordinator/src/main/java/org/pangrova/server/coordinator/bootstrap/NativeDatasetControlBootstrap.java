@@ -351,7 +351,11 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         if (closed || scalarIndexReadRelease != null) {
             throw new IllegalStateException("Original scalar index selected-read release cannot be replaced");
         }
-        var id = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarReadWorkerId(proof);
+        var cohort = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarReadCohort(proof);
+        if (cohort.kind() != org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ScalarReadKind.SINGLE) {
+            throw new IllegalStateException("Exact-two reads require independently observed original publication");
+        }
+        var id = cohort.workerId();
         var enrolled = new EnrolledWorker(proof, roster.requirePeer(id));
         ports.bindPrivateScalarQualification((query, key, source, predicate) -> {
             var worker = dependencies.workers().get().stream().filter(enrolled::matches).findFirst();

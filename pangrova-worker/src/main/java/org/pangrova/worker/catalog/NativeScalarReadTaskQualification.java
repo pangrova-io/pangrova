@@ -20,12 +20,14 @@ import java.util.Optional;
 @Internal
 public final class NativeScalarReadTaskQualification {
     private final CurrentOwner taskChecks;
+    private final NativeScalarIndexReadCodec.ReadProfile profile;
 
     /** The private host uses the actual running Worker and its loaded Native inventory. */
     public NativeScalarReadTaskQualification(CurrentOwner currentOwner, LanceScalarIndexReadQualification release,
             org.pangrova.protocol.v2.CapabilityInventory actual) {
         this.taskChecks = java.util.Objects.requireNonNull(currentOwner);
         java.util.Objects.requireNonNull(release).requireInventory(actual);
+        this.profile = release.profile();
     }
 
     public static boolean containsScalar(TaskRequest request) {
@@ -40,7 +42,7 @@ public final class NativeScalarReadTaskQualification {
         var split = original.getSplits(0);
         var scalar = split.getFileDetail().getLanceScalarIndex();
         var accepted = scalar.getAcceptedSnapshot();
-        var selected = NativeScalarIndexReadCodec.requireSelection(scalar, split.getCatalog());
+        var selected = NativeScalarIndexReadCodec.requireSelection(scalar, split.getCatalog(), profile);
         requirePredicate(original, split, scalar);
         long bytes = selected.manifest().revision().sizeBytes();
         for (var object : selected.objects()) bytes = Math.addExact(bytes, object.revision().sizeBytes());
@@ -82,12 +84,12 @@ public final class NativeScalarReadTaskQualification {
         }
     }
 
-    private static void requirePredicate(TaskRequest original, org.pangrova.protocol.v2.DataSplit split,
+    private void requirePredicate(TaskRequest original, org.pangrova.protocol.v2.DataSplit split,
             org.pangrova.protocol.v2.LanceScalarIndexReadSelection scalar) {
         var accepted = scalar.getAcceptedSnapshot();
         try {
             var query = Plan.parseFrom(original.getSubstraitPlan());
-            var expected = NativeScalarIndexReadCodec.split(split.getSourceId(), scalar, query);
+            var expected = NativeScalarIndexReadCodec.split(split.getSourceId(), scalar, query, profile);
             if (!expected.equals(split) || !accepted.getTenantId().equals(original.getSecurity().getTenantId())) {
                 throw new IllegalArgumentException("Scalar lookup differs from the original admitted query split");
             }

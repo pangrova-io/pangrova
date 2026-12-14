@@ -278,7 +278,7 @@ proto::RuntimeCommandResponse readPlan(const proto::RuntimeCommand& command) {
   if (!plan.has_accepted_snapshot() || !plan.has_manifest_only() || !plan.has_field_id() ||
       plan.field_id() < 0 || plan.deadline_epoch_ms() == 0 ||
       plan.metadata_budget_bytes() == 0 || plan.metadata_budget_bytes() > kMetadataBytes ||
-      plan.has_max_index_contributors() ||
+      (plan.has_max_index_contributors() && plan.max_index_contributors() != 2) ||
       accepted.size_bytes() == 0 || accepted.size_bytes() > plan.metadata_budget_bytes() ||
       !accepted.has_catalog() || accepted.catalog().SerializeAsString() != request.catalog().SerializeAsString() ||
       accepted.tenant_id() != request.security().tenant_id() || accepted.tenant_id().empty() ||
@@ -292,6 +292,14 @@ proto::RuntimeCommandResponse readPlan(const proto::RuntimeCommand& command) {
   proto::ObjectStoreExecutionBinding local;
   if (!local.ParseFromString(bytes) || !local.has_s3() || local.has_oss()) {
     throw std::invalid_argument("Scalar read planning requires its original qualified S3 provider");
+  }
+  const bool exactTwo = plan.has_max_index_contributors();
+  const auto& scalarMarker = local.qualified_lance_scalar_read();
+  if (exactTwo != local.has_qualified_lance_scalar_read() ||
+      (exactTwo && (!scalarMarker.GetReflection()->GetUnknownFields(scalarMarker).empty() ||
+          !scalarMarker.task_sha256().empty() || !scalarMarker.selection_sha256().empty() ||
+          scalarMarker.metadata_request_sha256() != sha256(request.SerializeAsString())))) {
+    throw std::invalid_argument("Scalar metadata plan differs from the verified original Worker-local read profile");
   }
   const LanceStorageContext storage(bytes);
   auto budget = std::make_shared<resource::TaskObjectReadBudget>(plan.metadata_budget_bytes());
@@ -308,7 +316,8 @@ proto::RuntimeCommandResponse readPlan(const proto::RuntimeCommand& command) {
               local, request.security().tenant_id());
         });
     auto slots = owners.slots();
-    if (lance_ffi_plan_scalar_index_read(reinterpret_cast<const uint8_t*>(planBytes.data()), planBytes.size(),
+    const auto planRead = exactTwo ? lance_ffi_plan_exact_two_scalar_index_read : lance_ffi_plan_scalar_index_read;
+    if (planRead(reinterpret_cast<const uint8_t*>(planBytes.data()), planBytes.size(),
         slots.data(), &returned.value) != 0) {
       failure("Original scalar metadata planning did not join");
     }
@@ -320,7 +329,9 @@ proto::RuntimeCommandResponse readPlan(const proto::RuntimeCommand& command) {
   lease->revokeAndDrain();
   budget->stopAndDrain();
   auto result = decode<proto::LanceScalarIndexReadPlanResult>(returned.bytes());
-  if (!result.sdk_joined() || !result.has_accepted_snapshot() || result.contributor_uuids_size() != 0 ||
+  if (!result.sdk_joined() || !result.has_accepted_snapshot() ||
+      (exactTwo ? !result.segment_uuid().empty() || result.contributor_uuids_size() != 2
+                : result.segment_uuid().size() != 16 || result.contributor_uuids_size() != 0) ||
       result.accepted_snapshot().SerializeAsString() != accepted.SerializeAsString()) {
     throw std::runtime_error("Scalar metadata result lacks its original joined manifest");
   }

@@ -480,7 +480,7 @@ pub(crate) fn exercise_exact_multi_scalar_abi(
         deadline_epoch_ms: now + 60_000, metadata_budget_bytes: METADATA_BUDGET,
         max_index_contributors: Some(2) }.encode_to_vec();
     let mut response = LanceCBuffer::empty();
-    assert_eq!(unsafe { lance_ffi_plan_scalar_index_read(
+    assert_eq!(unsafe { lance_ffi_plan_exact_two_scalar_index_read(
         request.as_ptr(), request.len(), metadata_owner.as_mut_ptr(), &mut response) }, 0);
     let plan = LanceScalarIndexReadPlanResult::decode(
         unsafe { std::slice::from_raw_parts(response.data, response.len) }).unwrap();
@@ -507,7 +507,7 @@ pub(crate) fn exercise_exact_multi_scalar_abi(
     let mut owners = callbacks(&bytes, &closed);
     let task = lance_ffi_selected_read_task_open(now + 60_000, 4096, METADATA_BUDGET, MAX_DECODED_BYTES as u64);
     assert!(!task.is_null());
-    let cursor = unsafe { lance_ffi_selected_scalar_open(
+    let cursor = unsafe { lance_ffi_selected_exact_two_scalar_open(
         task, selection.as_ptr(), selection.len(), owners.as_mut_ptr(), owners.len()) };
     assert!(!cursor.is_null());
     assert!(owners.iter().all(|slot| slot.owner.is_null()));
