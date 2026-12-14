@@ -3579,12 +3579,17 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     /** Pin only the exact accepted original S3 publication with an independently observed B-tree. */
     public Optional<Integer> pinObservedScalarIndex(SourceTableKey key, AcceptedSourceSnapshot source,
-            String field, SnapshotPinOwner owner) {
+            String field, String queryId, SnapshotPinOwner owner) {
         if (!source.deployment().equals(deployment) || !source.tenant().equals(key.tenant())
                 || !source.datasetUri().startsWith("s3://")) {
             throw new IllegalArgumentException("Scalar selection differs from source deployment");
         }
+        if (!owner.equals(new SnapshotPinOwner("scalar-read:" + queryId, 0, source.membershipId()))) {
+            throw new IllegalArgumentException("Scalar selection differs from the original query hold");
+        }
+        var expected = currentOwner.apply(queryId);
         return transaction(connection -> {
+            requireExecutionOwner(connection, expected);
             guard.requireCatalog(connection, key.tenant());
             int id;
             try (var statement = connection.prepareStatement("""

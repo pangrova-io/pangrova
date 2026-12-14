@@ -245,6 +245,7 @@ class JournalManagedSourceReadRootsTest {
 
     static void exerciseRecovery(DataSource source) throws Exception {
         var claim = seedRecovery(source);
+        seedScalarHolds(source);
         assertThatThrownBy(() -> execute(source, "UPDATE task_state_journal SET managed_source_reads=NULL"))
                 .isInstanceOf(SQLException.class).hasMessageContaining("physical drain");
         assertThatThrownBy(() -> execute(source, "TRUNCATE task_state_journal"))
@@ -256,6 +257,8 @@ class JournalManagedSourceReadRootsTest {
                 + "drain_receipt_sha256=repeat('e',64),execution_drained_at=clock_timestamp()"))
                 .isInstanceOf(SQLException.class).hasMessageContaining("irreversible");
         assertThat(confirm(source, claim)).isEqualTo(RecoveredTaskDrainOutcome.PENDING_RECEIPTS);
+        assertThat(new JdbcExecutionAnchorStore(source).releaseDrainedQuery(claim, false)).isFalse();
+        assertThat(releasedSourcePins(source)).isZero();
         assertThat(count(source, "SELECT count(*) FROM execution_anchor WHERE recovery_drain_state=1")).isOne();
         assertThat(terminal(source)).isZero();
         try (var connection = source.getConnection()) {
@@ -271,9 +274,59 @@ class JournalManagedSourceReadRootsTest {
         assertThat(terminal(source)).isOne();
         assertThat(confirm(source, claim)).isEqualTo(RecoveredTaskDrainOutcome.CONFIRMED);
         assertThat(new JdbcExecutionAnchorStore(source).releaseDrainedQuery(claim, false)).isTrue();
+        assertThat(releasedSourcePins(source)).isOne();
+        assertThat(count(source, """
+                SELECT count(*) FROM managed_source_retained_snapshot_pins
+                WHERE owner_namespace='scalar-read:query' AND owner_generation=0
+                  AND owner_attempt=fingerprint AND released_at IS NOT NULL
+                """)).isOne();
         assertThat(held(source)).isZero();
         assertThat(count(source, "SELECT count(*) FROM managed_source_task_read_roots")).isOne();
         assertThat(count(source, "SELECT count(*) FROM task_state_journal")).isZero();
+    }
+
+    @Test
+    void recoveryReleasesScalarHoldFromOriginalQueuedQueryThatIssuedNoWorker() throws Exception {
+        exerciseScalarRecoveryWithoutWorker(MigratedPostgres.create());
+    }
+
+    static void exerciseScalarRecoveryWithoutWorker(DataSource source) throws Exception {
+        seedIssuance(source);
+        seedScalarHolds(source);
+        execute(source, "INSERT INTO query_state_journal(query_id,state,timestamp_ms,event_id)"
+                + " VALUES ('query','QUEUED',1,gen_random_uuid())");
+        var claim = claimQueryRecovery(source);
+        try (var connection = source.getConnection()) {
+            assertThat(JournalTaskDrainSql.observed(connection, Set.of("query", "unseen"))).containsExactly("query");
+            assertThat(JournalTaskDrainSql.pending(connection, claim, 0)).isEmpty();
+        }
+        assertThat(confirm(source, claim)).isEqualTo(RecoveredTaskDrainOutcome.CONFIRMED);
+        assertThat(new JdbcExecutionAnchorStore(source).releaseDrainedQuery(claim, false)).isTrue();
+        assertThat(releasedSourcePins(source)).isOne();
+        assertThat(count(source, """
+                SELECT count(*) FROM managed_source_retained_snapshot_pins
+                WHERE owner_namespace='scalar-read:query' AND owner_generation=0
+                  AND owner_attempt=fingerprint AND released_at IS NOT NULL
+                """)).isOne();
+    }
+
+    private static void seedScalarHolds(DataSource source) throws SQLException {
+        execute(source, """
+                INSERT INTO managed_source_retained_snapshot_pins
+                    (catalog_name,catalog_incarnation,tenant_id,table_id,published_version,fingerprint,
+                     owner_namespace,owner_generation,owner_attempt)
+                SELECT p.catalog_name,p.catalog_incarnation,p.tenant_id,p.table_id,p.published_version,
+                       p.fingerprint,owners.namespace,owners.generation,
+                       CASE WHEN owners.matching_attempt THEN p.fingerprint ELSE repeat('e',64) END
+                FROM managed_source_publications p CROSS JOIN (VALUES
+                    ('scalar-read:query',0,true), ('scalar-read:other',0,true),
+                    ('scalar-read:query',1,true), ('scalar-read:query',0,false),
+                    ('blob-read:query',0,true)) owners(namespace,generation,matching_attempt)
+                """);
+    }
+
+    private static long releasedSourcePins(DataSource source) throws SQLException {
+        return count(source, "SELECT count(*) FROM managed_source_retained_snapshot_pins WHERE released_at IS NOT NULL");
     }
 
     @Test
@@ -356,6 +409,10 @@ class JournalManagedSourceReadRootsTest {
         }
         execute(source, "INSERT INTO query_state_journal(query_id,state,timestamp_ms,event_id)"
                 + " VALUES ('query','QUEUED',1,gen_random_uuid())");
+        return claimQueryRecovery(source);
+    }
+
+    private static ExecutionAnchor claimQueryRecovery(DataSource source) throws SQLException {
         execute(source, "UPDATE execution_anchor SET owner_id='recovery',owner_incarnation='recovery-process',"
                 + "fencing_token=2,recovery_drain_state=1");
         var now = Instant.now();

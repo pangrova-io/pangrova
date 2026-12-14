@@ -302,7 +302,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             var target = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget(
                     id, role.worker().workerExecutionIdentity().toProto(), role.worker().capabilityInventory());
             return dependencies.scalarReads().acquire(owner, key, source, catalog,
-                    pin -> catalog.pinObservedScalarIndex(key, source, predicate.fieldName(), pin))
+                    pin -> catalog.pinObservedScalarIndex(key, source, predicate.fieldName(), owner.queryId(), pin))
                     .map(held -> new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts
                             .ScalarQualification(owner, held.publication(), held.pin(), held.fieldId(), target));
         });
