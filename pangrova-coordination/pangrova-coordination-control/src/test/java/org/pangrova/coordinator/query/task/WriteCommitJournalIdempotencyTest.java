@@ -103,7 +103,7 @@ class WriteCommitJournalIdempotencyTest {
                 qm, tracker, workerManager,
                 null, null, null, null,
                 catalogRegistry, writeCommitTracker, null, null,
-                writeCommitJournal);
+                writeCommitJournal, org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting());
         receiver = new TaskStatusReceiver(deps);
     }
 

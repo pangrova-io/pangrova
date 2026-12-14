@@ -166,7 +166,7 @@ public abstract class VirtualWorkerRoutingIntegrationTestBase extends SqlE2ETest
                         routingQueryManager, routingTaskTracker, routingWorkerManager,
                         null, null, null,
                         routingQueryManager.getStateJournal(),
-                        null, null, dispatcher.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
+                        null, null, dispatcher.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
         coordinatorServer = new CoordinatorHttpServer(
                 0, receiver, routingQueryManager, null);
         startHttpServer(coordinatorServer);
@@ -258,7 +258,7 @@ public abstract class VirtualWorkerRoutingIntegrationTestBase extends SqlE2ETest
                         routingQueryManager, routingTaskTracker, routingWorkerManager,
                         null, null, null,
                         routingQueryManager.getStateJournal(),
-                        null, null, freshDispatcher.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
+                        null, null, freshDispatcher.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
         int prevPort = coordinatorServer.getPort();
         try { coordinatorServer.stop(); } catch (Exception ignored) {}
         coordinatorServer = new CoordinatorHttpServer(prevPort, receiver, routingQueryManager, null);

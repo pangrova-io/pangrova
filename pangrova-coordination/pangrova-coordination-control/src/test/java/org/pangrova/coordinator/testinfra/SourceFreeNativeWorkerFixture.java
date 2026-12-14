@@ -216,7 +216,7 @@ public final class SourceFreeNativeWorkerFixture implements AutoCloseable {
     public void connect(QueryDispatcher dispatcher, CoordinatorTaskTracker tracker,
                         WorkerManager workers, QueryManager queries) {
         receiver = new TaskStatusReceiver(new TaskStatusReceiverContext(queries, tracker, workers,
-                null, null, null, null, null, null, dispatcher.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
+                null, null, null, null, null, null, dispatcher.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
         sink.set(report -> {
             if (!receiver.onTaskStatus(report)) {
                 throw new IllegalStateException("Real Worker report was rejected: " + report.taskId());

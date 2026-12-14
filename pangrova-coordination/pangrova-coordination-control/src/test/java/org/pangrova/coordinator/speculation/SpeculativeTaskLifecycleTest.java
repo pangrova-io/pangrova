@@ -90,7 +90,7 @@ class SpeculativeTaskLifecycleTest {
         launcher.setCancelRetrier(new CoordinatorSpeculativeAttemptCanceller(
                 new org.pangrova.coordinator.task.TaskCancelRetrier(rec, tracker)));
         tracker.addExecutionDrainListener(launcher::executionDrained);
-        receiver = new TaskStatusReceiver(new TaskStatusReceiverContext(            qm(), tracker, wm, launcher, resolver, rec, null, null, null, null, null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
+        receiver = new TaskStatusReceiver(new TaskStatusReceiverContext(            qm(), tracker, wm, launcher, resolver, rec, null, null, null, null, null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
     }
     @Test void slowTask_specLaunched_winnerKept_loserCancelled() {
         // t1-t3 start 1s ago (fast tasks); ts starts 60s ago (straggler: duration >> median*1.5)
@@ -220,7 +220,7 @@ class SpeculativeTaskLifecycleTest {
         };
         receiver = new TaskStatusReceiver(new TaskStatusReceiverContext(
                 qm(), tracker, wm, launcher, resolver, rec,
-                null, null, null, stageCallback, null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
+                null, null, null, stageCallback, null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
         run("to");
         tracker.assignWorker("to", WA);
         String copy = launcher.launchSpeculative("to", WA, QID);
@@ -287,7 +287,7 @@ class SpeculativeTaskLifecycleTest {
         };
         receiver = new TaskStatusReceiver(new TaskStatusReceiverContext(
                 qm(), tracker, wm, launcher, concurrentResolver, rec,
-                null, null, fragments, null, null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
+                null, null, fragments, null, null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
         run("to");
         tracker.assignWorker("to", WA);
         String copy = launcher.launchSpeculative("to", WA, QID);

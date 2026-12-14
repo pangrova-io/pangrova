@@ -63,7 +63,7 @@ public final class SpeculationCompletionFixture {
                         public void onQueryTerminal(String query, java.util.function.Consumer<Boolean> listener) {
                             throw new UnsupportedOperationException("This task-receiver fixture does not own a query DAG");
                         }
-                    }, null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
+                    }, null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
             var original = CanonicalTaskRequestTestFixture.request("original", "query", 1, 0,
                     TaskKind.TASK_KIND_READ, new byte[]{1});
             control.tracker().registerTask("query", "original");

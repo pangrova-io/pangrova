@@ -97,7 +97,7 @@ class DistributedScenarioTest {
         queryManager = nativeWorker.connectAsync(orchestrator, taskTracker, workerManager);
         var receiver = new TaskStatusReceiver(new TaskStatusReceiverContext(queryManager,
                 taskTracker, workerManager, null, null, null, null, null, null,
-                orchestrator.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
+                orchestrator.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
         coordinatorServer = new CoordinatorHttpServer(new java.net.InetSocketAddress("127.0.0.1", 0),
                 new org.pangrova.server.coordinator.http.CoordinatorHttpServerContext(
                         receiver, queryManager, null, null, null, null, null, null));

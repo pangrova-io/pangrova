@@ -213,7 +213,7 @@ class TaskStatusReceiverCommitFinalizationRaceTest {
         TaskStatusReceiverContext deps = new TaskStatusReceiverContext(
                 qm, tracker, workerManager,
                 null, null, null, null,
-                catalogRegistry, writeCommitTracker, null, null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal());
+                catalogRegistry, writeCommitTracker, null, null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting());
         return new Harness(qm, writeCommitTracker, catalogRegistry,
                 new TaskStatusReceiver(deps));
     }
