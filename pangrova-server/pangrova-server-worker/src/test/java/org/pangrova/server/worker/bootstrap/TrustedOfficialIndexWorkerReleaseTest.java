@@ -96,6 +96,19 @@ class TrustedOfficialIndexWorkerReleaseTest {
     }
 
     @Test
+    void signedExactTwoCohortBindsOnlyItsNamedScalarWorker(@TempDir Path root) throws Exception {
+        var selected = signed(root, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ,
+                Set.of(org.pangrova.protocol.catalog.LanceScalarIndexReadQualification.TWO_CONTRIBUTOR_COHORT
+                        + ":two-reader"));
+        var deployment = new WorkerDatasetReleaseDeployment.Roles(Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), Optional.of(selected), Optional.empty(), Optional.empty());
+        var qualification = deployment.indexRoles("two-reader").scalarReadQualification().orElseThrow();
+        assertThat(qualification.profile())
+                .isEqualTo(org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.ReadProfile.EXACT_TWO);
+        assertThat(deployment.indexRoles("single-reader").scalarReadQualification()).isEmpty();
+    }
+
+    @Test
     void scalarDeploymentRequiresBothDistinctNamedProcesses(@TempDir Path root) throws Exception {
         var build = TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD;
         var observe = TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE;

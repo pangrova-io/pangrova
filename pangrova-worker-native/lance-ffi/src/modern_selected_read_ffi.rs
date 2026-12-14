@@ -47,11 +47,11 @@ const MAX_INDEX_ROWS: u64 = 4096;
 // still admits the signed singleton cohort until its independent successor.
 const MAX_SCALAR_CONTRIBUTORS: usize = 64;
 
-fn scalar_roster_limit(single: &[u8], roster: &[Vec<u8>]) -> Result<Option<usize>> {
+fn scalar_roster_limit(single: &[u8], roster: &[Vec<u8>], qualification: bool) -> Result<Option<usize>> {
     if roster.is_empty() && single.len() == 16 {
         return Ok(None);
     }
-    if cfg!(feature = "qualification") && single.is_empty()
+    if qualification && single.is_empty()
         && (2..=MAX_SCALAR_CONTRIBUTORS).contains(&roster.len())
         && roster.iter().all(|uuid| uuid.len() == 16)
         && roster.windows(2).all(|pair| pair[0] < pair[1])
@@ -61,10 +61,10 @@ fn scalar_roster_limit(single: &[u8], roster: &[Vec<u8>]) -> Result<Option<usize
     Err("Scalar selection must name one original contributor form".into())
 }
 
-fn requested_scalar_limit(limit: Option<u32>) -> Result<Option<usize>> {
+fn requested_scalar_limit(limit: Option<u32>, qualification: bool) -> Result<Option<usize>> {
     match limit {
         None => Ok(None),
-        Some(count) if cfg!(feature = "qualification")
+        Some(count) if qualification
             && (2..=MAX_SCALAR_CONTRIBUTORS).contains(&(count as usize)) => Ok(Some(count as usize)),
         Some(_) => Err("Scalar planning does not own a bounded multi-contributor lease".into()),
     }
@@ -78,20 +78,20 @@ mod scalar_roster_tests {
     fn selected_read_has_only_one_canonical_contributor_form() {
         let one = vec![1; 16];
         let two = vec![2; 16];
-        assert_eq!(scalar_roster_limit(&one, &[]).unwrap(), None);
-        assert_eq!(requested_scalar_limit(None).unwrap(), None);
+        assert_eq!(scalar_roster_limit(&one, &[], cfg!(feature = "qualification")).unwrap(), None);
+        assert_eq!(requested_scalar_limit(None, cfg!(feature = "qualification")).unwrap(), None);
         if cfg!(feature = "qualification") {
-            assert_eq!(scalar_roster_limit(&[], &[one.clone(), two.clone()]).unwrap(), Some(2));
-            assert_eq!(requested_scalar_limit(Some(2)).unwrap(), Some(2));
+            assert_eq!(scalar_roster_limit(&[], &[one.clone(), two.clone()], cfg!(feature = "qualification")).unwrap(), Some(2));
+            assert_eq!(requested_scalar_limit(Some(2), cfg!(feature = "qualification")).unwrap(), Some(2));
         } else {
-            assert!(scalar_roster_limit(&[], &[one.clone(), two.clone()]).is_err());
-            assert!(requested_scalar_limit(Some(2)).is_err());
+            assert!(scalar_roster_limit(&[], &[one.clone(), two.clone()], cfg!(feature = "qualification")).is_err());
+            assert!(requested_scalar_limit(Some(2), cfg!(feature = "qualification")).is_err());
         }
-        assert!(scalar_roster_limit(&one, &[one.clone(), two.clone()]).is_err());
-        assert!(scalar_roster_limit(&[], &[one.clone(), one.clone()]).is_err());
-        assert!(scalar_roster_limit(&[], &[two, one]).is_err());
-        assert!(requested_scalar_limit(Some(1)).is_err());
-        assert!(requested_scalar_limit(Some((MAX_SCALAR_CONTRIBUTORS + 1) as u32)).is_err());
+        assert!(scalar_roster_limit(&one, &[one.clone(), two.clone()], cfg!(feature = "qualification")).is_err());
+        assert!(scalar_roster_limit(&[], &[one.clone(), one.clone()], cfg!(feature = "qualification")).is_err());
+        assert!(scalar_roster_limit(&[], &[two, one], cfg!(feature = "qualification")).is_err());
+        assert!(requested_scalar_limit(Some(1), cfg!(feature = "qualification")).is_err());
+        assert!(requested_scalar_limit(Some((MAX_SCALAR_CONTRIBUTORS + 1) as u32), cfg!(feature = "qualification")).is_err());
     }
 }
 
@@ -484,6 +484,21 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_scalar_open(
     task: *mut LanceCSelectedReadTask, bytes: *const u8, len: usize,
     owners: *mut LanceCJoinedReadOwner, owner_count: usize,
 ) -> *mut LanceCSelectedPartition {
+    selected_scalar_open(task, bytes, len, owners, owner_count, false)
+}
+
+// Called only from Native after validating the exact Worker-local selected task.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_selected_exact_two_scalar_open(
+    task: *mut LanceCSelectedReadTask, bytes: *const u8, len: usize,
+    owners: *mut LanceCJoinedReadOwner, owner_count: usize,
+) -> *mut LanceCSelectedPartition {
+    selected_scalar_open(task, bytes, len, owners, owner_count, true)
+}
+
+fn selected_scalar_open(task: *mut LanceCSelectedReadTask, bytes: *const u8, len: usize,
+    owners: *mut LanceCJoinedReadOwner, owner_count: usize, exact_two: bool,
+) -> *mut LanceCSelectedPartition {
     ffi(ptr::null_mut(), || {
         let task = unsafe { task.as_ref() }.ok_or("Missing original scalar SDK task")?;
         remaining_commit_time(task.deadline)?;
@@ -497,7 +512,10 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_scalar_open(
         if request.encode_to_vec().as_slice() != bytes || request.physical_rows == 0
             || request.physical_rows > task.row_bound.min(MAX_INDEX_ROWS)
         { return Err("Invalid original scalar selection identity or row bound".into()); }
-        let contributor_limit = scalar_roster_limit(&request.segment_uuid, &request.contributor_uuids)?;
+        let contributor_limit = scalar_roster_limit(&request.segment_uuid, &request.contributor_uuids, exact_two)?;
+        if contributor_limit != exact_two.then_some(2) {
+            return Err("Scalar selection differs from the original locally qualified read profile".into());
+        }
         let value = request.equals_i64.ok_or("Scalar query lacks its typed equality value")?;
         let accepted = request.accepted_snapshot.as_ref().ok_or("Missing original scalar accepted snapshot")?;
         let receipts = request.exact_read_receipts.as_ref().ok_or("Missing original scalar receipts")?;
@@ -621,6 +639,20 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_official_index_open(
 pub(crate) unsafe extern "C" fn lance_ffi_plan_scalar_index_read(
     bytes: *const u8, len: usize, owner: *mut LanceCJoinedReadOwner, out: *mut LanceCBuffer,
 ) -> i32 {
+    plan_scalar_index_read(bytes, len, owner, out, false)
+}
+
+// Called only by the Native host after validating the Worker-local planning evidence.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_plan_exact_two_scalar_index_read(
+    bytes: *const u8, len: usize, owner: *mut LanceCJoinedReadOwner, out: *mut LanceCBuffer,
+) -> i32 {
+    plan_scalar_index_read(bytes, len, owner, out, true)
+}
+
+fn plan_scalar_index_read(bytes: *const u8, len: usize, owner: *mut LanceCJoinedReadOwner,
+    out: *mut LanceCBuffer, exact_two: bool,
+) -> i32 {
     ffi(-1, || {
         if bytes.is_null() || len == 0 || len > MAX_PARTITION_WIRE_BYTES || owner.is_null() || out.is_null() {
             return Err("Missing bounded original scalar metadata request".into());
@@ -630,7 +662,10 @@ pub(crate) unsafe extern "C" fn lance_ffi_plan_scalar_index_read(
         if request.encode_to_vec().as_slice() != bytes || request.metadata_budget_bytes == 0
             || request.metadata_budget_bytes > METADATA_BUDGET
         { return Err("Invalid original scalar metadata plan bound".into()); }
-        let contributor_limit = requested_scalar_limit(request.max_index_contributors)?;
+        let contributor_limit = requested_scalar_limit(request.max_index_contributors, exact_two)?;
+        if contributor_limit != exact_two.then_some(2) {
+            return Err("Scalar plan differs from the original locally qualified read profile".into());
+        }
         remaining_commit_time(request.deadline_epoch_ms)?;
         let task = LanceCSelectedReadTask { task: Arc::new(JoinedReadTask::default()), runtime: runtime()?,
             deadline: request.deadline_epoch_ms, row_bound: MAX_INDEX_ROWS,

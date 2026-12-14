@@ -8,10 +8,17 @@ import org.pangrova.protocol.v2.CapabilityInventory;
 
 /** Exact independent S3 B-tree equality read evidence, not a source grant or a publication role. */
 @Internal
-public record LanceScalarIndexReadQualification(String acceptanceEvidenceSha256, String nativeInventorySha256) {
+public record LanceScalarIndexReadQualification(String acceptanceEvidenceSha256, String nativeInventorySha256,
+        NativeScalarIndexReadCodec.ReadProfile profile) {
     public static final String COHORT = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY";
+    public static final String TWO_CONTRIBUTOR_COHORT = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY_TWO";
+
+    public LanceScalarIndexReadQualification(String acceptanceEvidenceSha256, String nativeInventorySha256) {
+        this(acceptanceEvidenceSha256, nativeInventorySha256, NativeScalarIndexReadCodec.ReadProfile.SINGLE);
+    }
 
     public LanceScalarIndexReadQualification {
+        java.util.Objects.requireNonNull(profile, "Original scalar read profile");
         if (!Sha256Digests.isSha256Hex(acceptanceEvidenceSha256)
                 || !Sha256Digests.isSha256Hex(nativeInventorySha256)) {
             throw new IllegalArgumentException("Expected accepted original S3 B-tree equality evidence");
