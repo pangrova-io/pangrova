@@ -803,6 +803,8 @@ class JdbcQueryStateJournalIntegrationTest {
                     + "ON materialization.retained_execution_tasks TO " + role);
             statement.execute("GRANT SELECT (issuance_event_id, drained_at) "
                     + "ON managed_source_task_read_roots TO " + role);
+            statement.execute("GRANT SELECT ON compaction_group_attempts, compaction_group_worker_issuances TO "
+                    + role);
         }
     }
 
