@@ -31,8 +31,8 @@ public final class IndexGcExecutor implements PhysicalGcExecutor {
      */
     public IndexGcExecutor(IndexGarbageCollector delegate, Duration minimumRetention) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
-        if (minimumRetention == null || minimumRetention.isNegative() || minimumRetention.isZero()) {
-            throw new IllegalArgumentException("minimumRetention must be positive");
+        if (minimumRetention == null || minimumRetention.isNegative()) {
+            throw new IllegalArgumentException("minimumRetention must be nonnegative");
         }
         this.minimumRetention = minimumRetention;
     }
@@ -50,7 +50,7 @@ public final class IndexGcExecutor implements PhysicalGcExecutor {
     @Override
     public Result collectExact(ExactGcContext context) {
         Objects.requireNonNull(context, "context");
-        GcResult result = delegate.runGc();
+        GcResult result = delegate.runCoordinatedGc(context);
         return new Result(result.orphanedCount(), result.purgedCount(), result.dropped().failedCount());
     }
 }

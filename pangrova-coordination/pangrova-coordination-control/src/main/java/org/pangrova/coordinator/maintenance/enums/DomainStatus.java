@@ -12,6 +12,8 @@ public enum DomainStatus {
     DEFERRED_POLICY,
     /** The domain completed its pass and reported its counters. */
     COMPLETED,
+    /** The captured authority retired after the domain started. */
+    INTERRUPTED,
     /** The domain pass failed; no counter is trusted. */
     FAILED
 }

@@ -3,6 +3,7 @@ package org.pangrova.materialization.kernel.usecase;
 import org.pangrova.materialization.api.enums.GcState;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -100,6 +101,25 @@ class GenerationGarbageCollectorTest {
         assertThat(repository.findReaderPins(HEAD_ID)).extracting(ReaderPin::reader)
                 .containsExactlyInAnyOrder(refresh, live);
         assertThat(store.dropped).isEmpty();
+    }
+
+    @Test
+    void staleEpochBeforePhysicalDropPreservesPendingDecisionForReplay() {
+        repository.putObject(object.publish(HEAD_ID, 0, NOW));
+        repository.putGeneration(published(HEAD_ID, HEAD_ATTEMPT, candidateTable(1), NOW));
+        repository.putGeneration(published(RETIRED_ID, RETIRED_ATTEMPT, candidateTable(0),
+                NOW.minus(Duration.ofHours(2))).retire());
+        var policy = new GcPolicy(RETENTION, 10);
+        assertThatThrownBy(() -> collector.runOnce(policy, () -> {
+            if (!repository.gcLedger().isEmpty()) {
+                throw new java.util.concurrent.CancellationException("retired original lease");
+            }
+        })).isInstanceOf(java.util.concurrent.CancellationException.class);
+        assertThat(store.dropped).isEmpty();
+        assertThat(repository.gcLedger()).singleElement().extracting(GcLedgerEntry::state).isEqualTo(GcState.PENDING);
+        assertThat(collector.runOnce(policy).collected()).isOne();
+        assertThat(store.dropped).containsExactly(candidateTable(0));
+        assertThat(repository.gcLedger()).singleElement().extracting(GcLedgerEntry::state).isEqualTo(GcState.APPLIED);
     }
 
     @Test

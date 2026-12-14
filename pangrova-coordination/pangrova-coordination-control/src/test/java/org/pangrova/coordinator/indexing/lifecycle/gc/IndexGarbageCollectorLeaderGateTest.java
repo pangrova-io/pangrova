@@ -99,6 +99,18 @@ class IndexGarbageCollectorLeaderGateTest {
                 .isPositive();
     }
 
+    @Test
+    void scheduledEntryUsesOnlyItsOriginalIndexLease() {
+        var env = createEnv(true);
+        gc = env.gc;
+        gc.runSafe();
+        int scans = env.store.listStaleCallCount.get();
+        assertThat(scans).isPositive();
+        env.lease.active = false;
+        gc.runSafe();
+        assertThat(env.store.listStaleCallCount.get()).isEqualTo(scans);
+    }
+
     // ── Test infrastructure ─────────────────────────────────────────────
 
     private TestEnv createEnv(boolean isLeader) {
@@ -110,7 +122,7 @@ class IndexGarbageCollectorLeaderGateTest {
         var deps = new IndexGcContext(store, new IndexStorageManager(),
                 descriptor -> new org.pangrova.indexing.storage.LocalFileSystemAccessor(), config, null);
         var collector = new IndexGarbageCollector(deps, null, leaderElection);
-        return new TestEnv(collector, store);
+        return new TestEnv(collector, store, lease);
     }
 
     private static ConnectorAccessorResolver buildResolver() {
@@ -120,25 +132,26 @@ class IndexGarbageCollectorLeaderGateTest {
         return new ConnectorAccessorResolver(registry);
     }
 
-    record TestEnv(IndexGarbageCollector gc, TrackingIndexMetadataStore store) {}
+    record TestEnv(IndexGarbageCollector gc, TrackingIndexMetadataStore store, ControllableLease lease) {}
 
     static final class ControllableLease implements DistributedLease {
-        private final boolean allowAcquire;
+        private boolean active;
+        private LeaseEntry current;
 
         ControllableLease(boolean allowAcquire) {
-            this.allowAcquire = allowAcquire;
+            this.active = allowAcquire;
         }
 
         @Override
         public Optional<LeaseEntry> tryAcquire(String k, String h, Duration d) {
-            return allowAcquire
-                    ? Optional.of(new LeaseEntry(k, h, 1, Instant.now(), Instant.now().plus(d)))
-                    : Optional.empty();
+            if (!active) return Optional.empty();
+            current = new LeaseEntry(k, h, 1, Instant.now(), Instant.now().plus(d));
+            return Optional.of(current);
         }
 
         @Override
         public boolean tryRenew(String k, String h, long e, Duration d) {
-            return allowAcquire;
+            return active && current != null && current.epoch() == e;
         }
 
         @Override
@@ -146,7 +159,7 @@ class IndexGarbageCollectorLeaderGateTest {
 
         @Override
         public Optional<LeaseEntry> currentHolder(String k) {
-            return Optional.empty();
+            return active ? Optional.ofNullable(current) : Optional.empty();
         }
 
     }

@@ -98,6 +98,7 @@ public record GcCoordinatorReport(Map<GcDomain, DomainObservation> observations,
     public boolean isEmpty() {
         return totalReclaimed() == 0 && observations.values().stream().noneMatch(observation ->
                 observation.status() == DomainStatus.FAILED
+                        || observation.status() == DomainStatus.INTERRUPTED
                         || observation.status() == DomainStatus.DEFERRED_POLICY
                         || observation.result().filter(result -> result.failed() > 0).isPresent());
     }

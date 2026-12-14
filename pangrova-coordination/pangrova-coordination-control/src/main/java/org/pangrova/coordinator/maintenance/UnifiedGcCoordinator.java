@@ -15,7 +15,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongPredicate;
 import org.pangrova.coordinator.maintenance.enums.DomainStatus;
 import org.pangrova.coordinator.maintenance.enums.GcDomain;
 
@@ -126,10 +128,7 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
             }
             try {
                 var result = executor.collectExact(new ExactGcContext(startedAt.minus(retention), epoch, cycleId));
-                if (domain != GcDomain.INDEX && result.purged() != 0) {
-                    throw new IllegalStateException("Only an index GC can report purged indexes");
-                }
-                observations.put(domain, DomainObservation.completed(result));
+                observations.put(domain, completed(domain, result));
                 if (result.collected() != 0 || result.purged() != 0 || result.failed() != 0) {
                     LOG.info("event=gc_domain_completed cycleId={} domain={} collected={} purged={} failed={}",
                             cycleId, domain, result.collected(), result.purged(), result.failed());
@@ -147,6 +146,62 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
                     cycleId, report.totalReclaimed(), report.duration().toMillis());
         }
         return report;
+    }
+
+    /** Exact epoch of a particular domain's already-running scheduler. */
+    public record ScheduledFence(GcDomain domain, long epoch, LongPredicate stillOwns) {
+        public ScheduledFence {
+            Objects.requireNonNull(domain, "domain");
+            Objects.requireNonNull(stillOwns, "stillOwns");
+        }
+    }
+
+    /**
+     * One pass on a domain's already scheduled runner. The captured token is never renewed
+     * or replaced here, and cannot authorize another domain. Retirement policy belongs to
+     * the domain owner; this path does not introduce a new cadence or retention setting.
+     */
+    public static DomainObservation runScheduledDomain(PhysicalGcExecutor executor, Clock clock,
+            ScheduledFence fence) {
+        Objects.requireNonNull(executor, "executor");
+        Objects.requireNonNull(clock, "clock");
+        Objects.requireNonNull(fence, "fence");
+        var domain = executor.domain();
+        if (domain != fence.domain()) throw new IllegalArgumentException("GC fence belongs to another domain");
+        long originalEpoch = fence.epoch();
+        if (originalEpoch <= 0 || !fence.stillOwns().test(originalEpoch)) {
+            return DomainObservation.withoutResult(DomainStatus.NOT_RUN);
+        }
+        var retention = executor.minimumRetention();
+        if (retention.isNegative()) throw new IllegalArgumentException("GC domain retention must not be negative");
+        var cycle = "gc-" + UUID.randomUUID();
+        Runnable requireCurrent = () -> {
+            if (!fence.stillOwns().test(originalEpoch)) {
+                throw new CancellationException("Original GC domain lease retired");
+            }
+        };
+        try {
+            requireCurrent.run();
+            var result = executor.collectExact(new ExactGcContext(clock.instant().minus(retention),
+                    OptionalLong.of(originalEpoch), cycle, requireCurrent));
+            requireCurrent.run();
+            var observation = completed(domain, result);
+            if (result.collected() != 0 || result.purged() != 0 || result.failed() != 0) {
+                LOG.info("event=scheduled_gc_domain_completed cycleId={} domain={} collected={} purged={} failed={}",
+                        cycle, domain, result.collected(), result.purged(), result.failed());
+            }
+            return observation;
+        } catch (CancellationException retired) {
+            LOG.debug("event=gc_domain_leader_lost cycleId={} domain={}", cycle, domain);
+            return DomainObservation.withoutResult(DomainStatus.INTERRUPTED);
+        }
+    }
+
+    private static DomainObservation completed(GcDomain domain, PhysicalGcExecutor.Result result) {
+        if (domain != GcDomain.INDEX && result.purged() != 0) {
+            throw new IllegalStateException("Only an index GC can report purged indexes");
+        }
+        return DomainObservation.completed(result);
     }
 
     private Map<GcDomain, DomainObservation> initialObservations() {

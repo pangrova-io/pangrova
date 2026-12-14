@@ -30,7 +30,12 @@ import org.pangrova.materialization.api.port.CommitRecovery;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.materialization.api.port.PhysicalGenerationStore;
 import org.pangrova.materialization.api.port.SourceSnapshotPinner;
+import org.pangrova.coordinator.maintenance.MaterializationGcExecutor;
+import org.pangrova.coordinator.maintenance.UnifiedGcCoordinator;
+import org.pangrova.coordinator.maintenance.UnifiedGcCoordinator.ScheduledFence;
+import org.pangrova.coordinator.maintenance.enums.GcDomain;
 import org.pangrova.materialization.usecase.GcPolicy;
+import org.pangrova.materialization.usecase.GcReport;
 import org.pangrova.materialization.usecase.GenerationGarbageCollector;
 import org.pangrova.materialization.usecase.MaterializationReconciler;
 import org.pangrova.materialization.usecase.MaterializationScheduler;
@@ -63,7 +68,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
     private final QueryManager queryManager;
     private final MaterializationRepository repository;
     private final CommitRecovery recovery;
-    private final GenerationGarbageCollector collector;
+    private final MaterializationGcExecutor generationGc;
     private final SourcePinSweeper sourcePins;
     private final CoordinatorRetainedReadRelease retainedReads;
     private final MaterializationScheduler scheduler;
@@ -97,8 +102,9 @@ public final class MaterializationMaintenance implements AutoCloseable {
         this.queryManager = java.util.Objects.requireNonNull(queryManager, "queryManager");
         this.repository = kernels.repository();
         this.recovery = java.util.Objects.requireNonNull(recovery, "recovery");
-        this.collector = new GenerationGarbageCollector(repository, dependencies.store(),
-                kernels.clock());
+        this.generationGc = new MaterializationGcExecutor(
+                new GenerationGarbageCollector(repository, dependencies.store(), kernels.clock()),
+                dependencies.settings().gcPolicy(), this::reportGenerationGc);
         this.sourcePins = new SourcePinSweeper(repository, dependencies.sourcePinning(),
                 kernels.clock());
         this.retainedReads = kernels.retainedReadRelease();
@@ -139,7 +145,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
     private void tick() {
         long leaderEpoch = coordination.getActiveLeaderEpoch();
         if (!ownsLeadership(leaderEpoch)) return;
-        submit(controlScheduled, controlExecutor, this::runControlPlane,
+        submit(controlScheduled, controlExecutor, () -> runControlPlane(leaderEpoch),
                 "materialization_maintenance_failed");
         scheduledRefreshes.offer(() -> ownsLeadership(leaderEpoch), () -> runSchedule(leaderEpoch));
     }
@@ -178,23 +184,26 @@ public final class MaterializationMaintenance implements AutoCloseable {
     }
 
     /** Reconciliation, source-pin reclamation, and generation GC. */
-    void runControlPlane() {
-        if (!running.get() || !isElected()) {
-            return;
-        }
+    private void runControlPlane(long leaderEpoch) {
+        if (!ownsLeadership(leaderEpoch)) return;
         reconcile();
+        if (!ownsLeadership(leaderEpoch)) return;
         sweepSourceReads();
         try {
-            var report = collector.runOnce(settings.gcPolicy());
-            if (report.scannedGenerationRows() > 0 || report.expiredQueryPins() > 0) {
-                LOG.info("event=materialization_gc examined={} collected={} skipped={} failed={} expiredQueryPins={}"
-                                + " scannedGenerationRows={} scanPages={} sweepExhausted={}",
-                        report.examined(), report.collected(), report.skipped(), report.failed(),
-                        report.expiredQueryPins(), report.scannedGenerationRows(), report.scanPages(),
-                        report.sweepExhausted());
-            }
+            UnifiedGcCoordinator.runScheduledDomain(generationGc, java.time.Clock.systemUTC(),
+                    new ScheduledFence(GcDomain.MATERIALIZATION, leaderEpoch, this::ownsLeadership));
         } catch (RuntimeException failure) {
             LOG.warn("event=materialization_gc_failed error={}", failure.getMessage(), failure);
+        }
+    }
+
+    private void reportGenerationGc(GcReport report) {
+        if (report.scannedGenerationRows() > 0 || report.expiredQueryPins() > 0) {
+            LOG.info("event=materialization_gc examined={} collected={} skipped={} failed={} expiredQueryPins={}"
+                            + " scannedGenerationRows={} scanPages={} sweepExhausted={}",
+                    report.examined(), report.collected(), report.skipped(), report.failed(),
+                    report.expiredQueryPins(), report.scannedGenerationRows(), report.scanPages(),
+                    report.sweepExhausted());
         }
     }
 

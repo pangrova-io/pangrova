@@ -3,6 +3,7 @@ package org.pangrova.coordinator.maintenance;
 import org.junit.jupiter.api.Test;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.coordinator.maintenance.PhysicalGcExecutor.Result;
+import org.pangrova.coordinator.maintenance.UnifiedGcCoordinator.ScheduledFence;
 import org.pangrova.coordination.api.lease.LeaseEntry;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
@@ -21,11 +22,43 @@ import java.util.function.Supplier;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import org.pangrova.coordinator.maintenance.enums.DomainStatus;
 import org.pangrova.coordinator.maintenance.enums.GcDomain;
 
 class UnifiedGcCoordinatorTest {
     private static final Instant NOW = Instant.parse("2026-12-10T00:00:00Z");
+
+    @Test
+    void scheduledPassCannotBorrowAnotherDomainsEpochOrReportRetiredWorkAsCompleted() {
+        var clock = Clock.fixed(NOW, ZoneOffset.UTC);
+        var indexRuns = new java.util.concurrent.atomic.AtomicInteger();
+        var index = executor(GcDomain.INDEX, () -> new Result(indexRuns.incrementAndGet(), 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> UnifiedGcCoordinator.runScheduledDomain(index, clock,
+                new ScheduledFence(GcDomain.MATERIALIZATION, 8, epoch -> true)));
+        assertEquals(DomainStatus.NOT_RUN, UnifiedGcCoordinator.runScheduledDomain(index, clock,
+                new ScheduledFence(GcDomain.INDEX, 7, epoch -> epoch == 8)).status());
+        assertEquals(0, indexRuns.get());
+        assertEquals(DomainStatus.COMPLETED, UnifiedGcCoordinator.runScheduledDomain(index, clock,
+                new ScheduledFence(GcDomain.INDEX, 8, epoch -> epoch == 8)).status());
+
+        var materializationEpoch = new java.util.concurrent.atomic.AtomicLong(7);
+        var materialization = new PhysicalGcExecutor() {
+            @Override public GcDomain domain() { return GcDomain.MATERIALIZATION; }
+            @Override public Duration minimumRetention() { return Duration.ofHours(1); }
+            @Override public Result collectExact(ExactGcContext context) {
+                assertEquals(NOW.minus(Duration.ofHours(1)), context.cutoff());
+                assertEquals(7, context.leaderEpoch().orElseThrow());
+                materializationEpoch.set(9);
+                context.requireCurrent().run();
+                throw new AssertionError("Old authority cannot reach physical work");
+            }
+        };
+        assertEquals(DomainStatus.INTERRUPTED, UnifiedGcCoordinator.runScheduledDomain(
+                materialization, clock, new ScheduledFence(GcDomain.MATERIALIZATION, 7,
+                        epoch -> materializationEpoch.get() == epoch)).status());
+        assertEquals(1, indexRuns.get());
+    }
 
     @Test
     void preservesSeparateIndexCountersAndKnownMaterializationFailures() {

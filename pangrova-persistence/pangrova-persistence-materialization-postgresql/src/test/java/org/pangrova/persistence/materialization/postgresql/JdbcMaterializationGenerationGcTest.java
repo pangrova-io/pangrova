@@ -33,6 +33,37 @@ class JdbcMaterializationGenerationGcTest extends ContainerTestBase {
         verifyPendingReplay(MigratedPostgres.create());
     }
 
+    @Test
+    void revokedEpochAtLockedDropLeavesTheOriginalPendingDecisionReplayable() throws Exception {
+        verifyRevokedDrop(MigratedPostgres.create());
+    }
+
+    static void verifyRevokedDrop(DataSource source) throws Exception {
+        JdbcMaterializationRepositoryTest.verifySuccessiveScheduledPublications(source);
+        Instant now = Instant.now().plusSeconds(60).truncatedTo(ChronoUnit.MICROS);
+        var first = new JdbcMaterializationRepository(source);
+        var generation = first.findCollectableGenerations(now, now, 10).get(0);
+        var entry = first.beginGcDecision(generation, GcLedgerEntry.pending(generation.id(), "owner test", now))
+                .orElseThrow();
+        var actor = new org.pangrova.materialization.api.domain.Principal("system:materialization-gc");
+        var event = new org.pangrova.materialization.api.port.MaterializationEvent(
+                java.util.UUID.randomUUID().toString(),
+                org.pangrova.materialization.api.enums.MaterializationEventType.GC_COLLECTED,
+                generation.object(), Optional.empty(), Optional.of(generation.producingAttempt()),
+                Optional.of(generation.id()), Optional.empty(), actor, actor, "owner test", now);
+        assertThatThrownBy(() -> first.collectGeneration(generation, entry, event, () -> {
+            throw new java.util.concurrent.CancellationException("retired epoch");
+        })).isInstanceOf(java.util.concurrent.CancellationException.class);
+        var second = new JdbcMaterializationRepository(source);
+        assertThat(second.beginGcDecision(generation, GcLedgerEntry.pending(generation.id(), "owner test", now)))
+                .contains(entry);
+        var drops = new java.util.concurrent.atomic.AtomicInteger();
+        assertThat(second.collectGeneration(generation, entry, event, drops::incrementAndGet)).isTrue();
+        assertThat(drops.get()).isOne();
+        assertThat(second.findGcHistory(generation.object().tenant(), Optional.of(generation.object()), 10))
+                .anyMatch(item -> item.state() == GcState.APPLIED);
+    }
+
     static void verifyPendingReplay(DataSource source) throws Exception {
         JdbcMaterializationRepositoryTest.verifySuccessiveScheduledPublications(source);
         Instant future = Instant.now().plusSeconds(60).truncatedTo(ChronoUnit.MICROS);

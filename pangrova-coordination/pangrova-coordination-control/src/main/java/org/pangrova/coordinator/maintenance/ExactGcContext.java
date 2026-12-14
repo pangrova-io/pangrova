@@ -15,13 +15,20 @@ import java.util.OptionalLong;
  * @param cutoff       newest instant still protected: only items strictly older than it are eligible
  * @param leaderEpoch  durable fencing epoch of the current maintenance leader
  * @param cycleId      unique identifier for this GC cycle (for ledger correlation)
+ * @param requireCurrent callback checking the same domain's original fencing token
  */
-public record ExactGcContext(Instant cutoff, OptionalLong leaderEpoch, String cycleId) {
+public record ExactGcContext(Instant cutoff, OptionalLong leaderEpoch, String cycleId, Runnable requireCurrent) {
+
+    /** Legacy coordinator/test context; scheduled production passes supply a live checker. */
+    public ExactGcContext(Instant cutoff, OptionalLong leaderEpoch, String cycleId) {
+        this(cutoff, leaderEpoch, cycleId, () -> {});
+    }
 
     public ExactGcContext {
         Objects.requireNonNull(cutoff, "cutoff");
         Objects.requireNonNull(leaderEpoch, "leaderEpoch");
         Objects.requireNonNull(cycleId, "cycleId");
+        Objects.requireNonNull(requireCurrent, "requireCurrent");
         if (cycleId.isBlank()) {
             throw new IllegalArgumentException("cycleId must not be blank");
         }

@@ -59,10 +59,17 @@ public final class GenerationGarbageCollector {
      * @return collection counters
      */
     public GcReport runOnce(GcPolicy policy) {
+        return runOnce(policy, () -> {});
+    }
+
+    /** Run under the caller's existing lease, without giving this collector another leader identity. */
+    public GcReport runOnce(GcPolicy policy, Runnable requireCurrent) {
+        java.util.Objects.requireNonNull(requireCurrent, "requireCurrent");
         if (policy == null) {
             throw new IllegalArgumentException("policy must not be null");
         }
         Instant now = clock.now();
+        requireCurrent.run();
         int expiredQueryPins = repository.purgeExpiredReaderPins(now, GcPolicy.EXPIRED_QUERY_PIN_BATCH_SIZE);
         int examined = 0;
         int collected = 0;
@@ -73,12 +80,14 @@ public final class GenerationGarbageCollector {
         boolean exhausted = false;
         while (pages < GcPolicy.MAX_GENERATION_SCAN_PAGES && examined < policy.batchSize()) {
             int pageSize = Math.min(policy.batchSize() - examined, GcPolicy.MAX_GENERATION_SCAN_PAGE_SIZE);
+            requireCurrent.run();
             var page = repository.scanGenerationGcPage(now, now.minus(policy.retention()), pageSize);
             pages++;
             visited += page.visited();
             for (Generation generation : page.candidates()) {
                 examined++;
-                switch (collect(generation, now)) {
+                requireCurrent.run();
+                switch (collect(generation, now, requireCurrent)) {
                     case COLLECTED -> collected++;
                     case SKIPPED -> skipped++;
                     case FAILED -> failed++;
@@ -87,6 +96,7 @@ public final class GenerationGarbageCollector {
             }
             // A crash before acknowledgement replays the page. An ordinary physical drop
             // failure does not hold later pages hostage; it is retried next sweep.
+            requireCurrent.run();
             if (!repository.completeGenerationGcPage(page)) {
                 break;
             }
@@ -98,7 +108,7 @@ public final class GenerationGarbageCollector {
         return new GcReport(examined, collected, skipped, failed, expiredQueryPins, visited, pages, exhausted);
     }
 
-    private GenerationGcOutcome collect(Generation generation, Instant now) {
+    private GenerationGcOutcome collect(Generation generation, Instant now, Runnable requireCurrent) {
         if (!generation.state().canTransitionTo(GenerationState.COLLECTED)) {
             return GenerationGcOutcome.SKIPPED;
         }
@@ -115,8 +125,14 @@ public final class GenerationGarbageCollector {
         try {
             boolean collectedNow = repository.collectGeneration(generation, entry,
                     event(generation, now),
-                    () -> store.drop(generation));
+                    () -> {
+                        requireCurrent.run();
+                        store.drop(generation);
+                    });
             return collectedNow ? GenerationGcOutcome.COLLECTED : GenerationGcOutcome.SKIPPED;
+        } catch (java.util.concurrent.CancellationException retired) {
+            // Leave the existing pending decision to its original next lease holder.
+            throw retired;
         } catch (RuntimeException failure) {
             markFailed(entry, failure);
             return GenerationGcOutcome.FAILED;
