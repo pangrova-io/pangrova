@@ -267,7 +267,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             }
             // The original accepted request holds the SDK summary. Do not reopen the latest snapshot
             // or use physical records as a logical count for primary-key tables.
-            var snapshot = PaimonRetainedPublicationTag.requireSnapshot(publication, accepted.original().requestWire());
+            var snapshot = PaimonAcceptedSnapshot.require(accepted);
             host.validate(publication, owner);
             Long rows = snapshot.totalRecordCount();
             return new TableStatistics(rows == null ? -1 : rows, -1);

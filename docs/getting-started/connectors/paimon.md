@@ -399,6 +399,8 @@ acceptance work.
 Schema discovery alone leaves statistics unknown for a published snapshot.
 An authorized statistics request for a retained append table can use the
 original accepted snapshot's row estimate without opening object storage.
+The statistics reader and the retained SDK snapshot loader both verify the
+original commit kind, parent, and member digest before consuming the summary.
 Byte size, work units, and column statistics are not inferred from that summary;
 primary-key tables do not use its physical record count as a logical estimate.
 After the reader holds the original publication and verifies its complete

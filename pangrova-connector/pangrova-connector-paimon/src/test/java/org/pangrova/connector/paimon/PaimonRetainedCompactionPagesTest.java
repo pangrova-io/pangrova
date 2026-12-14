@@ -133,6 +133,7 @@ class PaimonRetainedCompactionPagesTest {
                 serialized, Sha256Digests.sha256Hex(serialized));
         var permits = new AtomicInteger();
         var wrongReceipt = new AtomicBoolean();
+        var wrongKind = new AtomicBoolean();
         var pins = new HashMap<PaimonRetainedPublication, SnapshotPinOwner>();
         var authority = new ConnectorQueryAuthority() {
             @Override public String queryId() { return "retained-statistics"; }
@@ -159,6 +160,8 @@ class PaimonRetainedCompactionPagesTest {
                         assertThat(permits.get()).isPositive();
                         assertThat(args[1]).isEqualTo(pins.get(args[0])).isNotNull();
                         if (method.getName().equals("validate")) yield null;
+                        if (wrongKind.get()) yield new PaimonAcceptedRequest(current.accepted(), current.original(),
+                                PaimonAcceptedRequestKind.COMPACT);
                         yield !wrongReceipt.get() && first.accepted().equals(args[0]) ? first : current;
                     }
                     default -> throw new AssertionError(method);
@@ -182,6 +185,9 @@ class PaimonRetainedCompactionPagesTest {
         wrongReceipt.set(true);
         assertThatThrownBy(() -> reads.getTableStatistics(session, table.withTimeTravelSnapshot("1")))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("selected publication");
+        wrongKind.set(true);
+        assertThatThrownBy(() -> reads.getTableStatistics(session, table))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("COMPACT");
         assertThat(permits.get()).isZero();
     }
 
