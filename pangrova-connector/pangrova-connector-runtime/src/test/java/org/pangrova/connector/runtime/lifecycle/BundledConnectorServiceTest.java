@@ -40,7 +40,8 @@ class BundledConnectorServiceTest {
     void resolvesPrivateServiceFromTheAdmittedBundledArtifactOnly() throws Exception {
         Path jar = writeJar(root.resolve("bundled.jar"), true);
         try (var loader = bundledLoader(jar);
-                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty())) {
+                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty(),
+                        TestConnectorServiceDiscovery.INSTANCE)) {
             var factory = plugins.registry().require("bundled-test");
             var service = plugins.bundledService("bundled-test", Runnable.class).orElseThrow();
             assertThat(factory.getClass().getClassLoader()).isSameAs(loader);
@@ -48,7 +49,8 @@ class BundledConnectorServiceTest {
             assertThat(service.getClass().getProtectionDomain().getCodeSource().getLocation())
                     .isEqualTo(factory.getClass().getProtectionDomain().getCodeSource().getLocation());
             service.run();
-            try (var worker = ConnectorPluginInventory.open(loader, ConnectorRole.WORKER, Optional.empty())) {
+            try (var worker = ConnectorPluginInventory.open(loader, ConnectorRole.WORKER, Optional.empty(),
+                        TestConnectorServiceDiscovery.INSTANCE)) {
                 assertThat(worker.bundledService("bundled-test", Runnable.class)).isEmpty();
             }
         }
@@ -58,7 +60,8 @@ class BundledConnectorServiceTest {
     void bundledServiceLeasesPinTheRoleUntilEveryJoinedDrainCompletes() throws Exception {
         Path jar = writeJar(root.resolve("leased.jar"), true);
         try (var loader = bundledLoader(jar);
-                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty());
+                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty(),
+                        TestConnectorServiceDiscovery.INSTANCE);
                 var first = plugins.acquireService("bundled-test", Runnable.class).orElseThrow();
                 var second = plugins.acquireBundledService("bundled-test", Runnable.class).orElseThrow()) {
             ClassLoader host = Thread.currentThread().getContextClassLoader();
@@ -89,7 +92,8 @@ class BundledConnectorServiceTest {
     void bundledJoinedCallCannotBeCountedAsReleasedWhileItsOwnerIsRunning() throws Exception {
         Path jar = writeJar(root.resolve("call.jar"), true);
         try (var loader = bundledLoader(jar);
-                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty());
+                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty(),
+                        TestConnectorServiceDiscovery.INSTANCE);
                 var lease = plugins.acquireService("bundled-test", Runnable.class).orElseThrow()) {
             var entered = new java.util.concurrent.CountDownLatch(1);
             var release = new java.util.concurrent.CountDownLatch(1);
@@ -126,7 +130,8 @@ class BundledConnectorServiceTest {
     void bundledFormatLeaseOwnsNestedColumnarSinkUntilItsActualDrain() throws Exception {
         Path jar = writeJar(root.resolve("page-sink.jar"), true);
         try (var loader = bundledLoader(jar);
-                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty());
+                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty(),
+                        TestConnectorServiceDiscovery.INSTANCE);
                 var lease = plugins.acquireBundledService("bundled-test", Runnable.class).orElseThrow()) {
             var host = Thread.currentThread().getContextClassLoader();
             var hostContext = ConnectorServiceLease.captureHostContext();
@@ -157,7 +162,8 @@ class BundledConnectorServiceTest {
     void selectedServiceInterfaceCarriesCheckedExceptionsAndJoinedOwnerContext() throws Exception {
         Path jar = writeJar(root.resolve("scoped-contract.jar"), true);
         try (var loader = bundledLoader(jar);
-                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty());
+                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty(),
+                        TestConnectorServiceDiscovery.INSTANCE);
                 var lease = plugins.acquireBundledService("bundled-test", java.util.concurrent.Callable.class)
                         .orElseThrow()) {
             var host = Thread.currentThread().getContextClassLoader();
@@ -176,7 +182,7 @@ class BundledConnectorServiceTest {
     void ordinaryIsolatedConnectorDoesNotInstallPrivateBundledService() throws Exception {
         writeJar(Files.createDirectory(root.resolve("isolated")).resolve("connector.jar"), true);
         try (var plugins = ConnectorPluginInventory.open(getClass().getClassLoader(),
-                ConnectorRole.COORDINATOR, Optional.of(root))) {
+                ConnectorRole.COORDINATOR, Optional.of(root), TestConnectorServiceDiscovery.INSTANCE)) {
             assertThat(plugins.registry().names()).contains("bundled-test");
             assertThat(plugins.bundledService("bundled-test", Runnable.class)).isEmpty();
             assertThat(plugins.acquireBundledService("bundled-test", Runnable.class)).isEmpty();
@@ -197,7 +203,8 @@ class BundledConnectorServiceTest {
     void installedBundledFactoryRequiresItsServiceDeclaration() throws Exception {
         Path jar = writeJar(root.resolve("incomplete.jar"), false);
         try (var loader = bundledLoader(jar);
-                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty())) {
+                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty(),
+                        TestConnectorServiceDiscovery.INSTANCE)) {
             assertThatThrownBy(() -> plugins.bundledService("bundled-test", Runnable.class))
                     .isInstanceOf(ConfigurationException.class).hasMessageContaining("Expected one bundled");
             assertThatThrownBy(() -> plugins.acquireBundledService("bundled-test", Runnable.class))

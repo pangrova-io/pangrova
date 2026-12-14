@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
@@ -78,7 +79,8 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
         this.nativeControl = java.util.Objects.requireNonNull(nativeControl, "nativeControl");
         this.sourceCatalog = java.util.Objects.requireNonNull(sourceCatalog);
         this.externalRegistration = java.util.Objects.requireNonNull(externalRegistration);
-        this.plugins = ConnectorPluginInventory.open(spiClassLoader, ConnectorRole.COORDINATOR, pluginDirectory);
+        this.plugins = ConnectorPluginInventory.open(spiClassLoader, ConnectorRole.COORDINATOR, pluginDirectory,
+                ConnectorServiceContracts.INSTANCE);
     }
 
     @Override

@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.pangrova.protocol.catalog.enums.PaimonCompactionPreparationPhase;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
@@ -107,7 +108,7 @@ public final class PaimonPreparedRecoveryProcess {
         var genericRetirements = new AtomicInteger();
         var qualifications = new AtomicInteger();
         try (var inventory = ConnectorPluginInventory.open(PaimonPreparedRecoveryProcess.class.getClassLoader(),
-                     ConnectorRole.COORDINATOR, Optional.empty());
+                     ConnectorRole.COORDINATOR, Optional.empty(), ConnectorServiceContracts.INSTANCE);
                 var ha = new HighAvailabilityCoordinationService(leases,
                         new HighAvailabilityCoordinationService.CoordinationConfig(120_000, 30_000), anchors);
                 var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000));

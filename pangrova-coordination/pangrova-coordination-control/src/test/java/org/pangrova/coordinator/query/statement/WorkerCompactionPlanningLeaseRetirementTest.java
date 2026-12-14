@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.statement;
 
+import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
@@ -54,7 +55,7 @@ class WorkerCompactionPlanningLeaseRetirementTest {
     @Test
     void failedCursorJoinStillRetiresTheOriginalPlanningLease() throws Exception {
         try (var inventory = ConnectorPluginInventory.open(getClass().getClassLoader(),
-                ConnectorRole.COORDINATOR, Optional.empty());
+                ConnectorRole.COORDINATOR, Optional.empty(), ConnectorServiceContracts.INSTANCE);
                 var acquired = inventory.acquireService(PROVIDER, RecordedCompactionPlanningFactory.class)
                         .orElseThrow()) {
             var service = typed(acquired);
@@ -75,7 +76,7 @@ class WorkerCompactionPlanningLeaseRetirementTest {
     @Test
     void abandonedCursorIsReportedAfterTheGrantIsRetired() throws Exception {
         try (var inventory = ConnectorPluginInventory.open(getClass().getClassLoader(),
-                ConnectorRole.COORDINATOR, Optional.empty());
+                ConnectorRole.COORDINATOR, Optional.empty(), ConnectorServiceContracts.INSTANCE);
                 var acquired = inventory.acquireService(PROVIDER, RecordedCompactionPlanningFactory.class)
                         .orElseThrow()) {
             var service = typed(acquired);
@@ -92,7 +93,7 @@ class WorkerCompactionPlanningLeaseRetirementTest {
     @Test
     void joinedCursorRetiresOnceAndReleasesTheInventoryRole() throws Exception {
         try (var inventory = ConnectorPluginInventory.open(getClass().getClassLoader(),
-                ConnectorRole.COORDINATOR, Optional.empty());
+                ConnectorRole.COORDINATOR, Optional.empty(), ConnectorServiceContracts.INSTANCE);
                 var acquired = inventory.acquireService(PROVIDER, RecordedCompactionPlanningFactory.class)
                         .orElseThrow()) {
             var service = typed(acquired);

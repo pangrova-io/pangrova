@@ -354,7 +354,7 @@ class ConnectorPluginInventoryTest {
                     var loader = isolation.createClassLoader(name, urls, host);
                     captured.add(loader);
                     return loader;
-                });
+                }, TestConnectorServiceDiscovery.INSTANCE);
         var factory = plugins.registry().require("test-plugin");
         var connector = factory.create("runtime", Map.of(), null);
         var metadata = connector.getMetadata(null);
@@ -554,7 +554,7 @@ class ConnectorPluginInventoryTest {
                     var loader = isolation.createClassLoader(name, urls, host);
                     loaders.add(loader);
                     return loader;
-                })).isInstanceOf(ConfigurationException.class)
+                }, TestConnectorServiceDiscovery.INSTANCE)).isInstanceOf(ConfigurationException.class)
                 .hasMessageContaining("Duplicate ConnectorFactory");
         assertThat(loaders).hasSize(2).allSatisfy(loader ->
                 assertThat(loader.getResource("plugin-test-resource")).isNull());
@@ -578,13 +578,14 @@ class ConnectorPluginInventoryTest {
             assertThat(plugins.registry().names()).isEmpty();
         }
         assertThatThrownBy(() -> ConnectorPluginInventory.open(parent, ConnectorRole.WORKER,
-                Optional.of(root.resolve("missing")))).isInstanceOf(ConfigurationException.class);
+                Optional.of(root.resolve("missing")), TestConnectorServiceDiscovery.INSTANCE))
+                .isInstanceOf(ConfigurationException.class);
         Files.createDirectory(root.resolve("missing-provider"));
         assertThatThrownBy(() -> open(ConnectorRole.COORDINATOR)).hasMessageContaining("No connector factory");
     }
 
     private ConnectorPluginInventory open(ConnectorRole role) {
-        return ConnectorPluginInventory.open(parent, role, Optional.of(root));
+        return ConnectorPluginInventory.open(parent, role, Optional.of(root), TestConnectorServiceDiscovery.INSTANCE);
     }
 
     private Path writePluginJar(String directory, boolean includeFactory) throws IOException {

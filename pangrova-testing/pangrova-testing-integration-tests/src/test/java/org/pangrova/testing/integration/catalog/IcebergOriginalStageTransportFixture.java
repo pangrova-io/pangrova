@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
@@ -53,7 +54,7 @@ record IcebergOriginalStageTransportFixture(TestTlsAuthority ca,
             var credential = UUID.randomUUID().toString();
             var credentialFile = Files.writeString(directory.resolve("worker-credential"), credential);
             inventory = ConnectorPluginInventory.open(IcebergOriginalStageTransportFixture.class.getClassLoader(),
-                    ConnectorRole.WORKER, Optional.empty());
+                    ConnectorRole.WORKER, Optional.empty(), ConnectorServiceContracts.INSTANCE);
             workerFormat = inventory.acquireService(context.source().declaration().provider(),
                     IcebergCompactionCatalogFormat.class).orElseThrow();
             var channel = new CompactionStageChannel(URI.create("https://localhost:" + port),

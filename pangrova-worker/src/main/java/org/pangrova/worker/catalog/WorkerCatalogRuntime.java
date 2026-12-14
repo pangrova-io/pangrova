@@ -1,5 +1,6 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
@@ -220,7 +221,8 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             Optional<ConfiguredPaimonRole> configuredPaimon, Optional<ConfiguredIcebergRole> configuredIceberg) {
         var client = new CatalogDeploymentClient(coordinatorUrl, internalAuthSecret);
         var secrets = SecretResolverRegistry.discover(classLoader);
-        var plugins = ConnectorPluginInventory.open(classLoader, ConnectorRole.WORKER, pluginDirectory);
+        var plugins = ConnectorPluginInventory.open(classLoader, ConnectorRole.WORKER, pluginDirectory,
+                ConnectorServiceContracts.INSTANCE);
         Optional<PaimonIssuedTaskRuntime> issued = Optional.empty();
         try {
             issued = issuedPaimon.apply(plugins);

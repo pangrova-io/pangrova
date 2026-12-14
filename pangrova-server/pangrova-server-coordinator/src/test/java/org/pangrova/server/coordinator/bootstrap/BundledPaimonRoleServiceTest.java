@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
@@ -13,7 +14,8 @@ class BundledPaimonRoleServiceTest {
     @Test
     void installedPaimonFormatAndFactoryHaveOneArtifactForBothRoles() {
         for (var role : ConnectorRole.values()) {
-            try (var inventory = ConnectorPluginInventory.open(getClass().getClassLoader(), role, Optional.empty())) {
+            try (var inventory = ConnectorPluginInventory.open(getClass().getClassLoader(), role, Optional.empty(),
+                    ConnectorServiceContracts.INSTANCE)) {
                 var factory = inventory.registry().require("paimon");
                 var service = inventory.bundledService("paimon", PaimonCatalogFormat.class).orElseThrow();
                 assertThat(service.getClass().getProtectionDomain().getCodeSource().getLocation())

@@ -10,6 +10,7 @@ import org.pangrova.connector.api.plugin.ConnectorFactory;
 import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
+import org.pangrova.connector.api.plugin.ConnectorServiceDiscovery;
 import org.pangrova.connector.runtime.classloader.DefaultConnectorClassLoaderFactory;
 import org.pangrova.connector.runtime.classloader.ConnectorClassLoaderFactory;
 import org.pangrova.connector.runtime.classloader.PluginClassLoader;
@@ -31,6 +32,7 @@ import java.util.Set;
 /** Role inventory; closing admission retains undrained plugin installations for a sequential retry. */
 public final class ConnectorPluginInventory implements ConnectorServiceAccess, AutoCloseable {
     private final List<ConnectorPluginInstallation> installations;
+    private final ConnectorServiceDiscovery serviceDiscovery;
     private ConnectorFactoryRegistry registry;
     // Bundled providers borrow the host loader, but their executable service
     // lifetimes still belong to this role's inventory.
@@ -38,20 +40,24 @@ public final class ConnectorPluginInventory implements ConnectorServiceAccess, A
     private int bundledServices;
 
     private ConnectorPluginInventory(ConnectorFactoryRegistry registry,
-            List<ConnectorPluginInstallation> installations) {
+            List<ConnectorPluginInstallation> installations, ConnectorServiceDiscovery serviceDiscovery) {
         this.registry = registry;
         this.installations = installations;
+        this.serviceDiscovery = serviceDiscovery;
     }
 
     /** Discovers bundled factories and every configured plugin before publishing any factories. */
-    public static ConnectorPluginInventory open(ClassLoader parent, ConnectorRole role, Optional<Path> root) {
-        return open(parent, role, root, new DefaultConnectorClassLoaderFactory(SharedPackagePolicy.NARROW, Set.of()));
+    public static ConnectorPluginInventory open(ClassLoader parent, ConnectorRole role, Optional<Path> root,
+            ConnectorServiceDiscovery serviceDiscovery) {
+        return open(parent, role, root,
+                new DefaultConnectorClassLoaderFactory(SharedPackagePolicy.NARROW, Set.of()), serviceDiscovery);
     }
 
     static ConnectorPluginInventory open(ClassLoader parent, ConnectorRole role, Optional<Path> root,
-            ConnectorClassLoaderFactory isolation) {
+            ConnectorClassLoaderFactory isolation, ConnectorServiceDiscovery serviceDiscovery) {
         Objects.requireNonNull(role, "role");
         Objects.requireNonNull(parent, "parent");
+        Objects.requireNonNull(serviceDiscovery, "serviceDiscovery");
         var factories = new ArrayList<ConnectorFactory>();
         ServiceLoader.load(ConnectorFactory.class, parent).forEach(factories::add);
         List<ConnectorPluginInstallation> installations = new ArrayList<>();
@@ -71,7 +77,8 @@ public final class ConnectorPluginInventory implements ConnectorServiceAccess, A
                     }
                 }
             }
-            return new ConnectorPluginInventory(ConnectorFactoryRegistry.of(factories, role), installations);
+            return new ConnectorPluginInventory(ConnectorFactoryRegistry.of(factories, role), installations,
+                    serviceDiscovery);
         } catch (IOException failure) {
             var invalid = new ConfigurationException(PangrovaErrorCode.CONFIG_INVALID_VALUE,
                     "Cannot scan connector plugin directory " + root, failure);
@@ -180,7 +187,7 @@ public final class ConnectorPluginInventory implements ConnectorServiceAccess, A
             return Optional.empty();
         }
         var factory = installed.get().getClass();
-        var providers = ServiceLoader.load(service, factory.getClassLoader()).stream().toList();
+        var providers = serviceDiscovery.providers(service, factory.getClassLoader());
         if (providers.size() != 1 || !sameArtifact(factory, providers.get(0).type())) {
             throw new ConfigurationException(PangrovaErrorCode.CONFIG_INVALID_VALUE,
                     "Expected one bundled " + service.getName() + " from connector '" + provider + "'");
@@ -229,8 +236,8 @@ public final class ConnectorPluginInventory implements ConnectorServiceAccess, A
         bundledServices--;
     }
 
-    private static <T> Optional<T> findService(Class<?> factory, Class<T> service) {
-        var matching = ServiceLoader.load(service, factory.getClassLoader()).stream()
+    private <T> Optional<T> findService(Class<?> factory, Class<T> service) {
+        var matching = serviceDiscovery.providers(service, factory.getClassLoader()).stream()
                 .filter(provider -> sameArtifact(factory, provider.type())).limit(2).toList();
         if (matching.size() > 1) {
             throw new ConfigurationException(PangrovaErrorCode.CONFIG_INVALID_VALUE,

@@ -1,5 +1,6 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -166,7 +167,7 @@ class WorkerCatalogRetirementTest {
             try {
                 Path pluginRoot = installPlugin(root);
                 opened = ConnectorPluginInventory.open(RetirementProbeFactory.class.getClassLoader(),
-                        ConnectorRole.WORKER, Optional.of(pluginRoot));
+                        ConnectorRole.WORKER, Optional.of(pluginRoot), ConnectorServiceContracts.INSTANCE);
                 registry = new WorkerCatalogRegistry(new CatalogDeploymentClient(
                         "http://127.0.0.1:" + coordinator.getAddress().getPort(), SECRET), opened,
                         reference -> { throw new IllegalStateException("Unexpected secret reference"); }, 2);
