@@ -132,7 +132,7 @@ class _BoundedRowGroups:
                 self.flush()
 
 
-def _footer(request):
+def range_footer(request):
     # Exact original manifest and projection plus this file's immutable global
     # interval. It carries no grant, credential, physical URI, or Flight ticket.
     return json.dumps({"layout": LAYOUT, "range": DatasetRangeCheckpoint.begin(request).to_dict()},
@@ -232,7 +232,7 @@ def export_parquet(factory, request, checkpoint, work_dir, publish, *,
     if remaining is None:
         return checkpoint
     part = replace(remaining, stop=min(remaining.stop, remaining.start + max_rows))
-    footer = _footer(part)
+    footer = range_footer(part)
     with tempfile.TemporaryDirectory(prefix=".dataset-parquet-", dir=work_dir) as stage:
         artifact = Path(stage) / "data.parquet"
         schema = None

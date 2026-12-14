@@ -4,6 +4,8 @@ import hashlib
 import os
 from pathlib import Path
 import struct
+import subprocess
+from tempfile import TemporaryDirectory
 import sys
 from unittest import TestCase
 
@@ -41,7 +43,7 @@ def verify_sample(check, sample):
     return hashlib.sha256(bytes(frame.rgb8) + bytes(frame.depth_mm_le)).digest()
 
 
-def main(origins):
+def main(origins, lerobot_python=None):
     sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/python"))
     from rgbd_observations import OBSERVATION_COLUMNS, insert_features, nearest_frames, observations
 
@@ -66,7 +68,25 @@ def main(origins):
         query_id, result = nearest_frames(client, table, (139, 140, 141, 3796), 3)
         check.assertEqual(result, [(7, 0.0), (6, 10.0), (8, 12.0)])
         digest = hashlib.sha256(b"".join(hashes[i] for i in range(12))).hexdigest()
-    print(f"RGB-D manifest={manifest.manifest_sha256} digest={digest} frames=12 nearest=7 query={query_id}")
+        trainer = ""
+        if lerobot_python is not None:
+            from lerobot_rgbd import export_snapshot
+
+            with TemporaryDirectory() as temp:
+                file = Path(temp) / "observations.arrow"
+                checksum = export_snapshot(connect, files, space, manifest, file)
+                # Run the external reader offline, without passing SDK credentials to the trainer.
+                env = {name: os.environ[name] for name in ("HOME", "PATH", "TMPDIR") if name in os.environ}
+                env.update(HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", OMP_NUM_THREADS="1")
+                result = subprocess.run(
+                    [lerobot_python, "-I", str(Path(__file__).with_name("lerobot_reopen.py")),
+                     str(file), checksum, manifest.manifest_sha256, digest],
+                    env=env, check=True, timeout=90, stdout=subprocess.PIPE, text=True)
+                report = result.stdout.splitlines()[-1]
+                check.assertRegex(report, rf"^LeRobot [^ ]+ manifest={manifest.manifest_sha256} "
+                                          rf"digest={digest} ipc={checksum} frames=12 max=[0-3]$")
+                trainer = " " + report
+    print(f"RGB-D manifest={manifest.manifest_sha256} digest={digest} frames=12 nearest=7 query={query_id}{trainer}")
 
 
 if __name__ == "__main__":

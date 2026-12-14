@@ -630,6 +630,50 @@ writer and reader preserved every RGB pixel, millimeter depth sample, joint
 reading, action and original timestamp. The consumer stored the uint16 depth
 planes as INT32 and checked each reopened value against its source.
 
+To produce an offline LeRobot v3 dataset, add `examples/python` to the
+application import path. Run the two steps in separate environments so
+that LeRobot can use its own PyArrow version. In the SDK application,
+supply a complete materialized manifest and a FILE client with access to
+the original versions.
+
+```python
+from lerobot_rgbd import export_snapshot
+
+digest = export_snapshot(connect, files, space, manifest, "frames.arrow")
+print(manifest.manifest_sha256, digest)
+```
+
+Transfer the completed IPC file and its two digests through trusted
+channels. In the offline application with LeRobot 0.7.1, NumPy and PyAV,
+pass the printed values as `manifest_sha256` and `digest`.
+
+```python
+from lerobot_rgbd import convert_snapshot
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+convert_snapshot("frames.arrow", digest, manifest_sha256, "episodes", fps=10)
+episodes = LeRobotDataset("local/observations", root="episodes",
+                          download_videos=False, video_backend="pyav")
+first = episodes[0]
+```
+
+The example accepts up to 4,096 frames, 1 GiB of raw media, a fixed shape
+and two cameras named `front` and `wrist`. Each IPC batch holds one verified frame.
+The converter groups by episode ID and integer nanosecond timestamp,
+then requires a complete pair, matching joint, action, label and IMU
+values, and the declared cadence. It keeps the source timestamps and
+camera IDs alongside LeRobot’s relative time and records the original
+episode order and digests in `meta/pangrova.json`. Budget disk for the IPC
+file and encoder staging, and memory for one episode of telemetry and
+depth. Use fresh output paths. The default H.264 videos use YUV420 and
+can change RGB values. Use `video=False` for exact image samples. Depth
+stays in integer millimeters in both layouts.
+
+To include both offline readers in the independent RGB-D acceptance
+test, set `-Dpangrova.e2e.lerobot.python` to the absolute path of that
+application’s Python interpreter. The consumer receives local data and
+digests only. The SDK process retains the client credentials.
+
 For synchronized inertial and joint data, use
 `examples/python/rgbd_observations.py` with the same connection factory,
 FILE client, space and published manifest. The projection reads the media
@@ -875,6 +919,35 @@ PyTorch and JAX readers of the same version. TensorFlow 2.22.0 matched that dige
 after writing and reopening a TFRecord with serialized INT64 and INT32 tensors.
 The macOS check ran PyArrow 20.0.0 and TensorFlow in separate processes because
 loading their native libraries together failed during initialization.
+
+For a local TensorFlow shard, `examples/python/tensorflow_records.py`
+validates a completed Parquet export against its original SHA-256 and
+the exact assigned `DatasetRangeRequest`. Pass the individual artifact’s
+interval and projection, including the original starting ordinal. The
+example requires non-null `id BIGINT` and `score INTEGER` in that order.
+It checks the original publication footer before staging two temporary
+NumPy arrays. A separate TensorFlow interpreter writes the records,
+reopens them and compares every value before the new file becomes visible.
+
+```python
+from tensorflow_records import convert
+
+convert("pairs.parquet", artifact.sha256, request, "pairs.tfrecord",
+        tensorflow_python="/path/to/tensorflow/bin/python")
+```
+
+In the TensorFlow application, iterate in the original row order. Each
+element carries at most 1,024 IDs and scores. The final batch may be
+shorter. The reader checks the manifest, ordinal, cardinality and tensor
+lengths as it consumes batches. Exhaust the iterator to verify the whole
+shard. Keep the file in trusted application storage.
+
+```python
+from tensorflow_records import training_batches
+
+for ids, scores in training_batches("pairs.tfrecord", manifest_sha256, start, stop):
+    print(ids.dtype, scores.dtype, ids.shape)
+```
 
 LeRobot 0.7.1 also reopened the numeric pairs as two offline episodes. Its
 declared feature schema preserved the INT32 action, while its default scalar

@@ -1125,7 +1125,14 @@ final class IndependentLocalProcesses implements AutoCloseable {
     void verifyRgbdObservations() throws Exception {
         var workers = stageWorkers().stream().map(IndependentStagePilot.Worker::endpoint).toList();
         String evidence = "RGB-D manifest=[a-f0-9]{64} digest=[a-f0-9]{64} frames=12 nearest=7 query=.+";
-        String direct = runArrowAcceptance("rgbd_retrieval.py", "--rgbd-retrieval", evidence, String.join(",", workers));
+        var arguments = new ArrayList<>(List.of(String.join(",", workers)));
+        String robot = System.getProperty("pangrova.e2e.lerobot.python");
+        if (robot != null) {
+            arguments.add(Path.of(robot).toAbsolutePath().toString());
+            evidence += " LeRobot .+ ipc=[a-f0-9]{64} frames=12 max=[0-3]";
+        }
+        String direct = runArrowAcceptance("rgbd_retrieval.py", "--rgbd-retrieval", evidence,
+                arguments.toArray(String[]::new));
         String ray = System.getProperty("pangrova.e2e.ray.python");
         if (ray != null) {
             String expected = java.util.regex.Pattern.quote(direct.substring(0, direct.indexOf(" query=")));
