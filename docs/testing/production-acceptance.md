@@ -21,7 +21,7 @@ contains only token environment-variable names. Keep the plan, credentials and
 raw evidence outside the checkout.
 
 Create a version-1 plan (see the
-[example plan](../../pangrova-testing/pangrova-testing-benchmark/examples/production-acceptance-plan.json)).
+[example plan](https://github.com/pangrova-io/pangrova/blob/50cf8369dac150df3ab8854aee54213847f2775c/pangrova-testing/pangrova-testing-benchmark/examples/production-acceptance-plan.json)).
 Replace every placeholder, including immutable image identities and exact 40-digit
 source revisions, with the actual pinned release receipt and run inventory.
 Thresholds in the example are illustrative inputs, not calibrated release SLOs.

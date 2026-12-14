@@ -251,7 +251,8 @@ final class StageImportRuntime implements AutoCloseable {
             throw new IllegalStateException("Original frozen FILE read remains pending; it cannot be reissued");
         }
         var issuer = new org.pangrova.coordinator.file.importing.FrozenStageReadIssuer(
-                imports, event -> journal.appendTaskIssuancesSync(java.util.List.of(event)), java.time.Clock.systemUTC());
+                imports, event -> journal.appendTaskIssuancesSync(java.util.List.of(event)),
+                java.time.Clock.systemUTC());
         var issued = issuer.issue(manifest, actor, anchor, accepted, deployment.worker(),
                 deps.workers().getActiveWorkers(), deps.coordination().getCurrentEpoch(), deployment.maxReadBytes());
         var reader = new org.pangrova.coordinator.file.importing.FrozenStageReadCoordinator(imports,
