@@ -273,10 +273,12 @@ public final class ExactObjectRangeTransfer {
                 }
                 remaining -= read;
             }
+            checkpoint.run();
             if (input.read() != -1) {
                 throw new IOException("Exact object range body exceeds its admitted window");
             }
         }
+        checkpoint.run();
         return target.position();
     }
 }

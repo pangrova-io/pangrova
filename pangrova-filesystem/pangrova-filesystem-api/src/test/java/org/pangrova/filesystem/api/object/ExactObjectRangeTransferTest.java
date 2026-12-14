@@ -251,6 +251,35 @@ class ExactObjectRangeTransferTest {
     }
 
     @Test
+    void joinedRangeStopsBeforeTheTerminalProviderReadWhenTheOwnerCancelsAfterTheBody() {
+        var fixture = new Readback(new byte[]{1, 2, 3});
+        var destination = ByteBuffer.allocateDirect(6).position(2);
+        var cancelled = new java.util.concurrent.CancellationException("Range owner closed");
+        assertThatThrownBy(() -> ExactObjectRangeTransfer.copy(fixture, fixture.location, fixture.receipt,
+                0, 3, destination, () -> {
+                    if (fixture.largestRead != 0) throw cancelled;
+                })).isSameAs(cancelled);
+        assertThat(fixture.offsets).containsExactly(0L);
+        assertThat(fixture.terminalReads).isZero();
+        assertThat(fixture.closes).isOne();
+        assertThat(destination.position()).isEqualTo(2);
+    }
+
+    @Test
+    void joinedRangeRechecksTheOwnerAfterTheProviderResponseCloses() {
+        var fixture = new Readback(new byte[]{1, 2, 3});
+        var destination = ByteBuffer.allocate(4).position(1);
+        var cancelled = new java.util.concurrent.CancellationException("Range owner closed");
+        assertThatThrownBy(() -> ExactObjectRangeTransfer.copy(fixture, fixture.location, fixture.receipt,
+                0, 3, destination, () -> {
+                    if (fixture.closes != 0) throw cancelled;
+                })).isSameAs(cancelled);
+        assertThat(fixture.terminalReads).isOne();
+        assertThat(fixture.closes).isOne();
+        assertThat(destination.position()).isOne();
+    }
+
+    @Test
     void reservedReadbackHashesOnlyTheAcknowledgedVersionWithBoundedJoinedWindows() throws IOException {
         int window = ExactObjectRangeTransfer.MAX_RANGE_BYTES;
         byte[] bytes = new byte[window + 3];
@@ -381,6 +410,7 @@ class ExactObjectRangeTransferTest {
         private int stats;
         private int closes;
         private int largestRead;
+        private int terminalReads;
         private byte[] lastReadBuffer;
         private boolean shortBody;
         private boolean closeFails;
@@ -414,6 +444,10 @@ class ExactObjectRangeTransferTest {
                     largestRead = Math.max(largestRead, length);
                     lastReadBuffer = buffer;
                     return super.read(buffer, start, length);
+                }
+                @Override public synchronized int read() {
+                    terminalReads++;
+                    return super.read();
                 }
                 @Override public void close() throws IOException {
                     closes++;
