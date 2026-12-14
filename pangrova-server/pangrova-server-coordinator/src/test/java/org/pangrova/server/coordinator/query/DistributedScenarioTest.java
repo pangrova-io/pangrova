@@ -100,7 +100,7 @@ class DistributedScenarioTest {
                 orchestrator.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
         coordinatorServer = new CoordinatorHttpServer(new java.net.InetSocketAddress("127.0.0.1", 0),
                 new org.pangrova.server.coordinator.http.CoordinatorHttpServerContext(
-                        receiver, queryManager, null, null, null, null, null, null));
+                        receiver, queryManager, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null));
         coordinatorServer.start();
         statusReporter = new RemoteTaskStatusReporter(
                 "http://127.0.0.1:" + coordinatorServer.getPort(), TestObservability.TRACING, TestObservability.METRICS, null);

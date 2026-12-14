@@ -87,7 +87,7 @@ class CoordinatorHttpStartupCleanupTest {
             existing.bind(new InetSocketAddress("127.0.0.1", 0));
             var address = (InetSocketAddress) existing.getLocalAddress();
             var owner = new CoordinatorHttpServer(address, new CoordinatorHttpServerContext(
-                    receiver, null, null, null, null, null, null, null));
+                    receiver, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null));
             var field = CoordinatorHttpServer.class.getDeclaredField("server");
             field.setAccessible(true);
             var jetty = (Server) field.get(owner);

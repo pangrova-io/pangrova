@@ -94,7 +94,7 @@ class OrdinaryFileDeploymentTest {
                     new CoordinatorBootstrapConfig.WorkerHealthConfig(60_000, 120_000, 1_000), exchange,
                     Optional.empty(), Optional.empty(), Optional.of(multipart));
             var context = new CoordinatorHttpServerContext(receiver, null, null, auth, null, null,
-                    null, null, null, null, token, null);
+                    null, null, null, null, token, null, null, null, null, null, null, null, null, null, null, null, null);
             var server = new CoordinatorHttpServer(new InetSocketAddress("localhost", 0), context,
                     null, null, Optional.of(control));
             try {

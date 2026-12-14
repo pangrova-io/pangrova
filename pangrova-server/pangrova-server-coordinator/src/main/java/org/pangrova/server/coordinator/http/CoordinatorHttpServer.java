@@ -119,7 +119,7 @@ public final class CoordinatorHttpServer {
     public CoordinatorHttpServer(int port, TaskStatusReceiver receiver,
                                   QueryManager queryManager, TracingHttpFilter tracingHttpFilter) {
         this(port, new CoordinatorHttpServerContext(
-                receiver, queryManager, tracingHttpFilter, null, null, null, null, null));
+                receiver, queryManager, tracingHttpFilter, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null));
     }
 
     /**
@@ -130,7 +130,7 @@ public final class CoordinatorHttpServer {
                                   AuthenticationManager authenticationManager) {
         this(port, new CoordinatorHttpServerContext(
                 receiver, queryManager, tracingHttpFilter, authenticationManager,
-                null, null, null, null));
+                null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null));
     }
 
     /**
@@ -142,7 +142,7 @@ public final class CoordinatorHttpServer {
                                   HealthCheckEndpoint healthCheckEndpoint) {
         this(port, new CoordinatorHttpServerContext(
                 receiver, queryManager, tracingHttpFilter, authenticationManager,
-                healthCheckEndpoint, null, null, null));
+                healthCheckEndpoint, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null));
     }
 
     /** Reserves the real endpoint while the Coordinator prepares its execution authority. */

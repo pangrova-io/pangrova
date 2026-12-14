@@ -166,7 +166,7 @@ class CoordinatorQueryStatusWaitHttpTest {
                     queries, tasks, workers, new InMemoryWriteCommitJournal()));
             server = new CoordinatorHttpServer(new InetSocketAddress("127.0.0.1", 0),
                     new CoordinatorHttpServerContext(receiver, queries, null, null, null, null, null, null,
-                            null, null, null, null, null, null, metrics));
+                            null, null, null, null, null, null, metrics, null, null, null, null, null, null, null, null));
             server.start();
         }
 
