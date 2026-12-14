@@ -6,6 +6,7 @@
 #include "engine/velox/connector/MetadataReadContext.h"
 
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -15,6 +16,7 @@
 
 #if PANGROVA_HAS_VELOX_DELETE_READER
 #include "engine/delete/EqualityDeleteKeyBudget.h"
+#include "engine/resource/ExactSourceReadFile.h"
 #include "engine/delete/EqualityDeleteVectorKey.h"
 #endif
 
@@ -159,13 +161,10 @@ namespace {
 std::unordered_set<std::string> readEqualityKeysWithin(
     const std::string& deleteFilePath,
     const std::vector<std::string>& equalityColumns,
-    const pangrova::velox::MetadataReadContext* reads, EqualityDeleteKeyBudget& bounds) {
-  if (equalityColumns.empty()) {
-    return {};
-  }
-
-  auto& pool = reads ? reads->requireMemoryPool() : deleteReaderPool();
-  auto format = resolveDeleteFileFormat(deleteFilePath);
+    facebook::velox::memory::MemoryPool& pool,
+    facebook::velox::dwio::common::FileFormat format,
+    const std::function<std::shared_ptr<facebook::velox::ReadFile>()>& open,
+    const std::function<void()>& checkpoint, EqualityDeleteKeyBudget& bounds) {
 
   facebook::velox::dwio::common::ReaderOptions readerOpts(&pool);
   readerOpts.setFileFormat(format);
@@ -176,7 +175,7 @@ std::unordered_set<std::string> readEqualityKeysWithin(
         facebook::velox::dwio::common::getReaderFactory(format)
             ->createReader(
                 std::make_unique<facebook::velox::dwio::common::BufferedInput>(
-                    reads ? reads->open(deleteFilePath) : openDeleteFile(deleteFilePath),
+                    open(),
                     pool),
                 readerOpts);
   } catch (const std::exception& e) {
@@ -242,7 +241,7 @@ std::unordered_set<std::string> readEqualityKeysWithin(
   constexpr uint64_t kBatchSize = 4096;
 
   while (true) {
-    if (reads) reads->checkpoint();
+    checkpoint();
     auto result =
         facebook::velox::BaseVector::create(outputType, 0, &pool);
     uint64_t rowsRead = rowReader->next(kBatchSize, result);
@@ -261,7 +260,7 @@ std::unordered_set<std::string> readEqualityKeysWithin(
 
     for (facebook::velox::vector_size_t row = 0;
          row < rowVector->size(); ++row) {
-      if (reads) reads->checkpoint();
+      checkpoint();
       bounds.beginRow();
       std::string key;
       for (size_t col = 0; col < equalityColumns.size(); ++col) {
@@ -272,7 +271,7 @@ std::unordered_set<std::string> readEqualityKeysWithin(
     }
   }
 
-  if (reads) reads->checkpoint();
+  checkpoint();
   return keys;
 }
 
@@ -281,9 +280,12 @@ std::unordered_set<std::string> readEqualityKeysWithin(
 std::unordered_set<std::string> DeleteFileReader::readEqualityKeys(
     const std::string& deleteFilePath,
     const std::vector<std::string>& equalityColumns) {
+  if (equalityColumns.empty()) return {};
   EqualityDeleteKeyBudget bounds(
       std::numeric_limits<size_t>::max(), std::numeric_limits<size_t>::max());
-  return readEqualityKeysWithin(deleteFilePath, equalityColumns, nullptr, bounds);
+  return readEqualityKeysWithin(deleteFilePath, equalityColumns, deleteReaderPool(),
+      resolveDeleteFileFormat(deleteFilePath), [&] { return openDeleteFile(deleteFilePath); },
+      [] {}, bounds);
 }
 
 std::unordered_set<std::string> DeleteFileReader::readTaskEqualityKeys(
@@ -294,7 +296,20 @@ std::unordered_set<std::string> DeleteFileReader::readTaskEqualityKeys(
   if (equalityColumns.empty()) {
     throw std::invalid_argument("Iceberg task equality delete requires bound fields");
   }
-  return readEqualityKeysWithin(deleteFilePath, equalityColumns, &reads, bounds);
+  return readEqualityKeysWithin(deleteFilePath, equalityColumns, reads.requireMemoryPool(),
+      resolveDeleteFileFormat(deleteFilePath), [&] { return reads.open(deleteFilePath); },
+      [&] { reads.checkpoint(); }, bounds);
+}
+
+std::unordered_set<std::string> DeleteFileReader::readExactEqualityKeys(
+    const std::shared_ptr<pangrova::resource::ExactSourceReadFile>& file,
+    const std::vector<std::string>& equalityColumns, EqualityDeleteKeyBudget& bounds) {
+  if (!file || equalityColumns.empty()) {
+    throw std::invalid_argument("Iceberg equality delete requires an admitted original file and bound fields");
+  }
+  return readEqualityKeysWithin(file->getName(), equalityColumns, file->requireDecodePool(),
+      facebook::velox::dwio::common::FileFormat::PARQUET, [&] { return file; },
+      [&] { file->requireActive(); }, bounds);
 }
 
 #endif  // PANGROVA_HAS_VELOX_DELETE_READER

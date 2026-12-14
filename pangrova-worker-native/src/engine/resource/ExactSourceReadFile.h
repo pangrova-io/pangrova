@@ -55,6 +55,11 @@ class ExactSourceReadFile final : public facebook::velox::ReadFile {
   std::string getName() const override { return name_; }
   uint64_t getNaturalReadSize() const override;
 
+  // Metadata decoders must share this original owner's pool and live deadline.
+  facebook::velox::memory::MemoryPool& requireDecodePool() const;
+  void requireActive() const;
+
+
  private:
   using OriginalReader = std::function<std::unique_ptr<ScopedObjectVersionReader>()>;
   static std::shared_ptr<ExactSourceReadFile> openOriginal(const split::ExactSourceIdentity& source,

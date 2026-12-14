@@ -1,6 +1,7 @@
 #pragma once
 
 #include <roaring.hh>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -21,6 +22,10 @@
 #else
 #define PANGROVA_HAS_VELOX_DELETE_READER 0
 #endif
+
+namespace pangrova::resource {
+class ExactSourceReadFile;
+}
 
 namespace pangrova::velox {
 class MetadataReadContext;
@@ -59,6 +64,13 @@ class DeleteFileReader {
       const std::string& deleteFilePath,
       const std::vector<std::string>& equalityColumns,
       const pangrova::velox::MetadataReadContext& reads,
+      EqualityDeleteKeyBudget& keys);
+
+  // For an independently admitted immutable dependency. No pathname-based
+  // reopen, alternate decoder pool, or ordinary storage fallback is allowed.
+  static std::unordered_set<std::string> readExactEqualityKeys(
+      const std::shared_ptr<pangrova::resource::ExactSourceReadFile>& file,
+      const std::vector<std::string>& equalityColumns,
       EqualityDeleteKeyBudget& keys);
 
   // Read Iceberg V3 deletion vector (Puffin file Roaring Bitmap).

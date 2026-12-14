@@ -92,6 +92,15 @@ ScopedTaskReadDeadline::Deadline ExactSourceReadFile::checkpoint() const {
   return *until;
 }
 
+facebook::velox::memory::MemoryPool& ExactSourceReadFile::requireDecodePool() const {
+  checkpoint();
+  return *pool_;
+}
+
+void ExactSourceReadFile::requireActive() const {
+  checkpoint();
+}
+
 uint64_t ExactSourceReadFile::getNaturalReadSize() const { return kExactReadRangeBytes; }
 
 void ExactSourceReadFile::readChunk(uint64_t offset, uint64_t length, char* destination,

@@ -1,5 +1,8 @@
 #include "ExactSourceIdentityFixture.h"
 #include "TestMemoryHelper.h"
+#include "engine/delete/EqualityDeleteKey.h"
+#include "engine/delete/EqualityDeleteKeyBudget.h"
+#include "engine/delete/io/DeleteFileReader.h"
 #include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/ExactSourceReadFile.h"
 #include "engine/resource/TaskReadBuffer.h"
@@ -8,6 +11,10 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <utility>
 
@@ -92,6 +99,63 @@ class ProbeReader final : public ScopedObjectVersionReader {
  private:
   const std::shared_ptr<ReaderProbe> probe_;
 };
+
+class OriginalParquetReader final : public ScopedObjectVersionReader {
+ public:
+  explicit OriginalParquetReader(std::string bytes) : bytes_(std::move(bytes)) {}
+
+  void readRange(uint64_t offset, uint64_t count, char* destination,
+      const ScopedRangeReadContext& context) const override {
+    if (offset > bytes_.size() || count > bytes_.size() - offset ||
+        !context.stopped || context.stopped() || !context.beforeCall) {
+      throw std::invalid_argument("Original fixture requires an admitted bounded range");
+    }
+    context.beforeCall();
+    std::memcpy(destination, bytes_.data() + offset, count);
+  }
+
+ private:
+  const std::string bytes_;
+};
+
+TEST(ExactSourceReadFileTest, EqualityDecodeBorrowsOnlyTheImmutableReadHandle) {
+  const auto fixture = std::filesystem::path(__FILE__).parent_path().parent_path() /
+      "delete/fixtures/iceberg-equality-id-41.parquet";
+  std::ifstream input(fixture, std::ios::binary);
+  std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+  ASSERT_EQ(bytes.size(), 478U);
+  auto split = qualifiedOss();
+  split.set_length(bytes.size());
+  split.mutable_file_detail()->mutable_iceberg()->set_data_file_size_bytes(bytes.size());
+  split.mutable_exact_source_revision()->set_size_bytes(bytes.size());
+  // Actual ExactSourceReadContract.attach for the checked-in SDK Parquet length.
+  split.set_split_id("exact-source-v1:391e07ddc31d12d1d0f22224a897aebd982d5232dcee585210b2f5c625f86e4a");
+  auto budget = std::make_shared<TaskObjectReadBudget>(1024 * 1024);
+  auto pool = pangrova::test::testLeafPool("exact-equality-decode");
+  folly::CancellationSource cancelled;
+  ScopedSourceReaderFactory provider = [&](const DataSplit& original, const ObjectStoreExecutionBinding&,
+      const std::string& tenant) -> std::unique_ptr<ScopedObjectVersionReader> {
+    EXPECT_EQ(tenant, "tenant");
+    EXPECT_EQ(original.SerializeAsString(), split.SerializeAsString());
+    return std::make_unique<OriginalParquetReader>(bytes);
+  };
+  auto exact = ExactSourceReadFile::open(task(split, ossAuthority(split)), 0, budget, pool,
+      cancelled.getToken(), provider);
+  std::string expected;
+  pangrova::delete_filter::appendEqualityKey(expected, "41");
+  pangrova::delete_filter::EqualityDeleteKeyBudget bounds(1, expected.size());
+  EXPECT_EQ(pangrova::delete_filter::DeleteFileReader::readExactEqualityKeys(exact, {"id"}, bounds),
+      std::unordered_set<std::string>({expected}));
+  EXPECT_GT(budget->requestedBytes(), 0);
+  EXPECT_EQ(budget->activeReads(), 0);
+  const auto attempted = budget->requestedBytes();
+  cancelled.requestCancellation();
+  pangrova::delete_filter::EqualityDeleteKeyBudget unused(1, expected.size());
+  EXPECT_THROW(pangrova::delete_filter::DeleteFileReader::readExactEqualityKeys(exact, {"id"}, unused),
+      ScopedRangeReadError);
+  EXPECT_EQ(budget->requestedBytes(), attempted);
+  EXPECT_EQ(budget->activeReads(), 0);
+}
 
 TEST(ExactSourceReadFileTest, PrivateLeaseExposesExactIdentityAndRejectsInvalidReadsBeforeIo) {
   auto split = qualified();
