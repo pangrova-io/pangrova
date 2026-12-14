@@ -6,6 +6,7 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceScalarIndexCandidate.IndexMember;
@@ -478,6 +479,90 @@ public final class LanceScalarIndexEvidence {
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Stored original index observation response is malformed", malformed);
         }
+    }
+
+    /**
+     * Reproject an already authenticated durable observation from an accepted
+     * publication. This is not permission to select or pin another snapshot.
+     */
+    public static List<UUID> acceptedSegments(AcceptedSourceSnapshot accepted, int fieldId, String field,
+            byte[] observationBytes, byte[] resultBytes) {
+        if (observationBytes == null || resultBytes == null
+                || observationBytes.length > LanceScalarIndexCommandProof.MAX_BODY_BYTES
+                || resultBytes.length > LanceScalarIndexCommandProof.MAX_BODY_BYTES) {
+            throw new IllegalArgumentException("Scalar publication lacks its bounded original observation");
+        }
+        try {
+            var request = LanceScalarIndexObserveRequest.parseFrom(observationBytes);
+            var result = LanceScalarIndexObserveResult.parseFrom(resultBytes);
+            var original = request.getOriginal();
+            var previous = SourceSnapshotCodec.decode(original.getAcceptedSource(), original.getCatalog());
+            var manifest = request.getManifest();
+            if (!java.util.Arrays.equals(observationBytes, request.toByteArray())
+                    || !java.util.Arrays.equals(resultBytes, result.toByteArray())
+                    || !previous.deployment().catalog().equals(accepted.deployment().catalog())
+                    || !previous.deployment().incarnation().equals(accepted.deployment().incarnation())
+                    || previous.deployment().revision() != accepted.acceptedOriginRevision()
+                    || !previous.tenant().equals(accepted.tenant()) || !previous.tableId().equals(accepted.tableId())
+                    || previous.generation() != accepted.generation()
+                    || !previous.datasetUri().equals(accepted.datasetUri())
+                    || !previous.exactRevisionScopeSha256().equals(accepted.exactRevisionScopeSha256())
+                    || !java.security.MessageDigest.isEqual(previous.schemaSha256(), accepted.schemaSha256())
+                    || previous.version() != accepted.version() - 1
+                    || !original.getProposalFingerprint().equals(accepted.membershipId())
+                    || !result.getProposalFingerprint().equals(accepted.membershipId())
+                    || !manifest.getRelativePath().equals(accepted.manifestRelativePath())
+                    || manifest.getRevision().getSizeBytes() != accepted.manifestSize()
+                    || !manifest.getContentSha256().equals(checksum(accepted.manifestSha256()))
+                    || !result.getManifestSha256().equals(manifest.getContentSha256())
+                    || !result.getTransactionSha256().equals(request.getTransaction().getContentSha256())
+                    || !result.getObserveRequestSha256().equals(checksum(sha(observationBytes)))
+                    || !result.getPrepareResponseSha256().equals(request.getPrepareResponseSha256())
+                    || !result.getIndexUuid().equals(original.getIndexUuid())
+                    || !result.getTransactionUuid().equals(original.getTransactionUuid())
+                    || original.getStableFieldId() != fieldId || result.getStableFieldId() != fieldId
+                    || !original.getFieldName().equals(field) || !result.getFieldName().equals(field)
+                    || !result.getIndexName().equals(original.getIndexName())
+                    || original.getKind() != LanceScalarIndexKind.LANCE_SCALAR_INDEX_KIND_BTREE
+                    || result.getKind() != original.getKind()
+                    || original.getExpectedRows() <= 0 || original.getExpectedRows() != result.getIndexedRows()
+                    || !result.getSdkJoined() || !result.getCompleteCoverage()
+                    || !original.getExactReceipts().getObjectsList().equals(result.getOriginalDataMembersList())
+                    || !request.getIndexMembersList().equals(result.getIndexMembersList())) {
+                throw new IllegalArgumentException("Scalar observation differs from the exact accepted publication");
+            }
+            var ids = new ArrayList<UUID>();
+            ids.add(canonicalSegmentId(original.getIndexUuid()));
+            if (!original.getSecondSegmentUuid().isEmpty()) {
+                ids.add(canonicalSegmentId(original.getSecondSegmentUuid()));
+            }
+            if (ids.stream().distinct().count() != ids.size()
+                    || ids.contains(canonicalSegmentId(original.getTransactionUuid()))) {
+                throw new IllegalArgumentException("Scalar publication contains conflicting segment identities");
+            }
+            var members = new java.util.HashSet<UUID>();
+            for (var member : result.getIndexMembersList()) {
+                var path = member.getRelativePath();
+                var id = ids.stream().filter(segment -> path.startsWith("_indices/" + segment + "/"))
+                        .findFirst().orElseThrow(() ->
+                                new IllegalArgumentException("Observed index member is outside the original roster"));
+                members.add(id);
+            }
+            if (members.size() != ids.size()) {
+                throw new IllegalArgumentException("Accepted scalar publication has incomplete segment evidence");
+            }
+            return ids.stream().sorted(Comparator.comparing(UUID::toString)).toList();
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Stored accepted scalar observation is malformed", malformed);
+        }
+    }
+
+    private static UUID canonicalSegmentId(String value) {
+        var id = UUID.fromString(value);
+        if (!id.toString().equals(value) || (id.getMostSignificantBits() == 0 && id.getLeastSignificantBits() == 0)) {
+            throw new IllegalArgumentException("Original index identity is not a canonical nonzero UUID");
+        }
+        return id;
     }
 
     private static byte[] sha(byte[] bytes) { return Sha256Digests.sha256().digest(bytes); }

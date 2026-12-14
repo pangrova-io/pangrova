@@ -3580,17 +3580,26 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     /** Pin only the exact accepted original S3 publication with an independently observed B-tree. */
     public Optional<Integer> pinObservedScalarIndex(SourceTableKey key, AcceptedSourceSnapshot source,
             String field, String queryId, SnapshotPinOwner owner) {
-        return pinObservedIndex(key, source, field, queryId, owner, "CREATE_SCALAR_INDEX");
+        return pinObservedScalarIndex(key, source, field, queryId, owner, 1);
+    }
+
+    /** Match the admitted scalar read profile before taking its original query hold. */
+    public Optional<Integer> pinObservedScalarIndex(SourceTableKey key, AcceptedSourceSnapshot source,
+            String field, String queryId, SnapshotPinOwner owner, int segments) {
+        if (segments < 1 || segments > 2) {
+            throw new IllegalArgumentException("Unsupported original scalar index read profile");
+        }
+        return pinObservedIndex(key, source, field, queryId, owner, "CREATE_SCALAR_INDEX", segments);
     }
 
     /** Require an independently observed vector or text publication before an exact ranked read. */
     public Optional<Integer> pinObservedSearchIndex(SourceTableKey key, AcceptedSourceSnapshot source,
             String field, String queryId, SnapshotPinOwner owner) {
-        return pinObservedIndex(key, source, field, queryId, owner, "CREATE_OFFICIAL_INDEX");
+        return pinObservedIndex(key, source, field, queryId, owner, "CREATE_OFFICIAL_INDEX", 0);
     }
 
     private Optional<Integer> pinObservedIndex(SourceTableKey key, AcceptedSourceSnapshot source, String field,
-            String queryId, SnapshotPinOwner owner, String operation) {
+            String queryId, SnapshotPinOwner owner, String operation, int scalarSegments) {
         if (!source.deployment().equals(deployment) || !source.tenant().equals(key.tenant())
                 || !source.datasetUri().startsWith("s3://")) {
             throw new IllegalArgumentException("Index selection differs from source deployment");
@@ -3604,7 +3613,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             guard.requireCatalog(connection, key.tenant());
             int id;
             try (var statement = connection.prepareStatement("""
-                    SELECT i.field_id FROM managed_source_mutation_intents i
+                    SELECT i.field_id,m.index_observation_request,m.index_observation_response
+                    FROM managed_source_mutation_intents i
                     JOIN managed_source_mutation_preparations m USING(execution_id)
                     JOIN managed_source_publications p ON p.fingerprint=m.fingerprint AND p.execution_id=i.execution_id
                     WHERE p.fingerprint=? AND p.state='ACCEPTED' AND i.operation=?
@@ -3622,8 +3632,15 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 try (var rows = statement.executeQuery()) {
                     if (!rows.next()) return Optional.empty();
                     id = rows.getInt(1);
-                    if (rows.wasNull() || id < 0 || rows.next()) {
+                    if (rows.wasNull() || id < 0) {
                         throw new IllegalStateException("Invalid original observed index field");
+                    }
+                    if (scalarSegments != 0 && LanceScalarIndexEvidence.acceptedSegments(source, id, field,
+                            rows.getBytes(2), rows.getBytes(3)).size() != scalarSegments) {
+                        return Optional.empty();
+                    }
+                    if (rows.next()) {
+                        throw new IllegalStateException("Ambiguous original observed index publication");
                     }
                 }
             }

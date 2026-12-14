@@ -5,6 +5,8 @@ import org.pangrova.protocol.catalog.enums.LanceIndexObjectRole;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceScalarIndexKind;
+import org.pangrova.protocol.v2.LanceScalarIndexObserveRequest;
+import org.pangrova.protocol.v2.LanceScalarIndexObserveResult;
 import org.pangrova.protocol.v2.SecurityContext;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
@@ -135,6 +137,40 @@ class LanceScalarIndexProposalTest {
         assertThatIllegalArgumentException().isThrownBy(() ->
                 new LanceScalarIndexCandidate(dual, dual.indexId(), dual.transactionId(), 17, base.rows(),
                         candidate.manifest(), candidate.transaction(), List.of(left, oversized)));
+        var observedManifest = receipt(dual.reservation().manifestRelativePath(), 170, "manifest-output");
+        var observedTransaction = receipt(dual.transactionRelativePath(), 120, "transaction-output");
+        var manifestWire = NativeDatasetReadReceiptCodec.encodeObject(ROOT, observedManifest);
+        var transactionWire = NativeDatasetReadReceiptCodec.encodeObject(ROOT, observedTransaction);
+        var observation = LanceScalarIndexObserveRequest.newBuilder().setOriginal(dualRequest.wire())
+                .setPrepareResponseSha256(configuration).setManifest(manifestWire).setTransaction(transactionWire)
+                .addIndexMembers(NativeDatasetReadReceiptCodec.encodeObject(ROOT,
+                        receipt(left.relativePath(), left.bytes(), "first-output")))
+                .addIndexMembers(NativeDatasetReadReceiptCodec.encodeObject(ROOT,
+                        receipt(right.relativePath(), right.bytes(), "second-output"))).build();
+        var observed = LanceScalarIndexObserveResult.newBuilder().setProposalFingerprint(dual.fingerprint())
+                .setObserveRequestSha256(configuration.toBuilder()
+                        .setDigest(ByteString.copyFrom(Sha256Digests.sha256().digest(observation.toByteArray()))))
+                .setPrepareResponseSha256(configuration)
+                .setIndexUuid(dual.indexId().toString()).setTransactionUuid(dual.transactionId().toString())
+                .setStableFieldId(17).setFieldName("id").setIndexName("id_idx").setKind(LanceScalarIndexKind
+                        .LANCE_SCALAR_INDEX_KIND_BTREE)
+                .setIndexedRows(base.rows()).setSdkJoined(true).setCompleteCoverage(true)
+                .setManifestSha256(manifestWire.getContentSha256())
+                .setTransactionSha256(transactionWire.getContentSha256())
+                .addAllIndexMembers(observation.getIndexMembersList())
+                .addAllOriginalDataMembers(dualRequest.wire().getExactReceipts().getObjectsList()).build();
+        var accepted = new AcceptedSourceSnapshot(reference.deployment(), "tenant", base.tableId(),
+                base.generation(), ROOT, target.version(), manifestWire.getRelativePath(),
+                manifestWire.getContentSha256().getDigest().toByteArray(), schema,
+                observedManifest.revision().sizeBytes(), "V2", dual.fingerprint(), 1, SCOPE);
+        assertThat(LanceScalarIndexEvidence.acceptedSegments(accepted, 17, "id", observation.toByteArray(),
+                observed.toByteArray())).containsExactlyElementsOf(dual.segmentIds());
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                LanceScalarIndexEvidence.acceptedSegments(accepted, 17, "id", observation.toByteArray(),
+                        observed.toBuilder().removeIndexMembers(0).build().toByteArray()));
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                LanceScalarIndexEvidence.acceptedSegments(accepted, 18, "id", observation.toByteArray(),
+                        observed.toByteArray()));
     }
 
     private static CatalogObjectMembership.ExactReceipt receipt(String path, long size, String version) {
