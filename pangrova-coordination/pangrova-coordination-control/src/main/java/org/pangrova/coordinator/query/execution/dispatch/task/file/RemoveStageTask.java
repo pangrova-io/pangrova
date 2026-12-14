@@ -20,6 +20,7 @@ import org.pangrova.parser.api.ast.statement.RemoveStageStatement;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.filesystem.api.object.FileDeleteCondition;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
 
@@ -105,10 +106,8 @@ public final class RemoveStageTask implements MetadataTask<RemoveStageStatement>
      * already removed.
      */
     private String remove(FileAccessGrant grant, FileStat file) {
-        String expectedVersion = file.providerVersion() != null
-                ? file.providerVersion() : file.etag();
         try {
-            deleter.delete(grant, expectedVersion);
+            deleter.delete(grant, FileDeleteCondition.fromListing(file));
             return "removed";
         } catch (PangrovaException failure) {
             return "error: " + failure.getMessage();

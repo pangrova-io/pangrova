@@ -63,10 +63,10 @@ class RemoveStageTaskTest {
             return new FileListing(List.of(stat("images/a.jpg", 10, "v10"),
                     stat("images/b.png", 20, "v20")), "next");
         };
-        FileDeletionClient deleter = (grant, version) -> {
+        FileDeletionClient deleter = (grant, condition) -> {
             deleteGrants.add(grant);
             events.add("delete:" + grant.path());
-            deleted.add(version);
+            deleted.add(condition.expectedVersion());
         };
 
         StatementResult result = new RemoveStageTask(service(), lister, deleter)
@@ -97,11 +97,26 @@ class RemoveStageTaskTest {
         FileListingClient lister = (grant, token) -> new FileListing(
                 List.of(new FileStat("images/a.jpg", 10, Instant.EPOCH, "etag-a", null, null,
                         null)), null);
-        FileDeletionClient deleter = (grant, version) -> deleted.add(version);
+        FileDeletionClient deleter = (grant, condition) -> {
+            assertThat(condition.expectedVersion()).isNull();
+            deleted.add(condition.listedEtag());
+        };
 
         new RemoveStageTask(service(), lister, deleter).execute(statement, context());
 
         assertThat(deleted).containsExactly("etag-a");
+    }
+
+    @Test
+    void missingIdentityNeverBecomesAnUnconditionalRemoval() {
+        var statement = (RemoveStageStatement) new AntlrSqlParser().parse("REMOVE @media.raw.stage_landing");
+        FileListingClient lister = (grant, token) -> new FileListing(
+                List.of(new FileStat("image.jpg", 10, Instant.EPOCH, null, null, null, null)), null);
+        var result = new RemoveStageTask(service(), lister, (grant, condition) -> {
+            throw new AssertionError("no identity was available");
+        }).execute(statement, context());
+        assertThat(result.rows()).singleElement().satisfies(row ->
+                assertThat(row.getRaw("result").toString()).startsWith("error: "));
     }
 
     @Test
@@ -110,8 +125,8 @@ class RemoveStageTaskTest {
                 (RemoveStageStatement) new AntlrSqlParser().parse("REMOVE @media.raw.stage_landing");
         FileListingClient lister = (grant, token) -> new FileListing(List.of(
                 stat("a.jpg", 1, "v1"), stat("b.jpg", 2, "v2")), null);
-        FileDeletionClient deleter = (grant, version) -> {
-            if ("v1".equals(version)) {
+        FileDeletionClient deleter = (grant, condition) -> {
+            if ("v1".equals(condition.expectedVersion())) {
                 throw new PangrovaException(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED,
                         "changed underneath");
             }
@@ -135,7 +150,7 @@ class RemoveStageTaskTest {
             }
             return new FileListing(List.of(stat("a.jpg", 1, "v1")), "next");
         };
-        FileDeletionClient deleter = (grant, version) -> deleted.add(version);
+        FileDeletionClient deleter = (grant, condition) -> deleted.add(condition.expectedVersion());
 
         assertThatThrownBy(() -> new RemoveStageTask(service(), lister, deleter)
                 .execute(statement, context()))
@@ -154,7 +169,7 @@ class RemoveStageTaskTest {
                 (grant, token) -> {
                     throw new AssertionError("worker must not be called");
                 },
-                (grant, version) -> {
+                (grant, condition) -> {
                     throw new AssertionError("worker must not be called");
                 }).execute(statement, context()))
                 .isInstanceOfSatisfying(PangrovaException.class, failure ->

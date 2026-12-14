@@ -130,6 +130,7 @@ class IndependentStageStoragePilotE2ETest extends ContainerTestBase {
                                 .info("JDBC Stage import={} version={} manifest={} payload={}",
                                         id, version.version(), terminal.manifestSha256(), digest);
                     }
+                    requireConditionalStageRemoval(storage, connection);
                     try (var statement = jdbc.createStatement();
                             var rows = statement.executeQuery("SELECT COUNT(*) FROM lance_pilot.default.imported")) {
                         assertThat(rows.next()).isTrue();
@@ -147,6 +148,36 @@ class IndependentStageStoragePilotE2ETest extends ContainerTestBase {
                 throw failure;
             }
         }
+    }
+
+    private static void requireConditionalStageRemoval(IndependentStageStorage storage, java.sql.Connection connection)
+            throws Exception {
+        var client = storage.objects();
+        var bucket = storage.sourceBucket();
+        String key = "input/remove/sample.bin";
+        var first = client.putObject(request -> request.bucket(bucket).key(key),
+                software.amazon.awssdk.core.sync.RequestBody.fromString("kept-prior-version"));
+        var current = client.putObject(request -> request.bucket(bucket).key(key),
+                software.amazon.awssdk.core.sync.RequestBody.fromString("remove-current-version"));
+        assertThat(current.versionId()).isNotBlank().isNotEqualTo(first.versionId());
+        try (var statement = connection.createStatement();
+                var rows = statement.executeQuery(
+                        "REMOVE @spec_catalog.default.landing/remove/ PATTERN = '.*[.]bin'")) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getString(1)).isEqualTo("@spec_catalog.default.landing/remove/sample.bin");
+            assertThat(rows.getString(2)).isEqualTo("removed");
+            assertThat(rows.next()).isFalse();
+        }
+        var after = client.listObjectVersions(request -> request.bucket(bucket).prefix(key));
+        assertThat(after.deleteMarkers()).isEmpty();
+        assertThat(after.versions()).singleElement().satisfies(version -> {
+            assertThat(version.isLatest()).isTrue();
+            assertThat(version.versionId()).isEqualTo(first.versionId());
+        });
+        assertThat(client.getObjectAsBytes(request -> request.bucket(bucket).key(key)).asUtf8String())
+                .isEqualTo("kept-prior-version");
+        org.slf4j.LoggerFactory.getLogger(IndependentStageStoragePilotE2ETest.class)
+                .info("Stage REMOVE retained={} removed={}", first.versionId(), current.versionId());
     }
 
     @Test

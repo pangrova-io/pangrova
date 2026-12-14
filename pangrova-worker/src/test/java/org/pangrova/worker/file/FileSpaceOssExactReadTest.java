@@ -32,6 +32,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.FileAccessSignature;
+import org.pangrova.filesystem.api.object.FileDeleteCondition;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.security.api.audit.AuditEvent;
@@ -65,6 +66,8 @@ class FileSpaceOssExactReadTest {
     private FileAccessDescriptor grant;
     private String descriptor;
     private volatile String current;
+    private volatile String deletedVersion;
+    private final AtomicInteger deleteEvents = new AtomicInteger();
     private volatile String readVersion;
     private volatile boolean advance;
     private volatile boolean missing;
@@ -94,6 +97,8 @@ class FileSpaceOssExactReadTest {
         gets.set(0);
         clock.set(1);
         current = FIRST;
+        deletedVersion = null;
+        deleteEvents.set(0);
         readVersion = null;
         advance = false;
         missing = false;
@@ -106,6 +111,7 @@ class FileSpaceOssExactReadTest {
         worker = new FileSpaceFileResource(new ObjectStoreAccessorFactory(List.of(provider)),
                 SECRET, mapper, clock::get, event -> {
                     if (event.eventType() == AuditEventType.FILE_DOWNLOADED) downloads.add(event);
+                    if (event.eventType() == AuditEventType.FILE_DELETED) deleteEvents.incrementAndGet();
                 });
         grant = new FileAccessDescriptor("oss", StorageType.OSS, "test-bucket", "files",
                 "https://localhost:" + server.getAddress().getPort(), "cn-hangzhou", true,
@@ -266,6 +272,44 @@ class FileSpaceOssExactReadTest {
         assertThat(gets).hasValue(0);
     }
 
+    @Test
+    void listedValidatorPinsTheVersionBeforeConcurrentReplacement() throws Exception {
+        advance = true;
+        try (var removed = delete(new FileDeleteCondition(null, tag(FIRST)))) {
+            assertThat(removed.getStatus()).isEqualTo(204);
+        }
+        assertThat(current).isEqualTo(SECOND);
+        assertThat(deletedVersion).isEqualTo(FIRST);
+        assertThat(deleteEvents).hasValue(1);
+    }
+
+    @Test
+    void staleMissingAndAmbiguousIdentitiesCannotAuthorizeDeletion() {
+        assertThatThrownBy(() -> delete(null)).isInstanceOf(PangrovaException.class);
+        assertThatThrownBy(() -> delete(new FileDeleteCondition(FIRST, tag(FIRST))))
+                .isInstanceOf(PangrovaException.class);
+        assertThatThrownBy(() -> delete(new FileDeleteCondition(null, " "))).isInstanceOf(PangrovaException.class);
+        assertThat(heads).hasValue(0);
+        current = SECOND;
+        assertThatThrownBy(() -> delete(new FileDeleteCondition(null, tag(FIRST))))
+                .isInstanceOfSatisfying(PangrovaException.class, failure -> assertThat(failure.getErrorCode())
+                        .isEqualTo(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED));
+        expire = true;
+        assertThatThrownBy(() -> delete(new FileDeleteCondition(null, tag(SECOND))))
+                .isInstanceOfSatisfying(PangrovaException.class, failure -> assertThat(failure.getErrorCode())
+                        .isEqualTo(PangrovaErrorCode.ACCESS_DENIED));
+        assertThat(deletedVersion).isNull();
+        assertThat(deleteEvents).hasValue(0);
+    }
+
+    private Response delete(FileDeleteCondition condition) throws IOException {
+        var mapper = JsonMapperFactory.create();
+        var body = mapper.valueToTree(grant);
+        ((com.fasterxml.jackson.databind.node.ObjectNode) body).put("operation", "delete");
+        var encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(mapper.writeValueAsBytes(body));
+        return worker.delete(encoded, FileAccessSignature.sign(SECRET, encoded), condition);
+    }
+
     private Response get(String version, String range, String ifMatch, String ifRange) throws IOException {
         return worker.get(descriptor, FileAccessSignature.sign(SECRET, descriptor),
                 null, null, version, range, ifMatch, ifRange);
@@ -295,6 +339,17 @@ class FileSpaceOssExactReadTest {
                 if (advance) current = SECOND;
                 if (expire) clock.set(EXPIRY);
                 exchange.sendResponseHeaders(200, -1);
+                return;
+            }
+            if ("HEAD".equals(exchange.getRequestMethod()) && ("versionId=" + FIRST).equals(query)) {
+                metadata(exchange, FIRST, FIRST_BYTES.length);
+                exchange.sendResponseHeaders(200, -1);
+                return;
+            }
+            if ("DELETE".equals(exchange.getRequestMethod())) {
+                deletedVersion = query == null ? "UNCONDITIONAL" : query.substring("versionId=".length());
+                exchange.getResponseHeaders().set("x-oss-version-id", deletedVersion);
+                exchange.sendResponseHeaders(204, -1);
                 return;
             }
             if (!"GET".equals(exchange.getRequestMethod()) || query == null || !query.startsWith("versionId=")) {

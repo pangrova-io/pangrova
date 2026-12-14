@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.filesystem.api.object.FileDeleteCondition;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.file.api.access.FileUrlClient;
 import org.pangrova.file.worker.WorkerFileClient;
@@ -97,20 +98,27 @@ class WorkerFileClientTest {
 
     @Test
     void deletesWithTheVersionPreconditionInTheBody() {
-        client().delete(grant(), "v1");
+        client().delete(grant(), new FileDeleteCondition("v1", null));
 
         assertThat(receivedMethod).isEqualTo("DELETE");
         assertThat(receivedQuery).isEqualTo("descriptor=descriptor-value&signature=signature-value");
         assertThat(receivedContentType).isEqualTo("application/json");
         assertThat(receivedAuth).isEqualTo(SECRET);
-        assertThat(received).containsEntry("expectedVersion", "v1").hasSize(1);
+        assertThat(received).containsEntry("expectedVersion", "v1").containsEntry("listedEtag", null).hasSize(2);
+    }
+
+    @Test
+    void forwardsListingValidatorsWithoutCastingThemToVersions() {
+        client().delete(grant(), new FileDeleteCondition(null, "multipart-3"));
+        assertThat(received).containsEntry("expectedVersion", null)
+                .containsEntry("listedEtag", "multipart-3").hasSize(2);
     }
 
     @Test
     void deleteFailureSurfacesAsStorageUnavailable() {
         fail = true;
 
-        assertThatThrownBy(() -> client().delete(grant(), null))
+        assertThatThrownBy(() -> client().delete(grant(), new FileDeleteCondition(null, "etag")))
                 .isInstanceOfSatisfying(PangrovaException.class, failure ->
                         assertThat(failure.getErrorCode())
                                 .isEqualTo(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE));

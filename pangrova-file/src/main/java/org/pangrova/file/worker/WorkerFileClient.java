@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.filesystem.api.object.FileDeleteCondition;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
 
@@ -133,7 +134,7 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
 
     /** Deletes the grant's object, optionally pinned to an observed provider version. */
     @Override
-    public void delete(FileAccessGrant grant, String expectedVersion) {
+    public void delete(FileAccessGrant grant, FileDeleteCondition condition) {
         Objects.requireNonNull(grant, "grant must not be null");
         URI uri = URI.create(trimTrailingSlash(grant.workerUrl()) + "/v1/file-space/object?descriptor="
                 + URLEncoder.encode(grant.descriptor(), StandardCharsets.UTF_8)
@@ -143,7 +144,7 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
                 .header("Accept", "application/json")
                 .timeout(TIMEOUT)
                 .method("DELETE", HttpRequest.BodyPublishers.ofByteArray(
-                        body(new DeleteRequest(expectedVersion))));
+                        body(Objects.requireNonNull(condition, "condition"))));
         if (internalAuthSecret != null && !internalAuthSecret.isBlank()) {
             builder.header(INTERNAL_AUTH_HEADER, internalAuthSecret);
         }
@@ -235,10 +236,6 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
     /** Wire shape; field names must match the Worker {@code ListRequest} record. */
     private record ListRequest(String descriptor, String signature, String pageToken,
             int pageSize) {
-    }
-
-    /** Wire shape; field names must match the Worker {@code DeleteRequest} record. */
-    private record DeleteRequest(String expectedVersion) {
     }
 
     /** Wire shape; field names must match the Worker {@code PresignRequest} record. */

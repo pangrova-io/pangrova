@@ -269,9 +269,13 @@ Behavior:
 - The whole match set is listed before the first delete, so a listing failure
   leaves the prefix untouched. A delete invalidates nothing an in-flight list
   depends on.
-- Each object is deleted with the provider version or ETag observed in the
-  listing. An object that changed after the listing is reported as an error
-  instead of being silently overwritten away.
+- Each delete requires one observed identity. For an ETag-only listing, the
+  Worker checks the ETag against current metadata, then deletes with the
+  provider identity from that same response. On versioned OSS the delete
+  targets the exact version selected by that check. A later replacement
+  survives. Missing identity, mismatched ETag or expired grants fail the row.
+  An ETag cannot distinguish replacements with the same validator before
+  the metadata check.
 - The Worker records each successful listing page and each provider-acknowledged
   deletion. A failed version precondition produces no successful deletion event.
 - A single failed delete does not discard the results of the objects that were

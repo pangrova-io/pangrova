@@ -32,6 +32,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.FileAccessSignature;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.filesystem.api.object.FileDeleteCondition;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.MultipartUpload;
@@ -252,9 +253,9 @@ public final class FileSpaceFileResource implements AutoCloseable {
     @Path("/object")
     @Consumes(MediaType.APPLICATION_JSON)
     public Response delete(@QueryParam("descriptor") String descriptor,
-            @QueryParam("signature") String signature, DeleteRequest request) {
+            @QueryParam("signature") String signature, FileDeleteCondition request) {
         FileAccessDescriptor checked = verified(descriptor, signature);
-        delete(checked, request == null ? null : request.expectedVersion());
+        delete(checked, request);
         return Response.noContent().build();
     }
 
@@ -466,10 +467,27 @@ public final class FileSpaceFileResource implements AutoCloseable {
                 : reads.open(stream, checked.expiresAtEpochMillis(), clock, reservation);
     }
 
-    void delete(FileAccessDescriptor descriptor, String expectedVersion) {
+    void delete(FileAccessDescriptor descriptor, FileDeleteCondition condition) {
         operations.run(() -> {
             FileAccessDescriptor checked = require(descriptor, "delete");
-            accessor(checked).delete(location(checked), checked.path(), expectedVersion);
+            if (condition == null) {
+                throw new PangrovaException(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED,
+                        "Delete requires an observed object identity");
+            }
+            var accessor = accessor(checked);
+            var location = location(checked);
+            String version = condition.expectedVersion();
+            if (condition.listedEtag() != null) {
+                var selected = accessor.head(location, checked.path());
+                if (!checked.path().equals(selected.path()) || !condition.listedEtag().equals(selected.etag())
+                        || selected.providerVersion() == null || selected.providerVersion().isBlank()) {
+                    throw new PangrovaException(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED,
+                            "Listed object changed or has no conditional delete identity");
+                }
+                version = selected.providerVersion();
+                require(checked, "delete");
+            }
+            accessor.delete(location, checked.path(), version);
             completed(checked, AuditEventType.FILE_DELETED, 0);
         });
     }
@@ -673,10 +691,6 @@ public final class FileSpaceFileResource implements AutoCloseable {
     /** Listing request body; the descriptor path is the prefix. */
     public record ListRequest(String descriptor, String signature, String pageToken,
             int pageSize) {
-    }
-
-    /** Delete request body with its version precondition. */
-    public record DeleteRequest(String expectedVersion) {
     }
 
     /** Multipart begin request; {@code contentType} may be null. */
