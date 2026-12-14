@@ -740,6 +740,8 @@ pub(super) mod exact_multi_scalar_sdk_tests {
                     .name("key_index".into()).fragments(vec![fragment.id() as u32])
                     .execute_uncommitted().await.unwrap());
             }
+            #[cfg(feature = "official-candidate")]
+            super::super::scalar_index_build::exercise_frozen_scalar_roster(dataset.manifest(), &segments).await;
             dataset.commit_existing_index_segments("key_index", "key", segments).await.unwrap();
             let segments = dataset.load_indices_by_name("key_index").await.unwrap();
             assert_eq!(segments.len(), 2);

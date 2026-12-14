@@ -386,7 +386,7 @@ impl SnapshotReadSession {
             if seen != size { return Err(invalid("Closed scalar output is incomplete")); }
             outputs.push(OfficialIndexOutput { relative: output.relative(&path)?, sha256: digest.finalize().into(), object: exact });
         }
-        let frozen = freeze_index_candidate(&self.manifest, self.manifest_sha256, &index, grant).await?;
+        let frozen = freeze_index_candidate(&self.manifest, self.manifest_sha256, std::slice::from_ref(&index), grant, kind).await?;
         Ok(OfficialIndexStage { frozen, index, rows: grant.rows, outputs, owner: output })
     }
 }
@@ -394,10 +394,19 @@ impl SnapshotReadSession {
 fn require_index(index: &IndexMetadata, grant: &IndexBuildGrant, source_version: u64, fragments: &[u32],
     kind: IndexBuildKind) -> Result<()> {
     let coverage = index.fragment_bitmap.as_ref().ok_or_else(|| invalid("Scalar SDK coverage is absent"))?;
-    if index.uuid != grant.index_uuid || index.name != grant.index_name || index.fields.as_slice() != [grant.field]
+    if index.uuid != grant.index_uuid || coverage.len() != fragments.len() as u64
+        || fragments.iter().any(|id| !coverage.contains(*id))
+    {
+        return Err(invalid("Official SDK metadata differs from its original index ID or full coverage"));
+    }
+    require_index_metadata(index, grant, source_version, kind)
+}
+
+fn require_index_metadata(index: &IndexMetadata, grant: &IndexBuildGrant, source_version: u64,
+    kind: IndexBuildKind) -> Result<()> {
+    if index.name != grant.index_name || index.fields.as_slice() != [grant.field]
         || !index.covering_fields.is_empty() || index.dataset_version != source_version || index.base_id.is_some()
         || index.clustering_id.is_some() || !index.metadata.is_empty()
-        || coverage.len() != fragments.len() as u64 || fragments.iter().any(|id| !coverage.contains(*id))
     {
         return Err(invalid("Official SDK metadata differs from its exact original full index cohort"));
     }
@@ -423,11 +432,48 @@ fn expected_writer_flags(original: &Manifest, index: &IndexMetadata) -> u64 {
     }
 }
 
-async fn freeze_index_candidate(original: &Manifest, original_sha256: [u8; 32], index: &IndexMetadata,
-    grant: &IndexBuildGrant) -> Result<FrozenSnapshotCandidate> {
+// A frozen candidate is one transaction, not a series of per-segment
+// publications. Only the bounded B-tree cohort can carry two contributors;
+// the union must be exactly the original physical scope, with no overlap.
+fn require_frozen_index_roster(original: &Manifest, segments: &[IndexMetadata],
+    grant: &IndexBuildGrant, kind: IndexBuildKind) -> Result<()> {
+    if !matches!(segments.len(), 1 | 2)
+        || (segments.len() == 2 && !matches!(kind, IndexBuildKind::ScalarI64))
+        || segments[0].uuid != grant.index_uuid
+        || segments.windows(2).any(|pair| pair[0].uuid >= pair[1].uuid)
+    {
+        return Err(invalid("Official candidate index roster differs from its admitted cohort"));
+    }
+    let mut remaining = original.fragments.iter()
+        .map(|fragment| u32::try_from(fragment.id))
+        .collect::<std::result::Result<HashSet<_>, _>>()
+        .map_err(|_| invalid("Original fragment ID exceeds official coverage"))?;
+    for segment in segments {
+        require_index_metadata(segment, grant, original.version, kind)?;
+        if segment.uuid.is_nil() || segment.uuid == grant.transaction_uuid {
+            return Err(invalid("Official candidate lacks distinct segment and transaction IDs"));
+        }
+        let coverage = segment.fragment_bitmap.as_ref()
+            .filter(|coverage| !coverage.is_empty())
+            .ok_or_else(|| invalid("Official candidate segment has no original fragment coverage"))?;
+        for fragment in coverage.iter() {
+            if !remaining.remove(&fragment) {
+                return Err(invalid("Official candidate index coverage overlaps or names a foreign fragment"));
+            }
+        }
+    }
+    if !remaining.is_empty() {
+        return Err(invalid("Official candidate index coverage is incomplete"));
+    }
+    Ok(())
+}
+
+async fn freeze_index_candidate(original: &Manifest, original_sha256: [u8; 32], segments: &[IndexMetadata],
+    grant: &IndexBuildGrant, kind: IndexBuildKind) -> Result<FrozenSnapshotCandidate> {
+    require_frozen_index_roster(original, segments, grant, kind)?;
     let next_version = original.version.checked_add(1).filter(|version| !is_detached_version(*version))
         .ok_or_else(|| invalid("Scalar candidate version overflow"))?;
-    let operation = Operation::CreateIndex { new_indices: vec![index.clone()], removed_indices: vec![] };
+    let operation = Operation::CreateIndex { new_indices: segments.to_vec(), removed_indices: vec![] };
     validate_operation(Some(original), &operation)?;
     let transaction_uuid = grant.transaction_uuid.hyphenated().to_string();
     let transaction_file = format!("{}-{transaction_uuid}.txn", original.version);
@@ -436,14 +482,14 @@ async fn freeze_index_candidate(original: &Manifest, original_sha256: [u8; 32], 
     let config = ManifestBuildConfig::new().with_timestamp_nanos(grant.timestamp_nanos)
         .with_use_stable_row_ids(true).with_disable_transaction_file(false);
     let (mut candidate, indices) = transaction.build_manifest(Some(original), vec![], &transaction_file, &config)?;
-    if indices.as_slice() != [index.clone()] || candidate.version != next_version
+    if indices.as_slice() != segments || candidate.version != next_version
         || candidate.schema.fields != original.schema.fields || candidate.schema.metadata != original.schema.metadata
         || candidate.fragments != original.fragments || candidate.next_row_id != original.next_row_id
         || candidate.max_fragment_id != original.max_fragment_id
         || candidate.max_allocated_field_id != original.max_allocated_field_id
         || candidate.reader_feature_flags != original.reader_feature_flags
         || candidate.writer_feature_flags !=
-            expected_writer_flags(original, index)
+            expected_writer_flags(original, &segments[0])
         || candidate.branch != original.branch || candidate.base_paths != original.base_paths
         || candidate.config != original.config || candidate.table_metadata != original.table_metadata
         || candidate.data_storage_format != original.data_storage_format
@@ -473,9 +519,9 @@ async fn freeze_index_candidate(original: &Manifest, original_sha256: [u8; 32], 
     let reopened_indices = read_manifest_indexes(&sdk, &location, &reopened).await?;
     // Lance persists index creation time at millisecond resolution.
     // Compare all persisted fields using the SDK's protobuf representation.
-    let same_index = matches!(reopened_indices.as_slice(), [only]
-        if pb::IndexMetadata::from(only) == pb::IndexMetadata::from(index));
-    if !same_index || reopened.version != candidate.version
+    let same_roster = reopened_indices.len() == segments.len() && reopened_indices.iter().zip(segments)
+        .all(|(actual, expected)| pb::IndexMetadata::from(actual) == pb::IndexMetadata::from(expected));
+    if !same_roster || reopened.version != candidate.version
         || reopened.tag != candidate.tag || reopened.transaction_file != candidate.transaction_file
         || reopened.schema.fields != candidate.schema.fields || reopened.schema.metadata != candidate.schema.metadata
         || reopened.fragments != candidate.fragments || reopened.next_row_id != candidate.next_row_id
@@ -500,6 +546,43 @@ async fn freeze_index_candidate(original: &Manifest, original_sha256: [u8; 32], 
         version: next_version, publication_intent_id: grant.intent.clone(),
         transaction_uuid, transaction_file, transaction_bytes, manifest_bytes: bytes.to_vec(),
     })
+}
+
+#[cfg(test)]
+pub(crate) async fn exercise_frozen_scalar_roster(original: &Manifest, segments: &[IndexMetadata]) {
+    let mut ordered = segments.to_vec();
+    ordered.sort_unstable_by_key(|index| index.uuid);
+    assert_eq!(ordered.len(), 2);
+    let grant = IndexBuildGrant {
+        rows: 4,
+        field: ordered[0].fields[0],
+        field_name: "key".to_owned(),
+        index_name: "key_index".to_owned(),
+        index_uuid: ordered[0].uuid,
+        transaction_uuid: Uuid::new_v4(),
+        intent: "b".repeat(64),
+        timestamp_nanos: original.timestamp_nanos + 1_000_000,
+        output_bytes: MAX_INDEX_BYTES,
+        output_objects: MAX_PARTITION_REQUIREMENTS,
+        metadata_bytes: MAX_METADATA_BYTES,
+    };
+    let kind = IndexBuildKind::ScalarI64;
+    let frozen = freeze_index_candidate(original, [0x41; 32], &ordered, &grant, kind).await.unwrap();
+    assert_eq!(frozen.version, original.version + 1);
+    let transaction = lance_table::transaction::Transaction::try_from(
+        pb::Transaction::decode(frozen.transaction_bytes.as_slice()).unwrap()).unwrap();
+    assert!(matches!(transaction.operation, Operation::CreateIndex { new_indices, removed_indices }
+        if removed_indices.is_empty() && new_indices.len() == 2
+            && new_indices.iter().zip(&ordered).all(|(actual, expected)|
+                pb::IndexMetadata::from(actual) == pb::IndexMetadata::from(expected))));
+
+    assert!(require_frozen_index_roster(original, &ordered[..1], &grant, kind).is_err());
+    let mut wrong_order = ordered.clone();
+    wrong_order.reverse();
+    assert!(require_frozen_index_roster(original, &wrong_order, &grant, kind).is_err());
+    let mut overlap = ordered.clone();
+    overlap[1].fragment_bitmap = overlap[0].fragment_bitmap.clone();
+    assert!(require_frozen_index_roster(original, &overlap, &grant, kind).is_err());
 }
 
 /// Independently reopen the actual candidate and its original accepted base.
