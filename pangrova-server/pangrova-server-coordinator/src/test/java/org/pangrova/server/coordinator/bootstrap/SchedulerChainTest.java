@@ -134,10 +134,10 @@ class SchedulerChainTest extends org.pangrova.server.coordinator.testinfra.Signe
     void stragglerDetectorIdentifiesStragglers() {
         StragglerDetector detector = new StragglerDetector();
         List<TaskDuration> durations = List.of(
-                new TaskDuration("t1", 5000, true, false),
-                new TaskDuration("t2", 5000, true, false),
-                new TaskDuration("t3", 5000, true, false),
-                new TaskDuration("t4", 50000, false, false));
+                new TaskDuration("t1", 5000, true, false, -1.0, -1L),
+                new TaskDuration("t2", 5000, true, false, -1.0, -1L),
+                new TaskDuration("t3", 5000, true, false, -1.0, -1L),
+                new TaskDuration("t4", 50000, false, false, -1.0, -1L));
 
         List<String> stragglers = detector.detectStragglers(durations);
 

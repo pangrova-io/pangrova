@@ -359,9 +359,7 @@ class TableWarmupExecutorTest {
         @Override public ConnectorTableMetadata getTableMetadata(ConnectorSession s, ConnectorTableHandle t) {
             MemTableHandle h = (MemTableHandle) t;
             int dot = h.key.indexOf('.');
-            return new ConnectorTableMetadata(
-                    new SchemaTableName(h.key.substring(0, dot), h.key.substring(dot + 1)),
-                    store.tables.get(h.key).columns(), Map.of());
+            return new ConnectorTableMetadata(new SchemaTableName(h.key.substring(0, dot), h.key.substring(dot + 1)), store.tables.get(h.key).columns(), List.of(), Map.of());
         }
         @Override public Map<String, ColumnHandle> getColumnHandles(ConnectorSession s, ConnectorTableHandle t) {
             MemTableHandle h = (MemTableHandle) t;

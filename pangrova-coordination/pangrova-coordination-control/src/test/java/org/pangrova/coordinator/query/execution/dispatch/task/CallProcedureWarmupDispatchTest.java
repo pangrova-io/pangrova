@@ -203,8 +203,7 @@ class CallProcedureWarmupDispatchTest {
                     ? new SpyTableHandle() : null;
         }
         @Override public ConnectorTableMetadata getTableMetadata(ConnectorSession s, ConnectorTableHandle t) {
-            return new ConnectorTableMetadata(
-                    new SchemaTableName("default", "orders"), List.of("id"), Map.of());
+            return new ConnectorTableMetadata(new SchemaTableName("default", "orders"), List.of("id"), List.of(), Map.of());
         }
         @Override public Map<String, ColumnHandle> getColumnHandles(ConnectorSession s, ConnectorTableHandle t) {
             Map<String, ColumnHandle> out = new LinkedHashMap<>();

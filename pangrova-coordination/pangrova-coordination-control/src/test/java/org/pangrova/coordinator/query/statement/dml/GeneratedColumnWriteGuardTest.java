@@ -61,8 +61,7 @@ class GeneratedColumnWriteGuardTest {
     }
 
     private static ConnectorTableMetadata metadata(Map<String, String> properties) {
-        return new ConnectorTableMetadata(new SchemaTableName("default", "docs"),
-                List.of("text", "embedding"), properties);
+        return new ConnectorTableMetadata(new SchemaTableName("default", "docs"), List.of("text", "embedding"), List.of(), properties);
     }
 
     private record Session(Map<String, String> properties) implements ConnectorSession {

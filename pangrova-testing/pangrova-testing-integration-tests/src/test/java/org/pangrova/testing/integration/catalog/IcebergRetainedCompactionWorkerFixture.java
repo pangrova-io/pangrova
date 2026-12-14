@@ -229,12 +229,7 @@ final class IcebergRetainedCompactionWorkerFixture {
                 remote.ifPresent(transport -> transport.register(WORKER, identity, sortBudget, deleteAware));
                 var task = request(original, work, context, identity, sortBudget);
                 if (deleteAware) {
-                    var actualWorker = new org.pangrova.coordinator.worker.WorkerInfo(WORKER, "127.0.0.1",
-                            server.getPort(), 8082, 0, org.pangrova.scheduler.api.enums.HealthState.ACTIVE,
-                            org.pangrova.common.enums.MemoryPressure.NONE, 0, 0, NODE_BYTES, java.time.Instant.now(),
-                            1, null, 2, null, List.of(), null,
-                            org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory(),
-                            manager.workerExecutionIdentity());
+                    var actualWorker = new org.pangrova.coordinator.worker.WorkerInfo(WORKER, "127.0.0.1", server.getPort(), 8082, 0, org.pangrova.scheduler.api.enums.HealthState.ACTIVE, org.pangrova.common.enums.MemoryPressure.NONE, 0, 0, NODE_BYTES, java.time.Instant.now(), 1, null, 2, null, List.of(), null, org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory(), 0, manager.workerExecutionIdentity());
                     var originalGrant = task.getResourceGrant();
                     var qualified = finalArtifact.orElseThrow().catalogs().grants(
                             (worker, security, candidate) -> Optional.of(originalGrant));

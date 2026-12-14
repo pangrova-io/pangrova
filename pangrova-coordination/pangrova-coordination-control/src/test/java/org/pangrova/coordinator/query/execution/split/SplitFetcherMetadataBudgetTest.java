@@ -94,8 +94,7 @@ class SplitFetcherMetadataBudgetTest {
     private static SplitSourceDescriptor scan(String name) {
         var handle = new ConnectorTableHandle() {};
         var selected = new ConnectorReadSelection(handle,
-                new ConnectorTableReadMetadata(new ConnectorTableMetadata(new SchemaTableName("db", name),
-                        List.of(), Map.of()), TableDeclarationEvidence.EXACT),
+                new ConnectorTableReadMetadata(new ConnectorTableMetadata(new SchemaTableName("db", name), List.of(), List.of(), Map.of()), TableDeclarationEvidence.EXACT),
                 TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(7), "selected-" + name,
                 Optional.empty(), Optional.empty(), Optional.empty());
         return new SplitSourceDescriptor("lake", "db", name, Constraint.EMPTY, List.of(), Optional.of(selected));

@@ -554,7 +554,7 @@ class CoordinatorTableMaintenanceTest {
 
         void create(String schema, String table, String uuid, String format) {
             SchemaTableName name = new SchemaTableName(schema, table);
-            tables.put(key(name), new ConnectorTableMetadata(name, List.of("id"), Map.of()));
+            tables.put(key(name), new ConnectorTableMetadata(name, List.of("id"), List.of(), Map.of()));
             uuids.put(key(name), uuid);
             formats.put(key(name), format);
         }

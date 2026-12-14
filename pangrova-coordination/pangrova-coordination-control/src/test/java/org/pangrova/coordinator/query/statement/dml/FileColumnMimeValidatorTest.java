@@ -39,7 +39,7 @@ class FileColumnMimeValidatorTest {
     private static final List<String> COLUMNS = List.of("id", "img");
 
     private static ConnectorTableMetadata table(Map<String, String> props) {
-        return new ConnectorTableMetadata(new SchemaTableName("s", "t"), COLUMNS, props);
+        return new ConnectorTableMetadata(new SchemaTableName("s", "t"), COLUMNS, List.of(), props);
     }
 
     private static List<Expression> fileFromUrlRow(long id, String url) {

@@ -103,6 +103,6 @@ public class FederationConnectorMetadata implements ConnectorMetadata {
                 .map(ColumnMetadata::name)
                 .toList();
         SchemaTableName tableName = new SchemaTableName(handle.schema(), handle.table());
-        return new ConnectorTableMetadata(tableName, columnNames, metadata.properties());
+        return new ConnectorTableMetadata(tableName, columnNames, List.of(), metadata.properties());
     }
 }

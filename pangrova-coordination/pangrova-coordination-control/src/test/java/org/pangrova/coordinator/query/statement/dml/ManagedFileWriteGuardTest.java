@@ -46,7 +46,7 @@ class ManagedFileWriteGuardTest {
     }
 
     private static ConnectorTableMetadata table(Map<String, String> properties) {
-        return new ConnectorTableMetadata(new SchemaTableName("s", "t"), COLUMNS, properties);
+        return new ConnectorTableMetadata(new SchemaTableName("s", "t"), COLUMNS, List.of(), properties);
     }
 
     private static List<Expression> fileRow() {

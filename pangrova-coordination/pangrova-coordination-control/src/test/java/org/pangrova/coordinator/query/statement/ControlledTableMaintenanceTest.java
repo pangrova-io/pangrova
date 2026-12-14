@@ -874,7 +874,7 @@ class ControlledTableMaintenanceTest {
 
         void create(String schema, String table, String uuid) {
             SchemaTableName name = new SchemaTableName(schema, table);
-            tables.put(key(name), new ConnectorTableMetadata(name, List.of("id"), Map.of()));
+            tables.put(key(name), new ConnectorTableMetadata(name, List.of("id"), List.of(), Map.of()));
             uuids.put(key(name), uuid);
         }
 

@@ -187,10 +187,7 @@ public final class SourceFreeNativeWorkerFixture implements AutoCloseable {
 
     public WorkerInfo workerInfo(WorkerNode worker) {
         var advertisement = NativeCapabilityAdvertisement.load(NativeFunctionConfig.DISABLED);
-        return new WorkerInfo(worker.workerId(), LOOPBACK_HOST, worker.httpServer().getPort(), results.boundPort(), results.boundPort(),
-                HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0, MEMORY_BYTES,
-                Instant.now(), 1.0, null, 2, null, List.of(), null, advertisement.inventory(),
-                worker.taskManager().workerExecutionIdentity());
+        return new WorkerInfo(worker.workerId(), LOOPBACK_HOST, worker.httpServer().getPort(), results.boundPort(), results.boundPort(), HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0, MEMORY_BYTES, Instant.now(), 1.0, null, 2, null, List.of(), null, advertisement.inventory(), 0, worker.taskManager().workerExecutionIdentity());
     }
 
     public QueryManager connectAsync(QueryDispatcher dispatcher, CoordinatorTaskTracker tracker, WorkerManager workers) {

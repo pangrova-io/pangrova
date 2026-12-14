@@ -298,12 +298,7 @@ class TaskStatusReceiverCommitFinalizationRaceTest {
     }
 
     private static WorkerInfo workerInfo(String workerId) {
-        return new WorkerInfo(workerId, "host-1", 8080, 8081, 0,
-                HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0,
-                1024L * 1024 * 1024, Instant.now(), 1.0, null, 2,
-                null, List.of(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(workerId));
+        return new WorkerInfo(workerId, "host-1", 8080, 8081, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0, 1024L * 1024 * 1024, Instant.now(), 1.0, null, 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(workerId));
     }
 
     // --- Test doubles ---

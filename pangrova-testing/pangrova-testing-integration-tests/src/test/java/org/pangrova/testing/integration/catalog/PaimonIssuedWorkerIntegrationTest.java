@@ -1161,10 +1161,7 @@ public class PaimonIssuedWorkerIntegrationTest {
         private List<Issued> throughDispatcher(List<PlannedTask> seeds, Planned plan, ExecutionAnchor owner)
                 throws Exception {
             // This test deliberately uses only the original current Native exporter, never a synthetic inventory.
-            var worker = new WorkerInfo(WORKER, "localhost", 8081, 8080, 0,
-                    org.pangrova.scheduler.api.enums.HealthState.ACTIVE, org.pangrova.common.enums.MemoryPressure.NONE,
-                    0, 0, 1024L * 1024 * 1024, Instant.now(), 1, null, 2, null, List.of(), null,
-                    ActualNativeCatalogue.inventory(), IDENTITY);
+            var worker = new WorkerInfo(WORKER, "localhost", 8081, 8080, 0, org.pangrova.scheduler.api.enums.HealthState.ACTIVE, org.pangrova.common.enums.MemoryPressure.NONE, 0, 0, 1024L * 1024 * 1024, Instant.now(), 1, null, 2, null, List.of(), null, ActualNativeCatalogue.inventory(), 0, IDENTITY);
             var originals = new java.util.HashMap<String, OriginalSdkWriteAdmission.PaimonAppend>();
             var persisted = new java.util.HashMap<String, TaskStateEvent>();
             var tracker = new CoordinatorTaskTracker();

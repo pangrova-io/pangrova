@@ -72,12 +72,7 @@ final class GeneratedBuildTestWorkers {
                                 .setMaxProviderAttemptsPerTask(10_000)
                                 .setMaxRequestBytes(1_048_576)
                                 .setMaxResponseBytes(2_097_152)));
-        return new WorkerInfo(
-                "worker-1", "127.0.0.1", 8080, 8081, 8082,
-                HealthState.ACTIVE, MemoryPressure.NONE, 0, 0,
-                Long.MAX_VALUE, Instant.now(), 1, "default", 2,
-                "rack-a", List.of(), null, inventory.build(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("worker-1"));
+        return new WorkerInfo("worker-1", "127.0.0.1", 8080, 8081, 8082, HealthState.ACTIVE, MemoryPressure.NONE, 0, 0, Long.MAX_VALUE, Instant.now(), 1, "default", 2, "rack-a", List.of(), null, inventory.build(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("worker-1"));
     }
 
     static final class InventoryWorkerSelector implements WorkerSelector {

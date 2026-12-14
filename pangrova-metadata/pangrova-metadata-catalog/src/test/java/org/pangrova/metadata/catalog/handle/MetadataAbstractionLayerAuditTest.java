@@ -269,7 +269,7 @@ class MetadataAbstractionLayerAuditTest {
 
         @Override
         public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
-            return new ConnectorTableMetadata(new SchemaTableName("default", "t1"), List.of(), Map.of());
+            return new ConnectorTableMetadata(new SchemaTableName("default", "t1"), List.of(), List.of(), Map.of());
         }
 
         @Override

@@ -325,13 +325,7 @@ class WorkerRegistryE2ETest extends ContainerTestBase {
 
     private static WorkerInfo createWorkerInfo(String workerId, String host,
                                                int httpPort, int transportPort) {
-        return new WorkerInfo(
-                workerId, host, httpPort, transportPort, 0,
-                HealthState.ACTIVE, MemoryPressure.NONE,
-                0.0, 0, 4L * 1024 * 1024 * 1024,
-                Instant.now(), 0.0, null,
-                2, null, List.of(), null, CanonicalWorkerInventory.actual(),
-                new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+        return new WorkerInfo(workerId, host, httpPort, transportPort, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0, 4L * 1024 * 1024 * 1024, Instant.now(), 0.0, null, 2, null, List.of(), null, CanonicalWorkerInventory.actual(), 0, new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
                         "00000000-0000-0000-0000-0000000000d1", "00000000-0000-0000-0000-0000000000e1"));
     }
 }

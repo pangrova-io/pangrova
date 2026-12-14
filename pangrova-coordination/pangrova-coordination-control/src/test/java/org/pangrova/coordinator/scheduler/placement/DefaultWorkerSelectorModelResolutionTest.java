@@ -288,13 +288,7 @@ class DefaultWorkerSelectorModelResolutionTest {
                         .setRequiredPrivilege("AI_MODEL_USAGE"))
                 .addModels(availability)
                 .build();
-        return new WorkerInfo(
-                id, "host-" + id, 8080, 9090, 9091,
-                HealthState.ACTIVE, MemoryPressure.NONE, 0.1, 0,
-                ONE_GIB, Instant.now(), 1.0,
-                "default", 2, null, List.of(), null,
-                inventory,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(id));
+        return new WorkerInfo(id, "host-" + id, 8080, 9090, 9091, HealthState.ACTIVE, MemoryPressure.NONE, 0.1, 0, ONE_GIB, Instant.now(), 1.0, "default", 2, null, List.of(), null, inventory, 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(id));
     }
 
     private static ModelAvailability model(

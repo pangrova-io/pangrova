@@ -99,13 +99,11 @@ class SpeculativeExecutionPropertyTest {
 
         // Completed tasks
         for (int i = 0; i < completedCount; i++) {
-            tasks.add(new TaskDuration(
-                    "task-" + i, 5_000, true, false));
+            tasks.add(new TaskDuration("task-" + i, 5_000, true, false, -1.0, -1L));
         }
         // Running tasks with speculative copies already
         for (int i = completedCount; i < totalTasks; i++) {
-            tasks.add(new TaskDuration(
-                    "task-" + i, 100_000, false, true));
+            tasks.add(new TaskDuration("task-" + i, 100_000, false, true, -1.0, -1L));
         }
 
         List<String> stragglers = detector.detectStragglers(tasks);
@@ -140,12 +138,10 @@ class SpeculativeExecutionPropertyTest {
             int total, int completed, long fastMs, long slowMs) {
         List<TaskDuration> tasks = new ArrayList<>();
         for (int i = 0; i < completed; i++) {
-            tasks.add(new TaskDuration(
-                    "task-" + i, fastMs, true, false));
+            tasks.add(new TaskDuration("task-" + i, fastMs, true, false, -1.0, -1L));
         }
         for (int i = completed; i < total; i++) {
-            tasks.add(new TaskDuration(
-                    "task-" + i, slowMs, false, false));
+            tasks.add(new TaskDuration("task-" + i, slowMs, false, false, -1.0, -1L));
         }
         return tasks;
     }

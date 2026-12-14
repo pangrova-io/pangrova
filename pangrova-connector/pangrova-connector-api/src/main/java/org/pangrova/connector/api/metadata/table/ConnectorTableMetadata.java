@@ -59,11 +59,6 @@ public record ConnectorTableMetadata(
         return FileColumnDeclaration.resolve(this);
     }
 
-    /** Backward-compatible constructor without typed columns. */
-    public ConnectorTableMetadata(SchemaTableName table, List<String> columns, Map<String, String> properties) {
-        this(table, columns, List.of(), properties);
-    }
-
     /**
      * Typed column descriptor carrying name, PangrovaType, and optional
      * source field ID for schema evolution (e.g. Iceberg field IDs).

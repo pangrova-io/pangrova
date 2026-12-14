@@ -23,14 +23,7 @@ class WorkerManagerPoolIdPreservationTest {
 
     @Test
     void heartbeatPreservesResourcePoolId() {
-        WorkerInfo registered = new WorkerInfo(
-                "w-pool", "host-1", 8080, 9090, 0,
-                HealthState.ACTIVE, MemoryPressure.NONE,
-                0.1, 0, 1024L * 1024 * 1024,
-                Instant.now(), 0.0, "gpu-pool",
-                2, null, List.of(), null,
-                TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("w-pool"));
+        WorkerInfo registered = new WorkerInfo("w-pool", "host-1", 8080, 9090, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.1, 0, 1024L * 1024 * 1024, Instant.now(), 0.0, "gpu-pool", 2, null, List.of(), null, TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("w-pool"));
         manager.registerWorker(registered);
 
         manager.onHeartbeat(new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity("w-pool", manager.getWorker("w-pool").workerExecutionIdentity().admissionDomainId(), manager.getWorker("w-pool").workerExecutionIdentity().incarnationId()), new WorkerManager.HeartbeatData(
@@ -44,14 +37,7 @@ class WorkerManagerPoolIdPreservationTest {
 
     @Test
     void heartbeatPreservesNullPoolId() {
-        WorkerInfo registered = new WorkerInfo(
-                "w-no-pool", "host-2", 8080, 9090, 0,
-                HealthState.ACTIVE, MemoryPressure.NONE,
-                0.1, 0, 1024L * 1024 * 1024,
-                Instant.now(), 0.0, null,
-                2, null, List.of(), null,
-                TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("w-no-pool"));
+        WorkerInfo registered = new WorkerInfo("w-no-pool", "host-2", 8080, 9090, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.1, 0, 1024L * 1024 * 1024, Instant.now(), 0.0, null, 2, null, List.of(), null, TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("w-no-pool"));
         manager.registerWorker(registered);
 
         manager.onHeartbeat(new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity("w-no-pool", manager.getWorker("w-no-pool").workerExecutionIdentity().admissionDomainId(), manager.getWorker("w-no-pool").workerExecutionIdentity().incarnationId()), new WorkerManager.HeartbeatData(

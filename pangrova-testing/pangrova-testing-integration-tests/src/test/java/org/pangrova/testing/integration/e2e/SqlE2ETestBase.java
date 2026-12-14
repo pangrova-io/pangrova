@@ -3172,14 +3172,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                 sharedWorkerMemoryArbitrator,
                 "E2E Worker arbitrator must be initialized before registration")
                 .getAvailableMemory();
-        WorkerInfo workerInfo = new WorkerInfo(
-                WORKER_ID, IN_PROCESS_WORKER_HOST, workerHttpPort,
-                transportPort, sharedResultServerPort,
-                HealthState.ACTIVE, MemoryPressure.NONE,
-                0.0, 0, availableMemoryBytes,
-                Instant.now(), 1.0, null, 2,
-                null, List.of(), null, advertisement.inventory(),
-                java.util.Objects.requireNonNull(workerTaskManagerRef).workerExecutionIdentity());
+        WorkerInfo workerInfo = new WorkerInfo(WORKER_ID, IN_PROCESS_WORKER_HOST, workerHttpPort, transportPort, sharedResultServerPort, HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0, availableMemoryBytes, Instant.now(), 1.0, null, 2, null, List.of(), null, advertisement.inventory(), 0, java.util.Objects.requireNonNull(workerTaskManagerRef).workerExecutionIdentity());
         workerManager.registerWorker(workerInfo);
     }
 

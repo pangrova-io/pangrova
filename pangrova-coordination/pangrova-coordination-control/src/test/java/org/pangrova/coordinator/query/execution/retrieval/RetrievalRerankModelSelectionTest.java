@@ -118,8 +118,6 @@ class RetrievalRerankModelSelectionTest {
                         .setPlacement(ExecutionPlacement.EXECUTION_PLACEMENT_WORKER_LOCAL_GOVERNED_CALLBACK)
                         .addExecutionModes(ExecutionMode.EXECUTION_MODE_BATCH).setRequiredPrivilege("AI_MODEL_USAGE"))
                 .addModels(model).build();
-        return new WorkerInfo(id, "localhost", 8080, 9090, 9091, HealthState.ACTIVE, MemoryPressure.NONE,
-                0.1, 0, 1073741824L, Instant.now(), 1.0, "default", 2, null, List.of(), null,
-                inventory, TestWorkerInfoBuilder.executionIdentity(id));
+        return new WorkerInfo(id, "localhost", 8080, 9090, 9091, HealthState.ACTIVE, MemoryPressure.NONE, 0.1, 0, 1073741824L, Instant.now(), 1.0, "default", 2, null, List.of(), null, inventory, 0, TestWorkerInfoBuilder.executionIdentity(id));
     }
 }

@@ -78,7 +78,7 @@ class SpeculativeTaskLifecycleTest {
         launcher = new SpeculativeTaskLauncher();
         resolver = new DuplicateTaskResolver();
         rec = new Rec();
-        handler = new SpeculativeStageHandler(new SpeculationConfig(true, 5_000L),
+        handler = new SpeculativeStageHandler(new SpeculationConfig(true, 5_000L, true, true, SpeculationConfig.DEFAULT_DATA_SKEW_MULTIPLIER, java.util.Map.of(), SpeculationConfig.DEFAULT_MEDIAN_MULTIPLIER, 0L),
                 new StragglerDetector(), launcher, new CoordinatorSpeculativeTaskRegistry(tracker));
         wm = new WorkerManager(20_000, 60_000, new org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry());
         wm.registerWorker(w(WA, "ha"));
@@ -743,11 +743,7 @@ class SpeculativeTaskLifecycleTest {
         return new QueryManager(QueryManagerTestContexts.minimal(new QueryDispatcher(d, null, null), new NoOpTracingProvider()));
     }
     private static WorkerInfo w(String id, String host) {
-        return new WorkerInfo(id, host, 8080, 8081, 0, HealthState.ACTIVE,
-                MemoryPressure.NONE, 0.5, 0, 1024L * 1024 * 1024,
-                Instant.now(), 1.0, null, 2, null, List.of(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(id));
+        return new WorkerInfo(id, host, 8080, 8081, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.5, 0, 1024L * 1024 * 1024, Instant.now(), 1.0, null, 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(id));
     }
     static class Rec implements TaskDispatcher {
         volatile String last;

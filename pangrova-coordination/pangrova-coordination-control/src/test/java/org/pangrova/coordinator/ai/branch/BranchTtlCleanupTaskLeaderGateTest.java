@@ -216,8 +216,7 @@ class BranchTtlCleanupTaskLeaderGateTest {
             return tables.stream()
                     .filter(t -> t.schema.equals(h.schema()) && t.table.equals(h.table()))
                     .findFirst()
-                    .map(t -> new ConnectorTableMetadata(
-                            new SchemaTableName(t.schema, t.table), List.of(), t.properties))
+                    .map(t -> new ConnectorTableMetadata(new SchemaTableName(t.schema, t.table), List.of(), List.of(), t.properties))
                     .orElseThrow();
         }
 

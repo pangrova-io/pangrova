@@ -205,7 +205,7 @@ class CoordinatorGenerationOutputRetentionTest {
         }
 
         @Override public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
-            return new ConnectorTableMetadata(TABLE, List.of("id"), Map.of());
+            return new ConnectorTableMetadata(TABLE, List.of("id"), List.of(), Map.of());
         }
 
         @Override public Map<String, ColumnHandle> getColumnHandles(

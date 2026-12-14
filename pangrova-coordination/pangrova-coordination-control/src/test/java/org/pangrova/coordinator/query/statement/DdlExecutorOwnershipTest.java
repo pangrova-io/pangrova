@@ -824,7 +824,7 @@ class DdlExecutorOwnershipTest {
         private Runnable beforeRename = () -> {};
 
         void create(SchemaTableName name, String uuid) {
-            tables.put(key(name), new ConnectorTableMetadata(name, List.of("id"), Map.of()));
+            tables.put(key(name), new ConnectorTableMetadata(name, List.of("id"), List.of(), Map.of()));
             uuids.put(key(name), uuid);
         }
 
@@ -857,8 +857,7 @@ class DdlExecutorOwnershipTest {
             ConnectorTableMetadata table = tables.remove(key);
             String uuid = uuids.remove(key);
             String newKey = newSchema + "." + newTable;
-            tables.put(newKey, new ConnectorTableMetadata(
-                    new SchemaTableName(newSchema, newTable), table.columns(), table.properties()));
+            tables.put(newKey, new ConnectorTableMetadata(new SchemaTableName(newSchema, newTable), table.columns(), List.of(), table.properties()));
             uuids.put(newKey, uuid);
         }
 

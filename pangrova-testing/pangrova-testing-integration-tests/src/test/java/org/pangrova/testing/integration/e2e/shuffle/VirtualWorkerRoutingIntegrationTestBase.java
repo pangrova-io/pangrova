@@ -268,14 +268,7 @@ public abstract class VirtualWorkerRoutingIntegrationTestBase extends SqlE2ETest
 
     private static void registerWorkerNode(
             int httpPort, int transportPort, String workerId) {
-        WorkerInfo info = new WorkerInfo(
-                workerId, workerAdvertisedHost(), httpPort, transportPort, sharedResultServerPort,
-                HealthState.ACTIVE, MemoryPressure.NONE,
-                0.0, 0, WORKER_MEMORY_BYTES,
-                Instant.now(), 1.0, null, 2,
-                null, List.of(), null,
-                java.util.Objects.requireNonNull(workerManager.getWorker(WORKER_ID)).capabilityInventory(),
-                workerManager.getWorker(WORKER_ID).workerExecutionIdentity());
+        WorkerInfo info = new WorkerInfo(workerId, workerAdvertisedHost(), httpPort, transportPort, sharedResultServerPort, HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0, WORKER_MEMORY_BYTES, Instant.now(), 1.0, null, 2, null, List.of(), null, java.util.Objects.requireNonNull(workerManager.getWorker(WORKER_ID)).capabilityInventory(), 0, workerManager.getWorker(WORKER_ID).workerExecutionIdentity());
         routingWorkerManager.registerWorker(info);
     }
 

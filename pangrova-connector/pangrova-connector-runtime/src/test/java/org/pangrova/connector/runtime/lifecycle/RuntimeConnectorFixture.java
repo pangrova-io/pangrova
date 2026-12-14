@@ -336,7 +336,7 @@ final class RuntimeConnectorFixture implements Connector {
             if (!(table instanceof Handle)) {
                 throw new IllegalArgumentException("plugin metadata failure");
             }
-            return new ConnectorTableMetadata(new SchemaTableName("schema", "table"), List.of(), Map.of());
+            return new ConnectorTableMetadata(new SchemaTableName("schema", "table"), List.of(), List.of(), Map.of());
         }
 
         @Override

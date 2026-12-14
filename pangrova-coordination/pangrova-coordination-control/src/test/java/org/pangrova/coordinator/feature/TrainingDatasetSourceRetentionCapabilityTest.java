@@ -61,8 +61,7 @@ class TrainingDatasetSourceRetentionCapabilityTest {
     @Test
     void selectedSnapshotUseIsIndependentOfFormatNamesAndOrdinaryPinCapability() {
         var selected = new ConnectorReadSelection(handle,
-                new ConnectorTableReadMetadata(new ConnectorTableMetadata(
-                        new SchemaTableName("db", "records"), List.of(), Map.of()), TableDeclarationEvidence.EXACT),
+                new ConnectorTableReadMetadata(new ConnectorTableMetadata(new SchemaTableName("db", "records"), List.of(), List.of(), Map.of()), TableDeclarationEvidence.EXACT),
                 TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(7), "selected-source",
                 Optional.empty(), Optional.empty(), Optional.empty());
         var metadata = ConnectorMetadata.class.cast(Proxy.newProxyInstance(
@@ -94,8 +93,7 @@ class TrainingDatasetSourceRetentionCapabilityTest {
         var selectedHandle = new ConnectorTableHandle() {
             @Override public Optional<TableIdentity> tableIdentity() { return Optional.of(identity); }
         };
-        var declaration = new ConnectorTableReadMetadata(new ConnectorTableMetadata(
-                new SchemaTableName("db", "records"), List.of(), Map.of()), TableDeclarationEvidence.EXACT);
+        var declaration = new ConnectorTableReadMetadata(new ConnectorTableMetadata(new SchemaTableName("db", "records"), List.of(), List.of(), Map.of()), TableDeclarationEvidence.EXACT);
         var selection = new ConnectorReadSelection(selectedHandle, declaration, TableStatistics.UNKNOWN,
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(7), "original-membership",
                 Optional.empty(), Optional.empty(), Optional.empty());

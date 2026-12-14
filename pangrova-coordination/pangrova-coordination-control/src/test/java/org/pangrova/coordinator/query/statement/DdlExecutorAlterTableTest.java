@@ -422,9 +422,7 @@ class DdlExecutorAlterTableTest {
 
         @Override
         public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
-            return new ConnectorTableMetadata(
-                    new SchemaTableName("default", "users"),
-                    new ArrayList<>(columns.keySet()), Map.of());
+            return new ConnectorTableMetadata(new SchemaTableName("default", "users"), new ArrayList<>(columns.keySet()), List.of(), Map.of());
         }
 
         @Override

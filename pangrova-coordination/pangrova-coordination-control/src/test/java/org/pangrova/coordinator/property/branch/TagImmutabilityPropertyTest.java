@@ -260,7 +260,7 @@ class TagImmutabilityPropertyTest {
 
             @Override
             public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
-                return new ConnectorTableMetadata(new SchemaTableName(schema, TagTrackingConnector.this.table), List.of(), Map.of());
+                return new ConnectorTableMetadata(new SchemaTableName(schema, TagTrackingConnector.this.table), List.of(), List.of(), Map.of());
             }
 
             @Override

@@ -382,8 +382,7 @@ class CatalogMetadataControlTest {
     @Test
     void tagApiRejectsUntypedPiiAndUnavailableSchemaEvidence() {
         service.createTable(session(), ref("orders"), tableMetadata("orders"));
-        connectorMetadata.tables.put("db.orders", new ConnectorTableMetadata(
-                new SchemaTableName("db", "orders"), List.of("id"), Map.of()));
+        connectorMetadata.tables.put("db.orders", new ConnectorTableMetadata(new SchemaTableName("db", "orders"), List.of("id"), List.of(), Map.of()));
         assertThatThrownBy(() -> service.setTag(session(), ref("orders"), "id", "pii_type", "PII_EMAIL"))
                 .hasMessageContaining("declared type");
         connectorMetadata.schemaFingerprint = "";
@@ -465,7 +464,7 @@ class CatalogMetadataControlTest {
         private ConnectorSession lastSession;
 
         void create(SchemaTableName name, String uuid) {
-            tables.put(key(name), new ConnectorTableMetadata(name, List.of("id"), Map.of()));
+            tables.put(key(name), new ConnectorTableMetadata(name, List.of("id"), List.of(), Map.of()));
             uuids.put(key(name), uuid);
         }
 

@@ -228,10 +228,7 @@ class DAGDispatchModelResourcesTest {
                 .map(contract -> contract.toBuilder().setCapability(capability).build())
                 .forEach(model::addCapabilityContracts);
         inventory.addModels(model);
-        return new WorkerInfo("sync-fixture", "127.0.0.1", 8080, 8081, 8082,
-                org.pangrova.scheduler.api.enums.HealthState.ACTIVE, org.pangrova.common.enums.MemoryPressure.NONE,
-                0, 0, Long.MAX_VALUE, Instant.now(), 1, "default", 2, "rack", List.of(), null,
-                inventory.build(), TestWorkerInfoBuilder.executionIdentity("sync-fixture"));
+        return new WorkerInfo("sync-fixture", "127.0.0.1", 8080, 8081, 8082, org.pangrova.scheduler.api.enums.HealthState.ACTIVE, org.pangrova.common.enums.MemoryPressure.NONE, 0, 0, Long.MAX_VALUE, Instant.now(), 1, "default", 2, "rack", List.of(), null, inventory.build(), 0, TestWorkerInfoBuilder.executionIdentity("sync-fixture"));
     }
 
     private static WriteAuthorizationReceipt originalReceipt(

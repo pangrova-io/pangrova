@@ -125,25 +125,11 @@ class RemoteTaskDispatcherAsyncTest {
     }
 
     private WorkerInfo activeWorker(int httpPort) {
-        return new WorkerInfo(
-                "w-1", "localhost", httpPort, 0, 0,
-                HealthState.ACTIVE, MemoryPressure.NONE,
-                0.1, 0, 4L * 1024 * 1024 * 1024,
-                Instant.now(), 0.9, null, 2,
-                null, List.of(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                taskManager.workerExecutionIdentity());
+        return new WorkerInfo("w-1", "localhost", httpPort, 0, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.1, 0, 4L * 1024 * 1024 * 1024, Instant.now(), 0.9, null, 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, taskManager.workerExecutionIdentity());
     }
 
     private static WorkerInfo unreachableWorker() {
-        return new WorkerInfo(
-                "w-bad", "unreachable-host", 99999, 0, 0,
-                HealthState.ACTIVE, MemoryPressure.NONE,
-                0.1, 0, 4L * 1024 * 1024 * 1024,
-                Instant.now(), 0.9, null, 2,
-                null, List.of(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("w-bad"));
+        return new WorkerInfo("w-bad", "unreachable-host", 99999, 0, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.1, 0, 4L * 1024 * 1024 * 1024, Instant.now(), 0.9, null, 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("w-bad"));
     }
 
     private static CircuitBreaker forceOpenBreaker() {

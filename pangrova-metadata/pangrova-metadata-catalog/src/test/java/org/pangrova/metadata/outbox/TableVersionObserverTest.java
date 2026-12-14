@@ -227,7 +227,7 @@ class TableVersionObserverTest {
         private final Map<String, String> versions = new LinkedHashMap<>();
 
         void create(SchemaTableName name, String uuid) {
-            tables.put(key(name), new ConnectorTableMetadata(name, List.of("id"), Map.of()));
+            tables.put(key(name), new ConnectorTableMetadata(name, List.of("id"), List.of(), Map.of()));
             uuids.put(key(name), uuid);
         }
 
