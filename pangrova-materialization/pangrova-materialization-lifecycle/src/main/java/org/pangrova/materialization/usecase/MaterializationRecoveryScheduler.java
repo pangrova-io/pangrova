@@ -7,8 +7,6 @@ import org.pangrova.materialization.api.port.FenceValidator;
 import org.pangrova.materialization.api.port.LeaseService;
 import org.pangrova.materialization.api.port.PublicationVerifier;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 
@@ -37,8 +35,6 @@ import java.time.Duration;
  */
 @ThreadSafe
 public final class MaterializationRecoveryScheduler {
-
-    private static final Logger LOG = LoggerFactory.getLogger(MaterializationRecoveryScheduler.class);
 
     private final MaterializationReconciler reconciler;
     private final Duration gracePeriod;
@@ -81,12 +77,7 @@ public final class MaterializationRecoveryScheduler {
      * @return distributed recovery report
      */
     public DistributedRecoveryReport runRecoveryPass() {
-        DistributedRecoveryReport report = reconciler.runDistributedOnce(gracePeriod);
-
-        if (report.hasActivity()) {
-            LOG.info("event=materialization_recovery_pass {}", report);
-        }
-        return report;
+        return reconciler.runDistributedOnce(gracePeriod);
     }
 
 }

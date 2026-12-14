@@ -24,8 +24,6 @@ import org.pangrova.materialization.api.port.PublicationVerification;
 import org.pangrova.materialization.api.port.PublicationVerifier;
 import org.pangrova.materialization.api.port.PublishCommand;
 import org.pangrova.connector.api.materialization.CommitEvidence;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Reconciles attempts left unsettled by a crash, lost acknowledgement, or
@@ -40,7 +38,6 @@ import org.slf4j.LoggerFactory;
 public final class MaterializationReconciler {
 
     private static final int MAX_SCAN_VISITS = 64;
-    private static final Logger LOG = LoggerFactory.getLogger(MaterializationReconciler.class);
 
     private final MaterializationRepository repository;
     private final CommitRecovery recovery;
@@ -110,8 +107,6 @@ public final class MaterializationReconciler {
             // The repository admits BUILDING only if its execution anchor is no longer live.
             if (attempt.state() == AttemptState.BUILDING) {
                 deadWorkerAttempts++;
-                LOG.warn("event=materialization_dead_worker_detected attempt={} state=BUILDING "
-                        + "note=execution_anchor_no_longer_live", attempt.id().value());
             }
             try {
                 Optional<Generation> generation = repository.findGenerationByAttempt(attempt.id());

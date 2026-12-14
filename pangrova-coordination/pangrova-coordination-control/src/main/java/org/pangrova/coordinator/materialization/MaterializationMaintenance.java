@@ -37,7 +37,7 @@ import org.pangrova.coordinator.maintenance.enums.GcDomain;
 import org.pangrova.materialization.usecase.GcPolicy;
 import org.pangrova.materialization.usecase.GcReport;
 import org.pangrova.materialization.usecase.GenerationGarbageCollector;
-import org.pangrova.materialization.usecase.MaterializationReconciler;
+import org.pangrova.materialization.usecase.MaterializationRecoveryScheduler;
 import org.pangrova.materialization.usecase.MaterializationScheduler;
 import org.pangrova.materialization.usecase.RefreshMaterialization;
 import org.pangrova.materialization.usecase.SourcePinSweeper;
@@ -297,17 +297,18 @@ public final class MaterializationMaintenance implements AutoCloseable {
         }
         try {
             CoordinatorExecutionFence fence = kernels.fence(queryId);
-            MaterializationReconciler reconciler = new MaterializationReconciler(
+            MaterializationRecoveryScheduler recoveryScheduler = new MaterializationRecoveryScheduler(
                     repository, recovery, kernels.verifier(), fence, fence,
-                    kernels.clock(), settings.recoveryLease());
-            var report = reconciler.runOnce(settings.recoveryGrace());
+                    kernels.clock(), settings.recoveryLease(), settings.recoveryGrace());
+            var distributed = recoveryScheduler.runRecoveryPass();
+            var report = distributed.reconcileReport();
             if (report.examined() > 0 || !report.scanExhausted() || !report.cursorAdvanced()) {
                 LOG.info("event=materialization_reconciled examined={} adopted={} "
-                                + "superseded={} abandoned={} quarantined={} failed={} scanVisited={} "
-                                + "scanExhausted={} cursorAdvanced={}",
+                                + "superseded={} abandoned={} quarantined={} failed={} deadWorkerAttempts={} "
+                                + "scanVisited={} scanExhausted={} cursorAdvanced={}",
                         report.examined(), report.adopted(), report.superseded(), report.abandoned(),
-                        report.quarantined(), report.failed(), report.scanVisited(), report.scanExhausted(),
-                        report.cursorAdvanced());
+                        report.quarantined(), report.failed(), distributed.deadWorkerAttempts(),
+                        report.scanVisited(), report.scanExhausted(), report.cursorAdvanced());
             }
         } catch (RuntimeException failure) {
             LOG.warn("event=materialization_reconcile_failed error={}",
