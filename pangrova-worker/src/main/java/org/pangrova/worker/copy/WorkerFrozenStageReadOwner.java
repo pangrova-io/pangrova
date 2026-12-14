@@ -36,6 +36,8 @@ public final class WorkerFrozenStageReadOwner implements FrozenStageReadResource
         FrozenStageReadAssignment assignment();
         /** Acquires the durable read exactly once. */
         Claim claim() throws IOException;
+        /** Records the verified byte count only after both the claim and its provider have joined. */
+        void recordJoined(long verifiedBytes) throws IOException;
     }
 
     /** Resource lifetime and current authority for the same authenticated attempt; not a write capability. */
@@ -98,6 +100,7 @@ public final class WorkerFrozenStageReadOwner implements FrozenStageReadResource
                 || clock.millis() >= assignment.seal().getDeadlineEpochMs()) {
             throw new IllegalStateException("Stage FILE read differs from the original admitted Worker assignment");
         }
+        StageFrozenFileReadback.Readback result;
         try (var claim = issued.claim()) {
             if (!assignment.equals(claim.currentAssignment())) {
                 throw new IllegalStateException("Stage FILE claim differs from the original admitted assignment");
@@ -107,11 +110,12 @@ public final class WorkerFrozenStageReadOwner implements FrozenStageReadResource
                 if (owner.storageType() != destination.profile().type()) {
                     throw new IllegalStateException("Stage FILE read provider differs from the admitted destination");
                 }
-                var result = StageFrozenFileReadback.verifyIssued(assignment, worker, clock, claim::currentAssignment,
+                result = StageFrozenFileReadback.verifyIssued(assignment, worker, clock, claim::currentAssignment,
                         claim::currentRoster, claim::currentFile, keys, destination,
                         owner.accessor(destination.profile()), budget::reserve, windowBytes);
-                return new FrozenStageReadResource.JoinedRead(command.issuanceEventId(), result);
             }
         }
+        issued.recordJoined(result.verifiedBytes());
+        return new FrozenStageReadResource.JoinedRead(command.issuanceEventId(), result);
     }
 }

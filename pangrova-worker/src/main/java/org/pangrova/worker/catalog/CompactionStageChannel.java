@@ -81,6 +81,17 @@ public final class CompactionStageChannel implements AutoCloseable {
                 org.pangrova.protocol.storage.FrozenStageReadSourceExchange.MAX_PAGE_BYTES);
     }
 
+    /** Commits the original completed observation over the already authenticated Worker channel. */
+    public void recordFrozenStageReadJoined(
+            org.pangrova.protocol.storage.FrozenStageReadCommand.Observation observation) {
+        var accepted = exchange(org.pangrova.protocol.storage.FrozenStageReadSourceExchange.JOINED_PATH, observation,
+                org.pangrova.protocol.storage.FrozenStageReadCommand.Observation.class,
+                org.pangrova.protocol.storage.FrozenStageReadCommand.MAX_BYTES);
+        if (!observation.equals(accepted)) {
+            throw new IllegalStateException("The FILE read receipt acknowledgement differs from the original read");
+        }
+    }
+
     private void frozenStageReadClaim(String path, org.pangrova.protocol.storage.FrozenStageReadCommand command) {
         exchange(path, command, org.pangrova.protocol.storage.FrozenStageReadSourceExchange.Claimed.class,
                 org.pangrova.protocol.storage.FrozenStageReadCommand.MAX_BYTES).require(command);

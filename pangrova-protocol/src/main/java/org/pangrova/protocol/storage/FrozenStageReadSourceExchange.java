@@ -15,6 +15,7 @@ import java.util.UUID;
 public final class FrozenStageReadSourceExchange {
     public static final String PATH = "/v1/internal/frozen-stage-file-read-source";
     public static final String CLAIM_PATH = "/v1/internal/frozen-stage-file-read-claim";
+    public static final String JOINED_PATH = "/v1/internal/frozen-stage-file-read-joined";
     public static final String CHECK_PATH = "/v1/internal/frozen-stage-file-read-check";
     public static final String PAGE_PATH = "/v1/internal/frozen-stage-file-read-page";
     public static final int PAGE_SIZE = 16;

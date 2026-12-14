@@ -211,6 +211,10 @@ class StagePrivateOrchestrationIntegrationTest {
                                 return new WorkerFrozenStageReadOwner.Issued() {
                                     @Override public FrozenStageReadCommand command() { return command; }
                                     @Override public FrozenStageReadAssignment assignment() { return original; }
+                                    @Override public void recordJoined(long bytes) {
+                                        assertThat(claimJoins.get()).isOne();
+                                        store.recordFrozenReadback(id, digest, issue, bytes, USER, recovered);
+                                    }
                                     @Override public WorkerFrozenStageReadOwner.Claim claim() {
                                         assertThatThrownBy(() -> store.requireLiveFrozenRead(
                                                 id, digest, issue, USER, recovered))
@@ -241,6 +245,8 @@ class StagePrivateOrchestrationIntegrationTest {
                                 };
                             }, 2);
                         };
+                assertThat(store.observeFrozenRead(id, digest, USER, recovered))
+                        .isInstanceOf(StageImportStore.FrozenReadObservation.Absent.class);
                 assertThat(store.frozenReadMayRelease(id, digest, USER, recovered)).isTrue();
                 var acquired = readThroughPrivateListener(directory, readWorker, store, worker -> {
                     var inventory = worker.capabilityInventory();
@@ -260,6 +266,9 @@ class StagePrivateOrchestrationIntegrationTest {
                                 List.of(worker), 1, combinedBytes);
                         assertThat(replay.event().context()).isEqualTo(issued.event().context());
                         assertThat(replay.assignment()).isEqualTo(issued.assignment());
+                        assertThat(store.observeFrozenRead(id, digest, USER, recovered))
+                                .isEqualTo(new StageImportStore.FrozenReadObservation.Pending(
+                                        issued.event().context().eventId(), worker.workerId()));
                         assertThat(store.frozenReadMayRelease(id, digest, USER, recovered)).isFalse();
                         assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
                                 List.of(worker), 1, combinedBytes + 1)).isInstanceOf(RuntimeException.class);
@@ -287,6 +296,9 @@ class StagePrivateOrchestrationIntegrationTest {
                 assertThatThrownBy(() -> store.recordFrozenReadback(id, digest, issue,
                         readback.verifiedBytes() - 1, USER, recovered)).isInstanceOf(AccessDeniedException.class);
                 assertThat(durableReadback(db, recovered, issue)).contains(combinedBytes);
+                assertThat(store.observeFrozenRead(id, digest, USER, recovered))
+                        .isEqualTo(new StageImportStore.FrozenReadObservation.Joined(command.issuanceEventId(),
+                                "worker", combinedBytes, selected.rowManifestSha256()));
                 assertThat(store.frozenReadMayRelease(id, digest, USER, recovered)).isTrue();
                 store.recordFrozenReadback(id, digest, issue, readback.verifiedBytes(), USER, recovered);
                 assertThat(durableReadback(db, recovered, issue)).contains(combinedBytes);
@@ -417,7 +429,10 @@ class StagePrivateOrchestrationIntegrationTest {
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("not currently registered");
                 assertThat(entered.get()).isZero();
                 dispatcher.setRecoveryWorkers(() -> List.of(workerView));
-                var accepted = new FrozenStageReadCoordinator(store, dispatcher::readFrozenStage);
+                var accepted = new FrozenStageReadCoordinator(store, (task, assignment) -> {
+                    dispatcher.readFrozenStage(task, assignment);
+                    throw new IllegalStateException("Fixture drops the reply after Worker completion");
+                });
                 var observed = accepted.executeRecorded(event, original, USER);
                 assertThat(entered.get()).isOne();
                 return new ActualFrozenRead(issued, observed);

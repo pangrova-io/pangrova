@@ -20,6 +20,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
 /** Bounded reverse lookup for in-flight original FILE reads, not a replacement for durable ownership. */
@@ -27,7 +28,7 @@ import java.util.function.Supplier;
 final class FrozenStageReadRuns {
     private record Run(FrozenStageReadCommand command, FrozenStageReadSourceEndpoint.Original original,
             Runnable requireCurrent, Supplier<List<FrozenStageFile>> claim, Runnable checkClaim,
-            AtomicReference<List<FrozenStageFile>> claimedRoster) {}
+            LongConsumer recordJoined, AtomicReference<List<FrozenStageFile>> claimedRoster) {}
 
     private final ConcurrentHashMap<UUID, Run> active = new ConcurrentHashMap<>();
     private final Semaphore permits;
@@ -66,16 +67,18 @@ final class FrozenStageReadRuns {
                 () -> store.claimIssuedFrozenExactRoster(read.importId(), read.manifestSha256(), issue,
                         actor, read.parent()),
                 () -> store.requireLiveFrozenRead(read.importId(), read.manifestSha256(), issue,
+                        actor, read.parent()),
+                bytes -> store.recordFrozenReadback(read.importId(), read.manifestSha256(), issue, bytes,
                         actor, read.parent()));
     }
 
     Lease hold(FrozenStageReadCommand command, FrozenStageReadSourceEndpoint.Original original,
-            Runnable current, Supplier<List<FrozenStageFile>> claim, Runnable checkClaim) {
+            Runnable current, Supplier<List<FrozenStageFile>> claim, Runnable checkClaim, LongConsumer recordJoined) {
         if (!command.equals(FrozenStageReadCommand.from(command.issuanceEventId(), original.assignment()))) {
             throw new IllegalArgumentException("FILE read scope does not match its original issuance");
         }
         var run = new Run(command, original, Objects.requireNonNull(current), Objects.requireNonNull(claim),
-                Objects.requireNonNull(checkClaim), new AtomicReference<>());
+                Objects.requireNonNull(checkClaim), Objects.requireNonNull(recordJoined), new AtomicReference<>());
         if (!permits.tryAcquire()) throw new IllegalStateException("Original FILE read capacity reached");
         boolean installed = false;
         try {
@@ -114,6 +117,20 @@ final class FrozenStageReadRuns {
         run.checkClaim().run();
         requireStillActive(run);
         return new FrozenStageReadSourceExchange.Claimed(command);
+    }
+
+    FrozenStageReadCommand.Observation recordJoined(IssuedCompactionStages.Peer peer,
+            FrozenStageReadCommand.Observation observation) {
+        var command = new FrozenStageReadCommand(observation.issuanceEventId(), observation.admissionSha256());
+        var run = originalRun(peer, command);
+        observation.require(command, run.original().assignment().maxReadBytes());
+        if (run.claimedRoster().get() == null) {
+            throw new IllegalStateException("No original FILE claim to join");
+        }
+        requireStillActive(run);
+        // Persistence fences the original and makes exact repeat acknowledgements idempotent.
+        run.recordJoined().accept(observation.verifiedBytes());
+        return observation;
     }
 
     FrozenStageFilePage page(IssuedCompactionStages.Peer peer, FrozenStageReadSourceExchange.PageRequest request) {

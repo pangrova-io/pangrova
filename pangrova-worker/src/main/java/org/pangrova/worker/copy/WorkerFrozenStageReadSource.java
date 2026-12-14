@@ -41,6 +41,12 @@ public final class WorkerFrozenStageReadSource implements WorkerFrozenStageReadO
                 control.claimFrozenStageRead(command);
                 return new ClaimedRead(command, original);
             }
+            @Override public void recordJoined(long verifiedBytes) {
+                var observed = new FrozenStageReadCommand.Observation(command.issuanceEventId(),
+                        command.admissionSha256(), verifiedBytes);
+                observed.require(command, original.maxReadBytes());
+                control.recordFrozenStageReadJoined(observed);
+            }
         };
     }
 

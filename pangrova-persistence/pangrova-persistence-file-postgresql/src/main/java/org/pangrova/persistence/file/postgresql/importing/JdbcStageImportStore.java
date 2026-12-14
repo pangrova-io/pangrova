@@ -595,7 +595,8 @@ public final class JdbcStageImportStore implements StageImportStore {
     }
 
     @Override
-    public boolean frozenReadMayRelease(UUID id, String digest, UserIdentity identity, ExecutionAnchor anchor) {
+    public FrozenReadObservation observeFrozenRead(UUID id, String digest, UserIdentity identity,
+            ExecutionAnchor anchor) {
         return transaction(anchor, connection -> {
             lockPublicJob(connection, id);
             var state = lockedState(connection, id, digest, identity, anchor, null, true);
@@ -606,7 +607,7 @@ public final class JdbcStageImportStore implements StageImportStore {
             long expectedBytes = joined.stream().mapToLong(copy -> copy.revision().object().size())
                     .reduce(0L, Math::addExact);
             try (var query = connection.prepareStatement("""
-                    SELECT original.query_id,original.task_id,original.state,
+                    SELECT original.query_id,original.task_id,original.state,original.worker_id,
                         EXISTS (
                             SELECT 1 FROM task_state_journal terminal
                             WHERE terminal.event_id=? AND terminal.query_id=original.query_id
@@ -622,13 +623,18 @@ public final class JdbcStageImportStore implements StageImportStore {
                 query.setLong(2, expectedBytes);
                 query.setObject(3, issued);
                 try (var found = query.executeQuery()) {
-                    if (!found.next()) return true;
+                    if (!found.next()) return new FrozenReadObservation.Absent();
                     if (!state.manifest().executionId().equals(found.getString("query_id"))
                             || !task.equals(found.getString("task_id"))
                             || !"SCHEDULED".equals(found.getString("state"))) {
                         throw denied();
                     }
-                    return found.getBoolean("joined");
+                    String workerId = found.getString("worker_id");
+                    if (workerId == null || workerId.isBlank()) throw denied();
+                    return found.getBoolean("joined")
+                            ? new FrozenReadObservation.Joined(issued, workerId, expectedBytes,
+                                    frozen.write().rowManifestSha256())
+                            : new FrozenReadObservation.Pending(issued, workerId);
                 }
             }
         });

@@ -44,7 +44,28 @@ public final class FrozenStageReadCoordinator {
         var issue = new StageImportAccess.FrozenReadIssue(issued.workerId(), issued.taskId(),
                 read.maxReadBytes(), original);
         imports.requireIssuedFrozenExactRoster(read.importId(), read.manifestSha256(), issue, actor, read.parent());
-        var observed = transport.read(issued, read);
+        FrozenStageReadCommand.Observation observed;
+        try {
+            observed = transport.read(issued, read);
+        } catch (RuntimeException deliveryFailure) {
+            // The Worker may have durably reported completion before losing its HTTP response.
+            // Reobserve the one original event; never transfer the assignment or repeat storage I/O.
+            try {
+                var state = imports.observeFrozenRead(read.importId(), read.manifestSha256(), actor, read.parent());
+                if (state instanceof StageImportStore.FrozenReadObservation.Joined joined
+                        && joined.issued().equals(command.issuanceEventId())
+                        && joined.workerId().equals(issued.workerId())
+                        && joined.rowManifestSha256().equals(read.rowManifestSha256())) {
+                    var recovered = new FrozenStageReadCommand.Observation(command.issuanceEventId(),
+                            command.admissionSha256(), joined.bytes());
+                    recovered.require(command, read.maxReadBytes());
+                    return recovered;
+                }
+            } catch (RuntimeException reconciliationFailure) {
+                if (reconciliationFailure != deliveryFailure) deliveryFailure.addSuppressed(reconciliationFailure);
+            }
+            throw deliveryFailure;
+        }
         observed.require(command, read.maxReadBytes());
         imports.recordFrozenReadback(read.importId(), read.manifestSha256(), issue, observed.verifiedBytes(),
                 actor, read.parent());

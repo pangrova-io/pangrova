@@ -232,13 +232,20 @@ class PrivateExactStageRuntimeTest {
         Runnable checkClaim = () -> {
             if (!claimed.get() || !live.get()) throw new IllegalStateException("No live claim");
         };
-        assertThat(composition.frozenStageReadEndpoints()).hasSize(4);
-        assertThat(composition.withFrozenStageRead(java.util.List.of())).hasSize(4);
+        var joinedBytes = new java.util.concurrent.atomic.AtomicLong(-1);
+        java.util.function.LongConsumer receipt = bytes -> {
+            if (bytes != 255 || !claimed.get()) throw new IllegalStateException("Expected joined original read");
+            joinedBytes.set(bytes);
+        };
+        var observation = new FrozenStageReadCommand.Observation(command.issuanceEventId(),
+                command.admissionSha256(), 255);
+        assertThat(composition.frozenStageReadEndpoints()).hasSize(5);
+        assertThat(composition.withFrozenStageRead(java.util.List.of())).hasSize(5);
         assertThat(new CoordinatorStageServices(Map.of()).withFrozenStageRead(java.util.List.of())).isEmpty();
-        try (var scope = runs.hold(command, original, hold, claim, checkClaim)) {
+        try (var scope = runs.hold(command, original, hold, claim, checkClaim, receipt)) {
             assertThat(endpoint.calls().execute(peer, command).read(FrozenStageReadSourceExchange.Opened.class)
                     .reopen(command)).isEqualTo(read);
-            assertThatThrownBy(() -> runs.hold(command, original, hold, claim, checkClaim))
+            assertThatThrownBy(() -> runs.hold(command, original, hold, claim, checkClaim, receipt))
                     .isInstanceOf(IllegalStateException.class);
             var wrongId = new IssuedCompactionStages.Peer("wrong-worker", worker);
             var reincarnated = new IssuedCompactionStages.Peer("worker",
@@ -255,6 +262,7 @@ class PrivateExactStageRuntimeTest {
             assertThatThrownBy(() -> runs.claim(wrongId, command)).isInstanceOf(IllegalArgumentException.class);
             var first = new FrozenStageReadSourceExchange.PageRequest(command, 0);
             assertThatThrownBy(() -> runs.page(peer, first)).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> runs.recordJoined(peer, observation)).isInstanceOf(IllegalStateException.class);
             runs.claim(peer, command).require(command);
             var initialPage = runs.page(peer, first);
             int pageSize = FrozenStageReadSourceExchange.PAGE_SIZE;
@@ -274,6 +282,11 @@ class PrivateExactStageRuntimeTest {
             runs.checkClaim(peer, command).require(command);
             assertThatThrownBy(() -> runs.claim(peer, command)).isInstanceOf(IllegalStateException.class);
 
+            assertThatThrownBy(() -> runs.recordJoined(reincarnated, observation))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(joinedBytes.get()).isEqualTo(-1);
+            assertThat(runs.recordJoined(peer, observation)).isEqualTo(observation);
+            assertThat(joinedBytes.get()).isEqualTo(255);
             live.set(false);
             assertThatThrownBy(() -> endpoint.calls().execute(peer, command))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("not live");
@@ -281,7 +294,7 @@ class PrivateExactStageRuntimeTest {
         assertThatThrownBy(() -> endpoint.calls().execute(peer, command)).isInstanceOf(IllegalStateException.class);
         live.set(true);
         claimed.set(false);
-        try (var scope = runs.hold(command, original, hold, claim, checkClaim)) {
+        try (var scope = runs.hold(command, original, hold, claim, checkClaim, receipt)) {
             assertThat(endpoint.calls().execute(peer, command).read(FrozenStageReadSourceExchange.Opened.class)
                     .reopen(command)).isEqualTo(read);
             assertFrozenReadChannel(composition, peer, command, roster);
@@ -320,6 +333,7 @@ class PrivateExactStageRuntimeTest {
                         assertThat(claim.currentFile(last)).isEqualTo(last);
                         assertThatThrownBy(issued::claim).isInstanceOf(IllegalStateException.class);
                     }
+                    issued.recordJoined(255);
                 }
             }
         }

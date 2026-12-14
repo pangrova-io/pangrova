@@ -96,8 +96,25 @@ public interface StageImportStore {
     void recordFrozenReadback(UUID id, String manifestSha256, StageImportAccess.FrozenReadIssue issue,
             long verifiedBytes, UserIdentity identity, ExecutionAnchor anchor);
 
+    /** Inspect only the unique original read after reauthorizing the frozen Stage; this is not a write permit. */
+    FrozenReadObservation observeFrozenRead(UUID id, String manifestSha256, UserIdentity identity,
+            ExecutionAnchor anchor);
+
     /** A frozen parent can retire only if no read was issued or the exact original result was joined. */
-    boolean frozenReadMayRelease(UUID id, String manifestSha256, UserIdentity identity, ExecutionAnchor anchor);
+    default boolean frozenReadMayRelease(UUID id, String manifestSha256, UserIdentity identity,
+            ExecutionAnchor anchor) {
+        return !(observeFrozenRead(id, manifestSha256, identity, anchor) instanceof FrozenReadObservation.Pending);
+    }
+
+    /** Current, exact, durable evidence; absence and uncertainty are deliberately different. */
+    sealed interface FrozenReadObservation {
+        record Absent() implements FrozenReadObservation {}
+
+        record Pending(UUID issued, String workerId) implements FrozenReadObservation {}
+
+        record Joined(UUID issued, String workerId, long bytes, String rowManifestSha256)
+                implements FrozenReadObservation {}
+    }
 
     record FrozenExactIntent(StageWriteIntent write, StageImportRows.FrozenExactRows rows) {
         public FrozenExactIntent {

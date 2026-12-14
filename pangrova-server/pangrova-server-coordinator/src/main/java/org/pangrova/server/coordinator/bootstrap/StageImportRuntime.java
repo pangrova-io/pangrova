@@ -28,6 +28,7 @@ import org.pangrova.file.worker.WorkerFileClient;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore;
+import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportStore;
 import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
 import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority;
@@ -194,7 +195,7 @@ final class StageImportRuntime implements AutoCloseable {
 
     Optional<FrozenStageReadRuns> frozenReadRuns() { return frozenRead.map(FrozenReadHost::runs); }
 
-    org.pangrova.protocol.storage.FrozenStageReadCommand.Observation readFrozen(
+    StageImportStore.FrozenReadObservation.Joined readFrozen(
             TrustedExactStageRelease preparation, RemoteTaskDispatcher dispatcher, QueryStateJournal journal,
             UserIdentity actor, org.pangrova.file.api.importing.StageImportManifest manifest,
             org.pangrova.execution.api.ownership.ExecutionAnchor anchor) {
@@ -210,13 +211,24 @@ final class StageImportRuntime implements AutoCloseable {
         String backend = preparation.requireSameFrozenRead(role);
         var accepted = new org.pangrova.protocol.storage.FrozenStageReadQualification(backend,
                 role.acceptance().acceptanceSha256(), role.observedArtifacts().inventorySha256());
+        var existing = imports.observeFrozenRead(manifest.importId(), manifest.sha256(), actor, anchor);
+        if (existing instanceof StageImportStore.FrozenReadObservation.Joined joined) return joined;
+        if (existing instanceof StageImportStore.FrozenReadObservation.Pending) {
+            throw new IllegalStateException("Original frozen FILE read remains pending; it cannot be reissued");
+        }
         var issuer = new org.pangrova.coordinator.file.importing.FrozenStageReadIssuer(
                 imports, journal, java.time.Clock.systemUTC());
         var issued = issuer.issue(manifest, actor, anchor, accepted, deployment.worker(),
                 deps.workers().getActiveWorkers(), deps.coordination().getCurrentEpoch(), deployment.maxReadBytes());
         var reader = new org.pangrova.coordinator.file.importing.FrozenStageReadCoordinator(imports,
                 (event, read) -> runs.dispatch(imports, event, read, actor, dispatcher::readFrozenStage));
-        return reader.executeRecorded(issued.event(), issued.assignment(), actor);
+        var observed = reader.executeRecorded(issued.event(), issued.assignment(), actor);
+        var terminal = imports.observeFrozenRead(manifest.importId(), manifest.sha256(), actor, anchor);
+        if (!(terminal instanceof StageImportStore.FrozenReadObservation.Joined joined)
+                || !joined.issued().equals(observed.issuanceEventId()) || joined.bytes() != observed.verifiedBytes()) {
+            throw new IllegalStateException("Original frozen FILE receipt is not durable");
+        }
+        return joined;
     }
 
     synchronized StageImportsResource publicResource() {
