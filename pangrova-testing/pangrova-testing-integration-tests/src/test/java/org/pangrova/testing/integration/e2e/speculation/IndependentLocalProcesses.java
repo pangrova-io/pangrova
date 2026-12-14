@@ -1161,6 +1161,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 queryId, expected);
     }
 
+    String verifyInstalledRankedQuery(Path python, String sql, int width, float score) throws Exception {
+        String receipt = verifyInstalledClient(python, "ranked_search.py",
+                "Python ranked query=.+ width=" + width + " id=2", sql, Integer.toString(width), Float.toString(score));
+        return receipt.substring("Python ranked query=".length(), receipt.indexOf(" width="));
+    }
+
     void verifyInstalledSqlBinding(Path python, String sql) throws Exception {
         verifyInstalledClient(python, "parameterized_sql.py", "Python bound query=.+ value=45", sql);
     }
@@ -1790,6 +1796,23 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 Files.delete(path);
             }
         }
+    }
+
+    static List<List<String>> outputRows(String output) {
+        List<List<String>> rows = new ArrayList<>();
+        boolean headerSeen = false;
+        for (String line : output.split("\\R")) {
+            if (!line.startsWith("|")) continue;
+            if (!headerSeen) {
+                headerSeen = true;
+                continue;
+            }
+            String[] cells = line.split("\\|", -1);
+            List<String> values = java.util.Arrays.stream(cells, 1, cells.length - 1)
+                    .map(String::trim).toList();
+            rows.add(values);
+        }
+        return rows;
     }
 
     record QueryResult(String queryId, String output) { }

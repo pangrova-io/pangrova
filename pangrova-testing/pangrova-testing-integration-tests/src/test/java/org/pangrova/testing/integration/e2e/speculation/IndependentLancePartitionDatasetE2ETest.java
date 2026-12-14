@@ -177,7 +177,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 }
                 assertThat(reader.forwardingFailures()).isEmpty();
                 assertThat(peer.forwardingFailures()).isEmpty();
-                verifySelectedIndex(reader, peer, db, before + 1, "id");
+                verifySelectedIndex(reader, peer, db, before + 1, "id", List.of());
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Lance B-tree diagnostics retained at "
@@ -290,7 +290,8 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 }
                 assertThat(reader.forwardingFailures()).isEmpty();
                 assertThat(peer.forwardingFailures()).isEmpty();
-                verifySelectedIndex(reader, peer, db, before + 1, field);
+                var clients = verifySearchClients(processes, search, dimensions, expected);
+                verifySelectedIndex(reader, peer, db, before + 1, field, clients);
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Lance search diagnostics retained at "
@@ -690,8 +691,44 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                         processes.metadataDataSource(), ProcessSecurityAuthority.TENANT, readId)).isEqualTo("DRAINED"));
     }
 
+    private static List<String> verifySearchClients(IndependentLocalProcesses processes, String search,
+            int dimensions, float expected) throws Exception {
+        var sql = dimensions > 0 ? search.replace("ARRAY[2,", "ARRAY[?,") : search.replace("'rarebird'", "?");
+        List<Object> parameters = List.of(dimensions > 0 ? 2 : "rarebird");
+        var ids = new ArrayList<String>();
+        long deadline = System.currentTimeMillis() + Duration.ofMinutes(1).toMillis();
+        try (var http = processes.coordinatorClientBuilder().build()) {
+            var read = http.beginQuery(sql, parameters, Map.of());
+            ids.add(read.submission().queryId());
+            try (var cursor = http.openResult(ProcessQueryResults.awaitResult(read, deadline), deadline)) {
+                assertThat(cursor.next()).isTrue();
+                assertThat(cursor.value(0)).isEqualTo(2L);
+                if (dimensions == 0) assertThat(cursor.value(1)).isEqualTo("rarebird");
+                assertThat(((Number) cursor.value(2)).floatValue()).isCloseTo(expected,
+                        org.assertj.core.data.Offset.offset(0.00001f));
+                assertThat(cursor.next()).isFalse();
+            }
+        }
+        var cli = processes.requireSuccessfulExecution(
+                processes.executeSql(sql, FLIGHT, Duration.ofMinutes(1), Map.of(), parameters),
+                org.pangrova.common.enums.ResultDisposition.STREAM, FLIGHT);
+        ids.add(cli.queryId());
+        var output = IndependentLocalProcesses.outputRows(cli.output());
+        assertThat(output).hasSize(1);
+        var row = output.get(0);
+        assertThat(row).hasSize(3);
+        assertThat(row.get(0)).isEqualTo("2");
+        if (dimensions == 0) assertThat(row.get(1)).isEqualTo("rarebird");
+        assertThat(Float.parseFloat(row.get(2))).isCloseTo(expected, org.assertj.core.data.Offset.offset(0.00001f));
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python != null) {
+            ids.add(processes.verifyInstalledRankedQuery(java.nio.file.Path.of(python), sql, dimensions, expected));
+        }
+        return ids;
+    }
+
     private static void verifySelectedIndex(ProcessWorkerHttpRelay reader, ProcessWorkerHttpRelay peer,
-            DataSource db, long version, String field) throws Exception {
+            DataSource db, long version, String field, List<String> clients) throws Exception {
         var selected = new ArrayList<String>();
         var transfers = new ArrayList<>(reader.transfers());
         transfers.addAll(peer.transfers());
@@ -724,7 +761,11 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 selected.add(task.getAttempt().getQueryOrJobId());
             }
         }
-        assertThat(selected).hasSize(1);
+        assertThat(selected).hasSize(1 + clients.size()).doesNotHaveDuplicates().containsAll(clients);
+        for (var queryId : selected) verifyIndexRelease(db, version, queryId);
+    }
+
+    private static void verifyIndexRelease(DataSource db, long version, String queryId) {
         await("selected query releases its exact publication after draining").atMost(Duration.ofSeconds(30))
                 .untilAsserted(() -> {
                     try (var connection = db.getConnection(); var query = connection.prepareStatement("""
@@ -733,7 +774,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                             WHERE h.owner_namespace=? AND h.owner_generation=0 AND h.owner_attempt=p.fingerprint
                               AND p.published_version=? AND p.catalog_name=? AND p.state='ACCEPTED'
                             """)) {
-                        query.setString(1, "index-read:" + selected.get(0));
+                        query.setString(1, "index-read:" + queryId);
                         query.setLong(2, version);
                         query.setString(3, CATALOG);
                         try (var row = query.executeQuery()) {

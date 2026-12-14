@@ -384,6 +384,12 @@ SELECT id, embedding, lance_ivf_flat_l2(embedding, ARRAY[2, 0, 0, 0]) AS _distan
 FROM lake.default.images ORDER BY _distance ASC LIMIT 1;
 ```
 
+JDBC, REST, CLI and Python clients can bind the BM25 text as one string
+parameter or bind individual numeric components inside the vector ARRAY.
+The last column carries the similarity score or the squared L2 distance.
+For example, bind the string `rarebird` to `lance_bm25(body, ?)` and
+keep `ORDER BY _score DESC LIMIT 1` in the query.
+
 These ranked reads require a fully qualified source and simple lowercase
 identifiers. Joins, filters, offsets, aliases on physical columns, row
 policies and column masks are rejected. The query fails when the exact

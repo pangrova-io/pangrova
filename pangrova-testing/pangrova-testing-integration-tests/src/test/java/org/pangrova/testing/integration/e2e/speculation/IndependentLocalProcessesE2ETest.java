@@ -15,7 +15,6 @@ import org.pangrova.testing.testkit.E2ETest;
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -129,7 +128,7 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
         var cli = processes.requireSuccessfulExecution(
                 processes.executeSql(sql, ResultProtocol.GRPC_TLS, Duration.ofMinutes(1), Map.of(), parameters),
                 ResultDisposition.STREAM, ResultProtocol.GRPC_TLS);
-        assertThat(outputRows(cli.output())).containsExactly(List.of("45"));
+        assertThat(IndependentLocalProcesses.outputRows(cli.output())).containsExactly(List.of("45"));
         String python = System.getProperty("pangrova.e2e.dataset.python");
         if (python != null) processes.verifyInstalledSqlBinding(java.nio.file.Path.of(python), sql);
         org.slf4j.LoggerFactory.getLogger(IndependentLocalProcessesE2ETest.class)
@@ -243,25 +242,8 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
         assertThat(processes.reports().forwardingFailures()).isEmpty();
     }
 
-    private static List<List<String>> outputRows(String output) {
-        List<List<String>> rows = new ArrayList<>();
-        boolean headerSeen = false;
-        for (String line : output.split("\\R")) {
-            if (!line.startsWith("|")) continue;
-            if (!headerSeen) {
-                headerSeen = true;
-                continue;
-            }
-            String[] cells = line.split("\\|", -1);
-            List<String> values = Arrays.stream(cells, 1, cells.length - 1)
-                    .map(String::trim).toList();
-            rows.add(values);
-        }
-        return rows;
-    }
-
     private static void assertExactRows(String output) {
-        var rows = outputRows(output);
+        var rows = IndependentLocalProcesses.outputRows(output);
         assertThat(output).contains("10 rows");
         assertThat(rows).hasSize(10);
         for (int index = 0; index < 10; index++) {
