@@ -123,7 +123,7 @@ final class PaimonRetainedMowMaintenance {
         var result = new ArrayList<CatalogObjectMembership.ExactReceipt>();
         for (var object : group.inputs()) {
             active.run();
-            var member = retained.members().get(object.uri());
+            var member = retained.findMember(object.uri()).orElse(null);
             if (member == null || member.revision().sizeBytes() != object.expectedBytes()) {
                 throw new IOException("MOW complete group lost an original immutable member");
             }

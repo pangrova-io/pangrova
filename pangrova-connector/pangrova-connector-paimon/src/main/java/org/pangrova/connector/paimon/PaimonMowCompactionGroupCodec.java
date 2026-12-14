@@ -38,7 +38,7 @@ final class PaimonMowCompactionGroupCodec {
         long bytes = 0;
         for (var object : group.inputs()) {
             checkpoint.run();
-            var member = retained.members().get(object.uri());
+            var member = retained.findMember(object.uri()).orElse(null);
             if (member == null || member.revision().sizeBytes() != object.expectedBytes()) {
                 throw new IOException("MOW complete group lacks the admitted exact object version");
             }

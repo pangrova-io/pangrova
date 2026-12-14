@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.common.file.StorageObjectScope;
 
@@ -191,13 +192,19 @@ final class PaimonRetainedObjects {
         }
     }
 
+    /** Exact point read with no object HEAD, LIST or implicit fallback. */
+    Optional<Member> findMember(String uri) throws IOException {
+        return Optional.ofNullable(exact.get(uri));
+    }
+
     Map<String, Member> members() { return exact; }
     long identityBytes() { return identityBytes; }
 
     Verified verify(ObjectStoreAccessor store, ObjectLocation location, Path path, String relative)
             throws IOException {
-        var member = exact.get(path.toString());
-        if (member == null) throw new IOException("No retained Paimon object admission");
+
+        var member = findMember(path.toString()).orElseThrow(
+                () -> new IOException("No retained Paimon object admission"));
         return verifyMember(store, location, relative, member);
     }
 

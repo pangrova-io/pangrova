@@ -37,7 +37,7 @@ record PaimonCompactionGroupBudget(int maxInputObjects, long maxInputBytes,
     Inventory planInput(PaimonRetainedObjects inventory, List<PaimonManifestClosure.DataFile> files,
             Runnable checkpoint) throws IOException {
         return measure(files, maxInputObjects, maxInputBytes, checkpoint, member -> {
-            var admitted = inventory.members().get(member.uri());
+            var admitted = inventory.findMember(member.uri()).orElse(null);
             if (admitted == null) throw new IOException("Original Paimon aligned input is not retained");
             return admitted.revision().sizeBytes();
         });

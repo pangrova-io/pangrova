@@ -572,7 +572,6 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
     private static List<CatalogObjectMembership.ExactReceipt> exactOutputs(CatalogObjectMembership.Scope scope,
             PaimonRetainedObjects prior, java.util.Map<String, PaimonRetainedObjects.Member> inventory,
             PaimonAppendCompactionStage.Result executed, Runnable active) throws IOException {
-        var original = prior.members();
         var seen = new HashSet<String>();
         var receipts = new ArrayList<CatalogObjectMembership.ExactReceipt>();
         long bytes = 0;
@@ -582,7 +581,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         for (var object : physical) {
             active.run();
             var member = inventory.get(object.uri());
-            if (original.containsKey(object.uri()) || member == null || !seen.add(object.uri())) {
+            if (prior.findMember(object.uri()).isPresent() || member == null || !seen.add(object.uri())) {
                 throw new IOException("Retained Paimon stage output is not a fresh exact acknowledged object");
             }
             var receipt = new CatalogObjectMembership.ExactReceipt(object.uri(),
