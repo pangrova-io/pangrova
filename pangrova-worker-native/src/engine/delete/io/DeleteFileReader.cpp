@@ -303,10 +303,12 @@ std::unordered_set<std::string> DeleteFileReader::readTaskEqualityKeys(
 
 std::unordered_set<std::string> DeleteFileReader::readExactEqualityKeys(
     const std::shared_ptr<pangrova::resource::ExactSourceReadFile>& file,
-    const std::vector<std::string>& equalityColumns, EqualityDeleteKeyBudget& bounds) {
+    std::string_view acceptedContentSha256, const std::vector<std::string>& equalityColumns,
+    EqualityDeleteKeyBudget& bounds) {
   if (!file || equalityColumns.empty()) {
     throw std::invalid_argument("Iceberg equality delete requires an admitted original file and bound fields");
   }
+  file->requireContentSha256(acceptedContentSha256);
   return readEqualityKeysWithin(file->getName(), equalityColumns, file->requireDecodePool(),
       facebook::velox::dwio::common::FileFormat::PARQUET, [&] { return file; },
       [&] { file->requireActive(); }, bounds);

@@ -3,6 +3,7 @@
 #include <roaring.hh>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -68,9 +69,10 @@ class DeleteFileReader {
 
   // For an independently admitted immutable dependency. No pathname-based
   // reopen, alternate decoder pool, or ordinary storage fallback is allowed.
+  // Verify the accepted bytes before any row may be treated as deleted.
   static std::unordered_set<std::string> readExactEqualityKeys(
       const std::shared_ptr<pangrova::resource::ExactSourceReadFile>& file,
-      const std::vector<std::string>& equalityColumns,
+      std::string_view acceptedContentSha256, const std::vector<std::string>& equalityColumns,
       EqualityDeleteKeyBudget& keys);
 
   // Read Iceberg V3 deletion vector (Puffin file Roaring Bitmap).

@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "engine/resource/ScopedSourceReaderFactory.h"
@@ -58,6 +59,10 @@ class ExactSourceReadFile final : public facebook::velox::ReadFile {
   // Metadata decoders must share this original owner's pool and live deadline.
   facebook::velox::memory::MemoryPool& requireDecodePool() const;
   void requireActive() const;
+
+  // Verify a retained dependency's accepted raw SHA-256 on the same admitted
+  // versioned handle. This consumes the existing pool and I/O budget.
+  void requireContentSha256(std::string_view expected) const;
 
 
  private:

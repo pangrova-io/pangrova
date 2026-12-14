@@ -5,6 +5,7 @@
 #include "engine/delete/io/DeleteFileReader.h"
 #include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/ExactSourceReadFile.h"
+#include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/TaskReadBuffer.h"
 
 #include <gtest/gtest.h>
@@ -143,15 +144,19 @@ TEST(ExactSourceReadFileTest, EqualityDecodeBorrowsOnlyTheImmutableReadHandle) {
       cancelled.getToken(), provider);
   std::string expected;
   pangrova::delete_filter::appendEqualityKey(expected, "41");
+  const auto digest = unhex("395011a3bbb29753aae9f77eb44b2242a81e177fab8a5c48fce2fa67d858a9f0");
   pangrova::delete_filter::EqualityDeleteKeyBudget bounds(1, expected.size());
-  EXPECT_EQ(pangrova::delete_filter::DeleteFileReader::readExactEqualityKeys(exact, {"id"}, bounds),
+  EXPECT_THROW(pangrova::delete_filter::DeleteFileReader::readExactEqualityKeys(
+      exact, std::string(32, 'x'), {"id"}, bounds), FileContentError);
+  EXPECT_EQ(budget->requestedBytes(), bytes.size());
+  EXPECT_EQ(pangrova::delete_filter::DeleteFileReader::readExactEqualityKeys(exact, digest, {"id"}, bounds),
       std::unordered_set<std::string>({expected}));
-  EXPECT_GT(budget->requestedBytes(), 0);
+  EXPECT_GT(budget->requestedBytes(), 2 * bytes.size());
   EXPECT_EQ(budget->activeReads(), 0);
   const auto attempted = budget->requestedBytes();
   cancelled.requestCancellation();
   pangrova::delete_filter::EqualityDeleteKeyBudget unused(1, expected.size());
-  EXPECT_THROW(pangrova::delete_filter::DeleteFileReader::readExactEqualityKeys(exact, {"id"}, unused),
+  EXPECT_THROW(pangrova::delete_filter::DeleteFileReader::readExactEqualityKeys(exact, digest, {"id"}, unused),
       ScopedRangeReadError);
   EXPECT_EQ(budget->requestedBytes(), attempted);
   EXPECT_EQ(budget->activeReads(), 0);

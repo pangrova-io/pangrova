@@ -1,10 +1,12 @@
 #include "engine/resource/ExactSourceReadFile.h"
 #include "engine/resource/ExactRangePlan.h"
+#include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/TaskReadBuffer.h"
 #include "engine/resource/TaskVectorReadRanges.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "velox/common/base/Exceptions.h"
 
+#include <algorithm>
 #include <new>
 #include <stdexcept>
 #include <utility>
@@ -99,6 +101,18 @@ facebook::velox::memory::MemoryPool& ExactSourceReadFile::requireDecodePool() co
 
 void ExactSourceReadFile::requireActive() const {
   checkpoint();
+}
+
+void ExactSourceReadFile::requireContentSha256(std::string_view expected) const {
+  requireActive();
+  if (size_ == 0 || expected.size() != 32) {
+    throw std::invalid_argument("Exact source requires a non-empty object and accepted SHA-256");
+  }
+  constexpr uint64_t kProofWindowBytes = 256 * 1024;
+  TaskReadBuffer scratch(pool_, std::min(size_, kProofWindowBytes));
+  copyExactFileRanges({std::string(expected), size_}, std::span<char>(scratch.data(), scratch.size()),
+      [this](uint64_t offset, std::span<char> window) { return pread(offset, window.size(), window.data()); },
+      [](std::string_view) {}, [this] { requireActive(); });
 }
 
 uint64_t ExactSourceReadFile::getNaturalReadSize() const { return kExactReadRangeBytes; }
