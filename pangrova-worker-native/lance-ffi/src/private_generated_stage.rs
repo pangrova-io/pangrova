@@ -102,8 +102,8 @@ impl GeneratedStageStore {
 
     pub(crate) fn new_scalar_index(parent: &FsPath, limit: u64, object_limit: usize, index: uuid::Uuid,
         second: Option<uuid::Uuid>) -> std::result::Result<Arc<Self>, String> {
-        if index.is_nil() || second.is_some_and(|id| id <= index) {
-            return Err("Scalar stage lacks its canonical allocated index roster".into());
+        if index.is_nil() || second.is_some_and(|id| id.is_nil() || id == index) {
+            return Err("Scalar stage lacks distinct allocated index identities".into());
         }
         Self::new(parent, limit, object_limit, OutputKind::ScalarIndex(index, second))
     }

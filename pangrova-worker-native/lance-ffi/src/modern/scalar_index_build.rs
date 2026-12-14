@@ -278,10 +278,10 @@ impl SnapshotReadSession {
     async fn prepare_index(&self, grant: &IndexBuildGrant, kind: IndexBuildKind, spill: &FsPath,
         second: Option<Uuid>) -> Result<OfficialIndexStage> {
         let fragments = self.require_index_build(grant, kind).await?;
-        if second.is_some_and(|id| id <= grant.index_uuid || id == grant.transaction_uuid
+        if second.is_some_and(|id| id.is_nil() || id == grant.index_uuid || id == grant.transaction_uuid
             || !matches!(kind, IndexBuildKind::ScalarI64) || fragments.len() != 2)
         {
-            return Err(invalid("Two scalar contributors require ordered IDs and two original fragments"));
+            return Err(invalid("Two scalar contributors require distinct IDs and two original fragments"));
         }
         self.manifest_object.verify().await?;
         let mut sources = self.objects.receipts.values()
@@ -328,13 +328,17 @@ impl SnapshotReadSession {
             self.read_official_search_source(&dataset, &grant.field_name, search, grant.rows).await?;
         }
         let mut segments = Vec::with_capacity(if second.is_some() { 2 } else { 1 });
+        // The previously allocated primary ID remains the request and stage ID.
+        // Its ordering relative to a second UUID only determines which original
+        // fragment it owns, not whether the invocation is admitted.
+        let primary_position = usize::from(second.is_some_and(|id| id < grant.index_uuid));
         let index = match kind {
             IndexBuildKind::ScalarI64 => {
                 let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
                 let columns = [grant.field_name.as_str()];
                 let mut first = dataset.create_index_builder(&columns, IndexType::BTree, &params)
                     .name(grant.index_name.clone()).index_uuid(grant.index_uuid);
-                if second.is_some() { first = first.fragments(vec![fragments[0]]); }
+                if second.is_some() { first = first.fragments(vec![fragments[primary_position]]); }
                 first.execute_uncommitted().await?
             }
             IndexBuildKind::Search(OfficialSearchKind::IvfFlatL2 { .. }) => {
@@ -357,7 +361,7 @@ impl SnapshotReadSession {
         if let Some(id) = second {
             let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
             let index = dataset.create_index_builder(&[grant.field_name.as_str()], IndexType::BTree, &params)
-                .name(grant.index_name.clone()).index_uuid(id).fragments(vec![fragments[1]])
+                .name(grant.index_name.clone()).index_uuid(id).fragments(vec![fragments[1 - primary_position]])
                 .execute_uncommitted().await?;
             segments.push(index);
         }
@@ -375,6 +379,7 @@ impl SnapshotReadSession {
         }
         segments.insert(0, index.clone());
         if second.is_some() {
+            segments.sort_unstable_by_key(|segment| segment.uuid);
             for (segment, fragment) in segments.iter().zip(&fragments) {
                 if segment.fragment_bitmap.as_ref().is_none_or(|coverage|
                     coverage.len() != 1 || !coverage.contains(*fragment))
@@ -478,7 +483,7 @@ fn require_frozen_index_roster(original: &Manifest, segments: &[IndexMetadata],
     grant: &IndexBuildGrant, kind: IndexBuildKind) -> Result<()> {
     if !matches!(segments.len(), 1 | 2)
         || (segments.len() == 2 && !matches!(kind, IndexBuildKind::ScalarI64))
-        || segments[0].uuid != grant.index_uuid
+        || !segments.iter().any(|segment| segment.uuid == grant.index_uuid)
         || segments.windows(2).any(|pair| pair[0].uuid >= pair[1].uuid)
     {
         return Err(invalid("Official candidate index roster differs from its admitted cohort"));
@@ -589,8 +594,9 @@ async fn freeze_index_candidate(original: &Manifest, original_sha256: [u8; 32], 
 
 #[cfg(test)]
 pub(crate) async fn exercise_private_two_contributor_stage(source: &SnapshotReadSession, spill: &FsPath) {
-    let first = Uuid::from_u128(1);
-    let second = Uuid::from_u128(2);
+    // Preserve the primary identity even when the second UUID sorts first.
+    let first = Uuid::from_u128(2);
+    let second = Uuid::from_u128(1);
     let mut grant = IndexBuildGrant {
         rows: 4,
         field: source.manifest.schema.fields.iter().find(|field| field.name == "key").unwrap().id,
@@ -606,6 +612,7 @@ pub(crate) async fn exercise_private_two_contributor_stage(source: &SnapshotRead
     };
     let mut stage = source.prepare_index(&grant, IndexBuildKind::ScalarI64, spill, Some(second)).await.unwrap();
     assert_eq!(stage.rows, 4);
+    assert_eq!(stage.index.uuid, first);
     let member_count = stage.outputs().len();
     assert!(member_count >= 2);
     for id in [first, second] {
@@ -616,7 +623,7 @@ pub(crate) async fn exercise_private_two_contributor_stage(source: &SnapshotRead
         pb::Transaction::decode(stage.frozen.transaction_bytes.as_slice()).unwrap()).unwrap();
     assert!(matches!(tx.operation, Operation::CreateIndex { new_indices, removed_indices }
         if removed_indices.is_empty()
-            && new_indices.iter().map(|index| index.uuid).eq([first, second])));
+            && new_indices.iter().map(|index| index.uuid).eq([second, first])));
     let storage: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
     let root = source.objects.root(None).unwrap().clone();
     let mut receipts = source.objects.receipts.clone();
@@ -724,10 +731,10 @@ async fn observe_index_candidate(
 ) -> Result<u64> {
     use lance_table::transaction::Transaction;
     let fragments = original.require_index_build(grant, kind).await?;
-    if second.is_some_and(|id| id <= grant.index_uuid || id == grant.transaction_uuid
+    if second.is_some_and(|id| id.is_nil() || id == grant.index_uuid || id == grant.transaction_uuid
         || !matches!(kind, IndexBuildKind::ScalarI64) || fragments.len() != 2)
     {
-        return Err(invalid("Observed two-scalar cohort differs from its original ordered grant"));
+        return Err(invalid("Observed two-scalar cohort differs from its original distinct grant"));
     }
     let base = &original.manifest;
     let manifest = &candidate.manifest;
@@ -752,7 +759,8 @@ async fn observe_index_candidate(
         return Err(invalid("Observed scalar candidate does not preserve its original exact accepted base"));
     }
     let page = candidate.index_inventory_page(candidate.manifest_sha256, 0, 2).await?;
-    let expected = [Some(grant.index_uuid), second].into_iter().flatten().collect::<Vec<_>>();
+    let mut expected = [Some(grant.index_uuid), second].into_iter().flatten().collect::<Vec<_>>();
+    expected.sort_unstable();
     if page.total_segments != expected.len() || page.next_offset.is_some()
         || !page.segments.iter().map(|index| index.uuid).eq(expected.iter().copied())
     {
