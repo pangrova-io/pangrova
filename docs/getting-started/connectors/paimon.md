@@ -137,7 +137,10 @@ selected snapshot and schema, publication fingerprint, and checksum under the
 original task's catalog scope. It never opens object storage for this document.
 The Worker admits the original S3 table root, not the virtual receipt locator;
 it does not lend this route to an OSS or different catalog deployment.
-This internal read unit is not a public retained-history enumeration.
+The catalog reads historical receipt identities in bounded pages at or below
+one already selected publication. A newer head does not extend that window,
+and missing receipts fail instead of returning partial history. The internal
+read unit is not a public retained-history enumeration.
 
 For filesystem catalogs, `SHOW PARTITIONS FROM table_name` and
 `SELECT * FROM table_name$partitions` return the twelve Paimon 2.1.1

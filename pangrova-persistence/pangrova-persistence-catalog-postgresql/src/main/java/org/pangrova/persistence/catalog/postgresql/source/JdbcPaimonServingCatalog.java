@@ -119,6 +119,23 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
                 (c, declaration) -> selection.initialForRead(c, key, declaration, observed));
     }
 
+    @Override public List<PaimonRetainedPublication> historyPage(SourceTableKey key,
+            PaimonRetainedPublication boundary, long after, int limit) {
+        var root = scoped(boundary).root();
+        if (!root.tenant().equals(key.tenant())
+                || !new SchemaTableName(root.schema(), root.table()).equals(key.table())) {
+            throw new SecurityException("Paimon history boundary belongs to another source");
+        }
+        return selection.read(key.tenant(), (c, catalog) -> {
+            var selected = selection.select(c, key, OptionalLong.of(boundary.snapshot()), catalog).orElseThrow(
+                    () -> new IllegalStateException("Paimon history table is no longer enrolled"));
+            if (!selected.publication().equals(boundary)) {
+                throw new IllegalStateException("Paimon history boundary changed");
+            }
+            return JdbcPaimonAcceptedRequests.historyPage(c, boundary, after, limit);
+        });
+    }
+
     @Override public List<SchemaTableName> tables(String tenant) {
         return selection.tables(tenant);
     }

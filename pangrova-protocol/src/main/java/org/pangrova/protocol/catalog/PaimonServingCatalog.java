@@ -36,6 +36,14 @@ public interface PaimonServingCatalog {
 
     Optional<Selected> select(SourceTableKey key, OptionalLong snapshot);
 
+    int MAX_HISTORY_PAGE = 64;
+
+    /** A forward page bounded by one already selected committed publication, without granting a read hold. */
+    default List<PaimonRetainedPublication> historyPage(SourceTableKey key, PaimonRetainedPublication boundary,
+            long after, int limit) {
+        throw new UnsupportedOperationException("Paimon retained snapshot history is unsupported");
+    }
+
     /** Independent registered Native role; original publication permissions continue to be checked separately. */
     default boolean supportsOssLogicalRead(PaimonOssLogicalReadSource source) { return false; }
 

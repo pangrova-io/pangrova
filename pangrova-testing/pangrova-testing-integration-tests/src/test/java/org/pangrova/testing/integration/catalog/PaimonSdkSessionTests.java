@@ -424,6 +424,14 @@ final class PaimonSdkSessionTests {
             }
             var latest = serving.select(key, OptionalLong.empty()).orElseThrow();
             assertThat(latest.publication().snapshot()).isEqualTo(2);
+            assertThat(serving.historyPage(key, retained, 0, 1)).containsExactly(retained);
+            assertThat(serving.historyPage(key, retained, 1, 1)).isEmpty();
+            assertThat(serving.historyPage(key, latest.publication(), 0, 1)).containsExactly(retained);
+            assertThat(serving.historyPage(key, latest.publication(), 1, 1)).containsExactly(latest.publication());
+            assertThatThrownBy(() -> serving.historyPage(new SourceTableKey("foreign", key.table()),
+                    latest.publication(), 0, 1)).isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> serving.historyPage(key, retained, 2, 1))
+                    .isInstanceOf(IllegalArgumentException.class);
             int afterAppendPuts = objects.puts();
             int afterAppendRanges = objects.ranges();
             assertThat(new JdbcPaimonCompactionAuthority(db, root.deployment()).reopen(key, "alice", context))

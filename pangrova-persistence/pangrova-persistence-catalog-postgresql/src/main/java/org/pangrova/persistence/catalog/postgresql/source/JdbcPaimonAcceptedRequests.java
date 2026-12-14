@@ -106,12 +106,58 @@ final class JdbcPaimonAcceptedRequests {
                 if (!row.next()) {
                     throw new IllegalStateException("No exact accepted Paimon publication in this physical scope");
                 }
-                return new PaimonRetainedPublication(root(row), revision, snapshot, row.getString("fingerprint"),
-                        HexFormat.of().formatHex(row.getBytes("request_digest")),
-                        HexFormat.of().formatHex(row.getBytes("membership_digest")),
-                        row.getLong("member_count"));
+                var proof = publication(row);
+                if (row.next()) throw new IllegalStateException("Ambiguous accepted Paimon publication");
+                return proof;
             }
         }
+    }
+
+    /** Walk only the accepted inventory anchored by the caller's already revalidated upper publication. */
+    static List<PaimonRetainedPublication> historyPage(Connection c, PaimonRetainedPublication upper,
+            long after, int limit) throws SQLException {
+        if (after < 0 || after > upper.snapshot() || limit < 1
+                || limit > org.pangrova.protocol.catalog.PaimonServingCatalog.MAX_HISTORY_PAGE) {
+            throw new IllegalArgumentException("Invalid Paimon retained history page");
+        }
+        if (after == upper.snapshot()) return List.of();
+        var expected = Math.min(limit, upper.snapshot() - after);
+        var page = new ArrayList<PaimonRetainedPublication>();
+        try (var query = c.prepareStatement("""
+                SELECT * FROM paimon_accepted_publication_inventory
+                 WHERE table_uuid=? AND branch=? AND selected_snapshot>? AND selected_snapshot<=?
+                 ORDER BY selected_snapshot LIMIT ?
+                """)) {
+            query.setObject(1, upper.root().tableUuid());
+            query.setString(2, upper.root().branch());
+            query.setLong(3, after);
+            query.setLong(4, upper.snapshot());
+            query.setInt(5, (int) expected);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) page.add(publication(rows));
+            }
+        }
+        return requireHistoryPage(upper, after, (int) expected, page);
+    }
+
+    static List<PaimonRetainedPublication> requireHistoryPage(PaimonRetainedPublication upper, long after,
+            int expected, List<PaimonRetainedPublication> page) {
+        if (page.size() != expected) throw new IllegalStateException("Incomplete accepted Paimon snapshot history");
+        for (int index = 0; index < page.size(); index++) {
+            var selected = page.get(index);
+            if (!selected.root().equals(upper.root()) || selected.snapshot() != after + index + 1
+                    || (selected.snapshot() == upper.snapshot() && !selected.equals(upper))) {
+                throw new IllegalStateException("Paimon history differs from its exact publication boundary");
+            }
+        }
+        return List.copyOf(page);
+    }
+
+    private static PaimonRetainedPublication publication(ResultSet row) throws SQLException {
+        return new PaimonRetainedPublication(root(row), row.getObject("selected_revision", UUID.class),
+                row.getLong("selected_snapshot"), row.getString("fingerprint"),
+                HexFormat.of().formatHex(row.getBytes("request_digest")),
+                HexFormat.of().formatHex(row.getBytes("membership_digest")), row.getLong("member_count"));
     }
 
     static Root root(ResultSet row) throws SQLException {
