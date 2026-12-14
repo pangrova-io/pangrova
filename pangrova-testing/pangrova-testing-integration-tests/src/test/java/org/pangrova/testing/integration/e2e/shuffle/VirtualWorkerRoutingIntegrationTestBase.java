@@ -328,7 +328,10 @@ public abstract class VirtualWorkerRoutingIntegrationTestBase extends SqlE2ETest
         ensureRoutingPipelineRefreshed();
         String queryId = "e2e-multi-" + UUID.randomUUID();
         var session = new org.pangrova.query.api.session.QuerySession(
-                queryId, Map.of(), e2eUserIdentity(), e2eTenantId(), java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                queryId, Map.of(), e2eUserIdentity(), e2eTenantId(), java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new org.pangrova.query.api.session.QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var response = routingQueryManager.submitQuery(queryId, sql, session);
         ResultEndpoint endpoint = response.resultEndpoint();
         if (response.resultDisposition() != ResultDisposition.STREAM || endpoint == null) {

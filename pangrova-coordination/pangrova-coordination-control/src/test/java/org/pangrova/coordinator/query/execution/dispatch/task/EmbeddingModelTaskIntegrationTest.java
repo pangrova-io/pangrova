@@ -330,7 +330,10 @@ class EmbeddingModelTaskIntegrationTest {
         return new StatementExecutionContext(
                 null,
                 "query-1",
-                new QuerySession("query-1", Map.of(), identity, "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+                new QuerySession("query-1", Map.of(), identity, "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                        new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                        java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                        java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
     }
 
     private static ModelAvailability availability() {

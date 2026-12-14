@@ -198,18 +198,6 @@ public record QuerySession(
         }
     }
 
-    /** Compatibility constructor for callers without a durable client SQL session. */
-    public QuerySession(String queryId, Map<String, String> sessionProperties, UserIdentity userIdentity,
-            String tenantId, Optional<ConnectorQueryAuthority> queryAuthority, ExecutionTraceContext traceContext,
-            Map<String, Long> sourceSnapshots, Map<String, SnapshotRange> sourceIncrementalRanges,
-            boolean internalMaterializationExecution, OptionalLong publicationRevision,
-            Optional<SnapshotReadFence> snapshotReadFence, Optional<StageImportWritePermit> stageImportWrite) {
-        this(queryId, sessionProperties, userIdentity, tenantId, queryAuthority, traceContext,
-                new SourceSelection(sourceSnapshots, Map.of(), Map.of()), sourceIncrementalRanges,
-                internalMaterializationExecution, publicationRevision, snapshotReadFence,
-                stageImportWrite, Optional.empty());
-    }
-
     /** Installs the owner-resolved frozen SQL configuration before execution authority is issued. */
     public QuerySession withSqlSessionAdmission(SqlSessionAdmission admitted) {
         if (sqlSessionAdmission.isPresent() || queryAuthority.isPresent()) {
@@ -218,16 +206,6 @@ public record QuerySession(
         return new QuerySession(queryId, admitted.effectiveProperties(), userIdentity, tenantId, queryAuthority,
                 traceContext, sourceSelection, sourceIncrementalRanges, internalMaterializationExecution,
                 publicationRevision, snapshotReadFence, stageImportWrite, Optional.of(admitted));
-    }
-
-    /** Compatibility constructor for callers without the optional immutable read fence. */
-    public QuerySession(String queryId, Map<String, String> sessionProperties, UserIdentity userIdentity,
-            String tenantId, Optional<ConnectorQueryAuthority> queryAuthority, ExecutionTraceContext traceContext,
-            Map<String, Long> sourceSnapshots, Map<String, SnapshotRange> sourceIncrementalRanges,
-            boolean internalMaterializationExecution, OptionalLong publicationRevision) {
-        this(queryId, sessionProperties, userIdentity, tenantId, queryAuthority, traceContext, sourceSnapshots,
-                sourceIncrementalRanges, internalMaterializationExecution, publicationRevision,
-                Optional.empty(), Optional.empty());
     }
 
     /** Binds the admitted server-authored read to the actual ordinary compilation and split authority. */
@@ -239,14 +217,6 @@ public record QuerySession(
                 queryAuthority, traceContext, sourceSelection, sourceIncrementalRanges,
                 internalMaterializationExecution, publicationRevision, Optional.of(fence), stageImportWrite,
                 sqlSessionAdmission);
-    }
-
-    /** Creates a context without trusted source selectors. */
-    public QuerySession(String queryId, Map<String, String> sessionProperties,
-            UserIdentity userIdentity, String tenantId, Optional<ConnectorQueryAuthority> queryAuthority,
-            ExecutionTraceContext traceContext) {
-        this(queryId, sessionProperties, userIdentity, tenantId, queryAuthority, traceContext,
-                Map.of(), Map.of(), false, OptionalLong.empty());
     }
 
     /** Replaces trace context without weakening trusted execution state. */

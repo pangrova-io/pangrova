@@ -273,7 +273,10 @@ final class RetainedMaterializationSchedulerFixture {
                         == org.pangrova.materialization.api.enums.RefreshKind.INCREMENTAL_APPEND_ONLY) {
             var actor = fixture.actor();
             var requester = new org.pangrova.query.api.session.QuerySession(actor.queryId(), actor.sessionProperties(),
-                    actor.userIdentity(), actor.tenantId(), actor.queryAuthority(), actor.traceContext());
+                    actor.userIdentity(), actor.tenantId(), actor.queryAuthority(), actor.traceContext(),
+                    new org.pangrova.query.api.session.QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             assertThat(requester.internalMaterializationExecution()).isFalse();
             return MaterializationRetainedAdmission.selectForCtas(request, requester.queryId(), requester,
                     fixture.registry(), authority).orElseThrow();

@@ -90,7 +90,11 @@ public final class StageImportChildWriter implements StageImportJobService.Child
                 || writes.getEntry(childId).isPresent() || queries.getQueryState(childId).isPresent()
                 || !allowSubmission) return StageImportChildObservation.UNRESOLVED;
         var session = new QuerySession(childId, Map.of(), actor, manifest.tenantId(), Optional.empty(),
-                traces.capture()).withStageImportWrite(permit);
+                traces.capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
+                .withStageImportWrite(permit);
         // The normal durable acceptance path owns duplicate/unknown response reconciliation.
         queries.submitQuery(childId, plan.sql(), session, new QueryAcceptanceRequest(actor.principal(), key,
                 fingerprint));

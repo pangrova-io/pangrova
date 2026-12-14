@@ -305,7 +305,10 @@ class DistributedScenarioTest {
     }
 
     private QuerySubmissionResult submitTestQuery(String queryId) {
-        var session = new QuerySession(queryId, Map.of(), TEST_IDENTITY, "test-tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        var session = new QuerySession(queryId, Map.of(), TEST_IDENTITY, "test-tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         return queryManager.submitQuery(queryId, "SELECT 1", session);
     }
 

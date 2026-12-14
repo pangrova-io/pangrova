@@ -130,7 +130,10 @@ public final class ManagedBlobQualificationMain {
 
     private static void qualify(CoordinatorBootstrap bootstrap, Path directory, Input input) throws Exception {
         var caller = new QuerySession(UUID.randomUUID().toString(), Map.of("catalog", CATALOG, "schema", SCHEMA),
-                input.actor(), input.tenant(), Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                input.actor(), input.tenant(), Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         // Trusted fixture setup only. The private definition uses the actual connector/Native port,
         // the ordinary table-registration path and durable tenant metadata, not SQL bypass flags.
         createDefinition(bootstrap, caller, input.initialOssOnly());

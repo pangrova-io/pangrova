@@ -68,7 +68,10 @@ final class PaimonDatasetEnrollmentTests {
                 "ml", null, null));
         long owners = owners(fixture.db());
         var unowned = new QuerySession(actor.queryId() + "-unowned", actor.sessionProperties(), actor.userIdentity(),
-                actor.tenantId(), Optional.empty(), actor.traceContext());
+                actor.tenantId(), Optional.empty(), actor.traceContext(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         assertThatThrownBy(() -> service.createQualificationCandidate(statement, unowned))
                 .hasMessageContaining("live query owner");
         assertThat(observations).hasValue(0);
@@ -115,7 +118,10 @@ final class PaimonDatasetEnrollmentTests {
         String queryId = actor.queryId() + "-enrollment-replay";
         var authority = resumedState.bindConnectorAuthority(fixture.tracker().openQueryIssuance(queryId));
         var resumed = new QuerySession(queryId, actor.sessionProperties(), actor.userIdentity(), actor.tenantId(),
-                Optional.empty(), actor.traceContext()).withQueryAuthority(authority);
+                Optional.empty(), actor.traceContext(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(authority);
         try {
             assertThat(resumedService.createQualificationCandidate(statement, resumed)).isEqualTo(created);
             assertThat(restarted.sourceHolds(key)).isEqualTo(members);

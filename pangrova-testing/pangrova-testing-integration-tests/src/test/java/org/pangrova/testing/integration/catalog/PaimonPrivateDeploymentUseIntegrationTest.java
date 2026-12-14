@@ -106,7 +106,10 @@ class PaimonPrivateDeploymentUseIntegrationTest {
                 .hasMessageContaining("not found");
         var actor = new UserIdentity("alice", Set.of(), Map.of(), Instant.now());
         var session = new QuerySession("describe-private", Map.of(), actor, "tenant", Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var describe = new ShowDescribeExecutor(registry);
         assertThatThrownBy(() -> describe.describeCatalog(declaration.name(), session))
                 .hasMessageContaining("not found");

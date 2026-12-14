@@ -154,7 +154,10 @@ class RealtimeCreateWriteAdmissionTest {
                         @Override public boolean isClosed() { return false; }
                         @Override public void requireDrained() {}
                         @Override public ConnectorQueryOperation enterOperation() { return () -> {}; }
-                    }), new OtelExecutionTraceContextFactory().capture());
+                    }), new OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             var columns = RealtimeCdcEventSchema.columns().stream().map(column ->
                     new CreateTableStatement.ColumnDefinition(column.name(),
                             RawSqlTypeParser.parse(column.type().name()), column.nullable(),

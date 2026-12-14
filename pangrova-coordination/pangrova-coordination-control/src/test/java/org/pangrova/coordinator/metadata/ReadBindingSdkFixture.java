@@ -42,7 +42,10 @@ public final class ReadBindingSdkFixture implements AutoCloseable {
     public final MetadataBootstrap bootstrap;
     public final QuerySession context = new QuerySession("bound-query",
             Map.of("catalog", "bound", "schema", "db"),
-            new UserIdentity("reader", Set.of(), Map.of(), Instant.EPOCH), "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+            new UserIdentity("reader", Set.of(), Map.of(), Instant.EPOCH), "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+            new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+            java.util.Map.of(), false, java.util.OptionalLong.empty(),
+            java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     public final ConnectorSession session = SessionContextConverter.toConnectorSession(context);
     private final PluginConnectorHandleFactory factory;
 

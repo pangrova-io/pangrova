@@ -94,7 +94,10 @@ final class DeleteDispatchFixture {
         final QueryStateMachine stateMachine = new QueryStateMachine();
         final QuerySession session = new QuerySession(
                 QUERY_ID, Map.of(), new UserIdentity("delete-user", Set.of(), Map.of(),
-                        Instant.EPOCH), "delete-tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                        Instant.EPOCH), "delete-tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         final StatementExecutionContext context = new StatementExecutionContext(
                 stateMachine, QUERY_ID, session);
         final List<String> events = new ArrayList<>();

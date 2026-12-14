@@ -543,7 +543,10 @@ class QueryManagerAsyncSubmitTest {
             assertThatThrownBy(() -> manager.submitQuery(queryId, "THIS IS NOT VALID SQL !!!",
                     new QuerySession(queryId, java.util.Map.of(),
                             new org.pangrova.security.api.identity.UserIdentity("test-user", java.util.Set.of("public"),
-                                    java.util.Map.of(), java.time.Instant.EPOCH), "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())))
+                                    java.util.Map.of(), java.time.Instant.EPOCH), "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                            new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                            java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                            java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())))
                     .isInstanceOf(org.pangrova.parser.api.exception.ParseException.class);
             assertThat(manager.getQueryState(queryId)).contains(QueryState.FAILED);
             assertThat(manager.getQueryError(queryId)).isPresent();
@@ -667,7 +670,10 @@ class QueryManagerAsyncSubmitTest {
     }
 
     private static QuerySession testSession(String queryId) {
-        return new QuerySession(queryId, null, null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        return new QuerySession(queryId, null, null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     /**

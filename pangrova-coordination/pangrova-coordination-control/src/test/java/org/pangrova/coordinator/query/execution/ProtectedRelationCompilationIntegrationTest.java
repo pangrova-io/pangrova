@@ -54,7 +54,10 @@ class ProtectedRelationCompilationIntegrationTest extends ContainerTestBase {
     private QueryPipelineExecutor pipeline;
     private final QuerySession actor = new QuerySession(
             "protected-compilation", Map.of("catalog", "default", "schema", "default"),
-            new UserIdentity("alice", Set.of("external-group"), Map.of(), Instant.EPOCH), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+            new UserIdentity("alice", Set.of("external-group"), Map.of(), Instant.EPOCH), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+            new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+            java.util.Map.of(), false, java.util.OptionalLong.empty(),
+            java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
     @BeforeEach
     void initializeAuthority() throws Exception {

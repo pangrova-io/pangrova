@@ -571,7 +571,10 @@ public final class TrainingDatasetsResource {
         var tenant = tenants.resolve(user).filter(org.pangrova.security.api.tenant.ResolvedTenantContext::isActive)
                 .orElseThrow(() -> new AuthorizationDeniedException("Active tenant membership is required"));
         return new QuerySession(UUID.randomUUID().toString(), Map.of(), user, tenant.tenantId(),
-                Optional.empty(), traces.capture());
+                Optional.empty(), traces.capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static Key key(QuerySession session, String catalog, String schema, String name, long version) {

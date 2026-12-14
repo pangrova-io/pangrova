@@ -343,7 +343,10 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
                     new org.pangrova.query.api.session.QuerySession("scalar-owner-rebuild", Map.of(),
                             new org.pangrova.security.api.identity.UserIdentity(
                                     "builder", Set.of(), Map.of(), Instant.EPOCH), TENANT, java.util.Optional.empty(),
-                            new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+                            new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                            new org.pangrova.query.api.session.QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                            java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                            java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
         }
     }
 

@@ -240,7 +240,10 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         var owner = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
         var actor = new QuerySession(queryId, Map.of("catalog", "lake", "schema", "raw"),
                 new UserIdentity(PRINCIPAL, Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture()).withQueryAuthority(owner);
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(owner);
         try {
             var session = org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(
                     actor, "lake", "raw");
@@ -432,7 +435,10 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
                 tracker.openQueryIssuance(queryId), ownerOperations));
         var session = new QuerySession(queryId, Map.of("catalog", destination, "schema", "ml"),
                 new UserIdentity(PRINCIPAL, Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture()).withQueryAuthority(authority);
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(authority);
         try {
             var key = TrainingDatasetStatementService.key(name, 1, session);
             var created = publicMode ? service.create(statement, session)

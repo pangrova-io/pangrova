@@ -79,7 +79,10 @@ class SecurityBootstrapGrantsTest extends ContainerTestBase {
                     org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
         try {
             bootstrap.start();
-            var session = new QuerySession("profile-show", Map.of(), user("alice", Set.of()), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+            var session = new QuerySession("profile-show", Map.of(), user("alice", Set.of()), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             var execution = new StatementExecutionContext(null, session.queryId(), session);
             var task = new ShowStorageProfilesTask(registry, bootstrap.accessControl());
             var show = new ShowStorageProfilesStatement();

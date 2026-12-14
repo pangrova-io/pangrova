@@ -455,7 +455,10 @@ class FeatureViewSqlIntegrationTest {
     }
     private static FeatureViewId id(String name) { return new FeatureViewId(TENANT, "lake", "sales", name); }
     private static QuerySession session() {
-        return new QuerySession("feature-query", Map.of("catalog", "lake", "schema", "sales"), USER, TENANT, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        return new QuerySession("feature-query", Map.of("catalog", "lake", "schema", "sales"), USER, TENANT, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
     private static String definition(String sourceQueryTable) {
         return "{\"entity_keys\":[\"customer_id\"],\"event_time\":\"event_ts\","

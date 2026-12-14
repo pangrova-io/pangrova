@@ -91,7 +91,10 @@ class DeferredSnapshotPinAuthorityIntegrationTest {
                 var resolver = new ConnectorAccessorResolver(registry);
                 var actor = new QuerySession("pin-authority", Map.of(),
                         new UserIdentity("builder", Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
-                        new OtelExecutionTraceContextFactory().capture());
+                        new OtelExecutionTraceContextFactory().capture(),
+                        new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                        java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                        java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
                 var raw = resolver.forSession(SessionContextConverter.toConnectorSession(actor, "cat", "db"))
                         .resolveSnapshotPinProvider();
                 var deferred = new DeferredSnapshotPinProvider(indexes, null, resolver);

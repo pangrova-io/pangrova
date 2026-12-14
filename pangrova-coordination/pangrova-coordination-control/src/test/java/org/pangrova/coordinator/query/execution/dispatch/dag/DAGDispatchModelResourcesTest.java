@@ -175,7 +175,10 @@ class DAGDispatchModelResourcesTest {
         var selector = selector(advertised);
         var compiler = synchronousCompiler();
         var session = new QuerySession("generated-write", Map.of(), USER, "tenant-1", Optional.empty(),
-                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var output = WriteOutputBinding.newBuilder().setConnector(ConnectorWriteBinding.newBuilder()).build();
         var write = new WriteConfig("catalog.schema.documents", "INSERT", List.of(), "parquet", 0,
                 Base64.getEncoder().encodeToString(output.toByteArray()));
@@ -279,7 +282,10 @@ class DAGDispatchModelResourcesTest {
                     sdkSchema, PartitionSpec.unpartitioned(), properties);
             var connector = new IcebergConnector("catalog", catalog);
             var session = new QuerySession("sync-original-write", Map.of(), USER, "tenant-1", Optional.empty(),
-                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             var sdkSession = SessionContextConverter.toConnectorSession(
                     session, "catalog", "schema");
             var metadata = connector.getMetadata(sdkSession);

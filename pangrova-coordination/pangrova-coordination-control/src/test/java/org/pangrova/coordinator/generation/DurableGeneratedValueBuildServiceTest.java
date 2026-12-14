@@ -525,7 +525,10 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         var query = new QuerySession("generated-backfill-control", Map.of(),
                 new UserIdentity("alice", Set.of(), Map.of("tenant_id", TENANT), Instant.EPOCH),
                 TENANT, Optional.empty(),
-                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var context = new StatementExecutionContext(null, query.queryId(), query);
         var table = Identifier.of(TABLE.catalog(), TABLE.schema(), TABLE.table());
         var show = new ShowBackfillStatusStatement(table);
@@ -704,7 +707,10 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 Map.of("tenant_id", "untrusted-tenant", "department", "search"),
                 authenticatedAt);
         var session = new QuerySession(
-                "generated-insert", Map.of(), user, TENANT, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                "generated-insert", Map.of(), user, TENANT, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         factory.execute(statement, new StatementExecutionContext(
                 new QueryStateMachine(), session.queryId(), session));
@@ -719,7 +725,10 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         assertThat(selector.resolvedUser.authenticatedAt()).isEqualTo(authenticatedAt);
 
         var unauthenticated = new QuerySession(
-                "generated-denied", Map.of(), null, TENANT, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                "generated-denied", Map.of(), null, TENANT, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         assertThatThrownBy(() -> factory.execute(statement, new StatementExecutionContext(
                 new QueryStateMachine(), unauthenticated.queryId(),
                 unauthenticated)))

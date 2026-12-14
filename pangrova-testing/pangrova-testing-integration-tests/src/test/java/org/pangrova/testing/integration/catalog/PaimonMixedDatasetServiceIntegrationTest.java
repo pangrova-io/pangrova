@@ -238,7 +238,10 @@ class PaimonMixedDatasetServiceIntegrationTest {
             var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
             var caller = new QuerySession(queryId, Map.of("catalog", "ice", "schema", "ml"),
                     new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH), "tenant", Optional.empty(),
-                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()).withQueryAuthority(authority);
+                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(authority);
             try {
                 var name = Identifier.of("ice", "ml", "mixed_service");
                 var sql = "SELECT a.id FROM ice.db.labels a JOIN lake.db.docs b ON a.id=b.id";
@@ -267,7 +270,10 @@ class PaimonMixedDatasetServiceIntegrationTest {
                 var readerState = new QueryStateMachine();
                 var readerAuthority = readerState.bindConnectorAuthority(tracker.openQueryIssuance(readId));
                 var reader = new QuerySession(readId, caller.sessionProperties(), caller.userIdentity(),
-                        caller.tenantId(), Optional.empty(), caller.traceContext()).withQueryAuthority(readerAuthority);
+                        caller.tenantId(), Optional.empty(), caller.traceContext(),
+                        new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                        java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                        java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(readerAuthority);
                 ReadRequest request;
                 try {
                     var manifest = published.readManifestSha256().orElseThrow();

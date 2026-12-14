@@ -128,7 +128,10 @@ class ScalarSourceDrainIntegrationTest {
                         List.of("id"), "BTREE", false, Map.of(), true),
                         new QuerySession("scalar-drain", Map.of(),
                                 new UserIdentity("builder", Set.of(), Map.of(), Instant.EPOCH), TENANT,
-                                Optional.empty(), new OtelExecutionTraceContextFactory().capture()));
+                                Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
             }
             assertThat(observedRow.get()).containsExactly(3L);
             var descriptor = indexes.findIndexesByTable(TENANT, "cat", "db", "items").get(0);

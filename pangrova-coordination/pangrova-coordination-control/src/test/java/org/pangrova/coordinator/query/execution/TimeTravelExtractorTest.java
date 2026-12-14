@@ -14,13 +14,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Real parser and trusted-session selector validation; no execution or ref-resolution stand-ins. */
 class TimeTravelExtractorTest {
     private static final QuerySession SESSION = new QuerySession(
-            "query", Map.of("catalog", "Catalog", "schema", "Schema"), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+            "query", Map.of("catalog", "Catalog", "schema", "Schema"), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+            new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+            java.util.Map.of(), false, java.util.OptionalLong.empty(),
+            java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
     @Test
     void sessionRouteUsesOnlyTheExactPhysicalTableAndExplicitVersionWins() {
         var routed = new QuerySession("query", Map.of("catalog", "Catalog", "schema", "Schema",
                 "branch.routing.catalog.schema.rows", "dev"), null, "tenant", java.util.Optional.empty(),
-                SESSION.traceContext());
+                SESSION.traceContext(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var selected = TimeTravelExtractor.extract(
                 "SELECT a.id FROM rows a JOIN other.schema.rows b ON a.id = b.id", routed,
                 (catalog, schema, table, type, name) -> {
@@ -59,7 +65,10 @@ class TimeTravelExtractorTest {
 
     @Test
     void rejectsMissingDefaultsAndNonpositiveOrNonliteralSnapshots() {
-        var noDefaults = new QuerySession("query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        var noDefaults = new QuerySession("query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         assertThatThrownBy(() -> TimeTravelExtractor.extract("SELECT id FROM rows FOR VERSION AS OF 2", noDefaults, null))
                 .hasMessageContaining("default catalog");
         assertThatThrownBy(() -> TimeTravelExtractor.extract("SELECT id FROM rows FOR VERSION AS OF 0", SESSION, null))

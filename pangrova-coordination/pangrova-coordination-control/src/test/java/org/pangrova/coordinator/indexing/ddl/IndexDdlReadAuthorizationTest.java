@@ -50,7 +50,10 @@ class IndexDdlReadAuthorizationTest {
     private static final Identifier TABLE = Identifier.of("cat", "sch", "tbl");
     private static final UserIdentity USER = new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH);
     private static final QuerySession SESSION =
-            new QuerySession("q-index", Map.of(), USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+            new QuerySession("q-index", Map.of(), USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
     private IndexDdlExecutor executor;
     private IndexBuildCoordinator builder;

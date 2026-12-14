@@ -32,7 +32,10 @@ class ExternalTablePermissionTest {
         var unregister = new ExternalTableStatement.Unregister(table);
         var session = new QuerySession("q-perm", Map.of(),
                 new UserIdentity("test-user", Set.of("role1"), Map.of(), Instant.now()),
-                "tenant", Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                "tenant", Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         assertThatCode(() -> PermissionChecker.check(register, session, authority(Privilege.CREATE_TABLE)))
                 .doesNotThrowAnyException();
         assertThatCode(() -> PermissionChecker.check(unregister, session, authority(Privilege.ALTER)))

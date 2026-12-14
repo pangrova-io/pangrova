@@ -474,7 +474,10 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
 
     private static QuerySession session() {
         return new QuerySession("decimal-index", Map.of(), new UserIdentity("builder", Set.of(), Map.of(), Instant.EPOCH),
-                TENANT, Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                TENANT, Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static void write(Catalog catalog, long firstId, List<BigDecimal> values) throws Exception {

@@ -63,7 +63,10 @@ class TagImmutabilityPropertyTest {
             "admin", Set.of("ADMIN"), Map.of(), Instant.now());
     private static final org.pangrova.query.api.session.QuerySession TEST_SESSION =
             new org.pangrova.query.api.session.QuerySession(
-                    "branch-query", Map.of("catalog", CATALOG, "schema", SCHEMA), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                    "branch-query", Map.of("catalog", CATALOG, "schema", SCHEMA), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new org.pangrova.query.api.session.QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
     @Provide
     Arbitrary<String> tagNames() {

@@ -226,7 +226,10 @@ class PlanExecutionFactoryInsertTest {
         java.util.function.Consumer<String> callback = ignored -> events.add("callback");
         final QuerySession session = new QuerySession(
                 "insert-query", Map.of(), new org.pangrova.security.api.identity.UserIdentity(
-                        "insert-user", Set.of(), Map.of(), java.time.Instant.EPOCH), "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                        "insert-user", Set.of(), Map.of(), java.time.Instant.EPOCH), "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         QueryStateMachine stateMachine;
 
         StatementResult execute(Statement statement) {

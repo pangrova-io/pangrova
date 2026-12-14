@@ -144,7 +144,10 @@ public final class MaterializedDatasetQualificationMain {
             throw new IllegalStateException("Expected all three independently retained sources");
         }
         var caller = new QuerySession(UUID.randomUUID().toString(), Map.of("catalog", "lake", "schema", "db"),
-                input.actor(), input.tenant(), Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                input.actor(), input.tenant(), Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var services = bootstrap.datasetQualificationServices();
         String dataset = DATASET + "_" + probe.probe().name().toLowerCase(java.util.Locale.ROOT);
         var name = Identifier.of("lake", "db", dataset);
@@ -179,7 +182,10 @@ public final class MaterializedDatasetQualificationMain {
         waitFor(() -> Files.isRegularFile(request), "source publication");
         var input = JsonMapperFactory.shared().readValue(request.toFile(), Input.class);
         var caller = new QuerySession(UUID.randomUUID().toString(), Map.of("catalog", input.destination(), "schema", SCHEMA),
-                input.actor(), input.tenant(), Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                input.actor(), input.tenant(), Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var services = bootstrap.datasetQualificationServices();
         var name = Identifier.of(input.destination(), SCHEMA, DATASET);
         var key = TrainingDatasetStatementService.key(name, 1, caller);

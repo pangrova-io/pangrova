@@ -107,7 +107,10 @@ public final class SessionContextConverter {
         spiSession.getCatalog().ifPresent(c -> props.putIfAbsent("catalog", c));
         spiSession.getSchema().ifPresent(s -> props.putIfAbsent("schema", s));
         props.putIfAbsent("user", spiSession.getUser());
-        return new QuerySession(queryId, props, null, null, java.util.Optional.empty(), traceContexts.capture());
+        return new QuerySession(queryId, props, null, null, java.util.Optional.empty(), traceContexts.capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static String extractUser(QuerySession ctx) {

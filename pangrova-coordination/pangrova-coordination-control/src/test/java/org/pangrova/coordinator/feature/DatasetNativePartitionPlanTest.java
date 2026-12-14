@@ -447,7 +447,10 @@ class DatasetNativePartitionPlanTest {
         return new org.pangrova.query.api.session.QuerySession("test-read", Map.of(),
                 new org.pangrova.security.api.identity.UserIdentity("trainer", Set.of(), Map.of(), Instant.EPOCH),
                 "tenant", Optional.empty(),
-                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new org.pangrova.query.api.session.QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static byte[] protectedPlan() {

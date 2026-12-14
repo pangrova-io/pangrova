@@ -906,7 +906,10 @@ public final class ControlledTableMaintenance {
                 "maintenance-" + UUID.randomUUID(),
                 Map.of("catalog", ref.catalog(), "schema", ref.schema()),
                 new UserIdentity(SYSTEM_ACTOR, Set.of(), Map.of(), clock.instant()),
-                "system", java.util.Optional.empty(), traceContexts.capture());
+                "system", java.util.Optional.empty(), traceContexts.capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private void auditTerminal(QuerySession context, QualifiedTableName ref,

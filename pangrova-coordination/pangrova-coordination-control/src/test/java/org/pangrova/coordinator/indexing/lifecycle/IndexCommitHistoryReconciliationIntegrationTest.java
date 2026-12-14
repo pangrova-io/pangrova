@@ -145,7 +145,10 @@ class IndexCommitHistoryReconciliationIntegrationTest {
                                     new org.pangrova.security.api.identity.UserIdentity(
                                             "builder", Set.of(), Map.of(), Instant.EPOCH), TENANT, java.util.Optional.empty(),
                                     new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory()
-                                            .capture()));
+                                            .capture(),
+                                    new org.pangrova.query.api.session.QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
                 }
                 verify(indexes, serializer, base, 1, List.of(updated, c), 18, 31);
                 try (var handler = new IndexCommitHandler(context, null,
@@ -317,7 +320,10 @@ class IndexCommitHistoryReconciliationIntegrationTest {
             CatalogRegistry registry, ConnectorAccessorResolver resolver) {
         var actor = new QuerySession("independent-index-builds", Map.of(),
                 new UserIdentity("builder", Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         for (String name : List.of("deferred_first", "ready_second")) {
             // Finish each genuine initial build and its snapshot-pin callback
             // before starting the next. Contention belongs to the later

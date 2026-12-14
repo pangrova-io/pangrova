@@ -90,7 +90,10 @@ public final class CoordinatorPhysicalGenerationStore implements PhysicalGenerat
                 "mat-gc-" + UUID.randomUUID(),
                 Map.of("catalog", table.catalog(), "schema", table.schema()),
                 new UserIdentity(PRINCIPAL, Set.of(), Map.of(), Instant.now()),
-                object.tenant().value(), java.util.Optional.empty(), traceContexts.capture());
+                object.tenant().value(), java.util.Optional.empty(), traceContexts.capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         return SessionContextConverter.toConnectorSession(
                 context, table.catalog(), table.schema());
     }

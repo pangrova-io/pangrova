@@ -170,7 +170,10 @@ class SecurityChainTest extends ContainerTestBase {
     void auditEventsEmittedForQueryLifecycle() throws Exception {
         startSecurityBootstrap("coord-audit-test");
         String queryId = "rejected-audit-query";
-        var anonymous = new QuerySession(queryId, Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        var anonymous = new QuerySession(queryId, Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         assertThatThrownBy(() -> bootstrap.getQueryManager().submitQuery(queryId, "SELECT 1", anonymous))
                 .isInstanceOf(AccessDeniedException.class);
 

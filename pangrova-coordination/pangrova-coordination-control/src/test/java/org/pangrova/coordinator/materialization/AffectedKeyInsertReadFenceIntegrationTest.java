@@ -244,7 +244,10 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             try {
                 var actor = new QuerySession(lifetime.authority().queryId(), Map.of("catalog", LAKE, "schema", "raw"),
                         new UserIdentity(USER, Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
-                        new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())
+                        new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                        new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                        java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                        java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                         .withQueryAuthority(lifetime.authority()).withInternalMaterializationExecution();
                 var fixture = new Fixture(db, sdk, registry, metadata, actor);
                 if (admissions.isPresent()) {
@@ -522,7 +525,10 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         try {
             var actor = new QuerySession(lifetime.authority().queryId(), Map.of("catalog", LAKE, "schema", "raw"),
                     new UserIdentity(USER, Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
-                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())
+                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                     .withQueryAuthority(lifetime.authority()).withInternalMaterializationExecution();
             var fixture = new Fixture(old.db(), old.sdk(), old.registry(), old.metadata(), actor);
             var id = AttemptId.random();

@@ -54,7 +54,10 @@ final class RetainedIncrementalReadFixture {
         try {
             var nextActor = new QuerySession(lifetime.authority().queryId(), actor.sessionProperties(),
                     actor.userIdentity(), actor.tenantId(), Optional.empty(),
-                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())
+                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                     .withQueryAuthority(lifetime.authority()).withInternalMaterializationExecution();
             work.run(new AffectedKeyInsertReadFenceIntegrationTest.Fixture(
                     old.db(), old.sdk(), old.registry(), old.metadata(), nextActor, Optional.of(leases)));
@@ -70,7 +73,10 @@ final class RetainedIncrementalReadFixture {
             Generation generation) {
         var actor = fixture.actor();
         var requester = new QuerySession(actor.queryId(), actor.sessionProperties(), actor.userIdentity(),
-                actor.tenantId(), actor.queryAuthority(), actor.traceContext());
+                actor.tenantId(), actor.queryAuthority(), actor.traceContext(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         return PublishedMaterializationBaseRead.observe(generation, requester, fixture.registry(),
                 new org.pangrova.persistence.materialization.postgresql.JdbcNativeMaterializationCommits(fixture.db()),
                 fixture::compiler, fixture.sourceAuthority());

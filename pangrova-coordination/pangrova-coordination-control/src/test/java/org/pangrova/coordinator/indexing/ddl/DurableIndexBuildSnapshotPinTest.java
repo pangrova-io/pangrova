@@ -641,7 +641,10 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
     private static QuerySession session() {
         var user = new UserIdentity("alice", Set.of(), Map.of("tenant_id", TENANT), Instant.EPOCH);
         return new QuerySession("native-snapshot-query", Map.of(), user, TENANT, Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static final class RecordingPinProvider implements SnapshotPinProvider {

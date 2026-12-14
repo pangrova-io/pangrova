@@ -33,7 +33,10 @@ final class GeneratedSourceReads {
         var actor = new QuerySession("generated-input-" + UUID.randomUUID(),
                 Map.of("catalog", table.catalog(), "schema", table.schema()),
                 new UserIdentity(session.getUser(), Set.of(), Map.of("tenant_id", tenant), Instant.EPOCH),
-                        tenant, java.util.Optional.empty(), traceContexts.capture());
+                        tenant, java.util.Optional.empty(), traceContexts.capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         AuthorizedRelation compiled = compiler.compile(sql, actor);
         return observe(compiled, table, columns);
     }
@@ -54,7 +57,10 @@ final class GeneratedSourceReads {
                 new AuthorizationDeniedException("Generated selected compilation requires its actual metadata owner"));
         var actor = new QuerySession(owner.queryId(), Map.of("catalog", table.catalog(), "schema", table.schema()),
                 new UserIdentity(session.getUser(), Set.of(), Map.of("tenant_id", tenant), Instant.EPOCH),
-                tenant, java.util.Optional.of(owner), traceContexts.capture());
+                tenant, java.util.Optional.of(owner), traceContexts.capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         if (selection.snapshotId().isPresent()) {
             var key = org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors.tableKey(
                     table.catalog(), table.schema(), table.table());

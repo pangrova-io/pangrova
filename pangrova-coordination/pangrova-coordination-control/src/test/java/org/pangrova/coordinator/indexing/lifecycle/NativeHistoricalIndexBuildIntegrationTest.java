@@ -261,7 +261,10 @@ class NativeHistoricalIndexBuildIntegrationTest {
     private static QuerySession historicalSession() {
         var user = new UserIdentity("builder", Set.of(), Map.of("tenant_id", TENANT), Instant.EPOCH);
         return new QuerySession("native-historical-query", Map.of(), user, TENANT, Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static DataFile file(Table table, String label, String text) throws Exception {

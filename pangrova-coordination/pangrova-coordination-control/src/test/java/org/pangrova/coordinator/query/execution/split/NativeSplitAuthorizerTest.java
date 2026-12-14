@@ -133,7 +133,10 @@ class NativeSplitAuthorizerTest {
 
     private static ConnectorSession session(String tenant) {
         var identity = new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH);
-        var actor = new QuerySession("read", Map.of("tenant_id", "forged"), identity, tenant, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        var actor = new QuerySession("read", Map.of("tenant_id", "forged"), identity, tenant, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         return SessionContextConverter.toConnectorSession(actor, "lake", "default");
     }
 }

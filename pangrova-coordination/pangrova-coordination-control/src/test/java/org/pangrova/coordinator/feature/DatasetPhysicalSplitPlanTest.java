@@ -508,7 +508,10 @@ class DatasetPhysicalSplitPlanTest {
         var session = new org.pangrova.query.api.session.QuerySession("read", Map.of(),
                 new org.pangrova.security.api.identity.UserIdentity("trainer", Set.of(), Map.of(), now),
                 "tenant", Optional.empty(),
-                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new org.pangrova.query.api.session.QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var key = new TrainingDatasetLifecycleStore.Key(new TrainingDatasetId("tenant", "lake", "db", "train"), 1);
         var lease = TrainingDatasetLifecycleStore.ReadRequest.snapshot(key, context().manifestSha256(),
                 "trainer", "read", List.of("id"), "coordinator", "incarnation", 3, now.plusSeconds(60));

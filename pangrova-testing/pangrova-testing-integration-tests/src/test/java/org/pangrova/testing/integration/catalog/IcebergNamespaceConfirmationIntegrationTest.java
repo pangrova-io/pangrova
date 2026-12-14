@@ -88,7 +88,10 @@ public class IcebergNamespaceConfirmationIntegrationTest {
             var ddl = new DdlExecutor(registry, null, invalidations::incrementAndGet);
             var user = new UserIdentity("statement-user", Set.of(), Map.of(), Instant.EPOCH);
             var context = new QuerySession("namespace-query", Map.of("catalog", name, "schema", "default"),
-                    user, "tenant-a", Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                    user, "tenant-a", Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             var parser = new AntlrSqlParser();
             ddl.executeCreateSchema((CreateSchemaStatement) parser.parse("CREATE SCHEMA " + name + ".sql_ns"), context);
             ddl.executeCreateSchema((CreateSchemaStatement)

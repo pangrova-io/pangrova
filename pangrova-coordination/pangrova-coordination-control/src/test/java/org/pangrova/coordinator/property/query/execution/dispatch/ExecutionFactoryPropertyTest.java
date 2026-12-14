@@ -102,7 +102,10 @@ class ExecutionFactoryPropertyTest {
     private static StatementExecutionContext createContext() {
         QueryStateMachine sm = new QueryStateMachine();
         QuerySession session = new QuerySession(
-                "q-test", Map.of(), null, "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                "q-test", Map.of(), null, "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         return new StatementExecutionContext(sm, "q-test", session);
     }
 

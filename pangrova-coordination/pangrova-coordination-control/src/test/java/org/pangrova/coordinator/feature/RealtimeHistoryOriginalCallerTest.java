@@ -49,7 +49,10 @@ class RealtimeHistoryOriginalCallerTest {
                 now.toEpochMilli(), false, true, original, null);
         var session = new QuerySession("history-owner", Map.of(),
                 new UserIdentity("owner", Set.of(), Map.of(), now), "tenant", Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var definition = new TrainingDatasetDefinitionValidator.SourceSelector(
                 new QualifiedTableName("lake", "raw", "events"), "2");
         assertEquals(original, TrainingDatasetStatementService.requireOriginalHistoryReceipt(session, definition,

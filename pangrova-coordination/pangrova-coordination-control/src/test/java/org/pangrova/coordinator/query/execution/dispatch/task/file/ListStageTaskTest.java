@@ -141,7 +141,10 @@ class ListStageTaskTest {
 
     private static StatementExecutionContext context() {
         QuerySession session = new QuerySession("list-stage",
-                Map.of("catalog", "media", "schema", "raw"), USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                Map.of("catalog", "media", "schema", "raw"), USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         return new StatementExecutionContext(null, session.queryId(), session);
     }
 

@@ -238,7 +238,10 @@ class QueryManagerMetricsRecordingTest {
     private static QuerySubmissionResult submit(QueryManager manager, String id, String key) {
         var identity = new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH);
         var session = new QuerySession(id, Map.of(), identity, null, Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var acceptance = new QueryAcceptanceRequest("alice", key.repeat(64), "f".repeat(64));
         return manager.submitQueryAsync(id, "SELECT 1", session, acceptance).toCompletableFuture().join();
     }

@@ -186,7 +186,10 @@ class StageDirectoryRefreshServiceTest {
         var factory = new MetadataExecutionFactory(Map.of());
         StageTasks.register(factory, spaces, control, new FileSpaceAuditEmitter(event -> {}), refresh);
         var session = new QuerySession("directory-refresh-sql", Map.of("catalog", "media", "schema", "raw"),
-                USER, "tenant-a", Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                USER, "tenant-a", Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var context = new StatementExecutionContext(null, session.queryId(), session);
         var parser = new AntlrSqlParser();
         var previous = index.reference(stage);

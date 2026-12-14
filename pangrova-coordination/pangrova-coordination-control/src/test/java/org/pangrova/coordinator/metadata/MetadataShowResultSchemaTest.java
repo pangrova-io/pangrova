@@ -97,7 +97,10 @@ class MetadataShowResultSchemaTest {
     static QuerySession session(String id) {
         return new QuerySession(id, Map.of("catalog", "test_cat", "schema", "default"),
                 new UserIdentity("metadata-reader", Set.of(), Map.of(), Instant.EPOCH), "tenant-a",
-                Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     static final class ResultHarness implements AutoCloseable {

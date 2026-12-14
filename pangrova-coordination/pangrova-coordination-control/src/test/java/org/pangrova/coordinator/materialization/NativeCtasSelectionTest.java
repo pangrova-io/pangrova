@@ -82,7 +82,10 @@ class NativeCtasSelectionTest {
         var authority = new TestConnectorQuery("query");
         var actor = new UserIdentity("reader", Set.of("analysts"), Map.of(), Instant.EPOCH);
         var caller = new QuerySession("query", Map.of("catalog", "lake", "schema", "scratch", "timezone", "UTC"),
-                actor, "tenant", Optional.of(authority.authority()), new OtelExecutionTraceContextFactory().capture())
+                actor, "tenant", Optional.of(authority.authority()), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                 .withPublicationRevision(OptionalLong.of(9));
         var context = new StatementExecutionContext(null, caller.queryId(), caller);
         var registry = new CatalogRegistry(memoryTableStores(), new MemoryCatalog());

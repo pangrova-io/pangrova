@@ -93,7 +93,10 @@ final class OfficialIndexSelectedReadQualification {
         var spec = OfficialIndexTestSource.spec(vector);
         runtime.executor().installOfficialReadQualification(new NativeOfficialReadTaskQualification(tasks.currentAdmissionOwner(), spec::equals));
         var session = new QuerySession(owner.executionId(), Map.of("user", "alice"), null, "tenant",
-                java.util.Optional.of(query.authority()), new OtelExecutionTraceContextFactory().capture());
+                java.util.Optional.of(query.authority()), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var plan = queryPlan(fieldId, vector);
         var split = OfficialIndexNativeAcceptanceProbe.select(original.descriptor(), catalog, dependencies,
                 worker, session, new OfficialIndexNativeAcceptanceProbe.Selection(accepted, pin, plan), secret,

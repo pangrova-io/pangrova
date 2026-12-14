@@ -120,7 +120,10 @@ class SqlCompilerSessionIntegrationTest {
         assertThat(alphaCompiler.subPlanReoptimizer()).isNotNull();
         var missing = SessionContextConverter.toConnectorSession(new QuerySession(
                 "missing-tenant", Map.of("tenant_id", "forged", "pangrova.tenant_id", "forged"),
-                new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH), null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+                new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH), null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
         assertThatThrownBy(() -> template.forSession(missing))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("tenant_id");
     }
@@ -128,7 +131,10 @@ class SqlCompilerSessionIntegrationTest {
     private static ConnectorSession session(String tenant, String user) {
         return SessionContextConverter.toConnectorSession(new QuerySession(
                 "scope-" + tenant, Map.of("catalog", "scoped_lance"),
-                new UserIdentity(user, Set.of(), Map.of(), Instant.EPOCH), tenant, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+                new UserIdentity(user, Set.of(), Map.of(), Instant.EPOCH), tenant, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
     }
 
     private static void assertRealBackendErrorsPropagate(

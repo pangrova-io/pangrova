@@ -138,7 +138,10 @@ class PrivilegeSqlExecutionTest extends ContainerTestBase {
                     .isInstanceOf(AccessDeniedException.class);
         }
         var anonymous = new QuerySession(UUID.randomUUID().toString(), Map.of(), null, null, Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         assertThatThrownBy(() -> dispatcher(factory).tryDispatch(null,
                 new SqlCompiler().parseToAst("GRANT SELECT ON TABLE orders TO reader"), anonymous.queryId(), anonymous))
                 .isInstanceOf(AccessDeniedException.class);
@@ -245,7 +248,10 @@ class PrivilegeSqlExecutionTest extends ContainerTestBase {
 
     private static QuerySession session(String actor) {
         return new QuerySession(UUID.randomUUID().toString(), Map.of("catalog", "lake", "schema", "sales"),
-                identity(actor), null, Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                identity(actor), null, Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static UserIdentity identity(String actor) {

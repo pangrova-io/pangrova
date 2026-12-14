@@ -337,7 +337,10 @@ public final class MaterializationMaintenance implements AutoCloseable {
                 queryId, definition.sessionProperties(),
                 new UserIdentity(header.definer().name(), definition.definerGroups(),
                         Map.of(), Instant.now()),
-                object.tenant().value(), java.util.Optional.empty(), traceContexts.capture());
+                object.tenant().value(), java.util.Optional.empty(), traceContexts.capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         queryManager.executeInternalWrite(session, definition.sql(), context ->
                 kernels.service(context).refresh(new RefreshMaterialization(
                         object, header.definer(), TriggerKind.SCHEDULED, commandId, java.util.Optional.of(claim))));

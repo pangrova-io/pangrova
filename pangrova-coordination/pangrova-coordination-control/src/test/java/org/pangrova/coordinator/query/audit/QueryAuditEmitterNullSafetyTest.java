@@ -21,7 +21,10 @@ class QueryAuditEmitterNullSafetyTest {
     @Test
     void noOpEmitterDoesNotThrowOnEmit() {
         QueryAuditEmitter emitter = QueryAuditEmitter.noOp();
-        QuerySession session = new QuerySession("q-1", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession session = new QuerySession("q-1", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         assertThatCode(() -> emitter.emitQuerySubmitted("q-1", "SELECT 1", session))
                 .doesNotThrowAnyException();

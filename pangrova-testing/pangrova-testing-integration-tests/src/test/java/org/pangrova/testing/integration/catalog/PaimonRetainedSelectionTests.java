@@ -137,7 +137,10 @@ final class PaimonRetainedSelectionTests {
                 new ColumnMaskApplier(authority), new RowFilterApplier(authority));
         var actor = new QuerySession("paimon-retained-selection", Map.of("catalog", source.catalog(),
                 "schema", source.schema()), new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH),
-                "tenant", Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                "tenant", Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var observed = security.applyPoliciesObserved(
                 compiler.compileForPolicyApplication("SELECT id, region FROM " + source).toPlannedQuery(), actor);
         var protectedPlan = compiler.optimizeProtectedQuery(observed.plan());

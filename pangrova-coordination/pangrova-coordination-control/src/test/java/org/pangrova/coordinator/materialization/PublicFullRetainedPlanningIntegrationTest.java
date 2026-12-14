@@ -112,7 +112,10 @@ class PublicFullRetainedPlanningIntegrationTest extends ContainerTestBase {
         try {
             var actor = new QuerySession(lifetime.authority().queryId(), SESSION,
                     new UserIdentity(USER, Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
-                    new OtelExecutionTraceContextFactory().capture()).withQueryAuthority(lifetime.authority());
+                    new OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(lifetime.authority());
             var fixture = new AffectedKeyInsertReadFenceIntegrationTest.Fixture(db, sdk, registry, metadata, actor);
             if (original.isEmpty()) fixture.adopt("raw", "events");
             var access = fixture.authority(new PhysicalTableRef(CATALOG, InternalNamespace.SCHEMA_NAME,

@@ -51,7 +51,10 @@ public final class DeclaredPartitionDatasetQualification {
         var trace = new OtelExecutionTraceContextFactory().capture();
         var caller = new QuerySession(UUID.randomUUID().toString(),
                 Map.of("catalog", input.catalog(), "schema", input.schema()), input.actor(), input.tenant(),
-                Optional.empty(), trace);
+                Optional.empty(), trace,
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var services = coordinator.datasetQualificationServices();
         var name = Identifier.of(input.catalog(), input.schema(), DATASET);
         var key = TrainingDatasetStatementService.key(name, 1, caller);

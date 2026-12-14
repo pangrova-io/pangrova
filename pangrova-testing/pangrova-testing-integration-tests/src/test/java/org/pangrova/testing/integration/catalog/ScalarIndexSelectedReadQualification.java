@@ -99,7 +99,10 @@ final class ScalarIndexSelectedReadQualification {
         runtime.executor().setScalarReadQualification(
                 new NativeScalarReadTaskQualification(tasks.currentAdmissionOwner(), release, actual));
         var session = new QuerySession(owner.executionId(), Map.of("user", "alice"), null, "tenant",
-                java.util.Optional.of(query.authority()), new OtelExecutionTraceContextFactory().capture());
+                java.util.Optional.of(query.authority()), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         // Duplicate key across two accepted generations and a legitimate empty equality result.
         for (long value : List.of(17L, 999_999L)) {
             var plan = queryPlan(value);

@@ -115,7 +115,10 @@ class SynchronousGeneratedReleaseIntegrationTest extends org.pangrova.testing.te
         coordinator.activateCatalogs(Set.of("lake"));
         var actor = new QuerySession("fixture-create", Map.of("catalog", "lake", "schema", "sales"),
                 new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var ddl = new DdlExecutor(registry, null, null, coordinator);
         ddl.executeCreateTable(new CreateTableStatement(Identifier.of("lake", "sales", "documents"), List.of(
                 new CreateTableStatement.ColumnDefinition("title", RawSqlTypeParser.parse("VARCHAR"), true,
@@ -128,7 +131,10 @@ class SynchronousGeneratedReleaseIntegrationTest extends org.pangrova.testing.te
                 false, List.of(), List.of(), List.of(), false, Optional.empty(), Map.of()), actor);
         assertThat(catalog.loadTable(TableIdentifier.of("sales", "documents")).schema().columns()).hasSize(3);
         var writer = new QuerySession("fixture-write", actor.sessionProperties(), actor.userIdentity(), TENANT,
-                Optional.empty(), actor.traceContext());
+                Optional.empty(), actor.traceContext(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var connectorSession = SessionContextConverter.toConnectorSession(writer, "lake", "sales");
         var metadata = registry.getCatalog("lake").getMetadata(connectorSession);
         var handle = metadata.getTableHandle(connectorSession, new SchemaTableName("sales", "documents"));

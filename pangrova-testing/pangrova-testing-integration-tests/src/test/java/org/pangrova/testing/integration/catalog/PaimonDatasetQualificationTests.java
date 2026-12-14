@@ -418,7 +418,10 @@ final class PaimonDatasetQualificationTests {
         var state = new QueryStateMachine();
         var owner = state.bindConnectorAuthority(fixture.tracker().openQueryIssuance(queryId));
         var caller = new QuerySession(queryId, actor.sessionProperties(), actor.userIdentity(), actor.tenantId(),
-                Optional.empty(), actor.traceContext()).withQueryAuthority(owner);
+                Optional.empty(), actor.traceContext(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(owner);
         var now = qualificationClock(pinned.definition().retentionUntil()).instant();
         var request = ReadRequest.snapshot(key, receipt.manifestSha256(), pinned.intent().orElseThrow().principal(),
                 queryId, pinned.definition().columns(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
@@ -487,7 +490,10 @@ final class PaimonDatasetQualificationTests {
         var state = new QueryStateMachine();
         var owner = state.bindConnectorAuthority(fixture.tracker().openQueryIssuance(queryId));
         var caller = new QuerySession(queryId, actor.sessionProperties(), actor.userIdentity(), actor.tenantId(),
-                Optional.empty(), actor.traceContext()).withQueryAuthority(owner);
+                Optional.empty(), actor.traceContext(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(owner);
         var request = ReadRequest.snapshot(key, receipt.manifestSha256(), pinned.intent().orElseThrow().principal(),
                 queryId, pinned.definition().columns(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
                 pinned.definition().retentionUntil());

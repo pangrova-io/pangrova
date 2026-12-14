@@ -147,7 +147,10 @@ final class SuspendedPublicationFixture {
             var properties = Map.of("catalog", parts.get(0), "schema", parts.get(1), "user", user);
             lifetime = new TestConnectorQuery(queryId, user, fixture.actor().tenantId(), properties);
             actor = new QuerySession(queryId, properties, fixture.actor().userIdentity(),
-                    fixture.actor().tenantId(), Optional.empty(), fixture.actor().traceContext())
+                    fixture.actor().tenantId(), Optional.empty(), fixture.actor().traceContext(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                     .withQueryAuthority(lifetime.authority());
             anchors = new JdbcExecutionAnchorStore(fixture.db());
             anchor = anchors.tryAcquire(queryId, "publication-reader", UUID.randomUUID().toString(),

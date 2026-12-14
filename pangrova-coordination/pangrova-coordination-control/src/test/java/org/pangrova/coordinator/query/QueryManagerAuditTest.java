@@ -142,7 +142,10 @@ class QueryManagerAuditTest {
     void emitsTableAccessedAuditEvent() throws Exception {
         var captured = new CopyOnWriteArrayList<AuditEvent>();
         QueryManager qm = buildAuditQueryManager(captured);
-        QuerySession session = new QuerySession("q-audit-4", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession session = new QuerySession("q-audit-4", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         qm.emitTableAccessedAudit("q-audit-4", "iceberg_catalog", "db", "orders", session);
         awaitEvents(captured, 1, 5);
@@ -160,7 +163,10 @@ class QueryManagerAuditTest {
     void auditPrincipalIsAnonymousWhenNoIdentity() throws Exception {
         var captured = new CopyOnWriteArrayList<AuditEvent>();
         QueryManager qm = buildAuditQueryManager(captured);
-        QuerySession session = new QuerySession("q-audit-5", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession session = new QuerySession("q-audit-5", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         assertThatThrownBy(() -> qm.submitQuery("q-audit-5", "SELECT 1", session))
                 .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);

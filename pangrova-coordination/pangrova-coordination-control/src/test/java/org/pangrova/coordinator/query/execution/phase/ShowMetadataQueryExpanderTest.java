@@ -55,7 +55,10 @@ class ShowMetadataQueryExpanderTest {
     @Test
     void contextCopiesPreserveTheTypedReadAndAuditSql() {
         String sql = "SHOW TAGS FROM lake.db.orders";
-        var session = new QuerySession("listing", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        var session = new QuerySession("listing", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var query = new MetadataTableQuery(List.of("lake", "db", "orders"),
                 new MetadataTableListing(MetadataTableKind.REFS, Map.of("type", "TAG")));
         var compiler = new org.pangrova.planner.analysis.SqlCompiler();

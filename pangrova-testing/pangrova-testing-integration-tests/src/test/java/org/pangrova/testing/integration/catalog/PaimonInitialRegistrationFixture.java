@@ -51,7 +51,10 @@ final class PaimonInitialRegistrationFixture implements AutoCloseable {
         state.bindSql(sql);
         var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
         session = new QuerySession(queryId, Map.of("catalog", "lake", "schema", "db"), actor, tenant,
-                Optional.of(authority), new OtelExecutionTraceContextFactory().capture());
+                Optional.of(authority), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         journal.appendFencedAdmissionSync(new QueryStateEvent(
                 JournalEventContext.create(System.currentTimeMillis(), anchor.ownerId()), queryId,
                 sql, JournalSessionPayload.encode(session), QueryState.QUEUED.name()), anchor);

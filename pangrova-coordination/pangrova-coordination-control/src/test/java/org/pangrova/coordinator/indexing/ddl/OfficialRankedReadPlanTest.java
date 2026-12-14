@@ -135,7 +135,10 @@ class OfficialRankedReadPlanTest {
     private static QuerySession session(ConnectorQueryAuthority authority) {
         var actor = new UserIdentity("reader", Set.of(), Map.of(), Instant.EPOCH);
         return new QuerySession("original-query", Map.of(), actor, "tenant", Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture()).withQueryAuthority(authority);
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(authority);
     }
 
     private static ConnectorQueryAuthority authority(AtomicBoolean closed) {

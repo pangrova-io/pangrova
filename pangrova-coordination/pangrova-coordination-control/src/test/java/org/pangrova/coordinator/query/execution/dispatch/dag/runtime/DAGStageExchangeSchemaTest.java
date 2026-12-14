@@ -125,7 +125,10 @@ class DAGStageExchangeSchemaTest {
         var producer = dag.findStageNode(edge.upstreamStageId());
         var consumer = dag.findStageNode(edge.downstreamStageId());
         var session = new QuerySession("live-wire-query", Map.of(),
-                new UserIdentity("owner", Set.of(), Map.of(), Instant.EPOCH), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                new UserIdentity("owner", Set.of(), Map.of(), Instant.EPOCH), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var state = DAGExecutionState.create(new StageExecutionContext.Live(session), dag,
                 compiler, null, null, ignored -> { });
         var context = QueryExecutionScope.readOnly(session);

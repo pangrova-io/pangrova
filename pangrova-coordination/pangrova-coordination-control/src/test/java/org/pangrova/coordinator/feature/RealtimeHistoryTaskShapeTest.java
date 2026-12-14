@@ -99,7 +99,10 @@ class RealtimeHistoryTaskShapeTest {
         var now = Instant.now();
         var session = new QuerySession("history-read", Map.of(),
                 new UserIdentity("owner", Set.of(), Map.of(), Instant.EPOCH), "tenant-a", Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var lease = ReadRequest.snapshot(new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "history"), 1),
                 MANIFEST, "owner", session.queryId(), List.of("id"), "coordinator", "original", 1,
                 now.plusSeconds(60));
@@ -249,7 +252,10 @@ class RealtimeHistoryTaskShapeTest {
         var hold = new DatasetSourceHold(source, catalogSha, readIdentity, definition.pinOwner());
         var session = new QuerySession("history-read", Map.of(),
                 new UserIdentity("owner", Set.of(), Map.of(), now), "tenant-a", Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         byte[] plan = plan(columns).toByteArray();
         var graph = new AuthorizedStageGraph(StageTerminalPurpose.QUERY_RESULT,
                 List.of(new AuthorizedStageGraph.SerializedStage(0, 1, "OUTPUT",

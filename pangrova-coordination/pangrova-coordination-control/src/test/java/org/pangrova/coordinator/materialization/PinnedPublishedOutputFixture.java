@@ -43,7 +43,10 @@ final class PinnedPublishedOutputFixture {
         var anchor = new JdbcExecutionAnchorStore(fixture.db()).tryAcquire(id, "fixture-owner",
                 UUID.randomUUID().toString(), Duration.ofMinutes(10)).orElseThrow();
         var session = new QuerySession(id, props, new UserIdentity(user, Set.of(), Map.of(), Instant.EPOCH),
-                tenant, Optional.empty(), fixture.actor().traceContext()).withQueryAuthority(lifetime.authority());
+                tenant, Optional.empty(), fixture.actor().traceContext(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(lifetime.authority());
         var leases = ReaderPinLeases.forActiveQueries(repository, Instant::now);
         var catalog = new JdbcMaterializationCatalog(fixture.db());
         var commits = new JdbcNativeMaterializationCommits(fixture.db());

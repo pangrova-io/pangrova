@@ -259,6 +259,9 @@ class NativeDatasetControlBootstrapTest extends ContainerTestBase {
     private static ConnectorSession session(LanceManagedSourceTestExecution execution) {
         var intent = execution.intent();
         return SessionContextConverter.toConnectorSession(new QuerySession(intent.queryId(),
-                Map.of("user", intent.principal(), "catalog", intent.catalogName()), null, intent.tenantId(), java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+                Map.of("user", intent.principal(), "catalog", intent.catalogName()), null, intent.tenantId(), java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
     }
 }

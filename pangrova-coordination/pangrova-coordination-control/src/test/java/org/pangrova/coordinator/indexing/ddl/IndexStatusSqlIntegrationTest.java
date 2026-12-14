@@ -554,7 +554,10 @@ class IndexStatusSqlIntegrationTest {
     private static QuerySession actor(String tenant, String principal) {
         return new QuerySession("index-status-" + principal, Map.of(),
                 new UserIdentity(principal, Set.of(), Map.of(), Instant.EPOCH), tenant, Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     @FunctionalInterface

@@ -178,7 +178,10 @@ class EmptyMaterializationSourceSdkIntegrationTest {
 
     private static QuerySession actor(TestConnectorQuery lifetime) {
         return new QuerySession(lifetime.authority().queryId(), PROPERTIES, READER, TENANT.value(), Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture()).withQueryAuthority(lifetime.authority());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(lifetime.authority());
     }
 
     private static void closeQuery(CatalogMetadata metadata, TestConnectorQuery lifetime) {

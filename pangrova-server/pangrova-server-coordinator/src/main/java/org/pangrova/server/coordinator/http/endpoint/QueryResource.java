@@ -108,7 +108,10 @@ public final class QueryResource {
         var acceptance = new QueryAcceptanceRequest(identity.principal(),
                 keyDigest, QueryRequestFingerprint.request(request), localOwner, explicitKey);
         QuerySession session = new QuerySession(
-                queryId, request.sessionProperties(), identity, null, Optional.empty(), traceContexts.capture());
+                queryId, request.sessionProperties(), identity, null, Optional.empty(), traceContexts.capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var submission = sqlSession == null
                 ? queryManager.submitQueryAsync(queryId, request.query(), session, acceptance)
                 : queryManager.submitSessionQueryAsync(queryId, request.query(), session, acceptance, sqlSession);
