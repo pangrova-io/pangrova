@@ -397,6 +397,7 @@ jobs:
                        IndependentDatasetSnapshotE2ETest IndependentPhysicalDatasetE2ETest \
                        IndependentLancePartitionDatasetE2ETest IndependentMaterializedDatasetE2ETest \
                        IndependentManagedBlobPublicationE2ETest \
+                       'IndependentPaimonDatasetSnapshotE2ETest#qualifiedS3SnapshotHistoryMatchesOriginalSdkReceiptsAcrossPackagedProcesses' \
                        IndependentStageStoragePilotE2ETest \
                        NativeIcebergSortedCompactionIntegrationTest \
                        LocalGovernedFileSqlE2ETest; do

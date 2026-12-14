@@ -3,6 +3,7 @@ package org.pangrova.testing.integration.e2e.speculation;
 import com.fasterxml.jackson.databind.JsonNode;
 
 import java.net.URI;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -17,7 +18,10 @@ import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonServingCatalog;
 import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.policy.PrivilegeGrant;
@@ -34,6 +38,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 /** Public Paimon Dataset ownership and historical Flight rows from separately packaged roles. */
@@ -53,6 +58,70 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
     private static final Duration SURVIVING_OWNER_OBSERVATION = Duration.ofSeconds(30);
 
     @TempDir Path drafts;
+
+    @Test
+    void qualifiedS3SnapshotHistoryMatchesOriginalSdkReceiptsAcrossPackagedProcesses() throws Exception {
+        try (var minio = minioFixture();
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = startVersionedMinio(minio);
+            try {
+                processes.allowCatalog("lake", "db");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                declarePaimonCatalog(processes, endpoint);
+                processes.startSecondWorker();
+                var db = processes.metadataDataSource();
+                var catalog = new PostgresCatalogDeploymentRepository(db)
+                        .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
+                var published = PaimonIssuedWorkerIntegrationTest.publishForSql(db, catalog,
+                        ProcessSecurityAuthority.TENANT, drafts);
+                var expected = published.stream().map(original -> {
+                    var snapshot = original.acceptedSdkSnapshot(db);
+                    return new HistoryRow(snapshot.id(), snapshot.schemaId(), snapshot.commitKind().name(),
+                            snapshot.totalRecordCount());
+                }).toList();
+                var table = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
+                var boundary = new JdbcPaimonServingCatalog(db, catalog.deployment())
+                        .select(table, java.util.OptionalLong.empty()).orElseThrow();
+                assertThatThrownBy(() -> historyRows(processes, "SELECT snapshot_id FROM " + SOURCE + "$snapshots"))
+                        .isInstanceOf(java.sql.SQLException.class);
+
+                // Isolated test signing only; this fixture never creates production acceptance.
+                var report = Files.writeString(drafts.resolve("paimon-history-sdk.txt"), expected.toString());
+                processes.restartWithPaimonSnapshotHistory(boundary, report);
+
+                var rows = historyRows(processes, "SELECT snapshot_id, schema_id, commit_kind, total_record_count"
+                        + " FROM " + SOURCE + "$snapshots");
+                assertThat(rows).containsExactlyInAnyOrderElementsOf(expected);
+                assertThat(historyRows(processes, "SHOW SNAPSHOTS FROM " + SOURCE))
+                        .containsExactlyInAnyOrderElementsOf(expected);
+                assertThat(processes.query("SHOW SNAPSHOTS FROM " + SOURCE, FLIGHT).output())
+                        .contains("snapshot_id", "total_record_count");
+                assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
+                        processes.pid("local-worker-2"), ProcessHandle.current().pid())).hasSize(4);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Paimon history process diagnostics at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private record HistoryRow(long id, long schema, String kind, Long records) {}
+
+    private static List<HistoryRow> historyRows(IndependentLocalProcesses processes, String statement)
+            throws Exception {
+        try (var c = processes.openJdbc(); var query = c.createStatement(); var rows = query.executeQuery(statement)) {
+            var result = new ArrayList<HistoryRow>();
+            while (rows.next()) {
+                long count = rows.getLong("total_record_count");
+                Long records = rows.wasNull() ? null : count;
+                result.add(new HistoryRow(rows.getLong("snapshot_id"), rows.getLong("schema_id"),
+                        rows.getString("commit_kind"), records));
+            }
+            return List.copyOf(result);
+        }
+    }
 
     @Test
     void publishedDatasetHoldsExactOriginalRowsUntilRetirementAndRechecksSourceAccess() throws Exception {

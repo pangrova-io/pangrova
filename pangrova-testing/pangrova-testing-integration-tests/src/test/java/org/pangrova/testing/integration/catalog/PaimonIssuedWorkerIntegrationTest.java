@@ -1402,6 +1402,21 @@ public class PaimonIssuedWorkerIntegrationTest {
     }
 
     public record Published(PaimonRetainedPublication publication, String key) {
+        /** Compare SQL metadata with the original SDK request, rather than the current logical table row count. */
+        public org.apache.paimon.Snapshot acceptedSdkSnapshot(DataSource db) {
+            var catalog = discover(db).open(publication.root().deployment());
+            var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "sql-history-sdk-comparison");
+            catalog.pin(publication, owner);
+            try {
+                var request = new JdbcPaimonRetainedPublications(db).acceptedRequest(publication, owner);
+                return org.apache.paimon.utils.JsonSerdeUtil.fromJson(
+                        new String(request.original().requestWire(), java.nio.charset.StandardCharsets.UTF_8),
+                        org.apache.paimon.rest.requests.CommitTableRequest.class).getSnapshot();
+            } finally {
+                catalog.revoke(publication, owner);
+            }
+        }
+
         public List<Long> sdkRows(DataSource db) throws Exception {
             var catalog = discover(db).open(publication.root().deployment());
             var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "sql-sdk-comparison");

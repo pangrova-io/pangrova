@@ -467,6 +467,26 @@ final class IndependentLocalProcesses implements AutoCloseable {
         restartIndexWorkers(args);
     }
 
+    void restartWithPaimonSnapshotHistory(org.pangrova.protocol.catalog.PaimonServingCatalog.Selected boundary,
+            Path report) throws Exception {
+        String id = workerId(1);
+        var registered = acceptedWorkers.get(id).request();
+        var inventory = CapabilityInventoryCodec.decode(registered.capabilityInventory());
+        var scope = org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification.source(boundary);
+        String cohort = org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification.cohort(
+                scope, id, registered.workerExecutionIdentity().admissionDomainId());
+        String sourceCommit = System.getProperty("pangrova.e2e.local.source-commit",
+                System.getProperty("pangrova.e2e.dataset.test-source"));
+        var args = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts, sourceCommit, cohort,
+                Map.of(TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY, report), inventory.toByteArray());
+        restartIndexWorkers(args);
+        var replacement = acceptedWorkers.get(id).request().workerExecutionIdentity();
+        if (!registered.workerExecutionIdentity().admissionDomainId().equals(replacement.admissionDomainId())
+                || registered.workerExecutionIdentity().incarnationId().equals(replacement.incarnationId())) {
+            throw new IllegalStateException("Paimon history startup must register a new process in its original domain");
+        }
+    }
+
     private void restartIndexWorkers(List<String> args) throws Exception {
         stopWorkers();
         var workerArgs = new ArrayList<>(args);
