@@ -157,6 +157,7 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
 
     /**
      * Exact retained schema and already admitted physical file candidates, not an ordinary task or row read.
+     * The host supplies receipts in their original durable ordinal order, which is canonical URI order.
      * Each callback is a bounded immutable cohort. The host must confirm every emitted ordinal
      * against the same publication owner and only use a complete result.
      */

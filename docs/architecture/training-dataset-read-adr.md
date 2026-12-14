@@ -12,6 +12,13 @@ or accepted Paimon snapshots in a serving Pangrova catalog on versioned S3.
 A read-only Dataset source query can combine authorized scans with a top-level
 `UNION ALL`. Publication compiles every branch under the query owner and checks
 the resulting scans against the declared source snapshots.
+
+Paimon protected file inspection seals the canonical receipt pages from the
+catalog during the same pass that builds the bounded SDK lookup. It reuses the
+COMPACT membership verification, without re-sorting the inventory. Inspection
+still reconciles the complete SDK-selected snapshot and enforces its aggregate
+inventory limits; it does not stream an unbounded SDK plan.
+
 The Paimon multi-source path now requires exact accepted publication and retained
 owner evidence for each member. The independent mixed-format Flight test remains
 a qualification gate. External Lance registration remains unqualified. The reproducible

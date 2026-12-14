@@ -82,20 +82,33 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
             Iterator<CatalogObjectMembership.Receipt> members, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores,
             Consumer<PaimonRetainedPublication> requireOwner) throws IOException {
-        return open(accepted, members, location, stores, requireOwner, () -> {});
+        return open(accepted, location, requireOwner, () -> {},
+                () -> PaimonCatalogAppendSession.openAccepted(accepted, members, location, stores));
     }
 
-    static PaimonRetainedFileScan open(PaimonAcceptedRequest accepted,
+    static PaimonRetainedFileScan openOrdered(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> members, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores,
             Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint) throws IOException {
+        return open(accepted, location, requireOwner, checkpoint,
+                () -> PaimonCatalogAppendSession.openOrderedAccepted(accepted, members, location, stores, checkpoint));
+    }
+
+    @FunctionalInterface
+    private interface AcceptedInputOpen {
+        PaimonCatalogAppendSession.AcceptedInput open() throws IOException;
+    }
+
+    private static PaimonRetainedFileScan open(PaimonAcceptedRequest accepted, ObjectLocation location,
+            Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint, AcceptedInputOpen inputOpen)
+            throws IOException {
         checkpoint.run();
         var publication = Objects.requireNonNull(accepted, "accepted publication").accepted();
         var owner = Objects.requireNonNull(requireOwner, "retained owner validation");
         PaimonCatalogAppendSession.requireRetainedRoute(publication.root().scope(), location);
         owner.accept(publication);
         checkpoint.run();
-        var input = PaimonCatalogAppendSession.openAccepted(accepted, members, location, stores, checkpoint);
+        var input = inputOpen.open();
         try {
             checkpoint.run();
             var prepared = prepare(accepted, input, location, checkpoint);

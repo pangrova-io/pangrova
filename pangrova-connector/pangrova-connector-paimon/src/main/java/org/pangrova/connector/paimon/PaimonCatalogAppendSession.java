@@ -359,19 +359,32 @@ public final class PaimonCatalogAppendSession {
                 () -> retained(accepted.accepted().root().scope(), location, checkpointed(members, checkpoint)));
     }
 
+    /** A catalog receipt cursor already in canonical ordinal order needs no second inventory sort. */
+    static AcceptedInput openOrderedAccepted(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members, ObjectLocation location,
+            Supplier<ObjectStoreAccessorProvider> stores, Runnable checkpoint) throws IOException {
+        return openAccepted(accepted, location, stores, checkpoint,
+                () -> captureOrdered(accepted, members, location, checkpoint));
+    }
+
     /**
-     * Only the durable original COMPACT ordinal cursor guarantees canonical ordering.
+     * The durable original COMPACT ordinal cursor supplies canonical ordering.
      * Its explicit opening retains the provider until the accepted FileIO is successfully constructed.
      */
     static AcceptedInput openOriginalCompact(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> originalOrdinals,
             ObjectLocation location, Supplier<ObjectStoreAccessorProvider> openingOwner, LongConsumer reserveRead,
             Runnable checkpoint) throws IOException {
-        var proof = accepted.accepted();
         return openAccepted(accepted, location, reserveRead, checkpoint,
-                () -> PaimonRetainedObjects.captureOrdered(proof.root().scope(), proof.memberCount(),
-                        proof.membershipSha256(), location, checkpointed(originalOrdinals, checkpoint)),
+                () -> captureOrdered(accepted, originalOrdinals, location, checkpoint),
                 factory -> factory.create(Objects.requireNonNull(openingOwner.get())));
+    }
+
+    private static PaimonRetainedObjects captureOrdered(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members, ObjectLocation location, Runnable checkpoint) {
+        var proof = accepted.accepted();
+        return PaimonRetainedObjects.captureOrdered(proof.root().scope(), proof.memberCount(),
+                proof.membershipSha256(), location, checkpointed(members, checkpoint));
     }
 
     private static AcceptedInput openAccepted(PaimonAcceptedRequest accepted, ObjectLocation location,

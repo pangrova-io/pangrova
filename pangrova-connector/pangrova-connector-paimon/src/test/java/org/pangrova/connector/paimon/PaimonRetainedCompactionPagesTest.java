@@ -40,6 +40,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Real SDK fixed-bucket planning across several bounded retained pages. */
 class PaimonRetainedCompactionPagesTest {
@@ -117,15 +118,23 @@ class PaimonRetainedCompactionPagesTest {
         var receipts = captured.receipts();
         var members = publication.sdkMembers(start -> receipts.subList(start, Math.min(start + 5, receipts.size())),
                 () -> {});
-        try (var scan = PaimonRetainedFileScan.open(request, members, location,
+        try (var scan = PaimonRetainedFileScan.openOrdered(request, members, location,
                 () -> new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),
-                observed -> assertThat(observed).isEqualTo(publication))) {
+                observed -> assertThat(observed).isEqualTo(publication), () -> {})) {
             assertThat(members.hasNext()).isFalse();
             var selected = scan.readSelection();
             assertThat(selected.snapshotId()).hasValue(publication.snapshot());
             assertThat(selected.statistics()).isEqualTo(new TableStatistics(rows, bytes, files.size(), Map.of()));
             assertThat(scan.readSelection()).isSameAs(selected);
         }
+        var reordered = new java.util.ArrayList<>(receipts);
+        java.util.Collections.swap(reordered, 4, 5);
+        var mismatched = publication.sdkMembers(
+                start -> reordered.subList(start, Math.min(start + 5, reordered.size())), () -> {});
+        assertThatThrownBy(() -> PaimonRetainedFileScan.openOrdered(request, mismatched, location, () -> {
+            throw new AssertionError("Invalid catalog order opened the SDK provider");
+        }, observed -> assertThat(observed).isEqualTo(publication), () -> {}))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static void verifyFixedPlanPages(Callable<PaimonRetainedCompactionSession> open,

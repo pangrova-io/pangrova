@@ -551,7 +551,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         checkpoint.run();
         var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog,
                 accepted.accepted().root().scope().tableRoot());
-        return PaimonRetainedFileScan.open(accepted, members, location,
+        return PaimonRetainedFileScan.openOrdered(accepted, members, location,
                 () -> ObjectStoreProviders.openExplicit(location.profile()), requireOwner,
                 checkpoint);
     }
