@@ -14,11 +14,13 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.enums.FileGranularity;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
@@ -34,6 +36,7 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.source.CanonicalConnectorSplit;
 
 import java.lang.reflect.Proxy;
 import java.time.Instant;
@@ -158,6 +161,16 @@ class PaimonRetainedCompactionPagesTest {
                         var request = version.orElse(2) == 1 ? first : current;
                         yield Optional.of(new PaimonServingCatalog.Selected(request.accepted(), servingSeed, declaration));
                     }
+                    case "historyPage" -> {
+                        assertThat(permits.get()).isPositive();
+                        var boundary = (PaimonRetainedPublication) args[1];
+                        assertThat(args[0]).isEqualTo(new SourceTableKey("tenant",
+                                new SchemaTableName("db", "events")));
+                        var pages = boundary.equals(first.accepted())
+                                ? List.of(first.accepted()) : List.of(first.accepted(), current.accepted());
+                        int after = Math.toIntExact((Long) args[2]);
+                        yield pages.subList(after, Math.min(pages.size(), after + (Integer) args[3]));
+                    }
                     case "pin" -> {
                         assertThat(permits.get()).isPositive();
                         pins.put((PaimonRetainedPublication) args[0], (SnapshotPinOwner) args[1]);
@@ -189,6 +202,7 @@ class PaimonRetainedCompactionPagesTest {
         assertThat(reads.getTableStatistics(session, table.withTimeTravelSnapshot("1")))
                 .isEqualTo(new TableStatistics(512, -1));
         assertThat(pins).containsOnlyKeys(first.accepted(), current.accepted());
+        verifyHistorySplits(host, authority, pins, first, current, servingSeed, snapshotCatalog);
         wrongReceipt.set(true);
         assertThatThrownBy(() -> reads.getTableStatistics(session, table.withTimeTravelSnapshot("1")))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("selected publication");
@@ -196,6 +210,37 @@ class PaimonRetainedCompactionPagesTest {
         assertThatThrownBy(() -> reads.getTableStatistics(session, table))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("COMPACT");
         assertThat(permits.get()).isZero();
+    }
+
+    private static void verifyHistorySplits(PaimonServingCatalog host, ConnectorQueryAuthority authority,
+            Map<PaimonRetainedPublication, SnapshotPinOwner> pins, PaimonAcceptedRequest first,
+            PaimonAcceptedRequest current, PaimonInitialSchema seed, SourceCatalogDeclaration catalog) {
+        var key = new SourceTableKey("tenant", new SchemaTableName("db", "events"));
+        var upper = new PaimonServingCatalog.Selected(current.accepted(), seed, catalog);
+        var source = new PaimonSnapshotHistorySplitSource(host, key, upper, authority, pins::get,
+                SplitPlanningBudget.standard());
+        assertThat(source.isFinished()).isFalse();
+        var firstSplit = CanonicalConnectorSplit.from(source.getNextBatch(1).get(0));
+        assertThat(firstSplit).isEqualTo(PaimonAcceptedSnapshot.metadataSplit(first, catalog));
+        assertThat(source.isFinished()).isFalse();
+        var lastSplit = CanonicalConnectorSplit.from(source.getNextBatch(1).get(0));
+        assertThat(lastSplit).isEqualTo(PaimonAcceptedSnapshot.metadataSplit(current, catalog));
+        assertThat(source.isFinished()).isTrue();
+
+        var original = new PaimonServingCatalog.Selected(first.accepted(), seed, catalog);
+        var frozen = new PaimonSnapshotHistorySplitSource(host, key, original, authority, pins::get,
+                SplitPlanningBudget.standard());
+        assertThat(frozen.getNextBatch(2)).hasSize(1);
+        assertThat(frozen.isFinished()).isTrue();
+
+        var bytes = new SplitPlanningBudget.EncodedMetadataBudget(1);
+        var limited = new PaimonSnapshotHistorySplitSource(host, key, upper, authority, pins::get,
+                new SplitPlanningBudget(SplitPlanningBudget.standard().deadlineNanos(),
+                        2, FileGranularity.WHOLE_OBJECT, bytes));
+        assertThatThrownBy(() -> limited.getNextBatch(2)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("byte grant");
+        assertThat(bytes.remainingBytes()).isEqualTo(1);
+        assertThat(limited.isFinished()).isTrue();
     }
 
     private static void verifyNativeSnapshotDescriptor(PaimonAcceptedRequest request,
