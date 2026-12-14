@@ -532,6 +532,12 @@ pub(crate) struct ExactIndexPlan {
 
 pub(crate) type ScalarIndexPlan = ExactIndexPlan;
 
+impl ExactIndexPlan {
+    pub(crate) fn scalar_contributor_uuids(&self) -> impl ExactSizeIterator<Item = &[u8; 16]> {
+        self.contributors.iter().map(|contributor| contributor.uuid.as_bytes())
+    }
+}
+
 /// Carries the exact manifest-derived scalar proposal through the physical
 /// receipt admission and into SDK execution. No second inventory selection.
 pub(crate) struct HydratedScalarIndex {
@@ -700,7 +706,8 @@ pub(super) mod exact_multi_scalar_sdk_tests {
     pub(crate) fn exact_scalar_plan_and_sdk_consume_both_original_contributors() {
         let directory = OwnedFixture(std::env::temp_dir().join(format!("pangrova-scalar-{}", uuid::Uuid::new_v4())));
         std::fs::create_dir(&directory.0).unwrap();
-        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
+        let (version, field_id, schema_sha, manifest_bytes, files, roster) =
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
             let schema = Arc::new(Schema::new(vec![
                 Field::new("key", DataType::Int64, false),
                 Field::new("payload", DataType::Int64, false),
@@ -728,6 +735,8 @@ pub(super) mod exact_multi_scalar_sdk_tests {
             let segments = dataset.load_indices_by_name("key_index").await.unwrap();
             assert_eq!(segments.len(), 2);
             let field_id = segments[0].fields[0];
+            let mut roster = segments.iter().map(|item| item.uuid.as_bytes().to_vec()).collect::<Vec<_>>();
+            roster.sort_unstable();
             let root = Path::from_absolute_path(&directory.0).unwrap();
             let membership = "a".repeat(64);
             let mut manifest = dataset.manifest().clone();
@@ -738,13 +747,14 @@ pub(super) mod exact_multi_scalar_sdk_tests {
             let manifest_path = Path::from_absolute_path(&absolute).unwrap();
             write_manifest_file_to_path(&LanceStore::local(), &mut manifest,
                 Some(segments.clone()), &manifest_path, None).await.unwrap();
-            let digest: [u8; 32] = Sha256::digest(std::fs::read(&absolute).unwrap()).into();
+            let manifest_bytes: Arc<[u8]> = std::fs::read(&absolute).unwrap().into();
+            let digest: [u8; 32] = Sha256::digest(&manifest_bytes).into();
+            let schema_sha = legacy_digest(&Schema::from(&manifest.schema)).unwrap();
             let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
             let observed = crate::control_metadata::observe(store.as_ref(), &manifest_path, None).await.unwrap();
             let exact = ExactObject::new(store.clone(), observed, METADATA_BUDGET as usize).unwrap();
             let mut session = SnapshotReadSession::open(SnapshotReadInput {
-                membership: ReadMembership::CatalogV1 { id: membership,
-                    schema_sha256: legacy_digest(&Schema::from(&manifest.schema)).unwrap() },
+                membership: ReadMembership::CatalogV1 { id: membership, schema_sha256: schema_sha },
                 version: manifest.version, manifest_sha256: digest, manifest: exact, dataset_root: root,
                 bases: HashMap::new(), objects: HashMap::new(),
             }, MAX_QUERY_ROWS, METADATA_BUDGET, MAX_DECODED_BYTES).await.unwrap();
@@ -753,6 +763,11 @@ pub(super) mod exact_multi_scalar_sdk_tests {
             assert_eq!(plan.rows, 4);
             assert_eq!(plan.contributors.iter().map(|item| item.rows).collect::<Vec<_>>(), vec![2, 2]);
             let mut objects = HashMap::new();
+            let files = plan.objects.iter().map(|required| {
+                let relative = required.path.as_ref().strip_prefix(session.objects.root(None).unwrap().as_ref())
+                    .and_then(|suffix| suffix.strip_prefix('/')).unwrap();
+                (relative.to_owned(), Arc::<[u8]>::from(std::fs::read(directory.0.join(relative)).unwrap()))
+            }).collect::<BTreeMap<_, _>>();
             for required in &plan.objects {
                 let observed = crate::control_metadata::observe(store.as_ref(), &required.path, None).await.unwrap();
                 let exact = ExactObject::new(store.clone(), observed, METADATA_BUDGET as usize).unwrap();
@@ -768,7 +783,14 @@ pub(super) mod exact_multi_scalar_sdk_tests {
             assert_eq!(keys.values().as_ref(), &[7, 7]);
             assert_eq!(payloads.values().as_ref(), &[10, 20]);
             assert_eq!(page.total_matches, 2);
+            (manifest.version, field_id, schema_sha, manifest_bytes, files, roster)
         });
+        #[cfg(not(feature = "native-owner-fixtures"))]
+        crate::modern_selected_read_ffi::tests::exercise_exact_multi_scalar_abi(
+            version, field_id, schema_sha, manifest_bytes, files, roster,
+        );
+        #[cfg(feature = "native-owner-fixtures")]
+        let _ = (version, field_id, schema_sha, manifest_bytes, files, roster);
     }
 }
 
@@ -863,6 +885,19 @@ impl SnapshotReadSession {
         &self, manifest_sha256: [u8; 32], field_id: i32,
     ) -> Result<ScalarIndexPlan> {
         self.plan_exact_index(manifest_sha256, field_id, IndexCohort::ScalarI64).await
+    }
+
+    pub(crate) async fn plan_scalar_contributors(
+        &self, manifest_sha256: [u8; 32], field_id: i32, limit: usize,
+    ) -> Result<ScalarIndexPlan> {
+        if !(2..=MAX_QUERY_FRAGMENTS).contains(&limit) {
+            return Err(invalid("Multi-contributor scalar plans need a bounded original contributor count"));
+        }
+        let plan = self.plan_index_contributors(manifest_sha256, field_id, IndexCohort::ScalarI64, limit).await?;
+        if plan.contributors.len() < 2 {
+            return Err(invalid("Multi-contributor scalar plan cannot substitute a single segment"));
+        }
+        Ok(plan)
     }
 
     pub(crate) async fn plan_official_search(

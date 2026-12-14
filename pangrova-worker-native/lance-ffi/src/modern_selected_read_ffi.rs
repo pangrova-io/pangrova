@@ -43,6 +43,58 @@ const MAX_COLUMN_BYTES: usize = 8192;
 const MAX_SELECTED_PARTITION_ROWS: u64 = 1_048_576;
 const MAX_COMPLETE_OBJECTS: u64 = 4096 * 512;
 const MAX_INDEX_ROWS: u64 = 4096;
+// Native proof for the new private format only; installed Java/C++ control
+// still admits the signed singleton cohort until its independent successor.
+const MAX_SCALAR_CONTRIBUTORS: usize = 64;
+
+fn scalar_roster_limit(single: &[u8], roster: &[Vec<u8>]) -> Result<Option<usize>> {
+    if roster.is_empty() && single.len() == 16 {
+        return Ok(None);
+    }
+    if cfg!(feature = "qualification") && single.is_empty()
+        && (2..=MAX_SCALAR_CONTRIBUTORS).contains(&roster.len())
+        && roster.iter().all(|uuid| uuid.len() == 16)
+        && roster.windows(2).all(|pair| pair[0] < pair[1])
+    {
+        return Ok(Some(roster.len()));
+    }
+    Err("Scalar selection must name one original contributor form".into())
+}
+
+fn requested_scalar_limit(limit: Option<u32>) -> Result<Option<usize>> {
+    match limit {
+        None => Ok(None),
+        Some(count) if cfg!(feature = "qualification")
+            && (2..=MAX_SCALAR_CONTRIBUTORS).contains(&(count as usize)) => Ok(Some(count as usize)),
+        Some(_) => Err("Scalar planning does not own a bounded multi-contributor lease".into()),
+    }
+}
+
+#[cfg(test)]
+mod scalar_roster_tests {
+    use super::*;
+
+    #[test]
+    fn selected_read_has_only_one_canonical_contributor_form() {
+        let one = vec![1; 16];
+        let two = vec![2; 16];
+        assert_eq!(scalar_roster_limit(&one, &[]).unwrap(), None);
+        assert_eq!(requested_scalar_limit(None).unwrap(), None);
+        if cfg!(feature = "qualification") {
+            assert_eq!(scalar_roster_limit(&[], &[one.clone(), two.clone()]).unwrap(), Some(2));
+            assert_eq!(requested_scalar_limit(Some(2)).unwrap(), Some(2));
+        } else {
+            assert!(scalar_roster_limit(&[], &[one.clone(), two.clone()]).is_err());
+            assert!(requested_scalar_limit(Some(2)).is_err());
+        }
+        assert!(scalar_roster_limit(&one, &[one.clone(), two.clone()]).is_err());
+        assert!(scalar_roster_limit(&[], &[one.clone(), one.clone()]).is_err());
+        assert!(scalar_roster_limit(&[], &[two, one]).is_err());
+        assert!(requested_scalar_limit(Some(1)).is_err());
+        assert!(requested_scalar_limit(Some((MAX_SCALAR_CONTRIBUTORS + 1) as u32)).is_err());
+    }
+}
+
 const MAX_INDEX_PAGE_ROWS: usize = 256;
 
 pub(crate) struct LanceCSelectedReadTask {
@@ -443,9 +495,9 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_scalar_open(
         let request = LanceScalarIndexReadSelection::decode(bytes)
             .map_err(|_| "Malformed canonical scalar selection")?;
         if request.encode_to_vec().as_slice() != bytes || request.physical_rows == 0
-            || request.physical_rows > task.row_bound.min(MAX_INDEX_ROWS) || request.segment_uuid.len() != 16
-            || !request.contributor_uuids.is_empty()
+            || request.physical_rows > task.row_bound.min(MAX_INDEX_ROWS)
         { return Err("Invalid original scalar selection identity or row bound".into()); }
+        let contributor_limit = scalar_roster_limit(&request.segment_uuid, &request.contributor_uuids)?;
         let value = request.equals_i64.ok_or("Scalar query lacks its typed equality value")?;
         let accepted = request.accepted_snapshot.as_ref().ok_or("Missing original scalar accepted snapshot")?;
         let receipts = request.exact_read_receipts.as_ref().ok_or("Missing original scalar receipts")?;
@@ -459,11 +511,17 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_scalar_open(
             let session = open_index_manifest(task, &selection, &mut owners[0], HashMap::new()).await?;
             let columns = selection.projection.iter().map(String::as_str).collect::<Vec<_>>();
             session.require_scalar_projection(&columns).map_err(|error| error.to_string())?;
-            let plan = session.plan_indexed_i64(selection.manifest.sha256, selection.field)
-                .await.map_err(|error| error.to_string())?;
+            let plan = match contributor_limit {
+                None => session.plan_indexed_i64(selection.manifest.sha256, selection.field).await,
+                Some(limit) => session.plan_scalar_contributors(selection.manifest.sha256, selection.field, limit).await,
+            }.map_err(|error| error.to_string())?;
+            let same_contributors = match contributor_limit {
+                None => plan.segment_uuid.as_bytes().as_slice() == request.segment_uuid.as_slice(),
+                Some(_) => plan.scalar_contributor_uuids().map(|uuid| uuid.as_slice())
+                    .eq(request.contributor_uuids.iter().map(Vec::as_slice)),
+            };
             if plan.rows != request.physical_rows || plan.field_name != request.field_name
-                || plan.segment_uuid.as_bytes().as_slice() != request.segment_uuid.as_slice()
-                || plan.objects.len() != selection.objects.len()
+                || !same_contributors || plan.objects.len() != selection.objects.len()
                 || plan.objects.iter().zip(&selection.objects).any(|(need, original)| need.base.is_some()
                     || need.path != original.path || need.expected_bytes.is_some_and(|size| size != original.bytes))
             { return Err("Scalar selection differs from the original selected SDK requirements".into()); }
@@ -570,8 +628,9 @@ pub(crate) unsafe extern "C" fn lance_ffi_plan_scalar_index_read(
         let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
         let request = LanceScalarIndexReadPlanRequest::decode(bytes).map_err(|_| "Malformed scalar metadata plan")?;
         if request.encode_to_vec().as_slice() != bytes || request.metadata_budget_bytes == 0
-            || request.metadata_budget_bytes > METADATA_BUDGET || request.max_index_contributors.is_some()
-        { return Err("Invalid original single-segment scalar metadata plan bound".into()); }
+            || request.metadata_budget_bytes > METADATA_BUDGET
+        { return Err("Invalid original scalar metadata plan bound".into()); }
+        let contributor_limit = requested_scalar_limit(request.max_index_contributors)?;
         remaining_commit_time(request.deadline_epoch_ms)?;
         let task = LanceCSelectedReadTask { task: Arc::new(JoinedReadTask::default()), runtime: runtime()?,
             deadline: request.deadline_epoch_ms, row_bound: MAX_INDEX_ROWS,
@@ -586,8 +645,14 @@ pub(crate) unsafe extern "C" fn lance_ffi_plan_scalar_index_read(
             let session = open_index_manifest(&task, &selection, owner, HashMap::new()).await?;
             let projection = selection.projection.iter().map(String::as_str).collect::<Vec<_>>();
             session.require_scalar_projection(&projection).map_err(|error| error.to_string())?;
-            let plan = session.plan_indexed_i64(selection.manifest.sha256, selection.field)
-                .await.map_err(|error| error.to_string())?;
+            let plan = match contributor_limit {
+                None => session.plan_indexed_i64(selection.manifest.sha256, selection.field).await,
+                Some(limit) => session.plan_scalar_contributors(selection.manifest.sha256, selection.field, limit).await,
+            }.map_err(|error| error.to_string())?;
+            let (segment_uuid, contributor_uuids) = match contributor_limit {
+                None => (plan.segment_uuid.as_bytes().to_vec(), Vec::new()),
+                Some(_) => (Vec::new(), plan.scalar_contributor_uuids().map(|uuid| uuid.to_vec()).collect()),
+            };
             let mut objects = Vec::with_capacity(plan.objects.len());
             for need in plan.objects {
                 let path = need.path.as_ref().strip_prefix(selection.root.as_ref())
@@ -600,9 +665,9 @@ pub(crate) unsafe extern "C" fn lance_ffi_plan_scalar_index_read(
                     expected_size_bytes: need.expected_bytes });
             }
             Ok::<_, String>(LanceScalarIndexReadPlanResult { accepted_snapshot: Some(selection.accepted),
-                field_id: Some(selection.field), segment_uuid: plan.segment_uuid.as_bytes().to_vec(),
+                field_id: Some(selection.field), segment_uuid, contributor_uuids,
                 physical_rows: plan.rows, physical_projection: selection.projection, objects, sdk_joined: false,
-                field_name: plan.field_name, contributor_uuids: Vec::new() })
+                field_name: plan.field_name })
         });
         let joined = task.runtime.block_on(task.task.close()).map_err(|error| error.to_string());
         joined?;

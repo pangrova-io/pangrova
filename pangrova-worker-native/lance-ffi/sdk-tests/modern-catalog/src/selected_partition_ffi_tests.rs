@@ -439,6 +439,91 @@ fn actual_host_scalar_index_c_abi_projects_original_stable_rows() {
     assert_eq!(actual, expected.into_iter().map(|(_, payload)| payload).collect::<Vec<_>>());
 }
 
+#[cfg(all(feature = "qualification", not(feature = "native-owner-fixtures")))]
+pub(crate) fn exercise_exact_multi_scalar_abi(
+    version: u64,
+    field_id: i32,
+    schema_sha: [u8; 32],
+    manifest_bytes: Arc<[u8]>,
+    files: BTreeMap<String, Arc<[u8]>>,
+    expected_roster: Vec<Vec<u8>>,
+) {
+    let membership = "a".repeat(64);
+    let relative = format!("_pangrova/prepared/{membership}.manifest");
+    let manifest = receipt(&relative, &manifest_bytes);
+    let accepted = AcceptedSourceSnapshotRef {
+        catalog: Some(CatalogExecutionBinding { catalog_name: "lake".into(), connector_provider: "lance".into(),
+            catalog_incarnation_id: "exact-roster-fixture".into(), catalog_revision: 1,
+            configuration_fingerprint: Some(checksum(b"local-fixture")) }),
+        table_id: "fixture-table".into(), table_generation: 1, tenant_id: "fixture".into(), dataset_uri: ROOT.into(),
+        version, manifest_relative_path: relative, manifest_sha256: manifest.content_sha256.clone(),
+        physical_schema_sha256: Some(Checksum { algorithm: Algorithm::Sha256 as i32, digest: schema_sha.into() }),
+        size_bytes: manifest_bytes.len() as u64, naming_scheme: "V2".into(), membership_id: membership,
+        accepted_origin_catalog_revision: 1, exact_revision_scope_sha256: SCOPE.to_vec(),
+    };
+    let objects = files.iter().map(|(key, bytes)| receipt(key, bytes)).collect::<Vec<_>>();
+    let complete = Checksum { algorithm: Algorithm::Sha256 as i32,
+        digest: membership_digest(ROOT, &SCOPE, &objects).unwrap().to_vec() };
+    let projection = vec!["payload".into(), "key".into()];
+    let manifest_only = LancePartitionReadReceipts {
+        manifest: Some(manifest.clone()),
+        selected_membership_sha256: Some(Checksum { algorithm: Algorithm::Sha256 as i32,
+            digest: membership_digest(ROOT, &SCOPE, &[]).unwrap().to_vec() }),
+        complete_data_objects: objects.len() as u64, complete_membership_sha256: Some(complete.clone()),
+        objects: Vec::new(), physical_projection: Vec::new(),
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let closed = Arc::new(AtomicUsize::new(0));
+    let mut metadata_owner = callbacks(&[manifest_bytes.clone()], &closed);
+    let request = LanceScalarIndexReadPlanRequest { accepted_snapshot: Some(accepted.clone()),
+        manifest_only: Some(manifest_only), field_id: Some(field_id), physical_projection: projection.clone(),
+        deadline_epoch_ms: now + 60_000, metadata_budget_bytes: METADATA_BUDGET,
+        max_index_contributors: Some(2) }.encode_to_vec();
+    let mut response = LanceCBuffer::empty();
+    assert_eq!(unsafe { lance_ffi_plan_scalar_index_read(
+        request.as_ptr(), request.len(), metadata_owner.as_mut_ptr(), &mut response) }, 0);
+    let plan = LanceScalarIndexReadPlanResult::decode(
+        unsafe { std::slice::from_raw_parts(response.data, response.len) }).unwrap();
+    unsafe { crate::modern_storage_ffi::lance_ffi_buffer_free(response) };
+    assert!(plan.sdk_joined);
+    assert!(plan.segment_uuid.is_empty());
+    assert!(metadata_owner[0].owner.is_null());
+    assert_eq!(plan.contributor_uuids, expected_roster);
+    assert_eq!(plan.physical_rows, 4);
+    assert_eq!(plan.objects.iter().map(|item| &item.relative_path).collect::<Vec<_>>(),
+        files.keys().collect::<Vec<_>>());
+    let receipts = LancePartitionReadReceipts {
+        manifest: Some(manifest), selected_membership_sha256: Some(complete.clone()),
+        complete_data_objects: objects.len() as u64, complete_membership_sha256: Some(complete), objects,
+        physical_projection: projection,
+    };
+    let selection = LanceScalarIndexReadSelection {
+        accepted_snapshot: Some(accepted), field_id: Some(field_id), segment_uuid: Vec::new(),
+        contributor_uuids: plan.contributor_uuids, equals_i64: Some(7), physical_rows: plan.physical_rows,
+        exact_read_receipts: Some(receipts), field_name: plan.field_name,
+    }.encode_to_vec();
+    let mut bytes = vec![manifest_bytes];
+    bytes.extend(files.into_values());
+    let mut owners = callbacks(&bytes, &closed);
+    let task = lance_ffi_selected_read_task_open(now + 60_000, 4096, METADATA_BUDGET, MAX_DECODED_BYTES as u64);
+    assert!(!task.is_null());
+    let cursor = unsafe { lance_ffi_selected_scalar_open(
+        task, selection.as_ptr(), selection.len(), owners.as_mut_ptr(), owners.len()) };
+    assert!(!cursor.is_null());
+    assert!(owners.iter().all(|slot| slot.owner.is_null()));
+    let mut payloads = Vec::new();
+    while let Some(batch) = output(cursor) {
+        let data = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        let keys = batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert!(keys.values().iter().all(|key| *key == 7));
+        payloads.extend_from_slice(data.values().as_ref());
+    }
+    unsafe { lance_ffi_selected_partition_close(cursor) };
+    assert_eq!(unsafe { lance_ffi_selected_read_task_close(task) }, 0);
+    assert_eq!(closed.load(Ordering::Relaxed), bytes.len() + 1);
+    assert_eq!(payloads, [10, 20]);
+}
+
 #[cfg(not(feature = "native-owner-fixtures"))]
 #[test]
 fn actual_host_official_index_c_abi_returns_original_ranked_values() {
