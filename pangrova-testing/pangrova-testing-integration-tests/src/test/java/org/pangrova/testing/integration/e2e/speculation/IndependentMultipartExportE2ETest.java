@@ -42,7 +42,6 @@ import static org.awaitility.Awaitility.await;
 class IndependentMultipartExportE2ETest extends ContainerTestBase {
     private static final ResultProtocol FLIGHT = ResultProtocol.GRPC_TLS;
     private static final String SOURCE = "lake.db.docs";
-    private static final String DATASET = "spec_catalog.default.multipart_export";
     private static final int ROWS = 1_060_000;
 
     @Test
@@ -62,14 +61,17 @@ class IndependentMultipartExportE2ETest extends ContainerTestBase {
                         "schema", Map.of("id", "BIGINT"), "lineage", List.of(SOURCE),
                         "retention_until_epoch_ms", Instant.now().plusSeconds(900).toEpochMilli(),
                         "read_strategy", "MATERIALIZED"));
-                var evidence = publish(processes, storage, definition, 1);
+                var evidence = publish(processes, storage, definition, "multipart_probe");
                 var source = System.getProperty("pangrova.e2e.dataset.test-source");
                 if (source != null) {
                     Path report = spool.resolve("verified-export.json");
                     JsonMapperFactory.shared().writeValue(report.toFile(), evidence);
                     processes.enrollVerifiedSingletonExport(source, report);
-                    var replay = publish(processes, storage, definition, 2);
+                    // A definition is unique within a dataset. Replay the identical snapshot under a fresh name.
+                    var replay = publish(processes, storage, definition, "multipart_export");
                     assertThat(replay.get("job")).isNotEqualTo(evidence.get("job"));
+                    assertThat(replay.get("version")).isNotEqualTo(evidence.get("version"));
+                    assertThat(replay.get("sha256")).isEqualTo(evidence.get("sha256"));
                     assertThat(replay.get("snapshot")).isEqualTo(evidence.get("snapshot"));
                 }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
@@ -116,11 +118,12 @@ class IndependentMultipartExportE2ETest extends ContainerTestBase {
     }
 
     private static Map<String, Object> publish(IndependentLocalProcesses processes,
-            IndependentStageStorage storage, String definition, int number) throws Exception {
-        processes.query("CREATE TRAINING DATASET " + DATASET + " VERSION " + number + " AS '"
+            IndependentStageStorage storage, String definition, String name) throws Exception {
+        String dataset = "spec_catalog.default." + name;
+        processes.query("CREATE TRAINING DATASET " + dataset + " VERSION 1 AS '"
                 + definition.replace("'", "''") + "'", FLIGHT);
-        processes.query("ALTER TRAINING DATASET " + DATASET + " PUBLISH VERSION " + number, FLIGHT);
-        var id = new DatasetVersionId("spec_catalog", "default", "multipart_export", number);
+        processes.query("ALTER TRAINING DATASET " + dataset + " PUBLISH VERSION 1", FLIGHT);
+        var id = new DatasetVersionId("spec_catalog", "default", name, 1);
         String digest;
         String retainedVersion;
         try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
