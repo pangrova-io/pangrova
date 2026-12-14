@@ -339,6 +339,21 @@ class PaimonRetainedCompactionPagesTest {
             assertThat(selected.statistics()).isEqualTo(new TableStatistics(rows, bytes, files.size(), Map.of()));
             assertThat(scan.readSelection()).isSameAs(selected);
         }
+        var original = publication.sdkMembers(
+                start -> receipts.subList(start, Math.min(start + 5, receipts.size())), () -> {});
+        var pointReads = new AtomicInteger();
+        var index = receipts.stream().collect(java.util.stream.Collectors.toMap(
+                CatalogObjectMembership.Receipt::uri, java.util.function.Function.identity()));
+        try (var scan = PaimonRetainedFileScan.openPaged(request, original, key -> {
+            assertThat(original.hasNext()).isFalse();
+            pointReads.incrementAndGet();
+            return Optional.ofNullable(index.get(key));
+        }, location, () -> new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),
+                observed -> assertThat(observed).isEqualTo(publication), () -> {})) {
+            assertThat(scan.readSelection().statistics())
+                    .isEqualTo(new TableStatistics(rows, bytes, files.size(), Map.of()));
+            assertThat(pointReads.get()).isPositive();
+        }
         var reordered = new java.util.ArrayList<>(receipts);
         java.util.Collections.swap(reordered, 4, 5);
         var mismatched = publication.sdkMembers(

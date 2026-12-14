@@ -47,6 +47,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -506,6 +507,25 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             SourceCatalogDeclaration declaration, Consumer<PaimonRetainedPublication> requireOwner,
             Runnable checkpoint, Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception {
         try (var scan = retainedScan(accepted, members, resolvedCatalog, requireOwner, checkpoint)) {
+            checkpoint.run();
+            var selection = scan.readSelection();
+            scan.visitNativeCandidates(declaration, checkpoint, visitor);
+            checkpoint.run();
+            return selection;
+        }
+    }
+
+    @Override public ConnectorReadSelection inspectPaged(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members,
+            java.util.function.Function<String, Optional<CatalogObjectMembership.Receipt>> member,
+            Map<String, String> resolvedCatalog, SourceCatalogDeclaration declaration,
+            Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint,
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception {
+        checkpoint.run();
+        var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog,
+                accepted.accepted().root().scope().tableRoot());
+        try (var scan = PaimonRetainedFileScan.openPaged(accepted, members, member, location,
+                () -> ObjectStoreProviders.openExplicit(location.profile()), requireOwner, checkpoint)) {
             checkpoint.run();
             var selection = scan.readSelection();
             scan.visitNativeCandidates(declaration, checkpoint, visitor);

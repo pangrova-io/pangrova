@@ -247,6 +247,26 @@ final class JdbcPaimonAcceptedRequests {
     /** Uses the existing canonical-key index only to narrow candidates; the original URI must still match. */
     static Optional<CatalogObjectMembership.Receipt> memberByUri(Connection c, PaimonRetainedPublication expected,
             String uri) throws SQLException {
+        return locatedMember(c, expected, uri).map(LocatedMember::receipt);
+    }
+
+    static List<CatalogObjectMembership.Receipt> memberWindow(Connection c, PaimonRetainedPublication expected,
+            String uri, int pageSize) throws SQLException {
+        var selected = locatedMember(c, expected, uri);
+        if (selected.isEmpty()) return List.of();
+        var exact = selected.orElseThrow();
+        long start = exact.ordinal() - exact.ordinal() % pageSize;
+        var page = members(c, expected, start, pageSize);
+        if (!page.get(Math.toIntExact(exact.ordinal() - start)).equals(exact.receipt())) {
+            throw new IllegalStateException("Paimon member window differs from its original point receipt");
+        }
+        return page;
+    }
+
+    private record LocatedMember(long ordinal, CatalogObjectMembership.Receipt receipt) {}
+
+    private static Optional<LocatedMember> locatedMember(Connection c, PaimonRetainedPublication expected,
+            String uri) throws SQLException {
         var root = expected.root().scope().tableRoot();
         var scheme = java.net.URI.create(root).getScheme();
         if (!uri.equals(org.pangrova.common.file.StorageObjectScope.object(scheme, root, uri))) {
@@ -266,7 +286,7 @@ final class JdbcPaimonAcceptedRequests {
                 if (ordinal < 0 || ordinal >= expected.memberCount() || !exact.uri().equals(uri) || rows.next()) {
                     throw new IllegalStateException("Original Paimon member key has conflicting immutable receipts");
                 }
-                return Optional.of(exact);
+                return Optional.of(new LocatedMember(ordinal, exact));
             }
         }
     }

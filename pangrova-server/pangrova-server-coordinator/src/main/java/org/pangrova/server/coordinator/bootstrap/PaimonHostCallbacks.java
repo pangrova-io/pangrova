@@ -25,6 +25,10 @@ final class PaimonHostCallbacks {
         return value -> host.run(() -> delegate.accept(value));
     }
 
+    <T, R> java.util.function.Function<T, R> function(java.util.function.Function<T, R> delegate) {
+        return value -> host.call(() -> delegate.apply(value));
+    }
+
     <T> Iterator<T> iterator(Iterator<T> delegate) {
         return new Iterator<>() {
             @Override public boolean hasNext() { return host.call(delegate::hasNext); }

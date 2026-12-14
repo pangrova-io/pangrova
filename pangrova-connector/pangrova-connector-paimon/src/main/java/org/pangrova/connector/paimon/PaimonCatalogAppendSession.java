@@ -48,8 +48,8 @@ import org.pangrova.connector.paimon.enums.IssuedMode;
  */
 @Internal
 public final class PaimonCatalogAppendSession {
-    private static final int COMPACT_MEMBER_CACHE_OBJECTS = 512;
-    private static final long COMPACT_MEMBER_CACHE_BYTES = 512L * 1024;
+    private static final int RETAINED_MEMBER_CACHE_OBJECTS = 512;
+    private static final long RETAINED_MEMBER_CACHE_BYTES = 512L * 1024;
 
     private PaimonCatalogAppendSession() {}
 
@@ -387,8 +387,24 @@ public final class PaimonCatalogAppendSession {
         return openAccepted(accepted, location, reserveRead, checkpoint,
                 () -> PaimonRetainedObjects.capturePointLookup(proof.root().scope(), proof.memberCount(),
                         proof.membershipSha256(), location, ordinals, requireOwner, source::originalMember,
-                        COMPACT_MEMBER_CACHE_OBJECTS, COMPACT_MEMBER_CACHE_BYTES),
+                        RETAINED_MEMBER_CACHE_OBJECTS, RETAINED_MEMBER_CACHE_BYTES),
                 factory -> factory.create(Objects.requireNonNull(openingOwner.get())));
+    }
+
+    static AcceptedInput openPointAccepted(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members, ObjectLocation location,
+            Supplier<ObjectStoreAccessorProvider> stores, Runnable checkpoint, Runnable owner,
+            java.util.function.Function<String, Optional<CatalogObjectMembership.Receipt>> member) throws IOException {
+        var proof = accepted.accepted();
+        Runnable requireOwner = () -> {
+            checkpoint.run();
+            owner.run();
+            checkpoint.run();
+        };
+        return openAccepted(accepted, location, stores, checkpoint,
+                () -> PaimonRetainedObjects.capturePointLookup(proof.root().scope(), proof.memberCount(),
+                        proof.membershipSha256(), location, checkpointed(members, checkpoint), requireOwner, member,
+                        RETAINED_MEMBER_CACHE_OBJECTS, RETAINED_MEMBER_CACHE_BYTES));
     }
 
     private static PaimonRetainedObjects captureOrdered(PaimonAcceptedRequest accepted,

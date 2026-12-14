@@ -19,6 +19,7 @@ import java.nio.file.Path;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Objects;
 import java.util.function.Consumer;
 
@@ -162,6 +163,17 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
      * against the same publication owner and only use a complete result.
      */
     ConnectorReadSelection inspect(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
+            Map<String, String> resolvedCatalog, SourceCatalogDeclaration declaration,
+            Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint,
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception;
+
+    /**
+     * Dataset inspection over an exact retained inventory: the point lookup belongs to the same
+     * durable publication and owner as the ordinal stream. It cannot resolve a latest version.
+     */
+    ConnectorReadSelection inspectPaged(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members,
+            java.util.function.Function<String, Optional<CatalogObjectMembership.Receipt>> member,
             Map<String, String> resolvedCatalog, SourceCatalogDeclaration declaration,
             Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint,
             Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception;

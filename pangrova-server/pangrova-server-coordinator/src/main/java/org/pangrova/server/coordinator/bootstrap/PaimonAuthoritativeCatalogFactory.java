@@ -681,7 +681,9 @@ public final class PaimonAuthoritativeCatalogFactory {
             var input = retainedInput(reference, owner, checkpoint);
             var publication = input.accepted().accepted();
             var callbacks = new PaimonHostCallbacks();
-            var selection = format.inspect(input.accepted(), callbacks.iterator(input.members()),
+            var lookup = new PaimonRetainedMemberWindow(key -> retained.memberWindow(publication, owner, key));
+            var selection = format.inspectPaged(input.accepted(), callbacks.iterator(input.members()),
+                    callbacks.function(lookup::find),
                     input.resolvedCatalog(), input.declaration(),
                     callbacks.consumer(proof -> retained.validate(proof, owner)), callbacks.checkpoint(checkpoint),
                     callbacks.consumer(candidates -> {

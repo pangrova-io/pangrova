@@ -118,6 +118,15 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
         });
     }
 
+    /** An exact point read in the original immutable publication, not a storage LIST or HEAD. */
+    public List<CatalogObjectMembership.Receipt> memberWindow(PaimonRetainedPublication expected,
+            SnapshotPinOwner owner, String uri) {
+        return transaction(c -> {
+            requireReadable(c, expected, owner);
+            return JdbcPaimonAcceptedRequests.memberWindow(c, expected, uri, PaimonRetainedFileRead.MAX_BATCH);
+        });
+    }
+
     /** Confirm one SDK-selected immutable receipt through the same bounded cohort transaction. */
     public PaimonRetainedFileRead requireFile(PaimonRetainedPublication expected, SnapshotPinOwner owner,
             PaimonRetainedFileRead.Candidate candidate) {

@@ -94,6 +94,16 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
                 () -> PaimonCatalogAppendSession.openOrderedAccepted(accepted, members, location, stores, checkpoint));
     }
 
+    static PaimonRetainedFileScan openPaged(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members,
+            java.util.function.Function<String, java.util.Optional<CatalogObjectMembership.Receipt>> member,
+            ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores,
+            Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint) throws IOException {
+        return open(accepted, location, requireOwner, checkpoint,
+                () -> PaimonCatalogAppendSession.openPointAccepted(accepted, members, location, stores, checkpoint,
+                        () -> requireOwner.accept(accepted.accepted()), member));
+    }
+
     @FunctionalInterface
     private interface AcceptedInputOpen {
         PaimonCatalogAppendSession.AcceptedInput open() throws IOException;

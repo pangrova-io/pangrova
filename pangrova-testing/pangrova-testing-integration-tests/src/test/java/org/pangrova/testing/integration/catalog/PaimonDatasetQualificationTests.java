@@ -499,7 +499,8 @@ final class PaimonDatasetQualificationTests {
         });
         try {
             assertThatThrownBy(() -> service.prepareQualificationRead(request, caller))
-                    .hasStackTraceContaining("Dataset candidate metadata query closed during planning");
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("Dataset retained metadata query closed during planning");
             assertThat(authority.beforeInspection.get()).isNull();
             assertThat(authority.inspected.get()).isEqualTo(inspected);
             assertThat(store.snapshotQualifications().findQualification(caller.tenantId(), queryId)).isEmpty();

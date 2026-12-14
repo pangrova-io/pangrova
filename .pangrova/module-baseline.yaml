@@ -4413,6 +4413,7 @@ artifacts:
       main:
         - pangrova-common
         - pangrova-config
+        - pangrova-protocol
       test: []
     exportedPackages:
       - org.pangrova.server.bootstrap
