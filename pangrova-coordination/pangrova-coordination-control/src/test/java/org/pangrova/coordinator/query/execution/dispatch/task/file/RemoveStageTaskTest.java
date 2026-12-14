@@ -140,6 +140,47 @@ class RemoveStageTaskTest {
     }
 
     @Test
+    void anAbsentExactKeyDoesNotAuthorizeItsDescendants() {
+        var statement = (RemoveStageStatement) new AntlrSqlParser().parse("REMOVE @media.raw.stage_landing/images/a.jpg");
+        var task = new RemoveStageTask(service(), (grant, token) -> {
+            assertThat(grant.operation()).isEqualTo("head");
+            return new FileListing(List.of(), null);
+        }, (grant, condition) -> deleted.add(grant.path()));
+        assertThat(task.execute(statement, context()).rows()).isEmpty();
+        assertThat(deleted).isEmpty();
+    }
+
+    @Test
+    void changingTheStageBetweenSelectionAndDeleteDoesNotRetargetTheDelete() {
+        var statement = (RemoveStageStatement) new AntlrSqlParser().parse("REMOVE @media.raw.stage_landing/a.jpg");
+        var task = new RemoveStageTask(service(), (grant, token) -> {
+            spaces.put("media.raw.stage_landing", new FileSpace(UUID.randomUUID(), FileSpaceType.STAGE,
+                    "media", "raw", "stage_landing", true, "media", "s3://acme/replacement", "",
+                    false, "", "alice", Instant.EPOCH, Instant.EPOCH));
+            return new FileListing(List.of(stat("a.jpg", 7, "v1")), null);
+        }, (grant, condition) -> deleted.add(grant.path()));
+        assertThatThrownBy(() -> task.execute(statement, context())).hasMessageContaining("changed during removal");
+        assertThat(deleted).isEmpty();
+    }
+
+    @Test
+    void cyclicOrOverlappingPagesStopBeforeAnyRemoval() {
+        var statement = (RemoveStageStatement) new AntlrSqlParser().parse("REMOVE @media.raw.stage_landing");
+        for (boolean cycle : List.of(false, true)) {
+            var calls = new ArrayList<String>();
+            var task = new RemoveStageTask(service(), (grant, token) -> {
+                calls.add(token);
+                if (token == null) return new FileListing(List.of(stat("a.jpg", 2, "v1")), "a");
+                if (!cycle) return new FileListing(List.of(stat("a.jpg", 3, "v2")), null);
+                return new FileListing(List.of(), token.equals("a") ? "b" : "a");
+            }, (grant, condition) -> deleted.add(grant.path()));
+            assertThatThrownBy(() -> task.execute(statement, context())).hasMessageContaining("repeated");
+            assertThat(calls).hasSize(cycle ? 3 : 2);
+            assertThat(deleted).isEmpty();
+        }
+    }
+
+    @Test
     void listingFailureLeavesEveryObjectUntouched() {
         RemoveStageStatement statement =
                 (RemoveStageStatement) new AntlrSqlParser().parse("REMOVE @media.raw.stage_landing");
@@ -189,8 +230,9 @@ class RemoveStageTaskTest {
                                 .isEqualTo(PangrovaErrorCode.FILE_STORAGE_NOT_CONFIGURED));
     }
 
+    private final Map<String, FileSpace> spaces = new HashMap<>();
+
     private FileSpaceAccessService service() {
-        Map<String, FileSpace> spaces = new HashMap<>();
         FileSpace stage = new FileSpace(UUID.randomUUID(), FileSpaceType.STAGE, "media", "raw", "stage_landing",
                 true, "media", "s3://acme/stage/landing", "", false, "", "alice",
                 Instant.EPOCH, Instant.EPOCH);

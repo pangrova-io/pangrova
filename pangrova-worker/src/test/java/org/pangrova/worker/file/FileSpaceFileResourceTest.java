@@ -58,6 +58,16 @@ class FileSpaceFileResourceTest {
     }
 
     @Test
+    void exactLookupNeverListsDescendantsOrAcceptsAListingGrant() throws IOException {
+        resource.put(descriptor("images/a.bin", "write"), 1, "text/plain", stream("a"));
+        assertThat(resource.lookup(descriptor("images", "head")).files()).isEmpty();
+        assertThat(resource.lookup(descriptor("images/a.bin", "head")).files())
+                .extracting(FileStat::path).containsExactly("images/a.bin");
+        assertThatThrownBy(() -> resource.lookup(descriptor("images/a.bin", "list")))
+                .isInstanceOf(PangrovaException.class);
+    }
+
+    @Test
     void descriptorDrivesPutHeadRangeAndList() throws IOException {
         FileAccessDescriptor descriptor = descriptor("images/a.bin", "write");
         FileStat written = resource.put(descriptor, 10, "text/plain", stream("0123456789"));

@@ -130,6 +130,38 @@ public final class FileSpaceFileResource implements AutoCloseable {
         return head(verified(descriptor, signature));
     }
 
+    /** Read one exact Stage key. Only a provider-confirmed absence yields an empty selection. */
+    @POST
+    @Path("/lookup")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(MediaType.APPLICATION_JSON)
+    public FileListing lookup(ListRequest request) {
+        FileAccessDescriptor descriptor = verified(request.descriptor(), request.signature());
+        if (request.pageToken() != null || request.pageSize() != 1 || descriptor.path().isBlank()) {
+            throw new PangrovaException(PangrovaErrorCode.FILE_PATH_INVALID,
+                    "Exact Stage selection requires one key without a cursor");
+        }
+        return lookup(descriptor);
+    }
+
+    FileListing lookup(FileAccessDescriptor descriptor) {
+        return operations.call(() -> {
+            FileAccessDescriptor checked = require(descriptor, "head");
+            var store = accessor(checked);
+            var target = location(checked);
+            List<FileStat> matches;
+            try {
+                matches = List.of(store.head(target, checked.path()));
+            } catch (PangrovaException failure) {
+                if (failure.getErrorCode() != PangrovaErrorCode.FILE_OBJECT_NOT_FOUND) throw failure;
+                matches = List.of();
+            }
+            require(checked, "head");
+            completed(checked, AuditEventType.FILE_METADATA_READ, 0);
+            return new FileListing(matches, null);
+        });
+    }
+
     /** Returns one page of a recursive listing for a signed descriptor. */
     @POST
     @Path("/list")

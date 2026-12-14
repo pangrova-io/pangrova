@@ -89,9 +89,19 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
                 "Worker Stage metadata receipt unavailable");
     }
 
-    /** Lists one page under the grant's path prefix. */
+    /** An exact Stage selection is a signed HEAD and cannot enumerate a directory. */
     @Override
     public FileListing list(FileAccessGrant grant, String pageToken) {
+        if ("head".equals(grant.operation())) {
+            if (pageToken != null || grant.path().isBlank()) {
+                throw new IllegalArgumentException("Expected one exact Stage key without a cursor");
+            }
+            FileListing result = page(grant, null, 1, "/lookup");
+            if (result.hasMore() || result.files().stream().anyMatch(file -> !file.path().equals(grant.path()))) {
+                throw invalidListing();
+            }
+            return result;
+        }
         return list(grant, pageToken, DEFAULT_LIST_PAGE_SIZE);
     }
 
@@ -102,8 +112,12 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
         if (!"list".equals(grant.operation()) || pageSize <= 0 || pageSize > DEFAULT_LIST_PAGE_SIZE) {
             throw new IllegalArgumentException("Expected a listing grant and a bounded page size");
         }
+        return page(grant, pageToken, pageSize, "/list");
+    }
+
+    private FileListing page(FileAccessGrant grant, String pageToken, int pageSize, String endpoint) {
         FileListing.requireToken(pageToken);
-        URI uri = URI.create(trimTrailingSlash(grant.workerUrl()) + "/v1/file-space/list");
+        URI uri = URI.create(trimTrailingSlash(grant.workerUrl()) + "/v1/file-space" + endpoint);
         HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")

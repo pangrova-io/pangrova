@@ -764,13 +764,13 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override
     public ListStageStatement visitListStage(PangrovaSqlParser.ListStageContext ctx) {
         return new ListStageStatement(parent.visitQualifiedName(ctx.stage),
-                stagePath(ctx.path), pattern(ctx.pattern));
+                stagePath(ctx.path), ctx.path == null || ctx.SLASH().size() == 2, pattern(ctx.pattern));
     }
 
     @Override
     public RemoveStageStatement visitRemoveStage(PangrovaSqlParser.RemoveStageContext ctx) {
         return new RemoveStageStatement(parent.visitQualifiedName(ctx.stage),
-                stagePath(ctx.path), pattern(ctx.pattern));
+                stagePath(ctx.path), ctx.path == null || ctx.SLASH().size() == 2, pattern(ctx.pattern));
     }
 
     private static Optional<String> stagePath(PangrovaSqlParser.StagePathContext ctx) {
@@ -778,10 +778,21 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
             return Optional.empty();
         }
         return Optional.of(ctx.stagePathSegment().stream()
-                .map(segment -> segment.STRING_LITERAL() != null
-                        ? AstDdlDmlBuilder.stripQuotes(segment.STRING_LITERAL().getText())
-                        : segment.getText())
+                .map(AstExtendedDdlBuilder::stageSegment)
                 .collect(java.util.stream.Collectors.joining("/")));
+    }
+
+    private static String stageSegment(PangrovaSqlParser.StagePathSegmentContext segment) {
+        String value = segment.STRING_LITERAL() == null ? segment.getText()
+                : AstDdlDmlBuilder.stripQuotes(segment.STRING_LITERAL().getText());
+        if (value.isBlank() || !value.equals(value.trim()) || value.contains("/")
+                || value.equals(".") || value.equals("..")) {
+            throw new ParseException(
+                    org.pangrova.common.enums.PangrovaErrorCode.PARSER_SYNTAX_ERROR,
+                    "Expected one nonempty Stage path segment",
+                    segment.getStart().getLine(), segment.getStart().getCharPositionInLine());
+        }
+        return value;
     }
 
     private static Optional<String> pattern(org.antlr.v4.runtime.Token token) {

@@ -108,6 +108,25 @@ class StageDirectoryRefreshServiceTest {
     }
 
     @Test
+    void cyclicAndOverlappingPagesNeverReplaceThePublishedGeneration() {
+        var original = index.reference(stage);
+        for (boolean cycle : List.of(true, false)) {
+            var calls = new AtomicInteger();
+            var service = service((grant, token) -> {
+                int call = calls.incrementAndGet();
+                if (call > 3) throw new AssertionError("Repeated cursor was used");
+                if (call == 1) return new FileListing(List.of(file("new.txt")), "a");
+                if (!cycle) return new FileListing(List.of(file("new.txt")), null);
+                return new FileListing(List.of(), call == 2 ? "b" : "a");
+            });
+            assertThatThrownBy(() -> service.refresh(USER, stage, "")).hasMessageContaining("repeated");
+            assertThat(calls.get()).isEqualTo(cycle ? 3 : 2);
+            assertThat(index.page(stage, null, 10)).containsExactly(file("old.txt"));
+            assertThat(index.reference(stage)).isEqualTo(original);
+        }
+    }
+
+    @Test
     void revocationBetweenPagesPreventsFurtherReadsAndPublication() {
         var original = index.reference(stage);
         var calls = new AtomicInteger();

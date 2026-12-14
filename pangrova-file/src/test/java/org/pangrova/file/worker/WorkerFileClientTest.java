@@ -43,7 +43,7 @@ class WorkerFileClientTest {
     @BeforeEach
     void setUp() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/v1/file-space/list", exchange -> {
+        com.sun.net.httpserver.HttpHandler list = exchange -> {
             receivedAuth = exchange.getRequestHeaders().getFirst("X-Internal-Auth");
             received = mapper.readValue(exchange.getRequestBody().readAllBytes(), Map.class);
             int status = fail ? 503 : 200;
@@ -52,7 +52,9 @@ class WorkerFileClientTest {
             exchange.sendResponseHeaders(status, body.length);
             exchange.getResponseBody().write(body);
             exchange.close();
-        });
+        };
+        server.createContext("/v1/file-space/list", list);
+        server.createContext("/v1/file-space/lookup", list);
         server.createContext("/v1/file-space/object", exchange -> {
             receivedQuery = exchange.getRequestURI().getRawQuery();
             receivedMethod = exchange.getRequestMethod();
@@ -79,6 +81,22 @@ class WorkerFileClientTest {
     @AfterEach
     void tearDown() {
         server.stop(0);
+    }
+
+    @Test
+    void exactSelectionRejectsChildrenCursorsAndUnprovenAbsence() {
+        var grant = new FileAccessGrant(grant().workerUrl(), "descriptor", "signature", "head", "images/a.jpg", 0);
+        var client = client();
+        assertThat(client.list(grant, null).files()).singleElement().satisfies(file ->
+                assertThat(file.providerVersion()).isEqualTo("v1"));
+        assertThat(received.get("pageSize")).isEqualTo(1);
+        assertThatThrownBy(() -> client.list(grant, "next")).isInstanceOf(IllegalArgumentException.class);
+        listReply = listingJson().replace("a.jpg", "a.jpg/child");
+        assertThatThrownBy(() -> client.list(grant, null)).isInstanceOf(PangrovaException.class);
+        listReply = "{\"files\":[],\"nextPageToken\":\"continue\"}";
+        assertThatThrownBy(() -> client.list(grant, null)).isInstanceOf(PangrovaException.class);
+        fail = true;
+        assertThatThrownBy(() -> client.list(grant, null)).isInstanceOf(PangrovaException.class);
     }
 
     @Test

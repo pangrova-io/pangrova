@@ -122,11 +122,10 @@ public final class JdbcFileDirectoryIndex implements FileDirectoryIndex {
                     || page.nextPageToken().equals(expectedPageToken))) {
                 throw invalid("Directory refresh continuation did not advance");
             }
+            // A repeated key invalidates the scan. The pending primary key checks every
+            // page without retaining the entire directory in the Coordinator heap.
             try (var insert = connection.prepareStatement("INSERT INTO file_directory_pending ("
-                    + COLUMNS + ") VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (file_space_id, relative_path) "
-                    + "DO UPDATE SET size_bytes=excluded.size_bytes,last_modified=excluded.last_modified,"
-                    + "etag=excluded.etag,content_type=excluded.content_type,"
-                    + "provider_version=excluded.provider_version,md5=excluded.md5")) {
+                    + COLUMNS + ") VALUES (?,?,?,?,?,?,?,?)")) {
                 for (FileStat file : page.files()) {
                     DirectoryRefresh.validatePath(file.path());
                     if (!within(file.path(), progress.subpath())) {
@@ -136,6 +135,11 @@ public final class JdbcFileDirectoryIndex implements FileDirectoryIndex {
                     insert.addBatch();
                 }
                 insert.executeBatch();
+            } catch (SQLException failure) {
+                if ("23505".equals(failure.getSQLState())) {
+                    throw invalid("Directory refresh repeated a relative path");
+                }
+                throw failure;
             }
             try (var update = connection.prepareStatement("UPDATE file_directory_refresh SET "
                     + "next_page_token=?, page_number=page_number+1, scan_complete=? WHERE file_space_id=?")) {

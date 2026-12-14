@@ -1174,6 +1174,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return receipt.substring("Python ranked query=".length(), receipt.indexOf(" width="));
     }
 
+    void verifyInstalledStageSelection(Path python, String stage) throws Exception {
+        verifyInstalledClient(python, "stage_selection.py", "Python Stage exact=.+ directory=.+", stage);
+    }
+
     void verifyInstalledSqlBinding(Path python, String sql) throws Exception {
         verifyInstalledClient(python, "parameterized_sql.py", "Python bound query=.+ value=45", sql);
     }

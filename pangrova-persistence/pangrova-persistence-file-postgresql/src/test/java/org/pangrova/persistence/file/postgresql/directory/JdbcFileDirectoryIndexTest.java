@@ -38,6 +38,20 @@ class JdbcFileDirectoryIndexTest {
     }
 
     @Test
+    void overlappingPagesCannotCompleteOrPartiallyAppendTheTerminalPage() {
+        publish("old.txt");
+        var token = index.begin(stage, "");
+        index.append(token, null, new FileListing(List.of(file("first.txt")), "next"));
+        var overlap = new FileListing(List.of(file("uncommitted.txt"), file("first.txt")), null);
+        assertThatThrownBy(() -> index.append(token, "next", overlap)).hasMessageContaining("repeated");
+        assertThatThrownBy(() -> index.publish(token)).hasMessageContaining("incomplete");
+        assertPaths("old.txt");
+        index.append(token, "next", new FileListing(List.of(file("last.txt")), null));
+        assertThat(index.publish(token)).isEqualTo(2);
+        assertPaths("first.txt", "last.txt");
+    }
+
+    @Test
     void incompleteAndAbandonedScansDoNotReplacePublishedFacts() {
         publish("old.txt");
         var generation = index.reference(stage);

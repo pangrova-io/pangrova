@@ -131,6 +131,7 @@ class IndependentStageStoragePilotE2ETest extends ContainerTestBase {
                                         id, version.version(), terminal.manifestSha256(), digest);
                     }
                     requireConditionalStageRemoval(storage, connection);
+                    requireExactSelectionBesideDirectory(storage, connection, processes);
                     try (var statement = jdbc.createStatement();
                             var rows = statement.executeQuery("SELECT COUNT(*) FROM lance_pilot.default.imported")) {
                         assertThat(rows.next()).isTrue();
@@ -148,6 +149,80 @@ class IndependentStageStoragePilotE2ETest extends ContainerTestBase {
                 throw failure;
             }
         }
+    }
+
+    private static void requireExactSelectionBesideDirectory(IndependentStageStorage storage,
+            java.sql.Connection connection, IndependentLocalProcesses processes) throws Exception {
+        var client = storage.objects();
+        String bucket = storage.sourceBucket();
+        String key = "input/mixed/item.bin";
+        String child = key + "/child.bin";
+        String stage = "@spec_catalog.default.landing/mixed/item.bin";
+        var object = client.putObject(request -> request.bucket(bucket).key(key),
+                software.amazon.awssdk.core.sync.RequestBody.fromString("exact"));
+        var nested = client.putObject(request -> request.bucket(bucket).key(child),
+                software.amazon.awssdk.core.sync.RequestBody.fromString("retained-child"));
+        // MinIO hides descendants from LIST while an object occupies their prefix.
+        // Direct GET proves the child exists before the exact removal.
+        assertThat(client.getObjectAsBytes(request -> request.bucket(bucket).key(child)).asUtf8String())
+                .isEqualTo("retained-child");
+        assertThat(object.versionId()).isNotBlank();
+        assertThat(nested.versionId()).isNotBlank();
+        requireStageClients(processes, stage);
+        try (var statement = connection.createStatement()) {
+            try (var rows = statement.executeQuery("LIST " + stage)) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo(stage);
+                assertThat(rows.getLong(2)).isEqualTo(5);
+                assertThat(rows.next()).isFalse();
+            }
+            try (var rows = statement.executeQuery("REMOVE " + stage)) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo(stage);
+                assertThat(rows.getString(2)).isEqualTo("removed");
+                assertThat(rows.next()).isFalse();
+            }
+            try (var rows = statement.executeQuery("LIST " + stage + "/")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo(stage + "/child.bin");
+                assertThat(rows.next()).isFalse();
+            }
+            try (var rows = statement.executeQuery("REMOVE " + stage)) {
+                assertThat(rows.next()).isFalse();
+            }
+        }
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python != null) processes.verifyInstalledStageSelection(java.nio.file.Path.of(python), stage + "/child.bin");
+        var remaining = client.listObjectVersions(request -> request.bucket(bucket).prefix(key));
+        assertThat(remaining.deleteMarkers()).isEmpty();
+        assertThat(remaining.versions()).singleElement().satisfies(version -> {
+            assertThat(version.key()).isEqualTo(child);
+            assertThat(version.versionId()).isEqualTo(nested.versionId());
+        });
+        assertThat(client.getObjectAsBytes(request -> request.bucket(bucket).key(child)).asUtf8String())
+                .isEqualTo("retained-child");
+        org.slf4j.LoggerFactory.getLogger(IndependentStageStoragePilotE2ETest.class)
+                .info("Stage exact REMOVE removed={} child={}", object.versionId(), nested.versionId());
+    }
+
+    private static void requireStageClients(IndependentLocalProcesses processes, String stage) throws Exception {
+        long deadline = System.currentTimeMillis() + java.time.Duration.ofMinutes(1).toMillis();
+        try (var http = processes.coordinatorClientBuilder().build()) {
+            var query = http.beginQuery("LIST " + stage, java.util.List.of(), Map.of());
+            try (var cursor = http.openResult(ProcessQueryResults.awaitResult(query, deadline), deadline)) {
+                assertThat(cursor.next()).isTrue();
+                assertThat(cursor.value(0)).isEqualTo(stage);
+                assertThat(cursor.value(1)).isEqualTo(5L);
+                assertThat(cursor.next()).isFalse();
+            }
+            var cli = processes.query("LIST " + stage, ResultProtocol.GRPC_TLS);
+            assertThat(IndependentLocalProcesses.outputRows(cli.output())).singleElement().satisfies(row ->
+                    assertThat(row).startsWith(stage, "5"));
+            org.slf4j.LoggerFactory.getLogger(IndependentStageStoragePilotE2ETest.class)
+                    .info("Stage LIST HTTP={} CLI={}", query.submission().queryId(), cli.queryId());
+        }
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python != null) processes.verifyInstalledStageSelection(java.nio.file.Path.of(python), stage);
     }
 
     private static void requireConditionalStageRemoval(IndependentStageStorage storage, java.sql.Connection connection)
