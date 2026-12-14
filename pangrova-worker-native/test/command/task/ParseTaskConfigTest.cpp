@@ -1182,6 +1182,69 @@ TEST(ParseTaskConfigTest, ParsesPinnedPaimonSnapshotObjectAndRejectsKindDrift) {
   EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
 }
 
+TEST(ParseTaskConfigTest, CatalogPaimonSnapshotRequiresOriginalAdmissionAndNoPathFallback) {
+  auto request = validRequest();
+  auto* data = addFileSplit(request, proto::FILE_FORMAT_METADATA_JSON);
+  data->set_connector_id("paimon");
+  data->set_source_id("lakehouse.db.orders$snapshots");
+  const std::string revision = "adadadad-adad-4dad-8dad-adadadadadad";
+  const std::string fingerprint(64, 'a');
+  const std::string json = R"({"id":7,"schemaId":2,"commitUser":")" + fingerprint + R"("})";
+  const auto digest = sha256(json);
+  const auto locator = "paimon-receipt:" + toHex(digest);
+  data->set_data_object_id(locator);
+  data->set_opaque_location(locator);
+  data->set_source_snapshot("paimon-publication-v1:" + revision + ":" + fingerprint);
+  data->set_start_offset(0);
+  data->set_length(json.size());
+  auto* catalog = data->mutable_catalog();
+  catalog->set_catalog_name("lakehouse");
+  catalog->set_connector_provider("paimon");
+  catalog->set_catalog_incarnation_id("catalog-incarnation-1");
+  catalog->set_catalog_revision(7);
+  catalog->mutable_configuration_fingerprint()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  catalog->mutable_configuration_fingerprint()->set_digest(std::string(32, 'c'));
+  auto* binding = request.add_worker_local_storage_bindings();
+  *binding->mutable_catalog() = *catalog;
+  binding->set_tenant_id(request.security().tenant_id());
+  binding->set_warehouse_uri("s3://bucket/warehouse");
+  auto* settings = binding->mutable_s3();
+  settings->set_endpoint("http://127.0.0.1:9000");
+  settings->set_region("test-region");
+  settings->set_path_style_access(true);
+  settings->set_access_key("fixture");
+  settings->set_secret_key("fixture-secret");
+  auto* system = data->mutable_file_detail()->mutable_system_table();
+  system->set_kind(proto::SystemTableSplitDetail::PAIMON_ACCEPTED_SNAPSHOT);
+  system->set_snapshot_id(7);
+  system->set_schema_id(2);
+  system->set_object_sha256(digest);
+  auto* accepted = system->mutable_paimon_accepted_snapshot();
+  accepted->set_table_root("s3://bucket/warehouse/orders");
+  accepted->set_tenant_id(request.security().tenant_id());
+  accepted->set_publication_revision(revision);
+  accepted->set_publication_fingerprint(fingerprint);
+  accepted->set_snapshot_json(json);
+
+  EXPECT_THROW(taskConfigFromRequest(request), std::runtime_error);
+  const auto admission = std::string(32, 'd');
+  auto parsed = taskConfigFromRequest(request, admission);
+  ASSERT_EQ(parsed.splits.size(), 1U);
+  EXPECT_EQ(parsed.splits.front().system_table, split::SystemTableKind::PAIMON_ACCEPTED_SNAPSHOT);
+  EXPECT_EQ(parsed.splits.front().system_table_paimon_accepted_json, json);
+  EXPECT_EQ(parsed.splits.front().system_table_schema_id, 2);
+  EXPECT_FALSE(parsed.splits.front().file_system_config);
+
+  accepted->set_table_root("s3://other/warehouse/orders");
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  accepted->set_table_root("s3://bucket/warehouse/orders");
+  data->set_opaque_location("s3://bucket/warehouse/orders/snapshot/snapshot-7");
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::runtime_error);
+  data->set_opaque_location(locator);
+  system->set_kind(proto::SystemTableSplitDetail::PAIMON_SNAPSHOTS);
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::runtime_error);
+}
+
 TEST(ParseTaskConfigTest, ParsesPinnedPaimonTagAndRejectsIdentityDrift) {
   auto request = validRequest();
   auto* data_split = addFileSplit(request, proto::FILE_FORMAT_METADATA_JSON);

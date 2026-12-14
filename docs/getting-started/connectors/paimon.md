@@ -130,6 +130,13 @@ filesystem branch manager and local file URIs. The `$snapshots` schema follows P
 that omit either field return NULL for that column. See the
 [metadata query support matrix](../../sql-reference/versioning.md#metadata-queries).
 
+For authority-managed publications, a snapshot document is virtual: it comes
+from the catalog's original accepted SDK request, not a mutable
+`snapshot/snapshot-N` object. The internal Native receipt reader validates the
+selected snapshot and schema, publication fingerprint, and checksum under the
+original task's catalog scope. It never opens object storage for this document.
+This internal read unit is not a public retained-history enumeration.
+
 For filesystem catalogs, `SHOW PARTITIONS FROM table_name` and
 `SELECT * FROM table_name$partitions` return the twelve Paimon 2.1.1
 partition fields. `FOR VERSION AS OF` selects an earlier snapshot.

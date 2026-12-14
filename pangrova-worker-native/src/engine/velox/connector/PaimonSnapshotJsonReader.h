@@ -26,11 +26,25 @@ struct PaimonSnapshotReadUnit {
   bool schemaHistory = false;
 };
 
+// Bounded snapshot JSON from the accepted catalog receipt, not a filesystem fallback.
+// A caller must bind the bytes to its exact catalog owner before constructing this read unit.
+struct PaimonAcceptedSnapshotReadUnit {
+  uint64_t snapshotId;
+  uint64_t schemaId;
+  std::string fingerprint;
+  std::string sha256;
+  std::string json;
+};
+
 class PaimonSnapshotJsonReader final {
  public:
   PaimonSnapshotJsonReader(const PaimonSnapshotReadUnit& unit,
       facebook::velox::RowTypePtr outputType, facebook::velox::memory::MemoryPool* pool,
       const MetadataReadContext& reads = MetadataReadContext::unscoped());
+
+  PaimonSnapshotJsonReader(PaimonAcceptedSnapshotReadUnit unit,
+      facebook::velox::RowTypePtr outputType, facebook::velox::memory::MemoryPool* pool,
+      const MetadataReadContext& reads);
 
   facebook::velox::RowVectorPtr next(uint64_t maxRows);
 
@@ -48,6 +62,7 @@ class PaimonSnapshotJsonReader final {
   std::string tag_name_;
   std::optional<uint64_t> expected_schema_id_;
   bool schema_history_;
+  std::optional<PaimonAcceptedSnapshotReadUnit> accepted_;
   std::vector<std::pair<std::string, std::string>> options_;
   size_t option_cursor_ = 0;
   bool options_loaded_ = false;

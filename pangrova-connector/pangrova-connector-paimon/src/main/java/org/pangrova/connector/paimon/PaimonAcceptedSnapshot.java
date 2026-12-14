@@ -3,6 +3,8 @@ package org.pangrova.connector.paimon;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Arrays;
+import java.util.Map;
+import com.google.protobuf.ByteString;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.rest.requests.CommitTableRequest;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.SerializationFeature;
@@ -10,10 +12,51 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.FileSplitDetail;
+import org.pangrova.protocol.v2.PaimonAcceptedSnapshotMetadata;
+import org.pangrova.protocol.v2.SystemTableSplitDetail;
 
 /** Decodes accepted snapshot metadata by catalog receipt, never by a filesystem path or a mutable head. */
 final class PaimonAcceptedSnapshot {
     private PaimonAcceptedSnapshot() {}
+
+    /** One exact receipt for a private Native task. This does not enumerate a public history relation. */
+    static DataSplit metadataSplit(PaimonAcceptedRequest accepted, SourceCatalogDeclaration declaration) {
+        var publication = accepted.accepted();
+        var root = publication.root();
+        var binding = PaimonRetainedNativeSplit.catalog(root, declaration);
+        var snapshot = require(accepted);
+        byte[] payload;
+        try {
+            payload = JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.writer()
+                    .with(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS).writeValueAsBytes(snapshot);
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Cannot encode accepted Paimon snapshot metadata", failure);
+        }
+        if (payload.length == 0 || payload.length > PaimonCatalogProposal.MAX_WIRE_BYTES) {
+            throw new IllegalArgumentException("Accepted Paimon snapshot metadata exceeds its wire bound");
+        }
+        var locator = "paimon-receipt:" + Sha256Digests.sha256Hex(payload);
+        var source = new QualifiedTableName(root.deployment().catalog(), root.schema(), root.table() + "$snapshots");
+        var metadata = PaimonAcceptedSnapshotMetadata.newBuilder().setTableRoot(root.scope().tableRoot())
+                .setTenantId(root.tenant()).setPublicationRevision(publication.revision().toString())
+                .setPublicationFingerprint(publication.fingerprint()).setSnapshotJson(ByteString.copyFrom(payload));
+        var detail = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_METADATA_JSON)
+                .setSystemTable(SystemTableSplitDetail.newBuilder()
+                        .setKind(SystemTableSplitDetail.Kind.PAIMON_ACCEPTED_SNAPSHOT)
+                        .setSnapshotId(publication.snapshot()).setSchemaId(root.schemaId())
+                        .setObjectSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(payload)))
+                        .setPaimonAcceptedSnapshot(metadata)).build();
+        return DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput("paimon",
+                source.toString(), publication.reference().readIdentity(), locator, locator, 0, payload.length,
+                Map.of(), detail)).toBuilder().setCatalog(binding).build();
+    }
 
     static Snapshot require(PaimonAcceptedRequest accepted) {
         var proposal = accepted.original();

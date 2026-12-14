@@ -89,6 +89,7 @@ enum class SystemTableKind : uint8_t {
   ICEBERG_ENTRIES,
   ICEBERG_REFS,
   PAIMON_FILES,
+  PAIMON_ACCEPTED_SNAPSHOT,
 };
 
 struct IcebergManifestPartitionField {
@@ -218,6 +219,8 @@ struct SplitConfig {
   std::string system_table_object_sha256;
   std::string system_table_tag_name;
   std::string system_table_paimon_files_context;
+  std::string system_table_paimon_accepted_fingerprint;
+  std::string system_table_paimon_accepted_json;
   std::optional<uint64_t> system_table_schema_id;
   std::string system_table_branch_name;
   int64_t system_table_directory_mtime_ms = 0;

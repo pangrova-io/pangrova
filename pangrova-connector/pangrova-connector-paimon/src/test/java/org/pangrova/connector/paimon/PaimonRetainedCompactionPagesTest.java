@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.Path;
@@ -131,6 +132,12 @@ class PaimonRetainedCompactionPagesTest {
         String serialized = org.apache.paimon.utils.JsonSerdeUtil.toJson(local.copy(options));
         var servingSeed = new PaimonInitialSchema(seed.fingerprint(), seed.objectUri(),
                 serialized, Sha256Digests.sha256Hex(serialized));
+        var warehouse = new HashMap<>(declaration.properties());
+        warehouse.put("warehouse", "s3://bucket/root");
+        var snapshotCatalog = new SourceCatalogDeclaration(declaration.deployment(), declaration.provider(),
+                warehouse, declaration.allowedTenants());
+        verifyNativeSnapshotDescriptor(first, snapshotCatalog);
+        verifyNativeSnapshotDescriptor(current, snapshotCatalog);
         var permits = new AtomicInteger();
         var wrongReceipt = new AtomicBoolean();
         var wrongKind = new AtomicBoolean();
@@ -189,6 +196,27 @@ class PaimonRetainedCompactionPagesTest {
         assertThatThrownBy(() -> reads.getTableStatistics(session, table))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("COMPACT");
         assertThat(permits.get()).isZero();
+    }
+
+    private static void verifyNativeSnapshotDescriptor(PaimonAcceptedRequest request,
+            SourceCatalogDeclaration declaration) {
+        var publication = request.accepted();
+        var split = PaimonAcceptedSnapshot.metadataSplit(request, declaration);
+        var detail = split.getFileDetail().getSystemTable();
+        var metadata = detail.getPaimonAcceptedSnapshot();
+        var json = metadata.getSnapshotJson().toByteArray();
+        assertThat(split.getSourceId()).isEqualTo("lake.db.events$snapshots");
+        assertThat(split.getSourceSnapshot()).isEqualTo(publication.reference().readIdentity());
+        assertThat(split.getOpaqueLocation()).isEqualTo("paimon-receipt:" + Sha256Digests.sha256Hex(json));
+        assertThat(split.getLength()).isEqualTo(json.length);
+        assertThat(detail.getObjectSha256().toByteArray()).isEqualTo(Sha256Digests.sha256().digest(json));
+        assertThat(detail.getSnapshotId()).isEqualTo(publication.snapshot());
+        assertThat(metadata.getPublicationRevision()).isEqualTo(publication.revision().toString());
+        assertThat(metadata.getPublicationFingerprint()).isEqualTo(publication.fingerprint());
+        var snapshot = org.apache.paimon.utils.JsonSerdeUtil.fromJson(
+                metadata.getSnapshotJson().toStringUtf8(), Snapshot.class);
+        assertThat(snapshot).isEqualTo(PaimonAcceptedSnapshot.require(request));
+        assertThat(PaimonAcceptedSnapshot.metadataSplit(request, declaration)).isEqualTo(split);
     }
 
     private static void verifyStatistics(ObjectLocation location, PaimonSharedObjectFileIOTest.Owner fixture,

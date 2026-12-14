@@ -331,6 +331,12 @@ void PangrovaVeloxDataSource::addSplit(
           output_type_, pool_);
     } else if (splitConfig.file_format != split::FileFormatType::METADATA_JSON) {
       throw std::runtime_error("System table split requires metadata JSON format");
+    } else if (*splitConfig.system_table == split::SystemTableKind::PAIMON_ACCEPTED_SNAPSHOT) {
+      PaimonAcceptedSnapshotReadUnit unit{splitConfig.system_table_snapshot_id,
+          splitConfig.system_table_schema_id.value(), splitConfig.system_table_paimon_accepted_fingerprint,
+          splitConfig.system_table_object_sha256, splitConfig.system_table_paimon_accepted_json};
+      paimon_snapshot_reader_ = std::make_unique<PaimonSnapshotJsonReader>(
+          std::move(unit), output_type_, pool_, reads);
     } else if (*splitConfig.system_table == split::SystemTableKind::PAIMON_SNAPSHOTS ||
         *splitConfig.system_table == split::SystemTableKind::PAIMON_TAGS ||
         *splitConfig.system_table == split::SystemTableKind::PAIMON_OPTIONS ||
