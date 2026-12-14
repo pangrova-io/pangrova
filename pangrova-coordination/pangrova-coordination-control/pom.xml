@@ -509,7 +509,12 @@
         <plugins>
             <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-jar-plugin</artifactId>
                 <executions>
-                    <execution><id>domain-test-fixtures</id><goals><goal>test-jar</goal></goals></execution>
+                    <execution><id>domain-test-fixtures</id><goals><goal>test-jar</goal></goals>
+                    <configuration><excludes>
+                        <exclude>META-INF/services/org.pangrova.connector.api.plugin.ConnectorFactory</exclude>
+                        <exclude>META-INF/services/org.pangrova.protocol.catalog.RecordedCompactionPlanningFactory</exclude>
+                    </excludes></configuration>
+                </execution>
                 </executions>
             </plugin>
             <plugin>
