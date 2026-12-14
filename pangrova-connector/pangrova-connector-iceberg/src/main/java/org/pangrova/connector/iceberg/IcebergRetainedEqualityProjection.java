@@ -116,7 +116,7 @@ final class IcebergRetainedEqualityProjection {
         }
         if (match == null) throw new IOException("Missing physical Iceberg equality field " + requested.id());
         var logical = ParquetSchemaUtil.convert(new MessageType("equality_key", match)).findField(requested.id());
-        if (logical == null || !requested.selected().type().equals(logical.type())) {
+        if (logical == null || !requested.selectedType().equals(logical.type())) {
             throw new IOException("Unexpected physical Iceberg equality type for field " + requested.id());
         }
         return match.getName();

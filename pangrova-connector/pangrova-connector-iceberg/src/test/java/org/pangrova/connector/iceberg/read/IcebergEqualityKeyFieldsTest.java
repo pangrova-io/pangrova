@@ -20,8 +20,8 @@ class IcebergEqualityKeyFieldsTest {
                 optional(7, "new", Types.LongType.get()));
         var fields = IcebergEqualityKeyFields.bind(List.of(11, 7), PLANNED, selected);
         assertThat(fields).extracting(IcebergEqualityKeyFields.EqualityFieldMapping::id).containsExactly(11, 7);
-        assertThat(fields.get(1).planned().name()).isEqualTo("old");
-        assertThat(fields.get(1).selected().name()).isEqualTo("new");
+        assertThat(fields.get(1).plannedName()).isEqualTo("old");
+        assertThat(fields.get(1).selectedName()).isEqualTo("new");
         assertThatThrownBy(() -> IcebergEqualityKeyFields.stableNames(fields))
                 .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("renamed field 7");
     }
@@ -46,6 +46,20 @@ class IcebergEqualityKeyFieldsTest {
         assertThatThrownBy(() -> IcebergEqualityKeyFields.bind(List.of(11), PLANNED, nested))
                 .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("top-level");
         assertThatThrownBy(() -> IcebergEqualityKeyFields.bind(List.of(11), PLANNED, promoted))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("scalar type");
+    }
+
+    @Test
+    void immutableDescriptorPreservesDecimalPrecisionAndTimestampZone() {
+        var decimal = Types.DecimalType.of(19, 7);
+        var timestamp = Types.TimestampType.withZone();
+        var input = new Schema(optional(1, "decimal", decimal), optional(2, "timestamp", timestamp));
+        var mappings = IcebergEqualityKeyFields.bind(List.of(1, 2), input, input);
+        assertThat(mappings).extracting(IcebergEqualityKeyFields.EqualityFieldMapping::selectedType)
+                .containsExactly(decimal, timestamp);
+        var changed = new Schema(optional(1, "decimal", Types.DecimalType.of(19, 6)),
+                optional(2, "timestamp", Types.TimestampType.withoutZone()));
+        assertThatThrownBy(() -> IcebergEqualityKeyFields.bind(List.of(2), input, changed))
                 .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("scalar type");
     }
 

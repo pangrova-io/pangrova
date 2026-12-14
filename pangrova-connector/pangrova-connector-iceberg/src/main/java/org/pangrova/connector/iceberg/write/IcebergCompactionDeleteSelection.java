@@ -71,7 +71,7 @@ record IcebergCompactionDeleteSelection(PositionDeleteIndex positions, Predicate
             if (records > MAX_EQUALITY_RECORDS || fileBytes > MAX_EQUALITY_FILE_BYTES) throw unsupported();
             long width = 0;
             for (var field : IcebergEqualityKeyFields.bind(file.equalityFieldIds(), schema, schema)) {
-                width = Math.addExact(width, fixedWidth(field.selected().type()));
+                width = Math.addExact(width, fixedWidth(field.selectedType()));
             }
             keyBytes = Math.addExact(keyBytes, Math.multiplyExact(width, file.recordCount()));
             if (keyBytes > MAX_EQUALITY_KEY_BYTES) throw unsupported();

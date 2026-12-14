@@ -1,6 +1,8 @@
 package org.pangrova.connector.iceberg.read;
 
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.types.Type.PrimitiveType;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.types.Types.NestedField;
 import org.pangrova.common.api.annotation.Internal;
 
@@ -14,7 +16,11 @@ public final class IcebergEqualityKeyFields {
     private IcebergEqualityKeyFields() {}
 
     /** SDK-declared order matters for the composite key, including when a field was renamed. */
-    public record EqualityFieldMapping(int id, NestedField planned, NestedField selected) {}
+    public record EqualityFieldMapping(int id, String plannedName, String selectedName, String primitiveType) {
+        public PrimitiveType selectedType() {
+            return Types.fromPrimitiveString(primitiveType);
+        }
+    }
 
     /** Resolve every SDK-declared key ID without partial binding or name-based fallback. */
     public static List<EqualityFieldMapping> bind(List<Integer> ids, Schema plannedSchema, Schema selectedSchema) {
@@ -33,7 +39,12 @@ public final class IcebergEqualityKeyFields {
                 throw new UnsupportedOperationException(
                         "Iceberg equality delete requires the same qualified scalar type for field ID " + id);
             }
-            fields.add(new EqualityFieldMapping(id, planned, selected));
+            var type = selected.type().asPrimitiveType();
+            String canonicalType = type.toString();
+            if (!type.equals(Types.fromPrimitiveString(canonicalType))) {
+                throw new UnsupportedOperationException("Iceberg equality key type has no exact scalar identity");
+            }
+            fields.add(new EqualityFieldMapping(id, planned.name(), selected.name(), canonicalType));
         }
         return List.copyOf(fields);
     }
@@ -48,11 +59,11 @@ public final class IcebergEqualityKeyFields {
     public static List<String> stableNames(List<EqualityFieldMapping> fields) {
         var names = new ArrayList<String>();
         for (var field : fields) {
-            if (!field.planned().name().equals(field.selected().name())) {
+            if (!field.plannedName().equals(field.selectedName())) {
                 throw new UnsupportedOperationException(
                         "Iceberg equality delete requires an ID-aware wire for renamed field " + field.id());
             }
-            names.add(field.selected().name());
+            names.add(field.selectedName());
         }
         return List.copyOf(names);
     }
