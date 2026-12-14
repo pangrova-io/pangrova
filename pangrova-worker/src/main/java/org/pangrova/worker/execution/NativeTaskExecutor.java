@@ -134,6 +134,16 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private volatile org.pangrova.worker.catalog.WorkerCatalogRuntime catalogRuntime;
     private volatile org.pangrova.worker.copy.CopyStageLeases copyInputs;
     private volatile OrdinaryFileTransport ordinaryFileTransport;
+    private volatile java.util.function.Function<TaskRequest, GenerationMultipartControl> multipartControls;
+
+    /** Install only with the authenticated private Worker deployment. */
+    public synchronized void installMultipartControls(
+            java.util.function.Function<TaskRequest, GenerationMultipartControl> controls) {
+        if (multipartControls != null || !creationOwners.isEmpty() || closed) {
+            throw new IllegalStateException("Cannot replace the original multipart control transport");
+        }
+        multipartControls = java.util.Objects.requireNonNull(controls);
+    }
 
     /** Resolves the Native owner for COPY-specific operations outside normal task routing. */
     public static Optional<NativeTaskExecutor> ownerOf(TaskExecutor executor) {
@@ -198,14 +208,22 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     @Override
     public long createAdmittedTask(ValidatedTaskSubmission admission) {
-        return createWithTaskControl(admission, null);
-    }
-
-    /** Uses an existing task-local control provided by the Worker runtime composition. */
-    @org.pangrova.common.api.annotation.Internal
-    public long createAdmittedTaskWithMultipartControl(ValidatedTaskSubmission admission,
-            GenerationMultipartControl control) {
-        return createWithTaskControl(admission, new NativeMultipartCallbacks(control));
+        var request = admission.submission().taskRequest();
+        var outputs = request.getOperatorBindingsList().stream()
+                .filter(binding -> binding.hasOutputArtifact()).toList();
+        if (outputs.stream().noneMatch(binding -> binding.getOutputArtifact().hasVerifiedMultipart())) {
+            return createWithTaskControl(admission, null);
+        }
+        var controls = multipartControls;
+        if (outputs.size() != 1 || controls == null || request.getExecutionOptions().hasWrite()
+                || request.getResourceGrant().getObjectStoreReadBytes() <= 0
+                || request.getResourceGrant().getObjectStoreWriteBytes() <= 0) {
+            throw new NativeTaskCreationFailure(0, true,
+                    new IllegalStateException("Verified multipart requires one admitted output and private transport"));
+        }
+        org.pangrova.protocol.storage.ArtifactStorageAuthorityContract.requireVerifiedMultipart(
+                outputs.get(0).getOutputArtifact());
+        return createWithTaskControl(admission, new NativeMultipartCallbacks(controls.apply(request)));
     }
 
     private org.pangrova.protocol.v2.TaskRequest prepareLocalStorage(

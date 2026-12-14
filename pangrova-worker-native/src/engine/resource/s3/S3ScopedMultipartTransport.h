@@ -14,6 +14,6 @@ namespace pangrova::resource {
 // neither starts a new runtime nor admits any public capability.
 std::unique_ptr<ScopedMultipartTransport> openScopedS3MultipartTransport(
     const protocol::v2::ObjectStoreExecutionBinding& storage, std::string_view uri,
-    const NativeMultipartWritePolicy& policy, const std::string& workerCaBundle = {});
+    const NativeMultipartWritePolicy& policy);
 
 }  // namespace pangrova::resource

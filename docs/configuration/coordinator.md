@@ -304,6 +304,10 @@ rejects the submission before the bearer ticket is serialized or sent. The
 ordinary task HTTP route remains for tasks without a COPY ticket. URI-source
 `COPY INTO` SQL is still rejected until the source and commit chain is completed.
 
+Ordered training exports can use the [verified multipart receipt channel](security.md#verified-multipart-training-exports).
+Configure `coordinator.task.file-custody.peer-roster` with the original Worker registration and reserve
+read capacity for independent version checks as well as source scans.
+
 ## coordinator.speculation
 
 | Key | Type | Default | Description |

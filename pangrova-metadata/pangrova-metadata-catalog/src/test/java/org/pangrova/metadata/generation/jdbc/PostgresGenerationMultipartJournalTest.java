@@ -24,18 +24,8 @@ import org.pangrova.protocol.v2.ResourceUsage;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskState;
-import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
-import org.pangrova.generation.api.dependency.GenerationDependencySet;
-import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
-import org.pangrova.generation.api.enums.GenerationExecutionKind;
-import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.enums.GenerationPageKind;
-import org.pangrova.generation.api.graph.GenerationStageGraph;
-import org.pangrova.generation.api.graph.template.GenerationStageTemplate;
-import org.pangrova.generation.api.identity.GenerationJobKey;
-import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
@@ -44,42 +34,22 @@ import org.pangrova.generation.api.execution.GenerationMultipart.Completion;
 import org.pangrova.generation.api.execution.GenerationMultipart.Draft;
 import org.pangrova.generation.api.execution.GenerationMultipart.Part;
 import org.pangrova.generation.api.enums.MultipartPhase;
-import org.pangrova.protocol.v2.ArtifactDependency;
-import org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy;
-import org.pangrova.protocol.v2.ArtifactExecutionKind;
-import org.pangrova.protocol.v2.ArtifactFormatRef;
-import org.pangrova.protocol.v2.ArtifactStorageAuthority;
-import org.pangrova.protocol.v2.ArtifactWriteBinding;
-import org.pangrova.protocol.v2.CatalogExecutionBinding;
-import org.pangrova.protocol.v2.Checksum;
-import org.pangrova.protocol.v2.ExactObjectRevisionRef;
-import org.pangrova.protocol.v2.OperatorBinding;
-import org.pangrova.protocol.v2.OperatorBindingSet;
-import org.pangrova.protocol.v2.OperatorResourceRequirement;
-import org.pangrova.protocol.v2.TabularOutputCohort;
-import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
-
 import javax.sql.DataSource;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Set;
-
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.pangrova.metadata.testinfra.GenerationMultipartFixtures.KEY;
+import static org.pangrova.metadata.testinfra.GenerationMultipartFixtures.ROOT;
+import static org.pangrova.metadata.testinfra.GenerationMultipartFixtures.checksum;
+import static org.pangrova.metadata.testinfra.GenerationMultipartFixtures.job;
+import static org.pangrova.metadata.testinfra.GenerationMultipartFixtures.specification;
 
-/** Positive ordered receipt persistence; the metadata fixture is not a Native provider qualification. */
 class PostgresGenerationMultipartJournalTest {
     private static final long PART = org.pangrova.generation.api.execution.GenerationMultipart.PART_BYTES;
     private static final long SIZE = PART + 137;
-    private static final long BUDGET = 64L * 1024 * 1024;
-    private static final GenerationJobKey KEY = new GenerationJobKey("multipart-tenant", "multipart-job");
-    private static final String ROOT = "oss://test-bucket/native";
-    private static final String SOURCE = "lake.raw.source";
-    private static final String SNAPSHOT = "42";
-    private static final String GENERATION = "g1";
-    private static final String ARTIFACT = "training-dataset/" + "a".repeat(64);
 
     @Test
     void explicitRetryCannotReplayLostInitiation() throws Exception {
@@ -215,6 +185,17 @@ class PostgresGenerationMultipartJournalTest {
         payloadDigest.update("a".repeat(Math.toIntExact(PART)).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
         payloadDigest.update("b".repeat(137).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
         var draft = new Draft(0, HexFormat.of().formatHex(payloadDigest.digest()), SIZE);
+        // A matching Worker report by itself cannot substitute for a journal row.
+        var attempt = Sha256Digests.sha256Hex((lease.pageId() + ":" + lease.fencingToken())
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String unjournaled = ROOT + "/attempt-" + attempt + "/chunk-0/TABULAR_DATA-" + draft.sha256() + ".bin";
+        var assumed = new Completion("unretained-version", "unretained-etag");
+        var missing = new State(draft, unjournaled, MultipartPhase.COMPLETED, java.util.Optional.of("upload"),
+                draft.partCount(), java.util.Optional.of(assumed),
+                java.util.Optional.of(verification(unjournaled, assumed, draft, draft.sha256())));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> adopt(builds, job, lease, now, missing, 1))
+                .hasStackTraceContaining("Missing original multipart verification for output 0");
+        assertThat(builds.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow().completedPages()).isZero();
         var reserved = journal.reserve(lease, draft, now);
         assertThat(reserved.phase()).isEqualTo(MultipartPhase.RESERVED);
         assertThat(journal.reserve(lease, draft, now)).isEqualTo(reserved);
@@ -316,58 +297,5 @@ class PostgresGenerationMultipartJournalTest {
         assertThat(builds.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow().state())
                 .isEqualTo(GenerationJobState.READY_TO_PUBLISH);
         assertThat(builds.loadCompleteOutputs(KEY.tenantId(), KEY.jobId())).containsExactly(output);
-    }
-
-    private static io.substrait.proto.NamedStruct schema() {
-        return io.substrait.proto.NamedStruct.newBuilder().addNames("label")
-                .setStruct(io.substrait.proto.Type.Struct.newBuilder().addTypes(
-                        io.substrait.proto.Type.newBuilder().setI64(io.substrait.proto.Type.I64.newBuilder()))).build();
-    }
-
-    private static GenerationJob job(Instant now) {
-        String schemaDigest = Sha256Digests.sha256Hex(schema().toByteArray());
-        return new GenerationJob(KEY.tenantId(), KEY.jobId(), ARTIFACT, GenerationOutputTypeIds.TABULAR_EXPORT,
-                GENERATION, SOURCE, SNAPSHOT, GenerationExecutionKind.EXPORT,
-                GenerationDependencySet.sourceSnapshotWithOutputSchema(SOURCE, SNAPSHOT, schemaDigest),
-                GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, ROOT, "pangrova.tabular-export.arrow-stream",
-                1, 0, schemaDigest, "native-fixture", "", "multipart-fixture", 1, 0,
-                GenerationJobState.QUEUED, 0, now, now, now);
-    }
-
-    private static GenerationDispatchSpec specification(GenerationJob job) {
-        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setConnectorProvider("iceberg")
-                .setCatalogIncarnationId("catalog-instance").setCatalogRevision(1)
-                .setConfigurationFingerprint(checksum("b".repeat(64)));
-        var storage = ArtifactStorageAuthority.newBuilder().setCatalog(catalog).setRootUri(ROOT)
-                .setExactRevisionProvider(ExactObjectRevisionRef.Provider.PROVIDER_OSS)
-                .setExactRevisionScopeSha256(ByteString.copyFrom(HexFormat.of().parseHex("c".repeat(64))));
-        var target = ArtifactWriteBinding.newBuilder().setArtifactId(ARTIFACT).setArtifactType(job.artifactType())
-                .setGeneration(GENERATION).setSourceId(SOURCE).setSourceSnapshot(SNAPSHOT).setStagingUri(ROOT)
-                .setFormat(ArtifactFormatRef.newBuilder().setFormatId(job.formatId()).setMajorVersion(1)
-                        .setSchemaSha256(ByteString.copyFrom(HexFormat.of().parseHex(job.schemaSha256())))
-                        .setWriterBuildId(job.writerBuildId()))
-                .setExecutionKind(ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_EXPORT)
-                .setEmptyPartitionPolicy(ArtifactEmptyPartitionPolicy.ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS)
-                .setTabularOutputCohort(TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)
-                .setStorageAuthority(storage).setTabularOutputSchema(schema())
-                .setDependencySetChecksum(checksum(job.dependencySet().sha256()));
-        job.dependencySet().dependencies().forEach(dep -> target.addDependencies(
-                ArtifactDependency.newBuilder().setKind(dep.kind()).setId(dep.id()).setVersion(dep.version())));
-        var bindings = OperatorBindingSet.newBuilder().addBindings(OperatorBinding.newBuilder()
-                .setOutputArtifact(target).setResources(OperatorResourceRequirement.newBuilder()
-                        .setObjectStoreWriteBytes(BUDGET))).build().toByteArray();
-        var stage = GenerationStageGraph.StagePlan.of(0, 1, GenerationPageKind.RELATIONAL_PARTITION,
-                new byte[]{1}, GenerationStageTemplate.of(bindings, List.of(), List.of()),
-                List.of(), List.of(), true);
-        var graph = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION, GenerationGraphPurpose.RELATIONAL_EXPORT,
-                List.of(stage), List.of(), List.of());
-        var table = new QualifiedTableName("lake", "raw", "source");
-        return new GenerationDispatchSpec(KEY.jobId(), graph, KEY.tenantId(), "multipart-principal",
-                DeferredAuthorizationScope.raw(table, Set.of("label"), table), BUDGET, 1, BUDGET, 60_000);
-    }
-
-    private static Checksum checksum(String digest) {
-        return Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
-                .setDigest(ByteString.copyFrom(HexFormat.of().parseHex(digest))).build();
     }
 }

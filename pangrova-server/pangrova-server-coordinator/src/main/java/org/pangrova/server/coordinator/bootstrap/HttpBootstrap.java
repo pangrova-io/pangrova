@@ -123,7 +123,8 @@ final class HttpBootstrap {
                                         coordinatorBootstrap.metadataDataSource()), config.workerHealth(),
                                 coordinatorBootstrap.ordinaryFileExchange(),
                                 coordinatorBootstrap.originalPaimonReadExchange(),
-                                coordinatorBootstrap.originalIcebergReadExchange());
+                                coordinatorBootstrap.originalIcebergReadExchange(),
+                                java.util.Optional.of(coordinatorBootstrap.generationMultipart()));
                     }));
             httpServer.bind();
             return httpServer.getPort();

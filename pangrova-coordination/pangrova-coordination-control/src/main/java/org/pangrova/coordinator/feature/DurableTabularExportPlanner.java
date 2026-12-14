@@ -278,10 +278,15 @@ final class DurableTabularExportPlanner {
             }
             declaredProfile = TrainingDatasetStorageAuthority.requireDeclaredProfile(
                     storage, destination.descriptor(), profiles);
-            output = output.toBuilder().setStorageAuthority(storage)
+            var ordered = output.toBuilder().setStorageAuthority(storage)
                     .setTabularOutputCohort(TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)
-                    .setTabularOutputSchema(physicalSchema)
-                    .build();
+                    .setTabularOutputSchema(physicalSchema);
+            declaredProfile.flatMap(TrainingDatasetStorageAuthority.DeclaredProfile::multipartWrite)
+                    .ifPresent(policy -> ordered.setVerifiedMultipart(
+                            org.pangrova.protocol.v2.VerifiedMultipartWrite.newBuilder()
+                                    .setEncryption(policy.encryption()).setKmsKeyId(policy.kmsKeyId())
+                                    .setExpectedBucketOwner(policy.expectedBucketOwner().orElse(""))));
+            output = ordered.build();
         }
         var sinkBuilder = OperatorBinding.newBuilder()
                 .setPlanNodeId(plan.planNodeId())
@@ -291,7 +296,8 @@ final class DurableTabularExportPlanner {
             // This is a durable per-attempt transfer allowance, not a memory/spill allocation.
             // Native writes sequential bounded IPC streams and a single accepted page cohort.
             sinkBuilder.setResources(OperatorResourceRequirement.newBuilder()
-                    .setObjectStoreReadBytes(MEMORY_BYTES)
+                    .setObjectStoreReadBytes(output.hasVerifiedMultipart()
+                            ? Math.addExact(MEMORY_BYTES, SPILL_BYTES) : MEMORY_BYTES)
                     .setObjectStoreWriteBytes(TabularOutputCohortContract.MAX_PAGE_WRITE_BYTES));
         }
         OperatorBinding sink = sinkBuilder.build();

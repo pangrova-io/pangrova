@@ -38,6 +38,31 @@ class TabularOutputCohortContractTest {
     private static final String SHA = "a".repeat(64);
 
     @Test
+    void multipartRequiresFrozenPolicyExactProviderAndMoreThanOnePart() {
+        long part = org.pangrova.generation.api.execution.GenerationMultipart.PART_BYTES;
+        var original = target();
+        var scoped = original.toBuilder().setStorageAuthority(original.getStorageAuthority().toBuilder()
+                .setExactRevisionScopeSha256(ByteString.copyFrom(new byte[32]))).build();
+        var plain = TabularOutputCohortContract.fromBinding(scoped).orElseThrow();
+        assertThatThrownBy(() -> plain.requireMultipartDraft(part + 1, part + 1, 2 * part))
+                .hasMessageContaining("Multipart draft");
+        var policy = org.pangrova.protocol.v2.VerifiedMultipartWrite.newBuilder()
+                .setEncryption("AES256").setExpectedBucketOwner("123456789012").build();
+        var opted = scoped.toBuilder().setVerifiedMultipart(policy).build();
+        var cohort = TabularOutputCohortContract.fromBinding(opted).orElseThrow();
+        assertThat(cohort.requiresMultipart(part)).isFalse();
+        assertThat(cohort.requiresMultipart(part + 1)).isTrue();
+        cohort.requireMultipartDraft(part + 1, part + 1, 2 * part);
+        for (var invalid : List.of(original.toBuilder().setVerifiedMultipart(policy).build(),
+                opted.toBuilder().clearTabularOutputCohort().build(),
+                opted.toBuilder().setVerifiedMultipart(policy.toBuilder().clearExpectedBucketOwner()).build(),
+                opted.toBuilder().setVerifiedMultipart(policy.toBuilder().setKmsKeyId("unexpected")).build())) {
+            assertThatThrownBy(() -> TabularOutputCohortContract.fromBinding(invalid))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void explicitOptInAcceptsOnlyCompleteDenseOrderedCohort() {
         var target = target();
         var contract = TabularOutputCohortContract.fromBinding(target).orElseThrow();

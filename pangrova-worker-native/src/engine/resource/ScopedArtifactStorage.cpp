@@ -40,7 +40,7 @@ std::unique_ptr<ScopedArtifactStorage> openScopedOriginalOssBlobStorage(const st
 
 std::unique_ptr<ScopedMultipartTransport> openScopedMultipartTransport(
     ArtifactObjectProvider provider, const std::string& binding, std::string_view uri,
-    const NativeMultipartWritePolicy& policy, const std::string& workerCaBundle) {
+    const NativeMultipartWritePolicy& policy) {
   protocol::v2::ObjectStoreExecutionBinding parsed;
   if (binding.empty() || binding.size() > 64 * 1024 || !parsed.ParseFromString(binding)
       || policy.encryption.empty()) {
@@ -48,13 +48,13 @@ std::unique_ptr<ScopedMultipartTransport> openScopedMultipartTransport(
   }
   switch (provider) {
     case ArtifactObjectProvider::S3:
-      return openScopedS3MultipartTransport(parsed, uri, policy, workerCaBundle);
+      return openScopedS3MultipartTransport(parsed, uri, policy);
     case ArtifactObjectProvider::OSS:
 #ifdef PANGROVA_LINK_OSS_READER
       if (policy.expectedStorageOwner) {
         throw std::invalid_argument("OSS multipart policy must belong to the original OSS provider");
       }
-      return openScopedOssMultipartClient(parsed, uri, workerCaBundle);
+      return openScopedOssMultipartClient(parsed, uri);
 #else
       throw std::invalid_argument("Native OSS multipart transport is not linked");
 #endif

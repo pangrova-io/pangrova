@@ -208,11 +208,14 @@ def main(binary, readback):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            # The C++ SDK receives caFile explicitly. The packaged filesystem
-            # reader loads the deployment trust bundle once per process.
+            # Both production clients use the same Worker process trust setting.
             env = dict(os.environ, AWS_EC2_METADATA_DISABLED="true", PANGROVA_NATIVE_S3_CA_BUNDLE=str(ca))
-            result = subprocess.run([binary, f"https://127.0.0.1:{server.server_port}", str(ca)],
-                                    env=env, timeout=45)
+            command = [binary, f"https://127.0.0.1:{server.server_port}"]
+            invalid = subprocess.run(command, env=dict(env, PANGROVA_NATIVE_S3_CA_BUNDLE="relative.pem"),
+                                     capture_output=True, timeout=15)
+            check(invalid.returncode == 2 and b"Invalid Native S3 Worker CA bundle" in invalid.stderr,
+                  "SDK accepted an invalid Worker trust path")
+            result = subprocess.run(command, env=env, timeout=45)
             check(not server.errors, server.errors)
             check(result.returncode == 0, f"actual SDK returned {result.returncode}")
             expected = ["versioning", f"init:{FIRST}", f"part:{FIRST}:1", f"part:{FIRST}:2", f"complete:{FIRST}",

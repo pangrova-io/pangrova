@@ -19,6 +19,7 @@
 #include "capabilities/artifact/ImmutableArtifactWriter.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "capabilities/artifact/TabularExportWriter.h"
+#include "engine/resource/NativeMultipartTransfer.h"
 #include "engine/resource/OrderedTabularChunkWriter.h"
 #include "engine/resource/TabularSchemaStream.h"
 #include "engine/velox/serde/CanonicalArrowSchema.h"
@@ -492,6 +493,22 @@ void ArtifactBuildOperator::buildAndPublish() {
         ? resource::qualifiedArtifactProvider(config_.output.storage_authority())
         : protocol::v2::ExactObjectRevisionRef::PROVIDER_UNSPECIFIED;
     const bool versioned = provider != protocol::v2::ExactObjectRevisionRef::PROVIDER_UNSPECIFIED;
+    const bool multipart = config_.output.has_verified_multipart();
+    VELOX_USER_CHECK(multipart == static_cast<bool>(config_.task.multipart_journals),
+        "Tabular export requires exactly its original multipart journal");
+    resource::NativeMultipartWritePolicy policy;
+    if (multipart) {
+      const auto& frozen = config_.output.verified_multipart();
+      VELOX_USER_CHECK(orderedCohort() && versioned && config_.task.read_budget &&
+          config_.output.storage_authority().exact_revision_scope_sha256().size() == 32 &&
+          !frozen.encryption().empty() &&
+          (provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_S3) ==
+              !frozen.expected_bucket_owner().empty(),
+          "Multipart export requires the original ordered provider, policy and readback grant");
+      policy.encryption = frozen.encryption();
+      policy.kmsKey = frozen.kms_key_id();
+      if (!frozen.expected_bucket_owner().empty()) policy.expectedStorageOwner = frozen.expected_bucket_owner();
+    }
     if (versioned || orderedCohort()) {
       VELOX_USER_CHECK(!config_.task.storage_binding.empty(),
           "Scoped TABULAR_EXPORT requires scoped Worker storage");
@@ -543,6 +560,10 @@ void ArtifactBuildOperator::buildAndPublish() {
           config_.output.output_scope_id().size() <= per_object - allowance - staging.size(),
           "Tabular export cohort metadata exceeds its bound before upload");
     }
+    const auto checkpoint = [this] {
+      VELOX_USER_CHECK(!taskStopped(), "Tabular export cancelled during original artifact write");
+    };
+    const auto read_before = multipart ? config_.task.read_budget->completedReturnedBytes() : 0;
     for (size_t index = 0; index < chunks.size(); ++index) {
       const auto& chunk = chunks[index];
       VELOX_USER_CHECK(chunk.ordinal == index && (chunk.row_count > 0 || chunks.size() == 1),
@@ -550,11 +571,14 @@ void ArtifactBuildOperator::buildAndPublish() {
       VELOX_USER_CHECK(!taskStopped(), "Tabular export cancelled before cohort publication");
       const auto object_scope = orderedCohort() ?
           staging + "/chunk-" + std::to_string(chunk.ordinal) : staging;
-      const auto stored = artifact::ImmutableArtifactWriter::putFile(
-          chunk.path, object_scope, "TABULAR_DATA", config_.task.storage_binding,
-          operatorCtx_->pool(), [this] {
-            VELOX_USER_CHECK(!taskStopped(), "Tabular export cancelled before original artifact PUT");
-          });
+      const auto stored = multipart && chunk.size_bytes > resource::NativeMultipartTransfer::kPartBytes
+          ? artifact::ImmutableArtifactWriter::putMultipartFile(
+                chunk.path, object_scope, "TABULAR_DATA", config_.task.storage_binding,
+                chunk.ordinal, operatorCtx_->pool(), *config_.task.multipart_journals,
+                *config_.task.read_budget, policy, checkpoint)
+          : artifact::ImmutableArtifactWriter::putFile(
+                chunk.path, object_scope, "TABULAR_DATA", config_.task.storage_binding,
+                operatorCtx_->pool(), checkpoint);
       VELOX_USER_CHECK(stored.sizeBytes() == chunk.size_bytes &&
           (!versioned || stored.revision() != nullptr), "Tabular export object receipt differs");
       populateObject(report.add_outputs(), config_.output, stored, "TABULAR_DATA",
@@ -572,6 +596,10 @@ void ArtifactBuildOperator::buildAndPublish() {
     report.mutable_usage()->set_peak_native_memory_bytes(
         versioned ? std::max(export_peak_batch_bytes_, maximum_object_bytes) :
             export_peak_batch_bytes_);
+    if (multipart) {
+      report.mutable_usage()->set_object_store_read_bytes(
+          config_.task.read_budget->completedReturnedBytes() - read_before);
+    }
     report.mutable_usage()->set_spill_bytes(output_bytes);
     report.mutable_usage()->set_object_store_write_bytes(output_bytes);
     auto checksum_input = report.SerializeAsString();

@@ -84,8 +84,15 @@ class OrdinaryFileDeploymentTest {
                 observed.set(id);
                 return null; // No task was issued: authenticated delivery must not create storage authority.
             }, new NativeWriteCommitTracker(), ignored -> { throw new AssertionError("Unexpected storage write"); });
-            var control = OrdinaryFileDeployment.load(file, endpoint, registered,
-                    new CoordinatorBootstrapConfig.WorkerHealthConfig(60_000, 120_000, 1_000), exchange);
+            var originalAttempt = new AtomicReference<org.pangrova.protocol.v2.TaskAttemptId>();
+            var multipart = new org.pangrova.coordinator.generation.GenerationMultipartEndpoint((peer, attempt) -> {
+                assertThat(peer).isEqualTo(worker.registrationIdentity());
+                originalAttempt.set(attempt);
+                return Optional.empty();
+            });
+            var control = OrdinaryFileDeployment.control(OrdinaryFileDeployment.readRoster(file), endpoint, registered,
+                    new CoordinatorBootstrapConfig.WorkerHealthConfig(60_000, 120_000, 1_000), exchange,
+                    Optional.empty(), Optional.empty(), Optional.of(multipart));
             var context = new CoordinatorHttpServerContext(receiver, null, null, auth, null, null,
                     null, null, null, null, token, null);
             var server = new CoordinatorHttpServer(new InetSocketAddress("localhost", 0), context,
@@ -103,7 +110,25 @@ class OrdinaryFileDeploymentTest {
                         .build();
                 assertThat(http.send(request, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(409);
                 assertThat(observed.get()).isEqualTo(original);
+                var process = worker.registrationIdentity();
+                var attempt = org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setTaskId("multipart-task")
+                        .setWorkerExecutionIdentity(org.pangrova.protocol.v2.WorkerExecutionIdentity.newBuilder()
+                                .setAdmissionDomainId(process.admissionDomainId())
+                                .setIncarnationId(process.incarnationId())).build();
+                byte[] load = org.pangrova.protocol.http.GenerationMultipartCall.newBuilder()
+                        .setAttempt(attempt).setOrdinal(0)
+                        .setLoad(org.pangrova.protocol.http.GenerationMultipartCall.Empty.getDefaultInstance())
+                        .build().toByteArray();
+                var callback = HttpRequest.newBuilder(URI.create("https://localhost:" + port
+                                + org.pangrova.protocol.rest.task.GenerationMultipartWire.PATH))
+                        .timeout(Duration.ofSeconds(10)).header("Content-Type", TaskStatusWire.MEDIA_TYPE)
+                        .header("Authorization", "Bearer " + token).POST(HttpRequest.BodyPublishers.ofByteArray(load))
+                        .build();
+                assertThat(http.send(callback, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(409);
+                assertThat(originalAttempt.getAndSet(null)).isEqualTo(attempt);
                 registered.unregister(worker.registrationIdentity());
+                assertThat(http.send(callback, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(403);
+                assertThat(originalAttempt.get()).isNull();
                 assertThat(control.custody().verifiedPeers().apply(client)).isEmpty();
             } finally {
                 server.stop();

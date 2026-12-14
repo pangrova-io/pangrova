@@ -16,8 +16,6 @@
 #include "engine/shuffle/SerializedShuffleQueue.h"
 #include "velox/vector/ComplexVector.h"
 
-#include "TestMemoryHelper.h"
-
 #if __has_include("substrait/plan.pb.h")
 #include "substrait/plan.pb.h"
 #include "substrait/algebra.pb.h"
@@ -30,9 +28,6 @@ namespace pangrova::executor::test {
 namespace {
 
 using std::chrono::milliseconds;
-
-// Ensure Velox runtime is initialized before any test in this file.
-static auto* g_init_memory = pangrova::test::testMemoryManager();
 
 bool waitForTerminal(TaskExecutor& exec, milliseconds timeout) {
   auto deadline = std::chrono::steady_clock::now() + timeout;

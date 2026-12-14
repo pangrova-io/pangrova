@@ -50,6 +50,15 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
             java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
             java.util.Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads)
             throws Exception {
+        this(ca, registry, assignment, exchange, paimonReads, icebergReads, java.util.Optional.empty());
+    }
+
+    OrdinaryFileCustodyTestTransport(TestTlsAuthority ca, WorkerRegistry registry,
+            WorkerRegistrationIdentity assignment, OrdinaryFileCustodyExchange exchange,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
+            java.util.Optional<org.pangrova.coordinator.generation.GenerationMultipartEndpoint> multipart)
+            throws Exception {
         var coordinator = ca.issue("custody-coordinator", "localhost", false);
         var client = ca.issue("custody-worker", "localhost", false);
         clientIdentity = client;
@@ -62,7 +71,7 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
         }
         var receiver = CoordinatorTaskResource.FileCustody.registered(
                 Map.of(Sha256Digests.sha256Hex(expected.getEncoded()), assignment), registry,
-                Duration.ofMinutes(5), exchange, paimonReads, icebergReads);
+                Duration.ofMinutes(5), exchange, paimonReads, icebergReads, multipart);
         server = HttpsServer.create(new InetSocketAddress("localhost", 0), 8);
         server.setHttpsConfigurator(new HttpsConfigurator(coordinatorTls) {
             @Override public void configure(HttpsParameters parameters) {
@@ -101,6 +110,11 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
         if (paimonReads.isPresent()) {
             server.createContext("/v1/task/paimon-original-read", message ->
                     publication(message, receiver::readPaimon));
+        }
+        if (multipart.isPresent()) {
+            server.createContext(org.pangrova.protocol.rest.task.GenerationMultipartWire.PATH, message ->
+                    publication(message, (peer, body) -> org.pangrova.protocol.http.GenerationMultipartReply
+                            .parseFrom(receiver.generationMultipart(peer, body))));
         }
         if (icebergReads.isPresent()) {
             server.createContext("/v1/task/iceberg-original-read", message ->

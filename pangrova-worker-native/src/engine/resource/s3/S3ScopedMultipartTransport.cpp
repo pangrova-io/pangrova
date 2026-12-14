@@ -11,7 +11,7 @@ namespace pangrova::resource {
 
 std::unique_ptr<ScopedMultipartTransport> openScopedS3MultipartTransport(
     const protocol::v2::ObjectStoreExecutionBinding& storage, std::string_view uri,
-    const NativeMultipartWritePolicy& policy, const std::string& workerCaBundle) {
+    const NativeMultipartWritePolicy& policy) {
   if (!storage.has_s3() || storage.has_oss() || !storage.has_catalog() || storage.tenant_id().empty()
       || !policy.expectedStorageOwner || !storage.s3().tls_enabled()) {
     throw std::invalid_argument("S3 multipart requires its existing scoped TLS deployment and explicit policy");
@@ -26,7 +26,7 @@ std::unique_ptr<ScopedMultipartTransport> openScopedS3MultipartTransport(
   const auto& settings = storage.s3();
   S3SdkMultipartClient::Settings configuration{
       settings.endpoint(), settings.region(), settings.access_key(), settings.secret_key(),
-      settings.security_token(), workerCaBundle, settings.path_style_access(),
+      settings.security_token(), settings.path_style_access(),
       *policy.expectedStorageOwner, policy.encryption, policy.kmsKey};
   return std::make_unique<S3SdkMultipartClient>(std::move(configuration),
       std::string(bucket), std::string(key), std::string(uri));

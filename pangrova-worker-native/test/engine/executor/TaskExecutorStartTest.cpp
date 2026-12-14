@@ -14,8 +14,6 @@
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/DecodedVector.h"
 
-#include "TestMemoryHelper.h"
-
 // Include Substrait proto when available for building real plan bytes.
 #if __has_include("substrait/plan.pb.h")
 #include "substrait/plan.pb.h"
@@ -30,9 +28,6 @@ namespace pangrova::executor::test {
 namespace {
 
 using std::chrono::milliseconds;
-
-// Ensure Velox runtime is initialized before any test in this file.
-static auto* g_init_memory = pangrova::test::testMemoryManager();
 
 TaskExecutorConfig makeConfig(const std::vector<uint8_t>& plan = {}) {
   TaskExecutorConfig config;

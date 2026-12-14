@@ -18,7 +18,9 @@ import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.Response;
+import org.pangrova.coordinator.generation.GenerationMultipartEndpoint;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
+import org.pangrova.protocol.rest.task.GenerationMultipartWire;
 import org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange;
 import org.pangrova.protocol.catalog.LanceOfficialIndexCommandProof;
 import org.pangrova.protocol.catalog.LanceOfficialIndexEvidence;
@@ -56,16 +58,17 @@ public final class CoordinatorTaskResource {
     public record FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
             OrdinaryFileCustodyExchange exchange,
             Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
-            Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads) {
+            Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
+            Optional<GenerationMultipartEndpoint> multipart) {
         public FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
                 OrdinaryFileCustodyExchange exchange) {
-            this(verifiedPeers, exchange, Optional.empty(), Optional.empty());
+            this(verifiedPeers, exchange, Optional.empty(), Optional.empty(), Optional.empty());
         }
 
         public FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
                 OrdinaryFileCustodyExchange exchange,
                 Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads) {
-            this(verifiedPeers, exchange, paimonReads, Optional.empty());
+            this(verifiedPeers, exchange, paimonReads, Optional.empty(), Optional.empty());
         }
 
         public FileCustody {
@@ -73,6 +76,7 @@ public final class CoordinatorTaskResource {
             Objects.requireNonNull(exchange);
             Objects.requireNonNull(paimonReads);
             Objects.requireNonNull(icebergReads);
+            Objects.requireNonNull(multipart);
         }
 
         /** Require both a trusted deployment certificate binding and the same live registered process. */
@@ -88,7 +92,8 @@ public final class CoordinatorTaskResource {
                 org.pangrova.persistence.coordination.api.membership.WorkerRegistry registry,
                 java.time.Duration maxHeartbeatAge, OrdinaryFileCustodyExchange exchange,
                 Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads) {
-            return registered(enrollment, registry, maxHeartbeatAge, exchange, paimonReads, Optional.empty());
+            return registered(enrollment, registry, maxHeartbeatAge, exchange, paimonReads, Optional.empty(),
+                    Optional.empty());
         }
 
         public static FileCustody registered(java.util.Map<String,
@@ -96,9 +101,25 @@ public final class CoordinatorTaskResource {
                 org.pangrova.persistence.coordination.api.membership.WorkerRegistry registry,
                 java.time.Duration maxHeartbeatAge, OrdinaryFileCustodyExchange exchange,
                 Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
-                Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads) {
+                Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
+                Optional<GenerationMultipartEndpoint> multipart) {
             return new FileCustody(new RegisteredWorkerCertificates(enrollment, registry, maxHeartbeatAge),
-                    exchange, paimonReads, icebergReads);
+                    exchange, paimonReads, icebergReads, multipart);
+        }
+
+        /** Recheck live registration for each journal operation, including completion and readback. */
+        public byte[] generationMultipart(X509Certificate peer, InputStream body) throws IOException {
+            if (!(verifiedPeers instanceof RegisteredWorkerCertificates registered)) {
+                throw new jakarta.ws.rs.ForbiddenException();
+            }
+            var identity = registered.registration(Objects.requireNonNull(peer))
+                    .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
+            byte[] payload = body.readNBytes(GenerationMultipartWire.MAX_BYTES + 1);
+            if (payload.length > GenerationMultipartWire.MAX_BYTES) {
+                throw new jakarta.ws.rs.WebApplicationException(Response.Status.REQUEST_ENTITY_TOO_LARGE);
+            }
+            return multipart.orElseThrow(() -> new IllegalStateException("No generation control owner"))
+                    .exchange(identity, payload);
         }
 
         /** Only the already authenticated registered Worker may reopen its original metadata member. */
@@ -249,6 +270,29 @@ public final class CoordinatorTaskResource {
     public CoordinatorTaskResource(TaskStatusReceiver receiver, Optional<FileCustody> custody) {
         this.custody = Objects.requireNonNull(custody);
         this.receiver = checkNotNull(receiver, "receiver must not be null");
+    }
+
+    /** One bounded operation on the original durable generation lease. */
+    @POST
+    @Path("/generation-multipart")
+    public Response generationMultipart(InputStream body, @Context ContainerRequestContext context,
+            @Context HttpServletRequest transport) throws IOException {
+        AuthenticationFilter.requireInternalServiceIdentity(context);
+        if (custody.flatMap(FileCustody::multipart).isEmpty()) {
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        }
+        if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
+                instanceof X509Certificate[] chain) || chain.length == 0) {
+            return Response.status(Response.Status.FORBIDDEN).build();
+        }
+        try {
+            byte[] reply = custody.orElseThrow().generationMultipart(chain[0], body);
+            return Response.ok(reply, TaskStatusWire.MEDIA_TYPE).build();
+        } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
+            return Response.status(Response.Status.BAD_REQUEST).build();
+        } catch (IllegalStateException unavailable) {
+            return Response.status(Response.Status.CONFLICT).build();
+        }
     }
 
     /** No deployment is admitted by default. File custody is never a progress or terminal status. */

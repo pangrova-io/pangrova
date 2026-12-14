@@ -166,6 +166,6 @@ std::unique_ptr<ScopedArtifactStorage> openScopedOriginalOssBlobStorage(const st
 // runtime's initialized AWS SDK. No fallback to single PUT or inferred policy.
 std::unique_ptr<ScopedMultipartTransport> openScopedMultipartTransport(
     ArtifactObjectProvider provider, const std::string& binding, std::string_view uri,
-    const NativeMultipartWritePolicy& policy, const std::string& workerCaBundle = {});
+    const NativeMultipartWritePolicy& policy);
 
 }  // namespace pangrova::resource

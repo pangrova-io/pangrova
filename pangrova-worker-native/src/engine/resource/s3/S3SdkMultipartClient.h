@@ -22,7 +22,6 @@ class S3SdkMultipartClient final : public ScopedMultipartTransport {
     std::string accessKey;
     std::string secretKey;
     std::string securityToken;
-    std::string caFile;
     bool pathStyle;
     std::string expectedBucketOwner;
     std::string encryption;

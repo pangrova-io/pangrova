@@ -119,7 +119,8 @@ public final class GenerationMultipartTaskControl implements GenerationMultipart
     private Instant now() { return clock.instant(); }
 
     private GenerationLease lease() {
-        var current = Objects.requireNonNull(activeLease.get(), "Original multipart task no longer active");
+        var current = activeLease.get();
+        if (current == null) throw new IllegalStateException("Original multipart task no longer active");
         if (!sameAttempt(current) || !sameCoordinates(current) || !sameInputs(current)
                 || current.expiresAt().isBefore(issued.expiresAt())) {
             throw new IllegalStateException("Multipart control differs from its originally prepared task");

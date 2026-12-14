@@ -46,6 +46,32 @@ public final class ArtifactStorageAuthorityContract {
                 : isOssCandidate(authority) ? Optional.of(StorageType.OSS) : Optional.empty();
     }
 
+    private static final int MAX_KEY_REFERENCE_LENGTH = 2048;
+
+    /** A profile only selects transfer policy for an already scoped ordered export. */
+    public static void requireVerifiedMultipart(org.pangrova.protocol.v2.ArtifactWriteBinding output) {
+        var authority = output.getStorageAuthority();
+        var provider = qualifiedVersionProvider(authority)
+                .orElseThrow(ArtifactStorageAuthorityContract::invalidAuthority);
+        var policy = output.getVerifiedMultipart();
+        boolean s3 = provider == StorageType.S3;
+        String key = policy.getKmsKeyId();
+        boolean encrypted = "AES256".equals(policy.getEncryption()) ? key.isEmpty()
+                : (s3 ? "aws:kms" : "KMS").equals(policy.getEncryption()) && !key.isBlank();
+        if (output.getTabularOutputCohort() != org.pangrova.protocol.v2.TabularOutputCohort
+                .TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1
+                || output.getExecutionKind() != org.pangrova.protocol.v2.ArtifactExecutionKind
+                        .ARTIFACT_EXECUTION_KIND_EXPORT
+                || !output.getStagingUri().equals(authority.getRootUri())
+                || authority.getExactRevisionScopeSha256().size() != 32
+                || !policy.getUnknownFields().asMap().isEmpty() || !encrypted || key.length() > MAX_KEY_REFERENCE_LENGTH
+                || key.chars().anyMatch(c -> Character.isWhitespace(c) || Character.isISOControl(c))
+                || (s3 ? !policy.getExpectedBucketOwner().matches("[0-9]{12}")
+                        : !policy.getExpectedBucketOwner().isEmpty())) {
+            throw new IllegalArgumentException("Invalid verified multipart export policy");
+        }
+    }
+
     private static IllegalArgumentException invalidAuthority() {
         return new IllegalArgumentException(
                 "Artifact storage requires an exact authorized catalog deployment and root");

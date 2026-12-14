@@ -1735,6 +1735,23 @@ void validateArtifactWrite(
       output.tabular_output_cohort() != proto::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1) {
     throw std::runtime_error("Qualified OSS artifact output requires an ordered tabular cohort");
   }
+  if (output.has_verified_multipart()) {
+    const auto& authority = output.storage_authority();
+    const auto& transfer = output.verified_multipart();
+    const bool s3 = authority.require_s3_version();
+    const auto& owner = transfer.expected_bucket_owner();
+    const bool validOwner = s3 ? (owner.size() == 12 && owner.find_first_not_of("0123456789") == std::string::npos)
+                               : (resource::isQualifiedOssArtifact(authority) && owner.empty());
+    const bool encrypted = transfer.encryption() == "AES256" ? transfer.kms_key_id().empty()
+        : (transfer.encryption() == (s3 ? "aws:kms" : "KMS") && !transfer.kms_key_id().empty());
+    if (output.tabular_output_cohort() != proto::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1 ||
+        authority.root_uri() != output.staging_uri() || authority.exact_revision_scope_sha256().size() != 32 ||
+        !attempt.has_worker_execution_identity() || !validOwner || !encrypted ||
+        request.resource_grant().object_store_read_bytes() == 0 ||
+        request.resource_grant().object_store_write_bytes() == 0) {
+      throw std::runtime_error("Invalid original verified multipart task policy");
+    }
+  }
   if (output.has_tabular_output_schema() !=
       (output.tabular_output_cohort() == proto::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)) {
     throw std::runtime_error("Ordered tabular export requires its exact frozen output schema");

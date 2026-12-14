@@ -31,17 +31,20 @@ final class OrdinaryFileDeployment {
     static CoordinatorHttpServer.FileControl load(Path file, ShuffleTlsConfig tls, WorkerRegistry workers,
             CoordinatorBootstrapConfig.WorkerHealthConfig health, OrdinaryFileCustodyExchange exchange,
             java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads) {
-        return control(readRoster(file), tls, workers, health, exchange, paimonReads, java.util.Optional.empty());
+        return control(readRoster(file), tls, workers, health, exchange, paimonReads, java.util.Optional.empty(),
+                java.util.Optional.empty());
     }
 
     static CoordinatorHttpServer.FileControl control(Roster roster, ShuffleTlsConfig tls, WorkerRegistry workers,
             CoordinatorBootstrapConfig.WorkerHealthConfig health, OrdinaryFileCustodyExchange exchange,
             java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
-            java.util.Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads) {
+            java.util.Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
+            java.util.Optional<org.pangrova.coordinator.generation.GenerationMultipartEndpoint> multipart) {
         return new CoordinatorHttpServer.FileControl(roster.port(),
                 PemMutualTls.context(tls.certificateChain(), tls.privateKey(), tls.rootCa()),
                 CoordinatorTaskResource.FileCustody.registered(roster.peers(), workers,
-                        Duration.ofMillis(health.suspectThresholdMs()), exchange, paimonReads, icebergReads));
+                        Duration.ofMillis(health.suspectThresholdMs()), exchange, paimonReads,
+                        icebergReads, multipart));
     }
 
     static Roster readRoster(Path file) {

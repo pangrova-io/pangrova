@@ -469,6 +469,15 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
             if (sharedObject) {
                 verifySharedInputs(db, job, snapshots);
             }
+            if (catalogs.requireVisibleDescriptor(destination, TENANT).artifactProfileReference().isPresent()) {
+                var terminal = jobs.loadAuthorizedDispatchSpec(TENANT, job.jobId()).stageGraph().stages().stream()
+                        .filter(stage -> stage.publicationOutput()).findFirst().orElseThrow();
+                var binding = org.pangrova.protocol.v2.OperatorBindingSet.parseFrom(terminal.bindingSetBytes())
+                        .getBindingsList().stream().filter(operator -> operator.hasOutputArtifact())
+                        .findFirst().orElseThrow();
+                assertThat(binding.getOutputArtifact().getVerifiedMultipart().getEncryption()).isEqualTo("AES256");
+                assertThat(binding.getOutputArtifact().getVerifiedMultipart().getExpectedBucketOwner()).isEmpty();
+            }
             verifyProfileRetirement(db, catalogs, pending, destination, output, profileReads);
             var reopened = new JdbcTrainingDatasetLifecycleStore(db, jobs, artifacts.authority(),
                     new JdbcExecutionTransactionFence());
@@ -669,7 +678,7 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
                             Set.of(), Set.of(), WriterFenceKind.NONE);
                     case "retainedSnapshotUses" -> Set.of(
                             RetainedSnapshotUse.MATERIALIZATION_INPUT, RetainedSnapshotUse.DIRECT_READ);
-                    case "getRetainedSnapshotPinProvider" -> Optional.of(provider);
+                    case "getDatasetSourceHoldPinProvider", "getRetainedSnapshotPinProvider" -> Optional.of(provider);
                     case "validateColumnAccess" -> {
                         assertThat(handles).containsValue((Handle) args[1]);
                         assertThat(args[2]).isEqualTo(List.of("id"));

@@ -140,6 +140,13 @@ int64_t createTaskExecutor(JNIEnv* env, protocol::v2::TaskRequest request,
     config.function_registry = config.function_catalog->registry();
     config.trace_id = trace_id;
     config.span_id = span_id;
+    size_t multipart_outputs = 0;
+    for (const auto& entry : config.operator_bindings) {
+      if (entry.second.output_artifact().has_verified_multipart()) ++multipart_outputs;
+    }
+    if (multipart_outputs != (multipart_callbacks ? 1u : 0u)) {
+      throw std::invalid_argument("Verified multipart output requires exactly its task journal");
+    }
     if (multipart_callbacks) {
       config.multipart_journals = std::make_shared<JniNativeMultipartJournalFactory>(env, multipart_callbacks);
     }

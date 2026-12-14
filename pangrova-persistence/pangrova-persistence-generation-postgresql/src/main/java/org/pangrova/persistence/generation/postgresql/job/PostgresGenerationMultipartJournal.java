@@ -372,7 +372,11 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
      * any private multipart evidence for that same attempt, never another.
      */
     static void requireVerifiedOutputs(Connection connection, PostgresGenerationJobStoreMappings.PageRow page,
-            List<GenerationOutput> outputs) throws SQLException {
+            List<GenerationOutput> outputs, TabularOutputCohortContract cohort) throws SQLException {
+        var required = new java.util.BitSet(outputs.size());
+        for (var output : outputs) {
+            if (cohort.requiresMultipart(output.sizeBytes())) required.set(output.ordinal());
+        }
         try (var select = connection.prepareStatement("""
                 SELECT object_ordinal,target_uri,content_sha256,size_bytes,phase,version_id,
                     readback_provider,readback_scope_sha256,readback_object_key,readback_sha256
@@ -390,7 +394,8 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
                     var phase = MultipartPhase.valueOf(rows.getString("phase"));
                     if (phase == MultipartPhase.ABORTED && ordinal >= outputs.size()) continue;
                     var verified = readback(rows);
-                    if (phase != MultipartPhase.COMPLETED || verified.isEmpty() || ordinal >= outputs.size()) {
+                    if (phase != MultipartPhase.COMPLETED || verified.isEmpty() || ordinal < 0
+                            || ordinal >= outputs.size() || !required.get(ordinal)) {
                         throw new IllegalStateException("Multipart page has unresolved original output evidence");
                     }
                     var output = outputs.get(ordinal);
@@ -401,8 +406,13 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
                             || !Sha256Digests.equalSha256(expected.observedSha256(), output.checksumSha256())) {
                         throw new IllegalStateException("Multipart page differs from its verified original output");
                     }
+                    required.clear(ordinal);
                 }
             }
+        }
+        if (!required.isEmpty()) {
+            throw new IllegalStateException("Missing original multipart verification for output "
+                    + required.nextSetBit(0));
         }
     }
 

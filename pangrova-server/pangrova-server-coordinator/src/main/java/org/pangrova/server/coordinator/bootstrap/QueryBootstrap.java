@@ -135,8 +135,15 @@ final class QueryBootstrap {
             generatedValueMaterialization;
     private org.pangrova.ai.control.embedding.EmbeddingModelRegistry
             embeddingModelRegistry;
-    private org.pangrova.coordinator.generation.DurableGenerationDispatcher
+    private volatile org.pangrova.coordinator.generation.DurableGenerationDispatcher
             artifactBuildDispatcher;
+
+    org.pangrova.coordinator.generation.GenerationMultipartEndpoint generationMultipart() {
+        return new org.pangrova.coordinator.generation.GenerationMultipartEndpoint((peer, attempt) -> {
+            var dispatcher = artifactBuildDispatcher;
+            return dispatcher == null ? java.util.Optional.empty() : dispatcher.multipartControl(peer, attempt);
+        });
+    }
     private org.pangrova.coordinator.materialization.MaterializationMaintenance
             materializationMaintenance;
     private QueryDispatcher queryDispatcher;

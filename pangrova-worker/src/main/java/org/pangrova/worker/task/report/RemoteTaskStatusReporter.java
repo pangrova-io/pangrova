@@ -34,6 +34,8 @@ import org.pangrova.protocol.constants.TerminalReportDeliveryPolicy;
 import org.pangrova.protocol.http.TaskFileCustodyReply;
 import org.pangrova.protocol.http.TaskFileCustodyRequest;
 import org.pangrova.protocol.http.TaskStatusAck;
+import org.pangrova.generation.api.execution.GenerationMultipartControl;
+import org.pangrova.protocol.rest.task.GenerationMultipartWire;
 import org.pangrova.protocol.rest.task.TaskFileCustodyWire;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.rest.task.TaskStatusWire;
@@ -406,6 +408,24 @@ public final class RemoteTaskStatusReporter implements TaskStatusReporter, AutoC
                     e.getMessage());
             return null;
         }
+    }
+
+    /** No status endpoint or delivery retries may substitute for an original journal operation. */
+    public GenerationMultipartControl multipartControl(org.pangrova.protocol.v2.TaskRequest request) {
+        var file = fileTransport;
+        if (progressClosed || file == null || internalAuthSecret == null || internalAuthSecret.isBlank()
+                || !request.getAttempt().hasWorkerExecutionIdentity()) {
+            throw new IllegalStateException("Missing enrolled original multipart task transport");
+        }
+        return new RemoteGenerationMultipartControl(request.getAttempt(), bytes -> {
+            long deadline = Math.min(request.getDeadlineEpochMs(),
+                    System.currentTimeMillis() + TerminalReportDeliveryPolicy.REQUEST_TIMEOUT.toMillis());
+            return OriginalTaskControlExchange.exchange(file.client().httpClient(),
+                    () -> !progressClosed && fileTransport == file,
+                    (path, body) -> postRequest(file.origin() + path, body),
+                    GenerationMultipartWire.PATH, bytes, GenerationMultipartWire.MAX_BYTES,
+                    GenerationMultipartWire.MAX_BYTES, deadline);
+        });
     }
 
     /** Original-publication traffic must use the explicitly installed private origin and its existing mTLS client. */

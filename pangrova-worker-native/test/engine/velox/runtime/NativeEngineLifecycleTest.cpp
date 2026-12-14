@@ -8,6 +8,9 @@
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "velox/connectors/ConnectorRegistry.h"
+#if __has_include("velox/connectors/hive/storage_adapters/s3fs/RegisterS3FileSystem.h")
+#include "velox/connectors/hive/storage_adapters/s3fs/S3FileSystem.h"
+#endif
 #include "velox/exec/ExchangeSource.h"
 #include "velox/exec/Operator.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
@@ -83,6 +86,10 @@ TEST_F(NativeEngineLifecycleTest, ProcessRegistriesStayBoundedAcrossRestarts) {
     }
     initializeVeloxRuntime(makeTestConfig());
     ASSERT_EQ(RegistryObservation::counts(), baseline);
+#if __has_include("velox/connectors/hive/storage_adapters/s3fs/RegisterS3FileSystem.h")
+    // Velox returns true only to the caller that initializes the SDK.
+    ASSERT_FALSE(facebook::velox::filesystems::initializeS3());
+#endif
     ASSERT_TRUE(NativeEngineLifecycle::instance().isInitialized());
   }
 }

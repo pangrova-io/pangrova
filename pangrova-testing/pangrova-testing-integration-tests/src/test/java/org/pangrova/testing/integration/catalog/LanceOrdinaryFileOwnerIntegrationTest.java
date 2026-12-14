@@ -961,7 +961,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
 
     record Worker(String id, WorkerExecutionIdentity identity) {}
 
-    private static void registerWorker(DataSource db, Worker worker) throws Exception {
+    static void registerWorker(DataSource db, Worker worker) throws Exception {
         var identity = worker.identity();
         try (var c = db.getConnection(); var insert = c.prepareStatement("""
                 INSERT INTO worker_registry(worker_id,host,http_port,transport_port,last_heartbeat_ms,

@@ -306,6 +306,10 @@ Velox RAM and SSD page activity and parsed index reuse are outside this scope.
 
 ---
 
+For [verified multipart training exports](security.md#verified-multipart-training-exports), set
+`worker.task.file-custody.coordinator-tls-port` to the enrolled Coordinator port. A Worker without
+the private transport rejects the task before it opens a provider upload.
+
 ## FileSpace storage credentials
 
 Volume/Stage file access uses the Worker's `ObjectStoreAccessorFactory`, separately

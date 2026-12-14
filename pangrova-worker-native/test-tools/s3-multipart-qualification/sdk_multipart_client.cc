@@ -81,9 +81,9 @@ void qualifyOriginal(const std::string& endpoint, const NativeMultipartTarget& t
 }
 #endif
 
-int qualify(const std::string& endpoint, const std::string& ca) {
+int qualify(const std::string& endpoint) {
   const S3SdkMultipartClient::Settings settings{
-      endpoint, "us-east-1", "fixture-access", "fixture-secret", {}, ca, true,
+      endpoint, "us-east-1", "fixture-access", "fixture-secret", {}, true,
       "123456789012", "AES256", {}};
   const std::string bucket = "fixture-bucket";
   const std::string key = "generation/original.bin";
@@ -133,7 +133,7 @@ int qualify(const std::string& endpoint, const std::string& ca) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 3) return 1;
+  if (argc != 2) return 1;
   // The standalone test owns the actual SDK lifecycle. Production retains
   // the existing Velox S3 initialization/shutdown owner.
   Aws::SDKOptions options;
@@ -143,7 +143,7 @@ int main(int argc, char** argv) {
 #ifdef PANGROVA_S3_QUALIFY_NATIVE_READBACK
     FilesystemRuntime runtime;
 #endif
-    result = qualify(argv[1], argv[2]);
+    result = qualify(argv[1]);
   } catch (const std::exception& failure) {
     std::cerr << failure.what() << "\n";
     result = 2;

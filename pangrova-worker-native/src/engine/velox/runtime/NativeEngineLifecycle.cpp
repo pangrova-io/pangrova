@@ -59,6 +59,7 @@
 #if __has_include("velox/connectors/hive/storage_adapters/s3fs/RegisterS3FileSystem.h")
 #include "velox/connectors/hive/storage_adapters/s3fs/RegisterS3FileSystem.h"
 #include "velox/connectors/hive/storage_adapters/s3fs/S3Config.h"
+#include "velox/connectors/hive/storage_adapters/s3fs/S3FileSystem.h"
 #define PANGROVA_HAS_VELOX_S3FS 1
 #else
 #define PANGROVA_HAS_VELOX_S3FS 0
@@ -426,6 +427,9 @@ void NativeEngineLifecycle::registerVeloxFileSystems(
 #endif
 #if PANGROVA_HAS_VELOX_S3FS
   registerProcessEntry([] {
+    // Direct multipart clients may precede the first Velox file open. Finish
+    // SDK initialization before admitting tasks, using Velox's process owner.
+    facebook::velox::filesystems::initializeS3();
     facebook::velox::filesystems::registerS3FileSystem(
         [](const std::shared_ptr<const facebook::velox::config::ConfigBase>& properties, std::string_view path) {
           if (!properties) throw std::invalid_argument("Native S3 filesystem requires storage settings");

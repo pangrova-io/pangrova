@@ -38,9 +38,6 @@ namespace {
 
 using std::chrono::milliseconds;
 
-// Ensure Velox runtime is initialized before any test in this file.
-static auto* g_init_memory = pangrova::test::testMemoryManager();
-
 // Helper: wait for a lifecycle to reach a terminal state.
 bool waitForTerminalState(TaskLifecycle& lifecycle, milliseconds timeout) {
   auto deadline = std::chrono::steady_clock::now() + timeout;

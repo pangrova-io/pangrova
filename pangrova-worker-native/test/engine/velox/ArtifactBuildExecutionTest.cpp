@@ -699,7 +699,8 @@ TEST_F(ArtifactBuildExecutionTest, PublishesSchemaBearingZeroRowTabularExport) {
 }
 
 TEST_F(ArtifactBuildExecutionTest, OrderedTabularSchemaProofRequiresExactPhysicalRows) {
-  for (const auto& scenario : {"valid", "empty", "wrong-name", "required-null", "bad-revision-scope"}) {
+  for (const auto& scenario : {"valid", "empty", "wrong-name", "required-null", "bad-revision-scope",
+                               "missing-multipart-owner"}) {
     SCOPED_TRACE(scenario);
     pangrova::test::TestTempDirectory directory;
     facebook::velox::test::VectorMaker maker(pool_.get());
@@ -733,6 +734,9 @@ TEST_F(ArtifactBuildExecutionTest, OrderedTabularSchemaProofRequiresExactPhysica
     auto* authority = config.output.mutable_storage_authority();
     authority->set_root_uri(config.output.staging_uri());
     authority->mutable_catalog()->set_catalog_name("lake");
+    if (kind == "missing-multipart-owner") {
+      config.output.mutable_verified_multipart()->set_encryption("AES256");
+    }
     if (kind == "bad-revision-scope") {
       // A local export must not claim a qualified versioned provider receipt.
       authority->set_exact_revision_scope_sha256(std::string(32, 'r'));
@@ -770,6 +774,13 @@ TEST_F(ArtifactBuildExecutionTest, OrderedTabularSchemaProofRequiresExactPhysica
     task->start(1);
     task->taskCompletionFuture().wait();
     auto report = config.task.report_state->snapshot();
+    if (kind == "missing-multipart-owner") {
+      ASSERT_TRUE(task->error());
+      EXPECT_NE(task->errorMessage().find("original multipart journal"), std::string::npos);
+      EXPECT_FALSE(report.has_value());
+      EXPECT_FALSE(std::filesystem::exists(directory.path() / "objects"));
+      continue;
+    }
     if (kind == "wrong-name" || kind == "required-null" || kind == "bad-revision-scope") {
       EXPECT_TRUE(task->error());
       EXPECT_FALSE(report.has_value());

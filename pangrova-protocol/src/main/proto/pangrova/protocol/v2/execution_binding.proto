@@ -158,6 +158,17 @@ message ArtifactWriteBinding {
   substrait.NamedStruct tabular_output_schema = 23;
   // Set by the existing relational partition binder for terminal partition zero only.
   bool include_tabular_arrow_schema_ipc = 24;
+  // Only for ordered, scoped exports. Presence requires verified multipart
+  // above one part. Never grants access to a provider or to the journal.
+  VerifiedMultipartWrite verified_multipart = 25;
+}
+
+// The catalog fingerprint already commits the exact profile identity.
+// Persist only its immutable non-secret transfer settings with the stage.
+message VerifiedMultipartWrite {
+  string encryption = 1;
+  string kms_key_id = 2;
+  string expected_bucket_owner = 3;
 }
 
 message ModelBinding {

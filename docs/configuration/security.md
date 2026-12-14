@@ -105,7 +105,7 @@ worker:
 
 ## Private Native file receipts
 
-The optional ordinary-write receipt channel is separate from SQL, task status and heartbeat traffic.
+The optional task receipt channel is separate from SQL, task status and heartbeat traffic.
 It does not grant access to storage, enable OSS writes, or enroll a Worker by itself. Leave both
 options unset for deployments that do not use the original-task receipt route.
 
@@ -119,14 +119,35 @@ options unset for deployments that do not use the original-task receipt route.
 - **Worker:** set `worker.task.file-custody.coordinator-tls-port` to that port (default `0`, off).
   The endpoint uses the configured Coordinator hostname, not a URL provided by a task. Existing
   Worker certificate, private key, trusted CA and internal authentication are reused. The server
-  certificate must cover that hostname. Only the original task's file receipt operation is served
-  on this listener.
+  certificate must cover that hostname. The listener accepts only the registered private receipt operations.
 - Keep the roster writable only by deployment administrators. On certificate or Worker incarnation
   rotation, deployment tooling can read the last checksummed identity from the locally owned admission
   directory with `ProcessIncarnationStore.readPublishedIdentity` and match both UUIDs against live
   registration. An incomplete ledger cannot supply a pin. Re-enroll the new pair and restart the Coordinator to load it. Do not copy enrollment
   from a task request. A receipt requires a live registration **and** an already-issued task;
   neither an enrollment nor a successful TLS handshake substitutes for those authorities.
+
+### Verified multipart training exports
+
+To select verified multipart for an ordered training export, configure the destination catalog
+with the exact `pangrova.artifact.storage-profile.name`, `pangrova.artifact.storage-profile.incarnation-id`
+and `pangrova.artifact.storage-profile.revision`. The profile must cover the destination directory
+on the same provider, bucket, endpoint, region and addressing mode. Set the profile option
+`artifact-write-mode` to `verified-multipart-v1`. Use `sse-type=AES256` without a key, or the
+provider's explicit KMS mode with `sse-kms-key-id`. S3 requires a 12-digit `expected-bucket-owner`,
+TLS, and a region-matching key ARN for `aws:kms`. OSS uses `KMS` and remains restricted to
+independently qualified deployments.
+
+Enroll the Worker on the private receipt channel before dispatch. The Coordinator freezes the
+transfer settings in the terminal stage. The Worker requires its own credentials and a live
+registered process for the original attempt. The private `POST /v1/task/generation-multipart`
+operation carries bounded control messages. Payload bytes stay on the Worker and storage path.
+
+Chunks larger than 8 MiB use the journal and an independent read of the completed version.
+Smaller chunks and chunks of exactly 8 MiB use the existing single-object write. The multipart
+settings apply only to multipart transfers. A missing acknowledgement, missing verification or
+mismatched digest prevents page adoption. Preserve the original transfer records for investigation
+if completion is uncertain. Never retry an uncertain upload as a new write.
 
 For a private OSS managed Blob definition, the Coordinator binds the execution ID, tenant and
 qualified table name to the live query. The Lance connector checks that scope before asking

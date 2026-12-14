@@ -1131,6 +1131,10 @@ public final class CoordinatorBootstrap {
                         verified.observedArtifacts().inventorySha256()));
     }
 
+    org.pangrova.coordinator.generation.GenerationMultipartEndpoint generationMultipart() {
+        return query.generationMultipart();
+    }
+
     org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange ordinaryFileExchange() {
         if (nativeDatasetControl == null || query == null || query.taskTracker() == null
                 || query.writeCommitTracker() == null) {

@@ -15,6 +15,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
+#include <filesystem>
 #include <ios>
 #include <regex>
 #include <stdexcept>
@@ -23,6 +25,26 @@
 namespace pangrova::resource {
 namespace {
 namespace model = Aws::S3::Model;
+
+// Use the same deployment-owned trust source as the independent range reader.
+// No task, storage policy or SDK fixture may supply a different trust path.
+const std::string& workerCaBundle() {
+  static const std::string bundle = [] {
+    const char* value = std::getenv("PANGROVA_NATIVE_S3_CA_BUNDLE");
+    if (!value) return std::string{};
+    const std::string path(value);
+    if (path.size() > 4096 || path.find_first_of("\r\n") != std::string::npos ||
+        !std::filesystem::path(path).is_absolute() || !std::filesystem::is_regular_file(path)) {
+      throw std::invalid_argument("Invalid Native S3 Worker CA bundle");
+    }
+    const auto size = std::filesystem::file_size(path);
+    if (size == 0 || size > 1024 * 1024) {
+      throw std::invalid_argument("Invalid Native S3 Worker CA bundle size");
+    }
+    return path;
+  }();
+  return bundle;
+}
 constexpr uint64_t kMinimumNonfinalBytes = 5ULL * 1024 * 1024;
 constexpr uint32_t kMaximumParts = NativeMultipartTransfer::kMaximumObjectBytes / NativeMultipartTransfer::kPartBytes;
 
@@ -82,7 +104,7 @@ S3SdkMultipartClient::S3SdkMultipartClient(Settings settings, std::string bucket
   config.region = settings.region.c_str();
   config.scheme = Aws::Http::Scheme::HTTPS;
   config.verifySSL = true;
-  config.caFile = settings.caFile.c_str();
+  config.caFile = workerCaBundle().c_str();
   config.useVirtualAddressing = !settings.pathStyle;
   config.payloadSigningPolicy = Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::Always;
   config.followRedirects = Aws::Client::FollowRedirectsPolicy::NEVER;

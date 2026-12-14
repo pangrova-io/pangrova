@@ -2782,6 +2782,13 @@ file {
     field { name: "tabular_output_cohort" number: 22 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.TabularOutputCohort" json_name: "tabularOutputCohort" }
     field { name: "tabular_output_schema" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "tabularOutputSchema" }
     field { name: "include_tabular_arrow_schema_ipc" number: 24 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "includeTabularArrowSchemaIpc" }
+    field { name: "verified_multipart" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.VerifiedMultipartWrite" json_name: "verifiedMultipart" }
+  }
+  message_type {
+    name: "VerifiedMultipartWrite"
+    field { name: "encryption" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "encryption" }
+    field { name: "kms_key_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "kmsKeyId" }
+    field { name: "expected_bucket_owner" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "expectedBucketOwner" }
   }
   message_type {
     name: "ModelBinding"

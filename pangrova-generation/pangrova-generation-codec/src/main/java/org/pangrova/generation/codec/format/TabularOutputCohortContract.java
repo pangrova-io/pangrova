@@ -90,6 +90,7 @@ public final class TabularOutputCohortContract {
     /** Validates canonical opt-in; legacy singleton output remains admitted unchanged. */
     public static Optional<TabularOutputCohortContract> fromBinding(ArtifactWriteBinding target) {
         if (target.getTabularOutputCohort() == TabularOutputCohort.TABULAR_OUTPUT_COHORT_UNSPECIFIED) {
+            if (target.hasVerifiedMultipart()) throw invalid("Multipart requires ordered tabular output");
             return Optional.empty();
         }
         if (target.getTabularOutputCohort() != TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1
@@ -108,6 +109,9 @@ public final class TabularOutputCohortContract {
         ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(storage);
         if (!storage.getRootUri().equals(target.getStagingUri())) {
             throw invalid("Ordered tabular cohort storage root differs from its immutable generation");
+        }
+        if (target.hasVerifiedMultipart()) {
+            ArtifactStorageAuthorityContract.requireVerifiedMultipart(target);
         }
         absoluteStorageUri(storage.getRootUri());
         return Optional.of(new TabularOutputCohortContract(target, MAX_PAGE_WRITE_BYTES));
@@ -164,9 +168,16 @@ public final class TabularOutputCohortContract {
                 : List.of());
     }
 
+    /** The exact one-part boundary stays on the original single-object path. */
+    public boolean requiresMultipart(long chunkBytes) {
+        return target.hasVerifiedMultipart()
+                && chunkBytes > org.pangrova.generation.api.execution.GenerationMultipart.PART_BYTES;
+    }
+
     /** Bounded private multipart metadata must retain the original ordered write allowance. */
     public void requireMultipartDraft(long chunkBytes, long reservedBytes, long maxSpillBytes) {
-        if (ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority).isEmpty()
+        if (!requiresMultipart(chunkBytes)
+                || ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority).isEmpty()
                 || chunkBytes <= 0 || chunkBytes > MAX_CHUNK_BYTES || reservedBytes < chunkBytes
                 || reservedBytes > maxWriteBytes || reservedBytes > maxSpillBytes) {
             throw invalid("Multipart draft exceeds its frozen versioned chunk or aggregate allowance");

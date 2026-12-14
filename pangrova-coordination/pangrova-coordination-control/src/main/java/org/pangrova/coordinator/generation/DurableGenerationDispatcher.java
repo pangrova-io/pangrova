@@ -19,8 +19,6 @@ import org.pangrova.generation.api.execution.GenerationMultipartControl;
 import org.pangrova.generation.api.page.GenerationLease;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStageRuntime.PreparedTask;
 import org.pangrova.persistence.generation.api.execution.GenerationMultipartJournal;
-import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
-import org.pangrova.protocol.v2.TabularOutputCohort;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.slf4j.Logger;
@@ -395,21 +393,18 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
 
     private static boolean supportsMultipartControl(SubmitTaskRequest bound) {
         return bound.taskRequest().getOperatorBindingsList().stream()
-                .filter(binding -> binding.hasOutputArtifact())
-                .map(binding -> binding.getOutputArtifact())
-                .filter(output -> output.getTabularOutputCohort()
-                        == TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)
-                .anyMatch(output -> output.hasStorageAuthority()
-                        && ArtifactStorageAuthorityContract.qualifiedVersionProvider(output.getStorageAuthority())
-                                .isPresent()
-                        && output.getStorageAuthority().getExactRevisionScopeSha256().size() == 32);
+                .anyMatch(binding -> binding.getOutputArtifact().hasVerifiedMultipart());
     }
 
     /** Internal task control for an already-issued canonical attempt. No capability is exposed to a client. */
     @org.pangrova.common.api.annotation.Internal
-    public Optional<GenerationMultipartControl> multipartControl(TaskAttemptId issued) {
+    public Optional<GenerationMultipartControl> multipartControl(
+            org.pangrova.coordination.api.membership.WorkerRegistrationIdentity peer, TaskAttemptId issued) {
         var attempt = active.get(issued.getTaskId());
         return attempt != null && issued.equals(attempt.boundIdentity)
+                && attempt.worker.workerId().equals(peer.workerId())
+                && attempt.worker.workerExecutionIdentity() != null
+                && attempt.worker.workerExecutionIdentity().toProto().equals(issued.getWorkerExecutionIdentity())
                 ? Optional.ofNullable(attempt.multipart) : Optional.empty();
     }
 
