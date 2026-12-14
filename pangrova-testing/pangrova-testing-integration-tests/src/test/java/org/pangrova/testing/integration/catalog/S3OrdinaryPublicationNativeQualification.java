@@ -65,14 +65,14 @@ public final class S3OrdinaryPublicationNativeQualification {
 
     private S3OrdinaryPublicationNativeQualification() {}
 
-    /** Only the isolated Linux child configured by the same Runner qualification may run this test. */
+    /** Only the isolated child configured by the same Runner qualification may run this test. */
     public static void main(String[] args) throws Exception {
         Path directory = Path.of(args[0]).toRealPath();
         Path caFile = directory.resolve("s3-test-ca.pem");
-        assertThat(System.getenv("SSL_CERT_FILE")).isEqualTo(caFile.toString());
+        assertThat(System.getenv("PANGROVA_NATIVE_S3_CA_BUNDLE")).isEqualTo(caFile.toString());
         var hash = Sha256Digests.sha256();
         try (var resource = java.util.Objects.requireNonNull(NativeLibraryLoader.class.getClassLoader()
-                    .getResourceAsStream("META-INF/native/linux/x86_64/libpangrova_native.so"));
+                    .getResourceAsStream(args[3]));
                 var input = new java.security.DigestInputStream(resource, hash)) {
             input.transferTo(java.io.OutputStream.nullOutputStream());
         }

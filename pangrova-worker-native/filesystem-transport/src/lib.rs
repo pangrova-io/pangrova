@@ -15,6 +15,8 @@ mod runtime;
 pub mod ffi;
 pub use runtime::{runtime, shutdown};
 
+mod s3_trust;
+pub use s3_trust::client_options as s3_client_options;
 mod s3_session;
 pub use s3_session::{S3Session, location};
 pub mod payload;

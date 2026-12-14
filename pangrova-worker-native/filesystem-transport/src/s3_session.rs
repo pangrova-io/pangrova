@@ -46,6 +46,7 @@ impl S3Session {
         let mut active = self.active.lock().unwrap_or_else(|failure| failure.into_inner());
         if active.is_none() {
             let mut builder = AmazonS3Builder::new()
+                .with_client_options(crate::s3_client_options()?)
                 .with_bucket_name(uri.host_str().ok_or("Missing versioned S3 bucket")?);
             for (key, value) in &self.options {
                 builder = builder.with_config(key.parse().map_err(|_| "Invalid Worker S3 option")?, value);

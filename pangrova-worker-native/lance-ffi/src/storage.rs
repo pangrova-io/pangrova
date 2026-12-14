@@ -180,6 +180,7 @@ impl StorageContext {
         if uri.scheme() != "s3" { return Err("Storage generations require the bound S3 backend".into()); }
         let (_, base) = object_store::ObjectStoreScheme::parse(&uri).map_err(|e| e.to_string())?;
         let mut builder = object_store::aws::AmazonS3Builder::new()
+            .with_client_options(pangrova_native_filesystem::s3_client_options()?)
             .with_bucket_name(uri.host_str().ok_or("Missing versioned S3 bucket")?);
         for (key, value) in &self.binding.options {
             builder = builder.with_config(key.parse().map_err(|_| "Invalid Worker S3 option")?, value);

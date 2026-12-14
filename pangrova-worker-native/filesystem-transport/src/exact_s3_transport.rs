@@ -47,7 +47,7 @@ pub(crate) async fn route(
 }
 
 pub fn client(url: &Url) -> Result<Client, String> {
-    Client::builder()
+    crate::s3_trust::http_client()?
         .https_only(url.scheme() == "https")
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

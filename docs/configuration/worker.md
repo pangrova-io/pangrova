@@ -458,6 +458,14 @@ absolute PEM trust bundle via the Worker process environment
 This does not activate public OSS Native I/O or accept task-supplied trust;
 certificate and hostname verification remain mandatory.
 
+For Native S3 exact-version reads and conditional creates, the Worker
+can add an operator-controlled PEM root bundle through
+`PANGROVA_NATIVE_S3_CA_BUNDLE`. Use an absolute path to a regular file
+of at most 1 MiB. The first S3 client loads it for the process. Restart
+the Worker to rotate these roots. An unset variable preserves system trust.
+The scoped SDK client and the range reader both verify the server name
+and certificate. Catalog and query options cannot supply this path.
+
 The standard Worker installs LOCAL, S3 and OSS file-space accessors through the
 shared filesystem SPI. The current governed COPY stage listener still requires
 its managed S3 cohort; ordinary FILE access or an OSS Blob factory does not

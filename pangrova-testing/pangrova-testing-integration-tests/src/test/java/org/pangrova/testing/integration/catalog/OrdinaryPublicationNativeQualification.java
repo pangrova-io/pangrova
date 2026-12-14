@@ -57,9 +57,9 @@ public final class OrdinaryPublicationNativeQualification {
     private OrdinaryPublicationNativeQualification() {}
 
     public static void main(String[] args) throws Exception {
-        boolean empty = args.length == 3 && "empty".equals(args[2]);
-        boolean multi = args.length == 3 && "multi".equals(args[2]);
-        boolean variable = args.length == 3 && "utf8".equals(args[2]);
+        boolean empty = "empty".equals(args[2]);
+        boolean multi = "multi".equals(args[2]);
+        boolean variable = "utf8".equals(args[2]);
         var initialText = variable ? OrdinaryPublicationNativeProducer.textRows(1, 97)
                 : List.<OrdinaryPublicationNativeProducer.TextRow>of();
         var initialRows = empty ? List.<Integer>of() : multi
@@ -76,7 +76,7 @@ public final class OrdinaryPublicationNativeQualification {
         var hash = org.pangrova.common.crypto.Sha256Digests.sha256();
         var loader = org.pangrova.worker.jni.NativeLibraryLoader.class.getClassLoader();
         try (var input = java.util.Objects.requireNonNull(
-                loader.getResourceAsStream("META-INF/native/linux/x86_64/libpangrova_native.so"));
+                loader.getResourceAsStream(args[3]));
                 var verified = new java.security.DigestInputStream(input, hash)) {
             verified.transferTo(java.io.OutputStream.nullOutputStream());
         }

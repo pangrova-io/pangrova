@@ -64,8 +64,7 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
         String manifestHash = hash(manifestPath);
         Path bundle = unique(jars, "pangrova-native-bundle-",
                 "-" + platform.classifier() + ".jar");
-        String nativeEntry = "META-INF/native/" + platform.resourceOs() + "/"
-                + platform.resourceArch() + "/" + platform.libraryFile();
+        String nativeEntry = nativeEntry();
         verifyOrigin(imageMode, lib, nativeLibrary, manifestPath, bundle, platform.classifier(),
                 nativeEntry, nativeHash, manifestHash);
         var inventory = new ArrayList<>(cliJars);
@@ -280,6 +279,11 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
                     + ", got " + matches);
         }
         return matches.get(0);
+    }
+
+    static String nativeEntry() {
+        var platform = Platform.current();
+        return "META-INF/native/" + platform.resourceOs() + "/" + platform.resourceArch() + "/" + platform.libraryFile();
     }
 
     static String classifier() { return Platform.current().classifier(); }

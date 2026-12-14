@@ -58,6 +58,7 @@ class IndependentLanceOrdinaryPublicationE2ETest {
     }
 
     private static void run(Path directory, String scenario) throws Exception {
+        directory = directory.toRealPath();
         var roles = LocalRuntimeArtifacts.fromRequiredProperties();
         String test = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         var log = directory.resolve("ordinary-native-worker.log");
@@ -67,11 +68,12 @@ class IndependentLanceOrdinaryPublicationE2ETest {
                 "--add-opens=java.base/java.util=ALL-UNNAMED", "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
                 "-cp", roles.workerClasspath() + File.pathSeparator + test,
                 (scenario.startsWith("s3") ? S3OrdinaryPublicationNativeQualification.class
-                        : OrdinaryPublicationNativeQualification.class).getName(), directory.toRealPath().toString(),
-                roles.nativeSha256(), scenario).redirectErrorStream(true).redirectOutput(log.toFile());
+                        : OrdinaryPublicationNativeQualification.class).getName(), directory.toString(),
+                roles.nativeSha256(), scenario, LocalRuntimeArtifacts.nativeEntry())
+                .redirectErrorStream(true).redirectOutput(log.toFile());
         if (scenario.startsWith("s3")) {
-            // Official rustls native-certs on the isolated Linux Worker; keep standard TLS verification enabled.
-            child.environment().put("SSL_CERT_FILE", directory.resolve("s3-test-ca.pem").toString());
+            // Add this fixture issuer only to the isolated Worker and preserve TLS peer verification.
+            child.environment().put("PANGROVA_NATIVE_S3_CA_BUNDLE", directory.resolve("s3-test-ca.pem").toString());
         } else {
             child.environment().put("PANGROVA_NATIVE_OSS_CA_BUNDLE", directory.resolve("oss-test-ca.pem").toString());
         }
