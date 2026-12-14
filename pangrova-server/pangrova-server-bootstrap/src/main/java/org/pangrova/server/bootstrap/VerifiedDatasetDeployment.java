@@ -1,5 +1,6 @@
 package org.pangrova.server.bootstrap;
 
+import org.pangrova.server.bootstrap.enums.ScalarReadKind;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -170,11 +171,6 @@ public final class VerifiedDatasetDeployment {
 
     /** Profile and process extracted together from one independently signed cohort. */
     public record ScalarReadCohort(String workerId, ScalarReadKind kind) {}
-
-    public enum ScalarReadKind {
-        SINGLE,
-        EXACT_TWO
-    }
 
     /** Publication requires both original roles or neither, on every participating process. */
     public static Optional<ScalarPublication> scalarPublication(Map<TrustedReleaseRole, VerifiedRole> grants) {

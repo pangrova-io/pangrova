@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.task.file;
 
+import org.pangrova.coordinator.query.execution.dispatch.task.file.enums.StageObjectOperation;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -44,7 +45,7 @@ public final class ListStageTask implements MetadataTask<ListStageStatement> {
         QualifiedTableName ref = FileSpaceTaskAuthority.resolve(statement.name(), context.session());
         UserIdentity user = FileSpaceTaskAuthority.requireUser(context.session());
         var selection = StageObjectSelection.select(access, client, ref, user, statement.path().orElse(""),
-                statement.directory(), statement.pattern(), StageObjectSelection.Operation.LIST);
+                statement.directory(), statement.pattern(), StageObjectOperation.LIST);
         List<TypedRow> rows = new ArrayList<>(selection.files().size());
         for (FileStat file : selection.files()) rows.add(row(ref, file));
         return new StatementResult(rows, COLUMNS, null, StatementCategory.QUERY);

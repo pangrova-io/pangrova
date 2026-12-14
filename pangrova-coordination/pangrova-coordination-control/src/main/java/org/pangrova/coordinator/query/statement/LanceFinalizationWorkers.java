@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.statement;
 
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.scheduler.api.enums.HealthState;
@@ -35,15 +36,15 @@ final class LanceFinalizationWorkers {
     }
 
     static Optional<Pair> select(List<WorkerInfo> active,
-            BiPredicate<WorkerInfo, LanceCompactionFinalWorkerLease.Role> qualified) {
+            BiPredicate<WorkerInfo, LanceFinalizationRole> qualified) {
         var ordered = active.stream().filter(LanceFinalizationWorkers::admitted)
                 .sorted(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                 .toList();
         for (var candidate : ordered) {
-            if (!qualified.test(candidate, LanceCompactionFinalWorkerLease.Role.PRODUCER)) continue;
+            if (!qualified.test(candidate, LanceFinalizationRole.PRODUCER)) continue;
             for (var observer : ordered) {
                 if (independent(candidate, observer)
-                        && qualified.test(observer, LanceCompactionFinalWorkerLease.Role.OBSERVER)) {
+                        && qualified.test(observer, LanceFinalizationRole.OBSERVER)) {
                     return Optional.of(new Pair(target(candidate), target(observer)));
                 }
             }
@@ -52,19 +53,19 @@ final class LanceFinalizationWorkers {
     }
 
     static void requireCurrent(Pair original, List<WorkerInfo> current,
-            BiPredicate<WorkerInfo, LanceCompactionFinalWorkerLease.Role> qualified) {
+            BiPredicate<WorkerInfo, LanceFinalizationRole> qualified) {
         var producer = registered(current, original.producer(), qualified,
-                LanceCompactionFinalWorkerLease.Role.PRODUCER);
+                LanceFinalizationRole.PRODUCER);
         var observer = registered(current, original.observer(), qualified,
-                LanceCompactionFinalWorkerLease.Role.OBSERVER);
+                LanceFinalizationRole.OBSERVER);
         if (!original.matches(new Pair(producer, observer))) {
             throw new IllegalStateException("Original Lance finalization registration has changed");
         }
     }
 
     private static Target registered(List<WorkerInfo> current, Target expected,
-            BiPredicate<WorkerInfo, LanceCompactionFinalWorkerLease.Role> qualified,
-            LanceCompactionFinalWorkerLease.Role role) {
+            BiPredicate<WorkerInfo, LanceFinalizationRole> qualified,
+            LanceFinalizationRole role) {
         var workers = current.stream().filter(worker -> worker.workerId().equals(expected.worker().workerId()))
                 .toList();
         if (workers.size() != 1 || !admitted(workers.get(0)) || !qualified.test(workers.get(0), role)) {

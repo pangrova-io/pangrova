@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
@@ -160,7 +161,7 @@ class LanceOrdinaryPlanResultTest {
                 LanceFinalizationReadPlan.from(admitted), attempt, settled.get(0))).isEqualTo(encoded);
         assertThatThrownBy(() -> new LanceFinalizationReadPlan(plan, reference, state.revision() + 1))
                 .hasMessageContaining("exact accepted source");
-        var locator = new LanceCompactionFinalCommand(1, LanceCompactionFinalWorkerLease.Role.PRODUCER,
+        var locator = new LanceCompactionFinalCommand(1, LanceFinalizationRole.PRODUCER,
                 plan.run().runId(), intent, "1".repeat(32), MANIFEST);
         var call = new LanceFinalizationSettlementExchange.Call(locator, 0, 0);
         var response = new LanceFinalizationSettlementExchange.Reply(call, 1,
@@ -359,16 +360,16 @@ class LanceOrdinaryPlanResultTest {
         var builder = finalWorker("builder");
         var observer = finalWorker("observer");
         var lease = new LanceCompactionFinalWorkerLease(owner, 3, 1, builder, observer,
-                LanceCompactionFinalWorkerLease.Role.OBSERVER, 16 * MIB, 32 * MIB);
+                LanceFinalizationRole.OBSERVER, 16 * MIB, 32 * MIB);
         lease.requireLocal(observer.workerId(), observer.identity());
         assertThatThrownBy(() -> lease.requireLocal(observer.workerId(), builder.identity()))
                 .hasMessageContaining("Worker incarnation");
         assertThatThrownBy(() -> new LanceCompactionFinalWorkerLease(owner, 3, 1, builder,
                 new LanceCompactionFinalWorkerLease.Target("alias", builder.identity()),
-                LanceCompactionFinalWorkerLease.Role.OBSERVER, 16 * MIB, 32 * MIB))
+                LanceFinalizationRole.OBSERVER, 16 * MIB, 32 * MIB))
                 .hasMessageContaining("distinct Workers");
         var changed = new LanceCompactionFinalWorkerLease(owner, 3, 1, builder, observer,
-                LanceCompactionFinalWorkerLease.Role.OBSERVER, 17 * MIB, 32 * MIB);
+                LanceFinalizationRole.OBSERVER, 17 * MIB, 32 * MIB);
         assertThat(lease.digest(request, admitted, identity, fixture.source(), profile()))
                 .isNotEqualTo(changed.digest(request, admitted, identity, fixture.source(), profile()));
         assertThat(lease.digest(request, LanceFinalizationReadPlan.from(admitted), identity, fixture.source(), profile()))

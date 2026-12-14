@@ -17,7 +17,7 @@ import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalReply;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
 import org.pangrova.transport.http.tls.PemMutualTls;
 import org.pangrova.observability.noop.NoOpTracingProvider;
@@ -105,8 +105,8 @@ class RemoteTaskDispatcherCopyTlsTest {
         var intent = "1".repeat(64);
         var digest = "2".repeat(64);
         var invocation = new SourcePrepareInvocation(new UUID(1, 1).toString(), intent, "a".repeat(32),
-                LanceCompactionFinalCommand.pageIndex(Role.PRODUCER),
-                LanceCompactionFinalCommand.afterPath(Role.PRODUCER), "test", HexFormat.of().parseHex(digest));
+                LanceCompactionFinalCommand.pageIndex(LanceFinalizationRole.PRODUCER),
+                LanceCompactionFinalCommand.afterPath(LanceFinalizationRole.PRODUCER), "test", HexFormat.of().parseHex(digest));
         var expected = new LanceCompactionFinalJoin(invocation.invocationId(), digest,
                 new LanceCompactionFinalWorkerLease.Target("worker-1", manager.workerExecutionIdentity()),
                 new LanceCompactionFinalJoin.PhysicalReads(8, 8, 1, 0, 0),
@@ -115,12 +115,12 @@ class RemoteTaskDispatcherCopyTlsTest {
                         new LanceCompactionFinalJoin.Metadata("s3://bucket/table/txn", 4, digest)));
         worker.installOriginalLanceFinalization(new LanceFinalizationResource((peer, locator) -> {
             assertThat(peer.getSubjectX500Principal().getName()).isEqualTo("CN=client");
-            locator.requireOriginal(Role.PRODUCER, invocation);
+            locator.requireOriginal(LanceFinalizationRole.PRODUCER, invocation);
             return expected;
         }, 1));
         worker.start();
         var content = new ByteArrayOutputStream();
-        LanceCompactionFinalCommand.from(Role.PRODUCER, invocation).writeTo(content);
+        LanceCompactionFinalCommand.from(LanceFinalizationRole.PRODUCER, invocation).writeTo(content);
         var request = HttpRequest.newBuilder(URI.create("https://localhost:" + worker.getCopyTaskTlsPort()
                         + LanceCompactionFinalCommand.PATH)).timeout(Duration.ofSeconds(10))
                 .header("Content-Type", "application/json").header("X-Internal-Auth", "test-secret")
@@ -130,7 +130,7 @@ class RemoteTaskDispatcherCopyTlsTest {
         var secure = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
         assertThat(secure.statusCode()).isEqualTo(200);
         try (var body = secure.body()) {
-            assertThat(LanceCompactionFinalReply.decode(body, Role.PRODUCER)).isEqualTo(expected);
+            assertThat(LanceCompactionFinalReply.decode(body, LanceFinalizationRole.PRODUCER)).isEqualTo(expected);
         }
         var plainRequest = HttpRequest.newBuilder(URI.create("http://localhost:" + worker.getPort()
                         + LanceCompactionFinalCommand.PATH)).timeout(Duration.ofSeconds(10))
@@ -150,8 +150,8 @@ class RemoteTaskDispatcherCopyTlsTest {
         var intent = "1".repeat(64);
         var digest = "2".repeat(64);
         var invocation = new SourcePrepareInvocation(new UUID(1, 1).toString(), intent, "a".repeat(32),
-                LanceCompactionFinalCommand.pageIndex(Role.OBSERVER),
-                LanceCompactionFinalCommand.afterPath(Role.OBSERVER), "test", HexFormat.of().parseHex(digest));
+                LanceCompactionFinalCommand.pageIndex(LanceFinalizationRole.OBSERVER),
+                LanceCompactionFinalCommand.afterPath(LanceFinalizationRole.OBSERVER), "test", HexFormat.of().parseHex(digest));
         var observed = new LanceCompactionVerifiedClosure.Observed(2, 1, 1, intent, digest, intent, digest, List.of(),
                 List.of(new CatalogObjectMembership.Required("s3://bucket/table/data/new.lance", 1)));
         var expected = new LanceCompactionFinalJoin(invocation.invocationId(), digest,
@@ -167,14 +167,14 @@ class RemoteTaskDispatcherCopyTlsTest {
                     LanceCompactionFinalCommand locator) {
                 assertThat(peer.getSubjectX500Principal().getName()).isEqualTo("CN=client");
                 if (!locator.invocationId().equals(invocation.invocationId())) return Optional.empty();
-                locator.requireOriginal(Role.OBSERVER, invocation);
+                locator.requireOriginal(LanceFinalizationRole.OBSERVER, invocation);
                 return Optional.of(expected);
             }
         }, 1));
         worker.start();
         var path = LanceCompactionFinalCommand.PATH + LanceCompactionFinalCommand.REPLY_SUFFIX;
         var content = new ByteArrayOutputStream();
-        LanceCompactionFinalCommand.from(Role.OBSERVER, invocation).writeTo(content);
+        LanceCompactionFinalCommand.from(LanceFinalizationRole.OBSERVER, invocation).writeTo(content);
         var secure = HttpRequest.newBuilder(URI.create("https://localhost:" + worker.getCopyTaskTlsPort() + path))
                 .header("Content-Type", "application/json").header("X-Internal-Auth", "test-secret")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(content.toByteArray())).build();
@@ -183,9 +183,9 @@ class RemoteTaskDispatcherCopyTlsTest {
         var response = client.send(secure, HttpResponse.BodyHandlers.ofInputStream());
         assertThat(response.statusCode()).isEqualTo(200);
         try (var body = response.body()) {
-            assertThat(LanceCompactionFinalReply.decode(body, Role.OBSERVER)).isEqualTo(expected);
+            assertThat(LanceCompactionFinalReply.decode(body, LanceFinalizationRole.OBSERVER)).isEqualTo(expected);
         }
-        var missing = new LanceCompactionFinalCommand(1, Role.OBSERVER, new UUID(1, 1), intent,
+        var missing = new LanceCompactionFinalCommand(1, LanceFinalizationRole.OBSERVER, new UUID(1, 1), intent,
                 "b".repeat(32), digest);
         var missingContent = new ByteArrayOutputStream();
         missing.writeTo(missingContent);

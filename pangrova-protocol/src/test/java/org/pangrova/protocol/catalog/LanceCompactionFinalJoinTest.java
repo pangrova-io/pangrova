@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -37,7 +38,7 @@ class LanceCompactionFinalJoinTest {
     @Test
     void sameJoinedProducerReplaysExactDigestAndChangingFinalBytesChangesIt() {
         var first = joined(MANIFEST, 42);
-        var lease = lease(50, LanceCompactionFinalWorkerLease.Role.PRODUCER);
+        var lease = lease(50, LanceFinalizationRole.PRODUCER);
         var proof = first.verifyOriginal(ISSUED, lease, IDENTITY, PRODUCER.workerId(), PRODUCER.identity());
         assertThat(joined(MANIFEST, 42).verifyOriginal(ISSUED, lease, IDENTITY,
                 PRODUCER.workerId(), PRODUCER.identity())).isEqualTo(proof);
@@ -47,17 +48,17 @@ class LanceCompactionFinalJoinTest {
 
     @Test
     void joinedProducerCannotSubstitutePathsOrExceedOriginalPhysicalGrant() {
-        var lease = lease(50, LanceCompactionFinalWorkerLease.Role.PRODUCER);
+        var lease = lease(50, LanceFinalizationRole.PRODUCER);
         assertThatThrownBy(() -> joined(ROOT + "/wrong.manifest", 42).verifyOriginal(ISSUED, lease, IDENTITY,
                 PRODUCER.workerId(), PRODUCER.identity())).hasMessageContaining("metadata reservation");
-        var smaller = lease(39, LanceCompactionFinalWorkerLease.Role.PRODUCER);
+        var smaller = lease(39, LanceFinalizationRole.PRODUCER);
         assertThatThrownBy(() -> joined(MANIFEST, 42).verifyOriginal(ISSUED, smaller, IDENTITY,
                 PRODUCER.workerId(), PRODUCER.identity())).hasMessageContaining("original invocation or grant");
     }
 
     @Test
     void verificationUsesAuthenticatedLiveWorkerNotTheResponseTarget() {
-        var lease = lease(50, LanceCompactionFinalWorkerLease.Role.OBSERVER);
+        var lease = lease(50, LanceFinalizationRole.OBSERVER);
         var producer = joined(MANIFEST, 42);
         assertThatThrownBy(() -> producer.verifyOriginal(ISSUED, lease, IDENTITY, PRODUCER.workerId(),
                 PRODUCER.identity())).hasMessageContaining("Worker incarnation");
@@ -68,20 +69,20 @@ class LanceCompactionFinalJoinTest {
     @Test
     void boundedReplyPreservesOriginalProducerAndObserverDigests() throws IOException {
         var producer = joined(MANIFEST, 42);
-        assertThat(decode(producer, LanceCompactionFinalWorkerLease.Role.PRODUCER)).isEqualTo(producer);
-        assertThatThrownBy(() -> decode(producer, LanceCompactionFinalWorkerLease.Role.OBSERVER))
+        assertThat(decode(producer, LanceFinalizationRole.PRODUCER)).isEqualTo(producer);
+        assertThatThrownBy(() -> decode(producer, LanceFinalizationRole.OBSERVER))
                 .isInstanceOf(IOException.class).hasMessageContaining("Unexpected role");
         var observed = new LanceCompactionVerifiedClosure.Observed(2, 4, 1, INTENT, REQUEST, INTENT, REQUEST,
                 List.of(), List.of(new CatalogObjectMembership.Required(ROOT + "/data/part.lance", 4)));
         var observer = new LanceCompactionFinalJoin(INVOCATION, REQUEST, OBSERVER, producer.reads(),
                 new LanceCompactionFinalJoin.Observation(observed));
-        assertThat(decode(observer, LanceCompactionFinalWorkerLease.Role.OBSERVER)).isEqualTo(observer);
+        assertThat(decode(observer, LanceFinalizationRole.OBSERVER)).isEqualTo(observer);
     }
 
     @Test
     void boundedReplyRejectsMissingWorkerOrReadEvidence() throws IOException {
         var producer = joined(MANIFEST, 42);
-        var role = LanceCompactionFinalWorkerLease.Role.PRODUCER;
+        var role = LanceFinalizationRole.PRODUCER;
         var outcome = (LanceCompactionFinalJoin.Frozen) producer.outcome();
         for (boolean missingWorker : new boolean[]{true, false}) {
             var malformed = new LanceCompactionFinalReply(1, producer.invocationId(), producer.requestSha256(),
@@ -93,7 +94,7 @@ class LanceCompactionFinalJoinTest {
     }
 
     private static LanceCompactionFinalJoin decode(LanceCompactionFinalJoin join,
-            LanceCompactionFinalWorkerLease.Role role) throws IOException {
+            LanceFinalizationRole role) throws IOException {
         var output = new ByteArrayOutputStream();
         LanceCompactionFinalReply.encode(join).writeTo(output);
         return LanceCompactionFinalReply.decode(new ByteArrayInputStream(output.toByteArray()), role);
@@ -101,14 +102,14 @@ class LanceCompactionFinalJoinTest {
 
     @Test
     void boundedCommandRetainsTheOriginalRoleAndIssuedLocator() throws IOException {
-        var role = LanceCompactionFinalWorkerLease.Role.PRODUCER;
+        var role = LanceFinalizationRole.PRODUCER;
         var command = LanceCompactionFinalCommand.from(role, ISSUED);
         var output = new ByteArrayOutputStream();
         command.writeTo(output);
         var decoded = LanceCompactionFinalCommand.decode(new ByteArrayInputStream(output.toByteArray()));
         assertThat(decoded).isEqualTo(command);
         decoded.requireOriginal(role, ISSUED);
-        assertThatThrownBy(() -> decoded.requireOriginal(LanceCompactionFinalWorkerLease.Role.OBSERVER, ISSUED))
+        assertThatThrownBy(() -> decoded.requireOriginal(LanceFinalizationRole.OBSERVER, ISSUED))
                 .hasMessageContaining("original issuance");
         assertThatThrownBy(() -> LanceCompactionFinalCommand.decode(
                 new ByteArrayInputStream(new byte[LanceCompactionFinalCommand.MAX_BYTES + 1])))
@@ -117,7 +118,7 @@ class LanceCompactionFinalJoinTest {
 
     @Test
     void privateFinalizationSealBindsOriginalRoleInvocationAndWorker() throws IOException {
-        var role = LanceCompactionFinalWorkerLease.Role.PRODUCER;
+        var role = LanceFinalizationRole.PRODUCER;
         var command = LanceCompactionFinalCommand.from(role, ISSUED);
         var lease = lease(50, role);
         var owner = lease.owner();
@@ -141,13 +142,13 @@ class LanceCompactionFinalJoinTest {
         var otherWorker = attempt.toBuilder().setWorkerExecutionIdentity(OBSERVER.identity().toProto()).build();
         assertThatThrownBy(() -> command.seal(otherWorker, lease))
                 .hasMessageContaining("original Worker assignment");
-        assertThatThrownBy(() -> command.seal(attempt, lease(50, LanceCompactionFinalWorkerLease.Role.OBSERVER)))
+        assertThatThrownBy(() -> command.seal(attempt, lease(50, LanceFinalizationRole.OBSERVER)))
                 .hasMessageContaining("original Worker assignment");
     }
 
     @Test
     void compactObserverProofReopensItsExactOriginalRetainedSubsetAndGeneratedMembers() throws IOException {
-        var role = LanceCompactionFinalWorkerLease.Role.OBSERVER;
+        var role = LanceFinalizationRole.OBSERVER;
         var issuance = new SourcePrepareInvocation(RUN.toString(), INTENT, INVOCATION,
                 LanceCompactionFinalCommand.pageIndex(role), LanceCompactionFinalCommand.afterPath(role),
                 "https://worker:8443/internal", HexFormat.of().parseHex(REQUEST));
@@ -189,8 +190,8 @@ class LanceCompactionFinalJoinTest {
 
     @Test
     void originalFinalRoleAssignmentRoundTripsItsExactEndpointsAndGrants() throws IOException {
-        var producer = lease(61, LanceCompactionFinalWorkerLease.Role.PRODUCER);
-        var observer = lease(42, LanceCompactionFinalWorkerLease.Role.OBSERVER);
+        var producer = lease(61, LanceFinalizationRole.PRODUCER);
+        var observer = lease(42, LanceFinalizationRole.OBSERVER);
         var producerEndpoint = java.net.URI.create("https://producer.invalid:8721" + LanceCompactionFinalCommand.PATH);
         var observerEndpoint = java.net.URI.create("https://observer.invalid:8127" + LanceCompactionFinalCommand.PATH);
         var exact = new LanceCompactionFinalAssignment(producer, producerEndpoint, observer, observerEndpoint);
@@ -217,7 +218,7 @@ class LanceCompactionFinalJoinTest {
                         new LanceCompactionFinalJoin.Metadata(TXN, 16, REQUEST)));
     }
 
-    private static LanceCompactionFinalWorkerLease lease(long bytes, LanceCompactionFinalWorkerLease.Role role) {
+    private static LanceCompactionFinalWorkerLease lease(long bytes, LanceFinalizationRole role) {
         var owner = new ExecutionAnchor(RUN.toString(), "coordinator", "process", 1, Instant.EPOCH,
                 Instant.ofEpochMilli(10));
         return new LanceCompactionFinalWorkerLease(owner, 1, 1, PRODUCER, OBSERVER, role, bytes, 1024);

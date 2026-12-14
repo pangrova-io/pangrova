@@ -2,7 +2,7 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 
 import java.net.URI;
 import java.util.Objects;
@@ -16,7 +16,7 @@ public record LanceCompactionFinalAssignment(LanceCompactionFinalWorkerLease pro
         Objects.requireNonNull(observer);
         requireEndpoint(producerEndpoint);
         requireEndpoint(observerEndpoint);
-        if (producer.role() != Role.PRODUCER || observer.role() != Role.OBSERVER
+        if (producer.role() != LanceFinalizationRole.PRODUCER || observer.role() != LanceFinalizationRole.OBSERVER
                 || !producer.owner().equals(observer.owner())
                 || producer.controlEpoch() != observer.controlEpoch()
                 || producer.deadlineEpochMs() != observer.deadlineEpochMs()
@@ -51,7 +51,7 @@ public record LanceCompactionFinalAssignment(LanceCompactionFinalWorkerLease pro
 
     /** A retained assignment does not by itself permit contact; live Worker qualification is still required. */
     public void requireDispatch(LanceCompactionAuthority.FinalizationDispatch dispatch) {
-        boolean producing = dispatch.lease().role() == Role.PRODUCER;
+        boolean producing = dispatch.lease().role() == LanceFinalizationRole.PRODUCER;
         if (!dispatch.lease().equals(producing ? producer : observer)
                 || !dispatch.privateEndpoint().equals(producing ? producerEndpoint : observerEndpoint)
                 || !dispatch.originalProducer().equals(producing

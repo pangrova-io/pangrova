@@ -1,5 +1,6 @@
 package org.pangrova.worker.task.report;
 
+import org.pangrova.worker.exception.OriginalTaskMissingReplyException;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.enums.StorageType;
@@ -87,7 +88,7 @@ final class RemoteGenerationMultipartControl implements GenerationMultipartContr
     private State record(GenerationMultipartCall.Builder request, Predicate<State> confirmed) {
         try {
             return cursor(request);
-        } catch (OriginalTaskControlExchange.MissingReply missing) {
+        } catch (OriginalTaskMissingReplyException missing) {
             var observed = load(request.getOrdinal());
             if (!confirmed.test(observed)) throw missing;
             return observed;

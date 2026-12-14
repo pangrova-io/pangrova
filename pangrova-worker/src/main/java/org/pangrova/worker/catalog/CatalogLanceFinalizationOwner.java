@@ -9,7 +9,7 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.worker.http.endpoint.LanceFinalizationResource;
@@ -129,8 +129,8 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
         }
     }
 
-    static void requireRole(Role role, Completion completion) {
-        if ((completion instanceof Produce) != (role == Role.PRODUCER)) {
+    static void requireRole(LanceFinalizationRole role, Completion completion) {
+        if ((completion instanceof Produce) != (role == LanceFinalizationRole.PRODUCER)) {
             throw new IllegalArgumentException("Lance finalization differs from its original bounded assigned role");
         }
     }
@@ -165,7 +165,7 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
         locator.requireSeal(issued.seal(), assignment);
         var original = CatalogLanceFinalizationResources.Original.from(context, issued.seal().getAttempt());
         issued.requireLiveRegistration().run();
-        if (assignment.role() == Role.OBSERVER) {
+        if (assignment.role() == LanceFinalizationRole.OBSERVER) {
             var prior = observerReplies.reopen(locator, issued.seal());
             if (prior.isPresent()) {
                 requireCurrentRole(issued);
@@ -203,7 +203,7 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
     @Override
     public Optional<LanceCompactionFinalJoin> reopenReply(X509Certificate caller, LanceCompactionFinalCommand locator)
             throws IOException {
-        if (locator.role() != Role.OBSERVER) return Optional.empty();
+        if (locator.role() != LanceFinalizationRole.OBSERVER) return Optional.empty();
         var issued = resolver.requireIssued(caller, locator);
         var assignment = issued.context().role().assignment();
         locator.requireOriginal(assignment.role(), issued.context().role().invocation());

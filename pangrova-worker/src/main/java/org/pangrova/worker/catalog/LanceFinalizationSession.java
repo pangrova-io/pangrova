@@ -1,5 +1,6 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
@@ -24,11 +25,11 @@ import java.util.function.Supplier;
 
 /** One local Native finalization session; a registered Worker host retains publication and drain authority. */
 final class LanceFinalizationSession implements AutoCloseable {
-    enum Role { PRODUCER, OBSERVER }
 
     record Run(LanceFinalizationReadPlan admission, LanceCompactionAuthority.StageSource original,
             LanceCompactionAuthority.FinalIdentity identity, LanceOrdinaryRewriteGroup.Profile profile,
-            ObjectStoreExecutionBinding storage, long deadline, long readBytes, long memoryBytes, Role role) {
+            ObjectStoreExecutionBinding storage, long deadline, long readBytes, long memoryBytes,
+            LanceFinalizationRole role) {
         Run {
             Objects.requireNonNull(role);
             var accepted = original.accepted();
@@ -114,7 +115,7 @@ final class LanceFinalizationSession implements AutoCloseable {
             long handle = LanceFinalizationNativeCalls.open(original.accepted().toByteArray(),
                     original.orderedReceipts().stream().map(v -> v.toByteArray()).toArray(byte[][]::new),
                     HEX.parseHex(original.completeMembershipSha256()), run.storage().toByteArray(),
-                    run.nativeProfile(), run.deadline(), run.readBytes(), run.role() == Role.OBSERVER);
+                    run.nativeProfile(), run.deadline(), run.readBytes(), run.role() == LanceFinalizationRole.OBSERVER);
             if (handle == 0) throw new IllegalStateException("Original Native finalization scope is absent");
             return new LanceFinalizationSession(run, handle, requireOwned, node, arbitrator);
         } catch (RuntimeException | Error failure) {
@@ -159,7 +160,7 @@ final class LanceFinalizationSession implements AutoCloseable {
 
     void freeze() {
         call(() -> {
-            requireRole(Role.PRODUCER);
+            requireRole(LanceFinalizationRole.PRODUCER);
             var id = run.identity();
             LanceFinalizationNativeCalls.freeze(handle, HEX.parseHex(id.intentSha256()),
                     uuid(id.transactionId()), id.timestampEpochNanos());
@@ -169,14 +170,14 @@ final class LanceFinalizationSession implements AutoCloseable {
 
     LanceFinalizationNativeCalls.FrozenOutput output(int index) {
         return call(() -> {
-            requireRole(Role.PRODUCER);
+            requireRole(LanceFinalizationRole.PRODUCER);
             return Objects.requireNonNull(LanceFinalizationNativeCalls.output(handle, index));
         });
     }
 
     void read(int index, long offset, byte[] target) {
         call(() -> {
-            requireRole(Role.PRODUCER);
+            requireRole(LanceFinalizationRole.PRODUCER);
             LanceFinalizationNativeCalls.read(handle, index, offset, target);
             return null;
         });
@@ -184,7 +185,7 @@ final class LanceFinalizationSession implements AutoCloseable {
 
     void beginProviderRead(long bytes) {
         call(() -> {
-            requireRole(Role.PRODUCER);
+            requireRole(LanceFinalizationRole.PRODUCER);
             LanceFinalizationNativeCalls.beginProviderRead(handle, bytes);
             return null;
         });
@@ -192,7 +193,7 @@ final class LanceFinalizationSession implements AutoCloseable {
 
     void finishProviderRead(long verifiedBytes) {
         call(() -> {
-            requireRole(Role.PRODUCER);
+            requireRole(LanceFinalizationRole.PRODUCER);
             LanceFinalizationNativeCalls.finishProviderRead(handle, verifiedBytes);
             return null;
         });
@@ -210,7 +211,7 @@ final class LanceFinalizationSession implements AutoCloseable {
 
     Observed observe(LanceCompactionAuthority.FinalMetadataReceipts receipts) {
         return call(() -> {
-            requireRole(Role.OBSERVER);
+            requireRole(LanceFinalizationRole.OBSERVER);
             var id = run.identity();
             if (!id.equals(receipts.identity())) {
                 throw new IllegalArgumentException("Readback differs from its original final metadata reservation");
@@ -240,7 +241,7 @@ final class LanceFinalizationSession implements AutoCloseable {
                 .putLong(value.getLeastSignificantBits()).array();
     }
 
-    private void requireRole(Role expected) {
+    private void requireRole(LanceFinalizationRole expected) {
         if (run.role() != expected) throw new IllegalStateException("Wrong original Lance finalization role");
     }
 

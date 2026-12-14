@@ -1,8 +1,9 @@
 package org.pangrova.coordinator.query.statement;
 
+import org.pangrova.protocol.catalog.enums.LanceCompactionStageOperation;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceCompactionStageExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationObjectExchange;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Output;
@@ -18,12 +19,12 @@ import java.util.stream.Collectors;
 final class LanceFinalizationOriginalObjects {
     private LanceFinalizationOriginalObjects() {}
 
-    static Object execute(LanceCompactionAuthority.FinalPublication publication, Role role,
+    static Object execute(LanceCompactionAuthority.FinalPublication publication, LanceFinalizationRole role,
             LanceFinalizationObjectExchange.Call call) throws IOException {
         var operation = call.operation();
         if (role != call.locator().role()
-                || (role == Role.OBSERVER && operation != LanceCompactionStageExchange.Operation.ACTIVE
-                        && operation != LanceCompactionStageExchange.Operation.VERIFIED)) {
+                || (role == LanceFinalizationRole.OBSERVER && operation != LanceCompactionStageOperation.ACTIVE
+                        && operation != LanceCompactionStageOperation.VERIFIED)) {
             throw new IllegalArgumentException("Lance finalization operation is not allowed for the original role");
         }
         var identity = publication.identity();

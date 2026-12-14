@@ -5,7 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.MemoryPressure;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceFinalizationQualification;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningQualification;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
@@ -31,11 +31,11 @@ class LanceFinalizationWorkersTest {
         var observer = worker("observer", "worker-d", PRIVATE_PORT, 4, 5);
         var workers = List.of(alias, observer, producer, insecure, sameDomain);
         var pair = LanceFinalizationWorkers.select(workers,
-                (worker, role) -> role == Role.OBSERVER || worker == producer).orElseThrow();
+                (worker, role) -> role == LanceFinalizationRole.OBSERVER || worker == producer).orElseThrow();
         assertThat(pair.producer().worker().workerId()).isEqualTo("p");
         assertThat(pair.observer().origin().toString()).isEqualTo("https://worker-d:8443");
         assertThat(LanceFinalizationWorkers.select(workers,
-                (worker, role) -> role == Role.PRODUCER && worker == producer)).isEmpty();
+                (worker, role) -> role == LanceFinalizationRole.PRODUCER && worker == producer)).isEmpty();
     }
 
     @Test
@@ -52,7 +52,7 @@ class LanceFinalizationWorkersTest {
         assertThatThrownBy(() -> LanceFinalizationWorkers.requireCurrent(pair, List.of(producer, rebound),
                 (worker, role) -> true)).hasMessageContaining("registration has changed");
         assertThatThrownBy(() -> LanceFinalizationWorkers.requireCurrent(pair, registered,
-                (worker, role) -> role == Role.PRODUCER)).hasMessageContaining("uniquely registered Worker");
+                (worker, role) -> role == LanceFinalizationRole.PRODUCER)).hasMessageContaining("uniquely registered Worker");
     }
 
     @Test
@@ -61,14 +61,14 @@ class LanceFinalizationWorkersTest {
         var observer = worker("observer", "worker-b", PRIVATE_PORT, 2, 2);
         var live = new AtomicReference<>(List.of(producer, observer));
         var shared = Sha256Digests.sha256Hex(producer.capabilityInventory().toByteArray());
-        var producerRole = new LanceFinalizationQualification(Role.PRODUCER, "a".repeat(64), shared);
-        var observerRole = new LanceFinalizationQualification(Role.OBSERVER, "b".repeat(64), shared);
+        var producerRole = new LanceFinalizationQualification(LanceFinalizationRole.PRODUCER, "a".repeat(64), shared);
+        var observerRole = new LanceFinalizationQualification(LanceFinalizationRole.OBSERVER, "b".repeat(64), shared);
         var bindings = new LanceFinalizationPeerEnrollments(List.of(
                 new LanceFinalizationPeerEnrollments.Enrollment(producer, producerRole, "c".repeat(64)),
                 new LanceFinalizationPeerEnrollments.Enrollment(observer, observerRole, "d".repeat(64))), live::get);
         var pair = bindings.select().orElseThrow();
         bindings.requireCurrent(pair);
-        assertThat(bindings.qualifies(producer, Role.OBSERVER)).isFalse();
+        assertThat(bindings.qualifies(producer, LanceFinalizationRole.OBSERVER)).isFalse();
         live.set(List.of(producer, worker("observer", "worker-b", PRIVATE_PORT, 2, 3)));
         assertThat(bindings.select()).isEmpty();
         assertThatThrownBy(() -> bindings.requireCurrent(pair)).hasMessageContaining("registered Worker");
@@ -146,7 +146,7 @@ class LanceFinalizationWorkersTest {
                         .setCode(org.pangrova.protocol.catalog.LanceRecordedPlanningCommand.JOINED_CODE)).build();
         assertThat(LanceRecordedPlanningDispatch.requireJoined(first,
                 org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult.drained(joined))).isEqualTo(joined);
-        var finalRole = org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role.PRODUCER;
+        var finalRole = org.pangrova.protocol.catalog.enums.LanceFinalizationRole.PRODUCER;
         var command = new org.pangrova.protocol.catalog.LanceCompactionFinalCommand(1, finalRole,
                 run, "a".repeat(64), "b".repeat(32), "c".repeat(64));
         var other = worker("observer", "worker-b", PRIVATE_PORT, 2, 2);

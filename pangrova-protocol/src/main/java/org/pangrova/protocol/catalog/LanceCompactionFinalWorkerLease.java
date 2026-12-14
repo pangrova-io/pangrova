@@ -3,6 +3,7 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 
@@ -12,9 +13,7 @@ import java.util.Objects;
 /** Exact assignment facts to bind a durable invocation, not proof of Worker authentication or task drain. */
 @Internal
 public record LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long controlEpoch, long deadlineEpochMs,
-        Target producer, Target observer, Role role, long readBytes, long memoryBytes) {
-    public enum Role { PRODUCER, OBSERVER }
-
+        Target producer, Target observer, LanceFinalizationRole role, long readBytes, long memoryBytes) {
     public record Target(String workerId, WorkerExecutionIdentity identity) {
         public Target {
             if (workerId == null || workerId.isBlank()) {
@@ -40,7 +39,7 @@ public record LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long contro
     }
 
     public Target target() {
-        return role == Role.PRODUCER ? producer : observer;
+        return role == LanceFinalizationRole.PRODUCER ? producer : observer;
     }
 
     /** Both values come from live authenticated registration, never from request payload alone. */

@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import io.substrait.proto.Plan;
 import org.apache.arrow.flight.FlightClient;
 import org.apache.arrow.flight.Location;
@@ -91,8 +92,8 @@ final class ScalarIndexSelectedReadQualification {
         var dependencies = new WorkerNativeDatasetControl.Dependencies(discovery::getActiveWorkers,
                 () -> { throw new IllegalStateException("Read does not own a write journal"); }, () -> fence, () -> 1L);
         var actual = org.pangrova.worker.jni.NativeCapabilityLoader.loadInventory().inventory();
-        var profile = segments == 1 ? org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.ReadProfile.SINGLE
-                : org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.ReadProfile.EXACT_TWO;
+        var profile = segments == 1 ? org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.SINGLE
+                : org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.EXACT_TWO;
         var release = new org.pangrova.protocol.catalog.LanceScalarIndexReadQualification(
                 "b".repeat(64), org.pangrova.common.crypto.Sha256Digests.sha256Hex(actual.toByteArray()), profile);
         runtime.executor().setScalarReadQualification(

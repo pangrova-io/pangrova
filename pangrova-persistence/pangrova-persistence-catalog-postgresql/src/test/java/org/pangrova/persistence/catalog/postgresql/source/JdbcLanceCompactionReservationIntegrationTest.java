@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.api.io.TempDir;
@@ -490,9 +491,9 @@ class JdbcLanceCompactionReservationIntegrationTest {
         var producer = finalWorker("producer");
         var observer = finalWorker("observer");
         var produceLease = new LanceCompactionFinalWorkerLease(owner, 1, request.deadlineEpochMs(), producer, observer,
-                LanceCompactionFinalWorkerLease.Role.PRODUCER, BYTE_BUDGET, 12 * BYTE_BUDGET);
+                LanceFinalizationRole.PRODUCER, BYTE_BUDGET, 12 * BYTE_BUDGET);
         var observeLease = new LanceCompactionFinalWorkerLease(owner, 1, request.deadlineEpochMs(), producer, observer,
-                LanceCompactionFinalWorkerLease.Role.OBSERVER, BYTE_BUDGET, 12 * BYTE_BUDGET);
+                LanceFinalizationRole.OBSERVER, BYTE_BUDGET, 12 * BYTE_BUDGET);
         var produce = new LanceCompactionAuthority.FinalizationDispatch(admission, reservation, request, profile,
                 produceLease, URI.create("https://producer.invalid:8443" + LanceCompactionFinalCommand.PATH), Optional.empty());
         var observe = new LanceCompactionAuthority.FinalizationDispatch(admission, reservation, request, profile,

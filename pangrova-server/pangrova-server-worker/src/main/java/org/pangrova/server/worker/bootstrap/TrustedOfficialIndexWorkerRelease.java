@@ -5,7 +5,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.LanceOfficialIndexQualification;
 import org.pangrova.protocol.catalog.LanceScalarIndexWorkerQualification;
 import org.pangrova.protocol.catalog.LanceScalarIndexReadQualification;
-import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.ReadProfile;
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -69,8 +69,8 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
             var acceptance = proof.acceptance();
             var cohort = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarReadCohort(proof);
             var profile = switch (cohort.kind()) {
-                case SINGLE -> ReadProfile.SINGLE;
-                case EXACT_TWO -> ReadProfile.EXACT_TWO;
+                case SINGLE -> NativeScalarIndexReadProfile.SINGLE;
+                case EXACT_TWO -> NativeScalarIndexReadProfile.EXACT_TWO;
             };
             return new LanceScalarIndexReadQualification(acceptance.acceptanceSha256(),
                     proof.observedArtifacts().inventorySha256(), profile);

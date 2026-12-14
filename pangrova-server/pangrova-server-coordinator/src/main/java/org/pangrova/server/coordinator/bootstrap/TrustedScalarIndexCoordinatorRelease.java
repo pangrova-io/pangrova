@@ -1,11 +1,12 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.server.bootstrap.enums.ScalarReadKind;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts.ScalarQualificationResolver;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget;
-import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.ReadProfile;
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole;
 import org.pangrova.server.bootstrap.VerifiedDatasetDeployment;
@@ -62,10 +63,10 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
         }
     }
 
-    static ReadProfile readProfile(VerifiedDatasetDeployment.ScalarReadKind kind) {
+    static NativeScalarIndexReadProfile readProfile(ScalarReadKind kind) {
         return switch (kind) {
-            case SINGLE -> ReadProfile.SINGLE;
-            case EXACT_TWO -> ReadProfile.EXACT_TWO;
+            case SINGLE -> NativeScalarIndexReadProfile.SINGLE;
+            case EXACT_TWO -> NativeScalarIndexReadProfile.EXACT_TWO;
         };
     }
 

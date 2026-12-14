@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.task.file;
 
+import org.pangrova.coordinator.query.execution.dispatch.task.file.enums.StageObjectOperation;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -55,7 +56,7 @@ public final class RemoveStageTask implements MetadataTask<RemoveStageStatement>
         QualifiedTableName ref = FileSpaceTaskAuthority.resolve(statement.name(), context.session());
         UserIdentity user = FileSpaceTaskAuthority.requireUser(context.session());
         var selection = StageObjectSelection.select(access, lister, ref, user, statement.path().orElse(""),
-                statement.directory(), statement.pattern(), StageObjectSelection.Operation.REMOVE);
+                statement.directory(), statement.pattern(), StageObjectOperation.REMOVE);
         List<TypedRow> rows = new ArrayList<>(selection.files().size());
         for (FileStat file : selection.files()) {
             FileAccessGrant deletion = access.stageDelete(user, ref.catalog(), ref.schema(), ref.table(),

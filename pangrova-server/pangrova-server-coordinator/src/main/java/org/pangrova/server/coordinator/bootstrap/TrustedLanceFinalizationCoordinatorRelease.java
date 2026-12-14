@@ -5,7 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.query.statement.LanceFinalizationPeerEnrollments;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.query.statement.LanceCompactionPeerIdentity;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceFinalizationQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 
@@ -44,8 +44,8 @@ public record TrustedLanceFinalizationCoordinatorRelease(List<WorkerRelease> wor
                 throw new IllegalArgumentException("Lance finalization requires distinct enrolled Worker identities");
             }
             var role = project(worker.verified()).role();
-            producer |= role == Role.PRODUCER;
-            observer |= role == Role.OBSERVER;
+            producer |= role == LanceFinalizationRole.PRODUCER;
+            observer |= role == LanceFinalizationRole.OBSERVER;
         }
         if (!producer || !observer) throw new IllegalArgumentException("Expected both independent Lance Worker roles");
     }
@@ -60,8 +60,8 @@ public record TrustedLanceFinalizationCoordinatorRelease(List<WorkerRelease> wor
     private static LanceFinalizationQualification project(TrustedReleaseEvidence.VerifiedRole proof) {
         var acceptance = proof.acceptance();
         var role = switch (acceptance.role()) {
-            case LANCE_COMPACT_FINAL_PRODUCER -> Role.PRODUCER;
-            case LANCE_COMPACT_FINAL_OBSERVER -> Role.OBSERVER;
+            case LANCE_COMPACT_FINAL_PRODUCER -> LanceFinalizationRole.PRODUCER;
+            case LANCE_COMPACT_FINAL_OBSERVER -> LanceFinalizationRole.OBSERVER;
             default -> throw new IllegalArgumentException("Expected original Lance finalization release evidence");
         };
         return LanceFinalizationQualification.fromVerifiedCohorts(role, acceptance.cohorts(),

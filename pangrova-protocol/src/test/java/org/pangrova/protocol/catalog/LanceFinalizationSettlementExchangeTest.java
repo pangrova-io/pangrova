@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -31,7 +32,7 @@ class LanceFinalizationSettlementExchangeTest {
     }
 
     private static LanceFinalizationSettlementExchange.Call request(long page, int group) {
-        var locator = new LanceCompactionFinalCommand(1, LanceCompactionFinalWorkerLease.Role.PRODUCER, RUN,
+        var locator = new LanceCompactionFinalCommand(1, LanceFinalizationRole.PRODUCER, RUN,
                 SHA, "1".repeat(32), SHA);
         return new LanceFinalizationSettlementExchange.Call(locator, page, group);
     }

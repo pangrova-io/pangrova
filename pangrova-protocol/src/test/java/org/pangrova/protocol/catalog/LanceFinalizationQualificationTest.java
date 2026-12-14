@@ -1,7 +1,7 @@
 package org.pangrova.protocol.catalog;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 
 import java.util.Set;
 
@@ -14,15 +14,15 @@ class LanceFinalizationQualificationTest {
 
     @Test
     void onlyTheIndependentlyAcceptedS3RoleAndCohortAreUsable() {
-        var producer = LanceFinalizationQualification.fromVerifiedCohorts(Role.PRODUCER,
+        var producer = LanceFinalizationQualification.fromVerifiedCohorts(LanceFinalizationRole.PRODUCER,
                 Set.of(LanceFinalizationQualification.COHORT), ACCEPTANCE, INVENTORY);
-        producer.requireRole(Role.PRODUCER);
+        producer.requireRole(LanceFinalizationRole.PRODUCER);
         assertThat(producer.nativeInventorySha256()).isEqualTo(INVENTORY);
-        assertThatThrownBy(() -> producer.requireRole(Role.OBSERVER)).hasMessageContaining("another release role");
-        assertThatThrownBy(() -> LanceFinalizationQualification.fromVerifiedCohorts(Role.PRODUCER,
+        assertThatThrownBy(() -> producer.requireRole(LanceFinalizationRole.OBSERVER)).hasMessageContaining("another release role");
+        assertThatThrownBy(() -> LanceFinalizationQualification.fromVerifiedCohorts(LanceFinalizationRole.PRODUCER,
                 Set.of("LANCE15:OSS:ORDINARY:COMPACT:FINALIZATION_V1"), ACCEPTANCE, INVENTORY))
                 .hasMessageContaining("original Lance S3");
-        assertThatThrownBy(() -> LanceFinalizationQualification.fromVerifiedCohorts(Role.PRODUCER,
+        assertThatThrownBy(() -> LanceFinalizationQualification.fromVerifiedCohorts(LanceFinalizationRole.PRODUCER,
                 Set.of(LanceFinalizationQualification.COHORT, "LANCE"), ACCEPTANCE, INVENTORY))
                 .hasMessageContaining("original Lance S3");
     }

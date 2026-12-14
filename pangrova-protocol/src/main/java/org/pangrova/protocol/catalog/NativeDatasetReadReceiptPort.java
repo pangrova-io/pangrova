@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput;
 import io.substrait.proto.Plan;
@@ -277,10 +278,10 @@ public interface NativeDatasetReadReceiptPort {
     }
 
     record ScalarReadTarget(String workerId, WorkerExecutionIdentity identity, CapabilityInventory inventory,
-            NativeScalarIndexReadCodec.ReadProfile profile) implements QualifiedIndexReadTarget {
+            NativeScalarIndexReadProfile profile) implements QualifiedIndexReadTarget {
         /** Bind the original, independently qualified single-segment reader. */
         public ScalarReadTarget(String workerId, WorkerExecutionIdentity identity, CapabilityInventory inventory) {
-            this(workerId, identity, inventory, NativeScalarIndexReadCodec.ReadProfile.SINGLE);
+            this(workerId, identity, inventory, NativeScalarIndexReadProfile.SINGLE);
         }
 
         public ScalarReadTarget {

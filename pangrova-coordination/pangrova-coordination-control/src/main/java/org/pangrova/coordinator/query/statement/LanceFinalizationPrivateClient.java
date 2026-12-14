@@ -1,11 +1,12 @@
 package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.coordinator.exception.LanceUnconfirmedTransportException;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalReply;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Target;
 
 import javax.net.ssl.SSLException;
@@ -59,8 +60,9 @@ final class LanceFinalizationPrivateClient implements LanceFinalizationSequence.
         var command = LanceCompactionFinalCommand.from(dispatch.lease().role(), issued);
         try {
             return exchange(dispatch, command, endpoint);
-        } catch (UnconfirmedTransport original) {
-            if (command.role() != Role.OBSERVER || clock.millis() >= dispatch.lease().deadlineEpochMs()) {
+        } catch (LanceUnconfirmedTransportException original) {
+            if (command.role() != LanceFinalizationRole.OBSERVER
+                    || clock.millis() >= dispatch.lease().deadlineEpochMs()) {
                 throw original;
             }
             // A read-only same-origin lookup never submits the task again.
@@ -71,12 +73,6 @@ final class LanceFinalizationPrivateClient implements LanceFinalizationSequence.
                 original.addSuppressed(unavailable);
                 throw original;
             }
-        }
-    }
-
-    private static final class UnconfirmedTransport extends IOException {
-        UnconfirmedTransport(IOException cause) {
-            super("Original Lance Worker dispatch outcome is unknown", cause);
         }
     }
 
@@ -125,7 +121,7 @@ final class LanceFinalizationPrivateClient implements LanceFinalizationSequence.
         } catch (ExecutionException failure) {
             pending.cancel(true);
             if (failure.getCause() instanceof IOException transport && !(transport instanceof SSLException)) {
-                throw new UnconfirmedTransport(transport);
+                throw new LanceUnconfirmedTransportException(transport);
             }
             throw new IOException("Original Lance Worker dispatch did not return a valid response", failure);
         } catch (TimeoutException timeout) {

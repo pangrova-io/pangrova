@@ -4,7 +4,7 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceCompactionFinalAssignment;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -88,8 +88,8 @@ final class JdbcLanceFinalAssignment {
                 WHERE fingerprint=? AND (after_path=? OR after_path=?) LIMIT 1
                 """)) {
             query.setString(1, reservation.fingerprint());
-            query.setString(2, LanceCompactionFinalCommand.afterPath(Role.PRODUCER));
-            query.setString(3, LanceCompactionFinalCommand.afterPath(Role.OBSERVER));
+            query.setString(2, LanceCompactionFinalCommand.afterPath(LanceFinalizationRole.PRODUCER));
+            query.setString(3, LanceCompactionFinalCommand.afterPath(LanceFinalizationRole.OBSERVER));
             try (var row = query.executeQuery()) {
                 if (row.next()) {
                     throw new IllegalStateException("Cannot infer a new Lance role assignment for an issued finalizer");

@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
@@ -71,7 +72,7 @@ public record LanceFinalizationPlanContext(CompactionPlan plan, SourceTableKey k
                 || role.assignment().deadlineEpochMs() > deadline || !original.tenant().equals(request.tenant())
                 || !original.datasetUri().equals(identity.root())
                 || !original.exactRevisionScopeSha256().equals(identity.scopeSha256())
-                || (locator.role() == LanceCompactionFinalWorkerLease.Role.OBSERVER) != (originalProducer != null)) {
+                || (locator.role() == LanceFinalizationRole.OBSERVER) != (originalProducer != null)) {
             throw new IOException("Lance finalization context changed the original task");
         }
         var readPlan = new LanceFinalizationReadPlan(plan, original, tableRevision);

@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
@@ -271,9 +272,9 @@ public interface LanceCompactionAuthority {
     /** Applies the same qualified Worker-pair check before either side uses a dispatch. */
     static void requireOriginalWorkerPair(LanceCompactionFinalWorkerLease lease,
             Optional<LanceCompactionFinalWorkerLease> originalProducer) {
-        boolean readingBack = lease.role() == LanceCompactionFinalWorkerLease.Role.OBSERVER;
+        boolean readingBack = lease.role() == LanceFinalizationRole.OBSERVER;
         if (readingBack != originalProducer.isPresent() || originalProducer.filter(producer ->
-                producer.role() != LanceCompactionFinalWorkerLease.Role.PRODUCER
+                producer.role() != LanceFinalizationRole.PRODUCER
                         || !producer.producer().equals(lease.producer())
                         || !producer.observer().equals(lease.observer())).isPresent()) {
             throw new IllegalArgumentException("Lance finalization changed the original Worker pair");
@@ -353,7 +354,7 @@ public interface LanceCompactionAuthority {
         }
 
         public void requireOriginal(SourcePrepareInvocation original, LanceCompactionFinalWorkerLease role) {
-            LanceCompactionFinalCommand.from(LanceCompactionFinalWorkerLease.Role.OBSERVER, original)
+            LanceCompactionFinalCommand.from(LanceFinalizationRole.OBSERVER, original)
                     .requireSeal(seal, role);
         }
 
@@ -416,7 +417,7 @@ public interface LanceCompactionAuthority {
             Objects.requireNonNull(worker);
             Objects.requireNonNull(next);
             if (workerId == null || workerId.isBlank()
-                    || dispatch.lease().role() != LanceCompactionFinalWorkerLease.Role.OBSERVER
+                    || dispatch.lease().role() != LanceFinalizationRole.OBSERVER
                     || !(joined.outcome() instanceof LanceCompactionFinalJoin.Observation)) {
                 throw new IllegalArgumentException("Lance compaction adoption requires the actual original observer");
             }

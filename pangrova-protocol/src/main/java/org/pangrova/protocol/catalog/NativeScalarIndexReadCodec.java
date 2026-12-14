@@ -6,6 +6,7 @@ import io.substrait.proto.Plan;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.function.declaration.FunctionBindingDeclarations;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
@@ -43,41 +44,18 @@ public final class NativeScalarIndexReadCodec {
 
     private NativeScalarIndexReadCodec() {}
 
-    /** Wire forms, selected by installed release evidence, never by the request alone. */
-    public enum ReadProfile {
-        SINGLE,
-        EXACT_TWO;
-
-        private void requireLimit(LanceScalarIndexReadPlanRequest request) {
-            if (this == SINGLE ? request.hasMaxIndexContributors()
-                    : !request.hasMaxIndexContributors() || request.getMaxIndexContributors() != 2) {
-                throw invalid("Scalar plan contributor count differs from its original read profile");
-            }
-        }
-
-        private boolean exactRoster(ByteString single, List<ByteString> contributors) {
-            if (this == SINGLE) {
-                return single.size() == 16 && contributors.isEmpty();
-            }
-            return single.isEmpty() && contributors.size() == 2
-                    && contributors.stream().allMatch(value -> value.size() == 16)
-                    && ByteString.unsignedLexicographicalComparator().compare(
-                            contributors.get(0), contributors.get(1)) < 0;
-        }
-    }
-
     /** Only the original durable accepted authority supplies the manifest receipt and complete seal. */
     public static LanceScalarIndexReadPlanRequest plan(AcceptedSourceSnapshot snapshot,
             CatalogExecutionBinding catalog, int fieldId, List<String> projection,
             NativeDatasetReadReceiptPort.ReadPlanningLimits limits, SourceExactClosureAuthority authority) {
-        return plan(snapshot, catalog, fieldId, projection, limits, authority, ReadProfile.SINGLE);
+        return plan(snapshot, catalog, fieldId, projection, limits, authority, NativeScalarIndexReadProfile.SINGLE);
     }
 
     /** Build the manifest-only request under the read profile chosen by the qualified host. */
     public static LanceScalarIndexReadPlanRequest plan(AcceptedSourceSnapshot snapshot,
             CatalogExecutionBinding catalog, int fieldId, List<String> projection,
             NativeDatasetReadReceiptPort.ReadPlanningLimits limits, SourceExactClosureAuthority authority,
-            ReadProfile profile) {
+            NativeScalarIndexReadProfile profile) {
         limits.requireCurrent();
         var original = authority.selectAcceptedExactMembers(snapshot, List.of());
         var request = LanceScalarIndexReadPlanRequest.newBuilder()
@@ -86,7 +64,7 @@ public final class NativeScalarIndexReadCodec {
                 .setMetadataBudgetBytes(Math.min(limits.metadataBytes(),
                         NativeDatasetReadReceiptPort.MAX_INDEX_METADATA_BYTES))
                 .setManifestOnly(NativeDatasetReadReceiptCodec.encodeSelected(snapshot, original, List.of()));
-        if (profile == ReadProfile.EXACT_TWO) request.setMaxIndexContributors(2);
+        if (profile == NativeScalarIndexReadProfile.EXACT_TWO) request.setMaxIndexContributors(2);
         var result = request.build();
         requirePlan(result, catalog, profile);
         limits.requireCurrent();
@@ -96,13 +74,13 @@ public final class NativeScalarIndexReadCodec {
     /** Validate the original bounded manifest-only planning request and recover its accepted source. */
     public static AcceptedSourceSnapshot requirePlan(LanceScalarIndexReadPlanRequest request,
             CatalogExecutionBinding catalog) {
-        return requirePlan(request, catalog, ReadProfile.SINGLE);
+        return requirePlan(request, catalog, NativeScalarIndexReadProfile.SINGLE);
     }
 
     /** Validate the bounded manifest and contributor limit under the installed read profile. */
     public static AcceptedSourceSnapshot requirePlan(LanceScalarIndexReadPlanRequest request,
-            CatalogExecutionBinding catalog, ReadProfile profile) {
-        profile.requireLimit(request);
+            CatalogExecutionBinding catalog, NativeScalarIndexReadProfile profile) {
+        requireLimit(profile, request);
         if (!request.getUnknownFields().asMap().isEmpty() || !request.hasAcceptedSnapshot()
                 || !request.hasManifestOnly() || !request.hasFieldId() || request.getFieldId() < 0
                 || request.getDeadlineEpochMs() <= 0 || request.getMetadataBudgetBytes() <= 0
@@ -123,23 +101,23 @@ public final class NativeScalarIndexReadCodec {
     /** The Native plan derives field name, UUID, physical population and requirements from its real manifest. */
     public static List<Required> requireResult(LanceScalarIndexReadPlanRequest original,
             LanceScalarIndexReadPlanResult result) {
-        return requireResult(original, result, ReadProfile.SINGLE);
+        return requireResult(original, result, NativeScalarIndexReadProfile.SINGLE);
     }
 
     /** Validate the immutable contributor roster and exact physical dependencies for this read profile. */
     public static List<Required> requireResult(LanceScalarIndexReadPlanRequest original,
-            LanceScalarIndexReadPlanResult result, ReadProfile profile) {
+            LanceScalarIndexReadPlanResult result, NativeScalarIndexReadProfile profile) {
         var source = requirePlan(original, original.getAcceptedSnapshot().getCatalog(), profile);
         requireResultIdentity(original, result, profile);
         return requiredObjects(result, source);
     }
 
     private static void requireResultIdentity(LanceScalarIndexReadPlanRequest original,
-            LanceScalarIndexReadPlanResult result, ReadProfile profile) {
+            LanceScalarIndexReadPlanResult result, NativeScalarIndexReadProfile profile) {
         if (!result.getUnknownFields().asMap().isEmpty() || !result.getSdkJoined()
                 || !result.getAcceptedSnapshot().equals(original.getAcceptedSnapshot())
                 || !result.hasFieldId() || result.getFieldId() != original.getFieldId()
-                || !profile.exactRoster(result.getSegmentUuid(), result.getContributorUuidsList())
+                || !exactRoster(profile, result.getSegmentUuid(), result.getContributorUuidsList())
                 || result.getPhysicalRows() <= 0
                 || result.getPhysicalRows() > MAX_ROWS || result.getObjectsCount() <= 0
                 || result.getObjectsCount() > MAX_SELECTED_OBJECTS
@@ -175,13 +153,13 @@ public final class NativeScalarIndexReadCodec {
     /** Hydrate precisely the real Native plan with original accepted object revisions; no new provider observation. */
     public static LanceScalarIndexReadSelection bind(LanceScalarIndexReadPlanRequest original,
             LanceScalarIndexReadPlanResult plan, long equality, SourceExactClosureAuthority authority) {
-        return bind(original, plan, equality, authority, ReadProfile.SINGLE);
+        return bind(original, plan, equality, authority, NativeScalarIndexReadProfile.SINGLE);
     }
 
     /** Bind the qualified roster and original accepted object versions without another provider observation. */
     public static LanceScalarIndexReadSelection bind(LanceScalarIndexReadPlanRequest original,
             LanceScalarIndexReadPlanResult plan, long equality, SourceExactClosureAuthority authority,
-            ReadProfile profile) {
+            NativeScalarIndexReadProfile profile) {
         var catalog = original.getAcceptedSnapshot().getCatalog();
         var source = requirePlan(original, catalog, profile);
         var required = requireResult(original, plan, profile);
@@ -206,16 +184,17 @@ public final class NativeScalarIndexReadCodec {
     /** Decode wire consistency only. This is not a Worker/deployment qualification or authority to grant reads. */
     public static NativeDatasetReadReceiptCodec.SelectedReadReceipts requireSelection(
             LanceScalarIndexReadSelection selection, CatalogExecutionBinding catalog) {
-        return requireSelection(selection, catalog, ReadProfile.SINGLE);
+        return requireSelection(selection, catalog, NativeScalarIndexReadProfile.SINGLE);
     }
 
     /** Validate the selected immutable receipts under the independently qualified wire form. */
     public static NativeDatasetReadReceiptCodec.SelectedReadReceipts requireSelection(
-            LanceScalarIndexReadSelection selection, CatalogExecutionBinding catalog, ReadProfile profile) {
+            LanceScalarIndexReadSelection selection, CatalogExecutionBinding catalog,
+            NativeScalarIndexReadProfile profile) {
         if (!selection.getUnknownFields().asMap().isEmpty() || !selection.hasAcceptedSnapshot()
                 || !selection.hasExactReadReceipts() || !selection.hasFieldId() || selection.getFieldId() < 0
                 || !validField(selection.getFieldName()) || !selection.hasEqualsI64()
-                || !profile.exactRoster(selection.getSegmentUuid(), selection.getContributorUuidsList())
+                || !exactRoster(profile, selection.getSegmentUuid(), selection.getContributorUuidsList())
                 || selection.getPhysicalRows() <= 0
                 || selection.getPhysicalRows() > MAX_ROWS || selection.getExactReadReceipts().getObjectsCount() <= 0
                 || selection.getExactReadReceipts().getObjectsCount() > MAX_SELECTED_OBJECTS
@@ -349,12 +328,12 @@ public final class NativeScalarIndexReadCodec {
 
     /** Construct the original private split after matching its actual typed query predicate. */
     public static DataSplit split(String sourceId, LanceScalarIndexReadSelection selection, Plan original) {
-        return split(sourceId, selection, original, ReadProfile.SINGLE);
+        return split(sourceId, selection, original, NativeScalarIndexReadProfile.SINGLE);
     }
 
     /** Keep the exact selected qualified roster bound to the original query predicate. */
     public static DataSplit split(String sourceId, LanceScalarIndexReadSelection selection, Plan original,
-            ReadProfile profile) {
+            NativeScalarIndexReadProfile profile) {
         var accepted = selection.getAcceptedSnapshot();
         requireSelection(selection, accepted.getCatalog(), profile);
         requireOriginalPredicate(original, sourceId, selection);
@@ -377,6 +356,24 @@ public final class NativeScalarIndexReadCodec {
     private static boolean validField(String name) {
         return !name.isEmpty() && name.length() <= MAX_FIELD_NAME_LENGTH && name.chars().allMatch(ch -> ch == '_'
                 || ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9');
+    }
+
+    private static void requireLimit(NativeScalarIndexReadProfile profile, LanceScalarIndexReadPlanRequest request) {
+        if (profile == NativeScalarIndexReadProfile.SINGLE ? request.hasMaxIndexContributors()
+                : !request.hasMaxIndexContributors() || request.getMaxIndexContributors() != 2) {
+            throw invalid("Scalar plan contributor count differs from its original read profile");
+        }
+    }
+
+    private static boolean exactRoster(NativeScalarIndexReadProfile profile, ByteString single,
+            List<ByteString> contributors) {
+        if (profile == NativeScalarIndexReadProfile.SINGLE) {
+            return single.size() == 16 && contributors.isEmpty();
+        }
+        return single.isEmpty() && contributors.size() == 2
+                && contributors.stream().allMatch(value -> value.size() == 16)
+                && ByteString.unsignedLexicographicalComparator().compare(
+                        contributors.get(0), contributors.get(1)) < 0;
     }
 
     private static IllegalArgumentException invalid(String message) { return new IllegalArgumentException(message); }

@@ -1,7 +1,7 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -30,20 +30,23 @@ public record LanceCompactionFinalReply(int version, String invocationId, String
     }
 
     /** Reads a bounded reply for the role already assigned by the caller. */
-    public static LanceCompactionFinalJoin decode(InputStream input, Role expected) throws IOException {
+    public static LanceCompactionFinalJoin decode(InputStream input, LanceFinalizationRole expected)
+            throws IOException {
         return decode(CompactionStageFrames.read(input, CompactionStageFrames.MAX_REPLY_BYTES,
                 LanceCompactionFinalReply.class), expected);
     }
 
     /** Decode an already bounded response without copying the received bytes. */
-    public static LanceCompactionFinalJoin decode(CompactionStageFrames.Frame frame, Role expected) throws IOException {
+    public static LanceCompactionFinalJoin decode(
+            CompactionStageFrames.Frame frame, LanceFinalizationRole expected) throws IOException {
         if (frame.size() > CompactionStageFrames.MAX_REPLY_BYTES) throw new IOException("Lance final reply too large");
         return decode(frame.read(LanceCompactionFinalReply.class), expected);
     }
 
-    private static LanceCompactionFinalJoin decode(LanceCompactionFinalReply reply, Role expected) throws IOException {
+    private static LanceCompactionFinalJoin decode(
+            LanceCompactionFinalReply reply, LanceFinalizationRole expected) throws IOException {
         Objects.requireNonNull(expected);
-        if (reply == null || (reply.frozen() != null) != (expected == Role.PRODUCER)) {
+        if (reply == null || (reply.frozen() != null) != (expected == LanceFinalizationRole.PRODUCER)) {
             throw new IOException("Unexpected role in Lance finalization reply");
         }
         if (reply.invocationId() == null || reply.requestSha256() == null || reply.worker() == null

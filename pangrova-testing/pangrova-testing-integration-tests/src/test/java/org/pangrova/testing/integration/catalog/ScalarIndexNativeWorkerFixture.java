@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import com.sun.net.httpserver.HttpServer;
 import org.pangrova.observability.noop.NoOpMetricsProvider;
 import org.pangrova.observability.noop.NoOpTracingProvider;
@@ -69,8 +70,8 @@ public final class ScalarIndexNativeWorkerFixture implements AutoCloseable {
                 segments);
         var scalar = new NativeScalarIndexControl(workerId, tasks, catalogs, memory,
                 reporter.scalarIndexProof().orElseThrow(), scalarQualification, actual);
-        var profile = segments == 1 ? org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.ReadProfile.SINGLE
-                : org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.ReadProfile.EXACT_TWO;
+        var profile = segments == 1 ? org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.SINGLE
+                : org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.EXACT_TWO;
         var readQualification = new org.pangrova.protocol.catalog.LanceScalarIndexReadQualification(
                 "b".repeat(64), org.pangrova.common.crypto.Sha256Digests.sha256Hex(actual.toByteArray()), profile);
         var read = qualifiedRead

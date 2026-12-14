@@ -1,7 +1,7 @@
 package org.pangrova.server.worker.bootstrap;
 
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceFinalizationQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
@@ -33,8 +33,8 @@ public record TrustedLanceFinalizationWorkerRelease(TrustedReleaseEvidence.Verif
     private static LanceFinalizationQualification qualificationOf(TrustedReleaseEvidence.VerifiedRole proof) {
         var acceptance = proof.acceptance();
         var role = switch (acceptance.role()) {
-            case LANCE_COMPACT_FINAL_PRODUCER -> Role.PRODUCER;
-            case LANCE_COMPACT_FINAL_OBSERVER -> Role.OBSERVER;
+            case LANCE_COMPACT_FINAL_PRODUCER -> LanceFinalizationRole.PRODUCER;
+            case LANCE_COMPACT_FINAL_OBSERVER -> LanceFinalizationRole.OBSERVER;
             default -> throw new IllegalArgumentException("Expected an independently verified Lance finalization role");
         };
         return LanceFinalizationQualification.fromVerifiedCohorts(role, acceptance.cohorts(),

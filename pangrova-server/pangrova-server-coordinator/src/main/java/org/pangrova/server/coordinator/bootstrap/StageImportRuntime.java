@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.coordinator.file.importing.enums.StageImportChildObservation;
 import org.pangrova.protocol.storage.ExactStagePreparationQualification;
 import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader;
 import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority;
@@ -312,7 +313,7 @@ final class StageImportRuntime implements AutoCloseable {
     }
 
     /** Completes the internal exact handoff only after the current authenticated owner confirms the original claim. */
-    StageImportChildWriter.ChildObservation handoffFrozenNativeWrite(RemoteTaskDispatcher dispatcher,
+    StageImportChildObservation handoffFrozenNativeWrite(RemoteTaskDispatcher dispatcher,
             QueryStateJournal journal, UserIdentity actor, org.pangrova.file.api.importing.StageImportManifest manifest,
             ExecutionAnchor anchor) {
         var writer = requireFrozenWriter();
@@ -324,7 +325,7 @@ final class StageImportRuntime implements AutoCloseable {
             return writer.startFrozen(imports, manifest, qualified.input(), claim, actor, qualified.permit(), true);
         }
         if (imports.observeCommittedFrozenWrite(manifest.importId(), manifest.sha256(), actor, anchor).isPresent()) {
-            return StageImportChildWriter.ChildObservation.ACCEPTED;
+            return StageImportChildObservation.ACCEPTED;
         }
         var prepared = FrozenStageNativeInput.requireStarted(imports, manifest, actor, anchor, exactKeys);
         var restored = qualifyNativeWriter(frozenNativeChild.orElseThrow(), prepared);

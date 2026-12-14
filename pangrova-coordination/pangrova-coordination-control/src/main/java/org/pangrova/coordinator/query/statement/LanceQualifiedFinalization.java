@@ -23,7 +23,7 @@ import org.pangrova.protocol.catalog.LanceFinalizationObjectExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationSourceExchange;
 import org.pangrova.protocol.catalog.LanceOriginalSourceInventory;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
@@ -163,7 +163,7 @@ public final class LanceQualifiedFinalization {
             reply = transport.execute(dispatch, issued);
         }
         var released = lifecycle.retainJoined(event);
-        return dispatch.lease().role() == Role.OBSERVER
+        return dispatch.lease().role() == LanceFinalizationRole.OBSERVER
                 ? reply.withObserverDrain(new FinalObserverDrain(seal, released)) : reply;
     }
 
@@ -251,9 +251,10 @@ public final class LanceQualifiedFinalization {
     }
 
     private static LanceCompactionFinalAssignment assignment(Grants grants, LanceFinalizationWorkers.Pair pair) {
-        return new LanceCompactionFinalAssignment(lease(grants, pair, Role.PRODUCER, grants.producerReadBytes()),
+        return new LanceCompactionFinalAssignment(
+                lease(grants, pair, LanceFinalizationRole.PRODUCER, grants.producerReadBytes()),
                 pair.producer().origin().resolve(LanceCompactionFinalCommand.PATH),
-                lease(grants, pair, Role.OBSERVER, grants.observerReadBytes()),
+                lease(grants, pair, LanceFinalizationRole.OBSERVER, grants.observerReadBytes()),
                 pair.observer().origin().resolve(LanceCompactionFinalCommand.PATH));
     }
 
@@ -262,7 +263,7 @@ public final class LanceQualifiedFinalization {
     }
 
     private static LanceCompactionFinalWorkerLease lease(Grants grants, LanceFinalizationWorkers.Pair pair,
-            Role role, long readBytes) {
+            LanceFinalizationRole role, long readBytes) {
         return new LanceCompactionFinalWorkerLease(grants.owner(), grants.controlEpoch(), grants.deadlineEpochMs(),
                 pair.producer().worker(), pair.observer().worker(), role, readBytes, grants.memoryBytes());
     }

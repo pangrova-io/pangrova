@@ -9,7 +9,7 @@ import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
-import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.ReadProfile;
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.protocol.execution.BoundExecutionPlan;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.StageResourceGrant;
@@ -26,7 +26,7 @@ public final class ScalarReadPlannerAcceptanceProbe {
 
     public static DataSplit select(CatalogDescriptor descriptor, NativeDatasetReadReceiptPort control,
             WorkerInfo worker, QuerySession session, AcceptedSourceSnapshot snapshot, SnapshotPinOwner pin,
-            int fieldId, Plan plan, List<QuerySplit> original, ReadProfile profile) {
+            int fieldId, Plan plan, List<QuerySplit> original, NativeScalarIndexReadProfile profile) {
         var ports = new NativeReadReceiptPorts();
         ports.bind(catalog -> Optional.of(control));
         var planner = new NativePartitionReadPlanner(catalog -> {

@@ -4,7 +4,7 @@ import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalReply;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
 import java.io.IOException;
@@ -32,7 +32,7 @@ final class LanceFinalizationObserverReplies {
 
     void retainClosed(LanceCompactionFinalCommand command, TaskAdmissionSealRequest seal,
             LanceCompactionFinalJoin reply) throws IOException {
-        if (command.role() != Role.OBSERVER || reply.outcome().role() != Role.OBSERVER
+        if (command.role() != LanceFinalizationRole.OBSERVER || reply.outcome().role() != LanceFinalizationRole.OBSERVER
                 || !command.invocationId().equals(reply.invocationId())
                 || !command.requestSha256().equals(reply.requestSha256())
                 || !command.taskId().equals(seal.getAttempt().getTaskId())) {
@@ -62,7 +62,7 @@ final class LanceFinalizationObserverReplies {
                 throw new IllegalArgumentException("Lance observer replay changed its original task seal");
             }
         }
-        return Optional.of(LanceCompactionFinalReply.decode(retained.frame(), Role.OBSERVER));
+        return Optional.of(LanceCompactionFinalReply.decode(retained.frame(), LanceFinalizationRole.OBSERVER));
     }
 
     private void expire(long now) {

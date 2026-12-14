@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
@@ -78,7 +79,7 @@ class LanceRecordedPlanningTransportTest {
                     UUID.randomUUID().toString(), UUID.randomUUID().toString());
             var peer = new IssuedCompactionStages.Peer("original-worker", identity);
             var locator = new org.pangrova.protocol.catalog.LanceCompactionFinalCommand(1,
-                    org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role.PRODUCER,
+                    org.pangrova.protocol.catalog.enums.LanceFinalizationRole.PRODUCER,
                     UUID.randomUUID(), "a".repeat(64), "b".repeat(32), "c".repeat(64));
             var reads = new AtomicInteger();
             var endpoint = LanceFinalizationTaskEndpoint.bind((authenticated, command) -> {

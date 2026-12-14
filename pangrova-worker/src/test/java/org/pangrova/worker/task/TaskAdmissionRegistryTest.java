@@ -1,5 +1,6 @@
 package org.pangrova.worker.task;
 
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.worker.exception.TaskAdmissionException;
 
 import org.junit.jupiter.api.Test;
@@ -99,7 +100,7 @@ class TaskAdmissionRegistryTest {
     void originalFinalizationRemainsOwnedUntilItsOwnNativeRelease() {
         var registry = new TaskAdmissionRegistry(3, NOW);
         var run = java.util.UUID.randomUUID();
-        var role = org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role.PRODUCER;
+        var role = org.pangrova.protocol.catalog.enums.LanceFinalizationRole.PRODUCER;
         var command = new org.pangrova.protocol.catalog.LanceCompactionFinalCommand(1, role,
                 run, "a".repeat(64), "b".repeat(32), "c".repeat(64));
         var execution = new org.pangrova.execution.api.ownership.ExecutionAnchor(run.toString(), "owner", "instance",

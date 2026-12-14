@@ -1,5 +1,6 @@
 package org.pangrova.server.worker.bootstrap;
 
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -104,7 +105,7 @@ class TrustedOfficialIndexWorkerReleaseTest {
                 Optional.empty(), Optional.empty(), Optional.of(selected), Optional.empty(), Optional.empty());
         var qualification = deployment.indexRoles("two-reader").scalarReadQualification().orElseThrow();
         assertThat(qualification.profile())
-                .isEqualTo(org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.ReadProfile.EXACT_TWO);
+                .isEqualTo(org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.EXACT_TWO);
         assertThat(deployment.indexRoles("single-reader").scalarReadQualification()).isEmpty();
     }
 

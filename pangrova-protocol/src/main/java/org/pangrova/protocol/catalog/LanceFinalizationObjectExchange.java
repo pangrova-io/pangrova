@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceCompactionStageOperation;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.pangrova.common.api.annotation.Internal;
 
@@ -13,7 +14,7 @@ public final class LanceFinalizationObjectExchange {
 
     private LanceFinalizationObjectExchange() {}
 
-    public record Call(LanceCompactionFinalCommand locator, LanceCompactionStageExchange.Operation operation,
+    public record Call(LanceCompactionFinalCommand locator, LanceCompactionStageOperation operation,
             JsonNode data) {
         public Call {
             Objects.requireNonNull(locator);

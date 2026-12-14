@@ -1,5 +1,6 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -29,7 +30,7 @@ class LanceFinalizationStageFeedTest {
     private static final String SHA = "a".repeat(64);
     private static final UUID RUN = new UUID(0, 7);
     private static final LanceCompactionFinalCommand LOCATOR = new LanceCompactionFinalCommand(1,
-            LanceCompactionFinalWorkerLease.Role.OBSERVER, RUN, SHA, "1".repeat(32), SHA);
+            LanceFinalizationRole.OBSERVER, RUN, SHA, "1".repeat(32), SHA);
 
     @Test
     void checksLiveAdmissionAndStreamsOneGroupAtATimeInOriginalOrder() throws IOException {

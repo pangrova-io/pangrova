@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import com.google.protobuf.ByteString;
 import io.substrait.proto.Expression;
 import io.substrait.proto.FilterRel;
@@ -110,7 +111,7 @@ class NativeScalarIndexReadCodecTest {
         assertThat(split.getFileDetail().getLanceScalarIndex()).isEqualTo(selection);
         assertThat(split.getFileDetail().hasScanPartition()).isFalse();
 
-        var profile = NativeScalarIndexReadCodec.ReadProfile.EXACT_TWO;
+        var profile = NativeScalarIndexReadProfile.EXACT_TWO;
         var multiRequest = NativeScalarIndexReadCodec.plan(snapshot, catalog, 7, List.of("key", "payload"),
                 NativeDatasetReadReceiptPort.ReadPlanningLimits.standard(), authority, profile);
         assertThat(multiRequest.getMaxIndexContributors()).isEqualTo(2);

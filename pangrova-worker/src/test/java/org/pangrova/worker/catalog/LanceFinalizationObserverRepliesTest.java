@@ -7,7 +7,7 @@ import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalReply;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
@@ -33,16 +33,16 @@ class LanceFinalizationObserverRepliesTest {
     void replaysOnlyTheExactClosedObservationAndOriginalSeal() throws Exception {
         var replies = new LanceFinalizationObserverReplies(Clock.fixed(Instant.EPOCH, ZoneOffset.UTC),
                 CompactionStageFrames.MAX_REPLY_BYTES);
-        var original = command('c', Role.OBSERVER);
+        var original = command('c', LanceFinalizationRole.OBSERVER);
         var seal = seal(original, 30);
         assertThat(replies.reopen(original, seal)).isEmpty();
         var observed = observed(original);
         replies.retainClosed(original, seal, observed);
         assertThat(replies.reopen(original, seal)).contains(observed);
         assertThatThrownBy(() -> replies.reopen(original, seal(original, 31))).hasMessageContaining("original task seal");
-        var other = command('d', Role.OBSERVER);
+        var other = command('d', LanceFinalizationRole.OBSERVER);
         assertThat(replies.reopen(other, seal(other, 30))).isEmpty();
-        var producer = command('c', Role.PRODUCER);
+        var producer = command('c', LanceFinalizationRole.PRODUCER);
         assertThatThrownBy(() -> replies.retainClosed(producer, seal(producer, 30), observed))
                 .hasMessageContaining("Only the original joined Lance observation");
     }
@@ -55,8 +55,8 @@ class LanceFinalizationObserverRepliesTest {
             @Override public Clock withZone(ZoneId zone) { return this; }
             @Override public Instant instant() { return Instant.ofEpochMilli(time.get()); }
         };
-        var first = command('c', Role.OBSERVER);
-        var next = command('d', Role.OBSERVER);
+        var first = command('c', LanceFinalizationRole.OBSERVER);
+        var next = command('d', LanceFinalizationRole.OBSERVER);
         var proof = observed(first);
         var replies = new LanceFinalizationObserverReplies(clock, 2 * LanceCompactionFinalReply.encode(proof).size());
         var firstSeal = seal(first, 10);
@@ -71,7 +71,7 @@ class LanceFinalizationObserverRepliesTest {
         assertThat(replies.reopen(next, nextSeal)).contains(observed(next));
     }
 
-    private static LanceCompactionFinalCommand command(char id, Role role) {
+    private static LanceCompactionFinalCommand command(char id, LanceFinalizationRole role) {
         return new LanceCompactionFinalCommand(1, role, RUN, INTENT, String.valueOf(id).repeat(32), REQUEST);
     }
 

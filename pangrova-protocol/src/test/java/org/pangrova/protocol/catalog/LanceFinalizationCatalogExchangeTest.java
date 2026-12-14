@@ -1,7 +1,7 @@
 package org.pangrova.protocol.catalog;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -15,7 +15,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class LanceFinalizationCatalogExchangeTest {
     @Test
     void opensOnlyTheOriginalCatalogLocatorAndHasNoCredentialFields() throws Exception {
-        var locator = new LanceCompactionFinalCommand(1, Role.PRODUCER, UUID.randomUUID(),
+        var locator = new LanceCompactionFinalCommand(1, LanceFinalizationRole.PRODUCER, UUID.randomUUID(),
                 "a".repeat(64), "b".repeat(32), "c".repeat(64));
         var catalog = CatalogExecutionBinding.newBuilder().setConnectorProvider("lance")
                 .setCatalogName("source").setCatalogIncarnationId("incarnation").setCatalogRevision(7)
@@ -25,7 +25,7 @@ class LanceFinalizationCatalogExchangeTest {
         assertThat(opened.tenant()).isEqualTo("tenant");
         opened.canonicalCatalog()[0] = 0;
         assertThat(opened.reopen(locator)).isEqualTo(catalog);
-        var other = new LanceCompactionFinalCommand(1, Role.OBSERVER, locator.run(),
+        var other = new LanceCompactionFinalCommand(1, LanceFinalizationRole.OBSERVER, locator.run(),
                 locator.intentSha256(), locator.invocationId(), locator.requestSha256());
         assertThatThrownBy(() -> opened.reopen(other))
                 .isInstanceOf(IOException.class).hasMessageContaining("locator differs");
@@ -41,10 +41,10 @@ class LanceFinalizationCatalogExchangeTest {
     void roundTripsOnlyTheExactDurableRoleAndFiniteOriginalAssignment() throws Exception {
         var run = UUID.randomUUID();
         var invocation = new org.pangrova.connector.api.metadata.SourcePrepareInvocation(run.toString(),
-                "a".repeat(64), "b".repeat(32), LanceCompactionFinalCommand.pageIndex(Role.PRODUCER),
-                LanceCompactionFinalCommand.afterPath(Role.PRODUCER), "https://producer.example:8443/internal",
+                "a".repeat(64), "b".repeat(32), LanceCompactionFinalCommand.pageIndex(LanceFinalizationRole.PRODUCER),
+                LanceCompactionFinalCommand.afterPath(LanceFinalizationRole.PRODUCER), "https://producer.example:8443/internal",
                 java.util.HexFormat.of().parseHex("c".repeat(64)));
-        var locator = LanceCompactionFinalCommand.from(Role.PRODUCER, invocation);
+        var locator = LanceCompactionFinalCommand.from(LanceFinalizationRole.PRODUCER, invocation);
         var catalog = CatalogExecutionBinding.newBuilder().setConnectorProvider("lance")
                 .setCatalogName("source").setCatalogIncarnationId("incarnation").setCatalogRevision(7)
                 .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[]{1})).build();
@@ -53,7 +53,7 @@ class LanceFinalizationCatalogExchangeTest {
         var producer = target("producer");
         var observer = target("observer");
         var lease = new LanceCompactionFinalWorkerLease(owner, 2, 75, producer, observer,
-                Role.PRODUCER, 4096, 2048);
+                LanceFinalizationRole.PRODUCER, 4096, 2048);
         var role = new LanceFinalizationCatalogExchange.RoleInput(lease, invocation);
         var opened = LanceFinalizationCatalogExchange.Opened.from(locator, "tenant", catalog, role);
         var decoded = CompactionStageFrames.encode(opened, LanceFinalizationCatalogExchange.MAX_FRAME_BYTES)
@@ -64,7 +64,7 @@ class LanceFinalizationCatalogExchangeTest {
                 .isEqualTo(invocation.requestSha256());
 
         var wrong = new LanceCompactionFinalWorkerLease(owner, 2, 75, producer, observer,
-                Role.OBSERVER, 4096, 2048);
+                LanceFinalizationRole.OBSERVER, 4096, 2048);
         assertThatThrownBy(() -> LanceFinalizationCatalogExchange.Opened.from(locator, "tenant", catalog,
                 new LanceFinalizationCatalogExchange.RoleInput(wrong, invocation)))
                 .hasMessageContaining("differs from its original issuance");

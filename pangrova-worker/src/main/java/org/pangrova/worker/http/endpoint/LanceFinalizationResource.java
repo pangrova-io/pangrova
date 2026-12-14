@@ -12,7 +12,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalReply;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -70,7 +70,7 @@ public final class LanceFinalizationResource {
     @Path(LanceCompactionFinalCommand.REPLY_SUFFIX)
     public void readReply(@Context HttpServletRequest request, @Context HttpServletResponse response, InputStream body)
             throws IOException {
-        serve(request, response, body, (caller, command) -> command.role() == Role.OBSERVER
+        serve(request, response, body, (caller, command) -> command.role() == LanceFinalizationRole.OBSERVER
                 ? owner.reopenReply(caller, command) : Optional.empty());
     }
 

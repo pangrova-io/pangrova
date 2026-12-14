@@ -9,7 +9,7 @@ import org.pangrova.protocol.catalog.CompactionStageLocator;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 import org.pangrova.protocol.catalog.LanceCompactionStageExchange;
-import org.pangrova.protocol.catalog.LanceCompactionStageExchange.Operation;
+import org.pangrova.protocol.catalog.enums.LanceCompactionStageOperation;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Output;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Recorded;
@@ -35,7 +35,8 @@ public final class LanceCompactionStageControlClient {
         return issued -> host.call(() -> {
             issued.requireDeployment(declaration);
             var objects = new RemoteObjects(issued.locator(), host);
-            var source = objects.call(Operation.OPEN, null, LanceCompactionStageExchange.Source.class);
+            var source = objects.call(LanceCompactionStageOperation.OPEN, null,
+                    LanceCompactionStageExchange.Source.class);
             return new LanceCompactionAuthority.Stage(source.open(issued), objects);
         });
     }
@@ -49,38 +50,42 @@ public final class LanceCompactionStageControlClient {
             this.host = host;
         }
 
-        @Override public void requireActive() { action(Operation.ACTIVE, null); }
+        @Override public void requireActive() { action(LanceCompactionStageOperation.ACTIVE, null); }
 
         @Override public List<Recorded> reserveAll(List<Output> outputs) {
-            return Arrays.stream(call(Operation.RESERVE, outputs, LanceCompactionStageExchange.SlotState[].class))
+            return Arrays.stream(call(LanceCompactionStageOperation.RESERVE, outputs,
+                            LanceCompactionStageExchange.SlotState[].class))
                     .map(LanceCompactionStageExchange.SlotState::recorded).toList();
         }
 
-        @Override public void start(Slot slot) { action(Operation.START, slot); }
+        @Override public void start(Slot slot) { action(LanceCompactionStageOperation.START, slot); }
 
         @Override public void acknowledge(Slot slot, ExactObjectRevision revision) {
-            action(Operation.ACKNOWLEDGE, new LanceCompactionStageExchange.Acknowledged(slot, revision));
+            action(LanceCompactionStageOperation.ACKNOWLEDGE,
+                    new LanceCompactionStageExchange.Acknowledged(slot, revision));
         }
 
         @Override public ExactObjectRevision acknowledged(Slot slot) {
-            return call(Operation.OBSERVED, slot, ExactObjectRevision.class);
+            return call(LanceCompactionStageOperation.OBSERVED, slot, ExactObjectRevision.class);
         }
 
         @Override public CatalogObjectMembership.ExactReceipt confirm(Slot slot, ExactObjectRevision revision,
                 String sha256) {
-            return call(Operation.CONFIRM, new LanceCompactionStageExchange.Confirmed(slot, revision, sha256),
+            return call(LanceCompactionStageOperation.CONFIRM,
+                    new LanceCompactionStageExchange.Confirmed(slot, revision, sha256),
                     CatalogObjectMembership.ExactReceipt.class);
         }
 
         @Override public List<CatalogObjectMembership.ExactReceipt> verifiedOutputs() {
-            return List.of(call(Operation.VERIFIED, null, CatalogObjectMembership.ExactReceipt[].class));
+            return List.of(call(LanceCompactionStageOperation.VERIFIED, null,
+                    CatalogObjectMembership.ExactReceipt[].class));
         }
 
-        private void action(Operation operation, Object data) {
+        private void action(LanceCompactionStageOperation operation, Object data) {
             if (!call(operation, data, Boolean.class)) throw new IllegalStateException("Original Lance stage rejected");
         }
 
-        private <T> T call(Operation operation, Object data, Class<T> type) {
+        private <T> T call(LanceCompactionStageOperation operation, Object data, Class<T> type) {
             return host.call(() -> channel.exchange(LanceCompactionStageExchange.PATH,
                     new LanceCompactionStageExchange.Call(original, operation, CompactionStageFrames.value(data)),
                     type));

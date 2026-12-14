@@ -9,7 +9,7 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalObserverDrain
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 
@@ -65,8 +65,8 @@ final class LanceFinalizationSequence {
     SourceSnapshot execute(LanceFinalizationWorkers.Pair workers, FinalizationDispatch producer,
             FinalizationDispatch observer, CompactionMaintenance.SettlementSource settlements,
             Runnable requireCurrent) throws IOException {
-        requireTarget(workers.producer(), producer, Role.PRODUCER);
-        requireTarget(workers.observer(), observer, Role.OBSERVER);
+        requireTarget(workers.producer(), producer, LanceFinalizationRole.PRODUCER);
+        requireTarget(workers.observer(), observer, LanceFinalizationRole.OBSERVER);
         if (!observer.originalProducer().orElseThrow().equals(producer.lease())
                 || !producer.reservation().equals(observer.reservation())
                 || !producer.request().equals(observer.request()) || !producer.profile().equals(observer.profile())) {
@@ -115,7 +115,7 @@ final class LanceFinalizationSequence {
     }
 
     private static void requireTarget(LanceFinalizationWorkers.Target original, FinalizationDispatch proposed,
-            Role role) {
+            LanceFinalizationRole role) {
         URI exact = proposed.privateEndpoint();
         URI registered = original.origin();
         if (proposed.lease().role() != role || !proposed.lease().target().equals(original.worker())

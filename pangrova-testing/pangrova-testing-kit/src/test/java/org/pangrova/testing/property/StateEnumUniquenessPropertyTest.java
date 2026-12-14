@@ -48,6 +48,7 @@ class StateEnumUniquenessPropertyTest {
             "pangrova-coordination-control:ScheduledTaskState",
             "pangrova-scheduler-api:HealthState",
             "pangrova-worker:TaskState",
+            "pangrova-worker:NativeRuntimeState", // process-local JNI runtime teardown lifecycle
             // One-shot local assembly admission/cleanup phases, not distributed Worker health or task state.
             "pangrova-worker:WorkerBootstrapState",
             "pangrova-shuffle-pangrova:ProducerStreamState",

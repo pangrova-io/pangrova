@@ -1,5 +1,6 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.substrait.proto.Plan;
@@ -20,7 +21,7 @@ import java.util.Optional;
 @Internal
 public final class NativeScalarReadTaskQualification {
     private final CurrentOwner taskChecks;
-    private final NativeScalarIndexReadCodec.ReadProfile profile;
+    private final NativeScalarIndexReadProfile profile;
 
     /** The private host uses the actual running Worker and its loaded Native inventory. */
     public NativeScalarReadTaskQualification(CurrentOwner currentOwner, LanceScalarIndexReadQualification release,

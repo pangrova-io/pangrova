@@ -1,6 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.protocol.catalog.PaimonCompactionPreparationPhase;
+import org.pangrova.protocol.catalog.enums.PaimonCompactionPreparationPhase;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;

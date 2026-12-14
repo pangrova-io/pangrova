@@ -4,7 +4,7 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.Checksum;
@@ -19,7 +19,7 @@ import java.util.UUID;
 
 /** An original issuance locator for an authenticated Worker call, not an execution or publication grant. */
 @Internal
-public record LanceCompactionFinalCommand(int version, Role role, UUID run, String intentSha256,
+public record LanceCompactionFinalCommand(int version, LanceFinalizationRole role, UUID run, String intentSha256,
         String invocationId, String requestSha256) {
     public static final String PATH = "/v1/task/maintenance/lance-finalization";
     public static final String REPLY_SUFFIX = "/reply";
@@ -38,7 +38,7 @@ public record LanceCompactionFinalCommand(int version, Role role, UUID run, Stri
     }
 
     /** Builds a locator for the exact durable issuance, without transferring its catalog or credentials. */
-    public static LanceCompactionFinalCommand from(Role role, SourcePrepareInvocation issued) {
+    public static LanceCompactionFinalCommand from(LanceFinalizationRole role, SourcePrepareInvocation issued) {
         var locator = new LanceCompactionFinalCommand(VERSION, role, UUID.fromString(issued.executionId()),
                 issued.fingerprint(), issued.invocationId(), HexFormat.of().formatHex(issued.requestSha256()));
         locator.requireOriginal(role, issued);
@@ -58,7 +58,7 @@ public record LanceCompactionFinalCommand(int version, Role role, UUID run, Stri
     }
 
     /** Does not authenticate the caller; checks correspondence with an already resolved durable invocation. */
-    public void requireOriginal(Role expected, SourcePrepareInvocation issued) {
+    public void requireOriginal(LanceFinalizationRole expected, SourcePrepareInvocation issued) {
         if (role != expected || !run.toString().equals(issued.executionId())
                 || !intentSha256.equals(issued.fingerprint()) || !invocationId.equals(issued.invocationId())
                 || !Sha256Digests.equalSha256(requestSha256, HexFormat.of().formatHex(issued.requestSha256()))
@@ -108,7 +108,7 @@ public record LanceCompactionFinalCommand(int version, Role role, UUID run, Stri
     }
 
     /** The existing durable page discriminator for this role. */
-    public static int pageIndex(Role role) {
+    public static int pageIndex(LanceFinalizationRole role) {
         return switch (role) {
             case PRODUCER -> 1;
             case OBSERVER -> 2;
@@ -116,7 +116,7 @@ public record LanceCompactionFinalCommand(int version, Role role, UUID run, Stri
     }
 
     /** The existing durable path discriminator for this role. */
-    public static String afterPath(Role role) {
+    public static String afterPath(LanceFinalizationRole role) {
         return switch (role) {
             case PRODUCER -> "_pangrova/maintenance/finalization/producer";
             case OBSERVER -> "_pangrova/maintenance/finalization/observer";

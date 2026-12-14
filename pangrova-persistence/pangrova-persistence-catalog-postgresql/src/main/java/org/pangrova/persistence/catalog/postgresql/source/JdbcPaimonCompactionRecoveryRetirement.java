@@ -2,7 +2,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.protocol.catalog.PaimonCompactionPreparationPhase;
+import org.pangrova.protocol.catalog.enums.PaimonCompactionPreparationPhase;
 import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;

@@ -4,7 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Target;
 import org.pangrova.protocol.catalog.LanceFinalizationQualification;
 
@@ -39,7 +39,7 @@ public final class LanceFinalizationPeerEnrollments {
         }
     }
 
-    private record Key(String workerId, Role role) {}
+    private record Key(String workerId, LanceFinalizationRole role) {}
 
     private final Map<Key, Enrollment> accepted;
     private final Supplier<List<WorkerInfo>> registration;
@@ -57,7 +57,7 @@ public final class LanceFinalizationPeerEnrollments {
         this.accepted = Map.copyOf(roles);
     }
 
-    boolean qualifies(WorkerInfo current, Role role) {
+    boolean qualifies(WorkerInfo current, LanceFinalizationRole role) {
         var enrolled = accepted.get(new Key(current.workerId(), role));
         return enrolled != null && enrolled.registered().matches(current);
     }

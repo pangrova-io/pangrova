@@ -27,7 +27,7 @@ import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.protocol.catalog.LanceFinalizationObjectExchange;
-import org.pangrova.protocol.catalog.LanceCompactionStageExchange.Operation;
+import org.pangrova.protocol.catalog.enums.LanceCompactionStageOperation;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
@@ -38,7 +38,7 @@ import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalReply;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
 import org.pangrova.protocol.catalog.LanceOrdinaryPlanResult;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
@@ -104,20 +104,20 @@ class LanceFinalizationSequenceTest {
         var original = publication.identity();
         var m = new MaintenanceStageObjectAuthority.Output(original.manifestUri(), 10, BASE);
         var t = new MaintenanceStageObjectAuthority.Output(original.transactionUri(), 11, REQUEST);
-        var observer = LanceCompactionFinalCommand.from(Role.OBSERVER, invocation(Role.OBSERVER));
-        var producer = LanceCompactionFinalCommand.from(Role.PRODUCER, invocation(Role.PRODUCER));
+        var observer = LanceCompactionFinalCommand.from(LanceFinalizationRole.OBSERVER, invocation(LanceFinalizationRole.OBSERVER));
+        var producer = LanceCompactionFinalCommand.from(LanceFinalizationRole.PRODUCER, invocation(LanceFinalizationRole.PRODUCER));
         var wire = CompactionStageFrames.value(List.of(m, t));
-        assertThatThrownBy(() -> LanceFinalizationOriginalObjects.execute(publication, Role.OBSERVER,
-                new LanceFinalizationObjectExchange.Call(observer, Operation.RESERVE, wire)))
+        assertThatThrownBy(() -> LanceFinalizationOriginalObjects.execute(publication, LanceFinalizationRole.OBSERVER,
+                new LanceFinalizationObjectExchange.Call(observer, LanceCompactionStageOperation.RESERVE, wire)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(operations).isEmpty();
-        assertThatThrownBy(() -> LanceFinalizationOriginalObjects.execute(publication, Role.PRODUCER,
-                new LanceFinalizationObjectExchange.Call(producer, Operation.RESERVE,
+        assertThatThrownBy(() -> LanceFinalizationOriginalObjects.execute(publication, LanceFinalizationRole.PRODUCER,
+                new LanceFinalizationObjectExchange.Call(producer, LanceCompactionStageOperation.RESERVE,
                         CompactionStageFrames.value(List.of(m, m)))))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(operations).containsExactly("requireActive");
-        LanceFinalizationOriginalObjects.execute(publication, Role.PRODUCER,
-                new LanceFinalizationObjectExchange.Call(producer, Operation.RESERVE, wire));
+        LanceFinalizationOriginalObjects.execute(publication, LanceFinalizationRole.PRODUCER,
+                new LanceFinalizationObjectExchange.Call(producer, LanceCompactionStageOperation.RESERVE, wire));
         assertThat(operations).containsExactly("requireActive", "requireActive", "reserveAll");
     }
 
@@ -152,7 +152,7 @@ class LanceFinalizationSequenceTest {
                     new SourceSnapshot(differentGeneration, fixture.snapshot.reference())))
                     .hasMessageContaining("original accepted source");
             assertThat(expected.role().assignment()).isEqualTo(dispatch.lease());
-            if (role == Role.OBSERVER) {
+            if (role == LanceFinalizationRole.OBSERVER) {
                 var plan = wire.plan();
                 var wrongProducer = new LanceFinalizationPlanContext(plan.plan(), plan.key(), plan.security(),
                         plan.deadline(), plan.accepted(), plan.profile(), plan.identity(), plan.tableRevision(),
@@ -160,7 +160,7 @@ class LanceFinalizationSequenceTest {
                 var invalid = new LanceFinalizationCatalogExchange.Resolved(catalog, wrongProducer);
                 assertThatThrownBy(() -> invalid.reopen(locator)).hasMessageContaining("original Worker pair");
             }
-            var wrongRole = role == Role.PRODUCER ? Role.OBSERVER : Role.PRODUCER;
+            var wrongRole = role == LanceFinalizationRole.PRODUCER ? LanceFinalizationRole.OBSERVER : LanceFinalizationRole.PRODUCER;
             assertThatThrownBy(() -> decoded.reopen(LanceCompactionFinalCommand.from(wrongRole, invocation(wrongRole))))
                     .isInstanceOf(java.io.IOException.class);
         }
@@ -268,7 +268,7 @@ class LanceFinalizationSequenceTest {
         var transport = new LanceFinalizationPrivateClient(HttpClient.newHttpClient(), "test-auth",
                 (session, dispatch) -> { throw new AssertionError("No contact expected"); },
                 Clock.fixed(Instant.EPOCH, ZoneOffset.UTC));
-        var incorrectEndpoint = invocation(Role.PRODUCER);
+        var incorrectEndpoint = invocation(LanceFinalizationRole.PRODUCER);
         assertThatThrownBy(() -> transport.execute(f.producer, incorrectEndpoint))
                 .hasMessageContaining("exact originally issued endpoint");
         assertThatThrownBy(() -> new LanceFinalizationPrivateClient(
@@ -295,10 +295,10 @@ class LanceFinalizationSequenceTest {
         var reopened = new AtomicInteger();
         var endpoint = URI.create("https://localhost:" + server.getAddress().getPort() + LanceCompactionFinalCommand.PATH);
         var dispatch = transportDispatch(fixture.observer, endpoint);
-        var issuance = transportIssuance(Role.OBSERVER, endpoint);
-        var exact = LanceCompactionFinalCommand.from(Role.OBSERVER, issuance);
+        var issuance = transportIssuance(LanceFinalizationRole.OBSERVER, endpoint);
+        var exact = LanceCompactionFinalCommand.from(LanceFinalizationRole.OBSERVER, issuance);
         var proof = new LanceCompactionFinalJoin(exact.invocationId(), REQUEST, dispatch.lease().target(),
-                new LanceCompactionFinalJoin.PhysicalReads(8, 8, 1, 0, 0), outcome(Role.OBSERVER));
+                new LanceCompactionFinalJoin.PhysicalReads(8, 8, 1, 0, 0), outcome(LanceFinalizationRole.OBSERVER));
         var frame = LanceCompactionFinalReply.encode(proof);
         server.createContext(LanceCompactionFinalCommand.PATH, exchange -> {
             try (exchange) {
@@ -342,7 +342,7 @@ class LanceFinalizationSequenceTest {
                 original.profile(), lease, endpoint, original.originalProducer());
     }
 
-    private static SourcePrepareInvocation transportIssuance(Role role, URI endpoint) {
+    private static SourcePrepareInvocation transportIssuance(LanceFinalizationRole role, URI endpoint) {
         var original = invocation(role);
         return new SourcePrepareInvocation(original.executionId(), original.fingerprint(), original.invocationId(),
                 LanceCompactionFinalCommand.pageIndex(role), LanceCompactionFinalCommand.afterPath(role),
@@ -373,9 +373,9 @@ class LanceFinalizationSequenceTest {
             var owner = new ExecutionAnchor(RUN.toString(), "coordinator", "incarnation", 5, Instant.EPOCH,
                     Instant.ofEpochMilli(10));
             var write = new LanceCompactionFinalWorkerLease(owner, 1, 9, pair.producer().worker(),
-                    pair.observer().worker(), Role.PRODUCER, MIB, 32 * MIB);
+                    pair.observer().worker(), LanceFinalizationRole.PRODUCER, MIB, 32 * MIB);
             var read = new LanceCompactionFinalWorkerLease(owner, 1, 9, pair.producer().worker(),
-                    pair.observer().worker(), Role.OBSERVER, MIB, 32 * MIB);
+                    pair.observer().worker(), LanceFinalizationRole.OBSERVER, MIB, 32 * MIB);
             producer = new FinalizationDispatch(admission, reservation, request, profile, write,
                     pair.producer().origin().resolve("/internal"), Optional.empty());
             observer = new FinalizationDispatch(admission, reservation, request, profile, read,
@@ -384,7 +384,7 @@ class LanceFinalizationSequenceTest {
                 case "issueFinalization" -> {
                     var role = ((FinalizationDispatch) args[0]).lease().role();
                     events.add("issue:" + role);
-                    yield new FinalizationIssued(invocation(role), drained && role == Role.PRODUCER
+                    yield new FinalizationIssued(invocation(role), drained && role == LanceFinalizationRole.PRODUCER
                             ? Optional.of(INTENT) : Optional.empty());
                 }
                 case "joinFinalization" -> {
@@ -394,7 +394,7 @@ class LanceFinalizationSequenceTest {
                 }
                 case "reopenFinalObservation" -> {
                     events.add("reopen:OBSERVER");
-                    yield durableObservation ? Optional.of(transportProof(observer, invocation(Role.OBSERVER)))
+                    yield durableObservation ? Optional.of(transportProof(observer, invocation(LanceFinalizationRole.OBSERVER)))
                             : Optional.empty();
                 }
                 case "retainFinalObservation" -> {
@@ -420,7 +420,7 @@ class LanceFinalizationSequenceTest {
                 var joined = new LanceCompactionFinalJoin(issued.invocationId(), REQUEST, assigned,
                         new LanceCompactionFinalJoin.PhysicalReads(10, 10, 1, 0, 0), outcome(role));
                 var reply = new LanceFinalizationSequence.AuthenticatedReply(peer.workerId(), peer.identity(), joined);
-                if (role != Role.OBSERVER) return reply;
+                if (role != LanceFinalizationRole.OBSERVER) return reply;
                 var lease = binding.lease();
                 var ownerIdentity = lease.owner();
                 var locator = LanceCompactionFinalCommand.from(role, issued);
@@ -455,8 +455,8 @@ class LanceFinalizationSequenceTest {
                 new LanceCompactionFinalJoin.PhysicalReads(10, 10, 1, 0, 0), outcome(dispatch.lease().role()));
     }
 
-    private static LanceCompactionFinalJoin.Outcome outcome(Role role) {
-        if (role == Role.PRODUCER) {
+    private static LanceCompactionFinalJoin.Outcome outcome(LanceFinalizationRole role) {
+        if (role == LanceFinalizationRole.PRODUCER) {
             return new LanceCompactionFinalJoin.Frozen(
                     new LanceCompactionFinalJoin.Metadata(ROOT + "/" + manifest(INTENT), 16, INTENT),
                     new LanceCompactionFinalJoin.Metadata(ROOT + "/_transactions/4-" + RUN + ".txn", 16, INTENT));
@@ -466,8 +466,8 @@ class LanceFinalizationSequenceTest {
                         List.of(new CatalogObjectMembership.Required(ROOT + "/data/output.lance", 4))));
     }
 
-    private static SourcePrepareInvocation invocation(Role role) {
-        return new SourcePrepareInvocation(RUN.toString(), INTENT, (role == Role.PRODUCER ? "a" : "b").repeat(32),
+    private static SourcePrepareInvocation invocation(LanceFinalizationRole role) {
+        return new SourcePrepareInvocation(RUN.toString(), INTENT, (role == LanceFinalizationRole.PRODUCER ? "a" : "b").repeat(32),
                 LanceCompactionFinalCommand.pageIndex(role), LanceCompactionFinalCommand.afterPath(role),
                 "https://registered.invalid:8443/internal", hex(REQUEST));
     }

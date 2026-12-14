@@ -2,7 +2,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.pangrova.protocol.catalog.PaimonCompactionPreparationPhase;
+import org.pangrova.protocol.catalog.enums.PaimonCompactionPreparationPhase;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 

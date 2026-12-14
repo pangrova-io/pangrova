@@ -1,5 +1,6 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
@@ -112,8 +113,8 @@ final class CatalogLanceFinalizationResources {
                         request.catalog(), request.tenant(), exposed.resolved());
                 var run = new LanceFinalizationSession.Run(original.readPlan(), source, original.identity(),
                         original.profile(), storage, lease.deadlineEpochMs(), lease.readBytes(), lease.memoryBytes(),
-                        lease.role() == LanceCompactionFinalWorkerLease.Role.OBSERVER
-                                ? LanceFinalizationSession.Role.OBSERVER : LanceFinalizationSession.Role.PRODUCER);
+                        lease.role() == LanceFinalizationRole.OBSERVER
+                                ? LanceFinalizationRole.OBSERVER : LanceFinalizationRole.PRODUCER);
                 return new Scope(LanceFinalizationSession.open(run, requireOwned, node, arbitrator),
                         service, declaration, original, requireOwned, requireDurable);
             } catch (RuntimeException | Error failure) {

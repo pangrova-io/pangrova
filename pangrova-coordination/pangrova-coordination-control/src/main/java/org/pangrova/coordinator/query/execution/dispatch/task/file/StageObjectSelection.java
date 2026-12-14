@@ -14,6 +14,7 @@ import org.pangrova.file.access.FileSpaceAccessService;
 import org.pangrova.file.access.FileSpaceAccessService.StageSelection;
 import org.pangrova.file.api.access.FileListingClient;
 import org.pangrova.filesystem.api.object.FileStat;
+import org.pangrova.coordinator.query.execution.dispatch.task.file.enums.StageObjectOperation;
 import org.pangrova.security.api.identity.UserIdentity;
 
 /** Select once before acting. An absent exact REMOVE must never expand into a directory sweep. */
@@ -22,11 +23,10 @@ record StageObjectSelection(StageSelection source, List<FileStat> files) {
     private static final int MAX_FILES = 100_000;
     private static final long MAX_METADATA_CHARS = 32L * 1024 * 1024;
 
-    enum Operation { LIST, REMOVE }
 
     static StageObjectSelection select(FileSpaceAccessService access, FileListingClient client,
             QualifiedTableName ref, UserIdentity user, String path, boolean directory,
-            Optional<String> expression, Operation operation) {
+            Optional<String> expression, StageObjectOperation operation) {
         Pattern pattern = pattern(expression, operation);
         StageSelection source = access.selectStage(user, ref.catalog(), ref.schema(), ref.table(), path, directory);
         if (!directory) {
@@ -35,7 +35,7 @@ record StageObjectSelection(StageSelection source, List<FileStat> files) {
                     || exact.files().stream().anyMatch(file -> !file.path().equals(path))) {
                 throw invalid("Expected only the exact Stage key");
             }
-            if (!exact.files().isEmpty() || operation == Operation.REMOVE) {
+            if (!exact.files().isEmpty() || operation == StageObjectOperation.REMOVE) {
                 return new StageObjectSelection(source, exact.files().stream()
                         .filter(file -> matches(pattern, file)).toList());
             }
@@ -89,7 +89,7 @@ record StageObjectSelection(StageSelection source, List<FileStat> files) {
         return pattern == null || pattern.matcher(file.path()).matches();
     }
 
-    private static Pattern pattern(Optional<String> expression, Operation operation) {
+    private static Pattern pattern(Optional<String> expression, StageObjectOperation operation) {
         try {
             return expression.map(Pattern::compile).orElse(null);
         } catch (PatternSyntaxException failure) {

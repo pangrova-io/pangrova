@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
@@ -9,12 +10,12 @@ import org.pangrova.protocol.v2.CapabilityInventory;
 /** Exact independent S3 B-tree equality read evidence, not a source grant or a publication role. */
 @Internal
 public record LanceScalarIndexReadQualification(String acceptanceEvidenceSha256, String nativeInventorySha256,
-        NativeScalarIndexReadCodec.ReadProfile profile) {
+        NativeScalarIndexReadProfile profile) {
     public static final String COHORT = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY";
     public static final String TWO_CONTRIBUTOR_COHORT = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY_TWO";
 
     public LanceScalarIndexReadQualification(String acceptanceEvidenceSha256, String nativeInventorySha256) {
-        this(acceptanceEvidenceSha256, nativeInventorySha256, NativeScalarIndexReadCodec.ReadProfile.SINGLE);
+        this(acceptanceEvidenceSha256, nativeInventorySha256, NativeScalarIndexReadProfile.SINGLE);
     }
 
     public LanceScalarIndexReadQualification {

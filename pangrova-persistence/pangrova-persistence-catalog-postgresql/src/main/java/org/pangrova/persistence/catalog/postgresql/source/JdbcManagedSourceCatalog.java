@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceSourceDefinitions;
 import org.pangrova.protocol.catalog.enums.RealtimeInitializationOperation;
 import org.pangrova.protocol.catalog.enums.LanceIndexCommandOperation;
@@ -633,7 +634,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     public LanceCompactionAuthority.FinalizationIssued joinFinalization(
             LanceCompactionAuthority.FinalizationDispatch dispatch,
             LanceCompactionFinalJoin joined, LanceCompactionFinalWorkerLease.Target worker) {
-        if (dispatch.lease().role() != LanceCompactionFinalWorkerLease.Role.PRODUCER) {
+        if (dispatch.lease().role() != LanceFinalizationRole.PRODUCER) {
             throw new IllegalArgumentException("Lance final observer joins only with publication");
         }
         return finalizeInvocation(dispatch, (connection, prepared) ->
@@ -759,7 +760,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             SourcePrepareInvocation issued, CompactionMaintenance.SettlementSource settlements,
             FinalObserverOperation<T> operation) {
         var lease = dispatch.lease();
-        if (lease.role() != LanceCompactionFinalWorkerLease.Role.OBSERVER) {
+        if (lease.role() != LanceFinalizationRole.OBSERVER) {
             throw new IllegalArgumentException("A Lance witness belongs only to the original observer");
         }
         var admission = dispatch.admission();
@@ -958,7 +959,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             throws SQLException {
         var dispatch = adoption.dispatch();
         var observer = JdbcLanceFinalizationInvocations.reopen(connection, dispatch.reservation(), expected,
-                LanceCompactionFinalWorkerLease.Role.OBSERVER)
+                LanceFinalizationRole.OBSERVER)
                 .filter(found -> found.joined().isPresent()).orElseThrow(() ->
                         new IllegalStateException("Lance publication requires its original joined observer"));
         var hex = java.util.HexFormat.of();

@@ -7,7 +7,7 @@ import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin.Observation;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin.PhysicalReads;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure.Observed;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 
@@ -57,7 +57,7 @@ public record LanceCompactionObservationProof(String retainedBitmap, PhysicalRea
             SourcePrepareInvocation issuance, LanceCompactionFinalWorkerLease lease,
             LanceCompactionAuthority.FinalIdentity identity, String authenticatedWorker,
             WorkerExecutionIdentity authenticatedProcess, List<Required> original) {
-        LanceCompactionFinalCommand.from(Role.OBSERVER, issuance);
+        LanceCompactionFinalCommand.from(LanceFinalizationRole.OBSERVER, issuance);
         byte[] response = reply.verifyOriginal(issuance, lease, identity, authenticatedWorker, authenticatedProcess);
         if (!(reply.outcome() instanceof Observation actual)) {
             throw new IllegalArgumentException("Expected an independently joined Lance observer");
@@ -83,10 +83,10 @@ public record LanceCompactionObservationProof(String retainedBitmap, PhysicalRea
     /** Reconstructs the same reply only when the original catalog truth and all settled receipts match its digest. */
     public LanceCompactionFinalJoin reopen(SourcePrepareInvocation issuance, LanceCompactionFinalWorkerLease lease,
             LanceCompactionAuthority.FinalIdentity identity, List<Required> original, ObservationFacts facts) {
-        if (lease.role() != Role.OBSERVER) {
+        if (lease.role() != LanceFinalizationRole.OBSERVER) {
             throw new IllegalArgumentException("A Lance finalization proof reopens only its original observer");
         }
-        LanceCompactionFinalCommand.from(Role.OBSERVER, issuance);
+        LanceCompactionFinalCommand.from(LanceFinalizationRole.OBSERVER, issuance);
         requireOrderedOriginal(original);
         var retained = new ArrayList<Required>();
         byte[] mask = HEX.parseHex(retainedBitmap);

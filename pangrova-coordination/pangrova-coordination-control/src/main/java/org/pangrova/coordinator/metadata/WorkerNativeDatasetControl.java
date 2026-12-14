@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.write.LanceWriteOperationCodec;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
@@ -1900,7 +1901,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     /** Exact private selection; the original physical predicate remains in the actual query. */
     record ScalarReadPlan(String sourceId, int fieldId, List<String> projection, long equality,
             io.substrait.proto.Plan originalQuery, ReadPlanningLimits limits,
-            NativeScalarIndexReadCodec.ReadProfile profile) {
+            NativeScalarIndexReadProfile profile) {
         ScalarReadPlan {
             projection = List.copyOf(projection);
             Objects.requireNonNull(profile);

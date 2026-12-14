@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -33,8 +34,8 @@ final class JdbcLanceFinalizationInvocations {
             LanceCompactionFinalWorkerLease lease, String endpoint, byte[] digest, Optional<byte[]> producerDigest)
             throws SQLException {
         requireOwner(reservation, owner, lease);
-        if (lease.role() == LanceCompactionFinalWorkerLease.Role.OBSERVER) {
-            var producer = reopen(connection, reservation, owner, LanceCompactionFinalWorkerLease.Role.PRODUCER)
+        if (lease.role() == LanceFinalizationRole.OBSERVER) {
+            var producer = reopen(connection, reservation, owner, LanceFinalizationRole.PRODUCER)
                     .filter(original -> original.joined().isPresent()).orElseThrow(() ->
                             new IllegalStateException("Lance final observer requires the original joined producer"));
             if (producerDigest.isEmpty() || endpoint.equals(producer.issuance().workerEndpoint())
@@ -74,7 +75,7 @@ final class JdbcLanceFinalizationInvocations {
                 new IllegalStateException("No original Lance finalization invocation to reopen"));
         requireAssigned(found.issuance(), endpoint, digest);
         locator.requireOriginal(lease.role(), found.issuance());
-        if (lease.role() == LanceCompactionFinalWorkerLease.Role.PRODUCER && found.joined().isPresent()) {
+        if (lease.role() == LanceFinalizationRole.PRODUCER && found.joined().isPresent()) {
             throw new IllegalStateException("The original Lance final producer has already joined");
         }
         return found;
@@ -99,7 +100,7 @@ final class JdbcLanceFinalizationInvocations {
 
     /** Never infer a previously joined response from expiry, new registration or matching object bytes. */
     static Optional<Original> reopen(Connection connection, SourcePublicationReservation reservation,
-            ExecutionAnchor owner, LanceCompactionFinalWorkerLease.Role role) throws SQLException {
+            ExecutionAnchor owner, LanceFinalizationRole role) throws SQLException {
         try (var query = connection.prepareStatement("""
                 SELECT * FROM managed_source_prepare_invocations
                 WHERE fingerprint=? AND page_index=? AND after_path=? FOR SHARE
@@ -194,11 +195,11 @@ final class JdbcLanceFinalizationInvocations {
         }
     }
 
-    private static int index(LanceCompactionFinalWorkerLease.Role role) {
+    private static int index(LanceFinalizationRole role) {
         return LanceCompactionFinalCommand.pageIndex(role);
     }
 
-    private static String path(LanceCompactionFinalWorkerLease.Role role) {
+    private static String path(LanceFinalizationRole role) {
         return LanceCompactionFinalCommand.afterPath(role);
     }
 }

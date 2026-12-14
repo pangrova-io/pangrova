@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.protocol.catalog.enums.LanceCompactionStageOperation;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -25,9 +26,7 @@ public final class LanceCompactionStageExchange {
     public static final String PATH = "/v1/internal/lance-ordinary-compaction-stage";
     private static final int MAX_SOURCE_WIRE_BYTES = 2 * 1024 * 1024;
 
-    public enum Operation { OPEN, ACTIVE, RESERVE, START, ACKNOWLEDGE, OBSERVED, CONFIRM, VERIFIED }
-
-    public record Call(CompactionStageLocator ref, Operation operation, JsonNode value) {
+    public record Call(CompactionStageLocator ref, LanceCompactionStageOperation operation, JsonNode value) {
         public Call {
             Objects.requireNonNull(ref);
             Objects.requireNonNull(operation);

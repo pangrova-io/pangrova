@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.text.Utf8Order;
@@ -37,7 +38,7 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
     }
 
     public sealed interface Outcome permits Frozen, Observation {
-        LanceCompactionFinalWorkerLease.Role role();
+        LanceFinalizationRole role();
         void update(MessageDigest digest);
     }
 
@@ -63,8 +64,8 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
             }
         }
 
-        @Override public LanceCompactionFinalWorkerLease.Role role() {
-            return LanceCompactionFinalWorkerLease.Role.PRODUCER;
+        @Override public LanceFinalizationRole role() {
+            return LanceFinalizationRole.PRODUCER;
         }
 
         @Override public void update(MessageDigest digest) {
@@ -82,8 +83,8 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
             requireMembers(observed.generated(), paths);
         }
 
-        @Override public LanceCompactionFinalWorkerLease.Role role() {
-            return LanceCompactionFinalWorkerLease.Role.OBSERVER;
+        @Override public LanceFinalizationRole role() {
+            return LanceFinalizationRole.OBSERVER;
         }
 
         @Override public void update(MessageDigest digest) {

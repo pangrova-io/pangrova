@@ -24,7 +24,7 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
 import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
 import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
-import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.ReadProfile;
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -40,7 +40,7 @@ public final class ScalarIndexNativeAcceptanceProbe {
     private ScalarIndexNativeAcceptanceProbe() {}
 
     public record Selection(SourceSnapshot accepted, SnapshotPinOwner pin, int fieldId, long value, Plan query,
-            ReadProfile profile) {}
+            NativeScalarIndexReadProfile profile) {}
 
     /** Uses the actual ordinary complete scan, then the same private DAG selection as a qualified root. */
     public static DataSplit select(CatalogDescriptor descriptor, ManagedSourceCatalog catalog,

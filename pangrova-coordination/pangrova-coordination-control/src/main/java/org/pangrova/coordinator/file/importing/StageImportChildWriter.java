@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.file.importing;
 
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
+import org.pangrova.coordinator.file.importing.enums.StageImportChildObservation;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
@@ -52,14 +53,13 @@ public final class StageImportChildWriter implements StageImportJobService.Child
                 || !binding.sqlSha256().equals(plan.sqlSha256())
                 || !binding.rowManifestSha256().equals(plan.rowManifestSha256())) throw denied();
         var permit = StageImportWriteAdmission.permit(binding, manifest.importId(), manifest.sha256(), parent);
-        return submitOriginal(manifest, plan, actor, permit, allowSubmission) == ChildObservation.ACCEPTED
+        return submitOriginal(manifest, plan, actor, permit, allowSubmission) == StageImportChildObservation.ACCEPTED
                 ? publication(state, binding) : Optional.empty();
     }
 
-    public enum ChildObservation { ACCEPTED, SUBMITTED, UNRESOLVED }
 
     /** Uses only the exact original claim and original normal durable query acceptance, not a separate SQL writer. */
-    public ChildObservation startFrozen(StageImportStore imports, StageImportManifest manifest,
+    public StageImportChildObservation startFrozen(StageImportStore imports, StageImportManifest manifest,
             FrozenStageNativeInput.Prepared input, StageImportStore.FrozenNativeClaim claim, UserIdentity actor,
             StageImportWritePermit permit, boolean allowSubmission) {
         if (!permit.equals(input.nativePermit(claim)) || !manifest.importId().equals(permit.importId())
@@ -72,7 +72,7 @@ public final class StageImportChildWriter implements StageImportJobService.Child
         return submitOriginal(manifest, input.rows(), actor, permit, allowSubmission);
     }
 
-    private ChildObservation submitOriginal(StageImportManifest manifest, StageImportRows.Plan plan,
+    private StageImportChildObservation submitOriginal(StageImportManifest manifest, StageImportRows.Plan plan,
             UserIdentity actor, StageImportWritePermit permit, boolean allowSubmission) {
         String childId = plan.childExecutionId();
         String key = StageImportRows.idempotencyKeyDigest(manifest.importId());
@@ -83,18 +83,18 @@ public final class StageImportChildWriter implements StageImportJobService.Child
             if (!childId.equals(accepted.receipt().queryId()) || !fingerprint.equals(accepted.requestFingerprint())) {
                 throw denied();
             }
-            return ChildObservation.ACCEPTED;
+            return StageImportChildObservation.ACCEPTED;
         }
         // A journalled child without its exact acceptance is an indeterminate state, never a new SQL submission.
         if (queryJournal.latestQueryEvent(childId).isPresent() || writes.getReceipt(childId).isPresent()
                 || writes.getEntry(childId).isPresent() || queries.getQueryState(childId).isPresent()
-                || !allowSubmission) return ChildObservation.UNRESOLVED;
+                || !allowSubmission) return StageImportChildObservation.UNRESOLVED;
         var session = new QuerySession(childId, Map.of(), actor, manifest.tenantId(), Optional.empty(),
                 traces.capture()).withStageImportWrite(permit);
         // The normal durable acceptance path owns duplicate/unknown response reconciliation.
         queries.submitQuery(childId, plan.sql(), session, new QueryAcceptanceRequest(actor.principal(), key,
                 fingerprint));
-        return ChildObservation.SUBMITTED;
+        return StageImportChildObservation.SUBMITTED;
     }
 
     private Optional<StageImportStore.SnapshotPublication> publication(StageImportStore.State state,

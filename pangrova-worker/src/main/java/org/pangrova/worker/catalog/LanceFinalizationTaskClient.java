@@ -5,7 +5,7 @@ import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
-import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceFinalizationSettlementExchange;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceFinalizationTaskExchange;
@@ -139,7 +139,7 @@ public final class LanceFinalizationTaskClient {
             }
             var current = source.requireLiveRegistration();
             current.run();
-            CatalogLanceFinalizationOwner.Completion completion = locator.role() == Role.PRODUCER
+            CatalogLanceFinalizationOwner.Completion completion = locator.role() == LanceFinalizationRole.PRODUCER
                     ? source.transfer().prepare(objects, locator, expected)
                     : objects.observer(locator, expected, current);
             return new LocalRole(expected, completion, () -> {

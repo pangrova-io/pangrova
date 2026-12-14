@@ -1,5 +1,6 @@
 package org.pangrova.worker.dataset;
 
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.concurrency.ThreadSafe;
@@ -33,7 +34,7 @@ public final class NativeScalarIndexReadControl implements AutoCloseable {
     private final NativeDatasetTaskAuthority taskAuthority;
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener allocation;
-    private final NativeScalarIndexReadCodec.ReadProfile profile;
+    private final NativeScalarIndexReadProfile profile;
     private CatalogControlLease unconfirmed;
 
     /** Must be installed only by the independent scalar retained-read qualification host. */
@@ -71,7 +72,7 @@ public final class NativeScalarIndexReadControl implements AutoCloseable {
             requireCurrent(request);
             joined = false;
             var storage = lease.storageBinding().toBuilder();
-            if (profile == NativeScalarIndexReadCodec.ReadProfile.EXACT_TWO) {
+            if (profile == NativeScalarIndexReadProfile.EXACT_TWO) {
                 storage.setQualifiedLanceScalarRead(QualifiedLanceScalarRead.newBuilder()
                         .setMetadataRequestSha256(ProtocolChecksums.sha256(request.toByteArray()).getDigest()));
             }
