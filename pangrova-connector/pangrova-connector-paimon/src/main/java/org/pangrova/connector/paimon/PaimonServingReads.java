@@ -34,6 +34,7 @@ import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.ConnectorSplitSource;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.DynamicFilter;
+import org.pangrova.connector.api.metadata.MetadataTableListing;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
@@ -218,6 +219,13 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         var table = new SourceTableKey(tenant(session), base);
         return host.select(table, OptionalLong.empty())
                 .map(boundary -> qualifiedHistory(table, boundary)).orElse(null);
+    }
+
+    /** Only the retained snapshot history is a typed metadata relation in the serving view. */
+    @Override public Optional<MetadataTableListing> getMetadataListing(ConnectorSession session,
+            MetadataTableKind requested) {
+        return requested == MetadataTableKind.SNAPSHOTS
+                ? Optional.of(new MetadataTableListing(requested)) : Optional.empty();
     }
 
     private HistoryHandle qualifiedHistory(SourceTableKey table, Selected boundary) {

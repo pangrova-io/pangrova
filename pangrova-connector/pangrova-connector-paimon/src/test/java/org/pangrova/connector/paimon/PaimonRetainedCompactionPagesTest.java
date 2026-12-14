@@ -218,6 +218,10 @@ class PaimonRetainedCompactionPagesTest {
         assertThat(pins).containsOnlyKeys(first.accepted(), current.accepted());
         verifyHistorySplits(host, authority, pins, first, current, servingSeed, snapshotCatalog);
         var base = new SchemaTableName("db", "events");
+        assertThat(reads.getMetadataListing(session, MetadataTableKind.SNAPSHOTS))
+                .contains(new org.pangrova.connector.api.metadata.MetadataTableListing(
+                        MetadataTableKind.SNAPSHOTS));
+        assertThat(reads.getMetadataListing(session, MetadataTableKind.FILES)).isEmpty();
         assertThatThrownBy(() -> reads.getMetadataTableHandle(session, base, MetadataTableKind.SNAPSHOTS))
                 .isInstanceOf(ConnectorException.class).hasMessageContaining("not qualified");
         qualifiedHistory.set(true);
