@@ -91,7 +91,7 @@ public final class NativeReadReceiptPorts {
 
     @FunctionalInterface
     public interface OfficialQualificationResolver {
-        Optional<OfficialQualification> resolve(QuerySession query, AcceptedSourceSnapshot snapshot,
+        Optional<OfficialQualification> resolve(QuerySession query, SourceTableKey key, AcceptedSourceSnapshot snapshot,
                 org.pangrova.protocol.v2.LanceOfficialIndexReadIntent intent);
     }
 
@@ -107,15 +107,17 @@ public final class NativeReadReceiptPorts {
                     NativeDatasetReadReceiptPort.OfficialReadTarget> qualifiedTarget) {
         Objects.requireNonNull(authority);
         Objects.requireNonNull(qualifiedTarget);
-        bindPrivateOfficialQualification((query, snapshot, intent) -> authority.resolve(query, snapshot, intent)
+        bindPrivateOfficialQualification((query, key, snapshot, intent) ->
+                authority.resolve(query, key, snapshot, intent)
                 .filter(proof -> qualifiedTarget.test(intent.getSpec(), proof.worker())));
     }
 
-    Optional<OfficialQualification> officialQualification(QuerySession query, AcceptedSourceSnapshot snapshot,
+    Optional<OfficialQualification> officialQualification(QuerySession query, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot,
             org.pangrova.protocol.v2.LanceOfficialIndexReadIntent intent) {
         var current = officialQualification;
         if (current == null || query.queryAuthority().isEmpty()) return Optional.empty();
-        return current.resolve(query, snapshot, intent).filter(proof ->
+        return current.resolve(query, key, snapshot, intent).filter(proof ->
                 proof.owner() == query.queryAuthority().orElseThrow() && !proof.owner().isClosed()
                         && proof.publication().equals(SourceRetentionIdentity.from(snapshot)));
     }

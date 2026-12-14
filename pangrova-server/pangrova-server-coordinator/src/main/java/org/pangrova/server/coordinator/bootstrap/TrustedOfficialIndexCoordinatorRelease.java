@@ -57,8 +57,10 @@ public record TrustedOfficialIndexCoordinatorRelease(List<WorkerRole> workers,
             if (!seen.add(new WorkerRoleKey(worker.worker().workerId(), role))) {
                 throw new IllegalArgumentException("Duplicate original registered index role");
             }
+            var profiles = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.searchProfiles(proof,
+                    worker.worker().workerId());
             roles.add(new OfficialIndexWorkerEnrollment(worker.worker(),
-                    LanceOfficialIndexQualification.fromCanonicalCohorts(role, acceptance.cohorts(),
+                    LanceOfficialIndexQualification.fromCanonicalCohorts(role, profiles,
                             acceptance.acceptanceSha256(), proof.observedArtifacts().inventorySha256())));
         }
         if (originalReadOwner.isPresent() != roles.stream().anyMatch(enrollment ->

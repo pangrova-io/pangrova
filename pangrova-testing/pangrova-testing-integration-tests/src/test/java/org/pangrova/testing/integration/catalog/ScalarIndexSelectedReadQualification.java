@@ -62,7 +62,7 @@ final class ScalarIndexSelectedReadQualification {
         var anchors = readOwner.anchors();
         var owner = readOwner.anchor();
         var query = new TestConnectorQuery(owner.executionId(), "alice", "tenant", Map.of());
-        var pin = new SnapshotPinOwner("scalar-read:" + owner.executionId(), 0, UUID.randomUUID().toString());
+        var pin = new SnapshotPinOwner("index-read:" + owner.executionId(), 0, UUID.randomUUID().toString());
         var key = accepted.table().key();
         var identity = SourceRetentionIdentity.from(accepted.reference());
         var held = catalog.pinRetainedSnapshot(key, identity, pin);

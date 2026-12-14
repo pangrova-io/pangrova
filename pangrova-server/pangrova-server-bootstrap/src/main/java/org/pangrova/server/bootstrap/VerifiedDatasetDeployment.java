@@ -19,6 +19,8 @@ public final class VerifiedDatasetDeployment {
             TrustedReleaseRole.DATASET_TERMINAL_EXPORT, TrustedReleaseRole.DATASET_COMPUTE_EXPORT,
             TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED, TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ,
             TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ, TrustedReleaseRole.OSS_RETAINED_BLOB_READ,
+            TrustedReleaseRole.OFFICIAL_INDEX_BUILD, TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE,
+            TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ,
             TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
             TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE,
             TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ);
@@ -36,6 +38,51 @@ public final class VerifiedDatasetDeployment {
             throw new IllegalArgumentException("Expected independent retained OSS Blob read Worker cohort");
         }
         return cohort.substring(prefix.length());
+    }
+
+    /** Every profile in one signed search role must name the same Worker. */
+    public static String searchWorkerId(VerifiedRole proof) {
+        var cohorts = proof.acceptance().cohorts();
+        String first = cohorts.iterator().next();
+        String id = first.substring(first.lastIndexOf(':') + 1);
+        if (id.isEmpty() || cohorts.stream().anyMatch(value -> !value.endsWith(":" + id))) {
+            throw new IllegalArgumentException("Expected a single Worker for the signed search profiles");
+        }
+        return id;
+    }
+
+    /** Verify the enrolled process before passing the signed profiles to the protocol validator. */
+    public static Set<String> searchProfiles(VerifiedRole proof, String workerId) {
+        if (!searchWorkerId(proof).equals(workerId)) {
+            throw new IllegalArgumentException("Official index role names another Worker");
+        }
+        return proof.acceptance().cohorts().stream().map(value -> value.substring(0, value.lastIndexOf(':')))
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
+    public record SearchPublication(VerifiedRole producer, VerifiedRole observer) {
+        public SearchPublication {
+            if (producer.acceptance().role() != TrustedReleaseRole.OFFICIAL_INDEX_BUILD
+                    || observer.acceptance().role() != TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE
+                    || searchWorkerId(producer).equals(searchWorkerId(observer))
+                    || !searchProfiles(producer, searchWorkerId(producer))
+                            .equals(searchProfiles(observer, searchWorkerId(observer)))
+                    || !producer.acceptance().release().equals(observer.acceptance().release())
+                    || !producer.observedArtifacts().equals(observer.observedArtifacts())) {
+                throw new IllegalArgumentException("Expected independent Workers for the same search profiles");
+            }
+        }
+    }
+
+    /** Resolve both signed search roles atomically before any Worker is admitted. */
+    public static Optional<SearchPublication> searchPublication(Map<TrustedReleaseRole, VerifiedRole> grants) {
+        var build = grants.get(TrustedReleaseRole.OFFICIAL_INDEX_BUILD);
+        var observe = grants.get(TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE);
+        if (build == null && observe == null) return Optional.empty();
+        if (build == null || observe == null) {
+            throw new IllegalArgumentException("Incomplete official search publication pair");
+        }
+        return Optional.of(new SearchPublication(build, observe));
     }
 
     /** Producer and observer are separately signed, with distinct Worker IDs in the same manifest. */

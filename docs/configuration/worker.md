@@ -49,13 +49,13 @@ to the [enrolled mTLS port](security.md#private-native-file-receipts).
 Startup rejects a proof naming a different Worker. A replacement process
 needs fresh certificate and process enrollment on the Coordinator.
 
-For an S3 B-tree build, install the [signed pair](coordinator.md#signed-dataset-deployment)
+For an S3 B-tree, BM25 or IVF_FLAT build, install the [signed pair](coordinator.md#signed-dataset-deployment)
 on the producer and observer using the same three arguments. Each Worker
 installs only the role matching its own `worker.id`. Both require the Native
 catalog runtime and enrolled mTLS receipt port. Keep the pair out of the
 manifest on unrelated Workers.
 
-For indexed equality reads, the [separate reader grant](coordinator.md#signed-dataset-deployment)
+For indexed equality or ranked search reads, the [separate reader grant](coordinator.md#signed-dataset-deployment)
 must name this `worker.id`. The Worker verifies the artifact and inventory at
 startup and requires the authenticated catalog runtime. Build and observation
 roles alone leave this read path disabled.

@@ -26,8 +26,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Normal separate signed role composition; no Native runtime or real release signer is claimed. */
 class TrustedOfficialIndexWorkerReleaseTest {
-    private static final String VECTOR = "LANCE15:S3:STABLE_ID:IVF_FLAT_L2:F32:4";
-    private static final String TEXT = "LANCE15:S3:STABLE_ID:UTF8_BM25:SIMPLE_ENGLISH_15";
+    private static final String VECTOR = "LANCE15:S3:STABLE_ID:IVF_FLAT_L2:F32:4:worker";
+    private static final String TEXT = "LANCE15:S3:STABLE_ID:UTF8_BM25:SIMPLE_ENGLISH_15:worker";
 
     @Test
     void separatelyAcceptedProfilesFollowOriginalWorkerComposition(@TempDir Path root) throws Exception {
@@ -45,6 +45,7 @@ class TrustedOfficialIndexWorkerReleaseTest {
         try (var ca = new TestTlsAuthority(root)) {
             var identity = ca.issue("worker", "worker.example.test", false);
             var config = PangrovaConfiguration.fromYaml(Map.of(
+                    "worker.id", "worker",
                     "worker.coordinator-url", "https://coordinator.example.test",
                     "worker.internal-auth-secret", "fixture-internal-secret-for-catalog-control",
                     "connector.plugin-directory", plugins.toString(),
@@ -78,13 +79,14 @@ class TrustedOfficialIndexWorkerReleaseTest {
         assertThat(read.qualifications()).isEmpty();
         assertThat(read.proofs()).containsExactly(selected);
         var deployment = new WorkerDatasetReleaseDeployment.Roles(Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty(), Optional.of(selected));
+                Optional.empty(), Optional.empty(), Optional.of(selected), Optional.empty(), Optional.empty());
         assertThat(deployment.indexRoles("reader").scalarRead()).contains(selected);
         assertThat(deployment.indexRoles("observer").proofs()).isEmpty();
         var unnamed = signed(root, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ,
                 Set.of(org.pangrova.protocol.catalog.LanceScalarIndexReadQualification.COHORT));
         assertThatThrownBy(() -> new WorkerDatasetReleaseDeployment.Roles(Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty(), Optional.of(unnamed))).isInstanceOf(IllegalArgumentException.class);
+                Optional.empty(), Optional.empty(), Optional.of(unnamed), Optional.empty(), Optional.empty()))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThat(TrustedOfficialIndexWorkerRelease.unavailable().scalarReadQualification()).isEmpty();
         var producer = signed(root, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
                 Set.of("LANCE15:S3:STABLE_ID:BTREE:worker-1"));
@@ -110,6 +112,28 @@ class TrustedOfficialIndexWorkerReleaseTest {
         var shared = signed(root, observe, Set.of(prefix + "one"));
         assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarPublication(
                 java.util.Map.of(build, producer, observe, shared))).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void deploymentRequiresDistinctWorkersAndTheSameExactSearchProfiles(@TempDir Path root) throws Exception {
+        var build = TrustedReleaseRole.OFFICIAL_INDEX_BUILD;
+        var observe = TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE;
+        var producer = signed(root, build, Set.of(VECTOR, TEXT));
+        var observer = signed(root, observe, Set.of(VECTOR + "2", TEXT + "2"));
+        var pair = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.searchPublication(
+                Map.of(build, producer, observe, observer));
+        var deployment = new WorkerDatasetReleaseDeployment.Roles(Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), Optional.empty(), pair, Optional.empty());
+        assertThat(deployment.indexRoles("worker").proofs()).containsExactly(producer);
+        assertThat(deployment.indexRoles("worker2").proofs()).containsExactly(observer);
+        assertThat(deployment.indexRoles("worker").qualifications().get(0).profiles()).hasSize(2);
+        assertThat(deployment.indexRoles("unrelated").proofs()).isEmpty();
+        for (var invalid : java.util.List.of(Set.of(VECTOR, TEXT), Set.of(VECTOR + "2"),
+                Set.of(VECTOR + "2", TEXT + "3"))) {
+            var bad = signed(root, observe, invalid);
+            assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment.searchPublication(
+                    Map.of(build, producer, observe, bad))).isInstanceOf(IllegalArgumentException.class);
+        }
     }
 
     static TrustedReleaseEvidence.VerifiedRole signed(Path root, TrustedReleaseRole role,

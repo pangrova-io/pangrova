@@ -173,11 +173,12 @@ public final class WorkerBootstrap {
 
     /** Explicit independent original official index role injection; no inventory alone authorizes it. */
     @org.pangrova.common.api.annotation.Internal
-    public void installQualifiedOfficialIndex(
+    public void installQualifiedOfficialIndex(String enrolledWorkerId,
             java.util.List<org.pangrova.protocol.catalog.LanceOfficialIndexQualification> roles) {
         lifecycle.beginConfiguration();
         try {
-            if (config.transportSecurityConfig().fileCustodyTlsPort() == 0
+            if (!config.workerId().equals(enrolledWorkerId)
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0
                     || !(refs.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime)) {
                 throw new IllegalStateException("Official index roles require the original registered mTLS catalog");
             }

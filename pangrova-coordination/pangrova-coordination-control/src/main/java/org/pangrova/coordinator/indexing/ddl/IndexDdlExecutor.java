@@ -181,7 +181,7 @@ public final class IndexDdlExecutor implements AutoCloseable {
         if (stmt.properties().containsKey("storage")) {
             long snapshot = formatSnapshot(stmt, indexType, columns);
             var publication = new OfficialIndexPublicationExecutor(deps.catalogRegistry(), accessControl)
-                    .publishScalar(context, tableRef, snapshot, columns.get(0), stmt.indexName());
+                    .publishFormat(context, tableRef, snapshot, columns.get(0), stmt.indexName(), indexType);
             return List.of(TypedRow.builder().putString("index_name", stmt.indexName())
                     .putString("state", "PUBLISHED").putRaw("source_snapshot", snapshot)
                     .putRaw("published_snapshot", publication.reference().version()).build());
@@ -219,10 +219,11 @@ public final class IndexDdlExecutor implements AutoCloseable {
 
     static long formatSnapshot(CreateIndexStatement statement, IndexType type, List<String> columns) {
         var options = statement.properties();
-        if (type != IndexType.BTREE || columns.size() != 1 || statement.ifNotExists() || statement.force()
+        if (!Set.of(IndexType.BTREE, IndexType.INVERTED, IndexType.VECTOR).contains(type)
+                || columns.size() != 1 || statement.ifNotExists() || statement.force()
                 || !"format".equals(options.get("storage")) || !options.keySet().equals(Set.of("storage", "snapshot"))
                 || !options.get("snapshot").matches("[1-9][0-9]{0,18}")) {
-            throw new IllegalArgumentException("Format index requires BTREE, one field and an exact source snapshot");
+            throw new IllegalArgumentException("Expected a supported format index, one field and an exact snapshot");
         }
         return Long.parseLong(options.get("snapshot"));
     }

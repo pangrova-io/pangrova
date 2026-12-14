@@ -7,6 +7,10 @@ import org.pangrova.connector.api.session.ConnectorSession;
 /** Optional format-owned official index publication, separate from Pangrova index artifacts. */
 @Internal
 public interface OfficialIndexPublicationMetadata {
+    /** Resolve a declared field through the exact snapshot's original manifest. */
+    int officialIndexFieldId(ConnectorSession session, ConnectorTableHandle table, long version, String field,
+            SourceOfficialIndexIntent.Specification specification);
+
     /**
      * Publishes one typed index against the exact accepted table and stable field.
      * The original admitted query supplies its authorization scope and its budget.

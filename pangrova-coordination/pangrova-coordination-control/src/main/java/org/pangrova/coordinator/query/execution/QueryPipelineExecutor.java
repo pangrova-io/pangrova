@@ -127,6 +127,17 @@ final class QueryPipelineExecutor {
                 ? queryTracer.startQuerySpan(session.queryId(), sql) : null;
         try {
             var parsed = TimeTravelSqlClauses.extract(sql);
+            if (parsed.statement() instanceof Query query) {
+                var search = OfficialRankedSql.match(query);
+                if (search.isPresent()) {
+                    var ranked = prepareSearch(search.orElseThrow(), session);
+                    lineageCapture.captureDeclaredColumnNames(session.queryId(), ranked.stage().queryOutputColumns());
+                    return schedulingEngine.startOfficialRankedRead(sm, session, ranked)
+                            .whenComplete((result, failure) -> {
+                                if (querySpan != null) querySpan.end();
+                            });
+                }
+            }
             var compiler = securityPolicyApplier.getCompiler();
             QueryExecutionContext initialCtx;
             if (parsed.statement() instanceof IncrementalReadStatement changes) {
@@ -305,6 +316,45 @@ final class QueryPipelineExecutor {
     record RankedReadCompile(org.pangrova.coordinator.indexing.ddl.OfficialRankedReadPlan.LiveStage stage,
             SqlCompiler compiler) {}
 
+    private RankedReadCompile prepareSearch(OfficialRankedSql request, QuerySession session) {
+        requireAuthorizedSession(session);
+        if (catalogRegistry == null || !session.sourceIncrementalRanges().isEmpty()) {
+            throw new IllegalArgumentException("Official search requires a complete physical source");
+        }
+        var owner = session.queryAuthority().orElseThrow();
+        var table = request.table();
+        try (var operation = owner.enterOperation()) {
+            var sources = java.util.Set.of(table);
+            var deployments = selectedDeployments(session, sources, Map.of());
+            var original = compileProtectedRelation(request.sourceSql(), session, Map.of(), Map.of());
+            var relation = original.relation();
+            if (relation.sources().size() != 1 || !relation.outputNames().equals(request.columns())) {
+                throw new IllegalArgumentException("Ranked source differs from its declared projection");
+            }
+            relation.requireReadPermissions();
+            var selected = relation.sources().get(0).readBinding().orElseThrow();
+            var connector = SessionContextConverter.toConnectorSession(session, table.catalog(), table.schema());
+            var catalog = catalogRegistry.queryCatalog(table.catalog(), connector);
+            if (!(catalog.metadata() instanceof org.pangrova.connector.api.metadata.OfficialIndexPublicationMetadata
+                    publication)) {
+                throw new UnsupportedOperationException("Catalog has no official search fields");
+            }
+            var accepted = catalog.metadata().retainedPublication(connector, selected).orElseThrow();
+            var descriptor = catalog.handle().getDescriptor();
+            if (!accepted.tenant().equals(session.tenantId()) || !owner.queryId().equals(session.queryId())
+                    || !accepted.deployment().equals(new SourceCatalogDeployment(descriptor.name(),
+                            descriptor.incarnationId(), descriptor.revision()))) {
+                throw new IllegalStateException("Ranked query owner or catalog differs from the original source");
+            }
+            int fieldId = publication.officialIndexFieldId(connector, selected.handle(), accepted.version(),
+                    request.field(), request.specification());
+            if (owner.isClosed() || !deployments.equals(selectedDeployments(session, sources, Map.of()))) {
+                throw new IllegalStateException("Ranked source deployment changed while resolving its original field");
+            }
+            return rankedStage(session, original, accepted, request.intent(fieldId));
+        }
+    }
+
     RankedReadCompile prepareOfficialRankedRead(
             String sql, QuerySession session, QualifiedTableName table, ConnectorReadSelection selected,
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted,
@@ -333,15 +383,20 @@ final class QueryPipelineExecutor {
                     || owner.isClosed()) {
                 throw new IllegalStateException("Official ranked read lost its current owner or catalog deployment");
             }
-            var topology = original.plan().fragment(1);
-            if (topology.stages().size() != 1 || !topology.transfers().isEmpty()
-                    || !topology.runtimeFilters().isEmpty()) {
-                throw new IllegalArgumentException("Official ranked read requires one unfiltered output stage");
-            }
-            var stage = org.pangrova.coordinator.indexing.ddl.OfficialRankedReadPlan.stage(
-                    session, original.relation(), accepted, intent, topology.stages().get(0).fragment());
-            return new RankedReadCompile(stage, original.compiler());
+            return rankedStage(session, original, accepted, intent);
         }
+    }
+
+    private static RankedReadCompile rankedStage(QuerySession session, ProtectedRelationCompile original,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted,
+            org.pangrova.protocol.v2.LanceOfficialIndexReadIntent intent) {
+        var topology = original.plan().fragment(1);
+        if (topology.stages().size() != 1 || !topology.transfers().isEmpty() || !topology.runtimeFilters().isEmpty()) {
+            throw new IllegalArgumentException("Official ranked read requires one unfiltered output stage");
+        }
+        var stage = org.pangrova.coordinator.indexing.ddl.OfficialRankedReadPlan.stage(
+                session, original.relation(), accepted, intent, topology.stages().get(0).fragment());
+        return new RankedReadCompile(stage, original.compiler());
     }
 
     private static void requireExactSources(PlannedQuery plan,

@@ -362,31 +362,14 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
                 return createOriginalInputTable(session, metadata, LanceManagedBlobDeclaration.sqlLimits(0));
             }
         }
-        return createManagedDefinition(session, metadata, false);
+        return createManagedDefinition(session, metadata);
     }
 
-    /** The existing private exact ordinary role must observe its declared physical VECTOR schema before CREATE. */
-    LanceOutputHandle createQualifiedS3OrdinaryDefinition(ConnectorSession session, ConnectorTableMetadata metadata) {
-        if (!warehouse.startsWith("s3://")) {
-            throw new IllegalArgumentException("Qualified ordinary CREATE requires its original S3 warehouse");
-        }
-        var owner = session.getQueryAuthority().orElseThrow();
-        try (var ignored = owner.enterOperation()) {
-            return createManagedDefinition(session, metadata, true);
-        }
-    }
-
-    private LanceOutputHandle createManagedDefinition(ConnectorSession session, ConnectorTableMetadata metadata,
-            boolean qualifiedS3Ordinary) {
+    private LanceOutputHandle createManagedDefinition(ConnectorSession session, ConnectorTableMetadata metadata) {
         String tenant = LanceSessionIdentity.tenant(session);
         requireManagedDeclaration(metadata);
         List<LanceColumn> columns = createColumns(metadata);
-        var declaredProfile = LanceRealtimeTableDeclaration.profile(metadata.properties(), columns);
-        var profile = declaredProfile == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
-                && (qualifiedS3Ordinary || warehouse.startsWith("oss://"))
-                && columns.stream().anyMatch(column ->
-                        column.type() == org.pangrova.types.enums.PangrovaType.VECTOR)
-                ? org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.ORDINARY_VECTOR : declaredProfile;
+        var profile = LanceOutputHandle.schemaProfile(warehouse, metadata.properties(), columns);
         if (profile == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.REALTIME_EVENT
                 && !nativeControl().supportsRealtimeEventTableCreate()) {
             throw new UnsupportedOperationException("Formal realtime event CREATE is not qualified");
@@ -398,9 +381,9 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         store.get().create(table);
         // Event v1 must retain its actual EMPTY_TRANSACTION and the two
         // exact final metadata receipts before the independent v2 operation.
-        if (qualifiedS3Ordinary || (profile
+        if (profile
                 == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.REALTIME_EVENT
-                && table.datasetUri().startsWith("s3://"))) {
+                && table.datasetUri().startsWith("s3://")) {
             return allocateQualifiedS3Ordinary(session, table);
         }
         return allocate(table, NativeWriteOperation.CREATE, "INSERT");
@@ -648,14 +631,48 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
                         && column.type() == org.pangrova.types.enums.PangrovaType.BIGINT)) {
             throw new IllegalArgumentException("B-tree requires the current nonempty S3 snapshot and a BIGINT field");
         }
+        return indexFieldId(session, selected, field);
+    }
+
+    @Override
+    public int officialIndexFieldId(ConnectorSession session, ConnectorTableHandle table, long version, String field,
+            SourceOfficialIndexIntent.Specification specification) {
+        var selected = requireTable(session, table);
+        LanceSchemaEvolutionPlan.requireUserColumnName(field);
+        if (!selected.requiresStableRowIdentity() || selected.version() != version || selected.rowCount() <= 0) {
+            throw new IllegalArgumentException("Official index requires the current nonempty S3 snapshot");
+        }
+        requireIndexField(selected, field, specification);
+        return indexFieldId(session, selected, field);
+    }
+
+    private static void requireIndexField(LanceTableHandle table, String name,
+            SourceOfficialIndexIntent.Specification specification) {
+        var column = table.columns().stream().filter(value -> value.name().equals(name)).findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("Missing declared official index field"));
+        if (specification instanceof SourceOfficialIndexIntent.Utf8Bm25
+                && column.type() == org.pangrova.types.enums.PangrovaType.VARCHAR) {
+            return;
+        }
+        if (specification instanceof SourceOfficialIndexIntent.IvfFlatL2 vector
+                && column.type() == org.pangrova.types.enums.PangrovaType.VECTOR
+                && column.signature().equals(new org.pangrova.types.VectorType(vector.dimensions(),
+                        org.pangrova.types.enums.VectorElementType.FLOAT).getTypeSignature())) {
+            return;
+        }
+        throw new IllegalArgumentException("Official index specification differs from its declared field");
+    }
+
+    private int indexFieldId(ConnectorSession session, LanceTableHandle selected, String field) {
+        requireOrdinaryTable(selected);
         var original = store.get().loadSnapshot(selected);
         if (!original.table().equals(selected) || original.reference().exactRevisionScopeSha256().isEmpty()) {
-            throw new IllegalStateException("B-tree selection differs from its original accepted source");
+            throw new IllegalStateException("Index selection differs from its original accepted source");
         }
         return nativeControl().schemaEvolutionFields(session, original.reference(),
                         org.pangrova.connector.api.metadata.SplitPlanningBudget.standard()).fields().stream()
                 .filter(column -> column.name().equals(field)).findFirst().orElseThrow(
-                        () -> new IllegalStateException("B-tree field is absent from its SDK manifest")).fieldId();
+                        () -> new IllegalStateException("Index field is absent from its SDK manifest")).fieldId();
     }
 
     /** Submit to the independent producer and observer through the original catalog authority. */
@@ -685,7 +702,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         }
     }
 
-    /** The first private official vector/FTS operation; no public SQL capability is opened by this method. */
+    /** Submit one typed SDK index under the same exact source and authorization as the build. */
     @Override
     public SourceSnapshot publishQualifiedOfficialIndex(ConnectorSession session, ConnectorTableHandle table,
             int stableFieldId, String field, String index,
@@ -697,9 +714,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         try (var ignored = owner.enterOperation()) {
             var accepted = store.get().loadSnapshot(selected);
             var original = accepted.table();
-            if (original.columns().stream().noneMatch(column -> column.name().equals(field))) {
-                throw new IllegalArgumentException("Official index differs from its original declared field");
-            }
+            requireIndexField(original, field, specification);
             var next = new LanceTableHandle(original.catalog(), original.tenantId(), original.table(),
                     original.tableId(), original.datasetUri(), original.columns(), original.properties(),
                     original.schemaFence(), Math.addExact(original.version(), 1),
@@ -732,12 +747,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     private void replaceUnpublishedColumns(ConnectorSession session, LanceTableHandle current,
             List<LanceColumn> columns, Map<String, String> properties) {
         LanceFileDeclaration.requireExact(columns, properties);
-        var profile = LanceRealtimeTableDeclaration.profile(properties, columns);
-        if (profile == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
-                && current.datasetUri().startsWith("oss://") && columns.stream().anyMatch(column ->
-                        column.type() == org.pangrova.types.enums.PangrovaType.VECTOR)) {
-            profile = org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.ORDINARY_VECTOR;
-        }
+        var profile = LanceOutputHandle.schemaProfile(current.datasetUri(), properties, columns);
         byte[] schema = nativeControl().schemaFingerprint(session,
                 columns.stream().map(LanceColumn::metadata).toList(), profile);
         var next = new LanceTableHandle(catalog, current.tenantId(), current.table(), current.tableId(),
@@ -1053,10 +1063,12 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
                 table.columns().stream().map(LanceColumn::name).toList());
         boolean ordinaryS3 = table.datasetUri().startsWith("s3://")
                 && !LanceManagedBlobDeclaration.declared(table.properties())
-                && LanceRealtimeTableDeclaration.profile(table.properties(), table.columns())
-                        == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
-                && table.columns().stream().noneMatch(column ->
-                        column.type() == org.pangrova.types.enums.PangrovaType.VECTOR);
+                && !LanceRealtimeTableDeclaration.declared(table.properties());
+        if (ordinaryS3 && "OVERWRITE".equals(mode) && LanceOutputHandle.schemaProfile(
+                table.datasetUri(), table.properties(), table.columns())
+                == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.ORDINARY_VECTOR) {
+            throw new UnsupportedOperationException("Ordinary VECTOR supports only CREATE and APPEND");
+        }
         boolean exactFiles = qualifiedS3 || ordinaryS3 || table.datasetUri().startsWith("oss://");
         boolean replace = ordinaryS3 && "OVERWRITE".equals(mode) && operation == NativeWriteOperation.OVERWRITE;
         if (table.version() > 0 && (operation == NativeWriteOperation.APPEND && exactFiles || replace)) {

@@ -35,6 +35,8 @@ final class DatasetReleaseDeployment {
                 Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.OSS_RETAINED_BLOB_READ)),
                 VerifiedDatasetDeployment.scalarPublication(roles),
-                Optional.ofNullable(roles.get(TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ)));
+                Optional.ofNullable(roles.get(TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ)),
+                VerifiedDatasetDeployment.searchPublication(roles),
+                Optional.ofNullable(roles.get(TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ)));
     }
 }

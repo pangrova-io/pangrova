@@ -144,6 +144,21 @@ without either publication role. Selection requires the original observed
 publication, matching field, live Worker incarnation and signed inventory.
 The Coordinator pins that exact publication until the query drains.
 
+For [format-owned search indexes](../getting-started/connectors/lance.md#publishing-format-owned-search-indexes),
+sign `OFFICIAL_INDEX_BUILD` and `OFFICIAL_INDEX_INDEPENDENT_OBSERVE` for
+distinct Workers in the same release and authenticated roster. Use the
+same set of profiles for each role. Append the respective Worker ID as shown.
+
+- `LANCE15:S3:STABLE_ID:UTF8_BM25:SIMPLE_ENGLISH_15:<worker.id>`
+- `LANCE15:S3:STABLE_ID:IVF_FLAT_L2:F32:4:<worker.id>`
+
+The roles require matching Native inventories. A Worker restart requires
+fresh enrollment before a new publication. To authorize
+[ranked reads](../getting-started/connectors/lance.md#reading-a-ranked-index),
+sign `OFFICIAL_INDEX_SELECTED_READ` separately with the exact profile and
+reader ID. The Coordinator checks the live registered process and holds
+the publication until query tasks have drained.
+
 ## Qualified Paimon compaction
 
 The distributed Paimon COMPACT deployment is opt-in through the Coordinator role

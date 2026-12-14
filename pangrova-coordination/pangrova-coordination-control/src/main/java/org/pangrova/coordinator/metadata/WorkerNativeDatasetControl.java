@@ -206,14 +206,14 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             return originalMediaHolds.begin(owner, key, deployment, identity, authority);
         }
 
-        private final ScalarReadHolds scalarReads = new ScalarReadHolds();
+        private final IndexReadHolds indexReads = new IndexReadHolds();
 
         /** Keep the publication pinned through dispatch and task drain, including repeated planning. */
-        public ScalarReadHolds scalarReads() { return scalarReads; }
+        public IndexReadHolds indexReads() { return indexReads; }
 
         void cleanupRetainedReads(org.pangrova.connector.api.query.ConnectorQueryAuthority owner,
                 org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment) {
-            scalarReads.cleanup(owner, deployment);
+            indexReads.cleanup(owner, deployment);
             originalMediaHolds.cleanup(owner, deployment);
         }
     }

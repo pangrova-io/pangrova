@@ -15,6 +15,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
+import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.authorization.AccessControl;
@@ -104,34 +105,53 @@ public final class OfficialIndexPublicationExecutor {
     }
 
     /** Resolve the admitted SQL target once, then use the same guarded publication as the trusted host. */
-    SourceSnapshot publishScalar(QuerySession session, QualifiedTableName table, long snapshot,
-            String field, String index) {
+    SourceSnapshot publishFormat(QuerySession session, QualifiedTableName table, long snapshot,
+            String field, String index, IndexType type) {
         var owner = session.queryAuthority().orElseThrow();
         try (var operation = owner.enterOperation()) {
             if (!owner.queryId().equals(session.queryId()) || owner.isClosed()) {
-                throw new IllegalStateException("Scalar index requires its original query");
+                throw new IllegalStateException("Format index requires its original query");
             }
             var scope = authorize(access, Objects.requireNonNull(session.userIdentity()), table, field);
             var connector = SessionContextConverter.toConnectorSession(session, table.catalog(), table.schema());
             var catalog = queryCatalogs.apply(table.catalog(), connector);
-            if (!(catalog.metadata() instanceof ScalarIndexPublicationMetadata publication)) {
-                throw new UnsupportedOperationException("Catalog cannot publish format-owned B-trees");
-            }
             var descriptor = catalog.handle().getDescriptor();
             var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
                     descriptor.revision());
             var selected = Objects.requireNonNull(catalog.metadata().getTableHandle(connector,
-                    new SchemaTableName(table.schema(), table.table())), "Missing B-tree target");
+                    new SchemaTableName(table.schema(), table.table())), "Missing format index target");
             var identity = selected.tableIdentity().orElseThrow();
-            int fieldId = publication.scalarIndexFieldId(connector, selected, snapshot, field);
+            if (type == IndexType.BTREE && catalog.metadata() instanceof ScalarIndexPublicationMetadata scalar) {
+                int fieldId = scalar.scalarIndexFieldId(connector, selected, snapshot, field);
+                var target = new ExactTarget(table, deployment, identity, snapshot, fieldId, field, index);
+                var accepted = scalar.publishQualifiedScalarIndex(connector, selected, fieldId, field, index,
+                        SQL_BTREE_BUDGET, scope);
+                return requirePublished(target, session.tenantId(), accepted);
+            }
+            if (!(catalog.metadata() instanceof OfficialIndexPublicationMetadata publication)) {
+                throw new UnsupportedOperationException("Catalog cannot publish this format index");
+            }
+            var spec = specification(type);
+            int fieldId = publication.officialIndexFieldId(connector, selected, snapshot, field, spec);
             var target = new ExactTarget(table, deployment, identity, snapshot, fieldId, field, index);
-            var accepted = publication.publishQualifiedScalarIndex(connector, selected, fieldId, field, index,
-                    SQL_BTREE_BUDGET, scope);
+            var accepted = publication.publishQualifiedOfficialIndex(connector, selected, fieldId, field, index,
+                    spec, SQL_SEARCH_BUDGET, scope);
             return requirePublished(target, session.tenantId(), accepted);
         }
     }
 
+    static SourceOfficialIndexIntent.Specification specification(IndexType type) {
+        return switch (type) {
+            case INVERTED -> new SourceOfficialIndexIntent.Utf8Bm25();
+            case VECTOR -> new SourceOfficialIndexIntent.IvfFlatL2(VECTOR_DIMENSIONS);
+            default -> throw new UnsupportedOperationException("Unsupported official search index");
+        };
+    }
+
+    private static final int VECTOR_DIMENSIONS = 4;
     private static final long MIB = 1024L * 1024;
+    private static final SourceOfficialIndexIntent.Budget SQL_SEARCH_BUDGET =
+            new SourceOfficialIndexIntent.Budget(8 * MIB, 16 * MIB, 16, 4 * MIB, 28 * MIB);
     private static final SourceScalarIndexIntent.Budget SQL_BTREE_BUDGET =
             new SourceScalarIndexIntent.Budget(8 * MIB, 8 * MIB, 8, 4 * MIB, 20 * MIB);
 

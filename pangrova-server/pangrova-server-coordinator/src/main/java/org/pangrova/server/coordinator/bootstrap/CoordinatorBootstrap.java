@@ -185,7 +185,8 @@ public final class CoordinatorBootstrap {
         releasePolicies.exactStage().ifPresent(stage -> stage.requireDeployment(config));
         releasePolicies.selectedOssPartition().ifPresent(ignored -> requireSelectedOssDeployment(config));
         if (releasePolicies.retainedOssBlob().isPresent() || releasePolicies.scalarPublication().isPresent()
-                || releasePolicies.scalarRead().isPresent()) {
+                || releasePolicies.scalarRead().isPresent() || releasePolicies.searchPublication().isPresent()
+                || releasePolicies.searchRead().isPresent()) {
             requireSelectedOssDeployment(config);
             if (config.transport().fileCustodyPeerRoster().isEmpty()) {
                 throw new IllegalArgumentException("Qualified Dataset Workers require the custody peer roster");
@@ -919,6 +920,9 @@ public final class CoordinatorBootstrap {
     }
 
     void enrollDatasetWorkers(OrdinaryFileDeployment.Roster roster) {
+        releasePolicies.searchRead().ifPresent(proof ->
+                nativeDatasetControl.enrollSearchRead(proof, roster, nativeReadReceiptPorts));
+        releasePolicies.searchPublication().ifPresent(pair -> nativeDatasetControl.enrollSearch(pair, roster));
         releasePolicies.scalarRead().ifPresent(proof ->
                 nativeDatasetControl.enrollScalarRead(proof, roster, nativeReadReceiptPorts));
         releasePolicies.scalarPublication().ifPresent(pair -> nativeDatasetControl.enrollScalarIndex(pair, roster));

@@ -165,7 +165,8 @@ public final class PangrovaCoordinatorMain {
                 release.realtimeEvents().resolve(synchronous, datasets, history), generated,
                 release.externalRegistration().resolveRoles(release),
                 externalMetadataRoles(release, originalProofs), release.exactStage(), selectedOss, paimonOss,
-                retainedBlob, datasets.scalarPublication(), datasets.scalarRead());
+                retainedBlob, datasets.scalarPublication(), datasets.scalarRead(), datasets.searchPublication(),
+                datasets.searchRead());
         var deployment = CoordinatorCompactionDeployments.prepareLaunch(configuration, config);
         return new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
@@ -209,7 +210,7 @@ public final class PangrovaCoordinatorMain {
                 datasets.physicalVector(), datasets.terminalExport(),
                 datasets.computeExport(), datasets.publicMaterialized(), datasets.paimonOssLogicalRead(),
                 datasets.retainedOssBlob(), datasets.scalarPublication().map(pair -> pair.producer()),
-                datasets.scalarRead(),
+                datasets.scalarRead(), datasets.searchPublication().map(pair -> pair.producer()), datasets.searchRead(),
                 events.initializeS3(), events.initializeOss(),
                 events.publishS3()).flatMap(java.util.Optional::stream).toList();
     }

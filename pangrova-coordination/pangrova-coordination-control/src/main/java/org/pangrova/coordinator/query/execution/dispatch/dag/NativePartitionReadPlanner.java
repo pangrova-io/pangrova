@@ -79,7 +79,9 @@ final class NativePartitionReadPlanner {
             throw new IllegalStateException("Original official ranked plan differs from its retained source");
         }
         var accepted = SourceSnapshotCodec.decode(source.snapshot(), source.first().getCatalog());
-        var proof = ports.officialQualification(session, accepted, intent).orElseThrow(() ->
+        var key = new SourceTableKey(session.tenantId(),
+                new SchemaTableName(source.name().get(1), source.name().get(2)));
+        var proof = ports.officialQualification(session, key, accepted, intent).orElseThrow(() ->
                 new IllegalStateException("No independently qualified original official ranked Worker"));
         workers.selectMatching(session.tenantId(), worker -> matches(proof.worker(), worker));
         var authority = ports.forCatalog(catalogs.apply(source.name().get(0))).orElseThrow(() ->
@@ -87,8 +89,7 @@ final class NativePartitionReadPlanner {
         var connectorSession = SessionContextConverter.toConnectorSession(
                 session, source.name().get(0), source.name().get(1));
         var request = new NativeDatasetReadReceiptPort.OfficialReadRequest(
-                new SourceTableKey(session.tenantId(), new SchemaTableName(source.name().get(1), source.name().get(2))),
-                proof.originalPin(), accepted, splits.stream().map(QuerySplit::data).toList(), original,
+                key, proof.originalPin(), accepted, splits.stream().map(QuerySplit::data).toList(), original,
                 NativeDatasetReadReceiptPort.ReadPlanningLimits.standard(), proof.worker());
         var selected = authority.planOfficialRead(connectorSession, request);
         if (!selected.hasCatalog() || !source.first().getCatalog().equals(selected.getCatalog())

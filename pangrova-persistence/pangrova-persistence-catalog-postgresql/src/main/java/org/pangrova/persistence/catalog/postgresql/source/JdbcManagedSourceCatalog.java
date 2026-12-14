@@ -3580,12 +3580,23 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     /** Pin only the exact accepted original S3 publication with an independently observed B-tree. */
     public Optional<Integer> pinObservedScalarIndex(SourceTableKey key, AcceptedSourceSnapshot source,
             String field, String queryId, SnapshotPinOwner owner) {
+        return pinObservedIndex(key, source, field, queryId, owner, "CREATE_SCALAR_INDEX");
+    }
+
+    /** Require an independently observed vector or text publication before an exact ranked read. */
+    public Optional<Integer> pinObservedSearchIndex(SourceTableKey key, AcceptedSourceSnapshot source,
+            String field, String queryId, SnapshotPinOwner owner) {
+        return pinObservedIndex(key, source, field, queryId, owner, "CREATE_OFFICIAL_INDEX");
+    }
+
+    private Optional<Integer> pinObservedIndex(SourceTableKey key, AcceptedSourceSnapshot source, String field,
+            String queryId, SnapshotPinOwner owner, String operation) {
         if (!source.deployment().equals(deployment) || !source.tenant().equals(key.tenant())
                 || !source.datasetUri().startsWith("s3://")) {
-            throw new IllegalArgumentException("Scalar selection differs from source deployment");
+            throw new IllegalArgumentException("Index selection differs from source deployment");
         }
-        if (!owner.equals(new SnapshotPinOwner("scalar-read:" + queryId, 0, source.membershipId()))) {
-            throw new IllegalArgumentException("Scalar selection differs from the original query hold");
+        if (!owner.equals(new SnapshotPinOwner("index-read:" + queryId, 0, source.membershipId()))) {
+            throw new IllegalArgumentException("Index selection differs from the original query hold");
         }
         var expected = currentOwner.apply(queryId);
         return transaction(connection -> {
@@ -3596,22 +3607,23 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     SELECT i.field_id FROM managed_source_mutation_intents i
                     JOIN managed_source_mutation_preparations m USING(execution_id)
                     JOIN managed_source_publications p ON p.fingerprint=m.fingerprint AND p.execution_id=i.execution_id
-                    WHERE p.fingerprint=? AND p.state='ACCEPTED' AND i.operation='CREATE_SCALAR_INDEX'
+                    WHERE p.fingerprint=? AND p.state='ACCEPTED' AND i.operation=?
                       AND i.tenant_id=? AND i.schema_name=? AND i.table_name=? AND i.source_name=?
                       AND i.table_id=? AND i.target_version=? AND m.index_observation_response IS NOT NULL
                     """)) {
                 statement.setString(1, source.membershipId());
-                statement.setString(2, key.tenant());
-                statement.setString(3, key.table().schema());
-                statement.setString(4, key.table().table());
-                statement.setString(5, field);
-                statement.setString(6, source.tableId());
-                statement.setLong(7, source.version());
+                statement.setString(2, operation);
+                statement.setString(3, key.tenant());
+                statement.setString(4, key.table().schema());
+                statement.setString(5, key.table().table());
+                statement.setString(6, field);
+                statement.setString(7, source.tableId());
+                statement.setLong(8, source.version());
                 try (var rows = statement.executeQuery()) {
                     if (!rows.next()) return Optional.empty();
                     id = rows.getInt(1);
                     if (rows.wasNull() || id < 0 || rows.next()) {
-                        throw new IllegalStateException("Invalid original scalar index field");
+                        throw new IllegalStateException("Invalid original observed index field");
                     }
                 }
             }

@@ -18,14 +18,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-class ScalarReadHoldsTest {
+class IndexReadHoldsTest {
     private final SourceCatalogDeployment deployment = new SourceCatalogDeployment("catalog", "incarnation", 1);
     private final SourceTableKey key = new SourceTableKey("tenant", new SchemaTableName("default", "records"));
     private final String membership = "ab".repeat(32);
     private final AcceptedSourceSnapshot source = new AcceptedSourceSnapshot(deployment, "tenant", "table", 1,
             "s3://bucket/table", 2, "_pangrova/prepared/" + membership + ".manifest",
             new byte[32], new byte[32], 42, "V2", membership, 1, "cd".repeat(32));
-    private final ScalarReadHolds holds = new ScalarReadHolds();
+    private final IndexReadHolds holds = new IndexReadHolds();
     private final Owner owner = new Owner();
     private final AtomicInteger releases = new AtomicInteger();
     private final ManagedSourceCatalog catalog = (ManagedSourceCatalog) Proxy.newProxyInstance(
@@ -34,7 +34,7 @@ class ScalarReadHoldsTest {
                 assertThat(method.getName()).isEqualTo("unpinRetainedSnapshot");
                 assertThat(args[0]).isEqualTo(key);
                 assertThat(args[1]).isEqualTo(SourceRetentionIdentity.from(source));
-                assertThat(args[2]).isEqualTo(new SnapshotPinOwner("scalar-read:" + owner.queryId(), 0, membership));
+                assertThat(args[2]).isEqualTo(new SnapshotPinOwner("index-read:" + owner.queryId(), 0, membership));
                 assertThat(owner.closed && owner.drained).isTrue();
                 releases.incrementAndGet();
                 return null;

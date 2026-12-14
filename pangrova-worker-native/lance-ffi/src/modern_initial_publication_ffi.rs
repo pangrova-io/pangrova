@@ -5,7 +5,10 @@
 use std::{collections::HashSet, ffi::{c_char, CStr}, ptr, sync::Arc};
 use prost::Message;
 use crate::{
-    canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, LanceWriteOperation, LanceReadObjectReceipt, exact_object_revision_ref::Provider},
+    canonical::pangrova::protocol::v2::{
+        AcceptedSourceSnapshotRef, LanceDatasetSchemaProfile, LanceWriteOperation,
+        LanceReadObjectReceipt, exact_object_revision_ref::Provider,
+    },
     joined_owner::{complete_command, native_owner::{open_original_ordinary, LanceCJoinedReadOwner}, JoinedReadTask},
     managed_reference::{exact_digest32, remaining_commit_time, original_ordinary_object, OriginalOrdinaryObject},
     modern_read_ffi::ffi,
@@ -66,12 +69,14 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
     out_transaction: *mut LanceCBuffer, out_manifest: *mut LanceCBuffer, out_rows: *mut u64,
 ) -> i32 {
     ffi(-1, || {
+        let profile = LanceDatasetSchemaProfile::try_from(schema_profile as i32)
+            .map_err(|_| "Unknown original ordinary schema profile")?;
         if dataset_uri.is_null() || scope.is_null() || schema_fence.is_null() || fingerprint.is_null()
             || inputs.is_null() || owners.is_null() || out_transaction.is_null() || out_manifest.is_null()
             || out_rows.is_null() || count == 0 || count > MAX_WINNERS
             || owner_count < count || owner_count > count + MAX_WINNERS
             || metadata_budget == 0 || metadata_budget > MAX_METADATA || timestamp_ms == 0
-            || schema_profile > 1 || (schema_profile == 1 && base_reference_len != 0) {
+            || (profile == LanceDatasetSchemaProfile::RealtimeEvent && base_reference_len != 0) {
             return Err("Missing bounded original ordinary final input".into());
         }
         remaining_commit_time(deadline)?;
@@ -115,7 +120,8 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
             .map_err(|_| "Unknown ordinary operation")?;
         match (operation, original_base.is_some()) {
             (LanceWriteOperation::Create, false) | (LanceWriteOperation::Append, true) => {}
-            (LanceWriteOperation::Overwrite, true) if provider == Provider::S3 && schema_profile == 0 => {}
+            (LanceWriteOperation::Overwrite, true) if provider == Provider::S3
+                && profile == LanceDatasetSchemaProfile::Standard => {}
             _ => return Err("Original ordinary operation differs from its accepted source".into()),
         }
         let inputs = unsafe { std::slice::from_raw_parts(inputs, count) };
@@ -198,12 +204,26 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
                         final_uuid, u128::from(timestamp_ms) * 1_000_000, metadata_budget)
                         .await.map_err(|error| error.to_string())?, rows)
                 };
-                if schema_profile == 1 {
-                    if rows != 0 {
-                        return Err("Realtime event CREATE must have no original winner rows".into());
+                match profile {
+                    LanceDatasetSchemaProfile::Standard => {}
+                    LanceDatasetSchemaProfile::RealtimeEvent => {
+                        if rows != 0 {
+                            return Err("Realtime event CREATE must have no original winner rows".into());
+                        }
+                        crate::realtime_event_memwal::require_event_lance_schema(&prepared.manifest.schema)
+                            .map_err(|error| error.to_string())?;
                     }
-                    crate::realtime_event_memwal::require_event_lance_schema(&prepared.manifest.schema)
-                        .map_err(|error| error.to_string())?;
+                    LanceDatasetSchemaProfile::OrdinaryVector => {
+                        // Every winner already matches the allocated physical schema digest.
+                        // Also require the promised vector in the final SDK manifest.
+                        use arrow_schema::{DataType, Schema};
+                        let schema = Schema::from(&prepared.manifest.schema);
+                        if !schema.fields().iter().any(|field| matches!(field.data_type(),
+                            DataType::FixedSizeList(item, dimension) if *dimension > 0
+                                && matches!(item.data_type(), DataType::Float32 | DataType::Float64))) {
+                            return Err("Original VECTOR manifest lacks a fixed-size floating list".into());
+                        }
+                    }
                 }
                 let frozen = prepared.freeze_in_memory(metadata_budget).await.map_err(|error| error.to_string())?;
                 Ok::<_, String>((frozen, rows))

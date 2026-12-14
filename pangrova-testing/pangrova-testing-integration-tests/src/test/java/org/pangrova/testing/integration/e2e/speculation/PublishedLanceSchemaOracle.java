@@ -69,6 +69,51 @@ final class PublishedLanceSchemaOracle {
                 print("Lance SDK", lance.__version__, plan)
                 """, root.toString(), Long.toString(version), Boolean.toString(indexed))
                 .redirectErrorStream(true).redirectOutput(report.toFile()).start();
+        return checkedManifest(root, report, process, indexed);
+    }
+
+    static Path verifySearch(DataSource database, String catalog, long version, S3Client s3,
+            Path parent, boolean vector, boolean indexed) throws Exception {
+        var root = Files.createDirectory(parent.resolve(Long.toString(version)));
+        copySnapshot(database, catalog, version, s3, root);
+        var python = System.getProperty("pangrova.e2e.lance.python", "python3");
+        var report = parent.resolve("search-" + version + ".log");
+        var process = new ProcessBuilder(python, "-I", "-c", """
+                import lance, sys
+                assert lance.__version__ == "15.0.0"
+                ds = lance.dataset(sys.argv[1])
+                assert ds.version == int(sys.argv[2])
+                vector, indexed = [arg == "true" for arg in sys.argv[3:]]
+                field = "embedding" if vector else "body"
+                expected = {i: ([float(i), 0., 0., 0.] if vector else
+                                ("rarebird" if i == 2 else "common")) for i in range(1, 17)}
+                rows = ds.to_table().to_pylist()
+                assert len(rows) == len(expected) and {r["id"]: r[field] for r in rows} == expected, rows
+                indices = ds.list_indices()
+                assert len(indices) == int(indexed), indices
+                if indexed:
+                    index, = indices
+                    assert index["name"] == "by_field" and index["fields"] == [field], index
+                    assert index["type"] == ("IVF_FLAT" if vector else "Inverted"), index
+                    assert set(index["fragment_ids"]) == {f.fragment_id for f in ds.get_fragments()}
+                    if vector:
+                        scan = ds.scanner(columns=["id", "_distance"],
+                            nearest={"column":field, "q":[2., 0., 0., 0.], "k":1, "nprobes":1})
+                    else:
+                        scan = ds.scanner(columns=["id", "_score"],
+                            full_text_query={"query":"rarebird", "columns":[field]}, limit=1)
+                    plan = scan.explain_plan(True)
+                    assert ("ANNSubIndex: name=by_field" if vector else "MatchQuery: column=body") in plan, plan
+                    hit, = scan.to_table().to_pylist()
+                    assert hit["id"] == 2 and (hit["_distance"] == 0 if vector else hit["_score"] > 0), hit
+                    print("Lance SDK", lance.__version__, index, plan, hit)
+                    print("score=" + str(hit["_distance" if vector else "_score"]))
+                """, root.toString(), Long.toString(version), Boolean.toString(vector), Boolean.toString(indexed))
+                .redirectErrorStream(true).redirectOutput(report.toFile()).start();
+        return checkedManifest(root, report, process, indexed);
+    }
+
+    private static Path checkedManifest(Path root, Path report, Process process, boolean indexed) throws Exception {
         try {
             assertThat(process.waitFor(60, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
             var evidence = Files.readString(report);

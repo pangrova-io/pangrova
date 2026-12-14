@@ -245,7 +245,7 @@ class JournalManagedSourceReadRootsTest {
 
     static void exerciseRecovery(DataSource source) throws Exception {
         var claim = seedRecovery(source);
-        seedScalarHolds(source);
+        seedIndexHolds(source);
         assertThatThrownBy(() -> execute(source, "UPDATE task_state_journal SET managed_source_reads=NULL"))
                 .isInstanceOf(SQLException.class).hasMessageContaining("physical drain");
         assertThatThrownBy(() -> execute(source, "TRUNCATE task_state_journal"))
@@ -277,7 +277,7 @@ class JournalManagedSourceReadRootsTest {
         assertThat(releasedSourcePins(source)).isOne();
         assertThat(count(source, """
                 SELECT count(*) FROM managed_source_retained_snapshot_pins
-                WHERE owner_namespace='scalar-read:query' AND owner_generation=0
+                WHERE owner_namespace='index-read:query' AND owner_generation=0
                   AND owner_attempt=fingerprint AND released_at IS NOT NULL
                 """)).isOne();
         assertThat(held(source)).isZero();
@@ -286,13 +286,13 @@ class JournalManagedSourceReadRootsTest {
     }
 
     @Test
-    void recoveryReleasesScalarHoldFromOriginalQueuedQueryThatIssuedNoWorker() throws Exception {
-        exerciseScalarRecoveryWithoutWorker(MigratedPostgres.create());
+    void recoveryReleasesIndexHoldFromOriginalQueuedQueryThatIssuedNoWorker() throws Exception {
+        exerciseIndexRecoveryWithoutWorker(MigratedPostgres.create());
     }
 
-    static void exerciseScalarRecoveryWithoutWorker(DataSource source) throws Exception {
+    static void exerciseIndexRecoveryWithoutWorker(DataSource source) throws Exception {
         seedIssuance(source);
-        seedScalarHolds(source);
+        seedIndexHolds(source);
         execute(source, "INSERT INTO query_state_journal(query_id,state,timestamp_ms,event_id)"
                 + " VALUES ('query','QUEUED',1,gen_random_uuid())");
         var claim = claimQueryRecovery(source);
@@ -305,12 +305,12 @@ class JournalManagedSourceReadRootsTest {
         assertThat(releasedSourcePins(source)).isOne();
         assertThat(count(source, """
                 SELECT count(*) FROM managed_source_retained_snapshot_pins
-                WHERE owner_namespace='scalar-read:query' AND owner_generation=0
+                WHERE owner_namespace='index-read:query' AND owner_generation=0
                   AND owner_attempt=fingerprint AND released_at IS NOT NULL
                 """)).isOne();
     }
 
-    private static void seedScalarHolds(DataSource source) throws SQLException {
+    private static void seedIndexHolds(DataSource source) throws SQLException {
         execute(source, """
                 INSERT INTO managed_source_retained_snapshot_pins
                     (catalog_name,catalog_incarnation,tenant_id,table_id,published_version,fingerprint,
@@ -319,8 +319,8 @@ class JournalManagedSourceReadRootsTest {
                        p.fingerprint,owners.namespace,owners.generation,
                        CASE WHEN owners.matching_attempt THEN p.fingerprint ELSE repeat('e',64) END
                 FROM managed_source_publications p CROSS JOIN (VALUES
-                    ('scalar-read:query',0,true), ('scalar-read:other',0,true),
-                    ('scalar-read:query',1,true), ('scalar-read:query',0,false),
+                    ('index-read:query',0,true), ('index-read:other',0,true),
+                    ('index-read:query',1,true), ('index-read:query',0,false),
                     ('blob-read:query',0,true)) owners(namespace,generation,matching_attempt)
                 """);
     }

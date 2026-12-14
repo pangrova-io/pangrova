@@ -116,6 +116,25 @@ class LanceOutputHandleCodecTest {
         assertThat(output(table("tenant-1", "ordinary")).nativeDatasetFileLimits()).isEmpty();
     }
 
+    @Test
+    void vectorDefinitionAndReopenedOrdinaryAllocationAgreeOnTheStorageProfile() {
+        var vector = new VectorType(4, VectorElementType.FLOAT);
+        var column = LanceColumn.from(new ConnectorTableMetadata.Column("embedding", PangrovaType.VECTOR,
+                OptionalInt.empty(), vector));
+        var expected = org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.ORDINARY_VECTOR;
+        var codec = new LanceOutputHandleCodec();
+        for (String warehouse : List.of("s3://warehouse", "oss://warehouse")) {
+            var table = new LanceTableHandle("lake", "tenant-1", new SchemaTableName("db", "vectors"),
+                    "table-1", warehouse + "/table-1.lance", List.of(column), Map.of(), new byte[32], 0, 1, 0);
+            var admitted = new LanceOutputHandle(table, output(table).allocation(), "INSERT",
+                    null, null, null, LanceOutputHandle.newOrdinaryLimits());
+            assertThat(LanceOutputHandle.schemaProfile(warehouse, table.properties(), table.columns()))
+                    .isEqualTo(expected);
+            var reopened = (LanceOutputHandle) codec.deserialize(1, codec.serialize(admitted));
+            assertThat(reopened.nativeDatasetSchemaProfile()).isEqualTo(expected);
+        }
+    }
+
     static LanceTableHandle table(String tenant, String name) {
         return new LanceTableHandle("lance_catalog", tenant, new SchemaTableName("db", name),
                 java.util.UUID.randomUUID().toString(), "s3://warehouse/" + name + ".lance",

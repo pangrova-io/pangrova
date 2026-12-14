@@ -45,6 +45,21 @@ class OfficialIndexPublicationExecutorTest {
         var valid = new org.pangrova.parser.api.ast.statement.CreateIndexStatement("by_id", table, fields,
                 "BTREE", false, Map.of("storage", "format", "snapshot", "13"), false);
         assertThat(IndexDdlExecutor.formatSnapshot(valid, type, fields)).isEqualTo(13);
+        var inverted = org.pangrova.indexing.api.enums.IndexType.INVERTED;
+        var vector = org.pangrova.indexing.api.enums.IndexType.VECTOR;
+        for (var index : java.util.List.of(inverted, vector)) {
+            var ddl = new org.pangrova.parser.api.ast.statement.CreateIndexStatement("by_field", table, fields,
+                    index.name(), false, valid.properties(), false);
+            assertThat(IndexDdlExecutor.formatSnapshot(ddl, index, fields)).isEqualTo(13);
+            assertThatThrownBy(() -> IndexDdlExecutor.formatSnapshot(ddl, index, java.util.List.of("a", "b")))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(OfficialIndexPublicationExecutor.specification(inverted))
+                .isEqualTo(new SourceOfficialIndexIntent.Utf8Bm25());
+        assertThat(OfficialIndexPublicationExecutor.specification(vector))
+                .isEqualTo(new SourceOfficialIndexIntent.IvfFlatL2(4));
+        assertThatThrownBy(() -> IndexDdlExecutor.formatSnapshot(valid,
+                org.pangrova.indexing.api.enums.IndexType.BITMAP, fields)).isInstanceOf(IllegalArgumentException.class);
         for (var bad : java.util.List.of(Map.of("storage", "format"),
                 Map.of("storage", "format", "snapshot", "01"), Map.of("storage", "format", "snapshot", "0"),
                 Map.of("storage", "format", "snapshot", "1", "extra", "true"))) {

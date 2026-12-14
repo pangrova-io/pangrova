@@ -342,6 +342,51 @@ and all partitions of the indexed publication. The predicate remains in the
 execution plan. Other predicates and later publications do not inherit the
 index grant. A failure during selected metadata planning fails the query.
 
+### Publishing format-owned search indexes
+
+The [signed search roles](../../configuration/coordinator.md#signed-dataset-deployment)
+can publish one index against a nonempty, stable-ID S3 source. Each example
+uses a separate table whose current snapshot is 1.
+
+```sql
+CREATE INDEX by_body ON lake.default.documents (body) USING INVERTED
+WITH ('storage'='format', 'snapshot'='1');
+
+CREATE INDEX by_embedding ON lake.default.images (embedding) USING VECTOR
+WITH ('storage'='format', 'snapshot'='1');
+```
+
+For ordinary VECTOR tables on versioned S3, CREATE and INSERT use the
+same fixed-size layout. Subsequent INSERTs append to the exact accepted
+manifest. OVERWRITE on these tables is unsupported.
+
+The INVERTED profile uses a VARCHAR field and Lance 15 simple English
+BM25. The VECTOR profile requires four FLOAT components and uses IVF_FLAT
+with L2 distance. The limits are 8 MiB of source reads, 16 MiB of index
+writes, 16 members, 4 MiB of metadata and 28 MiB for independent observation.
+Publication requires the same privileges and exact snapshot checks as the
+B-tree example. These grants cover publication only.
+
+### Reading a ranked index
+
+An independently enrolled reader can query the current observed S3
+publication. Select the searched field and any required ordinary fields
+directly. Put the score last, order by that score and specify a positive
+literal LIMIT no greater than the indexed row count or 4096.
+
+```sql
+SELECT id, body, lance_bm25(body, 'rarebird') AS _score
+FROM lake.default.documents ORDER BY _score DESC LIMIT 1;
+
+SELECT id, embedding, lance_ivf_flat_l2(embedding, ARRAY[2, 0, 0, 0]) AS _distance
+FROM lake.default.images ORDER BY _distance ASC LIMIT 1;
+```
+
+These ranked reads require a fully qualified source and simple lowercase
+identifiers. Joins, filters, offsets, aliases on physical columns, row
+policies and column masks are rejected. The query fails when the exact
+observed publication, signed profile or matching reader is unavailable.
+
 To verify both generations independently, run the packaged
 `IndependentLancePartitionDatasetE2ETest` with
 `-Dpangrova.e2e.lance.python=/path/to/python` pointing to the

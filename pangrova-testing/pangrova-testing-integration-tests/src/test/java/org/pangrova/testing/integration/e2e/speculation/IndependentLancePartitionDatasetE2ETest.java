@@ -177,10 +177,100 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 }
                 assertThat(reader.forwardingFailures()).isEmpty();
                 assertThat(peer.forwardingFailures()).isEmpty();
-                verifySelectedBtree(reader, peer, db, before + 1);
+                verifySelectedIndex(reader, peer, db, before + 1, "id");
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Lance B-tree diagnostics retained at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
+    void formatFullTextPublishesOriginalIndex(@org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle)
+            throws Exception {
+        publishSearch(oracle, false);
+    }
+
+    @Test
+    void formatVectorPublishesOriginalIndex(@org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle)
+            throws Exception {
+        publishSearch(oracle, true);
+    }
+
+    private static void publishSearch(java.nio.file.Path oracle, boolean vector) throws Exception {
+        var target = new AtomicReference<URI>();
+        var peerTarget = new AtomicReference<URI>();
+        var observe = new java.util.concurrent.atomic.AtomicBoolean();
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data");
+             var reader = new ProcessWorkerHttpRelay(target::get);
+             var peer = new ProcessWorkerHttpRelay(peerTarget::get);
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = versionedBucket(objects);
+            try (var s3 = client(endpoint)) {
+                processes.allowCatalog(CATALOG, "default");
+                processes.reports().mapWorkerHttpPorts(worker -> {
+                    if (!observe.get()) return worker.httpPort();
+                    boolean selected = worker.workerId().equals("local-worker-1");
+                    (selected ? target : peerTarget).set(
+                            URI.create("http://" + worker.httpHost() + ":" + worker.httpPort()));
+                    return (selected ? reader : peer).port();
+                });
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
+                createLanceCatalog(processes, endpoint);
+                String field = vector ? "embedding" : "body";
+                String column = vector ? "embedding VECTOR(4)" : "body VARCHAR";
+                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, " + column + ")", FLIGHT);
+                var values = new java.util.StringJoiner(",");
+                for (int id = 1; id <= 16; id++) {
+                    String value = vector ? "CAST(ARRAY[" + id + ".0, 0.0, 0.0, 0.0] AS ARRAY(FLOAT))"
+                            : id == 2 ? "'rarebird'" : "'common'";
+                    values.add("(" + id + ", " + value + ")");
+                }
+                processes.command("INSERT INTO " + SOURCE + " VALUES " + values, FLIGHT);
+                var db = processes.metadataDataSource();
+                long before = acceptedVersion(db);
+                var original = PublishedLanceSchemaOracle.verifySearch(db, CATALOG, before, s3, oracle, vector, false);
+                processes.restartWithSearchIndexPair(original, vector);
+                String type = vector ? "VECTOR" : "INVERTED";
+                String ddl = "CREATE INDEX by_field ON " + SOURCE + " (" + field + ") USING " + type
+                        + " WITH ('storage'='format','snapshot'='" + before + "')";
+                assertThat(processes.query(ddl, FLIGHT).output()).contains("by_field", "PUBLISHED");
+                assertThat(acceptedVersion(db)).isEqualTo(before + 1);
+                PublishedLanceSchemaOracle.verifySearch(db, CATALOG, before + 1, s3, oracle, vector, true);
+                var report = oracle.resolve("search-" + (before + 1) + ".log");
+                var scores = java.nio.file.Files.readAllLines(report).stream()
+                        .filter(line -> line.startsWith("score=")).toList();
+                assertThat(scores).hasSize(1);
+                float expected = Float.parseFloat(scores.get(0).substring("score=".length()));
+                observe.set(true);
+                processes.restartWithSearchReader(report, vector);
+                String search = vector
+                        ? "SELECT id, embedding, lance_ivf_flat_l2(embedding, ARRAY[2, 0, 0, 0]) AS _distance FROM "
+                                + SOURCE + " ORDER BY _distance ASC LIMIT 1"
+                        : "SELECT id, body, lance_bm25(body, 'rarebird') AS _score FROM "
+                                + SOURCE + " ORDER BY _score DESC LIMIT 1";
+                try (var jdbc = processes.openJdbc(); var sql = jdbc.createStatement();
+                        var rows = sql.executeQuery(search)) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getLong(1)).isEqualTo(2);
+                    if (!vector) assertThat(rows.getString(2)).isEqualTo("rarebird");
+                    assertThat(rows.getFloat(3)).isCloseTo(expected, org.assertj.core.data.Offset.offset(0.00001f));
+                    assertThat(rows.wasNull()).isFalse();
+                    assertThat(rows.next()).isFalse();
+                }
+                assertThat(reader.forwardingFailures()).isEmpty();
+                assertThat(peer.forwardingFailures()).isEmpty();
+                verifySelectedIndex(reader, peer, db, before + 1, field);
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Lance search diagnostics retained at "
                         + processes.retainDiagnostics()));
                 throw failure;
             }
@@ -577,9 +667,8 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                         processes.metadataDataSource(), ProcessSecurityAuthority.TENANT, readId)).isEqualTo("DRAINED"));
     }
 
-    private static void verifySelectedBtree(ProcessWorkerHttpRelay reader, ProcessWorkerHttpRelay peer,
-            DataSource db, long version)
-            throws Exception {
+    private static void verifySelectedIndex(ProcessWorkerHttpRelay reader, ProcessWorkerHttpRelay peer,
+            DataSource db, long version, String field) throws Exception {
         var selected = new ArrayList<String>();
         var transfers = new ArrayList<>(reader.transfers());
         transfers.addAll(peer.transfers());
@@ -590,15 +679,25 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 if (!split.getSourceId().equals(SOURCE)) continue;
                 assertThat(transfer.response().get().statusCode()).isEqualTo(200);
                 var plan = SubstraitPlanCodec.parse(task.getSubstraitPlan().toByteArray());
-                assertThat(org.pangrova.protocol.catalog.NativeScalarIndexReadCodec
-                        .inspectOriginalPredicate(plan, SOURCE)).as("Original predicate %s", plan).isPresent();
-                assertThat(split.getFileDetail().hasLanceScalarIndex()).as("Selected task %s", plan).isTrue();
                 assertThat(reader.transfers()).contains(transfer);
-                var index = split.getFileDetail().getLanceScalarIndex();
-                assertThat(index.getFieldName()).isEqualTo("id");
-                assertThat(index.getEqualsI64()).isEqualTo(2L);
-                assertThat(index.getAcceptedSnapshot().getVersion()).isEqualTo(version);
-                org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.requireOriginalPredicate(plan, SOURCE, index);
+                if (field.equals("id")) {
+                    assertThat(org.pangrova.protocol.catalog.NativeScalarIndexReadCodec
+                            .inspectOriginalPredicate(plan, SOURCE)).as("Original predicate %s", plan).isPresent();
+                    assertThat(split.getFileDetail().hasLanceScalarIndex()).as("Selected task %s", plan).isTrue();
+                    var index = split.getFileDetail().getLanceScalarIndex();
+                    assertThat(index.getFieldName()).isEqualTo("id");
+                    assertThat(index.getEqualsI64()).isEqualTo(2L);
+                    assertThat(index.getAcceptedSnapshot().getVersion()).isEqualTo(version);
+                    org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.requireOriginalPredicate(plan, SOURCE, index);
+                } else {
+                    assertThat(split.getFileDetail().hasLanceOfficialIndex()).as("Ranked task %s", plan).isTrue();
+                    var index = split.getFileDetail().getLanceOfficialIndex();
+                    assertThat(index.getFieldName()).isEqualTo(field);
+                    assertThat(index.getAcceptedSnapshot().getVersion()).isEqualTo(version);
+                    var intent = org.pangrova.protocol.catalog.NativeOfficialIndexReadCodec.inspect(plan);
+                    assertThat(intent).isEqualTo(
+                            org.pangrova.protocol.catalog.NativeOfficialIndexReadCodec.intent(SOURCE, index));
+                }
                 selected.add(task.getAttempt().getQueryOrJobId());
             }
         }
@@ -611,7 +710,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                             WHERE h.owner_namespace=? AND h.owner_generation=0 AND h.owner_attempt=p.fingerprint
                               AND p.published_version=? AND p.catalog_name=? AND p.state='ACCEPTED'
                             """)) {
-                        query.setString(1, "scalar-read:" + selected.get(0));
+                        query.setString(1, "index-read:" + selected.get(0));
                         query.setLong(2, version);
                         query.setString(3, CATALOG);
                         try (var row = query.executeQuery()) {

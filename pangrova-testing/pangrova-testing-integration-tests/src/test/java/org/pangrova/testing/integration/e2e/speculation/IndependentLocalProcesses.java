@@ -415,8 +415,19 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     void restartWithScalarIndexPair(Path sourceManifest) throws Exception {
-        var build = TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD;
-        var observer = TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE;
+        restartWithIndexPair(sourceManifest, "LANCE15:S3:STABLE_ID:BTREE:",
+                TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
+                TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE);
+    }
+
+    void restartWithSearchIndexPair(Path sourceManifest, boolean vector) throws Exception {
+        restartWithIndexPair(sourceManifest, vector ? "LANCE15:S3:STABLE_ID:IVF_FLAT_L2:F32:4:"
+                        : "LANCE15:S3:STABLE_ID:UTF8_BM25:SIMPLE_ENGLISH_15:",
+                TrustedReleaseRole.OFFICIAL_INDEX_BUILD, TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE);
+    }
+
+    private void restartWithIndexPair(Path sourceManifest, String prefix, TrustedReleaseRole build,
+            TrustedReleaseRole observer) throws Exception {
         var first = acceptedWorkers.get(workerId(1)).request();
         var second = acceptedWorkers.get(workerId(2)).request();
         var inventory = CapabilityInventoryCodec.decode(first.capabilityInventory());
@@ -426,7 +437,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         // Test trust only. Bind distinct roles to the original source independently reopened by the SDK.
         var args = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts,
                 System.getProperty("pangrova.e2e.dataset.test-source"),
-                role -> "LANCE15:S3:STABLE_ID:BTREE:" + workerId(role == build ? 1 : 2),
+                role -> prefix + workerId(role == build ? 1 : 2),
                 Map.of(build, sourceManifest, observer, sourceManifest), inventory.toByteArray());
         restartIndexWorkers(args);
     }
@@ -439,6 +450,17 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 System.getProperty("pangrova.e2e.dataset.test-source"),
                 "LANCE15:S3:STABLE_ID:BTREE:EQUALITY:" + reader,
                 Map.of(TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ, report), inventory.toByteArray());
+        restartIndexWorkers(args);
+    }
+
+    void restartWithSearchReader(Path report, boolean vector) throws Exception {
+        String reader = workerId(1);
+        var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(reader).request().capabilityInventory());
+        String prefix = vector ? "LANCE15:S3:STABLE_ID:IVF_FLAT_L2:F32:4:"
+                : "LANCE15:S3:STABLE_ID:UTF8_BM25:SIMPLE_ENGLISH_15:";
+        var args = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts,
+                System.getProperty("pangrova.e2e.dataset.test-source"), prefix + reader,
+                Map.of(TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ, report), inventory.toByteArray());
         restartIndexWorkers(args);
     }
 

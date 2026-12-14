@@ -129,10 +129,18 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
     }
 
     @Override public NativeDatasetSchemaProfile nativeDatasetSchemaProfile() {
-        var profile = LanceRealtimeTableDeclaration.profile(table.properties(), table.columns());
-        return profile == NativeDatasetSchemaProfile.STANDARD && nativeDatasetFileLimits().isPresent()
-                && table.columns().stream().anyMatch(column ->
-                        column.type() == org.pangrova.types.enums.PangrovaType.VECTOR)
+        return nativeDatasetFileLimits().isPresent()
+                ? schemaProfile(table.datasetUri(), table.properties(), table.columns())
+                : LanceRealtimeTableDeclaration.profile(table.properties(), table.columns());
+    }
+
+    static NativeDatasetSchemaProfile schemaProfile(String uri, java.util.Map<String, String> properties,
+            java.util.List<LanceColumn> columns) {
+        var profile = LanceRealtimeTableDeclaration.profile(properties, columns);
+        return profile == NativeDatasetSchemaProfile.STANDARD
+                && (uri.startsWith("s3://") || uri.startsWith("oss://"))
+                && !LanceManagedBlobDeclaration.declared(properties)
+                && columns.stream().anyMatch(column -> column.type() == org.pangrova.types.enums.PangrovaType.VECTOR)
                 ? NativeDatasetSchemaProfile.ORDINARY_VECTOR : profile;
     }
 

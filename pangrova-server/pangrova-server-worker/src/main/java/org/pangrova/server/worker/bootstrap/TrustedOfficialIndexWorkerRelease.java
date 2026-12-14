@@ -72,6 +72,13 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
         });
     }
 
+    String searchWorkerId() {
+        var ids = Stream.of(build, observe, read).flatMap(Optional::stream)
+                .map(org.pangrova.server.bootstrap.VerifiedDatasetDeployment::searchWorkerId).distinct().toList();
+        if (ids.size() != 1) throw new IllegalArgumentException("Expected a single registered search Worker");
+        return ids.get(0);
+    }
+
     List<LanceOfficialIndexQualification> qualifications() {
         return Stream.of(
                 build.map(proof -> require(proof, TrustedReleaseRole.OFFICIAL_INDEX_BUILD,
@@ -89,7 +96,9 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
         if (acceptance.role() != expected) {
             throw new IllegalArgumentException("Expected a separate original official index role acceptance");
         }
-        return LanceOfficialIndexQualification.fromCanonicalCohorts(role, acceptance.cohorts(),
+        var profiles = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.searchProfiles(proof,
+                org.pangrova.server.bootstrap.VerifiedDatasetDeployment.searchWorkerId(proof));
+        return LanceOfficialIndexQualification.fromCanonicalCohorts(role, profiles,
                 acceptance.acceptanceSha256(), proof.observedArtifacts().inventorySha256());
     }
 }

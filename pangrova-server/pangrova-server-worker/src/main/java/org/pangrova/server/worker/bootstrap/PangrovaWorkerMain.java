@@ -213,7 +213,9 @@ public final class PangrovaWorkerMain {
         paimonOssRead.ifPresent(bootstrap::installQualifiedPaimonOssLogicalRead);
         exactStage.ifPresent(bootstrap::installQualifiedExactStagePreparation);
         selectedOss.ifPresent(bootstrap::installQualifiedOriginalOssSelectedRead);
-        if (!officialQualifications.isEmpty()) bootstrap.installQualifiedOfficialIndex(officialQualifications);
+        if (!officialQualifications.isEmpty()) {
+            bootstrap.installQualifiedOfficialIndex(officialIndex.searchWorkerId(), officialQualifications);
+        }
         scalarQualification.ifPresent(role -> bootstrap.installQualifiedScalarIndex(
                 org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarWorkerId(
                         officialIndex.scalar().orElseThrow()), role));

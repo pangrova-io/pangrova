@@ -221,7 +221,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     /** Existing trusted owner installs independently accepted roles for exact live registered processes. */
     synchronized void installOfficialIndex(TrustedOfficialIndexCoordinatorRelease release,
             org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts receiptPorts) {
-        if (closed || !officialIndexRoles.isEmpty()) {
+        if (closed || !officialIndexRoles.isEmpty() || !searchEnrollment.isEmpty()) {
             throw new IllegalStateException("Original official index release cannot be replaced");
         }
         var enrolled = release.enrollments();
@@ -237,6 +237,30 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 (spec, target) -> WorkerNativeDatasetControl.qualifiedOfficialReadTarget(
                         enrolled, currentOfficialWorkers(), spec, target)));
         officialIndexRoles = enrolled;
+    }
+
+    private java.util.List<EnrolledWorker> searchEnrollment = java.util.List.of();
+
+    synchronized void enrollSearch(org.pangrova.server.bootstrap.VerifiedDatasetDeployment.SearchPublication pair,
+            OrdinaryFileDeployment.Roster roster) {
+        if (closed || !officialIndexRoles.isEmpty() || !searchEnrollment.isEmpty()) {
+            throw new IllegalStateException("Official index deployment cannot be replaced");
+        }
+        searchEnrollment = java.util.stream.Stream.of(pair.producer(), pair.observer())
+                .map(proof -> new EnrolledWorker(proof, roster.requirePeer(
+                        org.pangrova.server.bootstrap.VerifiedDatasetDeployment.searchWorkerId(proof))))
+                .toList();
+    }
+
+    private void resolveSearchWorkers() {
+        if (!officialIndexRoles.isEmpty() || searchEnrollment.isEmpty()) return;
+        var live = dependencies.workers().get();
+        var roles = searchEnrollment.stream().map(role -> {
+            var worker = live.stream().filter(role::matches).findFirst()
+                    .orElseThrow(() -> new IllegalStateException("Enrolled official index Worker is absent"));
+            return new TrustedOfficialIndexCoordinatorRelease.WorkerRole(worker, role.verified());
+        }).toList();
+        officialIndexRoles = new TrustedOfficialIndexCoordinatorRelease(roles, Optional.empty()).enrollments();
     }
 
     private record ScalarEnrollment(EnrolledWorker build, EnrolledWorker observe) {
@@ -284,6 +308,43 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     }
 
     /** Resolve the registered process lazily, after the authenticated roster and Worker registry are live. */
+    synchronized void enrollSearchRead(org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole proof,
+            OrdinaryFileDeployment.Roster roster,
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts ports) {
+        if (closed || !officialIndexRoles.isEmpty() || proof.acceptance().role()
+                != org.pangrova.server.bootstrap.enums.TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ) {
+            throw new IllegalStateException("Search reads require an independent reader role");
+        }
+        var id = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.searchWorkerId(proof);
+        var enrolled = new EnrolledWorker(proof, roster.requirePeer(id));
+        var profiles = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.searchProfiles(proof, id);
+        var qualification = org.pangrova.protocol.catalog.LanceOfficialIndexQualification.fromCanonicalCohorts(
+                LanceIndexQualificationRole.SELECTED_READ, profiles, proof.acceptance().acceptanceSha256(),
+                proof.observedArtifacts().inventorySha256());
+        ports.bindPrivateOfficialQualification((query, key, source, intent) -> {
+            if (!qualification.supports(intent.getSpec()) || !query.tenantId().equals(source.tenant())) {
+                return Optional.empty();
+            }
+            var current = currentOfficialWorkers().stream().filter(enrolled::matches).findFirst();
+            if (current.isEmpty()) return Optional.empty();
+            var worker = current.orElseThrow();
+            var role = new WorkerNativeDatasetControl.OfficialIndexWorkerEnrollment(worker, qualification);
+            var target = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.OfficialReadTarget(
+                    id, worker.workerExecutionIdentity().toProto(), worker.capabilityInventory());
+            if (!WorkerNativeDatasetControl.qualifiedOfficialReadTarget(java.util.List.of(role),
+                    currentOfficialWorkers(), intent.getSpec(), target)) {
+                return Optional.empty();
+            }
+            var owner = query.queryAuthority().orElseThrow();
+            var catalog = catalogAuthority(source.deployment());
+            return dependencies.indexReads().acquire(owner, key, source, catalog,
+                    pin -> catalog.pinObservedSearchIndex(key, source, intent.getFieldName(), owner.queryId(), pin))
+                    .filter(held -> held.fieldId() == intent.getFieldId())
+                    .map(held -> new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts
+                            .OfficialQualification(owner, held.publication(), held.pin(), target));
+        });
+    }
+
     synchronized void enrollScalarRead(org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole proof,
             OrdinaryFileDeployment.Roster roster,
             org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts ports) {
@@ -301,7 +362,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             var catalog = catalogAuthority(source.deployment());
             var target = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget(
                     id, role.worker().workerExecutionIdentity().toProto(), role.worker().capabilityInventory());
-            return dependencies.scalarReads().acquire(owner, key, source, catalog,
+            return dependencies.indexReads().acquire(owner, key, source, catalog,
                     pin -> catalog.pinObservedScalarIndex(key, source, predicate.fieldName(), owner.queryId(), pin))
                     .map(held -> new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts
                             .ScalarQualification(owner, held.publication(), held.pin(), held.fieldId(), target));
@@ -360,7 +421,9 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
 
     private synchronized Optional<WorkerNativeDatasetControl.OfficialIndexWorkerQualification>
             currentOfficialIndexQualification() {
-        if (closed || officialIndexRoles.stream().noneMatch(role -> role.qualification().role()
+        if (closed) return Optional.empty();
+        resolveSearchWorkers();
+        if (officialIndexRoles.stream().noneMatch(role -> role.qualification().role()
                 == LanceIndexQualificationRole.BUILD)) {
             return Optional.empty();
         }

@@ -12,9 +12,9 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
-/** One retained scalar source per ordinary whole-root query. A closed owner releases only after its tasks exit. */
+/** One retained index source per ordinary whole-root query. A closed owner releases only after its tasks exit. */
 @org.pangrova.common.concurrency.ThreadSafe
-public final class ScalarReadHolds {
+public final class IndexReadHolds {
     private final ConcurrentHashMap<String, Held> reads = new ConcurrentHashMap<>();
 
     private record Held(ConnectorQueryAuthority owner, SourceCatalogDeployment deployment, SourceTableKey key,
@@ -30,13 +30,13 @@ public final class ScalarReadHolds {
             Function<SnapshotPinOwner, Optional<Integer>> pinObserved) {
         try (var permit = owner.enterOperation()) {
             var identity = SourceRetentionIdentity.from(source);
-            var pin = new SnapshotPinOwner("scalar-read:" + owner.queryId(), 0, identity.membershipId());
+            var pin = new SnapshotPinOwner("index-read:" + owner.queryId(), 0, identity.membershipId());
             var candidate = new Held(owner, source.deployment(), key, identity, pin, catalog,
                     new java.util.concurrent.atomic.AtomicBoolean());
             var existing = reads.putIfAbsent(owner.queryId(), candidate);
             if (existing != null && (existing.owner() != owner || !existing.deployment().equals(source.deployment())
                     || !existing.key().equals(key) || !existing.publication().equals(identity))) {
-                throw new IllegalStateException("Scalar read differs from its original retained owner");
+                throw new IllegalStateException("Index read differs from its original retained owner");
             }
             var held = existing == null ? candidate : existing;
             try {
@@ -57,7 +57,7 @@ public final class ScalarReadHolds {
         var held = reads.get(owner.queryId());
         if (held == null || !held.deployment().equals(deployment)) return;
         if (held.owner() != owner || !owner.isClosed()) {
-            throw new IllegalStateException("Scalar cleanup requires the original closed owner");
+            throw new IllegalStateException("Index cleanup requires the original closed owner");
         }
         owner.requireDrained();
         if (held.releaseNeeded().get()) {

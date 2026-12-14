@@ -47,7 +47,7 @@ public final class OfficialReadPlannerAcceptanceProbe {
             }
         };
         var declared = NativeOfficialIndexReadCodec.inspect(plan);
-        ports.bindPrivateOfficialQualification((query, selected, intent) -> {
+        ports.bindPrivateOfficialQualification((query, key, selected, intent) -> {
             assertThat(query.queryAuthority().orElseThrow()).isSameAs(session.queryAuthority().orElseThrow());
             assertThat(SourceRetentionIdentity.from(selected)).isEqualTo(SourceRetentionIdentity.from(snapshot));
             assertThat(intent).isEqualTo(declared);
