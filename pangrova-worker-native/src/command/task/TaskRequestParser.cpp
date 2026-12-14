@@ -542,7 +542,57 @@ std::string mergeEngineToString(proto::PaimonMergeEngine engine) {
   }
 }
 
-IcebergConfig parseIceberg(const proto::IcebergSplitDetail& detail, const SplitConfig& split) {
+split::IcebergEqualityDependencyConfig parseIcebergEqualityDependency(
+    const proto::DeleteFileDetail& file, const proto::DataSplit& source) {
+  const auto& evidence = file.equality_dependency();
+  const auto& original = evidence.original_revision();
+  const auto& base = source.exact_source_revision();
+  const auto& iceberg = source.file_detail().iceberg();
+  if (file.delete_type() != proto::DELETE_FILE_TYPE_EQUALITY ||
+      !file.GetReflection()->GetUnknownFields(file).empty() ||
+      !evidence.GetReflection()->GetUnknownFields(evidence).empty() ||
+      !source.has_iceberg_exact_table_root() || !source.has_exact_source_revision() ||
+      !resource::validExactObjectRevisionEnvelope(base) ||
+      !evidence.has_original_revision() || !resource::validExactObjectRevisionEnvelope(original) ||
+      original.provider() != base.provider() || original.scope_sha256() != base.scope_sha256() ||
+      evidence.content_sha256().size() != 32 || file.file_size() <= 0 ||
+      original.size_bytes() != static_cast<uint64_t>(file.file_size()) ||
+      file.record_count() < 0 || !file.deletion_vector_location().empty() ||
+      iceberg.data_sequence_number() < 0 || file.data_sequence_number() <= iceberg.data_sequence_number() ||
+      evidence.fields_size() == 0 || evidence.fields_size() != file.equality_field_ids_size() ||
+      evidence.fields_size() != file.equality_fields_size()) {
+    throw std::invalid_argument("Invalid retained Iceberg equality dependency descriptor");
+  }
+  const auto [bucket, key] = resource::requireExactObjectLocation(original.provider(), file.opaque_location(), false);
+  const auto [baseBucket, baseKey] = resource::requireExactObjectLocation(base.provider(), source.opaque_location(), false);
+  const auto [rootBucket, rootKey] = resource::requireExactObjectLocation(
+      base.provider(), source.iceberg_exact_table_root(), true);
+  const auto prefix = std::string(rootKey) + "/";
+  if (bucket != rootBucket || baseBucket != rootBucket || rootKey.empty() ||
+      key != original.object_key() || baseKey != base.object_key() || key == baseKey ||
+      !key.starts_with(prefix) || !baseKey.starts_with(prefix)) {
+    throw std::invalid_argument("Retained Iceberg equality dependency differs from its original table root");
+  }
+  split::IcebergEqualityDependencyConfig result{original.SerializeAsString(), evidence.content_sha256(), {}};
+  result.columns.reserve(evidence.fields_size());
+  std::unordered_set<std::string_view> dataColumns;
+  std::unordered_set<std::string_view> deleteColumns;
+  for (int i = 0; i < evidence.fields_size(); ++i) {
+    const auto& field = evidence.fields(i);
+    if (!field.GetReflection()->GetUnknownFields(field).empty() ||
+        field.field_id() != file.equality_field_ids(i) || field.data_column() != file.equality_fields(i) ||
+        !resource::boundedExactObjectField(field.data_column(), 1024) ||
+        !resource::boundedExactObjectField(field.delete_column(), 1024) ||
+        !dataColumns.insert(field.data_column()).second || !deleteColumns.insert(field.delete_column()).second) {
+      throw std::invalid_argument("Retained Iceberg equality dependency differs from its ordered physical keys");
+    }
+    result.columns.push_back({field.field_id(), field.data_column(), field.delete_column()});
+  }
+  return result;
+}
+
+IcebergConfig parseIceberg(const proto::DataSplit& source, const SplitConfig& split) {
+  const auto& detail = source.file_detail().iceberg();
   IcebergConfig config;
   config.snapshot_id = detail.snapshot_id();
   config.data_file_size_bytes = checkedInt64(detail.data_file_size_bytes(), "data_file_size_bytes");
@@ -558,6 +608,7 @@ IcebergConfig parseIceberg(const proto::IcebergSplitDetail& detail, const SplitC
   config.from_snapshot_id = detail.from_snapshot_id();
   config.to_snapshot_id = detail.to_snapshot_id();
   config.delete_files.reserve(detail.delete_files_size());
+  std::unordered_set<std::string_view> retainedLocations;
   for (const auto& file : detail.delete_files()) {
     DeleteFileConfig parsed;
     parsed.file_path = file.opaque_location();
@@ -578,6 +629,12 @@ IcebergConfig parseIceberg(const proto::IcebergSplitDetail& detail, const SplitC
         }
         parsed.equality_field_ids.push_back(id);
       }
+    }
+    if (file.has_equality_dependency()) {
+      if (!retainedLocations.insert(file.opaque_location()).second) {
+        throw std::invalid_argument("Duplicate retained Iceberg equality dependency");
+      }
+      parsed.retained_equality = parseIcebergEqualityDependency(file, source);
     }
     config.delete_files.push_back(std::move(parsed));
   }
@@ -1416,7 +1473,7 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
   }
 
   if (detail.has_iceberg()) {
-    config.iceberg = parseIceberg(detail.iceberg(), config);
+    config.iceberg = parseIceberg(split, config);
   } else if (detail.has_paimon()) {
     config.paimon = parsePaimon(detail.paimon(), config);
     config.paimon->partition_values = config.partition_values;

@@ -49,6 +49,24 @@ inline const char* fileFormatName(FileFormatType fmt) {
   return "parquet";
 }
 
+// Shape-checked Iceberg evidence. Nothing here grants provider access.
+struct IcebergEqualityPhysicalColumn {
+  int32_t field_id;
+  std::string data_column;
+  std::string delete_column;
+
+  bool operator==(const IcebergEqualityPhysicalColumn&) const = default;
+};
+
+struct IcebergEqualityDependencyConfig {
+  // Retain the exact typed revision envelope, including provider and scope.
+  std::string original_revision_wire;
+  std::string content_sha256;
+  std::vector<IcebergEqualityPhysicalColumn> columns;
+
+  bool operator==(const IcebergEqualityDependencyConfig&) const = default;
+};
+
 // Delete file descriptor for Iceberg splits.
 struct DeleteFileConfig {
   std::string file_path;
@@ -60,6 +78,7 @@ struct DeleteFileConfig {
   // Only populated when delete_type == "deletion_vector".
   std::string dv_file_path;
   std::vector<int32_t> equality_field_ids;
+  std::optional<IcebergEqualityDependencyConfig> retained_equality;
 
   bool operator==(const DeleteFileConfig&) const = default;
 };

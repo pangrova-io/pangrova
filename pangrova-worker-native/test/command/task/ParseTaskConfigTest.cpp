@@ -883,6 +883,54 @@ TEST(ParseTaskConfigTest, RetainedIcebergS3ReadPreservesTheTableMemberAndTaskBin
   EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
 }
 
+TEST(ParseTaskConfigTest, RetainedIcebergEqualityEvidenceDoesNotAdmitTheOrdinaryReader) {
+  auto qualified = validRequest();
+  addRetainedIcebergInput(qualified);
+  auto* input = qualified.mutable_splits(0);
+  auto* deletion = input->mutable_file_detail()->mutable_iceberg()->add_delete_files();
+  deletion->set_opaque_location("s3://bucket/warehouse/delete.parquet");
+  deletion->set_delete_type(proto::DELETE_FILE_TYPE_EQUALITY);
+  deletion->set_file_size(1024);
+  deletion->set_data_sequence_number(1);
+  deletion->add_equality_fields("historical_id");
+  deletion->add_equality_field_ids(7);
+  auto* evidence = deletion->mutable_equality_dependency();
+  evidence->set_content_sha256(std::string(32, 'x'));
+  auto* revision = evidence->mutable_original_revision();
+  *revision = input->exact_source_revision();
+  revision->set_object_key("warehouse/delete.parquet");
+  revision->set_version_id("delete-original");
+  revision->set_size_bytes(1024);
+  auto* field = evidence->add_fields();
+  field->set_field_id(7);
+  field->set_data_column("historical_id");
+  field->set_delete_column("current_id");
+
+  const auto reject = [&](const char* reason) {
+    try {
+      (void)parseTaskConfig(serializeRaw(qualified));
+      FAIL() << "Retained equality evidence entered the ordinary reader";
+    } catch (const std::invalid_argument& error) {
+      EXPECT_NE(std::string(error.what()).find(reason), std::string::npos);
+    }
+  };
+
+  reject("no dependent files");
+  revision->set_scope_sha256(std::string(32, 'y'));
+  reject("dependency descriptor");
+  revision->set_scope_sha256(input->exact_source_revision().scope_sha256());
+  field->set_field_id(8);
+  reject("ordered physical keys");
+  field->set_field_id(7);
+  deletion->set_opaque_location("s3://bucket/warehouse-other/delete.parquet");
+  revision->set_object_key("warehouse-other/delete.parquet");
+  reject("original table root");
+  deletion->set_opaque_location("s3://bucket/warehouse/delete.parquet");
+  revision->set_object_key("warehouse/delete.parquet");
+  deletion->set_data_sequence_number(0);
+  reject("dependency descriptor");
+}
+
 TEST(ParseTaskConfigTest, OfficialPaimonS3PrimaryKeyReadsPreserveOneTaskAndEveryExactMember) {
   size_t admitted = 0;
   for (const auto& original : resource::test::fixture::actualPaimonMorGroups()) {
