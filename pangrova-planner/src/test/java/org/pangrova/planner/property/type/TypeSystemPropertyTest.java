@@ -9,7 +9,7 @@ import net.jqwik.api.constraints.IntRange;
 
 import java.util.Optional;
 
-import org.pangrova.planner.type.StandardTypeRegistry;
+import org.pangrova.types.StandardTypeRegistry;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.mapping.PangrovaTypeConverter;
 import org.pangrova.types.Type;

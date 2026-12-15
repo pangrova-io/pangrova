@@ -1,13 +1,9 @@
-package org.pangrova.planner.type;
+package org.pangrova.types;
 
 import org.pangrova.common.concurrency.ThreadSafe;
-import org.pangrova.types.ArrayType;
-import org.pangrova.types.MapType;
-import org.pangrova.types.RowField;
-import org.pangrova.types.RowType;
-import org.pangrova.types.Type;
-import org.pangrova.types.TypeManager;
-import org.pangrova.types.TypeSignature;
+import org.pangrova.types.enums.PangrovaType;
+import org.pangrova.types.enums.VectorElementType;
+import org.pangrova.types.mapping.PangrovaTypeConverter;
 import org.pangrova.types.primitive.BigIntType;
 import org.pangrova.types.primitive.BooleanType;
 import org.pangrova.types.primitive.CharType;
@@ -120,7 +116,8 @@ public final class StandardTypeRegistry implements TypeManager {
             case "CHAR" -> resolveChar(signature);
             case "ARRAY" -> resolveArray(signature);
             case "MAP" -> resolveMap(signature);
-            case "ROW" -> resolveRow(signature);
+            case "ROW", "STRUCT" -> resolveRow(signature);
+            case "VECTOR" -> resolveVector(signature);
             default -> resolveSimple(signature);
         };
     }
@@ -163,13 +160,23 @@ public final class StandardTypeRegistry implements TypeManager {
         return new RowType(fields);
     }
 
+    private Type resolveVector(TypeSignature sig) {
+        var params = sig.parameters();
+        int dimension = Math.toIntExact(params.get(0).longValue());
+        var elementType = VectorElementType.valueOf(params.get(1).typeSignature().base());
+        return new VectorType(dimension, elementType);
+    }
+
     private Type resolveSimple(TypeSignature sig) {
         Type type = registry.get(sig.base());
-        if (type == null) {
-            throw new IllegalArgumentException(
-                    "Unknown type signature: " + sig.base());
+        if (type != null) {
+            return type;
         }
-        return type;
+        Type legacy = PangrovaTypeConverter.toType(PangrovaType.fromSqlTypeName(sig.base()));
+        if (legacy == null) {
+            throw new IllegalArgumentException("Unknown type signature: " + sig.base());
+        }
+        return legacy;
     }
 
     private void registerBaseTypes() {
@@ -187,6 +194,7 @@ public final class StandardTypeRegistry implements TypeManager {
         registry.put("VARCHAR", VarcharType.UNBOUNDED);
         registry.put("VARBINARY", VarbinaryType.INSTANCE);
         registry.put("UUID", UuidType.INSTANCE);
+        registry.put("NULL_ONLY", NullOnlyType.INSTANCE);
         registry.put("INTERVAL_YEAR_MONTH", IntervalYearMonthType.INSTANCE);
         registry.put("INTERVAL_DAY_TIME", IntervalDayTimeType.INSTANCE);
     }

@@ -118,9 +118,7 @@ class SpiReachabilityTest {
      */
     private static final Set<String> CONTRACT_PACKAGE_ROOTS = loadContractPackageRoots();
 
-    private static final Set<String> BASELINED_VIOLATIONS = Set.of(
-            "org.pangrova.planner.type.StandardTypeRegistry",
-            "org.pangrova.worker.resource.memory.UnifiedMemoryLedger");
+    private static final Set<String> BASELINED_VIOLATIONS = Set.of();
 
     // A library class may be excluded from the process-only check only if a contract test below constructs it.
     private static Set<String> independentLibraryImplementations;

@@ -16,6 +16,7 @@ import org.pangrova.types.mapping.PangrovaTypeConverter;
 import org.pangrova.types.TypeSignature;
 import org.pangrova.types.RowField;
 import org.pangrova.types.RowType;
+import org.pangrova.types.StandardTypeRegistry;
 import org.pangrova.types.Type;
 import org.pangrova.types.VectorType;
 import org.pangrova.types.primitive.BigIntType;
