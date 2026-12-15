@@ -4072,7 +4072,6 @@ artifacts:
         - pangrova-testing-kit
     exportedPackages:
       - org.pangrova.scheduler.admission
-      - org.pangrova.scheduler.enums
       - org.pangrova.scheduler.placement
       - org.pangrova.scheduler.speculation
     providers:

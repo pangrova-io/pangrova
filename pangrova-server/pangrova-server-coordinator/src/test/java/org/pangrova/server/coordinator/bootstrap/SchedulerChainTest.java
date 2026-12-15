@@ -10,14 +10,10 @@ import net.jqwik.api.Property;
 import net.jqwik.api.Provide;
 import net.jqwik.api.Tag;
 import net.jqwik.api.lifecycle.AfterProperty;
-import org.pangrova.scheduler.admission.FairScheduler;
-import org.pangrova.scheduler.admission.StageScheduler;
-import org.pangrova.scheduler.admission.StageScheduler.StageInfo;
 import org.pangrova.scheduler.speculation.SpeculativeTaskLauncher;
 import org.pangrova.scheduler.speculation.StragglerDetector;
 import org.pangrova.scheduler.api.speculation.TaskDuration;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
-import org.pangrova.scheduler.enums.QueueType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -25,7 +21,6 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -36,8 +31,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Acceptance test: validates the scheduler chain from main() to task dispatch.
  *
- * <p>Chain under test: StageScheduler → FairScheduler → CoordinatorTaskTracker →
- * StragglerDetector → SpeculativeTaskLauncher</p>
+ * <p>Chain under test: CoordinatorTaskTracker → StragglerDetector →
+ * SpeculativeTaskLauncher</p>
  *
  * <p><b>Property 34: Scheduler chain from main() to task dispatch</b></p>
  */
@@ -62,39 +57,12 @@ class SchedulerChainTest extends org.pangrova.server.coordinator.testinfra.Signe
     // -- Providers --
 
     @Provide
-    Arbitrary<List<StageInfo>> validDags() {
-        return Arbitraries.integers().between(2, 5).map(size -> {
-            List<StageInfo> stages = new ArrayList<>();
-            for (int i = 0; i < size; i++) {
-                List<String> deps = i == 0 ? List.of() : List.of("stage-" + (i - 1));
-                boolean isOutput = (i == size - 1);
-                stages.add(new StageInfo("stage-" + i, deps, isOutput));
-            }
-            return stages;
-        });
-    }
-
-    @Provide
     Arbitrary<String> queryIds() {
         return Arbitraries.strings().alpha().ofMinLength(3).ofMaxLength(8)
                 .map(s -> "q-" + s);
     }
 
     // -- Property tests --
-
-    /** P34a: StageScheduler returns all stages in topological order with output stages last. */
-    @Property(tries = 5)
-    @Tag("Feature: e2e-pipeline-integration - Property 34: Scheduler chain from main() to task dispatch")
-    void stageSchedulerProducesTopologicalOrder(
-            @ForAll("validDags") List<StageInfo> stages) {
-
-        StageScheduler scheduler = new StageScheduler();
-        List<String> order = scheduler.scheduleStages(stages);
-
-        assertThat(order).hasSize(stages.size());
-        assertOutputStagesLast(order, stages);
-        assertDependenciesPrecedeDependents(order, stages);
-    }
 
     /** P34b: Task tracker transitions PENDING→SCHEDULED→RUNNING→FINISHED yield allTasksFinished. */
     @Property(tries = 5)
@@ -114,20 +82,6 @@ class SchedulerChainTest extends org.pangrova.server.coordinator.testinfra.Signe
     }
 
     // -- JUnit scenario tests --
-
-    /** FairScheduler rejects queries exceeding queue capacity. */
-    @Test
-    void fairSchedulerRejectsOverCapacity() {
-        FairScheduler fair = new FairScheduler(Map.of(
-                QueueType.INTERACTIVE, 2,
-                QueueType.BATCH, 1,
-                QueueType.BACKGROUND, 1));
-
-        assertThat(fair.submitQuery("q1", QueueType.INTERACTIVE)).isTrue();
-        assertThat(fair.submitQuery("q2", QueueType.INTERACTIVE)).isTrue();
-        assertThat(fair.submitQuery("q3", QueueType.INTERACTIVE)).isFalse();
-        assertThat(fair.getQueueUsage(QueueType.INTERACTIVE)).isEqualTo(2);
-    }
 
     /** StragglerDetector identifies running tasks exceeding 1.5x median with 75%+ completion. */
     @Test
@@ -209,31 +163,5 @@ class SchedulerChainTest extends org.pangrova.server.coordinator.testinfra.Signe
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
         return HTTP.send(request, HttpResponse.BodyHandlers.ofString());
-    }
-
-    // -- Assertion helpers --
-
-    private static void assertOutputStagesLast(List<String> order, List<StageInfo> stages) {
-        List<String> outputIds = stages.stream()
-                .filter(StageInfo::isOutput)
-                .map(StageInfo::stageId)
-                .toList();
-        List<String> tail = order.subList(order.size() - outputIds.size(), order.size());
-        assertThat(tail).containsExactlyInAnyOrderElementsOf(outputIds);
-    }
-
-    private static void assertDependenciesPrecedeDependents(
-            List<String> order, List<StageInfo> stages) {
-        Map<String, Integer> positionOf = new java.util.HashMap<>();
-        for (int i = 0; i < order.size(); i++) {
-            positionOf.put(order.get(i), i);
-        }
-        for (StageInfo stage : stages) {
-            for (String dep : stage.dependencyStageIds()) {
-                assertThat(positionOf.get(dep))
-                        .as("dependency %s before %s", dep, stage.stageId())
-                        .isLessThan(positionOf.get(stage.stageId()));
-            }
-        }
     }
 }

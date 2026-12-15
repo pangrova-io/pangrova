@@ -737,7 +737,7 @@ class StageLineageTracker:
 | 2 | RECOMPUTE Mode | Implement `RECOMPUTE` shuffle mode. Short queries auto-select. |
 | 3 | Cost-Based Selection | Cost-based mode selection using CBO estimates. |
 
-> **Cross-reference**: RECOMPUTE mode depends on Stage-Level Retry (§12 OPT-012) for stage re-execution. The lineage graph leverages the existing `StageScheduler` dependency tracking. Shuffle persistence modes are defined in [02 §6](./query-execution.md).
+> **Cross-reference**: RECOMPUTE mode depends on Stage-Level Retry (§12 OPT-012) for stage re-execution. The lineage graph leverages the existing `DAGDispatchEngine` dependency tracking. Shuffle persistence modes are defined in [02 §6](./query-execution.md).
 
 
 ---

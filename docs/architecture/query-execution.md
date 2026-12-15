@@ -2575,7 +2575,7 @@ The following metrics from [14 §3](./observability.md) are emitted by query exe
 | `pangrova.query.submitted_total` | counter | QueryCoordinator | Total queries submitted |
 | `pangrova.query.completed_total` | counter | QueryCoordinator | Total queries completed (label: status) |
 | `pangrova.query.latency_ms` | histogram | QueryCoordinator | End-to-end query latency |
-| `pangrova.stage.task_count` | gauge | StageScheduler | Active tasks per stage |
+| `pangrova.stage.task_count` | gauge | DownstreamStageScheduler | Active tasks per stage |
 | `pangrova.task.execution_time_ms` | histogram | TaskExecutor | Per-task execution time |
 | `pangrova.shuffle.bytes_transferred` | counter | ShuffleManager | Shuffle data volume |
 | `pangrova.dynamic_filter.rows_filtered` | counter | DynamicFilterService | Rows eliminated by dynamic filters |
