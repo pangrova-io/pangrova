@@ -652,6 +652,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
         // Flight may retain IPC batches after a task exits. Only release its
         // process-lifetime NodePool/arbitrator lease after Native confirms stop.
         NativeRuntime.shutdownNativeRuntime();
+        NativeRuntime.finalizeNativeProcess();
         if (workerAdmissionIncarnation != null) {
             workerAdmissionIncarnation.closeAfterDrain(() -> {});
             workerAdmissionIncarnation = null;
