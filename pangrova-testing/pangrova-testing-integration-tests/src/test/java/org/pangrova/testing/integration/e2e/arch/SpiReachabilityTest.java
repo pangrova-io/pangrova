@@ -124,12 +124,8 @@ class SpiReachabilityTest {
             "org.pangrova.indexing.storage.LocalFileSystemAccessor",
             "org.pangrova.planner.type.StandardTypeRegistry",
             "org.pangrova.worker.resource.memory.UnifiedMemoryLedger",
-            // Materialization keyed-refresh candidates stay unregistered until their typed-token
-            // planner-to-reader production path is qualified; ordinary source hold evidence has
-            // only its persistence oracle so far.
-            "org.pangrova.materialization.strategy.AffectedKeyRefreshStrategy",
-            "org.pangrova.materialization.strategy.AffectedKeyRefreshStrategyFactory",
-            "org.pangrova.materialization.strategy.KeyedRefreshStrategy",
+            // Snapshot CDC stays unregistered until its typed-token planner-to-reader path is
+            // qualified; ordinary source hold evidence has only its persistence oracle so far.
             "org.pangrova.materialization.strategy.SnapshotCdcRefreshStrategy",
             "org.pangrova.materialization.strategy.SnapshotCdcRefreshStrategyFactory",
             "org.pangrova.persistence.materialization.postgresql.JdbcOrdinarySourceHoldEvidence");

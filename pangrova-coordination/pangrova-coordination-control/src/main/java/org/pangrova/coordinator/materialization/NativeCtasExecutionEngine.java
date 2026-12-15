@@ -145,7 +145,6 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
             java.util.Optional<MaterializationRetainedAdmission> qualified) {
         Map<SourceRef, ChangeSetPlan> changeSets = request.plan()
                 .map(RefreshPlan::changeSets).orElse(Map.of());
-        requireQualifiedSelection(changeSets);
         UserIdentity definer = new UserIdentity(request.definition().definer().name(),
                 request.definition().definerGroups(), Map.of(), Instant.now());
         QuerySession session = CoordinatorMaterializationPlanner.withDefinitionProperties(
@@ -155,6 +154,7 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
             return new StatementExecutionContext(context.stateMachine(), context.queryId(),
                     qualified.orElseThrow().bindReadSession(session));
         }
+        requireQualifiedSelection(changeSets);
         var selection = exactSnapshots(request, rangedSources(changeSets));
         var ranges = incrementalRanges(changeSets);
         session = session.withSourceSelection(selection);

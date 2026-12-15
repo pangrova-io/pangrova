@@ -101,8 +101,11 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
      */
     static Optional<MaterializationRetainedAdmission> selectForCtas(ExecutionRequest request, String queryId,
             QuerySession requester, CatalogRegistry catalogs, RuntimeAuthority runtime) {
-        var requested = request.retainedRead();
         var kind = request.attempt().refreshKind();
+        if (kind == RefreshKind.INCREMENTAL_AFFECTED_KEY) {
+            return Optional.of(selectAffectedKey(request, queryId, requester, catalogs, runtime));
+        }
+        var requested = request.retainedRead();
         if (requested.isEmpty() || (kind != RefreshKind.INCREMENTAL_PARTITION_REPLACE
                 && kind != RefreshKind.INCREMENTAL_APPEND_ONLY)) {
             return selectFull(request, requester, catalogs, runtime);
@@ -135,6 +138,60 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         try (var permit = query.enterOperation()) {
             return Optional.of(qualifyInterval(request, requester,
                     catalogs, runtime, recorded.reservation()));
+        }
+    }
+
+    private static MaterializationRetainedAdmission selectAffectedKey(ExecutionRequest request, String queryId,
+            QuerySession requester, CatalogRegistry catalogs, RuntimeAuthority runtime) {
+        var attempt = request.attempt();
+        requireDefiner(request, requester);
+        if (runtime == null || request.retainedRead().isPresent()
+                || !queryId.equals(attempt.fence().executionAnchor()) || !queryId.equals(requester.queryId())
+                || !attempt.object().tenant().value().equals(requester.tenantId())
+                || !requester.userIdentity().groups().equals(request.definition().definerGroups())
+                || !requester.sourceSnapshots().isEmpty() || !requester.sourceIncrementalRanges().isEmpty()
+                || requester.snapshotReadFence().isPresent() || requester.stageImportWrite().isPresent()
+                || requester.sqlSessionAdmission().isPresent()
+                || attempt.sourceVector().snapshots().size() != 1 || attempt.baseGeneration().isEmpty()
+                || request.plan().isEmpty() || request.plan().orElseThrow().changeSets().size() != 1) {
+            throw MaterializationException.fenceRejected("Affected-key requester differs from its original query");
+        }
+        var plan = request.plan().orElseThrow();
+        var entry = attempt.sourceVector().snapshots().entrySet().iterator().next();
+        var change = plan.changeSets().get(entry.getKey());
+        if (change == null || change.mode() != org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY
+                || !change.toSnapshot().equals(entry.getValue())) {
+            throw MaterializationException.evidenceMismatch(
+                    "Affected-key change set differs from its original target");
+        }
+        var generation = runtime.generation().apply(attempt.baseGeneration().orElseThrow())
+                .filter(value -> value.state() == org.pangrova.materialization.api.enums.GenerationState.PUBLISHED)
+                .filter(value -> value.object().equals(attempt.object()))
+                .filter(value -> value.incarnation().equals(attempt.incarnation()))
+                .filter(value -> value.definitionRevision() == attempt.definitionRevision())
+                .orElseThrow(() -> MaterializationException.evidenceMismatch(
+                        "Affected-key published base generation is absent"));
+        var table = generation.physicalTable();
+        var held = request.heldSources();
+        var target = held.stream().filter(pin -> pin.source().equals(entry.getKey())
+                && pin.snapshot().equals(entry.getValue())).toList();
+        var before = held.stream().filter(pin -> pin.source().equals(entry.getKey())
+                && pin.snapshot().equals(change.fromSnapshot())).toList();
+        var physical = held.stream().filter(pin -> pin.tenant().equals(attempt.object().tenant().value())
+                && pin.source().connectorId().equals(entry.getKey().connectorId())
+                && pin.source().catalog().equals(table.catalog())
+                && pin.source().schema().equals(table.schema())
+                && pin.source().table().equals(table.table())).toList();
+        if (target.size() != 1 || before.size() != 1 || physical.size() != 1) {
+            throw MaterializationException.evidenceMismatch(
+                    "Affected-key requires its exact target, before and physical base holds");
+        }
+        var query = requester.queryAuthority().filter(value -> value.queryId().equals(queryId)).orElseThrow(() ->
+                MaterializationException.fenceRejected("Original query owner is absent"));
+        try (var permit = query.enterOperation()) {
+            return qualifyAffectedKey(request, requester.withInternalMaterializationExecution(), catalogs, runtime,
+                    new MaterializationAdmissionEvidence.BaseRead(
+                            generation, physical.get(0), before.get(0)));
         }
     }
 
@@ -193,7 +250,7 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         return Optional.of(original.reservation());
     }
 
-    /** Unregistered private affected-key cohort. The production CTAS route still only calls selectFull. */
+    /** Unregistered private affected-key cohort; production CTAS enters through selectAffectedKey. */
     static MaterializationRetainedAdmission qualifyAffectedKey(ExecutionRequest request, QuerySession requester,
             CatalogRegistry catalogs, RuntimeAuthority runtime, MaterializationAdmissionEvidence.BaseRead base) {
         requireAffectedRequest(request, requester, runtime);

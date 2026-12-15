@@ -75,6 +75,14 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
                     selected.getKey(), selected.getValue(), provider(selected.getKey()));
             return SourceRetentionMode.ORIGINAL_INTERVAL_ROLES;
         }
+        if (originalRetention.isPresent() && intervalBase.isPresent() && members.size() == 1
+                && attempt.requesting().equals(attempt.definer()) && attempt.baseGeneration().isPresent()
+                && attempt.refreshKind() == RefreshKind.INCREMENTAL_AFFECTED_KEY) {
+            var selected = members.entrySet().iterator().next();
+            MaterializationSourceReadAdmission.requireOriginalRetainedCtas(
+                    selected.getKey(), selected.getValue(), provider(selected.getKey()));
+            return SourceRetentionMode.ATTEMPT_SOURCE_PINS;
+        }
         if (originalRetention.isEmpty() || attempt.refreshKind() != RefreshKind.FULL
                 || attempt.baseGeneration().isPresent() || members.size() != 1
                 || !attempt.requesting().equals(attempt.definer())) {
@@ -107,6 +115,25 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
         var published = intervalBase.orElseThrow().apply(attempt, base);
         return authority.holds().acquireOriginalInterval(attempt, authority.owner().apply(
                 attempt.fence().executionAnchor()), base, published, reader);
+    }
+
+    @Override
+    public PinnedSource pinPublishedBase(RefreshAttempt attempt, Generation base) {
+        if (attempt.refreshKind() != RefreshKind.INCREMENTAL_AFFECTED_KEY
+                || attempt.baseGeneration().isEmpty()
+                || !attempt.baseGeneration().orElseThrow().equals(base.id())
+                || !attempt.requesting().equals(attempt.definer())
+                || attempt.sourceVector().snapshots().size() != 1
+                || originalRetention.isEmpty() || intervalBase.isEmpty()) {
+            throw MaterializationException.capabilityUnavailable(
+                    "Affected-key base hold requires its original retained request");
+        }
+        var published = intervalBase.orElseThrow().apply(attempt, base);
+        var provider = provider(published.source());
+        MaterializationSourceReadAdmission.requireOriginalRetainedCtas(
+                published.source(), published.token(), provider);
+        return provider.pin(published.source(), attempt.object().tenant().value(), published.token(),
+                attempt.id().value().toString());
     }
 
     @Override

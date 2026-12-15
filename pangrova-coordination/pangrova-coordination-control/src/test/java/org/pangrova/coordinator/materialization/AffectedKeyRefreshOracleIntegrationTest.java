@@ -185,7 +185,8 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
         var finalRows = new ArrayList<>(remaining);
         finalRows.add(new Row(2, null, 9));
         fixture.refresh(base, compacted, reinserted, finalRows, java.util.Arrays.asList((String) null));
-        assertThat(fixture.provider().capabilities(fixture.source()).supports(fixture.mode())).isFalse();
+        assertThat(fixture.provider().capabilities(fixture.source()).supports(fixture.mode()))
+                .isEqualTo(fixture.mode() == ChangeSetMode.AFFECTED_KEY);
     }
 
     private record Row(long id, String group, long amount) {}

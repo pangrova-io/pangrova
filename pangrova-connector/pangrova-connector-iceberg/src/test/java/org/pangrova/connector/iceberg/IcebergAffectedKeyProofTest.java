@@ -79,7 +79,7 @@ class IcebergAffectedKeyProofTest {
             assertThatThrownBy(() -> provider.compareAffectedKeys(
                     provider.pin(SOURCE, "fixture", numeric, "legacy"), initial, List.of("group_key")))
                     .hasMessageContaining("exact physical snapshot token");
-            assertThat(provider.capabilities(SOURCE).supports(ChangeSetMode.AFFECTED_KEY)).isFalse();
+            assertThat(provider.capabilities(SOURCE).supports(ChangeSetMode.AFFECTED_KEY)).isTrue();
             assertThat(provider.capabilities(SOURCE).supports(ChangeSetMode.CDC)).isFalse();
 
             table.refresh();

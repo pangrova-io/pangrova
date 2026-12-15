@@ -51,6 +51,14 @@ public interface SourceSnapshotPinner {
     }
 
     /**
+     * Acquires the exact physical base hold needed by an affected-key refresh.
+     * The hold is attempt-owned and released with the other ordinary pins.
+     */
+    default PinnedSource pinPublishedBase(RefreshAttempt attempt, Generation base) {
+        throw MaterializationException.capabilityUnavailable("Published base pinning is not qualified");
+    }
+
+    /**
      * Acquires an exact snapshot hold.
      *
      * @param tenant tenant on whose behalf the source is read

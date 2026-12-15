@@ -281,15 +281,16 @@ final class RetainedMaterializationSchedulerFixture {
             return MaterializationRetainedAdmission.selectForCtas(request, requester.queryId(), requester,
                     fixture.registry(), authority).orElseThrow();
         }
-        // Public CTAS selection still rejects the affected-key kind even with all genuine SDK holds.
-        assertThatThrownBy(() -> MaterializationRetainedAdmission.selectFull(
-                request, fixture.actor(), fixture.registry(), authority)).hasMessageContaining("only qualified FULL");
+        // The production CTAS route now resolves the same exact affected-key admission.
+        var selected = MaterializationRetainedAdmission.selectForCtas(request, fixture.actor().queryId(),
+                fixture.actor(), fixture.registry(), authority).orElseThrow();
         var missingPhysical = new ExecutionRequest(request.attempt(), request.definition(), request.capability(), Map.of(),
                 request.plan(), List.of(input.target(), base.orElseThrow().before()), Optional.empty());
         assertThatThrownBy(() -> MaterializationRetainedAdmission.qualifyAffectedKey(
                 missingPhysical, fixture.actor(), fixture.registry(), authority, base.orElseThrow()))
                 .hasMessageContaining("actual target, before and physical base holds");
-        return MaterializationRetainedAdmission.qualifyAffectedKey(
-                request, fixture.actor(), fixture.registry(), authority, base.orElseThrow());
+        var membership = input.plan().changeSets().get(SOURCE).affectedKeys().orElseThrow();
+        assertThat(selected.selectors()).hasSize(membership.keys().isEmpty() ? 1 : 2);
+        return selected;
     }
 }

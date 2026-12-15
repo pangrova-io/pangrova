@@ -255,6 +255,13 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                 if (supportedRefreshKinds(planned, snapshots.keySet(), alignment).contains(kind)) {
                     return Set.of(RefreshKind.FULL, kind);
                 }
+                return Set.of(RefreshKind.FULL);
+            }
+            if (request.refreshMode() == RefreshMode.INCREMENTAL) {
+                var qualified = supportedRefreshKinds(planned, snapshots.keySet(), alignment);
+                if (qualified.contains(RefreshKind.INCREMENTAL_AFFECTED_KEY)) {
+                    return Set.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_AFFECTED_KEY);
+                }
             }
             return Set.of(RefreshKind.FULL);
         }
@@ -291,6 +298,11 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
         if (capabilities.supports(ChangeSetMode.PARTITION_REPLACE)
                 && partitionReplaceAligned(alignment, provider.get().partitionColumns(source))) {
             kinds.add(RefreshKind.INCREMENTAL_PARTITION_REPLACE);
+        }
+        if (capabilities.supports(ChangeSetMode.AFFECTED_KEY)
+                && alignment.shape() == PartitionAlignmentShape.AGGREGATE
+                && alignment.columns().stream().anyMatch(PartitionAlignment.Column::groupingKey)) {
+            kinds.add(RefreshKind.INCREMENTAL_AFFECTED_KEY);
         }
         return Set.copyOf(kinds);
     }
