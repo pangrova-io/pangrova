@@ -1,6 +1,5 @@
 package org.pangrova.connector.runtime.lifecycle;
 
-import org.pangrova.connector.api.clustering.ClusteringCapability;
 import org.pangrova.connector.api.clustering.ClusteringMaintenance;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
@@ -91,7 +90,7 @@ final class ConnectorInvocationScope {
             RetainedGenerationOutput.class, ExternalSourceRegistrationService.class,
             RealtimeCdcTableInitialization.class, RealtimeCdcWriteMetadata.class,
             OfficialIndexPublicationMetadata.class, ScalarIndexPublicationMetadata.class,
-            NativeIndexEvaluator.class, ClusteringCapability.class, ClusteringMaintenance.class,
+            NativeIndexEvaluator.class, ClusteringMaintenance.class,
             CompactionMaintenanceProvider.class, CompactionMaintenance.class,
             CompactionMaintenance.PlanPageSource.class, CompactionMaintenance.PlanPageCursor.class);
     private static final Set<Class<?>> SERVICE_TYPES = Set.copyOf(SERVICES);

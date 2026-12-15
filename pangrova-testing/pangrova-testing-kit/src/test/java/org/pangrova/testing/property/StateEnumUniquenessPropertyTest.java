@@ -69,7 +69,6 @@ class StateEnumUniquenessPropertyTest {
             "pangrova-semantic:SemanticViewValidationState",
             "pangrova-ai-control:EvaluationRunState",
             "pangrova-connector-api:ClusteringState",
-            "pangrova-coordination-control:ReclusterJobState",  // data recluster lifecycle
             "pangrova-streaming-api:CdcCommitState",  // CDC two-phase commit coordinator (Req 10.6)
             "pangrova-operations:JfrState",  // JFR profiling lifecycle
             "pangrova-indexing-lifecycle:IndexFileReadStatus",  // index file read result status

@@ -459,18 +459,6 @@ public interface ConnectorMetadata
         return getRetainedSnapshotPinProvider(session);
     }
 
-    /**
-     * Returns the clustering capability for this connector.
-     *
-     * <p>Connectors that support data recluster (Iceberg RewriteDataFiles,
-     * Paimon CompactAction) override this to return their implementation.</p>
-     *
-     * @return the clustering capability, or empty if not supported
-     */
-    default java.util.Optional<org.pangrova.connector.api.clustering.ClusteringCapability> getClusteringCapability() {
-        return java.util.Optional.empty();
-    }
-
     /** Binds governed clustering maintenance to the exact selected table. */
     default java.util.Optional<org.pangrova.connector.api.clustering.ClusteringMaintenance> clusteringMaintenance(
             ConnectorSession session, ConnectorTableHandle table) {

@@ -83,7 +83,6 @@ class BootstrapReachabilityTest {
             // Embedding façade entry point for embedded deployments; it is a public
             // API surface, not a process started by a BootstrapMain.
             "org.pangrova.server.coordinator.embedding.EmbeddedCoordinator",
-            "org.pangrova.coordinator.clustering.ClusteringScheduler",
             "org.pangrova.scheduler.admission.StageScheduler",
             "org.pangrova.scheduler.admission.FairScheduler",
             "org.pangrova.governance.runtime.classification.CatalogTagService",

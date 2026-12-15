@@ -5680,7 +5680,6 @@ artifacts:
       - org.pangrova.worker.buffer
       - org.pangrova.worker.cache
       - org.pangrova.worker.catalog
-      - org.pangrova.worker.clustering
       - org.pangrova.worker.connector.session
       - org.pangrova.worker.constants
       - org.pangrova.worker.copy
