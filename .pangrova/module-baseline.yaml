@@ -2090,7 +2090,6 @@ artifacts:
     mainPackages:
       - org.pangrova.metadata.api.cache
       - org.pangrova.metadata.api.catalog
-      - org.pangrova.metadata.api.dependency
       - org.pangrova.metadata.api.enums
       - org.pangrova.metadata.api.event
       - org.pangrova.metadata.api.exception
@@ -2121,12 +2120,10 @@ artifacts:
     exportedPackages:
       - org.pangrova.metadata.api.cache
       - org.pangrova.metadata.api.catalog
-      - org.pangrova.metadata.api.dependency
       - org.pangrova.metadata.api.enums
       - org.pangrova.metadata.api.event
       - org.pangrova.metadata.api.exception
       - org.pangrova.metadata.api.object
-      - org.pangrova.metadata.api.relation
       - org.pangrova.metadata.api.resolution
       - org.pangrova.metadata.api.schema
       - org.pangrova.metadata.api.schema.enums
@@ -2147,7 +2144,6 @@ artifacts:
       - org.pangrova.metadata.governance
       - org.pangrova.metadata.outbox
       - org.pangrova.metadata.query
-      - org.pangrova.metadata.relation
       - org.pangrova.metadata.resolution
       - org.pangrova.metadata.schema
       - org.pangrova.metadata.security
@@ -2269,7 +2265,6 @@ artifacts:
       - org.pangrova.metadata.file
       - org.pangrova.metadata.governance
       - org.pangrova.metadata.outbox
-      - org.pangrova.metadata.relation
       - org.pangrova.metadata.resolution
       - org.pangrova.metadata.schema
       - org.pangrova.metadata.security
@@ -2548,7 +2543,6 @@ artifacts:
     path: pangrova-persistence/pangrova-persistence-catalog-api
     mainPackages:
       - org.pangrova.persistence.catalog.api.catalog
-      - org.pangrova.persistence.catalog.api.dependency
       - org.pangrova.persistence.catalog.api.exception
       - org.pangrova.persistence.catalog.api.invalidation
       - org.pangrova.persistence.catalog.api.projection
@@ -2574,7 +2568,6 @@ artifacts:
         - pangrova-types
     exportedPackages:
       - org.pangrova.persistence.catalog.api.catalog
-      - org.pangrova.persistence.catalog.api.dependency
       - org.pangrova.persistence.catalog.api.exception
       - org.pangrova.persistence.catalog.api.invalidation
       - org.pangrova.persistence.catalog.api.projection
@@ -2586,7 +2579,6 @@ artifacts:
     path: pangrova-persistence/pangrova-persistence-catalog-postgresql
     mainPackages:
       - org.pangrova.persistence.catalog.postgresql.catalog
-      - org.pangrova.persistence.catalog.postgresql.dependency
       - org.pangrova.persistence.catalog.postgresql.enums
       - org.pangrova.persistence.catalog.postgresql.invalidation
       - org.pangrova.persistence.catalog.postgresql.projection
@@ -2655,7 +2647,6 @@ artifacts:
         - pangrova-testing-kit
     exportedPackages:
       - org.pangrova.persistence.catalog.postgresql.catalog
-      - org.pangrova.persistence.catalog.postgresql.dependency
       - org.pangrova.persistence.catalog.postgresql.invalidation
       - org.pangrova.persistence.catalog.postgresql.projection
       - org.pangrova.persistence.catalog.postgresql.source

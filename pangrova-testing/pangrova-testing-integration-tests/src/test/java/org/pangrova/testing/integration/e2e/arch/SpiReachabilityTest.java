@@ -26,7 +26,6 @@ import org.pangrova.query.api.event.QueryStatistics;
 import org.pangrova.query.event.QueryEventDispatcher;
 import java.util.concurrent.CopyOnWriteArrayList;
 import javax.sql.DataSource;
-import org.pangrova.coordinator.metadata.MaintenanceLineageListener;
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.governance.api.lineage.LineageBackend;
 import org.pangrova.governance.api.lineage.LineageEvent;
@@ -34,11 +33,7 @@ import org.pangrova.governance.runtime.lineage.LineageEventEmitter;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
-import org.pangrova.metadata.api.enums.ObjectKind;
-import org.pangrova.metadata.api.relation.ObjectRef;
-import org.pangrova.metadata.relation.ObjectDependencyService;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.dependency.JdbcObjectDependencyStore;
 import org.pangrova.persistence.catalog.postgresql.projection.PostgresSchemaProjectionRepository;
 import org.pangrova.persistence.streaming.memory.InMemoryWatermarkStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcCdcCommitStateStore;
@@ -220,9 +215,7 @@ class SpiReachabilityTest {
                 .get(ExternalBlock.class))).isTrue();
         assertThat(independentLibraryImplementations).containsExactlyInAnyOrder(
                 JdbcQueryEventListener.class.getName(), LineageQueryEventListener.class.getName(),
-                "org.pangrova.persistence.catalog.postgresql.dependency.JdbcObjectDependencyStore",
                 "org.pangrova.persistence.catalog.postgresql.projection.PostgresSchemaProjectionRepository",
-                "org.pangrova.coordinator.metadata.MaintenanceLineageListener",
                 InMemoryWatermarkStore.class.getName(), JdbcWatermarkPositionStore.class.getName(),
                 JdbcCdcCommitStateStore.class.getName(), MedianSkewDetector.class.getName());
         assertThat(independentLibraryImplementations).allSatisfy(name -> {
@@ -252,28 +245,6 @@ class SpiReachabilityTest {
         observeExternalSchema(source);
         var schemas = new PostgresSchemaProjectionRepository(source);
         assertThat(schemas.loadSchemas("catalog")).containsExactly("observed");
-
-        var store = new JdbcObjectDependencyStore(source);
-        var graph = new ObjectDependencyService(store);
-        var events = new CopyOnWriteArrayList<LineageEvent>();
-        var parent = graphRef("parent", ObjectKind.TABLE);
-        var child = graphRef("child", ObjectKind.VIEW);
-        try (var emitter = new LineageEventEmitter(
-                new LineageBackend() {
-                    public void send(LineageEvent event) { events.add(event); }
-                    public void close() {}
-                })) {
-            var listener = new MaintenanceLineageListener(emitter);
-            graph.addMaintenanceHook(listener);
-            graph.recordDependency(child, parent);
-            assertThat(graph.removeMaintenanceHook(listener)).isTrue();
-        }
-        assertThat(store.getParentsOf(child)).containsExactly(parent);
-        assertThat(events).extracting(LineageEvent::eventType)
-                .containsExactly(LineageEventType.START,
-                        LineageEventType.COMPLETE);
-        assertThat(events.get(1).inputDatasets().get(0).name()).isEqualTo("parent");
-        assertThat(events.get(1).outputDatasets().get(0).name()).isEqualTo("child");
     }
 
     private abstract static class ExternalBlock implements Block {}
@@ -332,10 +303,6 @@ class SpiReachabilityTest {
                 2, new ShufflePartitionStats(2, 8_192, 128));
         var result = detector.detect(stats, new SkewDetectionConfig(3.0, 1_024, 1_024));
         assertThat(result.skewedPartitions()).containsExactly(new SkewedPartition(2, 8_192, 128, 8));
-    }
-
-    private static ObjectRef graphRef(String name, ObjectKind kind) {
-        return new ObjectRef("catalog", "observed", name, kind);
     }
 
     private static void observeExternalSchema(DataSource source) {

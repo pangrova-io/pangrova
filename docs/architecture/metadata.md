@@ -16,59 +16,14 @@ Federation factory providers implement `org.pangrova.metadata.api.catalog.Federa
 
 > **Summary.** Unified metadata ownership, catalog federation, tiered metadata caching, and schema evolution.
 
-The generic object-dependency component separates contracts and values in
-`metadata.api.relation`, ordering and policy orchestration in
-`metadata.relation`, a memory fixture in the Metadata Catalog test sources,
-and PostgreSQL persistence in `persistence.catalog.postgresql.dependency`. Both providers use iterative postorder traversal:
-for an acyclic graph, every dependent precedes every reachable parent, including
-shortcut edges and shared descendants. Revisited nodes are skipped; cyclic input
-terminates without duplication but cannot have a topological order. Cascade
-failure leaves the failed and unprocessed objects' edges intact.
-
-Graph identity is the natural `(catalog, schema, name)` key, shared by both
-providers and traversal through the internal `ObjectDependencyKey`. `ObjectRef`
-remains a four-field value; its record equality still includes kind. Kinds are
-edge descriptions rather than current-catalog authority: rewriting an existing
-edge refreshes that edge's descriptions without rewriting other edges. Lookups,
-removal, cycle deduplication and self-edge rejection ignore kind. Traversal returns
-the first discovered description for each natural object. Both providers snapshot
-and validate all parents before mutation, so a null entry cannot leave a partial
-addition or replacement in memory. PostgreSQL write rollback and connection
-ownership remain unchanged.
-
-JDBC additions and replacements of the same child's complete parent set take a
-PostgreSQL transaction advisory lock before any edge deletion. The lock key uses
-the resolved graph table OID and the three name segments, so isolated schemas and
-different children do not share a global graph lock. This prevents concurrent
-DELETE/INSERT from failing a duplicate recording or combining two replacements.
-It does not turn transitive graph reads or connector DDL into one serializable
-transaction; those remain separate integration boundaries.
-
-Dependency writes return an immutable complete parent snapshot acquired under the
-same memory lock or inside the JDBC transaction before commit. The service uses
-that result for both single-edge and batch notifications, so it neither mistakes
-an input delta for the complete graph nor performs a second read after commit.
-A failed JDBC snapshot read rolls back the write and emits no success callback.
-Notifications remain synchronous and best-effort, not a durable outbox: concurrent
-operations can supersede the snapshot or deliver callbacks in a different order.
-Each successfully deleted cascade dependent is cleaned up and notified immediately;
-a later failed drop does not erase earlier success notifications. The parent's
-aggregate cascade list is context, not a request to emit those children again.
-WARN reports prospective orphaning but preserves all edges until the connector's
-successful drop is confirmed through `onObjectDropped`.
-
-The optional lineage adapter carries the operation and datasets in both START
-and COMPLETE events. Its per-object callback does not replay aggregate cascade
-context. This describes explicitly registered component consumers; it does not
-register the graph or adapter as a new SQL lifecycle authority.
-
-This component is not the current SQL dependency authority. DROP TABLE goes
-through Table Control and the connector, DROP VIEW delegates to the connector,
-and materialization DROP uses its own tenant-scoped repository and authorization.
-The generic graph's V9 key lacks tenant and incarnation dimensions. Its service
-and optional lineage adapter are not registered by production bootstrap; query
-lineage uses its durable outbox. Future integration requires an explicit identity,
-authority and atomicity design. Historical V9 schema and checksums remain intact.
+The historical generic object-dependency graph (metadata relation service,
+catalog dependency store, and optional maintenance lineage adapter) has been
+retired: it had no production entry point or bootstrap registration, and its V9
+identity lacked tenant and incarnation dimensions. DROP TABLE goes through
+Table Control and the connector, DROP VIEW delegates to the connector, and
+materialization DROP uses its own tenant-scoped repository and authorization.
+Query lineage uses its durable outbox. The historical V9 migration bytes,
+schema and checksums remain intact and are not modified in place.
 
 Generation stores now consume `GenerationTransactionAuthority` from
 `persistence.jdbc.api.generation`. This is explicitly a caller-owned JDBC transaction port,
