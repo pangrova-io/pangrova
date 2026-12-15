@@ -29,6 +29,7 @@ import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.common.enums.MemoryPressure;
 import org.pangrova.testing.testkit.TestExchangeTransport;
 import org.pangrova.worker.http.WorkerHttpServer;
+import org.pangrova.worker.catalog.LanceFinalizationHandler;
 import org.pangrova.worker.http.endpoint.LanceFinalizationResource;
 import org.pangrova.worker.task.TaskManager;
 
@@ -158,7 +159,7 @@ class RemoteTaskDispatcherCopyTlsTest {
                 new LanceCompactionFinalWorkerLease.Target("worker-1", manager.workerExecutionIdentity()),
                 new LanceCompactionFinalJoin.PhysicalReads(8, 8, 1, 0, 0),
                 new LanceCompactionFinalJoin.Observation(observed));
-        worker.installOriginalLanceFinalization(new LanceFinalizationResource(new LanceFinalizationResource.Owner() {
+        worker.installOriginalLanceFinalization(new LanceFinalizationResource(new LanceFinalizationHandler() {
             @Override public LanceCompactionFinalJoin execute(X509Certificate peer, LanceCompactionFinalCommand locator) {
                 throw new AssertionError("Read-only reply must not dispatch any task");
             }

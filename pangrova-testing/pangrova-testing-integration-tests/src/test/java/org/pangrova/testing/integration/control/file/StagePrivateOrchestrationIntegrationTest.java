@@ -46,6 +46,7 @@ import org.pangrova.testing.testkit.TestExchangeTransport;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.transport.http.tls.PemMutualTls;
+import org.pangrova.worker.copy.FrozenStageReadHandler;
 import org.pangrova.worker.copy.StageFrozenFileReadback;
 import org.pangrova.worker.copy.WorkerFrozenStageReadOwner;
 import org.pangrova.worker.http.WorkerHttpServer;
@@ -220,7 +221,7 @@ class StagePrivateOrchestrationIntegrationTest {
                 var clock = Clock.fixed(recovered.acquiredAt(), ZoneOffset.UTC);
                 var providerOpens = new AtomicInteger();
                 var claimJoins = new AtomicInteger();
-                java.util.function.Function<FrozenStageReadIssuer.Issued, FrozenStageReadResource.Owner>
+                java.util.function.Function<FrozenStageReadIssuer.Issued, FrozenStageReadHandler>
                         readOwner = issued -> {
                             var original = issued.assignment();
                             var command = FrozenStageReadCommand.from(issued.event().context().eventId(), original);
@@ -558,7 +559,7 @@ class StagePrivateOrchestrationIntegrationTest {
 
     private static ActualFrozenRead readThroughPrivateListener(Path directory, TaskManager manager,
             StageImportStore store, java.util.function.Function<WorkerInfo, FrozenStageReadIssuer.Issued> persist,
-            java.util.function.Function<FrozenStageReadIssuer.Issued, FrozenStageReadResource.Owner> openReader)
+            java.util.function.Function<FrozenStageReadIssuer.Issued, FrozenStageReadHandler> openReader)
             throws Exception {
         try (var tls = new TestTlsAuthority(directory)) {
             var worker = tls.issue("frozen-worker", "localhost", false);
@@ -569,7 +570,7 @@ class StagePrivateOrchestrationIntegrationTest {
             var server = new WorkerHttpServer(config, manager, TestExchangeTransport.INSTANCE);
             var entered = new AtomicInteger();
             var closed = new AtomicInteger();
-            var active = new java.util.concurrent.atomic.AtomicReference<FrozenStageReadResource.Owner>();
+            var active = new java.util.concurrent.atomic.AtomicReference<FrozenStageReadHandler>();
             var endpoint = new FrozenStageReadResource((certificate, locator) -> {
                 if (!certificate.getSubjectX500Principal().getName().equals("CN=frozen-coordinator")) {
                     throw new AccessDeniedException("Unrecognized fixture coordinator");

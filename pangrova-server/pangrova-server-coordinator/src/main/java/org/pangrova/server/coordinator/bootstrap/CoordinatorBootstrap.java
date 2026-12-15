@@ -850,7 +850,12 @@ public final class CoordinatorBootstrap {
                             + config.coordinatorTransportAdvertisedHost() + ")");
         }
         distributedLease = new org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease();
-        LOG.warn("event=distributed_lease_fallback type=InMemory reason=single_node_loopback");
+        if (coordinatorRegistry == null) {
+            coordinatorRegistry = new org.pangrova.persistence.coordination.memory.membership
+                    .InMemoryCoordinatorRegistry();
+        }
+        LOG.warn("event=distributed_lease_fallback type=InMemory reason=single_node_loopback "
+                + "coordinatorRegistry=InMemory");
         return distributedLease;
     }
 
@@ -871,6 +876,10 @@ public final class CoordinatorBootstrap {
 
     // -- Accessors for testing and health checks --
     public boolean isStarted() { return lifecycle.isRunning(); }
+
+    org.pangrova.persistence.coordination.api.membership.CoordinatorRegistry coordinatorRegistry() {
+        return coordinatorRegistry;
+    }
 
     /** Submit on the running deployment's authenticated, exact-only preparation owner. */
     @org.pangrova.common.api.annotation.Internal
