@@ -1,4 +1,4 @@
-package org.pangrova.indexing.storage;
+package org.pangrova.testing.testkit;
 
 import org.pangrova.connector.api.index.FileSystemAccessor;
 
@@ -13,7 +13,7 @@ import java.util.stream.Stream;
 /**
  * {@link FileSystemAccessor} backed by the local file system ({@link java.nio.file.Files}).
  *
- * <p>Explicit local accessor for callers that own and authorize the supplied paths.
+ * <p>Explicit local accessor for test callers that own and authorize the supplied paths.
  * Catalog-backed indexing obtains accessors from the selected connector.</p>
  */
 public final class LocalFileSystemAccessor implements FileSystemAccessor {

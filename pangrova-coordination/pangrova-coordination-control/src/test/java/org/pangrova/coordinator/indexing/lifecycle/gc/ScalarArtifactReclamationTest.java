@@ -27,7 +27,7 @@ import org.pangrova.indexing.config.LifecycleConfig;
 import org.pangrova.indexing.config.RuntimeConfig;
 import org.pangrova.indexing.storage.IndexStorageLayout;
 import org.pangrova.indexing.storage.IndexStorageManager;
-import org.pangrova.indexing.storage.LocalFileSystemAccessor;
+import org.pangrova.testing.testkit.LocalFileSystemAccessor;
 import org.pangrova.indexing.strategies.hash.provider.HashStrategyProvider;
 import org.pangrova.indexing.strategies.hash.serializer.HashSerializer;
 import org.pangrova.indexing.strategy.IndexEngineRegistry;

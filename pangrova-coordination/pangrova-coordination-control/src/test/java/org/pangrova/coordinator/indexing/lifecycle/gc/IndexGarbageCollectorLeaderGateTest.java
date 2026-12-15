@@ -89,7 +89,7 @@ class IndexGarbageCollectorLeaderGateTest {
         var config = new IndexingConfig("/tmp/test-idx", false, null, null);
         var resolver = buildResolver();
         var deps = new IndexGcContext(store, new IndexStorageManager(),
-                descriptor -> new org.pangrova.indexing.storage.LocalFileSystemAccessor(), config, null);
+                descriptor -> new org.pangrova.testing.testkit.LocalFileSystemAccessor(), config, null);
         gc = new IndexGarbageCollector(deps, null, null);
 
         gc.runGc();
@@ -120,7 +120,7 @@ class IndexGarbageCollectorLeaderGateTest {
         var config = new IndexingConfig("/tmp/test-idx", false, null, null);
         var resolver = buildResolver();
         var deps = new IndexGcContext(store, new IndexStorageManager(),
-                descriptor -> new org.pangrova.indexing.storage.LocalFileSystemAccessor(), config, null);
+                descriptor -> new org.pangrova.testing.testkit.LocalFileSystemAccessor(), config, null);
         var collector = new IndexGarbageCollector(deps, null, leaderElection);
         return new TestEnv(collector, store, lease);
     }

@@ -13,7 +13,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.iceberg.handle.IcebergSystemTableSplit;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
-import org.pangrova.indexing.storage.LocalFileSystemAccessor;
+import org.pangrova.testing.testkit.LocalFileSystemAccessor;
 import org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;

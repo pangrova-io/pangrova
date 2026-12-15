@@ -92,6 +92,8 @@ artifacts:
         - org.pangrova.materialization.strategy.FullRefreshStrategyFactory
         - org.pangrova.materialization.strategy.AppendOnlyRefreshStrategyFactory
         - org.pangrova.materialization.strategy.PartitionReplaceRefreshStrategyFactory
+        - org.pangrova.materialization.strategy.AffectedKeyRefreshStrategyFactory
+        - org.pangrova.materialization.strategy.SnapshotCdcRefreshStrategyFactory
 
   pangrova-persistence-materialization-api:
     path: pangrova-persistence/pangrova-persistence-materialization-api

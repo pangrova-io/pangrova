@@ -6,7 +6,7 @@ import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStor
 
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.indexing.config.IndexingConfig;
-import org.pangrova.indexing.storage.LocalFileSystemAccessor;
+import org.pangrova.testing.testkit.LocalFileSystemAccessor;
 import org.pangrova.indexing.storage.IndexStorageManager;
 import org.pangrova.indexing.storage.IndexStorageLayout;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;

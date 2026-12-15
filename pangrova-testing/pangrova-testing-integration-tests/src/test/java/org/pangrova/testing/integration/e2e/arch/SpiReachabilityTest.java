@@ -119,8 +119,6 @@ class SpiReachabilityTest {
     private static final Set<String> CONTRACT_PACKAGE_ROOTS = loadContractPackageRoots();
 
     private static final Set<String> BASELINED_VIOLATIONS = Set.of(
-            "org.pangrova.coordinator.query.lifecycle.CoordinatorQueryLifecycle",
-            "org.pangrova.indexing.storage.LocalFileSystemAccessor",
             "org.pangrova.planner.type.StandardTypeRegistry",
             "org.pangrova.worker.resource.memory.UnifiedMemoryLedger");
 

@@ -15,7 +15,7 @@ import org.pangrova.indexing.api.data.IndexData;
 import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.connector.api.index.predicate.IndexPredicate;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
-import org.pangrova.indexing.storage.LocalFileSystemAccessor;
+import org.pangrova.testing.testkit.LocalFileSystemAccessor;
 import org.pangrova.indexing.strategies.bloom.provider.BloomFilterStrategyProvider;
 import org.pangrova.indexing.strategies.bloom.serializer.BloomFilterSerializer;
 import org.pangrova.indexing.strategy.IndexEngineRegistry;

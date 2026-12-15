@@ -922,7 +922,6 @@ artifacts:
       - org.pangrova.coordinator.query.execution.retrieval
       - org.pangrova.coordinator.query.execution.security
       - org.pangrova.coordinator.query.execution.split
-      - org.pangrova.coordinator.query.lifecycle
       - org.pangrova.coordinator.query.scheduling
       - org.pangrova.coordinator.query.security
       - org.pangrova.coordinator.query.session
@@ -2086,6 +2085,8 @@ artifacts:
         - org.pangrova.materialization.strategy.FullRefreshStrategyFactory
         - org.pangrova.materialization.strategy.AppendOnlyRefreshStrategyFactory
         - org.pangrova.materialization.strategy.PartitionReplaceRefreshStrategyFactory
+        - org.pangrova.materialization.strategy.AffectedKeyRefreshStrategyFactory
+        - org.pangrova.materialization.strategy.SnapshotCdcRefreshStrategyFactory
   pangrova-metadata-api:
     path: pangrova-metadata/pangrova-metadata-api
     mainPackages:
