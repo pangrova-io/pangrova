@@ -546,6 +546,12 @@ public class NativeLibraryLoader {
         role_type = "org.pangrova.connector.api.enums.ConnectorRole"
         factory_type = "org.pangrova.connector.api.plugin.ConnectorFactory"
         inventory_type = "org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory"
+        contract_type = "org.pangrova.connector.api.plugin.ConnectorServiceDiscovery"
+        contracts_type = "org.pangrova.protocol.catalog.ConnectorServiceContracts"
+        source_for(contract_type, "public interface ConnectorServiceDiscovery {}")
+        source_for(contracts_type, """import org.pangrova.connector.api.plugin.ConnectorServiceDiscovery;
+public enum ConnectorServiceContracts implements ConnectorServiceDiscovery { INSTANCE }
+""")
         source_for(role_type, "public enum ConnectorRole { COORDINATOR, WORKER }")
         source_for(factory_type, "public interface ConnectorFactory { String getName(); }")
         source_for(inventory_type, """import java.nio.file.Path;
@@ -553,10 +559,16 @@ import java.util.Optional;
 import java.util.ServiceLoader;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.plugin.ConnectorServiceDiscovery;
+import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 public class ConnectorPluginInventory implements AutoCloseable {
     private final ClassLoader loader;
     private ConnectorPluginInventory(ClassLoader loader) { this.loader = loader; }
-    public static ConnectorPluginInventory open(ClassLoader loader, ConnectorRole role, Optional<Path> root) {
+    public static ConnectorPluginInventory open(ClassLoader loader, ConnectorRole role, Optional<Path> root,
+            ConnectorServiceDiscovery contracts) {
+        if (contracts != ConnectorServiceContracts.INSTANCE) {
+            throw new IllegalArgumentException("Expected canonical connector service contracts");
+        }
         return new ConnectorPluginInventory(loader);
     }
     public ConnectorPluginInventory registry() { return this; }
@@ -659,7 +671,8 @@ public class ObjectStoreProviders {
         bundle = bundle_dir / f"pangrova-native-bundle-{VERSION}-{classifier}.jar"
         jar(bundle, "fixture.native", entries=[(native_member(classifier), raw)])
         common = self.root / "common-dependency.jar"
-        jar(common, "fixture.common", [role_type, factory_type, inventory_type, storage_type, policy, classloader_factory])
+        jar(common, "fixture.common", [role_type, factory_type, inventory_type, contract_type,
+                                       contracts_type, storage_type, policy, classloader_factory])
         filesystem_api = self.root / f"pangrova-filesystem-api-{VERSION}.jar"
         jar(filesystem_api, "fixture.filesystem.api", [blob_factory, object_provider, object_providers])
         filesystem_dependencies = {}
