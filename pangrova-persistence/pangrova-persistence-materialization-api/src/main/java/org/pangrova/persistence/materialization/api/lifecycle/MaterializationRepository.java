@@ -441,6 +441,11 @@ public interface MaterializationRepository {
     List<ReclaimableSourcePin> findReclaimableSourcePins(
             Instant now, Instant settledBefore, int attempts);
 
+    /** Original ordinary acquisition evidence store when this repository owns that durable contract. */
+    default Optional<OrdinarySourceHoldEvidenceStore> ordinarySourceHoldEvidence() {
+        return Optional.empty();
+    }
+
     /**
      * Marks every acquired source pin of an attempt as released.
      *

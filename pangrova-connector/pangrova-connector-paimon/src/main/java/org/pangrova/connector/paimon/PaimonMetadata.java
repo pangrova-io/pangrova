@@ -53,7 +53,8 @@ import java.util.OptionalLong;
  * Acts as anti-corruption layer: Paimon SDK types stay within this module.
  */
 public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorMetadata,
-        org.pangrova.connector.api.metadata.DistributedWriteStagingCleanup {
+        org.pangrova.connector.api.metadata.DistributedWriteStagingCleanup,
+        org.pangrova.connector.api.metadata.DistributedWritePublicationMetadata {
 
     private static final Logger LOG = LoggerFactory.getLogger(PaimonMetadata.class);
 
@@ -432,6 +433,27 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
 
     @Override
     public boolean requiresPublicationClaim() { return true; }
+
+    @Override
+    public org.pangrova.connector.api.commit.NativeWritePublication finishDistributedWriteWithPublication(
+            ConnectorSession session, ConnectorOutputTableHandle outputHandle,
+            java.util.List<byte[]> fragments, DistributedWriteCommitContext context) {
+        java.util.Objects.requireNonNull(context, "Required publication needs its exact commit context");
+        var handle = (PaimonOutputTableHandle) outputHandle;
+        if (handle.authoritativeAppend().isPresent()) {
+            throw new IllegalStateException("Retained Paimon APPEND must be published by its original catalog owner");
+        }
+        var finished = writes.finishWithPublication(session, handle, fragments, context);
+        var snapshot = finished.publication().orElseThrow(() ->
+                new IllegalStateException("Required Paimon publication has no committed snapshot"));
+        byte[] digest = org.pangrova.common.crypto.Sha256Digests.sha256()
+                .digest(snapshot.toJson().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return new org.pangrova.connector.api.commit.NativeWritePublication(
+                new org.pangrova.connector.api.commit.NativeWriteFinalization(
+                        org.pangrova.connector.api.enums.NativeWriteCommitOutcome.COMMITTED,
+                        snapshot.id(), digest),
+                finished.committed());
+    }
 
     @Override
     public boolean reclaimObservedStaging(ConnectorSession session, ConnectorOutputTableHandle verifiedOutput,

@@ -18,6 +18,9 @@ public interface OrdinarySourceHoldObserver {
     /** Positively observes that exact same physical hold through the SDK. */
     Acquisition acquireObservation(Selection selected);
 
+    /** Positively observes that the original physical hold is gone after release. */
+    ReleaseObservation observeRelease(Selection selected);
+
     /** The original pin value and independently observed physical identity. */
     record Selection(PinnedSource intended, long snapshotId, String sourceIdentity,
             String tableUuid, String tableLocation, String holderReference) {
@@ -36,6 +39,14 @@ public interface OrdinarySourceHoldObserver {
     /** Produced only after the SDK confirms the original holder and immutable version. */
     record Acquisition(Selection observed, Instant observedAt) {
         public Acquisition {
+            Objects.requireNonNull(observed, "observed");
+            Objects.requireNonNull(observedAt, "observedAt");
+        }
+    }
+
+    /** Produced only after the exact original holder is observed absent. */
+    record ReleaseObservation(Selection observed, Instant observedAt) {
+        public ReleaseObservation {
             Objects.requireNonNull(observed, "observed");
             Objects.requireNonNull(observedAt, "observedAt");
         }

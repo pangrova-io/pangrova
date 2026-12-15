@@ -66,6 +66,7 @@ import org.pangrova.persistence.materialization.api.lifecycle.OrdinarySourceHold
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
 import org.pangrova.persistence.materialization.postgresql.JdbcOrdinarySourceHoldEvidence;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionRetirement;
 import org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
@@ -96,6 +97,7 @@ class OrdinarySourceHoldEvidenceIntegrationTest extends ContainerTestBase {
         }
         Target target;
         org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver.Acquisition acquired;
+        org.pangrova.execution.api.ownership.ExecutionAnchor anchor;
         var registry = registry(db);
         try {
             registry.register(new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
@@ -105,6 +107,7 @@ class OrdinarySourceHoldEvidenceIntegrationTest extends ContainerTestBase {
             var description = provider.describe(SOURCE, TENANT, "1", POLICY);
             var observer = provider.ordinaryHoldObserver().orElseThrow();
             var original = reserve(db, description, deployment.fingerprint());
+            anchor = original.owner();
             var selected = observer.select(new PinnedSource(TENANT, SOURCE, description,
                     original.attempt().id().value().toString()));
             var owner = original.owner();
@@ -136,6 +139,22 @@ class OrdinarySourceHoldEvidenceIntegrationTest extends ContainerTestBase {
             assertThat(evidence.findAcquired(target)).contains(acquired);
             assertThat(evidence.recordAcquired(target, observer.acquireObservation(target.selected())))
                     .isEqualTo(acquired);
+            assertThat(evidence.pendingReleases(10)).isEmpty();
+            try (var connection = db.getConnection()) {
+                assertThat(JdbcExecutionRetirement.retireQuery(connection, anchor)).isTrue();
+            }
+            var pending = evidence.pendingReleases(10);
+            assertThat(pending).hasSize(1);
+            assertThat(pending.get(0).selection()).isEqualTo(target.selected());
+            try {
+                observer.observeRelease(target.selected());
+                throw new AssertionError("held ordinary target was observed released");
+            } catch (org.pangrova.connector.api.exception.MaterializationSourceException expected) {
+                assertThat(expected.getMessage()).contains("still present");
+            }
+            deployment.serving().getMaterializationSourceProvider().orElseThrow().unpin(target.selected().intended());
+            evidence.confirmRelease(pending.get(0), observer.observeRelease(target.selected()));
+            assertThat(evidence.pendingReleases(10)).isEmpty();
             deployment.verifyCurrent();
             try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
                     SELECT p.endpoint_role,p.evidence_contract,p.state,p.selected_hold,p.acquired_hold,
@@ -147,11 +166,11 @@ class OrdinarySourceHoldEvidenceIntegrationTest extends ContainerTestBase {
                     assertThat(rows.next()).isTrue();
                     assertThat(rows.getString(1)).isEqualTo("TARGET");
                     assertThat(rows.getInt(2)).isOne();
-                    assertThat(rows.getString(3)).isEqualTo("ACQUIRED");
+                    assertThat(rows.getString(3)).isEqualTo("RELEASED");
                     assertThat(rows.getBytes(4)).isNotEmpty();
                     assertThat(rows.getBytes(5)).isNotEmpty();
-                    assertThat(rows.getBytes(6)).isNull();
-                    assertThat(rows.getBytes(7)).isNull();
+                    assertThat(rows.getBytes(6)).isNotEmpty();
+                    assertThat(rows.getBytes(7)).isNotEmpty();
                     assertThat(rows.next()).isFalse();
                 }
             }

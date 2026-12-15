@@ -220,6 +220,14 @@ class PaimonMaterializationSourceProviderTest {
                     .containsExactly(new Row(1L, "val-1"));
             assertThat(rows(table.copy(Map.of("scan.snapshot-id", target.snapshot().snapshotToken()))))
                     .containsExactlyInAnyOrder(new Row(1L, "val-1"), new Row(2L, "val-2"));
+            assertThatThrownBy(() -> observer.observeRelease(beforeSelection))
+                    .isInstanceOf(MaterializationSourceException.class)
+                    .hasMessageContaining("still present");
+            provider.unpin(before);
+            provider.unpin(target);
+            assertThat(observer.observeRelease(beforeSelection).observed()).isEqualTo(beforeSelection);
+            assertThat(observer.observeRelease(targetSelection).observed()).isEqualTo(targetSelection);
+            assertThat(holds(reopened)).isEmpty();
         }
     }
 

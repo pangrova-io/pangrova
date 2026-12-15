@@ -150,6 +150,53 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
     }
 
     @Override
+    public java.util.Optional<OrdinaryHold> prepareOrdinaryHold(RefreshAttempt attempt) {
+        if (originalRetention.isEmpty() || attempt.refreshKind() != RefreshKind.FULL
+                || attempt.baseGeneration().isPresent() || attempt.sourceVector().snapshots().size() != 1) {
+            return java.util.Optional.empty();
+        }
+        var member = attempt.sourceVector().snapshots().entrySet().iterator().next();
+        var provider = provider(member.getKey());
+        var observer = provider.ordinaryHoldObserver();
+        if (observer.isEmpty()) {
+            return java.util.Optional.empty();
+        }
+        var intended = new PinnedSource(attempt.object().tenant().value(), member.getKey(), member.getValue(),
+                attempt.id().value().toString());
+        var selected = observer.orElseThrow().select(intended);
+        if (!selected.intended().equals(intended)) {
+            throw MaterializationException.requestRejected(
+                    "connector ordinary selection differs from its original planned source");
+        }
+        var anchor = originalRetention.orElseThrow().owner().apply(attempt.fence().executionAnchor());
+        var owner = new org.pangrova.materialization.api.domain.MaterializationPlanAdmission.Owner(
+                anchor.executionId(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken());
+        var catalogSha256 = org.pangrova.coordinator.metadata.RetainedCatalogDeployment.open(
+                catalogs, member.getKey().catalog(), attempt.object().tenant().value()).fingerprint();
+        return java.util.Optional.of(new OrdinaryHold(intended, selected, owner, catalogSha256));
+    }
+
+    @Override
+    public org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver.Acquisition
+            acquireOrdinaryObservation(
+                    org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver.Selection selected) {
+        var intended = selected.intended();
+        var observer = provider(intended.source()).ordinaryHoldObserver().orElseThrow(() ->
+                MaterializationException.capabilityUnavailable("Ordinary source observation is not qualified"));
+        return observer.acquireObservation(selected);
+    }
+
+    @Override
+    public org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver.ReleaseObservation
+            observeOrdinaryRelease(
+                    org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver.Selection selected) {
+        var intended = selected.intended();
+        var observer = provider(intended.source()).ordinaryHoldObserver().orElseThrow(() ->
+                MaterializationException.capabilityUnavailable("Ordinary source release is not qualified"));
+        return observer.observeRelease(selected);
+    }
+
+    @Override
     public ChangeSetPlan changeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode,
             PartitionAlignment alignment) {
         if (!from.source().equals(to.source()) || !from.tenant().equals(to.tenant())) {

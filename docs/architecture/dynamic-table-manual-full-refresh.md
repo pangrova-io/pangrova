@@ -16,9 +16,13 @@ only restates the Dynamic Table-specific SQL and scheduling surface.
 The execution path is implemented, but independent Native and distributed
 qualification remains open. Exact retained-source execution currently requires
 the constrained original FULL path: one Iceberg source, no base generation,
-and matching requester and definer. Ordinary held source pins without complete
-physical acquisition and execution-drain evidence remain retained; an
-unavailable release proof is not a physical-cleanup receipt.
+and matching requester and definer. Qualified single-source ordinary FULL targets
+on a provider with an ordinary hold observer record their original physical
+selection and first SDK acquisition before execution, receive the ordinary
+source-hold drain receipt in the original positive retirement transaction, and
+are physically released only after that receipt and a positive provider release
+observation. Other ordinary held source-pin rows without complete evidence
+remain retained; an unavailable release proof is not a physical-cleanup receipt.
 
 ![Dynamic table refresh: trigger, plan, execute, publish, and record with explicit attempt state](../../website/static/img/diagrams/refresh-flow.svg)
 
@@ -130,10 +134,13 @@ An empty identity cannot serve as an incremental snapshot boundary.
   check that distinction.
 - Ambiguous execution retains its already acquired original source holds and
   base reader. Existing synchronous pre-dispatch and confirmed successful
-  execution release paths are unchanged. The ordinary source-pin recovery rows
-  lack complete original physical acquisition and execution-drain membership;
-  the automatic sweeper therefore retains them regardless of age or logical
-  terminal state. This intentionally over-retains unresolved crash leftovers
+  execution release paths are unchanged. Qualified ordinary FULL target holds
+  on an observing provider (`evidence_contract = 1`) persist their selected
+  physical identity, first positive acquisition and original execution drain
+  receipt before the automatic sweeper observes their release; the sweeper
+  records the positive release observation and never infers release from age,
+  expiry or a logical terminal state. Legacy or unobserved ordinary source-pin
+  rows lack complete acquisition and drain membership and remain retained
   until exact recovery authority is qualified. No historical receipt is inferred.
 - A materialization definition never rewrites recursively through another
   published materialization; dependency revisions form an acyclic graph
@@ -374,7 +381,12 @@ I/O; only the exact non-expiring retained snapshot and selected physical
 identity can confirm HELD. Uncertain acquisitions are not synthesized from
 later observations. When present, the existing protected base reader and
 generation row serialize collection. The ordinary automatic source-pin sweeper
-cannot release these role-owned inputs.
+cannot release these role-owned inputs. Qualified ordinary target holds use
+their own V309/V355 evidence lifecycle: reservation records the original
+selected physical identity, acquisition records the first positive SDK
+observation, original execution retirement writes the drain receipt, and the
+sweeper releases and records a positive provider observation only after that
+receipt exists.
 
 The existing V199 admission enrolls the complete original held set and live
 Coordinator work reservation before the first actual task issuance. The FULL

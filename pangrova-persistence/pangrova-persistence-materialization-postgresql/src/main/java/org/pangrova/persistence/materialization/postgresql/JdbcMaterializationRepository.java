@@ -50,6 +50,7 @@ import org.pangrova.materialization.api.port.MaterializationStatus;
 import org.pangrova.persistence.materialization.api.lifecycle.GenerationGcPage;
 import org.pangrova.persistence.materialization.api.lifecycle.ReconciliationScanPage;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
+import org.pangrova.persistence.materialization.api.lifecycle.OrdinarySourceHoldEvidenceStore;
 import org.pangrova.materialization.api.port.PublicationResult;
 import org.pangrova.materialization.api.port.PublishCommand;
 import org.pangrova.materialization.api.port.ReclaimableSourcePin;
@@ -79,6 +80,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     private final JdbcMaterializationPublications publications;
     private final JdbcMaterializationReaderPins readerPins;
     private final JdbcMaterializationScheduling scheduling;
+    private final JdbcOrdinarySourceHoldEvidence ordinarySourceHoldEvidence;
 
     /**
      * Creates the repository over the metadata connection pool.
@@ -97,6 +99,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
         this.publications = new JdbcMaterializationPublications(sql, this);
         this.readerPins = new JdbcMaterializationReaderPins(dataSource);
         this.scheduling = new JdbcMaterializationScheduling(sql);
+        this.ordinarySourceHoldEvidence = new JdbcOrdinarySourceHoldEvidence(dataSource);
     }
 
     @Override
@@ -874,6 +877,11 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     public List<ReclaimableSourcePin> findReclaimableSourcePins(
             Instant now, Instant settledBefore, int attempts) {
         return queries.findReclaimableSourcePins(now, settledBefore, attempts);
+    }
+
+    @Override
+    public Optional<OrdinarySourceHoldEvidenceStore> ordinarySourceHoldEvidence() {
+        return Optional.of(ordinarySourceHoldEvidence);
     }
 
     @Override

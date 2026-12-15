@@ -20,6 +20,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -129,9 +130,11 @@ public final class PaimonSplitRegistry implements AutoCloseable {
     private static void requireSameSelector(PaimonTableHandle first, PaimonTableHandle requested,
             ConnectorReadSelection binding) {
         boolean sameSnapshot = first.snapshotId().equals(requested.snapshotId());
-        boolean sameBoundSource = binding.sourceIdentity().equals(
-                requested.properties().get(PaimonTableHandle.SOURCE_IDENTITY_PROPERTY))
-                && requested.snapshotId().equals(((PaimonTableHandle) binding.handle()).snapshotId());
+        boolean sameResolvedSnapshot = first.snapshotId().isEmpty() && binding.snapshotId().isPresent()
+                && requested.snapshotId().equals(Optional.of(binding.snapshotId().getAsLong()));
+        String requestedIdentity = requested.properties().get(PaimonTableHandle.SOURCE_IDENTITY_PROPERTY);
+        boolean sameBoundSource = sameResolvedSnapshot
+                && (requestedIdentity == null || binding.sourceIdentity().equals(requestedIdentity));
         PaimonTableHandle expected = sameBoundSource ? (PaimonTableHandle) binding.handle() : first;
         if (!expected.retainedTag().equals(requested.retainedTag())
                 || (!sameSnapshot && !sameBoundSource)

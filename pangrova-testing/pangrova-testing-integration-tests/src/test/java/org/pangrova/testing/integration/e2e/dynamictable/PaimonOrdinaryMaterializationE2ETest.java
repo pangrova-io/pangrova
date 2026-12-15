@@ -10,7 +10,15 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.pangrova.connector.api.materialization.PinnedSource;
+import org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver;
+import org.pangrova.connector.api.materialization.ChangeProof;
+import org.pangrova.connector.api.materialization.ChangeSetPlan;
+import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 import org.pangrova.connector.paimon.PaimonMaterializationSourceProvider;
+import org.pangrova.materialization.api.domain.PartitionAlignment;
+import org.pangrova.materialization.api.enums.SourceRetentionMode;
+import org.pangrova.materialization.api.port.SourceSnapshotPinner;
+import org.pangrova.materialization.usecase.SourcePinSweeper;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.QualifiedName;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
@@ -111,7 +119,7 @@ class PaimonOrdinaryMaterializationE2ETest extends SqlE2ETestBase {
             assertThat(attempt.sourceVector().snapshots()).hasSize(1);
             var originalSource = attempt.sourceVector().snapshots().entrySet().iterator().next();
             assertThat(originalSource.getKey().connectorId()).isEqualTo("paimon");
-            assertThat(originalSource.getKey().canonicalName()).isEqualTo(source);
+            assertThat(originalSource.getKey().canonicalName()).isEqualTo("paimon:" + source);
             assertThat(originalSource.getValue().snapshotToken()).isEqualTo(Long.toString(firstSnapshot));
             String execution = attempt.fence().executionAnchor();
             Awaitility.await("actual original Paimon FULL physical retirement").atMost(Duration.ofSeconds(30))
@@ -136,6 +144,15 @@ class PaimonOrdinaryMaterializationE2ETest extends SqlE2ETestBase {
                         .isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED);
             });
 
+            assertOrdinaryEvidenceAwaitingRelease(attempt);
+            try (var sdk = sdkCatalog()) {
+                var sweeper = new SourcePinSweeper(authority.repository(), releasePinner(sdk),
+                        java.time.Instant::now);
+                var report = sweeper.sweep(Duration.ZERO, 10);
+                assertThat(report.released()).isOne();
+                assertThat(report.failed()).isZero();
+                assertThat(report.examined()).isOne();
+            }
             assertOrdinaryPinReleased(attempt);
             try (var sdk = sdkCatalog()) {
                 var physical = generation.physicalTable();
@@ -156,11 +173,37 @@ class PaimonOrdinaryMaterializationE2ETest extends SqlE2ETestBase {
         }
     }
 
+    private static void assertOrdinaryEvidenceAwaitingRelease(RefreshAttempt attempt) throws Exception {
+        try (var connection = stateStoreDataSource().getConnection();
+             var query = connection.prepareStatement("""
+                     SELECT p.state, p.evidence_contract, p.selected_hold, p.acquired_hold,
+                         p.release_observation, a.ordinary_source_hold_drain_receipt
+                     FROM materialization.source_pins p
+                     JOIN materialization.attempts a ON a.attempt_id=p.attempt_id
+                     WHERE p.attempt_id=?
+                     """)) {
+            query.setObject(1, attempt.id().value());
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("ACQUIRED");
+                assertThat(rows.getInt(2)).isOne();
+                assertThat(rows.getBytes(3)).isNotEmpty();
+                assertThat(rows.getBytes(4)).isNotEmpty();
+                assertThat(rows.getBytes(5)).isNull();
+                assertThat(rows.getBytes(6)).isNotEmpty();
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
     private static void assertOrdinaryPinReleased(RefreshAttempt attempt) throws Exception {
         try (var connection = stateStoreDataSource().getConnection();
              var query = connection.prepareStatement("""
-                     SELECT state, snapshot_token, evidence_contract, acquired_hold, release_observation
-                     FROM materialization.source_pins WHERE attempt_id=?
+                     SELECT p.state, p.snapshot_token, p.evidence_contract, p.selected_hold, p.acquired_hold,
+                         p.release_observation, a.ordinary_source_hold_drain_receipt
+                     FROM materialization.source_pins p
+                     JOIN materialization.attempts a ON a.attempt_id=p.attempt_id
+                     WHERE p.attempt_id=?
                      """)) {
             query.setObject(1, attempt.id().value());
             try (var rows = query.executeQuery()) {
@@ -168,13 +211,53 @@ class PaimonOrdinaryMaterializationE2ETest extends SqlE2ETestBase {
                 assertThat(rows.getString(1)).isEqualTo("RELEASED");
                 assertThat(rows.getString(2)).isEqualTo(
                         attempt.sourceVector().snapshots().values().iterator().next().snapshotToken());
-                // This is the existing v0 route, not qualification of V309's new evidence contract.
-                assertThat(rows.getInt(3)).isZero();
-                assertThat(rows.getBytes(4)).isNull();
-                assertThat(rows.getBytes(5)).isNull();
+                assertThat(rows.getInt(3)).isOne();
+                assertThat(rows.getBytes(4)).isNotEmpty();
+                assertThat(rows.getBytes(5)).isNotEmpty();
+                assertThat(rows.getBytes(6)).isNotEmpty();
+                assertThat(rows.getBytes(7)).isNotEmpty();
                 assertThat(rows.next()).isFalse();
             }
         }
+    }
+
+    private static SourceSnapshotPinner releasePinner(Catalog catalog) {
+        var provider = new PaimonMaterializationSourceProvider(CATALOG, catalog);
+        var observer = provider.ordinaryHoldObserver().orElseThrow();
+        return new SourceSnapshotPinner() {
+            @Override
+            public SourceRetentionMode selectRetention(RefreshAttempt attempt) {
+                throw new UnsupportedOperationException("release-only pinner");
+            }
+
+            @Override
+            public PinnedSource pin(String tenant, org.pangrova.connector.api.materialization.SourceRef source,
+                    SourceSnapshotRef expected, String pinOwner) {
+                throw new UnsupportedOperationException("release-only pinner");
+            }
+
+            @Override
+            public ChangeSetPlan changeSet(PinnedSource from, PinnedSource to,
+                    org.pangrova.connector.api.enums.ChangeSetMode mode, PartitionAlignment alignment) {
+                throw new UnsupportedOperationException("release-only pinner");
+            }
+
+            @Override
+            public ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
+                throw new UnsupportedOperationException("release-only pinner");
+            }
+
+            @Override
+            public void unpin(PinnedSource pinned) {
+                provider.unpin(pinned);
+            }
+
+            @Override
+            public OrdinarySourceHoldObserver.ReleaseObservation observeOrdinaryRelease(
+                    OrdinarySourceHoldObserver.Selection selected) {
+                return observer.observeRelease(selected);
+            }
+        };
     }
 
     private static boolean activeAnchor(String execution) throws Exception {

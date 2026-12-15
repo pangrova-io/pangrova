@@ -86,6 +86,23 @@ public final class JdbcExecutionRetirement {
                     r.admitted,r.terminal_event,r.retirement_kind,r.task_count,r.coordinator_token,
                     r.remote_generation,r.remote_converged
             ),
+            ordinary_source_hold_drain AS (
+                UPDATE materialization.attempts a
+                SET ordinary_source_hold_drain_receipt = convert_to(jsonb_build_object(
+                    'version', 1, 'attempt', a.attempt_id::text, 'execution', r.execution_id,
+                    'owner', r.owner_id, 'ownerIncarnation', r.owner_incarnation,
+                    'fencingToken', r.fencing_token, 'retiredAt', retired.retired_at)::text, 'UTF8')
+                FROM removed r
+                JOIN retirement retired ON retired.execution_id = r.execution_id
+                    AND retired.owner_id = r.owner_id AND retired.owner_incarnation = r.owner_incarnation
+                    AND retired.fencing_token = r.fencing_token
+                WHERE a.execution_anchor = r.execution_id AND a.refresh_kind = 'FULL'
+                  AND a.base_generation_id IS NULL AND a.ordinary_source_hold_drain_receipt IS NULL
+                  AND EXISTS (SELECT 1 FROM materialization.source_pins p
+                      WHERE p.attempt_id = a.attempt_id AND p.endpoint_role = 'TARGET'
+                        AND p.evidence_contract = 1 AND p.state = 'ACQUIRED'
+                        AND p.acquired_hold IS NOT NULL)
+            ),
             retained_execution_drain AS (
                 INSERT INTO materialization.retained_execution_drain_receipts
                     (attempt_id,terminal_event_id,retirement_owner,retirement_incarnation,retirement_fencing_token,

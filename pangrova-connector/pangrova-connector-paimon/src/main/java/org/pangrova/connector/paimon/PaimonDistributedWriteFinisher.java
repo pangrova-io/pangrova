@@ -26,8 +26,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
 
@@ -53,8 +53,17 @@ final class PaimonDistributedWriteFinisher {
     /** Deserialized commit fragments with the commit event type they declare. */
     record DeserializedFragments(List<CommitMessage> messages, CommitEventType eventType) {}
 
+    /** The committed rows and the exact snapshot that published them, when one was created. */
+    record Published(CommittedWrite committed, Optional<Snapshot> snapshot) {}
+
     /** Publishes validated SDK messages and reuses the exact snapshot observed during preparation. */
     static CommittedWrite finish(FileStoreTable table, PaimonOutputTableHandle handle,
+            DeserializedFragments parsed, DistributedWriteCommitContext context,
+            Supplier<Optional<Snapshot>> existingPublication, CommitNotifier notifier) {
+        return finishWithSnapshot(table, handle, parsed, context, existingPublication, notifier).committed();
+    }
+
+    static Published finishWithSnapshot(FileStoreTable table, PaimonOutputTableHandle handle,
             DeserializedFragments parsed, DistributedWriteCommitContext context,
             Supplier<Optional<Snapshot>> existingPublication, CommitNotifier notifier) {
         List<CommitMessage> allMessages = parsed.messages();
@@ -63,7 +72,8 @@ final class PaimonDistributedWriteFinisher {
                 && context.cdcSource() == null) {
             LOG.debug("event=paimon_distributed_write_empty schema={} table={}",
                     handle.schemaName(), handle.tableName());
-            return CommittedWrite.of(eventType == CommitEventType.APPEND, 0);
+            return new Published(CommittedWrite.of(eventType == CommitEventType.APPEND, 0),
+                    existingPublication.get());
         }
 
         var existing = existingPublication.get();
@@ -73,7 +83,8 @@ final class PaimonDistributedWriteFinisher {
                 publication, handle, allMessages, eventType, context.commitFingerprint(), notifier);
         // An append publishes the statement's rows; overwrite, delete and merge rewrite rows, so their
         // published file counts are not an affected count.
-        return CommittedWrite.of(eventType == CommitEventType.APPEND, rowsWritten);
+        return new Published(CommittedWrite.of(eventType == CommitEventType.APPEND, rowsWritten),
+                Optional.of(publication));
     }
 
     static DeserializedFragments deserialize(

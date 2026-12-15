@@ -484,3 +484,11 @@ V346 verifies the signed index publication against the write-commit reservations
 used by the producer. Acceptance requires the independently observed seal,
 original index members and exact manifest and transaction versions. Other
 mutations retain the original output checks.
+
+V355 qualifies the V309 ordinary source-hold evidence lifecycle for a single
+qualified ordinary FULL target: selected physical identity before pin, first
+positive SDK acquisition, drain receipt in the original positive retirement
+transaction, and release only after that receipt plus a positive provider
+release observation. Legacy evidence contract 0 rows and unqualified ordinary
+source pins retain their existing behavior; historical V309 rows are not
+rewritten.

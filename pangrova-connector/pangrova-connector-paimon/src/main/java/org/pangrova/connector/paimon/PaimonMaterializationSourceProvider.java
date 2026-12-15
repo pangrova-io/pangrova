@@ -190,6 +190,31 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
         return new Acquisition(actual, Instant.now());
     }
 
+    @Override
+    public ReleaseObservation observeRelease(Selection selected) {
+        var intended = selected.intended();
+        requireSource(intended.source());
+        if (!intended.snapshot().pinnable() || exactToken(intended.snapshot().snapshotToken())
+                || intended.snapshot().isEmptySource()) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
+                    "Ordinary release requires the existing ordinary physical snapshot");
+        }
+        var table = load(intended.source());
+        long id = tokenSnapshotId(intended.snapshot().snapshotToken(), intended.source());
+        String tag = tagName(intended.pinOwner(), id);
+        if (id != selected.snapshotId() || !tag.equals(selected.holderReference())
+                || !table.uuid().equals(selected.tableUuid())
+                || !table.location().toString().equals(selected.tableLocation())) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
+                    "Paimon ordinary release differs from its original selected physical identity");
+        }
+        if (table.tagManager().get(tag).isPresent()) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
+                    "Paimon ordinary hold is still present after release");
+        }
+        return new ReleaseObservation(selected, Instant.now());
+    }
+
     private FileStoreTable ordinarySelectedTable(PinnedSource intended) {
         requireSource(intended.source());
         requireExpected(intended.snapshot());

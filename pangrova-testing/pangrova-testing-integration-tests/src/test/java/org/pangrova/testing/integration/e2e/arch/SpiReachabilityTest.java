@@ -123,9 +123,7 @@ class SpiReachabilityTest {
             "org.pangrova.coordinator.query.lifecycle.CoordinatorQueryLifecycle",
             "org.pangrova.indexing.storage.LocalFileSystemAccessor",
             "org.pangrova.planner.type.StandardTypeRegistry",
-            "org.pangrova.worker.resource.memory.UnifiedMemoryLedger",
-            // Ordinary source hold evidence has only its persistence oracle so far.
-            "org.pangrova.persistence.materialization.postgresql.JdbcOrdinarySourceHoldEvidence");
+            "org.pangrova.worker.resource.memory.UnifiedMemoryLedger");
 
     // A library class may be excluded from the process-only check only if a contract test below constructs it.
     private static Set<String> independentLibraryImplementations;

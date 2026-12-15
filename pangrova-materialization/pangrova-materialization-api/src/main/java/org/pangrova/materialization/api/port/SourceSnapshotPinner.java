@@ -70,6 +70,46 @@ public interface SourceSnapshotPinner {
     PinnedSource pin(String tenant, SourceRef source, SourceSnapshotRef expected, String pinOwner);
 
     /**
+     * Resolves optional original physical observation for one ordinary FULL target.
+     *
+     * @param attempt reserved ordinary full attempt
+     * @return original observer selection, its owner and catalog deployment digest when supported
+     */
+    default java.util.Optional<OrdinaryHold> prepareOrdinaryHold(RefreshAttempt attempt) {
+        return java.util.Optional.empty();
+    }
+
+    /** Positively observes the original selected physical hold through the provider. */
+    default org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver.Acquisition
+            acquireOrdinaryObservation(
+                    org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver.Selection selected) {
+        throw MaterializationException.capabilityUnavailable("Ordinary source observation is not qualified");
+    }
+
+    /** Positively observes that the original selected physical hold is absent after release. */
+    default org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver.ReleaseObservation
+            observeOrdinaryRelease(
+                    org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver.Selection selected) {
+        throw MaterializationException.capabilityUnavailable("Ordinary source release observation is not qualified");
+    }
+
+    /** Original ordinary target observation identity and its exact owner. */
+    record OrdinaryHold(PinnedSource intended,
+            org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver.Selection selected,
+            org.pangrova.materialization.api.domain.MaterializationPlanAdmission.Owner owner,
+            String catalogSha256) {
+        public OrdinaryHold {
+            java.util.Objects.requireNonNull(intended, "intended");
+            java.util.Objects.requireNonNull(selected, "selected");
+            java.util.Objects.requireNonNull(owner, "owner");
+            if (!intended.equals(selected.intended())) {
+                throw new IllegalArgumentException("Ordinary hold requires its original connector selection");
+            }
+            org.pangrova.common.crypto.Sha256Digests.requireSha256(catalogSha256, "catalogSha256");
+        }
+    }
+
+    /**
      * Plans the change set between two pinned snapshots of the same source.
      *
      * @param from base snapshot hold

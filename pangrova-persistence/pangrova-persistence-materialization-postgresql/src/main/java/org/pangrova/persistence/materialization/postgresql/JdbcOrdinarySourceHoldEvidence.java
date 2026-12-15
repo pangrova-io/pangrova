@@ -6,10 +6,19 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import javax.sql.DataSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver.Acquisition;
+import org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver.ReleaseObservation;
+import org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver.Selection;
+import org.pangrova.connector.api.materialization.PinnedSource;
+import org.pangrova.connector.api.materialization.SourceRef;
+import org.pangrova.connector.api.materialization.SourceSnapshotRef;
+import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.persistence.materialization.api.lifecycle.OrdinarySourceHoldEvidenceStore;
 
@@ -18,6 +27,7 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 /** Appends ordinary source observations to the original, not-yet-admitted role. */
 public final class JdbcOrdinarySourceHoldEvidence implements OrdinarySourceHoldEvidenceStore {
     private static final int MAX_EVIDENCE_BYTES = 16384;
+    private static final int MAX_RELEASE_PAGE = 256;
     private static final int SELECTED_HOLD_PARAMETER = 11;
     private static final String MEMBER = """
             WHERE attempt_id=? AND connector_id=? AND catalog_name=? AND schema_name=? AND table_name=?
@@ -89,6 +99,136 @@ public final class JdbcOrdinarySourceHoldEvidence implements OrdinarySourceHoldE
             requireOriginal(connection, target);
             return read(connection, target, selected);
         });
+    }
+
+    @Override
+    public List<PendingRelease> pendingReleases(int limit) {
+        if (limit < 1 || limit > MAX_RELEASE_PAGE) {
+            throw new IllegalArgumentException("Invalid ordinary release candidate page size");
+        }
+        return sql.inTransaction("list ordinary source hold releases", connection -> {
+            List<PendingRelease> pending = new ArrayList<>();
+            try (var statement = connection.prepareStatement("""
+                    SELECT p.attempt_id,p.selected_hold,p.acquired_hold
+                    FROM materialization.source_pins p
+                    JOIN materialization.attempts a ON a.attempt_id=p.attempt_id
+                    WHERE p.endpoint_role='TARGET' AND p.evidence_contract=1 AND p.state='ACQUIRED'
+                        AND p.acquired_hold IS NOT NULL AND a.ordinary_source_hold_drain_receipt IS NOT NULL
+                    ORDER BY p.attempt_id LIMIT ?
+                    """)) {
+                statement.setInt(1, limit);
+                try (var rows = statement.executeQuery()) {
+                    while (rows.next()) {
+                        var attempt = new AttemptId(rows.getObject(1, java.util.UUID.class));
+                        byte[] selected = rows.getBytes(2);
+                        byte[] acquired = rows.getBytes(3);
+                        var selection = selection(attempt, selected);
+                        var observed = MaterializationJson.tree(new String(acquired, StandardCharsets.UTF_8));
+                        if (!Sha256Digests.equalSha256(observed.path("selectionSha256").asText(),
+                                Sha256Digests.sha256Hex(selected))
+                                || !selection.holderReference().equals(observed.path("holderReference").asText())
+                                || !selection.sourceIdentity().equals(observed.path("sourceIdentity").asText())) {
+                            throw conflict();
+                        }
+                        pending.add(new PendingRelease(attempt, selection, selected, acquired,
+                                Instant.parse(observed.path("observedAt").asText())));
+                    }
+                }
+            }
+            return List.copyOf(pending);
+        });
+    }
+
+    @Override
+    public void confirmRelease(PendingRelease pending, ReleaseObservation observed) {
+        Objects.requireNonNull(pending, "pending");
+        Objects.requireNonNull(observed, "observed");
+        if (!pending.selection().equals(observed.observed())
+                || observed.observedAt().isBefore(pending.acquiredAt())) {
+            throw conflict();
+        }
+        byte[] selected = pending.selectedHold();
+        byte[] acquired = pending.acquiredHold();
+        byte[] release = releaseBytes(selected, observed);
+        var source = pending.selection().intended().source();
+        sql.inTransaction("confirm ordinary source hold release", connection -> {
+            try (var statement = connection.prepareStatement(
+                    "SELECT state,selected_hold,acquired_hold,release_observation FROM materialization.source_pins "
+                            + MEMBER + " FOR UPDATE")) {
+                bindMember(statement, pending.attempt(), source, 1);
+                try (var rows = statement.executeQuery()) {
+                    if (!rows.next() || !MessageDigest.isEqual(selected, rows.getBytes(2))
+                            || !MessageDigest.isEqual(acquired, rows.getBytes(3))) {
+                        throw conflict();
+                    }
+                    if ("RELEASED".equals(rows.getString(1))) {
+                        if (rows.getBytes(4) == null) {
+                            throw conflict();
+                        }
+                        return null;
+                    }
+                    if (!"ACQUIRED".equals(rows.getString(1))) {
+                        throw conflict();
+                    }
+                }
+            }
+            try (var statement = connection.prepareStatement(
+                    "SELECT 1 FROM materialization.attempts a WHERE a.attempt_id=?"
+                            + " AND a.ordinary_source_hold_drain_receipt IS NOT NULL FOR SHARE")) {
+                statement.setObject(1, pending.attempt().value());
+                try (var rows = statement.executeQuery()) {
+                    if (!rows.next()) {
+                        throw conflict();
+                    }
+                }
+            }
+            try (var statement = connection.prepareStatement("""
+                    UPDATE materialization.source_pins SET state='RELEASED',release_observation=?
+                    WHERE attempt_id=? AND connector_id=? AND catalog_name=? AND schema_name=? AND table_name=?
+                        AND endpoint_role='TARGET' AND evidence_contract=1 AND state='ACQUIRED'
+                        AND selected_hold=? AND acquired_hold=?
+                    """)) {
+                statement.setBytes(1, release);
+                bindMember(statement, pending.attempt(), source, 2);
+                statement.setBytes(7, selected);
+                statement.setBytes(8, acquired);
+                if (statement.executeUpdate() != 1) {
+                    throw conflict();
+                }
+            }
+            return null;
+        });
+    }
+
+    private static Selection selection(AttemptId attempt, byte[] selected) {
+        var node = MaterializationJson.tree(new String(selected, StandardCharsets.UTF_8));
+        if (!"1".equals(node.path("version").asText()) || !"TARGET".equals(node.path("role").asText())
+                || !attempt.value().toString().equals(node.path("attempt").asText())
+                || !attempt.value().toString().equals(node.path("pinOwner").asText())) {
+            throw conflict();
+        }
+        var source = new SourceRef(node.path("connector").asText(), node.path("catalog").asText(),
+                node.path("schema").asText(), node.path("table").asText());
+        var snapshot = new SourceSnapshotRef(source.connectorId(), node.path("snapshot").asText(),
+                node.path("schemaFingerprint").asText(), node.path("policyFingerprint").asText(),
+                Instant.parse(node.path("snapshotObservedAt").asText()), true);
+        var intended = new PinnedSource(node.path("tenant").asText(), source, snapshot,
+                node.path("pinOwner").asText());
+        return new Selection(intended, node.path("snapshotId").asLong(),
+                node.path("sourceIdentity").asText(), node.path("tableUuid").asText(),
+                node.path("tableLocation").asText(), node.path("holderReference").asText());
+    }
+
+    private static byte[] releaseBytes(byte[] selected, ReleaseObservation observed) {
+        var node = MaterializationJson.mapper().createObjectNode();
+        node.put("version", 1);
+        node.put("selectionSha256", Sha256Digests.sha256Hex(selected));
+        node.put("holderReference", observed.observed().holderReference());
+        node.put("sourceIdentity", observed.observed().sourceIdentity());
+        node.put("tableUuid", observed.observed().tableUuid());
+        node.put("tableLocation", observed.observed().tableLocation());
+        node.put("observedAt", observed.observedAt().toString());
+        return bounded(node.toString());
     }
 
     private static void requireOriginal(Connection connection, Target target) throws SQLException {
@@ -169,8 +309,12 @@ public final class JdbcOrdinarySourceHoldEvidence implements OrdinarySourceHoldE
     }
 
     private static void bindMember(PreparedStatement statement, Target target, int offset) throws SQLException {
-        var source = target.selected().intended().source();
-        statement.setObject(offset++, target.attempt().id().value());
+        bindMember(statement, target.attempt().id(), target.selected().intended().source(), offset);
+    }
+
+    private static void bindMember(PreparedStatement statement, AttemptId attempt, SourceRef source, int offset)
+            throws SQLException {
+        statement.setObject(offset++, attempt.value());
         statement.setString(offset++, source.connectorId());
         statement.setString(offset++, source.catalog());
         statement.setString(offset++, source.schema());

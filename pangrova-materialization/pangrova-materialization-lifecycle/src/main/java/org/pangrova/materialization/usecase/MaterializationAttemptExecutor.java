@@ -38,6 +38,8 @@ import org.pangrova.materialization.api.refresh.RefreshContext;
 import org.pangrova.materialization.api.refresh.StrategyCompatibility;
 import org.pangrova.materialization.api.port.ExecutionRequest;
 import org.pangrova.materialization.api.port.ExecutionResult;
+import org.pangrova.materialization.api.port.SourceSnapshotPinner;
+import org.pangrova.persistence.materialization.api.lifecycle.OrdinarySourceHoldEvidenceStore;
 import org.pangrova.materialization.api.enums.SourceRetentionMode;
 import org.pangrova.materialization.api.enums.MaterializationEventType;
 import org.pangrova.materialization.api.port.PlannedDefinition;
@@ -107,7 +109,22 @@ final class MaterializationAttemptExecutor {
         MaterializationWriteCapability capability =
                 ports.authorizer().issueWriteCapability(attempt, generationId);
         SourceRetentionMode retention = selectRetention(attempt);
-        List<SourcePin> pins = retention != SourceRetentionMode.ATTEMPT_SOURCE_PINS ? List.of()
+        Optional<SourceSnapshotPinner.OrdinaryHold> ordinaryHold = Optional.empty();
+        Optional<OrdinarySourceHoldEvidenceStore.Target> ordinaryTarget = Optional.empty();
+        if (retention == SourceRetentionMode.ATTEMPT_SOURCE_PINS
+                && ports.repository().ordinarySourceHoldEvidence().isPresent()
+                && kind == RefreshKind.FULL && baseGeneration.isEmpty()) {
+            ordinaryHold = ports.sourcePinning().prepareOrdinaryHold(attempt);
+            if (ordinaryHold.isPresent()) {
+                var hold = ordinaryHold.orElseThrow();
+                var expiresAt = now.plus(sourcePinTtl).isBefore(fence.leaseExpiresAt())
+                        ? now.plus(sourcePinTtl) : fence.leaseExpiresAt();
+                ordinaryTarget = Optional.of(new OrdinarySourceHoldEvidenceStore.Target(attempt,
+                        hold.owner(), hold.catalogSha256(), hold.selected(), expiresAt));
+            }
+        }
+        List<SourcePin> pins = retention != SourceRetentionMode.ATTEMPT_SOURCE_PINS
+                || ordinaryHold.isPresent() ? List.of()
                 : sourceVector.snapshots().entrySet().stream()
                     .map(entry -> SourcePin.acquired(attemptId, entry.getKey(), entry.getValue(),
                             now.plus(sourcePinTtl)))
@@ -140,7 +157,7 @@ final class MaterializationAttemptExecutor {
                 retained = Optional.of(acquired.reservation());
                 held.addAll(originalHeld);
             } else {
-                acquireOrdinary(attempt, resolution, held, baseReader, now);
+                acquireOrdinary(attempt, resolution, held, baseReader, now, ordinaryHold, ordinaryTarget);
             }
             var plan = resolvePlan(definition, resolution, sourceVector, candidate, held,
                     planned.partitionAlignment(), retained);
@@ -151,7 +168,7 @@ final class MaterializationAttemptExecutor {
                     Optional.of(plan), held, retained);
         } catch (RuntimeException failure) {
             failBeforeExecution(attempt, generation, failure);
-            releaseOrdinaryPins(retention, held, attemptId, baseReader, failure);
+            releaseOrdinaryPins(retention, held, attemptId, baseReader, failure, ordinaryHold.isPresent());
             throw failure;
         }
 
@@ -189,7 +206,8 @@ final class MaterializationAttemptExecutor {
             publicationFailure = failure;
             throw failure;
         } finally {
-            releaseOrdinaryPins(retention, held, attemptId, baseReader, publicationFailure);
+            releaseOrdinaryPins(retention, held, attemptId, baseReader, publicationFailure,
+                    ordinaryHold.isPresent());
         }
     }
 
@@ -218,9 +236,21 @@ final class MaterializationAttemptExecutor {
     }
 
     private void acquireOrdinary(RefreshAttempt attempt, RefreshResolution resolution,
-            List<PinnedSource> held, ReaderId baseReader, Instant now) {
+            List<PinnedSource> held, ReaderId baseReader, Instant now,
+            Optional<SourceSnapshotPinner.OrdinaryHold> ordinaryHold,
+            Optional<OrdinarySourceHoldEvidenceStore.Target> ordinaryTarget) {
         String tenant = attempt.object().tenant().value();
         String owner = attempt.id().value().toString();
+        if (ordinaryHold.isPresent()) {
+            var hold = ordinaryHold.orElseThrow();
+            var evidence = ports.repository().ordinarySourceHoldEvidence().orElseThrow();
+            var target = ordinaryTarget.orElseThrow();
+            evidence.reserve(target);
+            held.add(pinExact(tenant, hold.intended().source(), hold.intended().snapshot(), owner));
+            evidence.recordAcquired(target,
+                    ports.sourcePinning().acquireOrdinaryObservation(hold.selected()));
+            return;
+        }
         for (var entry : attempt.sourceVector().snapshots().entrySet()) {
             held.add(pinExact(tenant, entry.getKey(), entry.getValue(), owner));
         }
@@ -239,12 +269,12 @@ final class MaterializationAttemptExecutor {
     }
 
     private void releaseOrdinaryPins(SourceRetentionMode retention, List<PinnedSource> held, AttemptId attempt,
-            ReaderId baseReader, RuntimeException failure) {
-        if (retention == SourceRetentionMode.ATTEMPT_SOURCE_PINS) {
+            ReaderId baseReader, RuntimeException failure, boolean evidenceBacked) {
+        if (retention == SourceRetentionMode.ATTEMPT_SOURCE_PINS && !evidenceBacked) {
             releasePins(held, attempt, baseReader, failure);
         }
-        // Original V203 roles are deliberately not unpinned by the kernel; only
-        // the independent positive execution retirement and exact release can do that.
+        // Original V203 roles and evidence-backed ordinary target holds are not unpinned
+        // by the kernel; only positive execution drain and exact release can do that.
     }
 
     private static String rowsMessage(ExecutionResult result) {

@@ -143,6 +143,13 @@ final class PaimonWriteLifecycle {
 
     CommittedWrite finish(ConnectorSession session, PaimonOutputTableHandle handle, List<byte[]> fragments,
             DistributedWriteCommitContext context) {
+        return finishWithPublication(session, handle, fragments, context).committed();
+    }
+
+    record Finished(CommittedWrite committed, Optional<Snapshot> publication) {}
+
+    Finished finishWithPublication(ConnectorSession session, PaimonOutputTableHandle handle,
+            List<byte[]> fragments, DistributedWriteCommitContext context) {
         byte[] bindingBytes = context.writeOutputBinding();
         WriteOutputBinding binding = parseWriteBinding(bindingBytes);
         PaimonOutputTableHandle journaled = boundHandle(binding);
@@ -192,9 +199,11 @@ final class PaimonWriteLifecycle {
                 existingPublication = () -> snapshot;
             }
         }
-        return PaimonDistributedWriteFinisher.finish(exactTable, journaled, prepared, context, existingPublication,
+        var published = PaimonDistributedWriteFinisher.finishWithSnapshot(exactTable, journaled, prepared, context,
+                existingPublication,
                 (schema, target, added, removed, snapshot, event, fingerprint) -> notifier.notify(
                         tenant, schema, target, added, removed, snapshot, event, fingerprint));
+        return new Finished(published.committed(), published.snapshot());
     }
 
     /**
