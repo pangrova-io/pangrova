@@ -442,8 +442,9 @@ jobs:
           cmp "${archives[0]}" "$sdk/artifact/libalibabacloud-oss-cpp-sdk.a"
           (cd "$sdk/artifact" && sha256sum -c SHA256SUMS)
           cp "$sdk/artifact/SHA256SUMS" "$stage/official-sdk.sha256"
+          # libstdc++ may tag the std::string return type in the demangled name.
           nm --defined-only -C "$stage/libpangrova_native.so" \
-            | grep -F 'pangrova::resource::OssProviderSession::putVersioned(' >/dev/null
+            | grep -E 'pangrova::resource::OssProviderSession::putVersioned(\[abi:cxx11\])?\(' >/dev/null
           (cd "$stage" && sha256sum libpangrova_native.so CMakeCache.txt source.commit official-sdk.sha256 > SHA256SUMS)
 
       - name: Upload independently linked Native OSS qualification
