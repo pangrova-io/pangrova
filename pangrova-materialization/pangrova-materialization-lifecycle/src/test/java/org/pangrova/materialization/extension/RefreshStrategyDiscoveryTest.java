@@ -19,13 +19,14 @@ class RefreshStrategyDiscoveryTest {
     void loadsPackagedStrategiesAndSharesOneInstancePerRegistry() {
         var registry = MaterializationExtensionRegistry.discover(getClass().getClassLoader());
         for (RefreshKind kind : List.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY,
-                RefreshKind.INCREMENTAL_PARTITION_REPLACE, RefreshKind.INCREMENTAL_AFFECTED_KEY)) {
+                RefreshKind.INCREMENTAL_PARTITION_REPLACE, RefreshKind.INCREMENTAL_AFFECTED_KEY,
+                RefreshKind.INCREMENTAL_CDC)) {
             RefreshStrategy strategy = registry.strategy(kind.strategyId());
             assertThat(strategy.kind()).isEqualTo(kind);
             assertThat(registry.strategy(kind.strategyId())).isSameAs(strategy);
         }
         assertThat(registry.hasStrategy(StrategyId.AFFECTED_KEY)).isTrue();
-        assertThat(registry.hasStrategy(StrategyId.CDC)).isFalse();
+        assertThat(registry.hasStrategy(StrategyId.CDC)).isTrue();
     }
 
     @Test

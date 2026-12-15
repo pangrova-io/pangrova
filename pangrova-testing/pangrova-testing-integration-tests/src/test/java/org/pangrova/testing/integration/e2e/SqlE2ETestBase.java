@@ -244,6 +244,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
     private static ExecutorService terminalCleanupWorker;
     private static ExecutorService readerPinRenewalWorker;
     private static org.pangrova.materialization.usecase.ReaderPinLeases readerPinLeases;
+    private static volatile org.pangrova.persistence.query.api.state.QueryStateJournal sharedQueryStateJournal;
     private static ScheduledExecutorService controlEpochObserver;
     private static volatile ExecutorService asyncQueryExecutor;
     private static ScheduledExecutorService asyncQueryDeadlines;
@@ -981,8 +982,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                 org.pangrova.coordinator.query.QueryManagerCollaborators.admission(null, null),
                 audit,
                 org.pangrova.coordinator.query.QueryManagerCollaborators.journal(
-                        new org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal(),
-                        audit),
+                        durableQueryStateJournal(), audit),
                 null,
                 org.pangrova.query.api.submission.AsyncSubmitConfig.defaultEnabled(),
                 sharedAsyncQueryExecutor(), sharedAsyncQueryDeadlines(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
@@ -2352,18 +2352,44 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
         }
     }
 
+    private static org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction
+            e2eNativeDmlDispatch(java.util.function.Supplier<QueryDispatcher> dispatcher) {
+        return org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction.withMaterialization(
+                (sm, session, stmt) -> {
+                    QueryDispatcher qd = dispatcher.get();
+                    if (qd == null) {
+                        throw new IllegalStateException("QueryDispatcher not initialized");
+                    }
+                    return qd.startDmlStatement(sm, stmt, session);
+                },
+                (sm, session, stmt, admission) -> {
+                    QueryDispatcher qd = dispatcher.get();
+                    if (qd == null) {
+                        throw new IllegalStateException("QueryDispatcher not initialized");
+                    }
+                    return qd.startMaterializationInsert(sm, stmt, session, admission);
+                });
+    }
+
+    private static synchronized org.pangrova.persistence.query.api.state.QueryStateJournal
+            durableQueryStateJournal() {
+        if (sharedQueryStateJournal == null) {
+            var defaults = org.pangrova.persistence.query.api.state.StateJournalConfig.NONE;
+            sharedQueryStateJournal = new org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal(
+                    java.util.Objects.requireNonNull(stateStoreDataSource, "E2E state store is not initialized"),
+                    new org.pangrova.persistence.query.api.state.StateJournalConfig("JDBC", null,
+                            defaults.flushIntervalMs(), defaults.batchSize(), defaults.retentionHours(),
+                            defaults.maxResidentEvents()));
+        }
+        return sharedQueryStateJournal;
+    }
+
     private static QueryDispatcher buildQueryDispatcher() {
         // Match production DML routing: compile the parsed statement once and
         // preserve its write mode, partition binding, and execution ownership.
         var queryDispatcherRef = new java.util.concurrent.atomic.AtomicReference<QueryDispatcher>();
         org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction dmlDispatch =
-                (sm, session, stmt) -> {
-                    QueryDispatcher qd = queryDispatcherRef.get();
-                    if (qd == null) {
-                        throw new IllegalStateException("QueryDispatcher not initialized");
-                    }
-                    return qd.startDmlStatement(sm, stmt, session);
-                };
+                e2eNativeDmlDispatch(queryDispatcherRef::get);
         // Build CoordinatorResultService BEFORE StatementDispatcher so DDL/metadata
         // results (SHOW INDEXES, DESCRIBE, etc.) are buffered and returned to clients.
         CoordinatorResultService resultSvc = buildCoordinatorResultService(taskTracker);
@@ -2821,7 +2847,10 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
 
         var context = new org.pangrova.coordinator.query.execution.dispatch.StatementDispatcherContext(
                 resultSvc, List.copyOf(factories), List.of(), currentAccessControl);
-        return new org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher(context);
+        java.util.function.Predicate<org.pangrova.execution.api.ownership.ExecutionAnchor> reservation =
+                stateStoreDataSource == null ? null
+                        : anchor -> durableQueryStateJournal().reserveCoordinatorStatement(anchor);
+        return new org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher(context, reservation);
     }
 
     /**
@@ -2843,7 +2872,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                 metadataBootstrap.catalogRegistry(), e2eCoordinationService,
                 new org.pangrova.coordinator.query.execution.dispatch.task.CtasTask(
                         java.util.Objects.requireNonNull(sharedDdlExecutor),
-                        (sm, session, stmt) -> sharedQueryDispatcher.startDmlStatement(sm, stmt, session),
+                        e2eNativeDmlDispatch(() -> sharedQueryDispatcher),
                         (sql, session) -> sharedQueryDispatcher.compileCtasSource(sql, session)),
                 SqlE2ETestBase::buildSqlCompiler,
                 stateStoreDataSource, currentAccessControl);
@@ -3030,6 +3059,15 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
 
     private static void shutdownMetadata() {
         stopArtifactControlLoops();
+        var journal = sharedQueryStateJournal;
+        sharedQueryStateJournal = null;
+        if (journal != null) {
+            try {
+                journal.close();
+            } catch (Exception e) {
+                LOG.warn("event=query_journal_close_error error={}", e.getMessage());
+            }
+        }
         try (var ownedPool = metadataDataSourcePool) {
             if (metadataBootstrap != null) metadataBootstrap.shutdown();
         } finally {

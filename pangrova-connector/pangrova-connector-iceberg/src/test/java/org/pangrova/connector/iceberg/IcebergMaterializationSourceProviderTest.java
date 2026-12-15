@@ -298,11 +298,11 @@ class IcebergMaterializationSourceProviderTest {
             assertThat(capabilities.changeSet()).isTrue();
             assertThat(capabilities.partitionReplace()).isFalse();
             assertThat(capabilities.affectedKey()).isTrue();
-            assertThat(capabilities.cdc()).isFalse();
+            assertThat(capabilities.cdc()).isTrue();
             assertThat(capabilities.supports(ChangeSetMode.APPEND_ONLY)).isTrue();
             assertThat(capabilities.supports(ChangeSetMode.PARTITION_REPLACE)).isFalse();
             assertThat(capabilities.supports(ChangeSetMode.AFFECTED_KEY)).isTrue();
-            assertThat(capabilities.supports(ChangeSetMode.CDC)).isFalse();
+            assertThat(capabilities.supports(ChangeSetMode.CDC)).isTrue();
         }
     }
 

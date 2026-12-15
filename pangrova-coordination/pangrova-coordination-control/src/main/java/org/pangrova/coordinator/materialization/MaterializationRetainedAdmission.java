@@ -102,8 +102,8 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
     static Optional<MaterializationRetainedAdmission> selectForCtas(ExecutionRequest request, String queryId,
             QuerySession requester, CatalogRegistry catalogs, RuntimeAuthority runtime) {
         var kind = request.attempt().refreshKind();
-        if (kind == RefreshKind.INCREMENTAL_AFFECTED_KEY) {
-            return Optional.of(selectAffectedKey(request, queryId, requester, catalogs, runtime));
+        if (kind == RefreshKind.INCREMENTAL_AFFECTED_KEY || kind == RefreshKind.INCREMENTAL_CDC) {
+            return Optional.of(selectKeyed(request, queryId, requester, catalogs, runtime));
         }
         var requested = request.retainedRead();
         if (requested.isEmpty() || (kind != RefreshKind.INCREMENTAL_PARTITION_REPLACE
@@ -141,7 +141,7 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         }
     }
 
-    private static MaterializationRetainedAdmission selectAffectedKey(ExecutionRequest request, String queryId,
+    private static MaterializationRetainedAdmission selectKeyed(ExecutionRequest request, String queryId,
             QuerySession requester, CatalogRegistry catalogs, RuntimeAuthority runtime) {
         var attempt = request.attempt();
         requireDefiner(request, requester);
@@ -154,15 +154,18 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
                 || requester.sqlSessionAdmission().isPresent()
                 || attempt.sourceVector().snapshots().size() != 1 || attempt.baseGeneration().isEmpty()
                 || request.plan().isEmpty() || request.plan().orElseThrow().changeSets().size() != 1) {
-            throw MaterializationException.fenceRejected("Affected-key requester differs from its original query");
+            throw MaterializationException.fenceRejected("Keyed requester differs from its original query");
         }
         var plan = request.plan().orElseThrow();
         var entry = attempt.sourceVector().snapshots().entrySet().iterator().next();
         var change = plan.changeSets().get(entry.getKey());
-        if (change == null || change.mode() != org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY
+        var expectedMode = attempt.refreshKind() == RefreshKind.INCREMENTAL_CDC
+                ? org.pangrova.connector.api.enums.ChangeSetMode.CDC
+                : org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY;
+        if (change == null || change.mode() != expectedMode
                 || !change.toSnapshot().equals(entry.getValue())) {
             throw MaterializationException.evidenceMismatch(
-                    "Affected-key change set differs from its original target");
+                    "Keyed change set differs from its original target");
         }
         var generation = runtime.generation().apply(attempt.baseGeneration().orElseThrow())
                 .filter(value -> value.state() == org.pangrova.materialization.api.enums.GenerationState.PUBLISHED)
@@ -170,7 +173,7 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
                 .filter(value -> value.incarnation().equals(attempt.incarnation()))
                 .filter(value -> value.definitionRevision() == attempt.definitionRevision())
                 .orElseThrow(() -> MaterializationException.evidenceMismatch(
-                        "Affected-key published base generation is absent"));
+                        "Keyed published base generation is absent"));
         var table = generation.physicalTable();
         var held = request.heldSources();
         var target = held.stream().filter(pin -> pin.source().equals(entry.getKey())
@@ -184,12 +187,12 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
                 && pin.source().table().equals(table.table())).toList();
         if (target.size() != 1 || before.size() != 1 || physical.size() != 1) {
             throw MaterializationException.evidenceMismatch(
-                    "Affected-key requires its exact target, before and physical base holds");
+                    "Keyed requires its exact target, before and physical base holds");
         }
         var query = requester.queryAuthority().filter(value -> value.queryId().equals(queryId)).orElseThrow(() ->
                 MaterializationException.fenceRejected("Original query owner is absent"));
         try (var permit = query.enterOperation()) {
-            return qualifyAffectedKey(request, requester.withInternalMaterializationExecution(), catalogs, runtime,
+            return qualifyKeyed(request, requester.withInternalMaterializationExecution(), catalogs, runtime,
                     new MaterializationAdmissionEvidence.BaseRead(
                             generation, physical.get(0), before.get(0)));
         }
@@ -250,10 +253,10 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         return Optional.of(original.reservation());
     }
 
-    /** Unregistered private affected-key cohort; production CTAS enters through selectAffectedKey. */
-    static MaterializationRetainedAdmission qualifyAffectedKey(ExecutionRequest request, QuerySession requester,
+    /** Private keyed cohort; production CTAS enters through selectKeyed. */
+    static MaterializationRetainedAdmission qualifyKeyed(ExecutionRequest request, QuerySession requester,
             CatalogRegistry catalogs, RuntimeAuthority runtime, MaterializationAdmissionEvidence.BaseRead base) {
-        requireAffectedRequest(request, requester, runtime);
+        requireKeyedRequest(request, requester, runtime);
         requireDefiner(request, requester);
         var selected = request.attempt().sourceVector().snapshots().entrySet().iterator().next();
         var provider = catalogs.getCatalog(selected.getKey().catalog())
@@ -262,16 +265,16 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         if (!provider.recognizesExactReadToken(selected.getValue())
                 || !provider.recognizesExactReadToken(base.before().snapshot())
                 || !provider.recognizesExactReadToken(base.physical().snapshot())) {
-            throw MaterializationException.capabilityUnavailable("Affected-key requires original exact SDK tokens");
+            throw MaterializationException.capabilityUnavailable("Keyed refresh requires original exact SDK tokens");
         }
         var target = request.heldSources().stream().filter(held -> held.source().equals(selected.getKey())
                 && held.snapshot().equals(selected.getValue())).findFirst().orElseThrow(() ->
-                MaterializationException.capabilityUnavailable("Affected-key target hold is absent"));
+                MaterializationException.capabilityUnavailable("Keyed target hold is absent"));
         var remaining = new ArrayList<>(request.heldSources());
         if (!remaining.remove(target) || !remaining.remove(base.before()) || !remaining.remove(base.physical())
                 || !remaining.isEmpty()) {
             throw MaterializationException.capabilityUnavailable(
-                    "Affected-key requires the actual target, before and physical base holds");
+                    "Keyed requires the actual target, before and physical base holds");
         }
         return new MaterializationRetainedAdmission(catalogs, runtime, request, requester, target,
                 provider, Optional.of(base), Optional.empty());
@@ -320,14 +323,16 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
                 Optional.of(reservation));
     }
 
-    private static void requireAffectedRequest(ExecutionRequest request, QuerySession requester,
+    private static void requireKeyedRequest(ExecutionRequest request, QuerySession requester,
             RuntimeAuthority runtime) {
-        if (runtime == null || request.attempt().refreshKind() != RefreshKind.INCREMENTAL_AFFECTED_KEY
+        var kind = request.attempt().refreshKind();
+        if (runtime == null
+                || (kind != RefreshKind.INCREMENTAL_AFFECTED_KEY && kind != RefreshKind.INCREMENTAL_CDC)
                 || request.attempt().sourceVector().snapshots().size() != 1
                 || !requester.internalMaterializationExecution() || requester.queryAuthority().isEmpty()
                 || requester.snapshotReadFence().isPresent()) {
             throw MaterializationException.capabilityUnavailable(
-                    "Exact affected-key admission requires one retained source and its internal query operation");
+                    "Exact keyed admission requires one retained source and its internal query operation");
         }
     }
 

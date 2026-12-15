@@ -229,7 +229,8 @@ final class MaterializationAttemptExecutor {
             for (var entry : base.sourceVector().snapshots().entrySet()) {
                 held.add(pinExact(tenant, entry.getKey(), entry.getValue(), owner));
             }
-            if (attempt.refreshKind() == RefreshKind.INCREMENTAL_AFFECTED_KEY) {
+            if (attempt.refreshKind() == RefreshKind.INCREMENTAL_AFFECTED_KEY
+                    || attempt.refreshKind() == RefreshKind.INCREMENTAL_CDC) {
                 held.add(ports.sourcePinning().pinPublishedBase(attempt, base));
             }
             ports.repository().pinReader(new ReaderPin(base.id(), baseReader,

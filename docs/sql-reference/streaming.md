@@ -423,8 +423,8 @@ zero lag would mean "always running", which the scheduler does not offer.
 | Mode | Kernel mode | Behavior |
 | --- | --- | --- |
 | omitted, `SNAPSHOT`, or `FULL` | `FULL` | Every refresh recomputes the full definition. Creation bootstraps a full generation. |
-| `AUTO` or `INCREMENTAL` | `INCREMENTAL` | Every refresh must apply a proven change set. The definition must be eligible and the source connector must prove a supported mode (append-only or partition replacement). Creation bootstraps the base full generation. |
-| `CDC` | — | Not implemented; the statement is rejected. |
+| `AUTO` or `INCREMENTAL` | `INCREMENTAL` | Every refresh must apply a proven change set. The definition must be eligible and the source connector must prove a supported mode (append-only, partition replacement, or exact Iceberg aggregate affected-key / snapshot CDC). Creation bootstraps the base full generation. |
+| `CDC` | `INCREMENTAL` | Pins the snapshot CDC strategy. Supported for the same qualifying single-source Iceberg grouping aggregate as `AFFECTED_KEY`; it is a snapshot change proof of final state, not an event stream. |
 
 An incremental object never falls back to a full recomputation. If the
 definition or connector cannot prove an incremental change set, creation and
@@ -440,11 +440,11 @@ definition is rejected at creation when it requests `AUTO` or `INCREMENTAL`.
 
 | Value | Behavior |
 | --- | --- |
-| omitted or `AUTO` | The kernel selects the first registered strategy the planned definition supports, preferring partition replacement for partition-aligned sources. |
+| omitted or `AUTO` | The kernel selects the first registered strategy the planned definition supports, preferring partition replacement for partition-aligned sources, then append-only, affected-key and snapshot CDC. |
 | `APPEND_ONLY` | Pins append-only merge. The definition must be a single-source projection/filter whose connector can prove an append-only change set. |
 | `PARTITION_REPLACE` | Pins partition replacement. The source connector must expose identity partitions and the definition must project every partition column directly. A single-table grouping aggregate is accepted when every partition column is a grouping key. |
-| `AFFECTED_KEY` | Parsed and mapped to the kernel strategy, but rejected until the deployment registers it. |
-| `CDC` | Rejected. |
+| `AFFECTED_KEY` | Pins affected-key recomputation. Requires a single-source directly grouped aggregate over an Iceberg table on an official JDBC catalog with local HadoopFileIO, required identifier fields declared by `PRIMARY KEY`, and bounded primitive source columns. The connector proves the exact changed key membership. |
+| `CDC` | Pins snapshot CDC recomputation over the same qualified Iceberg grouping aggregate, comparing the exact retained snapshot interval and recomputing changed groups. `REFRESH_MODE = CDC` selects this strategy. |
 
 `PARTITION_REPLACE` replaces only the partitions whose data or delete files
 changed in the interval, including deletes and file rewrites that an append-only
@@ -503,25 +503,33 @@ WHERE status = 'completed';
 ```
 
 `AUTO` proves append-only change sets for a single-source projection/filter
-definition, and partition replacement for a partition-aligned projection or
-grouping aggregate. Joins, unions, windows, and connectors without a matching
-proof are rejected rather than silently recomputed.
+definition, partition replacement for a partition-aligned projection or
+grouping aggregate, and affected-key or snapshot-CDC membership for a
+single-source grouping aggregate over a qualified Iceberg table. Joins, unions,
+windows, and connectors or source declarations without a matching proof are
+rejected rather than silently recomputed.
 
-**With CDC refresh mode (not implemented):**
+**With snapshot CDC refresh mode:**
 
 ```sql
-CREATE DYNAMIC TABLE prod.analytics.user_order_snapshot
+CREATE DYNAMIC TABLE prod.analytics.order_totals
 TARGET_LAG = 'PT5M'
 REFRESH_MODE = CDC
 AS
-SELECT u.user_id, u.name, COUNT(o.order_id) AS lifetime_orders
-FROM prod.analytics.users u
-LEFT JOIN prod.analytics.orders o ON u.user_id = o.user_id
-GROUP BY u.user_id, u.name;
+SELECT customer_id, SUM(amount) AS total_amount
+FROM prod.analytics.orders
+GROUP BY customer_id;
 ```
 
-This statement is rejected with an unsupported-operation error until CDC
-materialization is implemented.
+`REFRESH_MODE = CDC` maps to `INCREMENTAL_CDC` and requires
+`INCREMENTAL_STRATEGY = CDC` when a strategy is also written. The source table
+must declare required identifier fields (for example
+`PRIMARY KEY (order_id) NOT ENFORCED`), use supported primitive scalar
+columns, and live on an official JDBC Iceberg catalog with local HadoopFileIO.
+Each refresh compares the exact retained base and target snapshots, copies
+unchanged groups from the base generation, and recomputes changed groups from
+the target snapshot. The published table contains final-state aggregates, not
+an ordered CDC event log.
 
 ### ALTER DYNAMIC TABLE
 

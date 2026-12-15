@@ -106,12 +106,12 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
         PlannedQuery planned = compiler.forSession(connectorSession)
                 .compileDefinitionQuery(request.definitionSql());
         OutputSchema schema = outputSchema(planned);
+        PartitionAlignment alignment = partitionAlignment(planned);
         Map<SourceRef, SourceSnapshotRef> snapshots = new LinkedHashMap<>();
-        pinSources(planned, request, snapshots);
+        pinSources(planned, request, snapshots, alignment);
         String planDigest = planned.effectivePlanDigest();
         PolicySnapshot policies = new PolicySnapshot(
                 policyFingerprints(snapshots.keySet(), request, planned));
-        PartitionAlignment alignment = partitionAlignment(planned);
         return new PlannedDefinition(
                 new DefinitionFingerprint(canonicalDefinitionSql(request.definitionSql()), planDigest),
                 schema,
@@ -259,13 +259,23 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
             }
             if (request.refreshMode() == RefreshMode.INCREMENTAL) {
                 var qualified = supportedRefreshKinds(planned, snapshots.keySet(), alignment);
-                if (qualified.contains(RefreshKind.INCREMENTAL_AFFECTED_KEY)) {
-                    return Set.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_AFFECTED_KEY);
+                var keyed = new LinkedHashSet<RefreshKind>();
+                for (var kind : List.of(RefreshKind.INCREMENTAL_AFFECTED_KEY, RefreshKind.INCREMENTAL_CDC)) {
+                    if (qualified.contains(kind)) {
+                        keyed.add(kind);
+                    }
+                }
+                if (!keyed.isEmpty()) {
+                    keyed.add(RefreshKind.FULL);
+                    return Set.copyOf(keyed);
                 }
             }
             return Set.of(RefreshKind.FULL);
         }
-        return supportedRefreshKinds(planned, snapshots.keySet(), alignment);
+        var kinds = new LinkedHashSet<>(supportedRefreshKinds(planned, snapshots.keySet(), alignment));
+        kinds.remove(RefreshKind.INCREMENTAL_AFFECTED_KEY);
+        kinds.remove(RefreshKind.INCREMENTAL_CDC);
+        return Set.copyOf(kinds);
     }
 
     private Set<RefreshKind> supportedRefreshKinds(PlannedQuery planned, Set<SourceRef> sources,
@@ -299,10 +309,14 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                 && partitionReplaceAligned(alignment, provider.get().partitionColumns(source))) {
             kinds.add(RefreshKind.INCREMENTAL_PARTITION_REPLACE);
         }
-        if (capabilities.supports(ChangeSetMode.AFFECTED_KEY)
-                && alignment.shape() == PartitionAlignmentShape.AGGREGATE
+        if (alignment.shape() == PartitionAlignmentShape.AGGREGATE
                 && alignment.columns().stream().anyMatch(PartitionAlignment.Column::groupingKey)) {
-            kinds.add(RefreshKind.INCREMENTAL_AFFECTED_KEY);
+            if (capabilities.supports(ChangeSetMode.AFFECTED_KEY)) {
+                kinds.add(RefreshKind.INCREMENTAL_AFFECTED_KEY);
+            }
+            if (capabilities.supports(ChangeSetMode.CDC)) {
+                kinds.add(RefreshKind.INCREMENTAL_CDC);
+            }
         }
         return Set.copyOf(kinds);
     }
@@ -346,7 +360,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
     }
 
     private void pinSources(PlannedQuery planned, PlanningRequest request,
-            Map<SourceRef, SourceSnapshotRef> snapshots) {
+            Map<SourceRef, SourceSnapshotRef> snapshots, PartitionAlignment alignment) {
         for (SplitSourceDescriptor descriptor : planned.splitSources()) {
             var binding = descriptor.readBinding().orElseThrow(() ->
                     MaterializationException.capabilityUnavailable(
@@ -368,7 +382,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                 provider.capabilities(source).requireCompatibleVersion();
                 described = empty
                         ? provider.describeEmpty(source, tenant.value(), binding.sourceIdentity(), policy)
-                        : describeSource(planned, request, descriptor, source, provider, binding, policy);
+                        : describeSource(planned, request, descriptor, source, provider, binding, policy, alignment);
             } catch (MaterializationSourceException failure) {
                 throw MaterializationException.capabilityUnavailable(
                         "cannot describe source " + source.canonicalName()
@@ -393,7 +407,8 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
 
     private SourceSnapshotRef describeSource(PlannedQuery planned, PlanningRequest request,
             SplitSourceDescriptor descriptor, SourceRef source, SourceProvider provider,
-            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String policy) {
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String policy,
+            PartitionAlignment alignment) {
         var original = request.publishedInterval().map(PlanningRequest.PublishedInterval::sources).map(vector -> {
             if (vector.canonicalVersion() != VECTOR_VERSION || !vector.snapshots().keySet().equals(Set.of(source))) {
                 throw MaterializationException.evidenceMismatch("Interval source changed since publication");
@@ -405,8 +420,9 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
             // Keep numeric cohorts numeric. Never reinterpret an unknown opaque token as an ordinary read.
             MaterializationSourceReadAdmission.requireNumericCtas(source, original.orElseThrow());
         }
-        if ((request.refreshMode() == RefreshMode.FULL || originalInterval)
-                && originalSourceShape(planned, request, descriptor, source, selected)
+        boolean keyedAggregate = keyedAggregateIncremental(planned, request, source, provider, alignment);
+        if ((request.refreshMode() == RefreshMode.FULL || originalInterval || keyedAggregate)
+                && originalSourceShape(planned, request, descriptor, source, selected, keyedAggregate)
                 && MaterializationSourceReadAdmission.supportsOriginalReadContract(source, provider)) {
             var retained = provider.describeOriginalRetainedFull(source, tenant.value(), selected, policy);
             if (retained.isPresent()) {
@@ -460,13 +476,29 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
         }
     }
 
+    private static boolean keyedAggregateIncremental(PlannedQuery planned, PlanningRequest request,
+            SourceRef source, SourceProvider provider, PartitionAlignment alignment) {
+        if (request.kind() != MaterializationKind.DYNAMIC_TABLE
+                || request.refreshMode() != RefreshMode.INCREMENTAL
+                || InternalNamespace.SCHEMA_NAME.equals(source.schema())
+                || alignment.shape() != PartitionAlignmentShape.AGGREGATE
+                || alignment.columns().stream().noneMatch(PartitionAlignment.Column::groupingKey)) {
+            return false;
+        }
+        MaterializationCapabilities capabilities = provider.capabilities(source);
+        capabilities.requireCompatibleVersion();
+        return capabilities.supports(ChangeSetMode.AFFECTED_KEY) || capabilities.supports(ChangeSetMode.CDC);
+    }
+
     private static boolean originalSourceShape(PlannedQuery planned, PlanningRequest request,
             SplitSourceDescriptor descriptor, SourceRef source,
-            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected) {
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected,
+            boolean keyedAggregate) {
         return request.kind() == MaterializationKind.DYNAMIC_TABLE
                 && !InternalNamespace.SCHEMA_NAME.equals(source.schema())
                 && planned.splitSources().size() == 1 && planned.physicalToLogicalDynamicTables().isEmpty()
-                && planned.isAppendOnlyScanCompatible() && planned.isResultCacheSafe()
+                && (planned.isAppendOnlyScanCompatible() || keyedAggregate)
+                && planned.isResultCacheSafe()
                 && descriptor.relationAuthority().relation().metadataKind().isEmpty()
                 && selected.state() == ReadSnapshotState.SNAPSHOT && selected.statisticsVersion().isPresent()
                 && selected.schemaIdentity().isPresent();

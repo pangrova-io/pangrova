@@ -121,6 +121,11 @@ TBLPROPERTIES (
 );
 ```
 
+`PRIMARY KEY (...)` is a connector declaration rather than an enforced runtime
+constraint. For Iceberg it declares required identifier fields on the created
+table; keyed incremental Dynamic Tables require such declared identifier
+fields.
+
 ### DROP TABLE
 
 ```sql

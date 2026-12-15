@@ -107,7 +107,7 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
                 true,
                 partitionReplaceSupported(load(source)),
                 true,
-                false,
+                true,
                 true,
                 true);
     }

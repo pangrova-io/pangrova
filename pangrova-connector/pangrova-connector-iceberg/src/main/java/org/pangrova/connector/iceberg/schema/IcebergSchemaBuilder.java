@@ -2,8 +2,10 @@ package org.pangrova.connector.iceberg.schema;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntSupplier;
 
@@ -112,7 +114,9 @@ public final class IcebergSchemaBuilder {
     public static Schema buildIcebergSchema(
             List<ConnectorTableMetadata.Column> columns, Map<String, String> properties) {
         FileColumnDeclaration.resolveColumns(columns, properties);
+        Set<String> identifierNames = declaredIdentifierNames(columns, properties);
         List<Types.NestedField> fields = new ArrayList<>();
+        Set<Integer> identifierIds = new LinkedHashSet<>();
         int highestTopLevelId = 0;
         for (int i = 0; i < columns.size(); i++) {
             highestTopLevelId = Math.max(highestTopLevelId, columns.get(i).fieldId().orElse(i + 1));
@@ -122,13 +126,40 @@ public final class IcebergSchemaBuilder {
         for (int i = 0; i < columns.size(); i++) {
             ConnectorTableMetadata.Column col = columns.get(i);
             int fieldId = col.fieldId().orElse(i + 1);
+            boolean identifier = identifierNames.contains(col.name());
+            if (identifier) identifierIds.add(fieldId);
             Type icebergType = resolveColumnType(col, properties, nextNestedId);
-            fields.add(declaredField(col, fieldId, icebergType));
+            fields.add(declaredField(col, fieldId, icebergType, identifier));
         }
-        return new Schema(fields);
+        return identifierIds.isEmpty() ? new Schema(fields) : new Schema(fields, identifierIds);
     }
 
-    private static Types.NestedField declaredField(ConnectorTableMetadata.Column column, int fieldId, Type type) {
+    private static Set<String> declaredIdentifierNames(
+            List<ConnectorTableMetadata.Column> columns, Map<String, String> properties) {
+        String declared = properties.get("primary-key");
+        if (declared == null || declared.isBlank()) return Set.of();
+        Set<String> names = new LinkedHashSet<>();
+        for (String entry : declared.split(",", -1)) {
+            String name = entry.trim();
+            if (name.isEmpty() || !names.add(name)) {
+                throw new IllegalArgumentException("Invalid primary-key declaration: " + declared);
+            }
+            if (columns.stream().noneMatch(column -> column.name().equals(name))) {
+                throw new IllegalArgumentException("Primary-key column is not declared: " + name);
+            }
+        }
+        return Set.copyOf(names);
+    }
+
+    private static Types.NestedField declaredField(ConnectorTableMetadata.Column column, int fieldId,
+            Type type, boolean required) {
+        if (required) {
+            if (column.writeDefault().isPresent()) {
+                throw new IllegalArgumentException(
+                        "Primary-key column cannot declare a default: " + column.name());
+            }
+            return Types.NestedField.required(fieldId, column.name(), type);
+        }
         var field = Types.NestedField.optional(column.name()).withId(fieldId).ofType(type);
         column.writeDefault().ifPresent(value -> {
             var literal = IcebergDefaultLiterals.convert(ColumnValue.toRaw(value), type);

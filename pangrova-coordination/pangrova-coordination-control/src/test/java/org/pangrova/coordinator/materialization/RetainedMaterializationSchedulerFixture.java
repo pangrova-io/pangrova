@@ -286,7 +286,7 @@ final class RetainedMaterializationSchedulerFixture {
                 fixture.actor(), fixture.registry(), authority).orElseThrow();
         var missingPhysical = new ExecutionRequest(request.attempt(), request.definition(), request.capability(), Map.of(),
                 request.plan(), List.of(input.target(), base.orElseThrow().before()), Optional.empty());
-        assertThatThrownBy(() -> MaterializationRetainedAdmission.qualifyAffectedKey(
+        assertThatThrownBy(() -> MaterializationRetainedAdmission.qualifyKeyed(
                 missingPhysical, fixture.actor(), fixture.registry(), authority, base.orElseThrow()))
                 .hasMessageContaining("actual target, before and physical base holds");
         var membership = input.plan().changeSets().get(SOURCE).affectedKeys().orElseThrow();

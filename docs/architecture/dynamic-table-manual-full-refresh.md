@@ -82,11 +82,14 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
 - `REFRESH_MODE = SNAPSHOT` selects full recomputation.
 - `REFRESH_MODE = AUTO` persists incremental mode. It never degrades to full
   behind the user's back: creation or refresh fails closed unless a registered
-  incremental strategy applies to the definition. Append-only and partition
-  replacement are registered; partition replacement requires a partition-aligned
-  definition and a connector-proven change set. Affected-key and CDC strategies
-  are not registered and are rejected rather than approximated.
-- `REFRESH_MODE = CDC`, `WAREHOUSE`, and `WITH` properties are rejected.
+  incremental strategy applies to the definition. Append-only, partition
+  replacement, affected-key, and snapshot CDC are registered. Partition
+  replacement requires a partition-aligned definition and a connector-proven
+  change set; affected-key and snapshot CDC require an exact single-source
+  Iceberg grouping aggregate on an official JDBC catalog with local
+  HadoopFileIO and declared required identifier fields.
+- `REFRESH_MODE = CDC` selects the snapshot CDC strategy for the same qualified
+  grouping aggregate; `WAREHOUSE` and `WITH` properties are rejected.
 - For scheduled tables, `SUSPEND` pauses scheduling and rejects explicit refreshes
   until `RESUME`. It does not remove the published head: both existing and new
   direct SQL readers use the same committed generation with their own reader
@@ -215,8 +218,9 @@ services. A provider JAR lists one public factory per algorithm in
 Each factory supplies its API version, persisted `RefreshKind` and a thread-safe, resource-free strategy.
 A registry validates versions and unique kinds before constructing strategies, checks each product against
 the declared kind and strategy ID, and shares it across its SQL handlers. FULL is required to create
-the initial generation. The bundled provider also implements APPEND_ONLY and PARTITION_REPLACE.
-AFFECTED_KEY and CDC have persisted kind identifiers but no registered strategy.
+the initial generation. The bundled provider also implements APPEND_ONLY, PARTITION_REPLACE,
+AFFECTED_KEY and snapshot CDC; keyed strategies require exact retained Iceberg snapshots on a
+qualified JDBC catalog deployment.
 
 A pinned incremental strategy must be installed and supported by the planned definition. For automatic
 incremental refresh the kernel tries partition replacement before append-only, independently of provider
@@ -239,10 +243,10 @@ both endpoints even for an empty change interval. Existing completed v2 and v3
 receipts are retained; unfinished legacy plans must be replanned because they
 lack physical identity evidence. Identity DECIMAL partitions retain exact SQL
 precision, including values wider than BIGINT.
-A private Iceberg affected-key proof now demonstrates a narrower endpoint
-comparison: exact versioned physical snapshot tokens, independent retained
-pins, required unique top-level identifier fields, a bounded primitive
-Parquet schema and position deletes with complete physical row counts. It
+The Iceberg affected-key and snapshot CDC proofs compare exact versioned
+physical snapshot tokens, independent retained pins, required unique top-level
+identifier fields, a bounded primitive Parquet schema and position deletes
+with complete physical row counts. It
 compares both retained logical states, including old and new grouping keys
 for a changed identifier, and excludes physical-only compaction from the
 change set. Its canonical evidence binds the source, tenant, shape, exact
@@ -254,8 +258,10 @@ When an affected-key or snapshot CDC strategy is admitted, the refresh attempt
 passes its planned aggregate column mapping to the catalog's connector. The
 proof uses directly exposed **source** grouping columns, not projection aliases.
 A missing or different grouping, mismatched retained endpoint, or unsupported
-per-source capability stops planning before SQL execution. This routing alone
-does not qualify either strategy for a production connector.
+per-source capability stops planning before SQL execution. Both strategies are
+registered and qualified through the public Native CTAS path for exact
+single-source Iceberg grouping aggregates on official JDBC catalogs with local
+HadoopFileIO and declared required identifier fields.
 
 All change-set verification now receives the two actual retained endpoint
 values from the attempt, not only a serialized plan. The connector checks
@@ -269,8 +275,9 @@ to exact physical freshness evidence.
 Local SDK tests compare the complete row multiset from a fresh pinned target
 with base plus interval append (Iceberg and Paimon), and with an Iceberg
 partition replacement assembled from the proven affected partition membership.
-They preserve duplicates, removed partitions and unchanged partitions. The
-private proofs do not qualify Native dispatch or add another public strategy.
+They preserve duplicates, removed partitions and unchanged partitions. These
+proofs back the registered AFFECTED_KEY and snapshot CDC strategies through the
+ordinary protected INSERT and Native CTAS route.
 The publication status query now reads its exact canonical source vector and
 checks its stored hash in the same PostgreSQL snapshot as the visible head.
 An explicit authenticated definer-only observation reuses the same
@@ -306,8 +313,8 @@ A local integration oracle independently reads the retained Iceberg target
 through the existing split and page source, executes the generated SQL in
 PostgreSQL, and compares each result with a fresh aggregate. It covers
 group moves, other unchanged contributors to the moved-to group, nullable
-keys, quoted text, older selected targets and physical compaction. It
-does not qualify Native execution or durable materialization publication.
+keys, quoted text, older selected targets and physical compaction. The same comparison is exercised through the public SQL Native CTAS path and
+durable materialization publication.
 Native scan classification now distinguishes append intervals from target
 snapshots. The private INSERT-input evidence uses the actual protected
 TableModify input, including target coercions, not a separately reparsed
@@ -343,8 +350,8 @@ control epoch, without changing the public read-only session fence. Split
 planning uses the retained identity and does not use index or latest fallback.
 The private local control-plane test covers this path, including the original
 owner in a real canonical task request. It does not run a Native Worker.
-The same internal admission now qualifies an unregistered affected-key
-control-plane cohort. It accepts only the original requesting definer with
+The same internal admission now qualifies the affected-key control-plane
+cohort. It accepts only the original requesting definer with
 actual retained target, before and previously published physical-base SDK holds.
 Both the initial selected read plan and the original durable admission verify
 the typed membership and exact physical reads. Non-empty membership scans
@@ -353,8 +360,8 @@ base while the before/target proof is still independently verified. The local
 fixture exercises real protected INSERT compilation, SDK allocation, original
 V199 admission before scheduler write-context publication, canonical task
 owner, and historical replay rejection. Later source and base commits remain
-outside the selected physical read scope. This is control-plane evidence,
-not Native query execution or a public strategy activation.
+outside the selected physical read scope. This control-plane admission feeds the qualified Native CTAS route for the
+public strategy.
 The durable retained-read lifecycle supports two exact member sets.
 The single-source Iceberg FULL shape reserves only the original TARGET,
 including its canonical planner relation key; it has no base and does not
@@ -393,8 +400,9 @@ Dynamic Table (including Continuous Query), no upstream materialization, and
 the connector's explicitly supported original release authority. The first
 cohort is the official JDBC Iceberg catalog with local HadoopFileIO; Hadoop
 catalog and other storage cohorts keep their existing ordinary route.
-The planner does not use the internal exact-token path for incremental or
-Materialized View plans. A retained FULL attempt requires the original
+The planner uses the internal exact-token path for original retained FULL and
+for incremental Iceberg grouping aggregates (affected-key and snapshot CDC);
+Materialized View plans remain ordinary numeric plans. A retained FULL attempt requires the original
 requesting definer; a scheduled execution carries the same registered query
 authority. The V203/V205 TARGET record, admission and release remain the sole
 retained owner evidence. Independent Native scheduled-refresh, read and release
@@ -414,7 +422,9 @@ physical holds still require positive drain and release. Ordinary immutable
 snapshot fences cannot be substituted with an append-range reading the same
 upper snapshot. Cloud execution requires separate qualification.
 Row filters or column masks remain excluded until affected keys can be proven
-under the same policy transformations. Affected-key and CDC remain unregistered.
+under the same policy transformations. Affected-key and CDC are registered for
+qualified exact single-source Iceberg grouping aggregates; other sources fail
+closed before execution.
 
 V228 extends the original retained execution to single-source Iceberg
 `APPEND_ONLY`. Source TARGET

@@ -124,10 +124,7 @@ class SpiReachabilityTest {
             "org.pangrova.indexing.storage.LocalFileSystemAccessor",
             "org.pangrova.planner.type.StandardTypeRegistry",
             "org.pangrova.worker.resource.memory.UnifiedMemoryLedger",
-            // Snapshot CDC stays unregistered until its typed-token planner-to-reader path is
-            // qualified; ordinary source hold evidence has only its persistence oracle so far.
-            "org.pangrova.materialization.strategy.SnapshotCdcRefreshStrategy",
-            "org.pangrova.materialization.strategy.SnapshotCdcRefreshStrategyFactory",
+            // Ordinary source hold evidence has only its persistence oracle so far.
             "org.pangrova.persistence.materialization.postgresql.JdbcOrdinarySourceHoldEvidence");
 
     // A library class may be excluded from the process-only check only if a contract test below constructs it.

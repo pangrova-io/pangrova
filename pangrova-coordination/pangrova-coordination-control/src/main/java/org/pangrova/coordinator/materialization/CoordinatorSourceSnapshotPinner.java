@@ -77,7 +77,8 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
         }
         if (originalRetention.isPresent() && intervalBase.isPresent() && members.size() == 1
                 && attempt.requesting().equals(attempt.definer()) && attempt.baseGeneration().isPresent()
-                && attempt.refreshKind() == RefreshKind.INCREMENTAL_AFFECTED_KEY) {
+                && (attempt.refreshKind() == RefreshKind.INCREMENTAL_AFFECTED_KEY
+                        || attempt.refreshKind() == RefreshKind.INCREMENTAL_CDC)) {
             var selected = members.entrySet().iterator().next();
             MaterializationSourceReadAdmission.requireOriginalRetainedCtas(
                     selected.getKey(), selected.getValue(), provider(selected.getKey()));
@@ -119,14 +120,15 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
 
     @Override
     public PinnedSource pinPublishedBase(RefreshAttempt attempt, Generation base) {
-        if (attempt.refreshKind() != RefreshKind.INCREMENTAL_AFFECTED_KEY
+        if ((attempt.refreshKind() != RefreshKind.INCREMENTAL_AFFECTED_KEY
+                && attempt.refreshKind() != RefreshKind.INCREMENTAL_CDC)
                 || attempt.baseGeneration().isEmpty()
                 || !attempt.baseGeneration().orElseThrow().equals(base.id())
                 || !attempt.requesting().equals(attempt.definer())
                 || attempt.sourceVector().snapshots().size() != 1
                 || originalRetention.isEmpty() || intervalBase.isEmpty()) {
             throw MaterializationException.capabilityUnavailable(
-                    "Affected-key base hold requires its original retained request");
+                    "Keyed base hold requires its original retained request");
         }
         var published = intervalBase.orElseThrow().apply(attempt, base);
         var provider = provider(published.source());

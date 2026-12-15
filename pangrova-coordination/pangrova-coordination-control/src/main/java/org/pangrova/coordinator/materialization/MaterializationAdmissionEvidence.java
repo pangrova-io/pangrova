@@ -161,7 +161,10 @@ final class MaterializationAdmissionEvidence {
         }
         var previous = source.base().orElseThrow();
         return switch (plan.kind()) {
-            case INCREMENTAL_AFFECTED_KEY -> qualifyAffected(attempt, plan, source, target, previous, reads);
+            case INCREMENTAL_AFFECTED_KEY -> qualifyAffected(attempt, plan, source, target, previous, reads,
+                    ChangeSetMode.AFFECTED_KEY);
+            case INCREMENTAL_CDC -> qualifyAffected(attempt, plan, source, target, previous, reads,
+                    ChangeSetMode.CDC);
             case INCREMENTAL_PARTITION_REPLACE -> qualifyInterval(attempt, plan, source, target, previous, reads,
                     ChangeSetMode.PARTITION_REPLACE);
             case INCREMENTAL_APPEND_ONLY -> qualifyInterval(attempt, plan, source, target, previous, reads,
@@ -171,16 +174,17 @@ final class MaterializationAdmissionEvidence {
     }
 
     private static QualifiedChanges qualifyAffected(RefreshAttempt attempt, RefreshPlan plan, RetainedInput source,
-            SourceRef target, BaseRead previous, Map<String, Member> reads) {
-        var change = requireChange(attempt, plan, source, target, previous, ChangeSetMode.AFFECTED_KEY);
+            SourceRef target, BaseRead previous, Map<String, Member> reads, ChangeSetMode mode) {
+        var change = requireChange(attempt, plan, source, target, previous, mode);
         requirePin(attempt, previous.before(), source.provider());
         var keys = change.affectedKeys().orElseThrow();
-        String digest = keys.fingerprint(target, source.target().tenant(), change.fromSnapshot(), change.toSnapshot());
+        String digest = keys.fingerprint(mode, target, source.target().tenant(),
+                change.fromSnapshot(), change.toSnapshot());
         var proof = source.provider().verify(previous.before(), source.target(), change);
-        if (!Sha256Digests.equalSha256(digest, change.planFingerprint()) || !proof.complete()
-                || !Sha256Digests.equalSha256(AffectedKeyMembership.verificationFingerprint(digest),
+        if (!proof.complete() || proof.mode() != mode || !Sha256Digests.equalSha256(digest, change.planFingerprint())
+                || !Sha256Digests.equalSha256(AffectedKeyMembership.verificationFingerprint(mode, digest),
                         proof.proofFingerprint())) {
-            throw new IllegalArgumentException("Affected-key membership changed before admission");
+            throw new IllegalArgumentException("Grouping membership changed before admission");
         }
         if (keys.keys().isEmpty()) reads.clear();
         return new QualifiedChanges(Optional.of(digest), Optional.empty(),

@@ -30,31 +30,35 @@ class DynamicTableAggregateE2ETest extends SqlE2ETestBase {
 
     @Override
     protected List<ConnectorTestConfig> connectorConfigs() {
-        return List.of(
-                ConnectorTestConfig.icebergLocal(CATALOG, SCHEMA, icebergWarehouse().toString()));
+        return List.of(aggregateConnector());
+    }
+
+    private static ConnectorTestConfig aggregateConnector() {
+        return ConnectorTestConfig.icebergLocal(CATALOG, SCHEMA, icebergWarehouse().toString(),
+                java.util.Map.of("type", "jdbc", "uri", pgJdbcUrl(), "jdbc.user", pgUsername(),
+                        "jdbc.password", pgPassword(), "jdbc.schema-version", "V1"));
     }
 
     @BeforeAll
     static void prepareSourceTable() {
         isDockerReady();
-        registerTestConnectors(List.of(
-                ConnectorTestConfig.icebergLocal(CATALOG, SCHEMA, icebergWarehouse().toString())));
+        registerTestConnectors(List.of(aggregateConnector()));
         try { sqlRunner.execute("DROP TABLE IF EXISTS " + SOURCE_TABLE); } catch (Exception ignored) { }
         sqlRunner.execute("CREATE TABLE " + SOURCE_TABLE
-                + " (category VARCHAR(50), amount DOUBLE)");
+                + " (id BIGINT, category VARCHAR(50), amount BIGINT, PRIMARY KEY (id) NOT ENFORCED)");
     }
 
     @Test
     @DisplayName("GROUP BY aggregate reflects INSERT and DELETE through incremental refresh")
     void aggregateIncrementalRefreshWithDeleteRollback() {
         // Initial data: two categories
-        sqlRunner.execute("INSERT INTO " + SOURCE_TABLE + " VALUES ('A', 10.0)");
-        sqlRunner.execute("INSERT INTO " + SOURCE_TABLE + " VALUES ('A', 20.0)");
-        sqlRunner.execute("INSERT INTO " + SOURCE_TABLE + " VALUES ('B', 30.0)");
+        sqlRunner.execute("INSERT INTO " + SOURCE_TABLE + " VALUES (1, 'A', 10)");
+        sqlRunner.execute("INSERT INTO " + SOURCE_TABLE + " VALUES (2, 'A', 20)");
+        sqlRunner.execute("INSERT INTO " + SOURCE_TABLE + " VALUES (3, 'B', 30)");
 
         // Create DT with GROUP BY aggregate
         sqlRunner.execute("CREATE DYNAMIC TABLE " + DT_FULL
-                + " TARGET_LAG = 'PT5M' AS "
+                + " TARGET_LAG = 'PT5M' REFRESH_MODE = INCREMENTAL AS "
                 + "SELECT category, SUM(amount) AS total_amount "
                 + "FROM " + SOURCE_TABLE + " GROUP BY category");
 
@@ -70,9 +74,13 @@ class DynamicTableAggregateE2ETest extends SqlE2ETestBase {
                 .isEqualTo(30.0);
 
         // DELETE one row from category A, then refresh
-        sqlRunner.execute("DELETE FROM " + SOURCE_TABLE
-                + " WHERE category = 'A' AND amount = 10.0");
+        sqlRunner.execute("DELETE FROM " + SOURCE_TABLE + " WHERE id = 1");
         sqlRunner.executeDdl("ALTER DYNAMIC TABLE " + DT_FULL + " REFRESH");
+
+        assertThat(sqlRunner.execute("SHOW DYNAMIC TABLES")).anySatisfy(row -> {
+            assertThat(row.getString("dt_name")).isEqualTo(DT_FULL);
+            assertThat(row.getString("published_refresh_kind")).isEqualTo("INCREMENTAL_AFFECTED_KEY");
+        });
 
         // After refresh, aggregate for A should roll back to 20.0
         List<TypedRow> afterDelete = sqlRunner.execute(
@@ -80,5 +88,60 @@ class DynamicTableAggregateE2ETest extends SqlE2ETestBase {
         assertThat(afterDelete).hasSize(1);
         assertThat(((Number) afterDelete.get(0).getRaw("total_amount")).doubleValue())
                 .isEqualTo(20.0);
+    }
+
+    @Test
+    @DisplayName("explicit Snapshot CDC refresh matches fresh aggregate across inserts and deletes")
+    void explicitSnapshotCdcRefreshMatchesFreshAggregate() {
+        String suffix = Long.toHexString(System.nanoTime());
+        String source = CATALOG + "." + SCHEMA + ".dt_cdc_source_" + suffix;
+        String target = CATALOG + "." + SCHEMA + ".dt_cdc_target_" + suffix;
+        String freshSql = "SELECT category, SUM(amount) AS total_amount FROM " + source
+                + " GROUP BY category ORDER BY category";
+        try {
+            sqlRunner.execute("CREATE TABLE " + source
+                    + " (id BIGINT, category VARCHAR(50), amount BIGINT, PRIMARY KEY (id) NOT ENFORCED)");
+            sqlRunner.execute("INSERT INTO " + source + " VALUES (1, 'A', 10)");
+            sqlRunner.execute("INSERT INTO " + source + " VALUES (2, 'A', 20)");
+            sqlRunner.execute("INSERT INTO " + source + " VALUES (3, 'B', 30)");
+            sqlRunner.execute("CREATE DYNAMIC TABLE " + target
+                    + " TARGET_LAG = 'PT5M' REFRESH_MODE = INCREMENTAL INCREMENTAL_STRATEGY = CDC AS "
+                    + "SELECT category, SUM(amount) AS total_amount FROM " + source + " GROUP BY category");
+
+            assertThat(targetAggregates(target)).containsExactlyElementsOf(sourceAggregates(source));
+
+            sqlRunner.execute("DELETE FROM " + source + " WHERE id = 1");
+            sqlRunner.execute("INSERT INTO " + source + " VALUES (4, 'C', 40)");
+            sqlRunner.executeDdl("ALTER DYNAMIC TABLE " + target + " REFRESH");
+
+            assertThat(sqlRunner.execute("SHOW DYNAMIC TABLES")).anySatisfy(row -> {
+                assertThat(row.getString("dt_name")).isEqualTo(target);
+                assertThat(row.getString("published_refresh_kind")).isEqualTo("INCREMENTAL_CDC");
+            });
+            assertThat(targetAggregates(target)).containsExactlyElementsOf(sourceAggregates(source));
+
+            sqlRunner.execute("DELETE FROM " + source + " WHERE category = 'B'");
+            sqlRunner.executeDdl("ALTER DYNAMIC TABLE " + target + " REFRESH");
+            assertThat(targetAggregates(target)).containsExactlyElementsOf(sourceAggregates(source));
+        } finally {
+            try { sqlRunner.executeDdl("DROP DYNAMIC TABLE " + target); } catch (Exception ignored) { }
+            try { sqlRunner.execute("DROP TABLE " + source); } catch (Exception ignored) { }
+        }
+    }
+
+    private static List<String> sourceAggregates(String table) {
+        return sqlRunner.execute("SELECT category, SUM(amount) AS total_amount FROM " + table
+                        + " GROUP BY category ORDER BY category").stream()
+                .map(row -> row.getString("category") + ":"
+                        + ((Number) row.getRaw("total_amount")).doubleValue())
+                .toList();
+    }
+
+    private static List<String> targetAggregates(String table) {
+        return sqlRunner.execute("SELECT category, total_amount FROM " + table
+                        + " ORDER BY category").stream()
+                .map(row -> row.getString("category") + ":"
+                        + ((Number) row.getRaw("total_amount")).doubleValue())
+                .toList();
     }
 }

@@ -2,3 +2,4 @@ org.pangrova.materialization.strategy.FullRefreshStrategyFactory
 org.pangrova.materialization.strategy.AppendOnlyRefreshStrategyFactory
 org.pangrova.materialization.strategy.PartitionReplaceRefreshStrategyFactory
 org.pangrova.materialization.strategy.AffectedKeyRefreshStrategyFactory
+org.pangrova.materialization.strategy.SnapshotCdcRefreshStrategyFactory
