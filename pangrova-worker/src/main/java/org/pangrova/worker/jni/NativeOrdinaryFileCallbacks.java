@@ -12,7 +12,7 @@ import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.ExactObjectRevisionRef;
 import org.pangrova.protocol.v2.TaskRequest;
-import org.pangrova.protocol.write.LanceOrdinaryFilePlan;
+import org.pangrova.protocol.catalog.LanceOrdinaryFilePlan;
 import org.pangrova.worker.jni.enums.OrdinaryFileReceiptPhase;
 
 import java.net.URI;

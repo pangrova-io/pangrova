@@ -13,12 +13,9 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.protocol.catalog.enums.LanceOrdinaryFileRole;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
-import org.pangrova.protocol.write.LanceOrdinaryFilePlan;
-import org.pangrova.protocol.write.NativeWriteBinder;
 
 import java.util.Arrays;
 import java.util.Objects;

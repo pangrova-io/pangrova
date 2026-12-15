@@ -6,7 +6,6 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskAttemptId;

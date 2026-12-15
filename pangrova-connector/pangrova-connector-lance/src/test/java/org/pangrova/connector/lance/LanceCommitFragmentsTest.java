@@ -4,7 +4,7 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
-import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
 import org.pangrova.connector.api.metadata.NativeDatasetFileLimits;
 import org.pangrova.protocol.v2.LanceDatasetSchemaProfile;
 import org.pangrova.protocol.v2.OrdinaryDatasetFileIssuance;

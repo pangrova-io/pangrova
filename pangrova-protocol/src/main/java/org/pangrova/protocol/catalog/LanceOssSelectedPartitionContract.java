@@ -1,11 +1,11 @@
-package org.pangrova.protocol.source;
+package org.pangrova.protocol.catalog;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
-import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
-import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.FileFormat;

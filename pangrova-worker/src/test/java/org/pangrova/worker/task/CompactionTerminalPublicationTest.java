@@ -36,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskReportOrigin;

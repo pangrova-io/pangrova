@@ -5,7 +5,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.rest.file.StageImportSourceHttp;
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.SourcePreparationRequest;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 

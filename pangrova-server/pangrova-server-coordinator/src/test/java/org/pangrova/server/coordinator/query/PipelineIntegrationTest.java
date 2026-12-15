@@ -389,7 +389,7 @@ class PipelineIntegrationTest {
                             .setCompletionState(org.pangrova.protocol.v2.CompletionState.COMPLETION_STATE_COMPLETE))
                     .build().toByteArray();
         } else if ("FAILED".equals(state)) {
-            canonical = org.pangrova.protocol.task.WorkerTerminalTaskReports.unsuccessful(request,
+            canonical = org.pangrova.protocol.catalog.WorkerTerminalTaskReports.unsuccessful(request,
                     org.pangrova.protocol.v2.TaskState.TASK_STATE_FAILED, error).toByteArray();
         }
         return new TaskStatusReport(

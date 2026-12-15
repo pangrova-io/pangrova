@@ -5,7 +5,7 @@ import org.pangrova.worker.exception.TaskAdmissionException;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.SourcePreparationResult;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
@@ -551,7 +551,7 @@ class TaskAdmissionRegistryTest {
                 .setCanonicalRequestChecksum(org.pangrova.protocol.v2.Checksum.newBuilder()
                         .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(com.google.protobuf.ByteString.copyFrom(
-                                org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.digest(request))))
+                                org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.digest(request))))
                 .build();
     }
 

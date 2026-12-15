@@ -7,7 +7,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;

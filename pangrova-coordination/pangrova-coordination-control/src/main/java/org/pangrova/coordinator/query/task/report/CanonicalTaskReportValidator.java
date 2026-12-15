@@ -4,7 +4,7 @@ import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.ArtifactBinding;
 import org.pangrova.protocol.v2.ArtifactFreshnessReport;
 import org.pangrova.protocol.v2.CompletionState;

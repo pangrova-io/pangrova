@@ -85,8 +85,9 @@ class TaskWriteReceiptLifecycleTest {
                     assertThat(report.state()).isEqualTo(info.getState().name());
                     var published = report.canonicalStatus();
                     var sealed = collector.controlDrainReceipt(info).orElseThrow();
-                    assertThat(org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(sealed))
-                            .isEqualTo(org.pangrova.protocol.task.CanonicalTaskAdmissionSeals
+                    assertThat(org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
+                            .compactExecutionDrainReceipt(sealed))
+                            .isEqualTo(org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
                                     .compactExecutionDrainReceipt(published));
                 });
             }

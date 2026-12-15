@@ -11,7 +11,7 @@ import org.pangrova.planner.api.adaptivequery.CoalesceResult;
 import org.pangrova.planner.enums.ShuffleType;
 import org.pangrova.planner.enums.StagePlanMode;
 import org.pangrova.coordinator.generation.template.PersistedStagePlan;
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.shuffle.api.ShuffleCommitReceipt;
 
 import java.util.HashMap;

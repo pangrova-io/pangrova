@@ -1,4 +1,6 @@
-package org.pangrova.protocol.write;
+package org.pangrova.protocol.catalog;
+
+import org.pangrova.protocol.write.PhysicalFileWriteBindingFactory;
 
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 

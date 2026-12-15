@@ -56,45 +56,45 @@ public final class CompactionStageChannel implements AutoCloseable {
     }
 
     /** Opens only the original frozen FILE issuance; no generic path, claim, or storage access is exposed. */
-    public org.pangrova.protocol.storage.FrozenStageReadSourceExchange.Opened openFrozenStageRead(
-            org.pangrova.protocol.storage.FrozenStageReadCommand command) {
-        return exchange(org.pangrova.protocol.storage.FrozenStageReadSourceExchange.PATH, command,
-                org.pangrova.protocol.storage.FrozenStageReadSourceExchange.Opened.class,
-                org.pangrova.protocol.storage.FrozenStageReadSourceExchange.MAX_BYTES);
+    public org.pangrova.protocol.stage.FrozenStageReadSourceExchange.Opened openFrozenStageRead(
+            org.pangrova.protocol.stage.FrozenStageReadCommand command) {
+        return exchange(org.pangrova.protocol.stage.FrozenStageReadSourceExchange.PATH, command,
+                org.pangrova.protocol.stage.FrozenStageReadSourceExchange.Opened.class,
+                org.pangrova.protocol.stage.FrozenStageReadSourceExchange.MAX_BYTES);
     }
 
     /** Obtains the original durable read claim once; an unknown outcome is never retried here. */
-    public void claimFrozenStageRead(org.pangrova.protocol.storage.FrozenStageReadCommand command) {
-        frozenStageReadClaim(org.pangrova.protocol.storage.FrozenStageReadSourceExchange.CLAIM_PATH, command);
+    public void claimFrozenStageRead(org.pangrova.protocol.stage.FrozenStageReadCommand command) {
+        frozenStageReadClaim(org.pangrova.protocol.stage.FrozenStageReadSourceExchange.CLAIM_PATH, command);
     }
 
     /** Rechecks the exact original read claim before the next bounded storage request. */
-    public void requireLiveFrozenStageRead(org.pangrova.protocol.storage.FrozenStageReadCommand command) {
-        frozenStageReadClaim(org.pangrova.protocol.storage.FrozenStageReadSourceExchange.CHECK_PATH, command);
+    public void requireLiveFrozenStageRead(org.pangrova.protocol.stage.FrozenStageReadCommand command) {
+        frozenStageReadClaim(org.pangrova.protocol.stage.FrozenStageReadSourceExchange.CHECK_PATH, command);
     }
 
     /** Reads one manifest-ordered page from the exact current claimed roster. */
     public org.pangrova.file.api.importing.FrozenStageFilePage readFrozenStagePage(
-            org.pangrova.protocol.storage.FrozenStageReadSourceExchange.PageRequest request) {
-        return exchange(org.pangrova.protocol.storage.FrozenStageReadSourceExchange.PAGE_PATH, request,
+            org.pangrova.protocol.stage.FrozenStageReadSourceExchange.PageRequest request) {
+        return exchange(org.pangrova.protocol.stage.FrozenStageReadSourceExchange.PAGE_PATH, request,
                 org.pangrova.file.api.importing.FrozenStageFilePage.class,
-                org.pangrova.protocol.storage.FrozenStageReadSourceExchange.MAX_PAGE_BYTES);
+                org.pangrova.protocol.stage.FrozenStageReadSourceExchange.MAX_PAGE_BYTES);
     }
 
     /** Commits the original completed observation over the already authenticated Worker channel. */
     public void recordFrozenStageReadJoined(
-            org.pangrova.protocol.storage.FrozenStageReadCommand.Observation observation) {
-        var accepted = exchange(org.pangrova.protocol.storage.FrozenStageReadSourceExchange.JOINED_PATH, observation,
-                org.pangrova.protocol.storage.FrozenStageReadCommand.Observation.class,
-                org.pangrova.protocol.storage.FrozenStageReadCommand.MAX_BYTES);
+            org.pangrova.protocol.stage.FrozenStageReadCommand.Observation observation) {
+        var accepted = exchange(org.pangrova.protocol.stage.FrozenStageReadSourceExchange.JOINED_PATH, observation,
+                org.pangrova.protocol.stage.FrozenStageReadCommand.Observation.class,
+                org.pangrova.protocol.stage.FrozenStageReadCommand.MAX_BYTES);
         if (!observation.equals(accepted)) {
             throw new IllegalStateException("The FILE read receipt acknowledgement differs from the original read");
         }
     }
 
-    private void frozenStageReadClaim(String path, org.pangrova.protocol.storage.FrozenStageReadCommand command) {
-        exchange(path, command, org.pangrova.protocol.storage.FrozenStageReadSourceExchange.Claimed.class,
-                org.pangrova.protocol.storage.FrozenStageReadCommand.MAX_BYTES).require(command);
+    private void frozenStageReadClaim(String path, org.pangrova.protocol.stage.FrozenStageReadCommand command) {
+        exchange(path, command, org.pangrova.protocol.stage.FrozenStageReadSourceExchange.Claimed.class,
+                org.pangrova.protocol.stage.FrozenStageReadCommand.MAX_BYTES).require(command);
     }
 
     /** Only installed format clients select their compile-time private endpoint, never the request body. */

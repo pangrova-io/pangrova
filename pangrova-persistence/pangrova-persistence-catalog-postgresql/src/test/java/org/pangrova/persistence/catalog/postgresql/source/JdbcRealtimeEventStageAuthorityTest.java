@@ -31,7 +31,7 @@ import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.source.RealtimeEventOutputCodec;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.rest.task.RealtimeEventCustodyWire;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.CdcIngestBinding;
 import org.pangrova.protocol.v2.CdcSourceRange;

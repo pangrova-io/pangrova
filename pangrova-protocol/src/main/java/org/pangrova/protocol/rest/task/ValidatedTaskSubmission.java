@@ -1,6 +1,6 @@
 package org.pangrova.protocol.rest.task;
 
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.ExecutionCallbackContext;
 
 import java.util.Objects;

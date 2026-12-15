@@ -9,7 +9,7 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceOrdinaryPlanResult;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskReportOrigin;
 import org.pangrova.query.api.journal.TaskStateEvent;

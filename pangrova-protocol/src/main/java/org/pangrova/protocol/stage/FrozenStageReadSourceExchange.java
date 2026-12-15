@@ -1,4 +1,4 @@
-package org.pangrova.protocol.storage;
+package org.pangrova.protocol.stage;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;

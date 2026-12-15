@@ -30,7 +30,7 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt;
 import org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;

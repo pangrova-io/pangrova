@@ -1,5 +1,11 @@
 package org.pangrova.protocol.write;
 
+import org.pangrova.protocol.catalog.OriginalArrowInputReceiptCodec;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
+
+import org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
+
 import com.google.protobuf.ByteString;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;

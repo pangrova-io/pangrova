@@ -6,7 +6,7 @@ import com.google.protobuf.Any;
 import com.google.protobuf.Message;
 import org.pangrova.protocol.function.catalog.FunctionCatalogStartupContracts;
 import org.pangrova.protocol.v2.EvictCacheRequest;
-import org.pangrova.protocol.task.TaskRuntimeFilterWire;
+import org.pangrova.protocol.catalog.TaskRuntimeFilterWire;
 import org.pangrova.protocol.v2.RuntimeFilterBinding;
 import org.pangrova.protocol.v2.PrefetchArtifactsRequest;
 import org.pangrova.protocol.v2.ProtocolVersion;

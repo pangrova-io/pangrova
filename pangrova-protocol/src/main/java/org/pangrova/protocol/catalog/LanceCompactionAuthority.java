@@ -19,7 +19,6 @@ import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;

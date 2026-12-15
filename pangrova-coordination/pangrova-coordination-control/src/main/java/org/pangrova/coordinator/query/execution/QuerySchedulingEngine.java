@@ -502,7 +502,7 @@ final class QuerySchedulingEngine {
             admission.stagePermit().ifPresent(permit -> requireStageAllocation(permit, allocated));
             var issued = ConnectorWriteBindingFactory.create(admission.catalogHandle(), allocated);
             if (admission.originalInput().flatMap(OriginalInputInsertAdmission::resolvedMedia).isPresent()) {
-                issued = org.pangrova.protocol.write.OriginalArrowInputAllocationCodec.attachRetainedMedia(issued,
+                issued = org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.attachRetainedMedia(issued,
                         admission.originalInput().orElseThrow().resolvedMedia().orElseThrow());
             }
             byte[] binding = issued.toByteArray();

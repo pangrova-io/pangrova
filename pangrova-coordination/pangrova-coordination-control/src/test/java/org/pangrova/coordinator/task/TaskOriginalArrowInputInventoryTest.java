@@ -1,8 +1,8 @@
 package org.pangrova.coordinator.task;
 
-import org.pangrova.protocol.write.NativeWriteBinder;
-import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
-import org.pangrova.protocol.write.OriginalArrowInputTaskPlan;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
+import org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
 
 import com.google.protobuf.ByteString;
 import org.apache.arrow.vector.types.pojo.ArrowType;

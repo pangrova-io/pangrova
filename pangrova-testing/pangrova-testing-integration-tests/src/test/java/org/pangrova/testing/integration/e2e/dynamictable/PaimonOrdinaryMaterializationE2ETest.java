@@ -27,7 +27,7 @@ import org.pangrova.materialization.api.enums.AttemptState;
 import org.pangrova.materialization.api.enums.GenerationState;
 import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskReport;

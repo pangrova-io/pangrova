@@ -22,7 +22,7 @@ import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.file.S3VersionedMultipartFixture;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;

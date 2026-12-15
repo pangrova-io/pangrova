@@ -144,7 +144,7 @@ public final class RemoteShuffleByteEgress implements ShuffleProducerSession<Tas
      * candidates.
      */
     public void releaseTask(TaskRequest request) {
-        var seal = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(request);
+        var seal = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request);
         String taskId = seal.getAttempt().getTaskId();
         Throwable failure = null;
         try {
@@ -277,7 +277,7 @@ public final class RemoteShuffleByteEgress implements ShuffleProducerSession<Tas
                         request.getDeadlineEpochMs(),
                         parseCodec(shuffle.getCompressionCodec()),
                         binding.getWriteCapability(),
-                        org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(request)),
+                        org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request)),
                 clientPool);
     }
 

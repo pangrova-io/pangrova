@@ -1,4 +1,6 @@
-package org.pangrova.protocol.write;
+package org.pangrova.protocol.catalog;
+
+import org.pangrova.protocol.write.PhysicalFileWriteBindingFactory;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.protocol.v2.Checksum;

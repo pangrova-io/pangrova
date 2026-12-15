@@ -225,7 +225,7 @@ class ShuffleStageHandlerTest {
     private static long rangeStart(List<org.pangrova.protocol.v2.ExchangeInputBinding> inputs, String exchangeId) {
         var publication = inputs.stream().filter(input -> input.getExchangeId().equals(exchangeId))
                 .findFirst().orElseThrow().getExternal().getPublications(0);
-        assertThat(org.pangrova.protocol.task.CanonicalTaskRequests.validPartitionPublication(publication)).isTrue();
+        assertThat(org.pangrova.protocol.catalog.CanonicalTaskRequests.validPartitionPublication(publication)).isTrue();
         if (!publication.hasStartSequence()) return -1;
         assertThat(publication.getLastSequence()).isEqualTo(publication.getStartSequence());
         int source = exchangeId.equals("left") ? 2 : 3;

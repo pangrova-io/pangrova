@@ -3,8 +3,8 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
-import org.pangrova.protocol.storage.FrozenStageReadCommand;
-import org.pangrova.protocol.storage.FrozenStageReadSourceExchange;
+import org.pangrova.protocol.stage.FrozenStageReadCommand;
+import org.pangrova.protocol.stage.FrozenStageReadSourceExchange;
 
 import java.util.List;
 import java.util.Map;

@@ -244,7 +244,7 @@ class NativeFunctionCallbacksTest {
                 .setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
                         .setGrantId("grant").setCpuSlots(1).setNativeMemoryBytes(1048576))
                 .build();
-        return org.pangrova.protocol.task.CanonicalTaskRequests.callbackFor(request).toByteArray();
+        return org.pangrova.protocol.catalog.CanonicalTaskRequests.callbackFor(request).toByteArray();
     }
 
     // ---- Aggregate registration ----

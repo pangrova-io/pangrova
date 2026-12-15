@@ -26,8 +26,8 @@ import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.v2.WriteTaskOptions;
-import org.pangrova.protocol.write.NativeWriteBinder;
-import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
+import org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec;
 
 import java.util.HexFormat;
 import java.util.List;

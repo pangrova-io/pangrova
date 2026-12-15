@@ -79,7 +79,7 @@ import java.util.function.IntUnaryOperator;
 import java.util.function.Supplier;
 
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
-import static org.pangrova.protocol.task.CanonicalTaskRequests.MAX_BUILD_KEY_COLUMNS;
+import static org.pangrova.protocol.catalog.CanonicalTaskRequests.MAX_BUILD_KEY_COLUMNS;
 
 /**
  * Splits a physical plan into self-contained producer and consumer fragments.

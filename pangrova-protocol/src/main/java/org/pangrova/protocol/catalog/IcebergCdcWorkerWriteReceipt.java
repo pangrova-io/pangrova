@@ -4,7 +4,6 @@ import org.pangrova.protocol.catalog.enums.IcebergCdcSlotKind;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 

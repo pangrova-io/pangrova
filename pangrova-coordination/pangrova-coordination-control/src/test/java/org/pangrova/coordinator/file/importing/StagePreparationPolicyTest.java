@@ -1,6 +1,6 @@
 package org.pangrova.coordinator.file.importing;
 
-import org.pangrova.protocol.storage.ExactStagePreparationQualification;
+import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.MemoryPressure;

@@ -4,7 +4,6 @@ import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.ExactObjectRevisionRef;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 

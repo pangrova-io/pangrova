@@ -3,8 +3,8 @@ package org.pangrova.coordinator.query.task.report;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.protocol.write.NativeWriteBinder;
-import org.pangrova.protocol.write.PhysicalFileWriteReceipts;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
+import org.pangrova.protocol.catalog.PhysicalFileWriteReceipts;
 import org.pangrova.protocol.rest.data.WriteResultDescriptor;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;

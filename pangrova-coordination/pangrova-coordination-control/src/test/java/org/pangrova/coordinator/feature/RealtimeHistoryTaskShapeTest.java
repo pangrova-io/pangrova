@@ -50,7 +50,7 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.rest.task.RealtimeHistoryTaskProofWire;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.substrait.SubstraitProtocolVersion;
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.DataSplit;

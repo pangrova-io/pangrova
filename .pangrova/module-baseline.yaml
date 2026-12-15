@@ -3851,6 +3851,7 @@ artifacts:
       - org.pangrova.protocol.shuffle.codec
       - org.pangrova.protocol.source
       - org.pangrova.protocol.source.enums
+      - org.pangrova.protocol.stage
       - org.pangrova.protocol.storage
       - org.pangrova.protocol.substrait
       - org.pangrova.protocol.task
@@ -3913,6 +3914,7 @@ artifacts:
       - org.pangrova.protocol.shuffle.codec
       - org.pangrova.protocol.source
       - org.pangrova.protocol.source.enums
+      - org.pangrova.protocol.stage
       - org.pangrova.protocol.storage
       - org.pangrova.protocol.substrait
       - org.pangrova.protocol.task

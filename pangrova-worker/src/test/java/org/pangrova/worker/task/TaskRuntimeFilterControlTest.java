@@ -5,7 +5,7 @@ import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
-import org.pangrova.protocol.task.TaskRuntimeFilterWire;
+import org.pangrova.protocol.catalog.TaskRuntimeFilterWire;
 import org.pangrova.protocol.v2.RuntimeFilterBinding;
 import org.pangrova.protocol.v2.RangeFilter;
 import org.pangrova.protocol.v2.RuntimeFilter;

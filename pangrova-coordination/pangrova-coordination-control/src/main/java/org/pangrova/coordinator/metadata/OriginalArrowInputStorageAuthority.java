@@ -14,7 +14,7 @@ import org.pangrova.protocol.v2.ExactObjectRevisionRef;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.TaskRequest;
-import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
 
 import java.net.URI;
 import java.util.HexFormat;

@@ -1,7 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.coordinator.file.importing.enums.StageImportChildObservation;
-import org.pangrova.protocol.storage.ExactStagePreparationQualification;
+import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader;
 import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority;
 import org.pangrova.common.enums.StagePublicationMode;
@@ -244,7 +244,7 @@ final class StageImportRuntime implements AutoCloseable {
         var runs = host.runs();
         var role = deployment.verified();
         String backend = preparation.requireSameFrozenRead(role);
-        var accepted = new org.pangrova.protocol.storage.FrozenStageReadQualification(backend,
+        var accepted = new org.pangrova.protocol.stage.FrozenStageReadQualification(backend,
                 role.acceptance().acceptanceSha256(), role.observedArtifacts().inventorySha256());
         var existing = imports.observeFrozenRead(manifest.importId(), manifest.sha256(), actor, anchor);
         if (existing instanceof StageImportStore.FrozenReadObservation.Joined joined) return joined;

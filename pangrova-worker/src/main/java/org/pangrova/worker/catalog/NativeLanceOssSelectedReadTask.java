@@ -2,10 +2,10 @@ package org.pangrova.worker.catalog;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.protocol.source.LanceOssSelectedPartitionContract;
+import org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract;
 import org.pangrova.protocol.catalog.LanceOssSelectedReadQualification;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.worker.jni.NativeCapabilityLoader;

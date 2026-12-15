@@ -1,9 +1,9 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.protocol.write.LanceWriteOperationCodec;
-import org.pangrova.protocol.write.NativeWriteBinder;
-import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
-import org.pangrova.protocol.write.OriginalArrowInputTaskPlan;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
+import org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
 import org.pangrova.protocol.write.PhysicalFileWriteBindingFactory;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.FileFormat;
@@ -101,7 +101,7 @@ final class NativeOutputAllocationValidation {
             throw mismatch();
         }
         validateSchemaAndStaging(binding, allocation);
-        org.pangrova.protocol.write.LanceOrdinaryFilePlan.requireConnectorProfile(binding, handle);
+        org.pangrova.protocol.catalog.LanceOrdinaryFilePlan.requireConnectorProfile(binding, handle);
     }
 
     private static void requireQualifiedInput(LanceWriteBinding binding, ConnectorOutputTableHandle handle) {

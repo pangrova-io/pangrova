@@ -415,7 +415,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             return false;
         }
         try {
-            org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(request);
+            org.pangrova.protocol.catalog.CanonicalTaskRequests.validateForAdmission(request);
             verifyWorkerExecutionIdentity(request.getAttempt());
             verifyControlEpochForAdmission(request.getAttempt().getControlEpoch());
             return compactionStageSupported(request);
@@ -446,7 +446,8 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
 
     private LanceMaintenanceAdmission admitLanceMaintenance(
             org.pangrova.protocol.v2.TaskAdmissionSealRequest authority, TaskAdmissionOwnerKind kind) {
-        org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.validate(authority, authority.getAttempt().getTaskId());
+        org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.validate(
+                authority, authority.getAttempt().getTaskId());
         var attempt = authority.getAttempt();
         verifyWorkerExecutionIdentity(attempt);
         verifyControlEpochForAdmission(attempt.getControlEpoch());

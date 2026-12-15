@@ -3,7 +3,7 @@ package org.pangrova.testing.nativefixture;
 import io.substrait.proto.Plan;
 import org.pangrova.protocol.substrait.SubstraitProtocolVersion;
 import io.substrait.proto.Type;
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.ResourceDrainEvidence;
 import org.pangrova.protocol.v2.NativeTaskStats;
 import org.pangrova.protocol.v2.ResourceDrainEvidenceRequest;

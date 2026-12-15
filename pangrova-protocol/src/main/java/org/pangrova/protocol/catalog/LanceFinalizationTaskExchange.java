@@ -1,7 +1,6 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
 import java.io.IOException;

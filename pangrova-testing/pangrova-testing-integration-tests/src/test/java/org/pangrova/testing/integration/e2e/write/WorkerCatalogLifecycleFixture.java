@@ -2,7 +2,7 @@ package org.pangrova.testing.integration.e2e.write;
 
 import org.pangrova.coordinator.metadata.ConnectorWriteBindingFactory;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
-import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.TaskExecutionOptions;

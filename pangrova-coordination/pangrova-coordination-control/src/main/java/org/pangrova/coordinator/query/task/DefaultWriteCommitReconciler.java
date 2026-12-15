@@ -277,7 +277,7 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
             }
             // The host selects the held cell after the connector has allocated the sink.
             // Reapply the original parent, field and range checks against the decoded allocation.
-            canonical = org.pangrova.protocol.write.OriginalArrowInputAllocationCodec.attachRetainedMedia(
+            canonical = org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.attachRetainedMedia(
                     canonical, media);
         }
         if (!handle.targetTable().equals(Optional.of(table))

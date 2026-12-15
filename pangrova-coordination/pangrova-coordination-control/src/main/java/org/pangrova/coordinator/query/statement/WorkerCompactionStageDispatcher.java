@@ -15,7 +15,7 @@ import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAut
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskRequest;

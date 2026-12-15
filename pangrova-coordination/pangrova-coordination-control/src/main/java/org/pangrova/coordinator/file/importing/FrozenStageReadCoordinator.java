@@ -3,8 +3,8 @@ package org.pangrova.coordinator.file.importing;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
-import org.pangrova.protocol.storage.FrozenStageReadAssignment;
-import org.pangrova.protocol.storage.FrozenStageReadCommand;
+import org.pangrova.protocol.stage.FrozenStageReadAssignment;
+import org.pangrova.protocol.stage.FrozenStageReadCommand;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.security.api.identity.UserIdentity;
 

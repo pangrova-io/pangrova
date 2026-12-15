@@ -343,7 +343,7 @@ public final class OrdinaryPublicationNativeQualification {
         assertThat(publication.winners()).allSatisfy(winner -> {
             assertThat(winner.data().isEmpty()).isEqualTo(input.isEmpty());
             assertThat(winner.data()).hasSizeLessThanOrEqualTo(
-                    org.pangrova.protocol.write.LanceOrdinaryFilePlan.inventory(task).locations().size());
+                    org.pangrova.protocol.catalog.LanceOrdinaryFilePlan.inventory(task).locations().size());
         });
         wire.clearRequests();
         var candidate = prepare(cohort, control, prepared, task, publication, recovery);

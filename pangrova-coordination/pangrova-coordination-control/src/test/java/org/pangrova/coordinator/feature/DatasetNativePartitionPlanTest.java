@@ -1,6 +1,6 @@
 package org.pangrova.coordinator.feature;
 
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation;
@@ -159,7 +159,7 @@ class DatasetNativePartitionPlanTest {
                 .setObjectStoreReadBytes(prepared.exactObjectBytes()).build();
         var task = DatasetReadPageTasks.nativePartition(query, prepared, grant, lease, List.of(), Instant.now())
                 .taskRequest();
-        var admitted = org.pangrova.protocol.source.LanceOssSelectedPartitionContract.requirePage(task);
+        var admitted = org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract.requirePage(task);
         assertThat(admitted.source().datasetUri()).isEqualTo(root);
         assertThat(admitted.objectBytes()).isEqualTo(17);
     }
@@ -287,7 +287,7 @@ class DatasetNativePartitionPlanTest {
         assertThat(task.getExecutionOptions().getDirectResultOutput()).isTrue();
         assertThat(task.getTaskKind()).isEqualTo(org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ);
         assertThat(task.getSubstraitPlan().toByteArray()).isEqualTo(page);
-        org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(task);
+        org.pangrova.protocol.catalog.CanonicalTaskRequests.validateForAdmission(task);
         var queryState = new org.pangrova.query.lifecycle.QueryStateMachine();
         DatasetReadLineage.bindPhysical(queryState, task);
         var source = task.getSplits(0);

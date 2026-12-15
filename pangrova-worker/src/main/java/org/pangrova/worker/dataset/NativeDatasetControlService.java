@@ -1016,7 +1016,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
             }
             // Validates the complete owner/control/plan/attempt fence; recovery may
             // intentionally carry winners from an earlier execution owner.
-            org.pangrova.protocol.write.NativeWriteBinder.attemptPrefix("control-validation", attempt);
+            org.pangrova.protocol.catalog.NativeWriteBinder.attemptPrefix("control-validation", attempt);
         }
     }
 

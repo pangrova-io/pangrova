@@ -392,7 +392,7 @@ class TaskIdentityRegistryDrainContractTest {
 
         registry.compactDrainedTask("task", request, actual);
         assertThat(registry.executionDrainReceipt("task")).contains(
-                org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(actual));
+                org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(actual));
         assertThatThrownBy(() -> registry.compactDrainedTask("task", request,
                 actual.toBuilder().setAttempt(actual.getAttempt().toBuilder().setTaskId("other")).build()))
                 .isInstanceOf(IllegalArgumentException.class);

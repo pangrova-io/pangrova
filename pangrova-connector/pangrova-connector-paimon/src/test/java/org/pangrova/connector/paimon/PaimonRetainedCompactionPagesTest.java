@@ -42,7 +42,7 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
-import org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract;
+import org.pangrova.protocol.catalog.PaimonAcceptedSnapshotReadContract;
 import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
 import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 import org.pangrova.protocol.source.ExactSourceReadContract;

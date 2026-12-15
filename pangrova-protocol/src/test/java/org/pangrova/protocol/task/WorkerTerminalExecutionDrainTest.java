@@ -1,5 +1,7 @@
 package org.pangrova.protocol.task;
 
+import org.pangrova.protocol.catalog.WorkerTerminalTaskReports;
+
 import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 
 import org.junit.jupiter.api.Test;

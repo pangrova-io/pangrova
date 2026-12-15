@@ -1,6 +1,6 @@
 package org.pangrova.connector.lance;
 
-import org.pangrova.types.StandardTypeRegistry;
+import org.pangrova.types.mapping.StandardTypeRegistry;
 import org.pangrova.types.Type;
 import org.pangrova.types.TypeSignature;
 import org.pangrova.types.enums.PangrovaType;

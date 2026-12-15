@@ -8,8 +8,6 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
-import org.pangrova.protocol.task.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.TaskRequest;
 

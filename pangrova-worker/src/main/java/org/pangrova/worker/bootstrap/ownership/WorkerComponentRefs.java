@@ -1,7 +1,7 @@
 package org.pangrova.worker.bootstrap.ownership;
 
 import org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification;
-import org.pangrova.protocol.storage.ExactStagePreparationQualification;
+import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.common.concurrency.NotThreadSafe;
 import org.pangrova.worker.resource.ResourceManager;

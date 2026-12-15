@@ -41,7 +41,7 @@ import org.pangrova.protocol.v2.PhysicalFileAllocation;
 import org.pangrova.protocol.v2.PhysicalFileWriteBinding;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
-import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
 import org.pangrova.protocol.write.PhysicalFileWriteBindingFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.RepeatedTest;
@@ -606,7 +606,7 @@ class SpeculativeTaskLifecycleTest {
                             .filter(fact -> fact.taskId().equals(attempt.getTaskId())).findFirst().orElseThrow();
                     assertThat(event.issuance().workerHost()).isEqualTo(worker.host());
                     assertThat(event.issuance().admissionSeal()).isEqualTo(
-                            org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(request.taskRequest())
+                            org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request.taskRequest())
                                     .toByteArray());
                     sends.incrementAndGet();
                     return super.dispatch(request, worker);

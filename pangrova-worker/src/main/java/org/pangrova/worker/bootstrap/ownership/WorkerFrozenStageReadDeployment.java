@@ -9,7 +9,7 @@ import org.pangrova.filesystem.api.blob.BlobStorageFactory;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
-import org.pangrova.protocol.storage.FrozenStageReadQualification;
+import org.pangrova.protocol.stage.FrozenStageReadQualification;
 import org.pangrova.security.api.secret.SecretReference;
 import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.worker.catalog.CompactionStageChannel;

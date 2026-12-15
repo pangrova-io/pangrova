@@ -115,7 +115,7 @@ final class ScalarIndexSelectedReadQualification {
             assertThat(split.getFileDetail().getLanceScalarIndex().getAcceptedSnapshot().getVersion())
                     .isEqualTo(accepted.reference().version());
             var request = request(runtime, owner, split, plan);
-            assertThat(org.pangrova.protocol.task.CanonicalTaskRequests.requiresOriginalWorkerPlacement(request))
+            assertThat(org.pangrova.protocol.catalog.CanonicalTaskRequests.requiresOriginalWorkerPlacement(request))
                     .isTrue();
             var expected = rows.stream().map(Integer::longValue).filter(row -> row == value).toList();
             assertThat(read(runtime, tasks, request)).containsExactlyElementsOf(expected);

@@ -53,7 +53,7 @@ class StagePartitionAcknowledgementTest {
                     var issuance = facts.get(0).issuance();
                     assertThat(issuance.workerHost()).isEqualTo(target.host());
                     assertThat(issuance.workerHttpPort()).isEqualTo(target.httpPort());
-                    assertThat(org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(request.taskRequest())
+                    assertThat(org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request.taskRequest())
                             .toByteArray()).containsExactly(issuance.admissionSeal());
                     return CompletableFuture.completedFuture(result(TASK));
                 }

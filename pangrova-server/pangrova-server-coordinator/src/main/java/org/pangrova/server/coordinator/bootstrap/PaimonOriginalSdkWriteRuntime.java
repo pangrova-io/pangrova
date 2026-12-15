@@ -103,7 +103,7 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
         } else {
             seal = org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt.decode(metadata).seal();
         }
-        if (!org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(original).equals(seal)) {
+        if (!org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(original).equals(seal)) {
             throw new IllegalArgumentException("Selected Paimon APPEND receipt differs from its original task");
         }
     }

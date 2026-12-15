@@ -84,7 +84,7 @@ import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.v2.WriteTaskOptions;
-import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
 import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
@@ -421,7 +421,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 var nativeReceipts = control.callbacks(task, com.google.protobuf.ByteString.copyFrom(
                         HexFormat.of().parseHex(original.location().revisionScopeSha256())));
                 var data = new java.util.ArrayList<ExactReceipt>();
-                var roster = org.pangrova.protocol.write.LanceOrdinaryFilePlan.inventory(task).locations();
+                var roster = org.pangrova.protocol.catalog.LanceOrdinaryFilePlan.inventory(task).locations();
                 for (int ordinal = 0; ordinal < sdkFiles.size(); ordinal++) {
                     var receipt = transfer(db, directory.resolve("exact-readback-" + ordinal + ".lance"),
                             sdkFiles.get(ordinal), LanceOrdinaryFileRole.DATA, ordinal,

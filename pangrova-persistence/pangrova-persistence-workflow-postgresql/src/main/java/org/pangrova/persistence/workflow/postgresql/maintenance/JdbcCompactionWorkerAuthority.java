@@ -9,7 +9,7 @@ import org.pangrova.persistence.query.postgresql.state.JdbcTaskIssuanceTransacti
 import org.pangrova.connector.api.compaction.codec.CompactionPlanPageCodec;
 import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.query.api.journal.JournalEventContext;

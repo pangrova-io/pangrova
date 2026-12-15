@@ -15,7 +15,7 @@ import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.TaskRequest;
-import org.pangrova.protocol.write.LanceOrdinaryFilePlan;
+import org.pangrova.protocol.catalog.LanceOrdinaryFilePlan;
 
 import java.util.Arrays;
 import java.util.HexFormat;
@@ -32,7 +32,7 @@ final class OrdinaryFileTaskLease {
     }
 
     static void requireOriginal(TaskRequest request) {
-        org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(request);
+        org.pangrova.protocol.catalog.CanonicalTaskRequests.validateForAdmission(request);
         var write = request.getExecutionOptions().getWrite();
         var lance = write.getOutputBinding().getLance();
         LanceOrdinaryFilePlan.require(request);

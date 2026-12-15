@@ -30,7 +30,7 @@ import org.pangrova.metadata.file.StageExactOssFixture;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.protocol.rest.file.StageExactPublicationHttp;
 import org.pangrova.protocol.rest.file.StageImportSourceHttp;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.query.api.enums.ExecutionOwnerLossReason;
 import org.pangrova.query.api.exception.ExecutionOwnerLostException;

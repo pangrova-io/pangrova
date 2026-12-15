@@ -30,9 +30,9 @@ import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
-import org.pangrova.protocol.storage.FrozenStageReadAssignment;
-import org.pangrova.protocol.storage.FrozenStageReadCommand;
-import org.pangrova.protocol.storage.FrozenStageReadSourceExchange;
+import org.pangrova.protocol.stage.FrozenStageReadAssignment;
+import org.pangrova.protocol.stage.FrozenStageReadCommand;
+import org.pangrova.protocol.stage.FrozenStageReadSourceExchange;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskAttemptId;
@@ -183,7 +183,7 @@ class PrivateExactStageRuntimeTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("independent");
 
         assertThatThrownBy(frozen::exactStageBackendSha256).isInstanceOf(IllegalArgumentException.class);
-        var proof = new org.pangrova.protocol.storage.FrozenStageReadQualification(
+        var proof = new org.pangrova.protocol.stage.FrozenStageReadQualification(
                 frozen.frozenStageReadBackendSha256(), frozen.acceptance().acceptanceSha256(),
                 frozen.observedArtifacts().inventorySha256());
         proof.requireMatches(scope, actual);

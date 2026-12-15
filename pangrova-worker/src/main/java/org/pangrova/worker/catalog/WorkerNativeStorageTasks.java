@@ -1,7 +1,7 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.connector.api.enums.ConnectorFormat;
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -19,7 +19,7 @@ import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.PhysicalProjection;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
-import org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract;
+import org.pangrova.protocol.catalog.PaimonAcceptedSnapshotReadContract;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import java.util.LinkedHashMap;
 import java.util.Optional;
@@ -92,7 +92,7 @@ public final class WorkerNativeStorageTasks {
         if (NativeScalarReadTaskQualification.containsScalar(request)
                 || NativeOfficialReadTaskQualification.containsOfficial(request)
                 || NativeRealtimeHistoryReadTaskQualification.containsHistory(request)
-                || org.pangrova.protocol.source.PaimonOssLogicalReadContract.containsCandidate(request)) {
+                || org.pangrova.protocol.catalog.PaimonOssLogicalReadContract.containsCandidate(request)) {
             throw new IllegalArgumentException("Selected read requires its separately qualified original task owner");
         }
     }
@@ -169,7 +169,7 @@ public final class WorkerNativeStorageTasks {
                         lease.storageBinding());
             }
             if (output.getLance().hasOriginalInputTask()) {
-                var issued = org.pangrova.protocol.write.OriginalArrowInputTaskPlan.require(request);
+                var issued = org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.require(request);
                 var authority = issued.getStorageAuthority();
                 lease.requireDatasetLocation(authority.getRootUri());
                 requireRevisionScope(authority, lease.storageBinding());

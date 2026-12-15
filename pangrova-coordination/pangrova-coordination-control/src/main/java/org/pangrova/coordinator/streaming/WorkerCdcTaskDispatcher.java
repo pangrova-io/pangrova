@@ -96,7 +96,7 @@ public final class WorkerCdcTaskDispatcher implements CdcTaskDispatchPort {
         var submitted = dispatcher.bindControlIdentity(
                 dispatcher.bindWorkerIdentity(SubmitTaskRequest.from(request), worker));
         if (qualified) submitted = originalResources(submitted, worker);
-        org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(submitted.taskRequest());
+        org.pangrova.protocol.catalog.CanonicalTaskRequests.validateForAdmission(submitted.taskRequest());
         var issuedOwner = submitted.taskRequest().getAttempt().getExecutionOwner();
         if (!issuedOwner.equals(request.getAttempt().getExecutionOwner())) {
             throw new IllegalStateException("CDC request changed its execution owner while binding the Worker");

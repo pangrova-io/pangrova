@@ -11,7 +11,6 @@ import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange;
 import org.pangrova.protocol.source.RealtimeEventOutputCodec;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.RealtimeEventStageReceipt;
 import org.pangrova.protocol.v2.TaskRequest;
 

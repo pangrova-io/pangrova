@@ -1,4 +1,4 @@
-package org.pangrova.protocol.catalog;
+package org.pangrova.protocol.write;
 
 import org.pangrova.connector.api.enums.NativeDatasetSchemaProfile;
 import org.pangrova.protocol.v2.LanceDatasetSchemaProfile;

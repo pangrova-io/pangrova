@@ -22,7 +22,7 @@ import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.scheduler.api.speculation.TaskDuration;
 
 /**
@@ -395,8 +395,8 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
                 new IllegalStateException("Cannot retire execution without its retained exact drain receipt"));
         var request = taskIdentityStore.request(taskId);
         if (request == null) {
-            if (!org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(retained)
-                    .equals(org.pangrova.protocol.task.CanonicalTaskAdmissionSeals
+            if (!org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(retained)
+                    .equals(org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
                             .compactExecutionDrainReceipt(receipt))) {
                 throw new IllegalArgumentException("Execution drain receipt changed");
             }

@@ -1,4 +1,6 @@
-package org.pangrova.protocol.task;
+package org.pangrova.protocol.catalog;
+
+import org.pangrova.protocol.task.CanonicalCdcEventTimeReports;
 
 import java.util.LinkedHashMap;
 import java.util.Map;

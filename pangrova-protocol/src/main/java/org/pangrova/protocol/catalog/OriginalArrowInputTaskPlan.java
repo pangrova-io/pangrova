@@ -1,4 +1,4 @@
-package org.pangrova.protocol.write;
+package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.checksum.ProtocolChecksums;

@@ -10,7 +10,7 @@ import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.maintenance.CompactionStageReadBudget;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.nio.file.Files;

@@ -1,9 +1,9 @@
-package org.pangrova.protocol.source;
+package org.pangrova.protocol.catalog;
+import org.pangrova.protocol.source.ExactSourceReadContract;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.protocol.catalog.PaimonOssLogicalReadSource;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.ExactObjectRevisionRef;
 import org.pangrova.protocol.v2.TaskKind;

@@ -617,7 +617,7 @@ final class QueryBootstrap {
         this.remoteTaskDispatcher = queryExecutionBootstrap.remoteTaskDispatcher();
         if (stateJournal != null) {
             taskTracker.addExecutionDrainListener(actual -> {
-                var receipt = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals
+                var receipt = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
                         .compactExecutionDrainReceipt(actual);
                 var attempt = receipt.getAttempt();
                 var owner = attempt.getExecutionOwner();

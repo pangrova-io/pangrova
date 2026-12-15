@@ -10,7 +10,6 @@ import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.CdcIngestBinding;
 import org.pangrova.protocol.v2.CdcSourceRange;

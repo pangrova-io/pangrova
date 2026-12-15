@@ -1,5 +1,7 @@
 package org.pangrova.protocol.task;
 
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
+
 import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 
 import com.google.protobuf.UnknownFieldSet;

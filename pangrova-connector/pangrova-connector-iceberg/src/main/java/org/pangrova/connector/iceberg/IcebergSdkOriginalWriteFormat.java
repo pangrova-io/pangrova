@@ -15,7 +15,7 @@ import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.protocol.catalog.IcebergTaskReadAccess;
 import org.pangrova.protocol.catalog.IcebergIssuedWrite;
 import org.pangrova.protocol.catalog.IcebergCdcIssuedWrite;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.CdcWriteOperation;
 import org.pangrova.protocol.v2.SerializedConnectorOutputHandle;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
@@ -82,7 +82,7 @@ public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWr
 
     @Override public OriginalSdkWriteAdmission.Iceberg reopenWorker(
             TaskRequest request, SourceCatalogDeclaration declaration) {
-        org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(request);
+        org.pangrova.protocol.catalog.CanonicalTaskRequests.validateForAdmission(request);
         if (!recognizes(request)) throw new IllegalArgumentException("Expected exact original Iceberg SDK output");
         var handle = decode(request);
         return new OriginalSdkWriteAdmission.Iceberg(IcebergIssuedPageSink.allocate(request, declaration, handle));
@@ -123,7 +123,7 @@ public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWr
 
     @Override public OriginalSdkWriteAdmission.IcebergCdc reopenCdcWorker(
             TaskRequest request, SourceCatalogDeclaration declaration) {
-        org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(request);
+        org.pangrova.protocol.catalog.CanonicalTaskRequests.validateForAdmission(request);
         if (!recognizesCdc(request)) throw new IllegalArgumentException("Expected exact original Iceberg CDC output");
         var source = request.getCdcIngest();
         var binding = source.getWrite().getConnector();

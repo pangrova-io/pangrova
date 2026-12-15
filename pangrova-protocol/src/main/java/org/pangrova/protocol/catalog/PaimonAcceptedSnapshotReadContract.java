@@ -1,12 +1,11 @@
-package org.pangrova.protocol.source;
+package org.pangrova.protocol.catalog;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
 
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.UUID;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StorageObjectScope;
-import org.pangrova.protocol.catalog.PaimonCatalogProposal;
-import org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.FileFormat;

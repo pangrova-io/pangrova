@@ -7,7 +7,7 @@ import org.pangrova.coordinator.file.importing.FrozenStageReadIssuer;
 import org.pangrova.file.api.FileCapabilityKeys;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
-import org.pangrova.protocol.storage.ExactStagePreparationQualification;
+import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 
 import java.util.HexFormat;

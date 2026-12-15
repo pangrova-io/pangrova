@@ -11,7 +11,7 @@ import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.protocol.source.ExactSourceReadContract;
-import org.pangrova.protocol.source.LanceOssSelectedPartitionContract;
+import org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.ResultColumnLogicalType;

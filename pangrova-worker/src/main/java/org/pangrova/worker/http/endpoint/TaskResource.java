@@ -21,7 +21,7 @@ import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.protocol.http.TaskAdmitted;
 import org.pangrova.protocol.http.TaskRuntimeFilterDelivery;
-import org.pangrova.protocol.task.TaskRuntimeFilterWire;
+import org.pangrova.protocol.catalog.TaskRuntimeFilterWire;
 import org.pangrova.protocol.http.TaskRejected;
 import org.pangrova.protocol.http.TaskResultEndpoint;
 import org.pangrova.protocol.http.TaskShuffleEndpoint;
@@ -365,7 +365,7 @@ public final class TaskResource implements Closeable {
             }
             var request =
                     org.pangrova.protocol.v2.TaskAdmissionSealRequest.parseFrom(canonicalSeal);
-            org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.validate(request, taskId);
+            org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.validate(request, taskId);
             var receipt = taskManager.sealAdmission(request);
             return receipt.isPresent()
                     ? Response.ok(receipt.orElseThrow().toByteArray(), "application/x-protobuf")

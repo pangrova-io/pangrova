@@ -15,7 +15,7 @@ import org.pangrova.connector.paimon.write.PaimonNativePhysicalWriteProvider;
 import org.pangrova.connector.paimon.write.PaimonObservedWriteStaging;
 import org.pangrova.connector.paimon.write.PaimonOrdinaryBucketWriteLayout;
 import org.pangrova.connector.paimon.write.PaimonPhysicalWriteAllocations;
-import org.pangrova.protocol.write.PhysicalFileWriteReceipts;
+import org.pangrova.protocol.catalog.PhysicalFileWriteReceipts;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.exception.ConnectorException;

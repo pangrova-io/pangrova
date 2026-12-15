@@ -674,9 +674,9 @@ final class TaskIdentityRegistry {
 
     private static boolean sameExecutionDrain(org.pangrova.protocol.v2.TaskReport first,
             org.pangrova.protocol.v2.TaskReport second) {
-        var observed = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals
+        var observed = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
                 .compactExecutionDrainReceipt(first);
-        var retained = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals
+        var retained = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
                 .compactExecutionDrainReceipt(second);
         if (observed.equals(retained)) {
             return true;
@@ -811,7 +811,7 @@ final class TaskIdentityRegistry {
             throw new IllegalArgumentException("Execution drain receipt lacks its exact issued authority");
         }
         String taskId = report.getAttempt().getTaskId();
-        org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(report);
+        org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(report);
         identities.compute(taskId, (ignored, existing) -> {
             if (existing == null || !request.equals(retainedRequest(taskId, existing))) {
                 throw new IllegalStateException("Execution drain receipt has no exact live task request");
@@ -912,7 +912,8 @@ final class TaskIdentityRegistry {
 
         private Identity compact() {
             return new Identity(attempt, null,
-                    org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(drainReceipt),
+                    org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
+                            .compactExecutionDrainReceipt(drainReceipt),
                     null, entered, workerId, deadline, ackDeadline, directReadResult, realtimeInitialWrite);
         }
     }

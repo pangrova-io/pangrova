@@ -1,4 +1,4 @@
-package org.pangrova.protocol.task;
+package org.pangrova.protocol.catalog;
 
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 

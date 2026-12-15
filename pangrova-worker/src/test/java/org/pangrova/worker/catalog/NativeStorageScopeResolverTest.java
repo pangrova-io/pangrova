@@ -4,7 +4,7 @@ import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.FileFormat;
@@ -283,7 +283,7 @@ class NativeStorageScopeResolverTest {
             fences.verifyExecution("query", execution);
             var split = acceptedPaimonMetadata("tenant-a", "s3://bucket/warehouse/orders");
             var inventory = org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory();
-            var scope = org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract
+            var scope = org.pangrova.protocol.catalog.PaimonAcceptedSnapshotReadContract
                     .placementSource(split, "tenant-a");
             var qualification = new org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification(
                     java.util.Set.of(org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification

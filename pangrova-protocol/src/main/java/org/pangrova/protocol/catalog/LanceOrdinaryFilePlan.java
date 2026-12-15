@@ -1,4 +1,7 @@
-package org.pangrova.protocol.write;
+package org.pangrova.protocol.catalog;
+
+import org.pangrova.protocol.write.NativeDatasetSchemaProfiles;
+import org.pangrova.protocol.write.OrdinaryDatasetVectorColumns;
 
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -7,7 +10,6 @@ import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.connector.api.metadata.NativeDatasetFileLimits;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
-import org.pangrova.protocol.catalog.NativeDatasetSchemaProfiles;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.protocol.v2.Checksum;
@@ -95,7 +97,7 @@ public final class LanceOrdinaryFilePlan {
     }
 
     /** The original fenced attempt assigns the unique file; template limits cannot be enlarged. */
-    static TaskRequest bind(TaskRequest request) {
+    public static TaskRequest bind(TaskRequest request) {
         var write = request.getExecutionOptions().getWrite();
         var output = write.getOutputBinding();
         var lance = output.getLance();

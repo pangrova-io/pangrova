@@ -27,7 +27,7 @@ import org.pangrova.protocol.catalog.IcebergIssuedWrite;
 import org.pangrova.protocol.catalog.IcebergEmptyAppendReceipt;
 import org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;

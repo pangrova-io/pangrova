@@ -11,7 +11,6 @@ import org.pangrova.protocol.catalog.enums.LanceOrdinaryFileRole;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.http.TaskFileCustodyRequest;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
 import java.util.HexFormat;

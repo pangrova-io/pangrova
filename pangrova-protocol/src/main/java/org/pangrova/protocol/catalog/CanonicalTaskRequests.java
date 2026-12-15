@@ -1,11 +1,8 @@
-package org.pangrova.protocol.task;
+package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.source.IcebergEqualityReadContract;
-import org.pangrova.protocol.source.PaimonOssLogicalReadContract;
-import org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract;
 import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.resource.StageResourceGrants;
@@ -265,7 +262,8 @@ public final class CanonicalTaskRequests {
         }
     }
 
-    static void validateCoverageIdentityBounds(TaskRequest request) {
+    /** Validates the declared coverage identity bounds of the original request. */
+    public static void validateCoverageIdentityBounds(TaskRequest request) {
         HashSet<SourceKey> sources = new HashSet<>();
         SourceKey previous = null;
         for (var split : request.getSplitsList()) {
@@ -451,7 +449,8 @@ public final class CanonicalTaskRequests {
                 "TaskRequest shuffle execution binding is incomplete or inconsistent");
     }
 
-    static void validateAttempt(TaskAttemptId attempt) {
+    /** Validates the original task attempt identity before use. */
+    public static void validateAttempt(TaskAttemptId attempt) {
         if (attempt.getQueryOrJobId().isBlank()
                 || attempt.getTaskId().isBlank()
                 || attempt.getPlanEpoch() <= 0

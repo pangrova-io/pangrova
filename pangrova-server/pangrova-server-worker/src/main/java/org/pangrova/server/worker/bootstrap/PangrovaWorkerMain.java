@@ -1,7 +1,7 @@
 package org.pangrova.server.worker.bootstrap;
 
 import org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification;
-import org.pangrova.protocol.storage.ExactStagePreparationQualification;
+import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.security.audit.LoggingAuditEventWriter;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;

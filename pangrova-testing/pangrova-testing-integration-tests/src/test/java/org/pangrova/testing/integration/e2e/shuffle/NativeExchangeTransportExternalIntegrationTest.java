@@ -191,7 +191,7 @@ class NativeExchangeTransportExternalIntegrationTest extends ContainerTestBase {
 
     private List<Long> consume(TaskRequest request, ExchangeInputBinding binding) throws Exception {
         var admitted = request.toBuilder().addExchangeInputs(binding).build();
-        org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(admitted);
+        org.pangrova.protocol.catalog.CanonicalTaskRequests.validateForAdmission(admitted);
         long handle = nativeRuntime.createPending(admitted);
         transport.bindInputs(handle, admitted.getAttempt(), admitted.getExchangeInputsList());
         nativeRuntime.startReadable(handle);

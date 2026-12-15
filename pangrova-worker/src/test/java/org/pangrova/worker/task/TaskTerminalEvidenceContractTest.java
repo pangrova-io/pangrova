@@ -2,7 +2,7 @@ package org.pangrova.worker.task;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.protocol.task.WorkerTerminalTaskReports;
+import org.pangrova.protocol.catalog.WorkerTerminalTaskReports;
 import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.protocol.v2.ErrorClass;
 import org.pangrova.protocol.v2.ExecutionDrainState;

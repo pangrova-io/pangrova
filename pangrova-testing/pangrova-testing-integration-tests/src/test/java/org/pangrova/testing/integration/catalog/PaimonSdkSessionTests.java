@@ -64,7 +64,7 @@ import org.pangrova.protocol.catalog.PaimonStagedObject;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.ExactSourceReadContract;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.SecurityContext;

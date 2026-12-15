@@ -20,7 +20,7 @@ import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.persistence.workflow.api.file.StageImportCurrentSelection;
 import org.pangrova.protocol.storage.ExactManagedPublicationCodec;
-import org.pangrova.protocol.storage.FrozenStageReadAssignment;
+import org.pangrova.protocol.stage.FrozenStageReadAssignment;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.SourcePreparationResult;
@@ -418,7 +418,7 @@ public final class JdbcStageImportAuthority implements StageImportTransactionAut
                 } catch (InvalidProtocolBufferException malformed) {
                     throw new IllegalStateException("Stored source preparation admission is malformed", malformed);
                 }
-                org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.validate(seal, expected.taskId());
+                org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.validate(seal, expected.taskId());
                 var attempt = seal.getAttempt();
                 var worker = attempt.getWorkerExecutionIdentity();
                 var owner = attempt.getExecutionOwner();

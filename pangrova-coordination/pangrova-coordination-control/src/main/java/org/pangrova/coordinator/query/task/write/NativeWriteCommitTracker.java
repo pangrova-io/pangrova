@@ -441,7 +441,7 @@ public class NativeWriteCommitTracker {
             var write = task.getExecutionOptions().getWrite();
             if (!allocationIntent.sqlWriteMode().equals(write.getWriteMode())
                     || !allocationIntent.staticPartitions().isEmpty()
-                    || !org.pangrova.protocol.write.LanceOrdinaryFilePlan.matchesMode(
+                    || !org.pangrova.protocol.catalog.LanceOrdinaryFilePlan.matchesMode(
                             write.getOutputBinding().getLance(), allocationIntent.sqlWriteMode())
                     || copyFile != null || cdcSource != null
                     || !session.getUser().equals(task.getSecurity().getPrincipal())

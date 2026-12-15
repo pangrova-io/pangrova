@@ -2,9 +2,9 @@ package org.pangrova.worker.copy;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.file.api.importing.FrozenStageFile;
-import org.pangrova.protocol.storage.FrozenStageReadAssignment;
-import org.pangrova.protocol.storage.FrozenStageReadCommand;
-import org.pangrova.protocol.storage.FrozenStageReadSourceExchange;
+import org.pangrova.protocol.stage.FrozenStageReadAssignment;
+import org.pangrova.protocol.stage.FrozenStageReadCommand;
+import org.pangrova.protocol.stage.FrozenStageReadSourceExchange;
 import org.pangrova.worker.catalog.CompactionStageChannel;
 
 import java.io.IOException;

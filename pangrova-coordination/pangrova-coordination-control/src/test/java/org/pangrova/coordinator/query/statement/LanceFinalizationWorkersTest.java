@@ -135,7 +135,7 @@ class LanceFinalizationWorkersTest {
         assertThat(first.event().workerId()).isEqualTo(planner.workerId());
         assertThat(first.event().issuance().workerHttpPort()).isEqualTo(planner.httpPort());
         locator.requireSeal(first.seal(), 500);
-        var absent = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.closedWithoutOwner(first.seal());
+        var absent = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.closedWithoutOwner(first.seal());
         assertThatThrownBy(() -> LanceRecordedPlanningDispatch.requireJoined(first,
                 org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult.drained(absent)))
                 .hasMessageContaining("has not proven its release");

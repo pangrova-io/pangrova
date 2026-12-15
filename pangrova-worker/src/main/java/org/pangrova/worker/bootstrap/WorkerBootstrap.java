@@ -1,6 +1,6 @@
 package org.pangrova.worker.bootstrap;
 
-import org.pangrova.protocol.storage.ExactStagePreparationQualification;
+import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;

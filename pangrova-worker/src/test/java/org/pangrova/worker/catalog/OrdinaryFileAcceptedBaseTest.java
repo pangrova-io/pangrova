@@ -85,8 +85,8 @@ class OrdinaryFileAcceptedBaseTest {
         assertThatThrownBy(() -> OrdinaryFileTaskLease.requireOrdinaryOperation(replacement.build()))
                 .isInstanceOf(IllegalArgumentException.class);
         var s3 = replacement.setDatasetUri("s3://bucket/warehouse/events.lance").build();
-        assertThat(org.pangrova.protocol.write.LanceOrdinaryFilePlan.matchesMode(s3, "OVERWRITE")).isTrue();
-        assertThat(org.pangrova.protocol.write.LanceOrdinaryFilePlan.matchesMode(s3, "INSERT")).isFalse();
+        assertThat(org.pangrova.protocol.catalog.LanceOrdinaryFilePlan.matchesMode(s3, "OVERWRITE")).isTrue();
+        assertThat(org.pangrova.protocol.catalog.LanceOrdinaryFilePlan.matchesMode(s3, "INSERT")).isFalse();
         assertThatThrownBy(() -> OrdinaryFileTaskLease.requireOrdinaryOperation(s3.toBuilder()
                 .setOrdinaryFile(file.toBuilder().clearBaseManifest()).build()))
                 .isInstanceOf(IllegalArgumentException.class);

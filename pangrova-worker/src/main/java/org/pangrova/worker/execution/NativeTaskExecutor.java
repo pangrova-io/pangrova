@@ -229,13 +229,13 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private org.pangrova.protocol.v2.TaskRequest prepareLocalStorage(
             org.pangrova.protocol.v2.TaskRequest request) {
         if (request.getSplitsList().stream().anyMatch(
-                org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract::isCandidate)) {
+                org.pangrova.protocol.catalog.PaimonAcceptedSnapshotReadContract::isCandidate)) {
             return java.util.Optional.ofNullable(paimonSnapshotHistory).orElseThrow(() ->
                     new IllegalStateException("No qualified original Paimon snapshot history READ owner"))
                     .prepare(request, catalogRuntime);
         }
         if (request.getSplitsList().stream().anyMatch(
-                org.pangrova.protocol.source.LanceOssSelectedPartitionContract::isCandidate)) {
+                org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract::isCandidate)) {
             return java.util.Optional.ofNullable(ossSelectedRead).orElseThrow(() ->
                     new IllegalStateException("Original Lance OSS Dataset read is not qualified"))
                     .prepare(request, catalogRuntime);
@@ -245,7 +245,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
                     new IllegalStateException("No independently qualified original Iceberg equality READ owner"))
                     .prepare(request, catalogRuntime);
         }
-        if (org.pangrova.protocol.source.PaimonOssLogicalReadContract.containsCandidate(request)) {
+        if (org.pangrova.protocol.catalog.PaimonOssLogicalReadContract.containsCandidate(request)) {
             return java.util.Optional.ofNullable(paimonOssLogicalRead).orElseThrow(() ->
                     new IllegalStateException("No qualified original Paimon OSS logical READ task owner"))
                     .prepare(request, catalogRuntime);

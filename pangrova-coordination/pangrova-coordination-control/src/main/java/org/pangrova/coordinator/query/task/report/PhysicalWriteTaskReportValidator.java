@@ -1,7 +1,7 @@
 package org.pangrova.coordinator.query.task.report;
 
-import org.pangrova.protocol.write.PhysicalFileWriteReceipts;
-import org.pangrova.protocol.write.OriginalArrowInputReceiptCodec;
+import org.pangrova.protocol.catalog.PhysicalFileWriteReceipts;
+import org.pangrova.protocol.catalog.OriginalArrowInputReceiptCodec;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.TaskReport;

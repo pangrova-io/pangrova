@@ -2,7 +2,7 @@ package org.pangrova.testing.nativefixture;
 
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.BatchSerde;
 import org.pangrova.protocol.v2.ShufflePersistenceMode;
 import org.pangrova.protocol.v2.ShuffleTaskOptions;

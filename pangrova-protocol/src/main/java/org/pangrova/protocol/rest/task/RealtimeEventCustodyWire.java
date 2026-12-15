@@ -12,7 +12,7 @@ import org.pangrova.protocol.http.FileStartRequest;
 import org.pangrova.protocol.http.TaskFileCustodyReply;
 import org.pangrova.protocol.http.TaskFileCustodyRequest;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.RealtimeEventStageReceipt;
 import org.pangrova.protocol.v2.TaskRequest;
 

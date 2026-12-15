@@ -252,16 +252,16 @@ class NativeLanceBlobCodecTest {
                                 new org.apache.arrow.vector.types.pojo.ArrowType.LargeBinary()),
                         org.apache.arrow.vector.types.pojo.Field.nullable("uri",
                                 new org.apache.arrow.vector.types.pojo.ArrowType.Utf8())));
-        var allocated = org.pangrova.protocol.write.OriginalArrowInputAllocationCodec.freeze(output,
+        var allocated = org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.freeze(output,
                 new org.apache.arrow.vector.types.pojo.Schema(List.of(field)), 1, 8192, 16384, 8);
         var write = org.pangrova.protocol.v2.WriteOutputBinding.newBuilder().setLance(
                 org.pangrova.protocol.v2.LanceWriteBinding.newBuilder().setCatalog(catalog)
                         .setOperation(org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND)
                         .setBaseSnapshot(snapshotRef).setOriginalInputAllocation(
-                                org.pangrova.protocol.write.OriginalArrowInputAllocationCodec.encode(allocated)))
+                                org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.encode(allocated)))
                 .build();
-        var bound = org.pangrova.protocol.write.OriginalArrowInputAllocationCodec.attachRetainedMedia(write, media);
-        assertThat(org.pangrova.protocol.write.OriginalArrowInputAllocationCodec.matchesConnectorAllocation(
+        var bound = org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.attachRetainedMedia(write, media);
+        assertThat(org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.matchesConnectorAllocation(
                 allocated, bound.getLance())).isTrue();
         var reopened = LanceOriginalInputCohort.retainedMedia(bound.toByteArray()).orElseThrow();
         assertThat(SourceRetentionIdentity.from(reopened.source())).isEqualTo(SourceRetentionIdentity.from(snapshot));

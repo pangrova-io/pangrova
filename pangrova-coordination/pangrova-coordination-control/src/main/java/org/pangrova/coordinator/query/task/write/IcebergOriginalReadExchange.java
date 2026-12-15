@@ -10,7 +10,7 @@ import org.pangrova.protocol.http.IcebergOriginalReadReply;
 import org.pangrova.protocol.http.IcebergOriginalReadRequest;
 import org.pangrova.protocol.rest.task.IcebergOriginalReadWire;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 

@@ -2,7 +2,7 @@ package org.pangrova.server.worker.bootstrap;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.protocol.storage.FrozenStageReadQualification;
+import org.pangrova.protocol.stage.FrozenStageReadQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.worker.bootstrap.ownership.WorkerFrozenStageReadDeployment;

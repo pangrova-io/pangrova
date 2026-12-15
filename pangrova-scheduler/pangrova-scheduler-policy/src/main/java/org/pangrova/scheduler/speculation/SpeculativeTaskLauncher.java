@@ -14,7 +14,7 @@ import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.scheduler.api.placement.PlacementWorker;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

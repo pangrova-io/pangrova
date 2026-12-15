@@ -352,7 +352,7 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
             receipt.requireOperation(operation);
             sealed = receipt.seal();
         }
-        if (!org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(original).equals(sealed)) {
+        if (!org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(original).equals(sealed)) {
             throw new IllegalArgumentException("Selected Iceberg APPEND receipt differs from its original task");
         }
     }

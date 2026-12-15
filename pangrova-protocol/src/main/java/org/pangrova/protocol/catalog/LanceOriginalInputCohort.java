@@ -5,7 +5,6 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
 import org.pangrova.protocol.v2.LanceOriginalArrowInputFragment;
@@ -14,7 +13,6 @@ import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.WriteOutputBinding;
-import org.pangrova.protocol.write.OriginalArrowInputReceiptCodec;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;

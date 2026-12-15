@@ -10,7 +10,7 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
-import org.pangrova.protocol.storage.FrozenStageReadCommand;
+import org.pangrova.protocol.stage.FrozenStageReadCommand;
 import org.pangrova.worker.copy.FrozenStageReadHandler;
 
 import java.io.IOException;

@@ -10,7 +10,7 @@ import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
-import org.pangrova.protocol.storage.FrozenStageReadAssignment;
+import org.pangrova.protocol.stage.FrozenStageReadAssignment;
 
 import java.io.IOException;
 import java.io.OutputStream;

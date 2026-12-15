@@ -3,7 +3,7 @@ package org.pangrova.worker.task;
 import org.pangrova.protocol.rest.task.TaskReportEvidence;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 
 import org.pangrova.protocol.rest.data.WriteResultDescriptor;
 import org.pangrova.common.client.error.ErrorDetail;
@@ -64,7 +64,7 @@ final class TaskStatusCollector {
             throw new IllegalArgumentException("Worker terminal status must be unsuccessful");
         }
         var taskState = TaskStateMapper.toProtoState(TaskState.valueOf(state));
-        var canonical = org.pangrova.protocol.task.WorkerTerminalTaskReports.unsuccessful(
+        var canonical = org.pangrova.protocol.catalog.WorkerTerminalTaskReports.unsuccessful(
                 info.request().taskRequest(), taskState, error, releasedReportMessage(info));
         if ("FAILED".equals(state)) {
             info.retainFailure(canonical.getError());
@@ -88,7 +88,7 @@ final class TaskStatusCollector {
             failure = info.retainFailure(actual.getError());
         }
         if (failure == null) throw new IllegalStateException("Failed task lacks its classified execution failure");
-        var canonical = org.pangrova.protocol.task.WorkerTerminalTaskReports.unsuccessfulWithError(
+        var canonical = org.pangrova.protocol.catalog.WorkerTerminalTaskReports.unsuccessfulWithError(
                 info.request().taskRequest(), org.pangrova.protocol.v2.TaskState.TASK_STATE_FAILED, failure, actual);
         return attachActualDrain(info, canonical);
     }
@@ -146,8 +146,8 @@ final class TaskStatusCollector {
                 .EXECUTION_DRAIN_STATE_ADMISSION_CLOSED_WITHOUT_NATIVE_OWNER) {
             throw new IllegalStateException("Resource release lacks verified closed admission");
         }
-        var closed = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.closedWithoutOwner(
-                org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(info.request().taskRequest()));
+        var closed = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.closedWithoutOwner(
+                org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(info.request().taskRequest()));
         return java.util.Optional.of(closed.toBuilder().setUsage(closed.getUsage().toBuilder()
                 .setObjectStoreReadBytes(info.preNativeReadBytes())).build());
     }
@@ -303,7 +303,7 @@ final class TaskStatusCollector {
         }
         // Native may finish staging just before the Worker commits cancellation.
         // Both channels report that logical outcome with the verified release checkpoint.
-        var reconciled = org.pangrova.protocol.task.WorkerTerminalTaskReports.unsuccessful(
+        var reconciled = org.pangrova.protocol.catalog.WorkerTerminalTaskReports.unsuccessful(
                 info.request().taskRequest(), cancelled, CONTROL_CANCELLATION, actual);
         return withActualDrain(info, reconciled);
     }

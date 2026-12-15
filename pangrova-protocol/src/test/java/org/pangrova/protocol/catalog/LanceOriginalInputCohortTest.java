@@ -16,7 +16,6 @@ import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.ArtifactObject;
 import org.pangrova.protocol.v2.ArtifactObjectScope;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
@@ -38,10 +37,6 @@ import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.v2.WriteTaskOptions;
-import org.pangrova.protocol.write.NativeWriteBinder;
-import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
-import org.pangrova.protocol.write.OriginalArrowInputReceiptCodec;
-import org.pangrova.protocol.write.OriginalArrowInputTaskPlan;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;

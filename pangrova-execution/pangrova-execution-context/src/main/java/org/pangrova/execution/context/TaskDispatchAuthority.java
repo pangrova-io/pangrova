@@ -8,8 +8,8 @@ import org.pangrova.protocol.rest.task.ExecutionOwnerIdentity;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
-import org.pangrova.protocol.write.OriginalArrowInputTaskPlan;
-import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
 
 /** Seals task and shuffle execution identity together before transport or durable issuance. */
 public final class TaskDispatchAuthority {

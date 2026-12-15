@@ -1,6 +1,6 @@
 package org.pangrova.worker.task;
 
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.rest.task.TaskReportEvidence;
@@ -583,7 +583,7 @@ public final class TaskCompletionMonitor {
             return;
         }
         String code = nativeUnsupported ? PangrovaErrorCode.NATIVE_FALLBACK_REQUIRED.getCode() : "INTERNAL_ERROR";
-        info.retainFailure(org.pangrova.protocol.task.WorkerTerminalTaskReports.classifyWorkerFailure(
+        info.retainFailure(org.pangrova.protocol.catalog.WorkerTerminalTaskReports.classifyWorkerFailure(
                 new ErrorDetail(code, cause.getClass().getSimpleName(), cause.getMessage())));
     }
 

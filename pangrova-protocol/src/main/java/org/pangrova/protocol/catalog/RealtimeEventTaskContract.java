@@ -5,7 +5,6 @@ import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.source.RealtimeEventOutputCodec;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.RealtimeEventOutputAllocation;
 import org.pangrova.protocol.v2.TaskRequest;
 

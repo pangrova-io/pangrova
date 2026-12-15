@@ -6,7 +6,7 @@ import org.apache.arrow.vector.types.pojo.FieldType;
 import org.pangrova.connector.api.metadata.NativeDatasetInputSchema;
 import org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
-import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
+import org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec;
 import org.pangrova.types.RowType;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.mapping.PangrovaTypeConverter;

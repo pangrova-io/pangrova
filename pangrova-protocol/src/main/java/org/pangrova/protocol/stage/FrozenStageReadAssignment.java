@@ -1,4 +1,4 @@
-package org.pangrova.protocol.storage;
+package org.pangrova.protocol.stage;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
@@ -6,7 +6,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 

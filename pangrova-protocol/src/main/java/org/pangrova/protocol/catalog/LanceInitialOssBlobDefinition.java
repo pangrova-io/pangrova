@@ -7,7 +7,6 @@ import org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.WriteOutputBinding;
-import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
 
 import java.security.MessageDigest;
 

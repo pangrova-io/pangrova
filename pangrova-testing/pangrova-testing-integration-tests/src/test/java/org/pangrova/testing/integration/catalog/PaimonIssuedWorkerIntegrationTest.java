@@ -67,7 +67,7 @@ import org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.worker.task.TaskManager;
 import org.pangrova.protocol.catalog.PaimonIssuedWrite;

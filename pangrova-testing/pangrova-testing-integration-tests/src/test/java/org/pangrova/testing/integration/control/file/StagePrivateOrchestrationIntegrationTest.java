@@ -32,9 +32,9 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionRetir
 import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
-import org.pangrova.protocol.storage.FrozenStageReadAssignment;
-import org.pangrova.protocol.storage.FrozenStageReadCommand;
-import org.pangrova.protocol.storage.FrozenStageReadQualification;
+import org.pangrova.protocol.stage.FrozenStageReadAssignment;
+import org.pangrova.protocol.stage.FrozenStageReadCommand;
+import org.pangrova.protocol.stage.FrozenStageReadQualification;
 import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;

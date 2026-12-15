@@ -4,7 +4,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.api.annotation.Experimental;
-import org.pangrova.protocol.task.WorkerTerminalTaskReports;
+import org.pangrova.protocol.catalog.WorkerTerminalTaskReports;
 import org.pangrova.protocol.v2.CdcIngestBinding;
 import org.pangrova.protocol.v2.CdcSourceRange;
 import org.pangrova.protocol.v2.CdcWriteOperation;

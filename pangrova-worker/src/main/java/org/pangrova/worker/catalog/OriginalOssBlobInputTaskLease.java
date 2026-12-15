@@ -6,7 +6,7 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.OriginalArrowInputTaskIssuance;
 import org.pangrova.protocol.v2.TaskRequest;
-import org.pangrova.protocol.write.OriginalArrowInputTaskPlan;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
 
 /** Holds only the same original private input task and its own locally projected OSS write scope. */
 final class OriginalOssBlobInputTaskLease {

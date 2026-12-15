@@ -5,7 +5,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.persistence.query.api.commit.CdcPreparedExecution;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.RealtimeEventStageReceipts;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;

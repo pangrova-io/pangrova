@@ -105,7 +105,7 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
                 .isNotEqualTo("00000000000000000000000000000000");
         assertThat(request.getTraceContext().getSpanId()).matches("[0-9a-f]{16}")
                 .isNotEqualTo("0000000000000000");
-        assertThat(org.pangrova.protocol.task.CanonicalTaskRequests.callbackFor(request).getTraceContext())
+        assertThat(org.pangrova.protocol.catalog.CanonicalTaskRequests.callbackFor(request).getTraceContext())
                 .isEqualTo(request.getTraceContext());
         assertThat(request.getAttempt().getFencingToken()).isEqualTo(lease.fencingToken());
         assertThat(request.getAttempt().getExecutionOwner().getOwnerId()).isEqualTo(lease.leaseOwner());

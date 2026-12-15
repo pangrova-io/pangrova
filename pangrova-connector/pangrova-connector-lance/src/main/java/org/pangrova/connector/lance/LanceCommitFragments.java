@@ -5,10 +5,10 @@ import org.pangrova.protocol.source.SourceWinnerWireShape;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 
 import com.google.protobuf.InvalidProtocolBufferException;
-import org.pangrova.protocol.write.LanceOrdinaryFilePlan;
-import org.pangrova.protocol.write.NativeWriteBinder;
-import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
-import org.pangrova.protocol.write.OriginalArrowInputReceiptCodec;
+import org.pangrova.protocol.catalog.LanceOrdinaryFilePlan;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
+import org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec;
+import org.pangrova.protocol.catalog.OriginalArrowInputReceiptCodec;
 import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceWriteFragment;

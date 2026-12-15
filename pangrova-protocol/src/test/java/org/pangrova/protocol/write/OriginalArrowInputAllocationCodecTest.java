@@ -1,5 +1,7 @@
 package org.pangrova.protocol.write;
 
+import org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec;
+
 import org.apache.arrow.vector.ipc.ReadChannel;
 import org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.arrow.vector.types.pojo.ArrowType;

@@ -19,8 +19,8 @@ import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.metadata.NativePhysicalWriteAllocation;
 import org.pangrova.protocol.write.PhysicalFileWriteBindingFactory;
-import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
-import org.pangrova.protocol.write.LanceOrdinaryFilePlan;
+import org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec;
+import org.pangrova.protocol.catalog.LanceOrdinaryFilePlan;
 
 /** Builds the immutable connector write contract dispatched to Workers. */
 public final class ConnectorWriteBindingFactory {
@@ -107,7 +107,7 @@ public final class ConnectorWriteBindingFactory {
             throw new IllegalArgumentException("Realtime event schema is reserved for the original empty CREATE");
         }
         var binding = LanceWriteBinding.newBuilder()
-                .setSchemaProfile(org.pangrova.protocol.catalog.NativeDatasetSchemaProfiles.encode(profile))
+                .setSchemaProfile(org.pangrova.protocol.write.NativeDatasetSchemaProfiles.encode(profile))
                 .setCatalog(catalog).setOutputHandle(serialized)
                 .setDatasetUri(nativeOutput.datasetUri())
                 .setOperation(operation)

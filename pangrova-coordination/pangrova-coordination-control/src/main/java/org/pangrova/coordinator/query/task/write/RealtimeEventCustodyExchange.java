@@ -17,7 +17,7 @@ import org.pangrova.protocol.http.TaskFileCustodyRequest;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.source.RealtimeEventOutputCodec;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 
 import java.net.URI;
 import java.util.HexFormat;

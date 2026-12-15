@@ -1,9 +1,18 @@
-package org.pangrova.types;
+package org.pangrova.types.mapping;
+
+import org.pangrova.types.ArrayType;
+import org.pangrova.types.MapType;
+import org.pangrova.types.NullOnlyType;
+import org.pangrova.types.RowField;
+import org.pangrova.types.RowType;
+import org.pangrova.types.Type;
+import org.pangrova.types.TypeManager;
+import org.pangrova.types.TypeSignature;
+import org.pangrova.types.VectorType;
 
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.enums.VectorElementType;
-import org.pangrova.types.mapping.PangrovaTypeConverter;
 import org.pangrova.types.primitive.BigIntType;
 import org.pangrova.types.primitive.BooleanType;
 import org.pangrova.types.primitive.CharType;

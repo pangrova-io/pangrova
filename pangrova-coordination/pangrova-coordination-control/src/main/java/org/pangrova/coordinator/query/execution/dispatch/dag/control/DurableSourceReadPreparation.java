@@ -1,6 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.control;
 
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;

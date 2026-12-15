@@ -7,9 +7,9 @@ import org.pangrova.file.api.importing.FrozenStageFile;
 import org.pangrova.file.api.importing.FrozenStageFilePage;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
-import org.pangrova.protocol.storage.FrozenStageReadAssignment;
-import org.pangrova.protocol.storage.FrozenStageReadCommand;
-import org.pangrova.protocol.storage.FrozenStageReadSourceExchange;
+import org.pangrova.protocol.stage.FrozenStageReadAssignment;
+import org.pangrova.protocol.stage.FrozenStageReadCommand;
+import org.pangrova.protocol.stage.FrozenStageReadSourceExchange;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.security.api.identity.UserIdentity;
 

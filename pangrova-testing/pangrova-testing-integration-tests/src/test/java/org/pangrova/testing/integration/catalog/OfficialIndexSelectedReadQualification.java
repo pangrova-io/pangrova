@@ -106,7 +106,8 @@ final class OfficialIndexSelectedReadQualification {
         assertThat(split.getFileDetail().getLanceOfficialIndex().getAcceptedSnapshot().getVersion())
                 .isEqualTo(accepted.reference().version());
         var request = request(runtime, owner, split, plan);
-        assertThat(org.pangrova.protocol.task.CanonicalTaskRequests.requiresOriginalWorkerPlacement(request)).isTrue();
+        assertThat(org.pangrova.protocol.catalog.CanonicalTaskRequests
+                .requiresOriginalWorkerPlacement(request)).isTrue();
         var ranked = read(runtime, tasks, request, vector);
         var ids = ranked.stream().map(Hit::id).toList();
         if (vector) {

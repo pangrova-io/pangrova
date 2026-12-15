@@ -1,6 +1,6 @@
 package org.pangrova.worker.bootstrap.phase;
 
-import org.pangrova.protocol.storage.ExactStagePreparationQualification;
+import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.worker.copy.StagePreparationHost;

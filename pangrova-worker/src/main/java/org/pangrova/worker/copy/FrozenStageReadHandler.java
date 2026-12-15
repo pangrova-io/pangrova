@@ -1,7 +1,7 @@
 package org.pangrova.worker.copy;
 
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.protocol.storage.FrozenStageReadCommand;
+import org.pangrova.protocol.stage.FrozenStageReadCommand;
 
 import java.io.IOException;
 import java.security.cert.X509Certificate;

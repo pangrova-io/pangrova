@@ -1,4 +1,4 @@
-package org.pangrova.protocol.storage;
+package org.pangrova.protocol.stage;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;

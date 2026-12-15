@@ -36,7 +36,7 @@ import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
@@ -819,7 +819,7 @@ public final class TrainingDatasetReadService {
             var task = requireEnteredHistoryTask(peer, wire.getTaskId(), readId, retained);
             var lease = requireHistoryReadLease(task);
             var selection = task.getSplits(0).getFileDetail().getLanceRealtimeHistory();
-            var seal = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(task);
+            var seal = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(task);
             if (!java.security.MessageDigest.isEqual(wire.getOriginalSealSha256().toByteArray(),
                     org.pangrova.protocol.checksum.ProtocolChecksums.sha256(seal.toByteArray())
                             .getDigest().toByteArray())) {

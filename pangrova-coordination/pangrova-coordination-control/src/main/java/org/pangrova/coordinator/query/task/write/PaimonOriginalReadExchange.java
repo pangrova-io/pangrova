@@ -10,7 +10,7 @@ import org.pangrova.protocol.http.PaimonOriginalReadReply;
 import org.pangrova.protocol.http.PaimonOriginalReadRequest;
 import org.pangrova.protocol.rest.task.PaimonOriginalReadWire;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 

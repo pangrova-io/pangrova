@@ -160,7 +160,7 @@ public enum SharedPackagePolicy {
             "org.pangrova.protocol.maintenance.CompactionStageCodec",
             "org.pangrova.protocol.maintenance.CompactionWorkerResources",
             "org.pangrova.protocol.source.CanonicalConnectorSplit",
-            "org.pangrova.protocol.source.PaimonOssLogicalReadContract");
+            "org.pangrova.protocol.catalog.PaimonOssLogicalReadContract");
 
     /** The exact same interface roots used when resolving parent-first signature dependencies. */
     public static boolean isExplicitSpiType(String name) {

@@ -374,8 +374,8 @@ class OutputTaskMemoryReleaseTest {
         assertThat(failed.error().message()).contains("result transport is unavailable");
         var published = TaskReport.parseFrom(failed.canonicalTaskReport());
         assertThat(published.getReportOrigin()).isEqualTo(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_RECONCILED);
-        var seal = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(request);
-        var compact = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(published);
+        var seal = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request);
+        var compact = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(published);
         assertThat(manager.sealAdmission(seal)).contains(compact);
         assertThat(manager.sealAdmission(seal)).contains(compact);
     }

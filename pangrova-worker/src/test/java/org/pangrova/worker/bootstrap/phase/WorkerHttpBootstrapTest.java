@@ -2,7 +2,7 @@ package org.pangrova.worker.bootstrap.phase;
 
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
-import org.pangrova.protocol.storage.ExactStagePreparationQualification;
+import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
 import org.pangrova.config.file.FileStorageConfig;

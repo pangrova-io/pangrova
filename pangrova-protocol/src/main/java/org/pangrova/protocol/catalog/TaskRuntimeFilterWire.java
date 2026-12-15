@@ -1,4 +1,4 @@
-package org.pangrova.protocol.task;
+package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.protocol.http.TaskRuntimeFilterDelivery;

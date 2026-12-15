@@ -2,7 +2,7 @@ package org.pangrova.worker.task;
 
 import org.pangrova.worker.task.state.TaskStateTransitions;
 
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskReport;
 

@@ -70,7 +70,7 @@ public final class ActualTaskManagerFixture implements AutoCloseable {
         assertThat(manager.transition(info.taskId(), TaskState.INITIALIZING)).isTrue();
         reservation.admitted();
         assertThat(manager.taskAdmissions.knownIdentity(
-                org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(request))).isTrue();
+                org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request))).isTrue();
         info.beginNativeCreation();
         try {
             info.setExecutorHandle(runtime.createPending(request));

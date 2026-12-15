@@ -1,5 +1,7 @@
 package org.pangrova.protocol.write;
 
+import org.pangrova.protocol.catalog.NativeWriteBinder;
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.PhysicalFileAllocation;

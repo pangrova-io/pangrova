@@ -213,7 +213,7 @@ public final class RemoteShuffleClientPool implements Closeable, org.pangrova.sh
             org.pangrova.shuffle.api.identity.ExchangeTaskAttempt consumer) {
         var admittedOwner = input.getExecutionOwner();
         var consumerOwner = consumer.executionOwner();
-        if (!org.pangrova.protocol.task.CanonicalTaskRequests.validExternalInput(input)
+        if (!org.pangrova.protocol.catalog.CanonicalTaskRequests.validExternalInput(input)
                 || !admittedOwner.getOwnerId().equals(consumerOwner.ownerId())
                 || !admittedOwner.getOwnerIncarnation().equals(consumerOwner.ownerIncarnation())
                 || admittedOwner.getFencingToken() != consumerOwner.fencingToken()) {

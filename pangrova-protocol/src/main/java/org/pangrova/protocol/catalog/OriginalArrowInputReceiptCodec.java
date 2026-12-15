@@ -1,4 +1,4 @@
-package org.pangrova.protocol.write;
+package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
