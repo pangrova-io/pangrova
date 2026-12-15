@@ -258,7 +258,7 @@ public final class ImmutableFilterBoundary {
                 + manager + ",org.pangrova.indexing.codec.data.IndexSerializer,"
                 + "org.pangrova.persistence.indexing.api.build.IndexBuildClaimRepository,"
                 + "org.pangrova.indexing.build.GenerationChecker,"
-                + "org.pangrova.connector.api.index.SnapshotPinProvider,java.util.concurrent.ExecutorService",
+                + "org.pangrova.connector.api.metadata.SnapshotPinProvider,java.util.concurrent.ExecutorService",
                 "void", "storageManager", manager, "EI_EXPOSE_REP2");
         verifyIndexingMatch(full, cached, "filter", "", bloom,
                 "deserializedFilter", bloom, "EI_EXPOSE_REP");
@@ -277,6 +277,7 @@ public final class ImmutableFilterBoundary {
         check(full, owner, method, arguments, returnType, field, fieldType, bug, true);
         check(full, owner + "Other", method, arguments, returnType, field, fieldType, bug, false);
         check(full, owner, method + "Other", arguments, returnType, field, fieldType, bug, false);
+        check(full, owner, method, arguments + "I", returnType, field, fieldType, bug, false);
         check(full, owner, method, arguments, returnType, field + "Other", fieldType, bug, false);
         check(full, owner, method, arguments, returnType, field, "Ljava/lang/Object;", bug, false);
         check(full, owner, method, arguments, returnType, field, fieldType,
