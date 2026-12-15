@@ -1,6 +1,7 @@
 // Copyright (c) Pangrova contributors. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 
+#include <gflags/gflags.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -18,6 +19,8 @@
 #include "velox/common/caching/FileIds.h"
 #include "velox/common/caching/SsdCache.h"
 
+DECLARE_bool(velox_ssd_odirect);
+
 namespace pangrova::jni::test {
 namespace {
 
@@ -28,6 +31,9 @@ class NativeCommandMetricsTest : public ::testing::Test {
  protected:
   void SetUp() override {
     shutdownVeloxRuntime();
+    // This fixture tests byte accounting with real file writes, not direct I/O
+    // support on the test volume. Velox SSD tests use buffered I/O for the same reason.
+    FLAGS_velox_ssd_odirect = false;
     NativeRuntimeConfig config;
     config.max_memory_bytes = 1024L * 1024 * 1024;
     config.io_thread_count = 2;
@@ -46,6 +52,7 @@ class NativeCommandMetricsTest : public ::testing::Test {
 
   void TearDown() override {
     shutdownVeloxRuntime();
+    FLAGS_velox_ssd_odirect = previousSsdOdirect_;
     pangrova::test::detail::ensureRuntimeInitialized();
   }
 
@@ -72,6 +79,7 @@ class NativeCommandMetricsTest : public ::testing::Test {
     EXPECT_EQ(metrics.cache().ssd_used_bytes(), bytes);
   }
 
+  const bool previousSsdOdirect_ = FLAGS_velox_ssd_odirect;
   pangrova::test::TestTempDirectory directory_;
 };
 

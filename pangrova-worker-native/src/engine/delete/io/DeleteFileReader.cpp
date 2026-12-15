@@ -8,6 +8,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 
@@ -29,13 +30,10 @@ namespace pangrova::delete_filter {
 
 namespace {
 
-// Process-level memory pool for standalone delete-file inspection only.
-// A live task must decode using its own retained memory pool.
-facebook::velox::memory::MemoryPool& deleteReaderPool() {
-  static auto pool =
-      facebook::velox::memory::memoryManager()->addLeafPool(
-          "delete_file_reader");
-  return *pool;
+// Standalone inspection owns its pool only for the duration of the read.
+// A live task instead decodes using its own retained memory pool.
+std::shared_ptr<facebook::velox::memory::MemoryPool> standaloneDeleteReaderPool() {
+  return facebook::velox::memory::memoryManager()->addLeafPool();
 }
 
 // Resolve Velox file format — delete files are always Parquet in Iceberg.
@@ -67,7 +65,8 @@ std::vector<int64_t> DeleteFileReader::readPositions(
     const std::string& deleteFilePath,
     const std::string& dataFilePath,
     const pangrova::velox::MetadataReadContext* reads) {
-  auto& pool = reads ? reads->requireMemoryPool() : deleteReaderPool();
+  auto standalonePool = reads ? nullptr : standaloneDeleteReaderPool();
+  auto& pool = reads ? reads->requireMemoryPool() : *standalonePool;
   auto format = resolveDeleteFileFormat(deleteFilePath);
 
   // Open the delete file with Velox native reader.
@@ -285,7 +284,8 @@ std::unordered_set<std::string> DeleteFileReader::readEqualityKeys(
   if (equalityColumns.empty()) return {};
   EqualityDeleteKeyBudget bounds(
       std::numeric_limits<size_t>::max(), std::numeric_limits<size_t>::max());
-  return readEqualityKeysWithin(deleteFilePath, equalityColumns, deleteReaderPool(),
+  auto pool = standaloneDeleteReaderPool();
+  return readEqualityKeysWithin(deleteFilePath, equalityColumns, *pool,
       resolveDeleteFileFormat(deleteFilePath), [&] { return openDeleteFile(deleteFilePath); },
       [] {}, bounds);
 }
