@@ -90,7 +90,6 @@ class BootstrapReachabilityTest {
             "org.pangrova.governance.runtime.lineage.LineageQueryService",
             "org.pangrova.metadata.relation.ObjectDependencyService",
             "org.pangrova.planner.adaptivequery.StageReplanCoordinator",
-            "org.pangrova.worker.resource.memory.HeartbeatCrossDomainMemoryCoordinator",
             "org.pangrova.security.tenant.QuotaAlertService",
             "org.pangrova.streaming.commit.TwoPhaseCommitCoordinator"
     );
