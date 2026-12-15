@@ -5,7 +5,7 @@ import org.pangrova.indexing.api.evaluation.CatalogIndexEvaluation;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.index.ColumnValueReader;
-import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
+import org.pangrova.connector.api.metadata.ConnectorIndexCapabilities;
 import org.pangrova.connector.api.index.FileSystemAccessor;
 import org.pangrova.connector.api.index.NativeIndexCapability;
 import org.pangrova.connector.api.index.NativeIndexEvaluator;
@@ -364,7 +364,7 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
      *
      * @return the snapshot pin provider, or null
      */
-    public org.pangrova.connector.api.index.SnapshotPinProvider resolveSnapshotPinProvider() {
+    public org.pangrova.connector.api.metadata.SnapshotPinProvider resolveSnapshotPinProvider() {
         requireScope();
         return getMetadata(session.getCatalog().orElseThrow()).getIndexSupport()
                 .flatMap(ConnectorIndexCapabilities::getSnapshotPinProvider).orElse(null);

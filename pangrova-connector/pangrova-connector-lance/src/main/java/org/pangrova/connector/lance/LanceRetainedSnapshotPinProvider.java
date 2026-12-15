@@ -1,7 +1,7 @@
 package org.pangrova.connector.lance;
 
 import org.pangrova.connector.api.index.SnapshotPinOwner;
-import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.connector.api.index.SnapshotPinReference;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
@@ -143,7 +143,8 @@ final class LanceRetainedSnapshotPinProvider implements SnapshotPinProvider {
     }
 
     // This is not index support. Index operations require their own incarnation-aware authority.
-    @Override public void pinSnapshot(String catalogName, String schema, String table, String token, SnapshotPinOwner owner) {
+    @Override public void pinSnapshot(String catalogName, String schema, String table, String token,
+            SnapshotPinOwner owner) {
         throw new UnsupportedOperationException("Use physical-incarnation-bound retention");
     }
     @Override public void validateSnapshotPin(String catalogName, String schema, String table, String token,

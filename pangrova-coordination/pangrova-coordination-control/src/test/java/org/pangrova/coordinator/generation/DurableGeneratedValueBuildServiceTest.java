@@ -397,7 +397,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 selectedJob.stagingGeneration(), selectedJob.sourceSnapshot())).isPresent();
     }
 
-    private static org.pangrova.connector.api.index.SnapshotPinProvider fixtureSourcePins(FixedCatalogRegistry registry) {
+    private static org.pangrova.connector.api.metadata.SnapshotPinProvider fixtureSourcePins(FixedCatalogRegistry registry) {
         return registry.getCatalog("lake").getMetadata(session()).getGeneratedValueSnapshotPinProvider(session())
                 .orElseThrow();
     }

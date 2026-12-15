@@ -258,7 +258,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     }
 
     @Override
-    public Optional<org.pangrova.connector.api.index.SnapshotPinProvider> getRetainedSnapshotPinProvider(
+    public Optional<org.pangrova.connector.api.metadata.SnapshotPinProvider> getRetainedSnapshotPinProvider(
             ConnectorSession session) {
         return controlPlane.map(control ->
                 new LanceRetainedSnapshotPinProvider(catalog, warehouse, session, store, control));
@@ -389,13 +389,14 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         return allocate(table, NativeWriteOperation.CREATE, "INSERT");
     }
     @Override public ConnectorOutputTableHandle createOriginalInputTable(ConnectorSession session,
-            ConnectorTableMetadata metadata, org.pangrova.connector.api.metadata.NativeOriginalInputLimits limits) {
+            ConnectorTableMetadata metadata,
+            org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits limits) {
         return createPrivateBlobDefinition(session, metadata, limits.maximumRows(), limits.maximumObjectBytes(),
                 limits.maximumTotalBytes(), limits.maximumObjects());
     }
 
     @Override public ConnectorOutputTableHandle beginOriginalInputInsert(ConnectorSession session,
-            ConnectorTableHandle table, org.pangrova.connector.api.metadata.NativeOriginalInputLimits limits) {
+            ConnectorTableHandle table, org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits limits) {
         var requested = requireTable(session, table);
         boolean oss = requested.datasetUri().startsWith("oss://");
         var originalScope = oss ? LanceOriginalInputDefinitions.require(session,

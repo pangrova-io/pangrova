@@ -15,7 +15,7 @@ import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntent;
 import org.pangrova.indexing.storage.IndexStorageLayout;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.connector.api.index.FileSystemAccessor;
-import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.slf4j.Logger;

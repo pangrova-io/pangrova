@@ -1,5 +1,6 @@
 package org.pangrova.connector.api.metadata;
 
+import org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits;
 import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.connector.api.enums.DeletionMode;
 import org.pangrova.connector.api.enums.ConnectorFormat;

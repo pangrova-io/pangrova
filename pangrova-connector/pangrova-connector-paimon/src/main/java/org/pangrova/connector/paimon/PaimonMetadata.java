@@ -674,7 +674,7 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
     }
 
     @Override
-    public java.util.Optional<org.pangrova.connector.api.index.ConnectorIndexCapabilities> getIndexSupport() {
+    public java.util.Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getIndexSupport() {
         return java.util.Optional.of(new PaimonIndexCapabilities(this, catalog));
     }
 

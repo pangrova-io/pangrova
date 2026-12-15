@@ -19,7 +19,7 @@ import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.connector.api.enums.ClusteringMode;
 import org.pangrova.connector.api.index.NativeIndexEvaluator;
 import org.pangrova.connector.api.index.ColumnValueReader;
-import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
+import org.pangrova.connector.api.metadata.ConnectorIndexCapabilities;
 import org.pangrova.connector.api.index.SnapshotDataFile;
 import org.pangrova.connector.api.index.CommitEvent;
 import org.pangrova.connector.api.index.CommitListener;

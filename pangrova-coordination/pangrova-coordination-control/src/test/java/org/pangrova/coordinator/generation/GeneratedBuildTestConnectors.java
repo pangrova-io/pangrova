@@ -182,12 +182,12 @@ public final class GeneratedBuildTestConnectors {
                 new java.util.HashSet<>();
 
         @Override
-        public Optional<org.pangrova.connector.api.index.SnapshotPinProvider> getRetainedSnapshotPinProvider(
+        public Optional<org.pangrova.connector.api.metadata.SnapshotPinProvider> getRetainedSnapshotPinProvider(
                 ConnectorSession session) {
             return Optional.of(new RetainedFixturePins());
         }
 
-        private final class RetainedFixturePins implements org.pangrova.connector.api.index.SnapshotPinProvider {
+        private final class RetainedFixturePins implements org.pangrova.connector.api.metadata.SnapshotPinProvider {
             private void require(String token,
                     org.pangrova.connector.api.index.SnapshotPinOwner owner, TableIdentity expected) {
                 if (!snapshot.equals(token) || !expected.equals(new TableIdentity("fixture", "documents-owner",
@@ -243,8 +243,8 @@ public final class GeneratedBuildTestConnectors {
         }
 
         @Override
-        public Optional<org.pangrova.connector.api.index.ConnectorIndexCapabilities> getIndexSupport() {
-            return Optional.of(new org.pangrova.connector.api.index.ConnectorIndexCapabilities() {
+        public Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getIndexSupport() {
+            return Optional.of(new org.pangrova.connector.api.metadata.ConnectorIndexCapabilities() {
                 @Override
                 public Optional<PhysicalSourceOwner> validateSelectedSourceOwner(ConnectorReadSelection source) {
                     return source.physicalOwner();

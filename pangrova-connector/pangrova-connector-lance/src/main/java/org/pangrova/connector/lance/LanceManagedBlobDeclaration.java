@@ -33,10 +33,10 @@ final class LanceManagedBlobDeclaration {
     private LanceManagedBlobDeclaration() {}
 
     /** SQL admission is capped by the remaining sealed parent budget and the Native batch limit. */
-    static org.pangrova.connector.api.metadata.NativeOriginalInputLimits sqlLimits(long acceptedRows) {
+    static org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits sqlLimits(long acceptedRows) {
         long remaining = org.pangrova.protocol.catalog.LanceBlobAppendParent.MAX_ROWS - acceptedRows;
         if (remaining <= 0) throw new IllegalArgumentException("Managed Blob table reached its row budget");
-        return new org.pangrova.connector.api.metadata.NativeOriginalInputLimits(
+        return new org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits(
                 remaining, 8 * MIB, 16 * MIB, 16);
     }
 

@@ -492,7 +492,7 @@ final class QueryPipelineExecutor {
                     new org.pangrova.connector.api.metadata.table.SchemaTableName(target.schema(), target.table()));
             var limits = table.sqlOriginalInputLimits().orElseThrow(() ->
                     new IllegalArgumentException("Target does not admit managed media input"));
-            var singleton = new org.pangrova.connector.api.metadata.NativeOriginalInputLimits(1,
+            var singleton = new org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits(1,
                     limits.maximumObjectBytes(), limits.maximumTotalBytes(), limits.maximumObjects());
             return startOriginalInputInsert(sm, request.statement(), session, new OriginalInputInsertAdmission(
                     session.queryId(), session.tenantId(), target, singleton, request.slice()));

@@ -5,7 +5,7 @@ import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
 import org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.types.value.TypedRow;
-import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;

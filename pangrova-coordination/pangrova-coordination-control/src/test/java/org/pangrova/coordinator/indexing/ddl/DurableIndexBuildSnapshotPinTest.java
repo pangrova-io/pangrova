@@ -11,7 +11,7 @@ import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
-import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.connector.api.index.SnapshotPinReference;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;

@@ -115,9 +115,9 @@ final class NativeIndexMaintenanceTestFixture implements AutoCloseable {
         coordinator = NativeIndexCoverageLifecycleIntegrationTest.buildCoordinator();
         service = new DurableIndexBuildService(jobs, indexes, registry, directory.toUri().toString(), session -> {
             var actual = accessors.forSession(session).resolveSnapshotPinProvider();
-            return (org.pangrova.connector.api.index.SnapshotPinProvider) Proxy.newProxyInstance(
-                    org.pangrova.connector.api.index.SnapshotPinProvider.class.getClassLoader(),
-                    new Class<?>[] {org.pangrova.connector.api.index.SnapshotPinProvider.class},
+            return (org.pangrova.connector.api.metadata.SnapshotPinProvider) Proxy.newProxyInstance(
+                    org.pangrova.connector.api.metadata.SnapshotPinProvider.class.getClassLoader(),
+                    new Class<?>[] {org.pangrova.connector.api.metadata.SnapshotPinProvider.class},
                     (proxy, method, arguments) -> {
                         try {
                             var result = method.invoke(actual, arguments);

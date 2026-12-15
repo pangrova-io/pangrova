@@ -20,7 +20,7 @@ public interface ConnectorTableHandle {
     }
 
     /** A protected INSERT requires a bounded original Arrow producer for this exact table definition. */
-    default java.util.Optional<org.pangrova.connector.api.metadata.NativeOriginalInputLimits> sqlOriginalInputLimits() {
+    default java.util.Optional<NativeOriginalInputLimits> sqlOriginalInputLimits() {
         return java.util.Optional.empty();
     }
 

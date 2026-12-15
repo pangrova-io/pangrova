@@ -16,7 +16,7 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.index.CommitListener;
-import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
+import org.pangrova.connector.api.metadata.ConnectorIndexCapabilities;
 import org.pangrova.connector.api.index.FileSystemAccessor;
 import org.pangrova.connector.api.index.NativeIndexCapability;
 import org.pangrova.connector.api.index.NativeIndexEvaluator;
@@ -633,13 +633,13 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
-    public Optional<org.pangrova.connector.api.index.SnapshotPinProvider> getRetainedSnapshotPinProvider(
+    public Optional<org.pangrova.connector.api.metadata.SnapshotPinProvider> getRetainedSnapshotPinProvider(
             ConnectorSession session) {
         return Optional.of(indexAccessors.retainedSnapshotPinProvider(session));
     }
 
     @Override
-    public Optional<org.pangrova.connector.api.index.SnapshotPinProvider>
+    public Optional<org.pangrova.connector.api.metadata.SnapshotPinProvider>
             getDatasetSourceHoldPinProvider(ConnectorSession session) {
         return Optional.of(indexAccessors.datasetSourceHoldPinProvider(session));
     }

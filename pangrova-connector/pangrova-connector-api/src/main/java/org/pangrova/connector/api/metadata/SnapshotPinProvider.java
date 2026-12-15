@@ -1,7 +1,8 @@
-package org.pangrova.connector.api.index;
+package org.pangrova.connector.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
-import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.index.SnapshotPinReference;
 import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 
 import java.util.List;

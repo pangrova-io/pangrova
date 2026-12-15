@@ -68,7 +68,7 @@ class NativeIndexCoverageRepairIntegrationTest extends ContainerTestBase {
         var coordinator = buildCoordinator();
         var pinTokens = new java.util.ArrayList<org.pangrova.connector.api.index.SnapshotPinOwner>();
         var nativeBuilds = new DurableIndexBuildService(builds, indexes, registry, temporaryDirectory.toString(),
-                session -> new org.pangrova.connector.api.index.SnapshotPinProvider() {
+                session -> new org.pangrova.connector.api.metadata.SnapshotPinProvider() {
                     @Override public void pinSnapshot(String catalog, String schema, String table,
                             String snapshot, org.pangrova.connector.api.index.SnapshotPinOwner owner) {
                         assertThat(session.getUser()).isEqualTo("native-builder");

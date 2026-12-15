@@ -22,7 +22,7 @@ import org.pangrova.indexing.strategy.IndexEngineRegistry;
 import org.pangrova.indexing.config.IndexingConfig;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.storage.IndexStorageManager;
-import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotPinReference;
 import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;

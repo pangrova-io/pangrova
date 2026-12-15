@@ -1,5 +1,6 @@
 package org.pangrova.connector.api.metadata;
 
+import org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.enums.NativeWriteOperation;

@@ -44,7 +44,8 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
     }
 
     @Override
-    public java.util.Optional<org.pangrova.connector.api.metadata.NativeOriginalInputLimits> sqlOriginalInputLimits() {
+    public java.util.Optional<org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits>
+            sqlOriginalInputLimits() {
         if (!datasetUri.startsWith("s3://") || !LanceManagedBlobDeclaration.declared(properties)) {
             return java.util.Optional.empty();
         }

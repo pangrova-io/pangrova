@@ -6,7 +6,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.enums.RetainedSnapshotUse;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
-import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;

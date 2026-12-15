@@ -166,7 +166,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         IndexConsistencyChecker checker = null;
         try {
             var nativeBuilds = new DurableIndexBuildService(builds, indexes, registry, temporaryDirectory.toString(),
-                    session -> new org.pangrova.connector.api.index.SnapshotPinProvider() {
+                    session -> new org.pangrova.connector.api.metadata.SnapshotPinProvider() {
                         @Override public void pinSnapshot(String catalog, String schema, String table,
                                 String snapshot, org.pangrova.connector.api.index.SnapshotPinOwner owner) {}
                         @Override public void unpinSnapshot(String catalog, String schema, String table,
@@ -241,7 +241,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         var coordinator = buildCoordinator();
         var pinTokens = new java.util.ArrayList<org.pangrova.connector.api.index.SnapshotPinOwner>();
         var nativeBuilds = new DurableIndexBuildService(builds, indexes, registry, temporaryDirectory.toString(),
-                session -> new org.pangrova.connector.api.index.SnapshotPinProvider() {
+                session -> new org.pangrova.connector.api.metadata.SnapshotPinProvider() {
                     @Override public void pinSnapshot(String catalog, String schema, String table, String snapshot,
                             org.pangrova.connector.api.index.SnapshotPinOwner owner) {
                         assertThat(session.getUser()).isEqualTo("native-builder");
@@ -412,7 +412,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         CatalogRegistry registry = registry(forwardSnapshotMetadata());
         IndexBuildCoordinator coordinator = buildCoordinator();
         var nativeBuilds = new DurableIndexBuildService(builds, indexes, registry, temporaryDirectory.toString(),
-                session -> new org.pangrova.connector.api.index.SnapshotPinProvider() {
+                session -> new org.pangrova.connector.api.metadata.SnapshotPinProvider() {
                     @Override public void pinSnapshot(String catalog, String schema, String table,
                             String snapshot, org.pangrova.connector.api.index.SnapshotPinOwner owner) {}
                     @Override public void unpinSnapshot(String catalog, String schema, String table,

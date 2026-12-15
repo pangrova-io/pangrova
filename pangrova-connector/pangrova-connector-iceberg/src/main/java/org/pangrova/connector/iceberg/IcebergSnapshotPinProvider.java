@@ -4,7 +4,7 @@ import org.pangrova.common.connector.SnapshotPinTags;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotPinReference;
-import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
 
 import org.apache.iceberg.BaseTable;

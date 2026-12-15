@@ -20,7 +20,7 @@ import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
-import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.iceberg.IcebergMetadata;
 import org.pangrova.coordinator.query.session.SessionContextConverter;

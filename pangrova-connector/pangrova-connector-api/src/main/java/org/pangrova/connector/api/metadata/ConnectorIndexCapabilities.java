@@ -1,6 +1,12 @@
-package org.pangrova.connector.api.index;
+package org.pangrova.connector.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.connector.api.index.ColumnValueReader;
+import org.pangrova.connector.api.index.FileSystemAccessor;
+import org.pangrova.connector.api.index.NativeIndexCapability;
+import org.pangrova.connector.api.index.NativeIndexEvaluator;
+import org.pangrova.connector.api.index.SnapshotAwareMetadata;
+import org.pangrova.connector.api.index.SnapshotDataFile;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 
@@ -12,7 +18,7 @@ import java.util.Optional;
  *
  * <p>Connectors that support Pangrova's independent indexing layer implement
  * this interface and return it from
- * {@link org.pangrova.connector.api.metadata.ConnectorMetadata#getIndexSupport}.</p>
+ * {@link ConnectorMetadata#getIndexSupport}.</p>
  *
  * <p>All methods have safe defaults so connectors can implement only what
  * they support.</p>

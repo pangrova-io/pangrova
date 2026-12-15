@@ -1,7 +1,7 @@
 package org.pangrova.coordinator.query.execution.dispatch;
 
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.connector.api.metadata.NativeOriginalInputLimits;
+import org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell;

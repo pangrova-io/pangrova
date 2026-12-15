@@ -222,7 +222,7 @@ class LanceManagedBlobDeclarationTest {
         assertThat(ossPrivate.nativeOriginalArrowInputAllocation()).isPresent();
         assertThat(ossPrivate.nativeDatasetFileLimits()).isEmpty();
         assertThat(ossPrivate.table().datasetUri()).startsWith("oss://warehouse/");
-        var limits = new org.pangrova.connector.api.metadata.NativeOriginalInputLimits(1, 8192, 16384, 2);
+        var limits = new org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits(1, 8192, 16384, 2);
         var schedulerOutput = (LanceOutputHandle) metadata.beginOriginalInputInsert(session(), stored, limits);
         assertThat(schedulerOutput.nativeOriginalArrowInputAllocation().orElseThrow().limits()).isEqualTo(limits);
         assertThat(schedulerOutput.table()).isEqualTo(stored);

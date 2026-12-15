@@ -515,9 +515,9 @@ class IndexCommitHandlerStatisticsTest {
         }
 
         @Override
-        public Optional<org.pangrova.connector.api.index.ConnectorIndexCapabilities> getIndexSupport() {
+        public Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getIndexSupport() {
             if (snapshots == null) return Optional.empty();
-            return Optional.of(new org.pangrova.connector.api.index.ConnectorIndexCapabilities() {
+            return Optional.of(new org.pangrova.connector.api.metadata.ConnectorIndexCapabilities() {
                 @Override
                 public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(String schema, String table) {
                     return Optional.of(snapshots);

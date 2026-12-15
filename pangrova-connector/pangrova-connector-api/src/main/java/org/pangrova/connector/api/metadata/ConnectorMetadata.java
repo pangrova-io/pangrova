@@ -428,23 +428,23 @@ public interface ConnectorMetadata
      * Returns the consolidated index support interface for this connector.
      *
      * <p>Connectors that support Pangrova's independent indexing layer override
-     * this to return their {@link org.pangrova.connector.api.index.ConnectorIndexCapabilities}
+     * this to return their {@link org.pangrova.connector.api.metadata.ConnectorIndexCapabilities}
      * implementation, which bundles all index-related capabilities.</p>
      *
      * @return the index support, or empty if not supported
      */
-    default java.util.Optional<org.pangrova.connector.api.index.ConnectorIndexCapabilities> getIndexSupport() {
+    default java.util.Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getIndexSupport() {
         return java.util.Optional.empty();
     }
 
     /** Non-index snapshot retention is bound to the current connector session. */
-    default java.util.Optional<org.pangrova.connector.api.index.SnapshotPinProvider> getRetainedSnapshotPinProvider(
+    default java.util.Optional<org.pangrova.connector.api.metadata.SnapshotPinProvider> getRetainedSnapshotPinProvider(
             ConnectorSession session) {
         return getIndexSupport().flatMap(support -> support.getSnapshotPinProvider());
     }
 
     /** Independent generated-value retention; the existing Dataset/index provider contract is unchanged. */
-    default java.util.Optional<org.pangrova.connector.api.index.SnapshotPinProvider>
+    default java.util.Optional<org.pangrova.connector.api.metadata.SnapshotPinProvider>
             getGeneratedValueSnapshotPinProvider(ConnectorSession session) {
         return getRetainedSnapshotPinProvider(session);
     }
@@ -454,7 +454,7 @@ public interface ConnectorMetadata
      * Dataset publication, source access and read admission are checked independently.
      * Ordinary connectors preserve their existing incarnation-fenced retention behavior.
      */
-    default java.util.Optional<org.pangrova.connector.api.index.SnapshotPinProvider>
+    default java.util.Optional<org.pangrova.connector.api.metadata.SnapshotPinProvider>
             getDatasetSourceHoldPinProvider(ConnectorSession session) {
         return getRetainedSnapshotPinProvider(session);
     }

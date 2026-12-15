@@ -7,7 +7,7 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.coordinator.metadata.ManagedBlobRetainedQualification;
 import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
-import org.pangrova.connector.api.metadata.NativeOriginalInputLimits;
+import org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
