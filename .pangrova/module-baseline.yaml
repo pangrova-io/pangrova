@@ -4112,7 +4112,6 @@ artifacts:
       - org.pangrova.security.authorization
       - org.pangrova.security.authorization.deferred
       - org.pangrova.security.crypto
-      - org.pangrova.security.enums
       - org.pangrova.security.exception
       - org.pangrova.security.mask
       - org.pangrova.security.rowfilter

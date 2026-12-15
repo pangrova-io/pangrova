@@ -1034,8 +1034,8 @@ artifacts:
   pangrova-security-access:
     path: pangrova-security/pangrova-security-access
     moduleName: org.pangrova.security.access
-    packageRoots: [org.pangrova.security.audit, org.pangrova.security.authentication, org.pangrova.security.authorization, org.pangrova.security.crypto, org.pangrova.security.enums, org.pangrova.security.event, org.pangrova.security.exception, org.pangrova.security.mask, org.pangrova.security.rowfilter, org.pangrova.security.session, org.pangrova.security.tenant, org.pangrova.security.testinfra]
-    exports: [org.pangrova.security.audit, org.pangrova.security.authentication, org.pangrova.security.authorization, org.pangrova.security.crypto, org.pangrova.security.enums, org.pangrova.security.event, org.pangrova.security.exception, org.pangrova.security.mask, org.pangrova.security.rowfilter, org.pangrova.security.session, org.pangrova.security.tenant, org.pangrova.security.testinfra]
+    packageRoots: [org.pangrova.security.audit, org.pangrova.security.authentication, org.pangrova.security.authorization, org.pangrova.security.crypto, org.pangrova.security.event, org.pangrova.security.exception, org.pangrova.security.mask, org.pangrova.security.rowfilter, org.pangrova.security.session, org.pangrova.security.tenant, org.pangrova.security.testinfra]
+    exports: [org.pangrova.security.audit, org.pangrova.security.authentication, org.pangrova.security.authorization, org.pangrova.security.crypto, org.pangrova.security.event, org.pangrova.security.exception, org.pangrova.security.mask, org.pangrova.security.rowfilter, org.pangrova.security.session, org.pangrova.security.tenant, org.pangrova.security.testinfra]
     allowedImports: [pangrova-common, pangrova-persistence-jdbc-api, pangrova-persistence-security-api, pangrova-security-api]
     forbiddenImports: [pangrova-persistence-security-postgresql, pangrova-persistence-security-memory, pangrova-persistence-generation-postgresql, pangrova-coordination-control, pangrova-worker, pangrova-parser, pangrova-planner]
     providers: {}

@@ -87,10 +87,8 @@ class BootstrapReachabilityTest {
             "org.pangrova.scheduler.admission.StageScheduler",
             "org.pangrova.scheduler.admission.FairScheduler",
             "org.pangrova.governance.runtime.classification.CatalogTagService",
-            "org.pangrova.governance.runtime.lineage.LineageQueryService",
             "org.pangrova.metadata.relation.ObjectDependencyService",
             "org.pangrova.planner.adaptivequery.StageReplanCoordinator",
-            "org.pangrova.security.tenant.QuotaAlertService",
             "org.pangrova.streaming.commit.TwoPhaseCommitCoordinator"
     );
 
