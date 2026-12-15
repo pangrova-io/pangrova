@@ -11,8 +11,8 @@ import jakarta.ws.rs.core.MediaType;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
-import org.pangrova.protocol.catalog.LanceRecordedPlanObservation;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
+import org.pangrova.worker.catalog.LanceRecordedPlanningHandler;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -29,17 +29,10 @@ public final class LanceRecordedPlanningResource {
     private static final int TOO_MANY_REQUESTS = 429;
     private static final String TLS_CERTIFICATES = "jakarta.servlet.request.X509Certificate";
 
-    /** Must authenticate the Coordinator, resolve its original live run, and join all local Native reads. */
-    @FunctionalInterface
-    public interface Owner {
-        LanceRecordedPlanObservation prepare(X509Certificate caller, LanceRecordedPlanningCommand command)
-                throws IOException;
-    }
-
-    private final Owner owner;
+    private final LanceRecordedPlanningHandler owner;
     private final Semaphore admission;
 
-    public LanceRecordedPlanningResource(Owner owner, int maxConcurrent) {
+    public LanceRecordedPlanningResource(LanceRecordedPlanningHandler owner, int maxConcurrent) {
         this.owner = Objects.requireNonNull(owner);
         if (maxConcurrent <= 0) throw new IllegalArgumentException("Expected bounded Lance planning concurrency");
         this.admission = new Semaphore(maxConcurrent);

@@ -1,5 +1,6 @@
 package org.pangrova.worker.task;
 
+import org.pangrova.worker.task.admission.LanceMaintenanceTaskPort;
 import org.pangrova.worker.task.admission.WorkerAdmissionFences;
 import org.pangrova.protocol.enums.ReportedTaskState;
 import org.pangrova.worker.enums.TaskAdmissionOwnerKind;
@@ -29,7 +30,7 @@ import org.pangrova.common.concurrency.ThreadSafe;
  * AtomicReference per state, AtomicLong IDs, and volatile callbacks.</p>
  */
 @ThreadSafe
-public class TaskManager implements AutoCloseable {
+public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
 
     private static final Logger LOG = LoggerFactory.getLogger(TaskManager.class);
 
@@ -50,6 +51,11 @@ public class TaskManager implements AutoCloseable {
     /** Live process and owner checks borrowed by trusted read qualification at Worker startup. */
     public WorkerAdmissionFences.CurrentOwner currentAdmissionOwner() {
         return admissionFences.currentOwner();
+    }
+
+    @Override
+    public WorkerAdmissionFences.CurrentOwner currentOwner() {
+        return currentAdmissionOwner();
     }
 
     void verifyWorkerExecutionIdentity(org.pangrova.protocol.v2.TaskAttemptId attempt) {

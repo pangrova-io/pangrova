@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.worker.enums.TaskAdmissionOwnerKind;
+import org.pangrova.worker.task.admission.LanceMaintenanceTaskPort;
 import org.pangrova.protocol.v2.ErrorClass;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.ExecutionError;
@@ -16,7 +17,7 @@ import java.util.Objects;
 
 /** Owns one original private Lance maintenance attempt until actual Native release. */
 @Internal
-public final class LanceMaintenanceAdmission {
+public final class LanceMaintenanceAdmission implements LanceMaintenanceTaskPort.Admission {
     private final TaskManager tasks;
     private final TaskAdmissionSealRequest seal;
     private final TaskAdmissionRegistry.Reservation reservation;
@@ -31,17 +32,20 @@ public final class LanceMaintenanceAdmission {
     }
 
     /** The active Native handle receives seal cancellation, including cancellation before it was opened. */
+    @Override
     public void onCancel(Runnable cancelNative) {
         tasks.taskAdmissions.bindLanceMaintenanceCancellation(seal, kind, Objects.requireNonNull(cancelNative));
     }
 
     /** Enables a new Native action or return only while its original task is still live and unsealed. */
+    @Override
     public void requireOriginal() {
         tasks.currentAdmissionOwner().verifyCurrentOwner(seal.getAttempt());
         reservation.checkCanPublish();
     }
 
     /** Called only after Native, its plugin and source declaration have joined and released. */
+    @Override
     public void joined() {
         // This is exit-only evidence. The authenticated reply, not this exit receipt, owns the plan result.
         boolean planning = kind == TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING;

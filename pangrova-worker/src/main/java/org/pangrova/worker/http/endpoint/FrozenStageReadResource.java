@@ -11,13 +11,12 @@ import jakarta.ws.rs.core.MediaType;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.storage.FrozenStageReadCommand;
-import org.pangrova.worker.copy.StageFrozenFileReadback.Readback;
+import org.pangrova.worker.copy.FrozenStageReadHandler;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.security.cert.X509Certificate;
 import java.util.Objects;
-import java.util.UUID;
 import java.util.concurrent.Semaphore;
 
 /** Independently installed, private readback; neither consumes preparation tickets nor submits a write. */
@@ -29,25 +28,11 @@ public final class FrozenStageReadResource {
     private static final int TOO_MANY_REQUESTS = 429;
     private static final String TLS_CERTIFICATES = "jakarta.servlet.request.X509Certificate";
 
-    /** Authenticates this Coordinator and reconciles the original issued attempt before allowing physical reads. */
-    @FunctionalInterface
-    public interface Owner {
-        /** Claims and joins one admitted read under the original authenticated caller. */
-        JoinedRead read(X509Certificate coordinator, FrozenStageReadCommand command) throws IOException;
-    }
-
-    public record JoinedRead(UUID issuanceEventId, Readback evidence) {
-        public JoinedRead {
-            Objects.requireNonNull(issuanceEventId);
-            Objects.requireNonNull(evidence);
-        }
-    }
-
-    private final Owner owner;
+    private final FrozenStageReadHandler owner;
     private final Semaphore admission;
 
     /** Sets the upper bound on concurrently entered private reads. */
-    public FrozenStageReadResource(Owner owner, int maxConcurrent) {
+    public FrozenStageReadResource(FrozenStageReadHandler owner, int maxConcurrent) {
         this.owner = Objects.requireNonNull(owner);
         if (maxConcurrent <= 0) throw new IllegalArgumentException("Expected bounded Stage read concurrency");
         this.admission = new Semaphore(maxConcurrent);

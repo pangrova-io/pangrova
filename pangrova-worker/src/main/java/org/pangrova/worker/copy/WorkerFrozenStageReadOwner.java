@@ -9,7 +9,6 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.storage.FrozenStageReadAssignment;
 import org.pangrova.protocol.storage.FrozenStageReadCommand;
-import org.pangrova.worker.http.endpoint.FrozenStageReadResource;
 
 import java.io.IOException;
 import java.security.cert.X509Certificate;
@@ -19,7 +18,7 @@ import java.util.Objects;
 
 /** Joins one admitted frozen read and its dedicated provider before returning any observation. */
 @Internal
-public final class WorkerFrozenStageReadOwner implements FrozenStageReadResource.Owner {
+public final class WorkerFrozenStageReadOwner implements FrozenStageReadHandler {
     private static final int MAX_WINDOW_BYTES = 1024 * 1024;
 
     /** Authenticates the caller and resolves only the exact recorded issuance in the private control plane. */
@@ -89,7 +88,7 @@ public final class WorkerFrozenStageReadOwner implements FrozenStageReadResource
     }
 
     @Override
-    public FrozenStageReadResource.JoinedRead read(X509Certificate coordinator, FrozenStageReadCommand command)
+    public FrozenStageReadHandler.JoinedRead read(X509Certificate coordinator, FrozenStageReadCommand command)
             throws IOException {
         var issued = original.requireOriginal(coordinator, command);
         var assignment = issued.assignment();
@@ -116,6 +115,6 @@ public final class WorkerFrozenStageReadOwner implements FrozenStageReadResource
             }
         }
         issued.recordJoined(result.verifiedBytes());
-        return new FrozenStageReadResource.JoinedRead(command.issuanceEventId(), result);
+        return new FrozenStageReadHandler.JoinedRead(command.issuanceEventId(), result);
     }
 }

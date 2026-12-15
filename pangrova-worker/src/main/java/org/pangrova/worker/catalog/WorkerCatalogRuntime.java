@@ -561,7 +561,8 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     public CatalogLanceRecordedPlanningOwner lanceRecordedPlanningOwner(
             org.pangrova.worker.resource.memory.NodeMemoryPool memory,
             org.pangrova.worker.resource.memory.MemoryArbitrator arbitrator,
-            org.pangrova.worker.task.TaskManager tasks, CatalogLanceRecordedPlanningOwner.OriginalResolver resolver) {
+            org.pangrova.worker.task.admission.LanceMaintenanceTaskPort tasks,
+            CatalogLanceRecordedPlanningOwner.OriginalResolver resolver) {
         return new CatalogLanceRecordedPlanningOwner(new CatalogLancePlanningResources(catalogs, plugins),
                 memory, arbitrator, tasks, resolver);
     }
@@ -571,7 +572,8 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     public CatalogLanceFinalizationOwner lanceFinalizationOwner(
             org.pangrova.worker.resource.memory.NodeMemoryPool memory,
             org.pangrova.worker.resource.memory.MemoryArbitrator arbitrator, String workerId,
-            org.pangrova.worker.task.TaskManager tasks, CatalogLanceFinalizationOwner.OriginalResolver resolver) {
+            org.pangrova.worker.task.admission.LanceMaintenanceTaskPort tasks,
+            CatalogLanceFinalizationOwner.OriginalResolver resolver) {
         return new CatalogLanceFinalizationOwner(new CatalogLanceFinalizationResources(catalogs, plugins),
                 memory, arbitrator, workerId, tasks, resolver);
     }

@@ -12,10 +12,9 @@ import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
-import org.pangrova.worker.http.endpoint.LanceFinalizationResource;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.resource.memory.NodeMemoryPool;
-import org.pangrova.worker.task.TaskManager;
+import org.pangrova.worker.task.admission.LanceMaintenanceTaskPort;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -29,7 +28,7 @@ import java.util.function.Supplier;
 
 /** Uses Worker-local catalog and Native ownership only after a trusted host resolves the issued role. */
 @Internal
-public final class CatalogLanceFinalizationOwner implements LanceFinalizationResource.Owner {
+public final class CatalogLanceFinalizationOwner implements LanceFinalizationHandler {
     /** The serving host authenticates the Coordinator certificate and resolves the original current task. */
     @FunctionalInterface
     public interface OriginalResolver {
@@ -139,13 +138,13 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
     private final NodeMemoryPool memory;
     private final MemoryArbitrator arbitrator;
     private final String workerId;
-    private final TaskManager tasks;
+    private final LanceMaintenanceTaskPort tasks;
     private final OriginalResolver resolver;
     private final LanceFinalizationObserverReplies observerReplies =
             new LanceFinalizationObserverReplies(Clock.systemUTC(), CompactionStageFrames.MAX_REPLY_BYTES);
 
     CatalogLanceFinalizationOwner(CatalogLanceFinalizationResources catalog, NodeMemoryPool memory,
-            MemoryArbitrator arbitrator, String workerId, TaskManager tasks,
+            MemoryArbitrator arbitrator, String workerId, LanceMaintenanceTaskPort tasks,
             OriginalResolver resolver) {
         this.catalog = Objects.requireNonNull(catalog);
         this.memory = Objects.requireNonNull(memory);
@@ -178,7 +177,7 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
             admission.requireOriginal();
         };
         LanceCompactionFinalJoin observed;
-        try (var scope = catalog.open(original, memory, arbitrator, workerId, tasks.currentAdmissionOwner(),
+        try (var scope = catalog.open(original, memory, arbitrator, workerId, tasks.currentOwner(),
                 issued.originalSource(), current, issued.requireDurable())) {
             admission.onCancel(scope::cancel);
             current.run();
@@ -216,7 +215,7 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
 
     private void requireCurrentRole(Issued issued) {
         issued.requireLiveRegistration().run();
-        var current = tasks.currentAdmissionOwner();
+        var current = tasks.currentOwner();
         var assignment = issued.context().role().assignment();
         assignment.requireLocal(workerId, current.workerExecutionIdentity());
         current.verifyCurrentOwner(issued.seal().getAttempt());

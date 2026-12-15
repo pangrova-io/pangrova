@@ -13,6 +13,7 @@ import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalReply;
 import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
+import org.pangrova.worker.catalog.LanceFinalizationHandler;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -30,29 +31,16 @@ public final class LanceFinalizationResource {
     private static final int TOO_MANY_REQUESTS = 429;
     private static final String TLS_CERTIFICATES = "jakarta.servlet.request.X509Certificate";
 
-    /** Must check the original Coordinator's trust binding and return only a genuinely joined role. */
-    @FunctionalInterface
-    public interface Owner {
-        LanceCompactionFinalJoin execute(X509Certificate caller, LanceCompactionFinalCommand command)
-                throws IOException;
-
-        /** Only reopens an original joined observer reply, without admitting or running a task. */
-        default Optional<LanceCompactionFinalJoin> reopenReply(X509Certificate caller,
-                LanceCompactionFinalCommand command) throws IOException {
-            return Optional.empty();
-        }
-    }
-
     @FunctionalInterface
     private interface Action {
         Optional<LanceCompactionFinalJoin> read(X509Certificate caller, LanceCompactionFinalCommand command)
                 throws IOException;
     }
 
-    private final Owner owner;
+    private final LanceFinalizationHandler owner;
     private final Semaphore admission;
 
-    public LanceFinalizationResource(Owner owner, int maxConcurrent) {
+    public LanceFinalizationResource(LanceFinalizationHandler owner, int maxConcurrent) {
         this.owner = Objects.requireNonNull(owner);
         if (maxConcurrent <= 0) throw new IllegalArgumentException("Expected a bounded Lance maintenance host");
         this.admission = new Semaphore(maxConcurrent);

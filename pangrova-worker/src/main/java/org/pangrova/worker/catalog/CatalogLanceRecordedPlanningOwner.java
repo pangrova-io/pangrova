@@ -7,10 +7,9 @@ import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.protocol.catalog.LanceRecordedPlanObservation;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
-import org.pangrova.worker.http.endpoint.LanceRecordedPlanningResource;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.resource.memory.NodeMemoryPool;
-import org.pangrova.worker.task.TaskManager;
+import org.pangrova.worker.task.admission.LanceMaintenanceTaskPort;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -19,7 +18,7 @@ import java.util.Objects;
 
 /** Executes only a previously admitted read-only Native planning task and joins its Worker-owned scope. */
 @Internal
-public final class CatalogLanceRecordedPlanningOwner implements LanceRecordedPlanningResource.Owner {
+public final class CatalogLanceRecordedPlanningOwner implements LanceRecordedPlanningHandler {
     /** Authenticates the Coordinator and retrieves only the original admitted Worker planning task. */
     @FunctionalInterface
     public interface OriginalResolver {
@@ -47,11 +46,11 @@ public final class CatalogLanceRecordedPlanningOwner implements LanceRecordedPla
     private final CatalogLancePlanningResources catalog;
     private final NodeMemoryPool memory;
     private final MemoryArbitrator arbitrator;
-    private final TaskManager tasks;
+    private final LanceMaintenanceTaskPort tasks;
     private final OriginalResolver resolver;
 
     CatalogLanceRecordedPlanningOwner(CatalogLancePlanningResources catalog, NodeMemoryPool memory,
-            MemoryArbitrator arbitrator, TaskManager tasks, OriginalResolver resolver) {
+            MemoryArbitrator arbitrator, LanceMaintenanceTaskPort tasks, OriginalResolver resolver) {
         this.catalog = Objects.requireNonNull(catalog);
         this.memory = Objects.requireNonNull(memory);
         this.arbitrator = Objects.requireNonNull(arbitrator);
