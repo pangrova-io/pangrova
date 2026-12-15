@@ -122,6 +122,9 @@ final class KernelRetainedFullAllocationFixture {
             if (runtime.mode() != MaterializationRuntimeQualification.KERNEL_RETAINED_PLAN_FAILURE) {
                 requireQuarantinedNotDrained(runtime, result.attempt());
             }
+            if (runtime.mode() == MaterializationRuntimeQualification.KERNEL_RETAINED_EXECUTION_FAILURE_UPGRADE) {
+                upgradeHistoricalQuarantine(runtime, result.attempt());
+            }
             tracker.sealQueryIssuance(anchor.executionId());
             states.appendOwnedTerminalSync(event(anchor, "FAILED", new QueryTerminalOutcome(ResultDisposition.NONE,
                     new QueryFailure("VALIDATION", "EXECUTION", result.failure().getMessage()), null)), anchor);
@@ -358,11 +361,6 @@ final class KernelRetainedFullAllocationFixture {
         Set<String> originalRefs = Set.copyOf(runtime.source().refs().keySet());
         assertThat(originalRefs).contains(tag);
         var store = new JdbcMaterializationRetainedReadReleases(runtime.fixture().db());
-        if (runtime.mode() == MaterializationRuntimeQualification.KERNEL_RETAINED_EXECUTION_FAILURE_UPGRADE) {
-            upgradeQuarantinedAllocation(runtime, id, store);
-            runtime.provider().resolveExactSnapshot(pin);
-            assertThat(candidateIdentity(runtime, candidate)).isEqualTo(physical);
-        }
         assertThat(store.pendingAfter(Optional.empty(), 1)).containsExactly(new PendingMember(id, RetainedReadRole.TARGET));
         var intent = store.begin(id, RetainedReadRole.TARGET);
         assertThat(intent.confirmed()).isFalse();
@@ -408,20 +406,48 @@ final class KernelRetainedFullAllocationFixture {
                 .noneMatch(eligible -> eligible.id().equals(generation.id()));
     }
 
-    private static void upgradeQuarantinedAllocation(Runtime runtime, AttemptId id,
-            JdbcMaterializationRetainedReadReleases store) throws java.sql.SQLException {
+    private static void upgradeHistoricalQuarantine(Runtime runtime, AttemptId id) throws java.sql.SQLException {
         // The new bounded scheduling hint is not authority: the old V230 function still refuses this role.
-        assertThat(store.pendingAfter(Optional.empty(), 1)).containsExactly(new PendingMember(id, RetainedReadRole.TARGET));
-        assertThatThrownBy(() -> store.begin(id, RetainedReadRole.TARGET))
+        assertThat(new JdbcMaterializationRetainedReadReleases(runtime.fixture().db())
+                .pendingAfter(Optional.empty(), 1)).isEmpty();
+        assertThatThrownBy(() -> new JdbcMaterializationRetainedReadReleases(runtime.fixture().db())
+                .begin(id, RetainedReadRole.TARGET))
                 .hasMessageContaining("begin retained read release").rootCause().hasMessageContaining("settled original attempt");
         var previous = originalRows(runtime, id);
-        var flyway = Flyway.configure().dataSource(runtime.fixture().db()).locations("classpath:db/migration")
+        var v232 = Flyway.configure().dataSource(runtime.fixture().db()).locations("classpath:db/migration")
                 .target("232").load();
-        assertThat(flyway.migrate().migrationsExecuted).isOne();
-        flyway.validate();
-        assertThat(flyway.info().applied()).hasSize(218);
-        assertThat(flyway.migrate().migrationsExecuted).isZero();
-        assertThat(originalRows(runtime, id)).containsExactlyElementsOf(previous);
+        assertThat(v232.migrate().migrationsExecuted).isOne();
+        v232.validate();
+        assertThat(v232.info().applied()).hasSize(218);
+        assertThat(v232.migrate().migrationsExecuted).isZero();
+        assertOriginalEvidencePreserved(previous, originalRows(runtime, id));
+        var current = Flyway.configure().dataSource(runtime.fixture().db()).locations("classpath:db/migration").load();
+        assertThat(current.migrate().migrationsExecuted).isPositive();
+        current.validate();
+        assertThat(current.migrate().migrationsExecuted).isZero();
+        assertOriginalEvidencePreserved(previous, originalRows(runtime, id));
+    }
+
+    private static void assertOriginalEvidencePreserved(List<String> previous, List<String> current) {
+        assertThat(current).hasSameSizeAs(previous);
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        for (int index = 0; index < previous.size(); index++) {
+            String before = previous.get(index);
+            String after = current.get(index);
+            int separator = before.indexOf('=');
+            assertThat(after.substring(0, after.indexOf('='))).isEqualTo(before.substring(0, separator));
+            try {
+                var expected = json.readTree(before.substring(separator + 1));
+                var actual = json.readTree(after.substring(after.indexOf('=') + 1));
+                expected.fields().forEachRemaining(field -> {
+                    assertThat(actual.has(field.getKey())).as("original evidence column %s", field.getKey()).isTrue();
+                    assertThat(actual.get(field.getKey())).as("original evidence column %s", field.getKey())
+                            .isEqualTo(field.getValue());
+                });
+            } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
+                throw new AssertionError("cannot compare preserved original evidence", failure);
+            }
+        }
     }
 
     private static List<String> originalRows(Runtime runtime, AttemptId id) throws java.sql.SQLException {
