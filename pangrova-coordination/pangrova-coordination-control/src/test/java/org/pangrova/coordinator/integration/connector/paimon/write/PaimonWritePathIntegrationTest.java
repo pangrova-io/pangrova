@@ -84,7 +84,7 @@ class PaimonWritePathIntegrationTest {
         metadata = new PaimonMetadata(catalog, CATALOG_NAME, registry);
         metadata.beginQuery(QUERY.authority());
         splitManager = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry);
-        pageSinkProvider = new PaimonPageSinkProvider(catalog);
+        pageSinkProvider = new PaimonPageSinkProvider(catalog, warehouse.resolve("io").toString());
         pageSourceProvider = new PaimonPageSourceProvider(registry);
     }
 

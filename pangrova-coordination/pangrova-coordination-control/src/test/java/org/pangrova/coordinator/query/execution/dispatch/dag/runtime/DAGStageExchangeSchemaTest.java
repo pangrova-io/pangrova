@@ -17,7 +17,7 @@ import org.pangrova.planner.api.fragment.SerializedPlanFragment;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.cost.distribution.PangrovaDistribution;
 import org.pangrova.planner.cost.distribution.PangrovaExchange;
-import org.pangrova.planner.analysis.PlannedQuery;
+import org.pangrova.planner.analysis.PlanResult;
 import org.pangrova.protocol.substrait.SubstraitRelationLayout;
 import org.pangrova.protocol.v2.RelationDetailEnvelope;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -119,7 +119,8 @@ class DAGStageExchangeSchemaTest {
         var node = compiled.plan();
         var exchange = new PangrovaExchange(node.getCluster(), node.getTraitSet(), node,
                 PangrovaDistribution.SINGLETON, 1);
-        var dag = StageDAG.fromFragmentedPlan(PlannedQuery.forTesting(exchange).fragment(1));
+        var dag = StageDAG.fromFragmentedPlan(
+                new PlanResult(exchange, List.of()).toPlannedQuery().fragment(1));
         assertThat(dag.stageEdges()).hasSize(1);
         var edge = dag.stageEdges().get(0);
         var producer = dag.findStageNode(edge.upstreamStageId());

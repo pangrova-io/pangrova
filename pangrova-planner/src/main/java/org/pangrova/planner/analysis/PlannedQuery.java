@@ -539,12 +539,4 @@ public final class PlannedQuery {
     PlannedQuery withPlan(RelNode newPlan) {
         return new PlannedQuery(newPlan, columnNames, physicalToLogical);
     }
-
-    /**
-     * Test-only factory: wraps a raw RelNode as a PlannedQuery with empty metadata.
-     * Production code MUST use {@link SqlCompiler#compileToPlannedQuery} instead.
-     */
-    public static PlannedQuery forTesting(RelNode plan) {
-        return new PlannedQuery(plan, List.of(), Map.of());
-    }
 }

@@ -1,7 +1,6 @@
 package org.pangrova.coordinator.maintenance;
 
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
-import org.pangrova.common.VisibleForTesting;
 import org.pangrova.coordinator.maintenance.GcCoordinatorReport.DomainObservation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -212,22 +211,6 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
             observations.put(domain, DomainObservation.withoutResult(status));
         }
         return observations;
-    }
-
-    /**
-     * Returns true if a GC cycle is currently running.
-     */
-    @VisibleForTesting
-    boolean isRunning() {
-        return running.get();
-    }
-
-    /**
-     * Returns the set of registered GC domains.
-     */
-    @VisibleForTesting
-    java.util.Set<GcDomain> registeredDomains() {
-        return java.util.Set.copyOf(executors.keySet());
     }
 
     @Override

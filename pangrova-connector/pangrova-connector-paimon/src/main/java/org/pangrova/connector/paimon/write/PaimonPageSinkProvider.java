@@ -29,11 +29,6 @@ public class PaimonPageSinkProvider implements ConnectorPageSinkProvider {
     private final Catalog catalog;
     private final String tempDir;
 
-    /** Test-only constructor with default temp directory. */
-    public PaimonPageSinkProvider(Catalog catalog) {
-        this(catalog, System.getProperty("java.io.tmpdir") + "/paimon-io");
-    }
-
     public PaimonPageSinkProvider(Catalog catalog, String tempDir) {
         this.catalog = catalog;
         this.tempDir = tempDir;
