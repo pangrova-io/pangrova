@@ -844,28 +844,10 @@ Long-running queries (such as large table scans or complex JOINs) may encounter 
 
 ![Query-Level Token Lifecycle](../../website/static/img/diagrams/generated/security-21-2679a0634f.svg)
 
-```java
-/**
- * Query-level token binding
- */
-public class QueryTokenBinder {
-
-    /**
-     * At query submission: validate token → extract identity → bind to QueryContext
-     * Query execution thereafter no longer depends on the original token
-     */
-    public QueryContext bindToken(AuthenticationResult authResult, QueryRequest request) {
-        UserIdentity identity = authResult.getUserIdentity();
-
-        return QueryContext.builder()
-            .queryId(generateQueryId())
-            .userIdentity(identity)           // Bind identity, do not retain the token
-            .authenticatedAt(Instant.now())
-            .sessionProperties(request.getSessionProperties())
-            .build();
-    }
-}
-```
+The coordinator validates credentials once at query submission and carries only
+the authenticated identity and session properties into the query's execution
+context; execution does not retain or revalidate the bearer credential per stage.
+Authentication is fail-closed at the server entry point.
 
 ### 8.2 Security Configuration Reference
 
@@ -1006,7 +988,7 @@ This section defines the metrics and tracing integration points for the security
 | `pangrova.security.authz.latency` | AccessControl | Authorization check latency |
 | `pangrova.security.rls.filters_injected` | AccessControl | RLS filters injected |
 | `pangrova.security.column_masks.applied` | AccessControl | Column masks applied |
-| `pangrova.security.audit.events` | AuditLogger | Audit events recorded |
+| `pangrova.security.audit.events` | AuditEventEmitter | Audit events recorded |
 
 ### 11.2 Tracing Spans
 
@@ -1061,7 +1043,7 @@ See [14 §7](./observability.md) for structured logging format.
 > ```
 
 
-> **Security Error Codes**: Security-related error codes are defined in [resilience.md §2.2](./resilience.md) at range 1800–1899: `AUTHENTICATION_FAILED(1801)`, `TOKEN_EXPIRED(1802)`, `RLS_POLICY_ERROR(1803)`, `COLUMN_MASK_ERROR(1804)`, `AUDIT_WRITE_FAILED(1805)`. These codes cover authentication failures, token expiry, RLS/masking policy errors, and audit write failures. All security components (Authenticator, AccessControl, AuditLogger) should throw `PangrovaException` with the corresponding error code from this range.
+> **Security Error Codes**: Security-related error codes are defined in [resilience.md §2.2](./resilience.md) at range 1800–1899: `AUTHENTICATION_FAILED(1801)`, `TOKEN_EXPIRED(1802)`, `RLS_POLICY_ERROR(1803)`, `COLUMN_MASK_ERROR(1804)`, `AUDIT_WRITE_FAILED(1805)`. These codes cover authentication failures, token expiry, RLS/masking policy errors, and audit write failures. All security components (Authenticator, AccessControl, and audit emitters) should throw `PangrovaException` with the corresponding error code from this range.
 
 ## SQL privilege administration
 
