@@ -11,7 +11,7 @@ import org.pangrova.protocol.stage.RetainedStageFileQualification;
 import org.pangrova.security.secret.resolution.SecretResolverRegistry;
 import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
 import org.pangrova.worker.bootstrap.ownership.WorkerRetainedStageFileDeployment;
-import org.pangrova.worker.catalog.CompactionStageChannel;
+import org.pangrova.worker.transport.CompactionStageChannel;
 import org.pangrova.worker.catalog.WorkerRetainedStageFileSource;
 import org.pangrova.worker.copy.WorkerRetainedStageFileReader;
 

@@ -431,7 +431,7 @@ class PrivateExactStageRuntimeTest {
                     composition.frozenStageReadEndpoints())) {
                 var uri = java.net.URI.create("https://localhost:" + transport.address().getPort());
                 var tls = org.pangrova.testing.testkit.security.TestHttpsEndpoint.trustContext(ca.root());
-                try (var channel = new org.pangrova.worker.catalog.CompactionStageChannel(uri, credential, 1, tls)) {
+                try (var channel = new org.pangrova.worker.transport.CompactionStageChannel(uri, credential, 1, tls)) {
                     var source = new org.pangrova.worker.copy.WorkerFrozenStageReadSource(channel,
                             certificate -> certificate.getSubjectX500Principal().getName().equals("CN=coordinator"));
                     assertThatThrownBy(() -> source.requireOriginal(null, command))

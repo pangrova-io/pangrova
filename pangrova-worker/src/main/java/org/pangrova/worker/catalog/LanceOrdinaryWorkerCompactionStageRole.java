@@ -1,5 +1,6 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.worker.transport.CompactionStageChannel;
 import java.nio.file.Path;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.config.PangrovaConfiguration;

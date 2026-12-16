@@ -6,7 +6,7 @@ import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.constants.WorkerOptions;
 import org.pangrova.worker.catalog.WorkerCompactionStageRole;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
-import org.pangrova.worker.catalog.CompactionStageChannel;
+import org.pangrova.worker.transport.CompactionStageChannel;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.file.ObjectStoreAccessorFactory;
 

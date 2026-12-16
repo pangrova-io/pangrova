@@ -16,7 +16,7 @@ import org.pangrova.server.coordinator.bootstrap.IcebergStageDeploymentTestSuppo
 import org.pangrova.server.coordinator.bootstrap.CoordinatorCompactionDeployment;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
-import org.pangrova.worker.catalog.CompactionStageChannel;
+import org.pangrova.worker.transport.CompactionStageChannel;
 import org.pangrova.worker.catalog.IcebergStageControlClient;
 
 import javax.sql.DataSource;

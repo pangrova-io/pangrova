@@ -5,7 +5,7 @@ import org.pangrova.file.api.importing.FrozenStageFile;
 import org.pangrova.protocol.stage.FrozenStageReadAssignment;
 import org.pangrova.protocol.stage.FrozenStageReadCommand;
 import org.pangrova.protocol.stage.FrozenStageReadSourceExchange;
-import org.pangrova.worker.catalog.CompactionStageChannel;
+import org.pangrova.worker.transport.CompactionStageChannel;
 
 import java.io.IOException;
 import java.security.cert.X509Certificate;

@@ -3,7 +3,7 @@ package org.pangrova.server.worker.bootstrap;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.worker.bootstrap.ownership.WorkerLanceRecordedPlanningDeployment;
-import org.pangrova.worker.catalog.CompactionStageChannel;
+import org.pangrova.worker.transport.CompactionStageChannel;
 import org.pangrova.worker.catalog.LanceRecordedPlanningSourceClient;
 
 import java.security.cert.X509Certificate;

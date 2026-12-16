@@ -15,6 +15,7 @@ import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
+import org.pangrova.worker.transport.CompactionStageChannel;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.security.cert.X509Certificate;

@@ -5,6 +5,7 @@ import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 
+import org.pangrova.worker.transport.CompactionStageChannel;
 import java.nio.file.Path;
 
 /** Independently provisioned LOOKUP MOR stage role on the original registered task channel. */

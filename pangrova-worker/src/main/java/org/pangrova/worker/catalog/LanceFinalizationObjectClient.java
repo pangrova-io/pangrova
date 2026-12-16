@@ -19,6 +19,7 @@ import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Recorded;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Session;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Slot;
 
+import org.pangrova.worker.transport.CompactionStageChannel;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;

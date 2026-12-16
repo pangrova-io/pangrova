@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 
+import org.pangrova.worker.transport.CompactionStageChannel;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;

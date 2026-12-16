@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningExchange;
 
+import org.pangrova.worker.transport.CompactionStageChannel;
 import java.io.IOException;
 import java.security.cert.X509Certificate;
 import java.util.Objects;

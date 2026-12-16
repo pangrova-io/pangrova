@@ -5,6 +5,7 @@ import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.protocol.catalog.IcebergCompactionCatalogFormat;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 
+import org.pangrova.worker.transport.CompactionStageChannel;
 import java.nio.file.Path;
 
 /** The original registered Worker channel, projected into the separately installed Iceberg format role. */

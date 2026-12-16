@@ -1,4 +1,4 @@
-package org.pangrova.worker.catalog;
+package org.pangrova.worker.transport;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.client.constants.ApiVersion;
@@ -116,11 +116,12 @@ public final class CompactionStageChannel implements AutoCloseable {
     }
 
     /** Only installed format clients select their compile-time private endpoint, never the request body. */
-    <T> T exchange(String path, Object call, Class<T> type) {
+    public <T> T exchange(String path, Object call, Class<T> type) {
         return exchange(path, call, type, CompactionStageFrames.MAX_REPLY_BYTES);
     }
 
-    <T> T exchange(String path, Object call, Class<T> type, int replyLimit) {
+    /** Sends one private stage exchange with an explicit bounded reply budget. */
+    public <T> T exchange(String path, Object call, Class<T> type, int replyLimit) {
         if (!path.matches("/v1/internal/[a-z0-9-]+") || replyLimit <= 0
                 || replyLimit > CompactionStageFrames.MAX_REPLY_BYTES) {
             throw new IllegalArgumentException("Invalid stage path or reply budget");

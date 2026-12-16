@@ -7,6 +7,7 @@ import org.pangrova.protocol.stage.RetainedStageFileExchange;
 import org.pangrova.protocol.stage.RetainedStageFileWindow;
 import org.pangrova.worker.copy.WorkerRetainedStageFileReader;
 
+import org.pangrova.worker.transport.CompactionStageChannel;
 import java.io.IOException;
 import java.security.cert.X509Certificate;
 import java.util.Objects;

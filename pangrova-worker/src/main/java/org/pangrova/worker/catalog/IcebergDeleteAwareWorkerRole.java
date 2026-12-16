@@ -5,6 +5,7 @@ import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.protocol.catalog.IcebergCompactionCatalogFormat;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 
+import org.pangrova.worker.transport.CompactionStageChannel;
 import java.nio.file.Path;
 
 /** Independent original Worker role for exact unsorted delete-aware compaction. */

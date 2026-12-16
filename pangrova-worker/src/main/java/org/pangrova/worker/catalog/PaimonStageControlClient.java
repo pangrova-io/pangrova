@@ -16,6 +16,7 @@ import org.pangrova.protocol.catalog.PaimonStagedObject;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.v2.TaskRequest;
 
+import org.pangrova.worker.transport.CompactionStageChannel;
 import java.net.URI;
 import java.util.List;
 import java.util.Objects;

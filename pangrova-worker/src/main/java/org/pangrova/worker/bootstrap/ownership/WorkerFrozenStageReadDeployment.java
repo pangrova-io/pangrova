@@ -12,7 +12,7 @@ import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.stage.FrozenStageReadQualification;
 import org.pangrova.security.api.secret.SecretReference;
 import org.pangrova.security.api.secret.SecretResolver;
-import org.pangrova.worker.catalog.CompactionStageChannel;
+import org.pangrova.worker.transport.CompactionStageChannel;
 import org.pangrova.worker.copy.WorkerFrozenStageReadOwner;
 import org.pangrova.worker.copy.WorkerFrozenStageReadSource;
 import org.pangrova.worker.http.WorkerHttpServer;

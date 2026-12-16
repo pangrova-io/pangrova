@@ -10,7 +10,7 @@ import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.pangrova.worker.bootstrap.ownership.WorkerFrozenStageReadDeployment;
-import org.pangrova.worker.catalog.CompactionStageChannel;
+import org.pangrova.worker.transport.CompactionStageChannel;
 
 import java.io.IOException;
 import java.net.URI;

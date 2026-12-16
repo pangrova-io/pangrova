@@ -610,6 +610,8 @@ artifacts:
         - org.pangrova.worker.catalog.IcebergDeleteAwareWorkerRole
         - org.pangrova.worker.catalog.PaimonMowWorkerRole
         - org.pangrova.worker.catalog.LanceOrdinaryWorkerCompactionStageRole
+        - org.pangrova.worker.catalog.PaimonDynamicHashWorkerRole
+        - org.pangrova.worker.catalog.PaimonLookupMorWorkerRole
 
   pangrova-standalone:
     path: pangrova-standalone
@@ -842,7 +844,7 @@ artifacts:
     moduleName: org.pangrova.server.worker
     packageRoots: [org.pangrova.server.worker]
     exports: [org.pangrova.server.worker]
-    allowedImports: [pangrova-server-bootstrap, pangrova-worker, pangrova-config, pangrova-observability-sdk, pangrova-shuffle-api, pangrova-security-access, pangrova-protocol, pangrova-streaming-api, pangrova-streaming-pipeline, pangrova-streaming-worker, pangrova-common, pangrova-transport-http]
+    allowedImports: [pangrova-server-bootstrap, pangrova-worker, pangrova-config, pangrova-observability-sdk, pangrova-shuffle-api, pangrova-security-access, pangrova-security-secrets, pangrova-protocol, pangrova-streaming-api, pangrova-streaming-pipeline, pangrova-streaming-worker, pangrova-common, pangrova-transport-http, pangrova-file, pangrova-filesystem-api]
     forbiddenImports: [pangrova-streaming-source-kafka, pangrova-streaming-formats-builtin, pangrova-operations, pangrova-coordination-control, pangrova-server-coordinator, pangrova-planner, pangrova-filesystem-s3, pangrova-filesystem-oss, pangrova-filesystem-local, pangrova-connector-iceberg, pangrova-connector-paimon, pangrova-connector-lance]
     providers: {}
 

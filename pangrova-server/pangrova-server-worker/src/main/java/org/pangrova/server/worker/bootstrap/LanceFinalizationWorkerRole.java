@@ -3,7 +3,7 @@ package org.pangrova.server.worker.bootstrap;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.worker.bootstrap.ownership.WorkerLanceFinalizationDeployment;
-import org.pangrova.worker.catalog.CompactionStageChannel;
+import org.pangrova.worker.transport.CompactionStageChannel;
 import org.pangrova.worker.catalog.LanceFinalizationTaskClient;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.file.ObjectStoreAccessorFactory;

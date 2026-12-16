@@ -15,6 +15,7 @@ import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Output;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Recorded;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Slot;
 
+import org.pangrova.worker.transport.CompactionStageChannel;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;

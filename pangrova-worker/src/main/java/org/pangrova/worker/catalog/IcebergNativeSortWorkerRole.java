@@ -7,6 +7,7 @@ import org.pangrova.protocol.catalog.IcebergCompactionCatalogFormat;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortBudget;
 
+import org.pangrova.worker.transport.CompactionStageChannel;
 import java.nio.file.Path;
 
 /** Explicit Worker deployment role. An original typed grant must independently match all five allocations. */
