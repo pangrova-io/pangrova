@@ -94,6 +94,7 @@ public final class CoordinatorBootstrap {
     @javax.annotation.concurrent.GuardedBy("this")
     private IcebergEqualityReadQualification icebergEqualityRead;
     private org.pangrova.protocol.catalog.IcebergMixedReadQualification icebergMixedRead;
+    private org.pangrova.protocol.catalog.LanceOssOverwriteQualification lanceOssOverwrite;
     private java.util.Optional<IcebergCompactionCatalogs> icebergCompactionCatalogs = java.util.Optional.empty();
     private org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease<
             org.pangrova.protocol.catalog.PaimonCatalogFormat> paimonFormatLease;
@@ -641,6 +642,10 @@ public final class CoordinatorBootstrap {
             if (mixedRead != null) {
                 nativeDatasetControl.installIcebergMixedRead(mixedRead, nativeReadReceiptPorts);
             }
+            if (lanceOssOverwrite != null) {
+                nativeDatasetControl.installOriginalOssOverwrite(lanceOssOverwrite);
+                nativeReadReceiptPorts.writePlacement().installOssOverwrite(lanceOssOverwrite);
+            }
             releasePolicies.realtimeEvents().install(nativeDatasetControl);
             releasePolicies.generatedSource().ifPresent(role -> role.install(nativeDatasetControl));
             releasePolicies.selectedOssPartition().ifPresent(nativeDatasetControl::installOriginalOssSelectedRead);
@@ -1069,6 +1074,20 @@ public final class CoordinatorBootstrap {
         }
         config.requireAuthenticatedTenancy();
         icebergMixedRead = java.util.Objects.requireNonNull(qualification);
+    }
+
+    synchronized void configureLanceOssOverwrite(TrustedReleaseEvidence.VerifiedRole verified) {
+        if (lanceOssOverwrite != null || !lifecycle.canConfigureStartup()) {
+            throw new IllegalStateException("Lance OSS overwrite release must be configured once before startup");
+        }
+        if (verified.acceptance().role()
+                != org.pangrova.server.bootstrap.enums.TrustedReleaseRole.LANCE_OSS_ORDINARY_OVERWRITE
+                || config.transport().fileCustodyPeerRoster().isEmpty()) {
+            throw new IllegalArgumentException("Lance OSS overwrite requires signed write and task custody evidence");
+        }
+        requireSelectedOssDeployment(config);
+        lanceOssOverwrite = new org.pangrova.protocol.catalog.LanceOssOverwriteQualification(
+                verified.acceptance().cohorts(), verified.observedArtifacts().inventorySha256());
     }
 
     /** Independent verified Paimon OSS authority; default startup never supplies this read role. */

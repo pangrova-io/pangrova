@@ -19,7 +19,7 @@ use tokio::runtime::Runtime;
 use crate::{
     canonical::pangrova::protocol::v2::{checksum, exact_object_revision_ref::Provider,
         ExactObjectRevisionRef, LanceWriteBinding, LanceWriteOperation},
-    managed_reference::ordinary_provider,
+    managed_reference::{ordinary_provider, ordinary_replacement_profile},
     modern_read_ffi::{ffi, runtime},
     modern_staged_writer::{ModernStagedWriter, StagedFileFacts},
     physical_stage::FileStage,
@@ -236,7 +236,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
         let create = binding.operation == LanceWriteOperation::Create as i32;
         let append = binding.operation == LanceWriteOperation::Append as i32;
         let replace = binding.operation == LanceWriteOperation::Overwrite as i32
-            && provider == Provider::S3 && binding.schema_profile == 0;
+            && ordinary_replacement_profile(provider, binding.schema_profile);
         if !(create && binding.expected_read_version == 0 && binding.base_snapshot.is_none()
                 && file.base_manifest.is_none() && options.base_manifest_len == 0
             || (append || replace) && binding.expected_read_version > 0 && binding.base_snapshot.is_some()

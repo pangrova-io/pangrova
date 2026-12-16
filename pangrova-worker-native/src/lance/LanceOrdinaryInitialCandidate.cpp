@@ -71,8 +71,7 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
       ((binding.operation() == pb::LANCE_WRITE_OPERATION_CREATE && binding.expected_read_version() == 0 &&
           !binding.has_base_snapshot() && !reservation.has_base_snapshot() && !binding.ordinary_file().has_base_manifest()) ||
        ((binding.operation() == pb::LANCE_WRITE_OPERATION_APPEND ||
-           (binding.operation() == pb::LANCE_WRITE_OPERATION_OVERWRITE && root.starts_with("s3://") &&
-               binding.schema_profile() == pb::LANCE_DATASET_SCHEMA_PROFILE_STANDARD)) && binding.expected_read_version() > 0 &&
+           ordinaryReplacement(binding, ordinaryFileProviderFromRoot(root))) && binding.expected_read_version() > 0 &&
           binding.has_base_snapshot() && reservation.has_base_snapshot() && binding.ordinary_file().has_base_manifest() &&
           binding.base_snapshot().version() == binding.expected_read_version() &&
           binding.base_snapshot().SerializeAsString() == reservation.base_snapshot().SerializeAsString() &&

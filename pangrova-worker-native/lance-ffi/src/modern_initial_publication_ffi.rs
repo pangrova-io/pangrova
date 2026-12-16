@@ -10,7 +10,8 @@ use crate::{
         LanceReadObjectReceipt, exact_object_revision_ref::Provider,
     },
     joined_owner::{complete_command, native_owner::{open_original_ordinary, LanceCJoinedReadOwner}, JoinedReadTask},
-    managed_reference::{exact_digest32, remaining_commit_time, original_ordinary_object, OriginalOrdinaryObject},
+    managed_reference::{exact_digest32, ordinary_replacement_profile, remaining_commit_time,
+        original_ordinary_object, OriginalOrdinaryObject},
     modern_read_ffi::ffi,
     modern_snapshot_change::{OriginalInitialWinner, prepare_initial_with_frozen_stage_rows,
         prepare_existing_with_frozen_stage_rows, read_original_ordinary_base},
@@ -178,8 +179,8 @@ unsafe fn ordinary_initial_prepare_impl(
         .map_err(|_| "Unknown ordinary operation")?;
     match (operation, original_base.is_some()) {
         (LanceWriteOperation::Create, false) | (LanceWriteOperation::Append, true) => {}
-        (LanceWriteOperation::Overwrite, true) if provider == Provider::S3
-            && profile == LanceDatasetSchemaProfile::Standard => {}
+        (LanceWriteOperation::Overwrite, true)
+            if ordinary_replacement_profile(provider, profile as i32) => {}
         _ => return Err("Original ordinary operation differs from its accepted source".into()),
     }
     let inputs = unsafe { std::slice::from_raw_parts(inputs, count) };

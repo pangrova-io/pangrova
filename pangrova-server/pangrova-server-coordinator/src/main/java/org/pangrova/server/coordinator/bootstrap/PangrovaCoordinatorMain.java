@@ -76,6 +76,8 @@ public final class PangrovaCoordinatorMain {
             CoordinatorRetainedStageFileDeployment.load(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
                     .ifPresent(bootstrap::configureRetainedStageFileRead);
+            configureLanceOssOverwrite(args, bootstrap,
+                    VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class));
             Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdown, "coordinator-shutdown"));
             bootstrap.start();
             LOG.info("event=coordinator_process_started coordinatorId={}", config.coordinatorId());
@@ -89,6 +91,18 @@ public final class PangrovaCoordinatorMain {
             LOG.error("event=coordinator_startup_failed error={}", e.getMessage(), e);
             System.exit(1);
         }
+    }
+
+    private static void configureLanceOssOverwrite(String[] args, CoordinatorBootstrap bootstrap, Path coordinator)
+            throws java.io.IOException, java.security.GeneralSecurityException {
+        var key = VerifiedRoleDeployment.argument(args, "--lance-oss-overwrite-trust-key");
+        var manifest = VerifiedRoleDeployment.argument(args, "--lance-oss-overwrite-release");
+        if (key.isEmpty() && manifest.isEmpty()) return;
+        if (key.isEmpty() || manifest.isEmpty()) {
+            throw new IllegalArgumentException("Lance OSS overwrite requires a separate public key and release proof");
+        }
+        bootstrap.configureLanceOssOverwrite(VerifiedRoleDeployment.verifiedLanceOssOverwrite(
+                key.orElseThrow(), manifest.orElseThrow(), coordinator));
     }
 
     /** Shared normal CLI/embedded role configuration path; opens no resources. */

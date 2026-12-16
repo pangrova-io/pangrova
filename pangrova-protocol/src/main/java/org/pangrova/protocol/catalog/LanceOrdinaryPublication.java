@@ -56,7 +56,7 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
         boolean admitted = switch (operation) {
             case LANCE_WRITE_OPERATION_CREATE -> base.version() == 0;
             case LANCE_WRITE_OPERATION_APPEND -> base.version() > 0;
-            case LANCE_WRITE_OPERATION_OVERWRITE -> base.version() > 0 && base.datasetUri().startsWith("s3://");
+            case LANCE_WRITE_OPERATION_OVERWRITE -> base.version() > 0;
             default -> false;
         };
         if (!admitted || (base.version() == 0) != baseManifest.isEmpty()

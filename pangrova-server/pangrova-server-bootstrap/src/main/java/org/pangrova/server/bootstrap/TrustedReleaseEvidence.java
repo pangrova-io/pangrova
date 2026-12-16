@@ -97,7 +97,7 @@ public final class TrustedReleaseEvidence {
                         OFFICIAL_SCALAR_INDEX_SELECTED_READ -> 1;
                 case PAIMON_OSS_LOGICAL_READ, PAIMON_SNAPSHOT_HISTORY, ICEBERG_RETAINED_EQUALITY_READ,
                         ICEBERG_RETAINED_MIXED_READ -> 32;
-                case LANCE_OSS_SELECTED_PARTITION_READ -> 32;
+                case LANCE_OSS_SELECTED_PARTITION_READ, LANCE_OSS_ORDINARY_OVERWRITE -> 32;
                 case ICEBERG_EXTERNAL_METADATA, PAIMON_EXTERNAL_METADATA,
                         ICEBERG_OSS_EXTERNAL_METADATA, PAIMON_OSS_EXTERNAL_METADATA -> 1;
             };
@@ -108,6 +108,10 @@ public final class TrustedReleaseEvidence {
             if (role == TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("LANCE:OSS:SELECTED_PARTITION_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Expected independent Lance OSS selected read cohorts");
+            }
+            if (role == TrustedReleaseRole.LANCE_OSS_ORDINARY_OVERWRITE && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("LANCE:OSS:ORDINARY_OVERWRITE_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Expected independent Lance OSS ordinary overwrite cohorts");
             }
             if (role == TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("PAIMON211:S3:ACCEPTED_HISTORY_V2:[0-9a-f]{64}"))) {

@@ -246,7 +246,8 @@ public final class LanceOrdinaryFilePlan {
             return binding.getOperation() == (create ? LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
                     : LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND);
         }
-        return "OVERWRITE".equals(mode) && binding.getDatasetUri().startsWith("s3://")
+        return "OVERWRITE".equals(mode) && StorageObjectScope.remoteProvider(binding.getDatasetUri()).isPresent()
+                && (!create || binding.getDatasetUri().startsWith("s3://"))
                 && binding.getSchemaProfile() == LanceDatasetSchemaProfile.LANCE_DATASET_SCHEMA_PROFILE_STANDARD
                 && binding.getOperation() == (create ? LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
                         : LanceWriteOperation.LANCE_WRITE_OPERATION_OVERWRITE);

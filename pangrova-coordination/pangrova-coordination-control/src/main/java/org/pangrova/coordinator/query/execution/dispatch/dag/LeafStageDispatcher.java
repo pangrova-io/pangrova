@@ -132,6 +132,7 @@ final class LeafStageDispatcher {
             List<List<DataSplit>> partitionedSplits,
             List<List<String>> partitionFilePaths,
             List<Long> partitionWork,
+            Optional<java.util.function.Predicate<WorkerInfo>> writePlacement,
             boolean hasArtifacts,
             int taskCount) {}
 
@@ -317,7 +318,8 @@ final class LeafStageDispatcher {
         return new PreparedDispatch(new TaskRequestFactory.FrozenStagePlan(input.boundPlan().planBytes()),
                 ExchangeSourceBuilder.prepare(plan, input.dag(), input.dispatched()),
                 input.workerSelector().bindStagePlacement(input.session().tenantId()),
-                shuffleConfig, partitionedSplits, partitionFilePaths, work, hasArtifactBindings, taskCount);
+                shuffleConfig, partitionedSplits, partitionFilePaths, work, originalOssReplacement(input),
+                hasArtifactBindings, taskCount);
     }
 
     private static void requireOriginalIndexPlacement(LeafDispatch input, int taskCount,
@@ -455,6 +457,10 @@ final class LeafStageDispatcher {
     private WorkerInfo selectCohortWorker(LeafDispatch input, PreparedDispatch prepared, int partition, long work,
             List<OperatorBinding> bindings, Map<WorkerExecutionIdentity, Double> windowWork,
             Map<WorkerExecutionIdentity, Integer> assigned) {
+        var replacement = prepared.writePlacement();
+        if (replacement.isPresent()) {
+            return prepared.placement().selectMatching(input.session().tenantId(), replacement.orElseThrow());
+        }
         var stageWriter = frozenStageWriter(input);
         if (stageWriter.isPresent()) return selectFrozenStageWriter(input, prepared, stageWriter.orElseThrow());
         var retained = retainedFormatPlacement(input, prepared, partition);
@@ -528,6 +534,10 @@ final class LeafStageDispatcher {
 
     private WorkerInfo selectWorker(LeafDispatch input, PreparedDispatch prepared, int partition, long work,
             Map<WorkerExecutionIdentity, Double> windowWork) {
+        var replacement = prepared.writePlacement();
+        if (replacement.isPresent()) {
+            return prepared.placement().selectMatching(input.session().tenantId(), replacement.orElseThrow());
+        }
         var stageWriter = frozenStageWriter(input);
         if (stageWriter.isPresent()) return selectFrozenStageWriter(input, prepared, stageWriter.orElseThrow());
         var retained = retainedFormatPlacement(input, prepared, partition);
@@ -544,6 +554,14 @@ final class LeafStageDispatcher {
                     tenantId, prepared.partitionFilePaths().get(partition), bindings, work, windowWork);
         }
         return prepared.placement().selectForBindings(tenantId, List.of(), bindings);
+    }
+
+    private Optional<java.util.function.Predicate<WorkerInfo>> originalOssReplacement(LeafDispatch input) {
+        return retainedReadPlacement.writePlacement()
+                .forTask(input.writeConfig(), input.session().tenantId(), input.boundPlan().operatorBindings())
+                .map(placement -> frozenStageWriter(input)
+                        .map(frozen -> placement.and(worker -> matchesFrozenStageWriter(frozen, worker)))
+                        .orElse(placement));
     }
 
     private static Optional<org.pangrova.query.api.session.StageImportWritePermit.FrozenNativeWriter>
@@ -591,6 +609,11 @@ final class LeafStageDispatcher {
         var sources = prepared.exchangeInputs().bind(partition, localShuffle ? selectedWorker : null);
         List<DataSplit> taskSplits = prepared.partitionedSplits().get(partition);
         if (input.writeConfig() != null) {
+            prepared.writePlacement().ifPresent(placement -> {
+                if (!placement.test(selectedWorker)) {
+                    throw new IllegalStateException("Original Lance OSS overwrite Worker is no longer qualified");
+                }
+            });
             input.synchronousInsert().ifPresent(proof -> {
                 if (!proof.supportsWorker(selectedWorker)) {
                     throw new IllegalArgumentException(

@@ -40,6 +40,11 @@ public interface NativeDatasetControlPlane {
         throw new UnsupportedOperationException("Realtime event initialization is not qualified");
     }
 
+    /** Original versioned OSS replacement is independent of existing ordinary INSERT capability. */
+    default boolean supportsOriginalOrdinaryOssOverwrite(ConnectorSession session, AcceptedSourceSnapshot accepted) {
+        return false;
+    }
+
     /** Independently reopens an already admitted event table and observes its actual official SDK identity. */
     default void verifyRealtimeEventTable(ConnectorSession session, AcceptedSourceSnapshot accepted,
             byte[] originalAuthorizationScope) {

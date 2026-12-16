@@ -116,6 +116,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 Optional.ofNullable(realtimeEvents), external, Optional.ofNullable(realtimeInitializer),
                 this::currentOriginalOssBlobReadRelease, this::currentOfficialIndexQualification);
         control.installQualifiedOssSelectedRead(this::currentOriginalOssSelectedRead);
+        control.installQualifiedOssOverwrite(this::currentOriginalOssOverwrite);
         return Optional.of(control);
     }
 
@@ -347,6 +348,21 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private synchronized Optional<org.pangrova.protocol.catalog.LanceOssSelectedReadQualification>
             currentOriginalOssSelectedRead() {
         return closed ? Optional.empty() : Optional.ofNullable(originalOssSelectedRead);
+    }
+
+    private org.pangrova.protocol.catalog.LanceOssOverwriteQualification originalOssOverwrite;
+
+    synchronized void installOriginalOssOverwrite(
+            org.pangrova.protocol.catalog.LanceOssOverwriteQualification release) {
+        if (closed || originalOssOverwrite != null) {
+            throw new IllegalStateException("Original OSS overwrite role cannot be replaced");
+        }
+        originalOssOverwrite = java.util.Objects.requireNonNull(release);
+    }
+
+    private synchronized Optional<org.pangrova.protocol.catalog.LanceOssOverwriteQualification>
+            currentOriginalOssOverwrite() {
+        return closed ? Optional.empty() : Optional.ofNullable(originalOssOverwrite);
     }
 
     /** Existing trusted owner installs independently accepted roles for exact live registered processes. */

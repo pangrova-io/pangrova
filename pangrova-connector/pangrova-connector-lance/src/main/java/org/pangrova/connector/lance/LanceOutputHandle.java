@@ -160,7 +160,8 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
             return allocation.operation() == (table.version() == 0
                     ? NativeWriteOperation.CREATE : NativeWriteOperation.APPEND);
         }
-        return "OVERWRITE".equals(mode) && table.datasetUri().startsWith("s3://")
+        return "OVERWRITE".equals(mode) && StorageObjectScope.remoteProvider(table.datasetUri()).isPresent()
+                && (table.version() > 0 || table.datasetUri().startsWith("s3://"))
                 && !LanceRealtimeTableDeclaration.declared(table.properties())
                 && table.columns().stream().noneMatch(column ->
                         column.type() == org.pangrova.types.enums.PangrovaType.VECTOR)

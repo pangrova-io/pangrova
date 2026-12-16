@@ -889,6 +889,9 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     @Override public ConnectorOutputTableHandle beginOverwrite(ConnectorSession session, ConnectorTableHandle table) {
         var pinned = requireTable(session, table);
         requireOrdinaryTable(pinned);
+        if (pinned.datasetUri().startsWith("oss://")) {
+            return newOriginalOssOverwriteOutput(session, pinned);
+        }
         return allocate(pinned, pinned.version() == 0
                 ? NativeWriteOperation.CREATE : NativeWriteOperation.OVERWRITE, "OVERWRITE");
     }
@@ -1046,6 +1049,25 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         }
     }
 
+    private LanceOutputHandle newOriginalOssOverwriteOutput(ConnectorSession session, LanceTableHandle table) {
+        requireWritableDefinition(table);
+        if (table.version() <= 0 || LanceOutputHandle.schemaProfile(table.datasetUri(), table.properties(),
+                table.columns()) != org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD) {
+            throw new UnsupportedOperationException("OSS OVERWRITE requires a positive ordinary standard snapshot");
+        }
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            var base = store.get().ordinaryAppendBase(table);
+            if (!nativeControl().supportsOriginalOrdinaryOssOverwrite(session, base.snapshot().reference())) {
+                throw new UnsupportedOperationException(
+                        "Original ordinary OSS OVERWRITE is not independently qualified");
+            }
+            var allocation = newAllocation(table, NativeWriteOperation.OVERWRITE);
+            return new LanceOutputHandle(table, allocation, "OVERWRITE", base.snapshot().reference(), null,
+                    base.manifest().revision(), LanceOutputHandle.newOrdinaryLimits());
+        }
+    }
+
     private LanceOutputHandle newOriginalOssBlobAppendOutput(LanceTableHandle table,
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
         var parent = store.get().originalOssBlobAppendDefinition(scope, table);
@@ -1058,10 +1080,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
 
     private LanceOutputHandle newOutput(LanceTableHandle table, NativeWriteOperation operation, String mode,
             boolean qualifiedS3) {
-        String writeId = UUID.randomUUID().toString();
-        var allocation = new NativeWriteAllocation(table.datasetUri(), operation, table.version(),
-                table.schemaFence(), writeId, "_pangrova/write-staging/" + writeId, UUID.randomUUID().toString(),
-                table.columns().stream().map(LanceColumn::name).toList());
+        var allocation = newAllocation(table, operation);
         boolean ordinaryS3 = table.datasetUri().startsWith("s3://")
                 && !LanceManagedBlobDeclaration.declared(table.properties())
                 && !LanceRealtimeTableDeclaration.declared(table.properties());
@@ -1086,5 +1105,12 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         return new LanceOutputHandle(table, allocation, mode,
                 table.version() == 0 ? null : store.get().loadSnapshot(table).reference());
     }
+    private static NativeWriteAllocation newAllocation(LanceTableHandle table, NativeWriteOperation operation) {
+        String writeId = UUID.randomUUID().toString();
+        return new NativeWriteAllocation(table.datasetUri(), operation, table.version(),
+                table.schemaFence(), writeId, "_pangrova/write-staging/" + writeId, UUID.randomUUID().toString(),
+                table.columns().stream().map(LanceColumn::name).toList());
+    }
+
     private record LanceColumnHandle(String columnName) implements ColumnHandle {}
 }

@@ -18,6 +18,16 @@ inline size_t ordinaryMaximumFiles(const protocol::v2::OrdinaryDatasetFileIssuan
   return count;
 }
 
+// A typed replacement still requires the caller to prove its original accepted base,
+// versioned provider, and DATA/TRANSACTION custody.
+inline bool ordinaryReplacement(const protocol::v2::LanceWriteBinding& binding,
+    protocol::v2::ExactObjectRevisionRef::Provider provider) {
+  namespace pb = protocol::v2;
+  return binding.operation() == pb::LANCE_WRITE_OPERATION_OVERWRITE &&
+      binding.schema_profile() == pb::LANCE_DATASET_SCHEMA_PROFILE_STANDARD &&
+      (provider == pb::ExactObjectRevisionRef::PROVIDER_S3 || provider == pb::ExactObjectRevisionRef::PROVIDER_OSS);
+}
+
 // Only the original attempt hash and the reserved ordinal define a file name.
 inline std::string ordinaryFileName(std::string_view attemptName, size_t ordinal) {
   if (ordinal >= kMaximumOrdinaryDataFiles) throw std::invalid_argument("Unknown original ordinary file ordinal");

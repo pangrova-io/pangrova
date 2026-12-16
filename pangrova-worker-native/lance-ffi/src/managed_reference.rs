@@ -28,6 +28,20 @@ pub(crate) fn ordinary_provider(uri: &str)
     Ok(provider)
 }
 
+// Ordinary replacement is a schema-preserving transaction over its own
+// versioned remote provider. Callers still bind prior version and custody.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn ordinary_replacement_profile(
+    provider: crate::canonical::pangrova::protocol::v2::exact_object_revision_ref::Provider,
+    profile: i32,
+) -> bool {
+    use crate::canonical::pangrova::protocol::v2::{
+        exact_object_revision_ref::Provider, LanceDatasetSchemaProfile,
+    };
+    matches!(provider, Provider::S3 | Provider::Oss)
+        && profile == LanceDatasetSchemaProfile::Standard as i32
+}
+
 // The original Native ordinary exact provider owner is independent of the
 // selected retained S3 reader. Preserve the latter's admission above.
 #[cfg(feature = "official-candidate")]
@@ -270,4 +284,27 @@ pub(crate) fn lance_object_membership_digest(root_uri: &str, scope: &[u8], objec
         digest.update(exact_digest32(receipt.content_sha256.as_ref())?);
     }
     Ok(digest.finalize().into())
+}
+
+#[cfg(all(test, feature = "official-candidate"))]
+mod ordinary_replacement_tests {
+    use super::*;
+    use crate::canonical::pangrova::protocol::v2::{
+        exact_object_revision_ref::Provider, LanceDatasetSchemaProfile,
+    };
+
+    #[test]
+    fn replacement_only_has_the_versioned_remote_standard_schema_profile() {
+        let standard = LanceDatasetSchemaProfile::Standard as i32;
+        for provider in [Provider::S3, Provider::Oss] {
+            assert!(ordinary_replacement_profile(provider, standard));
+            assert!(!ordinary_replacement_profile(
+                provider, LanceDatasetSchemaProfile::OrdinaryVector as i32,
+            ));
+            assert!(!ordinary_replacement_profile(
+                provider, LanceDatasetSchemaProfile::RealtimeEvent as i32,
+            ));
+        }
+        assert!(ordinary_provider("file:///warehouse/table").is_err());
+    }
 }

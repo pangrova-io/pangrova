@@ -25,6 +25,13 @@ import org.pangrova.query.api.session.QuerySession;
  */
 public final class NativeReadReceiptPorts {
     private volatile Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> resolver;
+    private final NativeWritePlacement writePlacement = new NativeWritePlacement();
+
+    /** Sibling write placement port; read receipt grants never install write qualification. */
+    public NativeWritePlacement writePlacement() {
+        return writePlacement;
+    }
+
     private volatile ScalarQualificationResolver scalarQualification;
     private volatile OfficialQualificationResolver officialQualification;
     private volatile BiPredicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource,

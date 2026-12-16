@@ -1,6 +1,7 @@
 #include "TestTempDirectory.h"
 #include "engine/columnar/ArrowCData.h"
 #include "engine/resource/FileContentIdentity.h"
+#include "engine/resource/OrdinaryFileAllocation.h"
 #include "lance/LanceDatasetPublication.h"
 #include "lance/LanceBlobCandidateVersion.h"
 #include "lance/LanceOrdinaryFileStage.h"
@@ -15,6 +16,23 @@
 namespace pangrova::lance {
 namespace {
 namespace pb = protocol::v2;
+
+TEST(LanceOrdinaryFileStageTest, OriginalStandardReplacementRequiresItsVersionedRemoteProvider) {
+  pb::LanceWriteBinding binding;
+  binding.set_operation(pb::LANCE_WRITE_OPERATION_OVERWRITE);
+  binding.set_schema_profile(pb::LANCE_DATASET_SCHEMA_PROFILE_STANDARD);
+  EXPECT_TRUE(resource::ordinaryReplacement(binding, pb::ExactObjectRevisionRef::PROVIDER_S3));
+  EXPECT_TRUE(resource::ordinaryReplacement(binding, pb::ExactObjectRevisionRef::PROVIDER_OSS));
+  EXPECT_FALSE(resource::ordinaryReplacement(binding, pb::ExactObjectRevisionRef::PROVIDER_UNSPECIFIED));
+  for (auto excluded : {pb::LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR,
+                        pb::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT}) {
+    binding.set_schema_profile(excluded);
+    EXPECT_FALSE(resource::ordinaryReplacement(binding, pb::ExactObjectRevisionRef::PROVIDER_OSS));
+  }
+  binding.set_schema_profile(pb::LANCE_DATASET_SCHEMA_PROFILE_STANDARD);
+  binding.set_operation(pb::LANCE_WRITE_OPERATION_APPEND);
+  EXPECT_FALSE(resource::ordinaryReplacement(binding, pb::ExactObjectRevisionRef::PROVIDER_OSS));
+}
 
 // Positive SDK staging/transaction metadata test. The separate V311
 // integration exercises actual provider receipts; this fixture proves the

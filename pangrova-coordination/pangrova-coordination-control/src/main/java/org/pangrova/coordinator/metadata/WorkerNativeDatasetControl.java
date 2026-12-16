@@ -307,6 +307,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final Optional<SourceExactClosureAuthority> readReceiptAuthority;
     private volatile Supplier<Optional<org.pangrova.protocol.catalog.LanceOssSelectedReadQualification>>
             ossSelectedRead;
+    private volatile Supplier<Optional<org.pangrova.protocol.catalog.LanceOssOverwriteQualification>>
+            ossOverwrite;
     private final Optional<SourceSchemaMutationAuthority> schemaMutationAuthority;
     private final Optional<SourceRowDeletionAuthority> rowMutationAuthority;
     private final Optional<ManagedSourceMutationStorage> mutationStorage;
@@ -1303,6 +1305,46 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             throw new IllegalStateException("Original OSS Dataset read owner already installed");
         }
         ossSelectedRead = Objects.requireNonNull(qualification);
+    }
+
+    /** The ordinary replacement role cannot be installed by a catalog option or a read grant. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installQualifiedOssOverwrite(
+            Supplier<Optional<org.pangrova.protocol.catalog.LanceOssOverwriteQualification>> qualification) {
+        if (ossOverwrite != null) {
+            throw new IllegalStateException("Original OSS overwrite owner already installed");
+        }
+        ossOverwrite = Objects.requireNonNull(qualification);
+    }
+
+    @Override
+    public boolean supportsOriginalOrdinaryOssOverwrite(ConnectorSession session, AcceptedSourceSnapshot accepted) {
+        if (ossOverwrite == null || !security(session).getTenantId().equals(accepted.tenant())
+                || ordinaryStorage.isEmpty() || !(sourceCatalog instanceof LanceOrdinaryFileAuthority)) {
+            return false;
+        }
+        var authority = session.getQueryAuthority().orElseThrow();
+        try (var operation = authority.enterOperation()) {
+            var role = ossOverwrite.get();
+            return role.isPresent() && dependencies.workers().get().stream()
+                    .anyMatch(worker -> qualifiedOssOverwrite(accepted, role.orElseThrow(), worker))
+                    && ossOverwrite.get().equals(role) && !authority.isClosed();
+        }
+    }
+
+    private boolean qualifiedOssOverwrite(AcceptedSourceSnapshot accepted,
+            org.pangrova.protocol.catalog.LanceOssOverwriteQualification role, WorkerInfo worker) {
+        return worker.healthState() == HealthState.ACTIVE && role.supports(accepted, catalogBinding(),
+                worker.workerId(), worker.workerExecutionIdentity(), worker.capabilityInventory());
+    }
+
+    private boolean canIssueOrdinaryPreparation(LanceWriteBinding binding, SourcePublicationReservation reservation,
+            WorkerInfo worker) {
+        if (binding.getOperation()
+                != org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_OVERWRITE
+                || !reservation.base().datasetUri().startsWith("oss://")) return true;
+        return ossOverwrite != null && ossOverwrite.get().flatMap(role -> reservation.baseSnapshot()
+                .filter(base -> qualifiedOssOverwrite(base, role, worker))).isPresent();
     }
 
     @Override
@@ -2310,6 +2352,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .filter(candidate -> candidate.healthState() == HealthState.ACTIVE
                         && candidate.workerExecutionIdentity() != null
                         && stagedBy.contains(candidate.workerExecutionIdentity().toProto())
+                        && canIssueOrdinaryPreparation(binding, reservation, candidate)
                         && frozenStage.map(stage -> stage.workerId().equals(candidate.workerId())
                                 && stage.worker().equals(candidate.workerExecutionIdentity())
                                 && stage.matchesInventory(candidate.capabilityInventory())).orElse(true))

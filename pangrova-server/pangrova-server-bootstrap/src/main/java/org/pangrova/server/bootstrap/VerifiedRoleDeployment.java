@@ -93,6 +93,13 @@ public final class VerifiedRoleDeployment {
         return Map.copyOf(roles);
     }
 
+    /** Verify the independently signed replacement role against the actual Coordinator and Native artifacts. */
+    public static VerifiedRole verifiedLanceOssOverwrite(Path key, Path manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.LANCE_OSS_ORDINARY_OVERWRITE;
+        return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
+    }
+
     /** Verifies one retained FILE query proof against the live Worker/Coordinator artifacts. */
     public static VerifiedRole verifiedRetainedStageFile(Path key, Path manifest, Path coordinator,
             Optional<Path> runningWorker) throws IOException, GeneralSecurityException {

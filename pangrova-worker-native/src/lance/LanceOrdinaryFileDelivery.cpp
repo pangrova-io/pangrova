@@ -170,8 +170,7 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
           (original.operation() == pb::LANCE_WRITE_OPERATION_CREATE && original.expected_read_version() == 0 &&
               !original.has_base_snapshot() && !file.has_base_manifest()) ||
           ((original.operation() == pb::LANCE_WRITE_OPERATION_APPEND ||
-              (original.operation() == pb::LANCE_WRITE_OPERATION_OVERWRITE &&
-               original.dataset_uri().starts_with("s3://") && original.schema_profile() == pb::LANCE_DATASET_SCHEMA_PROFILE_STANDARD)) &&
+              ordinaryReplacement(original, ordinaryFileProvider(storage))) &&
               original.expected_read_version() > 0 &&
               original.has_base_snapshot() && file.has_base_manifest() &&
               original.base_snapshot().version() == original.expected_read_version() &&

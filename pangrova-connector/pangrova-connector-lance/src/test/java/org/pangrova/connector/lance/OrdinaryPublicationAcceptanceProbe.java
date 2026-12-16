@@ -1,6 +1,7 @@
 package org.pangrova.connector.lance;
 
 import org.pangrova.connector.api.enums.SourceScalarIndexKind;
+import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
@@ -83,18 +84,34 @@ public final class OrdinaryPublicationAcceptanceProbe {
     public static AcceptedSourceSnapshot acceptAndReopen(ManagedSourceCatalog authority, LanceOutputHandle output,
             SourcePublicationReservation reservation, PreparedSourcePublication sealed, long rows) {
         var connector = new LanceCatalogStore(authority);
-        var first = connector.accept(output, reservation, sealed, rows);
         var base = output.table();
+        var operation = output.allocation().operation();
+        var original = operation == NativeWriteOperation.OVERWRITE ? connector.ordinaryAppendBase(base) : null;
+        if (original != null) {
+            assertThat(original.snapshot().reference().version()).isEqualTo(base.version());
+            assertThat(original.manifest().revision()).isEqualTo(output.ordinaryBaseManifestRevision());
+        }
+        var first = connector.accept(output, reservation, sealed, rows);
         var reopened = connector.load(base.catalog(), base.tenantId(), base.table());
-        long totalRows = output.allocation().operation() == org.pangrova.connector.api.enums.NativeWriteOperation.APPEND
-                ? Math.addExact(base.rowCount(), rows) : rows;
+        long totalRows = operation == NativeWriteOperation.APPEND ? Math.addExact(base.rowCount(), rows) : rows;
         assertThat(reopened.rowCount()).isEqualTo(totalRows);
         assertThat(reopened.version()).isEqualTo(first.reference().version());
-        var historical = connector.loadSnapshot(reopened).reference();
-        assertThat(historical.manifestSha256()).containsExactly(first.reference().manifestSha256());
+        var accepted = connector.loadSnapshot(reopened).reference();
+        assertThat(accepted.manifestSha256()).containsExactly(first.reference().manifestSha256());
+        if (original != null) {
+            var historicalReference = connector.loadSnapshot(base).reference();
+            var originalReference = original.snapshot().reference();
+            assertThat(historicalReference.version()).isEqualTo(originalReference.version());
+            assertThat(historicalReference.version()).isLessThan(accepted.version());
+            assertThat(historicalReference.manifestSha256()).containsExactly(originalReference.manifestSha256());
+            assertThat(historicalReference.membershipId()).isEqualTo(originalReference.membershipId());
+            var exact = (org.pangrova.protocol.catalog.SourceExactClosureAuthority) authority;
+            var historicalSeal = exact.acceptedExactClosure(historicalReference).orElseThrow();
+            assertThat(historicalSeal.manifest().revision()).isEqualTo(original.manifest().revision());
+        }
         var replay = connector.accept(output, reservation, sealed, rows);
-        assertThat(replay.reference().manifestSha256()).containsExactly(historical.manifestSha256());
-        assertThat(replay.reference().membershipId()).isEqualTo(historical.membershipId());
-        return historical;
+        assertThat(replay.reference().manifestSha256()).containsExactly(accepted.manifestSha256());
+        assertThat(replay.reference().membershipId()).isEqualTo(accepted.membershipId());
+        return accepted;
     }
 }
