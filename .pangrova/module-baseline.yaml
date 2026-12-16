@@ -549,7 +549,6 @@ artifacts:
       - org.pangrova.connector.api.metadata
       - org.pangrova.connector.api.metadata.table
       - org.pangrova.connector.api.plugin
-      - org.pangrova.connector.api.protocol
       - org.pangrova.connector.api.query
       - org.pangrova.connector.api.session
       - org.pangrova.connector.api.transaction
@@ -4002,7 +4001,6 @@ artifacts:
     path: pangrova-scheduler/pangrova-scheduler-policy
     mainPackages:
       - org.pangrova.scheduler.admission
-      - org.pangrova.scheduler.enums
       - org.pangrova.scheduler.placement
       - org.pangrova.scheduler.speculation
     pomDependencies:
@@ -4149,7 +4147,6 @@ artifacts:
       - org.pangrova.security.api.authorization
       - org.pangrova.security.api.crypto
       - org.pangrova.security.api.enums
-      - org.pangrova.security.api.event
       - org.pangrova.security.api.exception
       - org.pangrova.security.api.grant
       - org.pangrova.security.api.identity
@@ -5443,7 +5440,6 @@ artifacts:
       - org.pangrova.testing.testkit.result
       - org.pangrova.testing.testkit.result.enums
       - org.pangrova.testing.testkit.security
-      - org.pangrova.testing.testkit.security.event
       - org.pangrova.testing.testkit.security.mask
       - org.pangrova.testing.testkit.security.policy
       - org.pangrova.testing.testkit.security.rowfilter
@@ -5510,7 +5506,6 @@ artifacts:
       - org.pangrova.testing.testkit.result
       - org.pangrova.testing.testkit.result.enums
       - org.pangrova.testing.testkit.security
-      - org.pangrova.testing.testkit.security.event
       - org.pangrova.testing.testkit.security.mask
       - org.pangrova.testing.testkit.security.policy
       - org.pangrova.testing.testkit.security.rowfilter
