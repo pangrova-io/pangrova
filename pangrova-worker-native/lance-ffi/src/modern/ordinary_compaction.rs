@@ -1398,7 +1398,7 @@ mod indexed_compaction_fixture {
                 objects.insert((None, file.location().clone()), file);
             }
             remapped.retire().unwrap();
-            let transaction_path = root.clone().join("_transactions").join(&frozen.transaction_file);
+            let transaction_path = root.clone().join("_transactions").join(frozen.transaction_file.as_str());
             let candidate_path = root.clone().join("_pangrova").join("prepared").join(format!("{tag}.manifest"));
             store.put(&transaction_path, frozen.transaction_bytes.into()).await.unwrap();
             store.put(&candidate_path, frozen.manifest_bytes.into()).await.unwrap();
