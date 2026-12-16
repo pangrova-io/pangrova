@@ -186,6 +186,77 @@ final class PaimonCompactionDelta {
         }
     }
 
+    /** A dynamic rewrite must exactly match settled bucket effects and preserve the hash index. */
+    static void inspectDynamicHash(FileStoreTable table, Snapshot originalSnapshot,
+            PaimonManifestClosure.DynamicHashSelection original, Snapshot candidateSnapshot,
+            PaimonManifestClosure.DynamicHashSelection candidate, List<PaimonCompactionStageMessage.Verified> stages,
+            Runnable checkpoint) throws IOException {
+        requireSuccessor(originalSnapshot, candidateSnapshot);
+        if (!original.tableRoot().equals(table.location().toString())
+                || !original.tableRoot().equals(candidate.tableRoot())
+                || original.snapshotId() != originalSnapshot.id()
+                || !original.snapshotUuid().equals(originalSnapshot.uuid())
+                || candidate.snapshotId() != candidateSnapshot.id()
+                || !candidate.snapshotUuid().equals(candidateSnapshot.uuid())
+                || !original.bucketIndexes().equals(candidate.bucketIndexes()) || stages.isEmpty()) {
+            throw new IOException("Dynamic Paimon successor differs from its original snapshot or hash indexes");
+        }
+        var data = new HashMap<>(original.physical().dataFiles());
+        var sdk = normalized(original.sdkFiles());
+        var buckets = new java.util.HashSet<Integer>();
+        for (var stage : stages) {
+            checkpoint.run();
+            if (!(stage.message() instanceof CommitMessageImpl message) || !buckets.add(message.bucket())) {
+                throw new IOException("Dynamic Paimon successor repeats or lacks a canonical settled bucket");
+            }
+            applyDynamicBucket(table, originalSnapshot, original, data, sdk, stage, message, checkpoint);
+        }
+        long oldRows = sumRows(original.physical().dataFiles().values());
+        long newRows = sumRows(candidate.physical().dataFiles().values());
+        if (!data.equals(candidate.physical().dataFiles()) || !sdk.equals(normalized(candidate.sdkFiles()))
+                || originalSnapshot.totalRecordCount() != oldRows || candidateSnapshot.totalRecordCount() != newRows
+                || candidateSnapshot.deltaRecordCount() != Math.subtractExact(newRows, oldRows)) {
+            throw new IOException("Dynamic Paimon successor differs from its settled data or physical counters");
+        }
+        checkpoint.run();
+    }
+
+    private static void applyDynamicBucket(FileStoreTable table, Snapshot originalSnapshot,
+            PaimonManifestClosure.DynamicHashSelection original,
+            Map<String, PaimonManifestClosure.DataFile> data, Map<String, DataFileMeta> sdk,
+            PaimonCompactionStageMessage.Verified stage, CommitMessageImpl message, Runnable checkpoint)
+            throws IOException {
+        var layout = table.store().pathFactory().createDataFilePathFactory(message.partition(), message.bucket());
+        var planned = PaimonDynamicHashBucketGroups.requireGroup(table, originalSnapshot, original,
+                message.bucket(), PaimonCompactionStageMessage.MAX_FILES, Long.MAX_VALUE, checkpoint);
+        var group = new PaimonCompactionGroupCodec.Inputs(
+                planned.partition(), planned.bucket(), planned.totalBuckets(), planned.files());
+        var effects = PaimonDynamicHashCompactionEffects.inspect(
+                table, originalSnapshot, original, group, message, checkpoint);
+        for (var file : stage.effect().removed()) {
+            checkpoint.run();
+            if (!data.remove(file.uri(), file)) {
+                throw new IOException("Dynamic Paimon successor removes different original data");
+            }
+        }
+        for (var file : effects.compactBefore()) {
+            if (!file.copyWithoutStats().equals(sdk.remove(layout.toPath(file).toString()))) {
+                throw new IOException("Dynamic Paimon successor removes a different SDK descriptor");
+            }
+        }
+        for (var file : stage.effect().produced()) {
+            checkpoint.run();
+            if (data.putIfAbsent(file.uri(), file) != null) {
+                throw new IOException("Dynamic Paimon successor repeats a produced immutable path");
+            }
+        }
+        for (var file : effects.compactAfter()) {
+            if (sdk.putIfAbsent(layout.toPath(file).toString(), file.copyWithoutStats()) != null) {
+                throw new IOException("Dynamic Paimon successor repeats a produced SDK descriptor");
+            }
+        }
+    }
+
     private static Map<String, DataFileMeta> normalized(Map<String, DataFileMeta> files) {
         var result = new HashMap<String, DataFileMeta>();
         files.forEach((uri, file) -> result.put(uri, file.copyWithoutStats()));

@@ -4,6 +4,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.io.DataFileMeta;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -39,11 +40,12 @@ import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
-/** Logical fixed-bucket PK serving splits from the original immutable SDK manifest and membership. */
+/** Logical PK serving splits from the original immutable SDK manifest and membership. */
 final class PaimonRetainedMergeScan {
     private PaimonRetainedMergeScan() {}
 
@@ -52,6 +54,24 @@ final class PaimonRetainedMergeScan {
             Supplier<ObjectStoreAccessorProvider> stores, SourceCatalogDeclaration declaration,
             boolean qualifiedOss, Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
             Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws IOException {
+        return inspect(accepted, originalMembers, location, stores, declaration, qualifiedOss, owner, checkpoint,
+                visitor, false);
+    }
+
+    static ConnectorReadSelection inspectDynamicHash(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> originalMembers, ObjectLocation location,
+            Supplier<ObjectStoreAccessorProvider> stores, SourceCatalogDeclaration declaration,
+            boolean qualifiedOss, Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws IOException {
+        return inspect(accepted, originalMembers, location, stores, declaration, qualifiedOss, owner, checkpoint,
+                visitor, true);
+    }
+
+    private static ConnectorReadSelection inspect(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> originalMembers, ObjectLocation location,
+            Supplier<ObjectStoreAccessorProvider> stores, SourceCatalogDeclaration declaration,
+            boolean qualifiedOss, Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor, boolean dynamic) throws IOException {
         // Original S3 or the independent qualified OSS logical Native reader. Protected physical
         // locators remain closed until their own full qualification.
         if (location.profile().type() != StorageType.S3
@@ -66,7 +86,7 @@ final class PaimonRetainedMergeScan {
             var snapshot = input.loader().load().orElseThrow();
             var bound = PaimonRetainedSchema.open(input.head(), publication.root().schemaFingerprint(), snapshot,
                     input.io(), PaimonManifestClosure.Budget.maximum());
-            var verified = verify(accepted, input, snapshot, bound, checkpoint);
+            var verified = verify(accepted, input, snapshot, bound, dynamic, checkpoint);
             var groups = groups(verified, input, checkpoint);
             long bytes = 0;
             for (var entry : groups.entrySet()) {
@@ -90,11 +110,24 @@ final class PaimonRetainedMergeScan {
     static void readAcceptedRows(PaimonAcceptedRequest accepted, PaimonCatalogAppendSession.AcceptedInput input,
             Snapshot snapshot, PaimonRetainedSchema.Bound bound, Consumer<PaimonRetainedPublication> owner,
             Consumer<InternalRow> consumer) throws IOException {
+        readAcceptedRows(accepted, input, snapshot, bound, owner, consumer, false);
+    }
+
+    static void readAcceptedDynamicHashRows(PaimonAcceptedRequest accepted,
+            PaimonCatalogAppendSession.AcceptedInput input, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
+            Consumer<PaimonRetainedPublication> owner,
+            Consumer<InternalRow> consumer) throws IOException {
+        readAcceptedRows(accepted, input, snapshot, bound, owner, consumer, true);
+    }
+
+    private static void readAcceptedRows(PaimonAcceptedRequest accepted, PaimonCatalogAppendSession.AcceptedInput input,
+            Snapshot snapshot, PaimonRetainedSchema.Bound bound, Consumer<PaimonRetainedPublication> owner,
+            Consumer<InternalRow> consumer, boolean dynamic) throws IOException {
         var publication = accepted.accepted();
         owner.accept(publication);
         Runnable checkpoint = () -> owner.accept(publication);
-        var verified = verify(accepted, input, snapshot, bound, () -> {});
-        for (var entry : groups(verified, input, () -> {}).entrySet()) {
+        var verified = verify(accepted, input, snapshot, bound, dynamic, checkpoint);
+        for (var entry : groups(verified, input, checkpoint).entrySet()) {
             checkpoint.run();
             var files = entry.getValue().stream().map(Member::file).toList();
             int bucket = entry.getKey();
@@ -111,9 +144,12 @@ final class PaimonRetainedMergeScan {
         checkpoint.run();
     }
 
-    private static PaimonSnapshotCommitPolicy.FixedKeyVerified verify(PaimonAcceptedRequest accepted,
-            PaimonCatalogAppendSession.AcceptedInput input, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
-            Runnable checkpoint) throws IOException {
+    private record MergeInput(FileStoreTable table, PaimonManifestClosure.Selection physical,
+            Map<String, DataFileMeta> sdkFiles, Set<Integer> buckets, List<String> orderedMembers) {}
+
+    private static MergeInput verify(PaimonAcceptedRequest accepted, PaimonCatalogAppendSession.AcceptedInput input,
+            Snapshot snapshot, PaimonRetainedSchema.Bound bound, boolean dynamic, Runnable checkpoint)
+            throws IOException {
         var publication = accepted.accepted();
         var expectedKind = switch (accepted.kind()) {
             case APPEND -> Snapshot.CommitKind.APPEND;
@@ -122,31 +158,41 @@ final class PaimonRetainedMergeScan {
         if (snapshot.id() != publication.snapshot() || snapshot.commitKind() != expectedKind) {
             throw new IOException("Original Paimon merge snapshot differs from its accepted publication");
         }
+        if (dynamic) {
+            var verified = PaimonSnapshotCommitPolicy.dynamicHashPlanningSelection(
+                    input.head(), snapshot, bound, input.io(), publication, checkpoint);
+            var selected = verified.selected();
+            return new MergeInput(bound.table(), selected.physical(), selected.sdkFiles(),
+                    selected.dataByBucket().keySet(),
+                    selected.physical().objects().stream().map(CatalogObjectMembership.Required::uri).toList());
+        }
         var verified = PaimonSnapshotCommitPolicy.fixedPrimaryKeyReadMembership(
                 input.head(), snapshot, bound, input.io(), checkpoint);
         checkpoint.run();
         if (!verified.sealed().membership().matches(publication)) {
             throw new IOException("Paimon merge differs from its original accepted manifest closure");
         }
-        return verified;
+        return new MergeInput(verified.table(), verified.inventory().physical(), verified.inventory().sdkFiles(),
+                verified.inventory().bucketIds(),
+                verified.sealed().receipts().stream().map(CatalogObjectMembership.Receipt::uri).toList());
     }
 
     private record Member(long ordinal, String uri, DataFileMeta file, ExactObjectRevision revision) {}
 
-    private static Map<Integer, List<Member>> groups(PaimonSnapshotCommitPolicy.FixedKeyVerified verified,
+    private static Map<Integer, List<Member>> groups(MergeInput verified,
             PaimonCatalogAppendSession.AcceptedInput input, Runnable checkpoint) throws IOException {
-        var sdk = verified.inventory().sdkFiles();
+        var sdk = verified.sdkFiles();
         var groups = new TreeMap<Integer, List<Member>>();
         long ordinal = 0;
-        for (var receipt : verified.sealed().receipts()) {
+        for (var uri : verified.orderedMembers()) {
             checkpoint.run();
-            var meta = sdk.get(receipt.uri());
+            var meta = sdk.get(uri);
             if (meta != null) {
-                var physical = verified.inventory().physical().dataFiles().get(receipt.uri());
+                var physical = verified.physical().dataFiles().get(uri);
                 // The retained maintenance closure can contain SDK-aligned sidecars.
                 // Ordinary Native MOR qualifies only whole Parquet without dependent inputs.
                 if (!meta.extraFiles().isEmpty() || physical.alignedObjects().size() != 1
-                        || !physical.alignedObjects().get(0).uri().equals(receipt.uri())) {
+                        || !physical.alignedObjects().get(0).uri().equals(uri)) {
                     throw new IOException("Paimon Native merge has dependent SDK sidecars outside its original cohort");
                 }
                 int bucket = physical.bucket();
@@ -154,13 +200,12 @@ final class PaimonRetainedMergeScan {
                 if (group.size() >= PaimonRetainedFileRead.MAX_BATCH) {
                     throw new IOException("Paimon logical bucket exceeds its original membership batch limit");
                 }
-                group.add(new Member(ordinal, receipt.uri(), meta,
-                        input.io().admittedMember(receipt.uri()).revision()));
+                group.add(new Member(ordinal, uri, meta, input.io().admittedMember(uri).revision()));
             }
             ordinal++;
         }
         if (groups.values().stream().mapToLong(List::size).sum() != sdk.size()
-                || !groups.keySet().equals(verified.inventory().bucketIds())) {
+                || !groups.keySet().equals(verified.buckets())) {
             throw new IOException("Paimon merge does not contain every original bucket member");
         }
         groups.replaceAll((bucket, files) -> files.stream().sorted(Comparator
@@ -172,7 +217,7 @@ final class PaimonRetainedMergeScan {
     }
 
     private static PaimonRetainedFileRead.Candidate candidate(PaimonRetainedPublication publication,
-            PaimonSnapshotCommitPolicy.FixedKeyVerified verified, SourceCatalogDeclaration declaration,
+            MergeInput verified, SourceCatalogDeclaration declaration,
             int bucket, List<Member> members) {
         var first = members.get(0);
         var root = publication.root();

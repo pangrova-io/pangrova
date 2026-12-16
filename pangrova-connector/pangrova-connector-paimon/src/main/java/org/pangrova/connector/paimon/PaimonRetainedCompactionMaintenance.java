@@ -53,7 +53,7 @@ final class PaimonRetainedCompactionMaintenance implements CompactionMaintenance
     }
 
     private final Target target;
-    private final boolean mow;
+    private final PaimonRetainedCompactionCohort cohort;
     private final PaimonCompactionAuthority authority;
     private final ObjectLocation location;
     private final Path drafts;
@@ -73,7 +73,14 @@ final class PaimonRetainedCompactionMaintenance implements CompactionMaintenance
     PaimonRetainedCompactionMaintenance(Target target, PaimonCompactionAuthority authority,
             Map<String, String> resolvedCatalog, Path drafts,
             Function<StorageProfile, ObjectStoreAccessorProvider> providers, boolean mow) {
-        this.mow = mow;
+        this(target, authority, resolvedCatalog, drafts, providers,
+                mow ? PaimonRetainedCompactionCohort.FIXED_MOW : PaimonRetainedCompactionCohort.ORIGINAL);
+    }
+
+    PaimonRetainedCompactionMaintenance(Target target, PaimonCompactionAuthority authority,
+            Map<String, String> resolvedCatalog, Path drafts,
+            Function<StorageProfile, ObjectStoreAccessorProvider> providers, PaimonRetainedCompactionCohort cohort) {
+        this.cohort = Objects.requireNonNull(cohort);
         this.target = Objects.requireNonNull(target);
         this.authority = Objects.requireNonNull(authority);
         this.drafts = Objects.requireNonNull(drafts);
@@ -292,11 +299,11 @@ final class PaimonRetainedCompactionMaintenance implements CompactionMaintenance
         var physical = new PaimonRetainedCompactionSession.PhysicalBudget(
                 PaimonManifestClosure.Budget.MAX_OBJECTS, budget.maxInputBytesPerGroup(),
                 PaimonManifestClosure.Budget.MAX_OBJECTS, budget.maxOutputBytesPerGroup());
-        if (mow) {
+        if (cohort != PaimonRetainedCompactionCohort.ORIGINAL) {
             return PaimonRetainedCompactionPlanning.open(authority, owner, location,
                     () -> providers.apply(location.profile()), new PaimonCompactionGroupBudget(
                             physical.maxInputObjects(), physical.maxInputBytes(), physical.maxOutputObjects(),
-                            physical.maxOutputBytes()), PaimonManifestClosure.Budget.maximum(), true, checkpoint);
+                            physical.maxOutputBytes()), PaimonManifestClosure.Budget.maximum(), cohort, checkpoint);
         }
         return PaimonRetainedCompactionSession.open(authority, owner, location,
                 () -> providers.apply(location.profile()), physical, checkpoint);

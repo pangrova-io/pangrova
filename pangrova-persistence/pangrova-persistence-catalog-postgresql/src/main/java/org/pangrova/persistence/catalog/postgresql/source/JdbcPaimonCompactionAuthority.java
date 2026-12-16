@@ -35,7 +35,15 @@ public final class JdbcPaimonCompactionAuthority implements PaimonHostCompaction
     private final JdbcPaimonCatalogSelection selection;
 
     /** Reuses the serving catalog's deployment and authoritative source selection. */
+    private final PaimonCompactionAuthority.DynamicHashQualification dynamicHash;
+
     public JdbcPaimonCompactionAuthority(DataSource db, SourceCatalogDeployment deployment) {
+        this(db, deployment, PaimonCompactionAuthority.DynamicHashQualification.NONE);
+    }
+
+    public JdbcPaimonCompactionAuthority(DataSource db, SourceCatalogDeployment deployment,
+            PaimonCompactionAuthority.DynamicHashQualification dynamicHash) {
+        this.dynamicHash = Objects.requireNonNull(dynamicHash);
         this.deployment = Objects.requireNonNull(deployment);
         this.selection = new JdbcPaimonCatalogSelection(db, deployment);
     }
@@ -158,15 +166,20 @@ public final class JdbcPaimonCompactionAuthority implements PaimonHostCompaction
         if (selected.isEmpty()) return Optional.empty();
         var candidate = selected.orElseThrow();
         var recorded = candidate.recorded();
+        var declaration = recorded.admission().declaration();
+        boolean qualifiedDynamic = dynamicHash.qualifies(declaration, recorded.admission().publication());
+        // Dynamic qualification is bound to an exact root; a catalog-wide MOW grant
+        // may cover other tables and does not select the dynamic original's recovery route.
+        boolean qualifiedMow = !qualifiedDynamic && mow.qualifies(declaration, key.tenant());
+        var admittedFormat = qualifiedDynamic ? format.withDynamicHashCompaction() : format;
         var preparation = new JdbcPaimonCompactionPreparation(this,
-                new JdbcPaimonCompletedStages(this, recorded, grant), format, grant);
+                new JdbcPaimonCompletedStages(this, recorded, grant), admittedFormat, grant);
         var source = recoverySource(recorded, grant);
         try {
             checkpoint.run();
             source.requireActive();
-            var result = format.prepareRecoveredCompaction(candidate.plan(), source, preparation,
-                    Map.copyOf(resolvedCatalog.get()), mow.qualifies(recorded.admission().declaration(), key.tenant()),
-                    checkpoint);
+            var result = admittedFormat.prepareRecoveredCompaction(candidate.plan(), source, preparation,
+                    Map.copyOf(resolvedCatalog.get()), qualifiedMow, checkpoint);
             if (published(recorded).filter(result::equals).isEmpty()) {
                 throw new IllegalStateException("Recovered Paimon SDK result has no exact accepted publication");
             }

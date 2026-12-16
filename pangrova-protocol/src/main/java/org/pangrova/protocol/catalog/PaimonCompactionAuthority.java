@@ -34,6 +34,9 @@ public interface PaimonCompactionAuthority {
 
         /** Independently supplied exact deployment role; the ordinary catalog installs none. */
         default MowQualification paimonMowCompactionQualification() { return MowQualification.NONE; }
+        /** A separately verified immutable dynamic source; absence leaves this cohort unavailable. */
+        default DynamicHashQualification paimonDynamicHashQualification() { return DynamicHashQualification.NONE; }
+
     }
 
     @FunctionalInterface
@@ -41,6 +44,13 @@ public interface PaimonCompactionAuthority {
         MowQualification NONE = (declaration, tenant) -> false;
 
         boolean qualifies(SourceCatalogDeclaration declaration, String tenant);
+    }
+
+    @FunctionalInterface
+    interface DynamicHashQualification {
+        DynamicHashQualification NONE = (declaration, publication) -> false;
+
+        boolean qualifies(SourceCatalogDeclaration declaration, PaimonRetainedPublication publication);
     }
 
     /** Observe the exact retained head under the original RUNNING maintenance lease. */

@@ -664,6 +664,12 @@ class PaimonSharedObjectFileIOTest {
 
     static PaimonSharedObjectFileIO snapshotInput(org.apache.paimon.table.FileStoreTable table,
             PaimonSnapshotCommitPolicy.Head head, PaimonManifestClosure.Selection selected) throws IOException {
+        return snapshotInput(table, head, selected, (key, ordinal) -> "compacted-" + ordinal);
+    }
+
+    static PaimonSharedObjectFileIO snapshotInput(org.apache.paimon.table.FileStoreTable table,
+            PaimonSnapshotCommitPolicy.Head head, PaimonManifestClosure.Selection selected,
+            java.util.function.BiFunction<String, Integer, String> versionId) throws IOException {
         var owner = new Owner(StorageType.S3, false);
         var route = location(owner);
         var objects = new HashMap<String, PaimonRetainedObjects.Member>();
@@ -671,7 +677,7 @@ class PaimonSharedObjectFileIOTest {
             var localFile = java.nio.file.Path.of(file.uri());
             String key = "events/" + java.nio.file.Path.of(table.location().toString()).relativize(localFile);
             byte[] bytes = java.nio.file.Files.readAllBytes(localFile);
-            String version = "compacted-" + objects.size();
+            String version = versionId.apply(key, objects.size());
             owner.store.replace(key, version, bytes);
             objects.put(path(owner, key).toString(), new PaimonRetainedObjects.Member(head.namespaceId(),
                     route.exactRevision(key, version, bytes.length),

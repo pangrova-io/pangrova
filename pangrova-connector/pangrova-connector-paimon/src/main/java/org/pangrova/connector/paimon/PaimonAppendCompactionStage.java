@@ -53,12 +53,15 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
     private final PaimonCompactionPlanAlgorithm algorithm;
     private final KeyedInput keyed;
 
-    private sealed interface KeyedInput permits FixedKeyInput, MowInput {}
+    private sealed interface KeyedInput permits FixedKeyInput, MowInput, DynamicHashInput {}
 
     private record MowInput(PaimonMowCompactionEffects.Group group, long maxRowBytes) implements KeyedInput {}
 
     private record FixedKeyInput(PaimonManifestClosure.FixedPrimaryKeySelection original, long maxRowBytes)
             implements KeyedInput {}
+
+    private record DynamicHashInput(PaimonManifestClosure.DynamicHashSelection original,
+            PaimonCompactionGroupCodec.Inputs group, long maxRowBytes) implements KeyedInput {}
 
     private volatile boolean cancellationRequested;
     private boolean started;
@@ -124,6 +127,34 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
                 new FixedKeyInput(original, maxRowBytes));
     }
 
+    /** Executes only a private, whole dynamic hash bucket against its exact original parent. */
+    static PaimonAppendCompactionStage dynamicHash(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.DynamicHashSelection original, byte[] wire, String digest,
+            String commitUser, Path spillDirectory, PaimonCompactionGroupBudget budget,
+            long maxRowBytes, Runnable checkpoint) throws IOException {
+        if (maxRowBytes <= 0) throw new IOException("Dynamic Paimon logical proof needs an explicit row bound");
+        var decoded = PaimonCompactionGroupCodec.decodeDynamicHash(table, parent, original, wire, digest,
+                Math.min(budget.maxInputObjects(), PaimonCompactionStageMessage.MAX_FILES),
+                budget.maxInputBytes(), checkpoint);
+        var expected = new ArrayList<PaimonManifestClosure.DataFile>();
+        for (var file : decoded.files()) {
+            checkpoint.run();
+            var actual = PaimonCompactionMaintenance.buildDataFile(table, decoded.partition(), decoded.bucket(),
+                    decoded.totalBuckets(), file);
+            if (!actual.equals(original.physical().dataFiles().get(actual.uri()))) {
+                throw new IOException("Dynamic Paimon stage differs from its original physical inventory");
+            }
+            expected.add(actual);
+        }
+        var index = original.bucketIndexes().get(decoded.bucket());
+        if (index == null || index.isEmpty() || expected.size() > budget.maxInputObjects() - index.size()) {
+            throw new IOException("Dynamic Paimon stage lacks its original immutable hash index budget");
+        }
+        return new PaimonAppendCompactionStage(table, parent, expected, decoded.partition(), decoded.files(),
+                commitUser, spillDirectory, budget, PaimonCompactionPlanAlgorithm.COMPLETE_GROUP,
+                new DynamicHashInput(original, decoded, maxRowBytes));
+    }
+
     /** Private official fixed MOW stage; the host supplies the original typed output reservation. */
     static PaimonAppendCompactionStage fixedMow(FileStoreTable table, Snapshot parent,
             PaimonManifestClosure.MowSelection original, int bucket, String commitUser, Path spillDirectory,
@@ -174,12 +205,11 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             requireMowOriginal(mow);
         } else if (keyed instanceof FixedKeyInput fixed) {
             fixed.original().requireOriginal(table, parent);
-        } else {
+        } else if (!(keyed instanceof DynamicHashInput)) {
             PaimonCompactionStageMessage.requireOriginalInputs(table, parent, expected, partition, bucket, totalBuckets,
                     inputs);
         }
-        var original = keyed instanceof MowInput mow ? budget.measureMowInput(table.fileIO(), mow.group().inputs(),
-                active) : budget.measureInput(table.fileIO(), expected, active);
+        var original = measureOriginal(active);
         active.run();
         try {
             // Own the SDK executor explicitly. The default SDK close calls
@@ -192,12 +222,12 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             // files. Only this exact maintenance writer must rewrite the full group,
             // including when ingestion disables compaction.
             var writerTable = algorithm == PaimonCompactionPlanAlgorithm.COMPLETE_GROUP
-                    && table.bucketMode() == BucketMode.HASH_FIXED
+                    && (table.bucketMode() == BucketMode.HASH_FIXED || keyed instanceof DynamicHashInput)
                     ? table.copy(Map.of(CoreOptions.WRITE_ONLY.key(), "false",
                             CoreOptions.COMPACTION_FORCE_REWRITE_ALL_FILES.key(), "true")) : table;
             writer = writerTable.newWrite(commitUser);
             writer.withCompactExecutor(compactExecutor).withIOManager(spill);
-            if (table.bucketMode() == BucketMode.HASH_FIXED) {
+            if (table.bucketMode() == BucketMode.HASH_FIXED || keyed instanceof DynamicHashInput) {
                 // SDK default restore searches mutable filesystem snapshots.
                 // The admitted catalog-backed source exposes the exact parent only.
                 writer.withWriteRestore(new FileSystemWriteRestore(writerTable.coreOptions(),
@@ -217,6 +247,21 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
         } catch (Exception failure) {
             throw sdkFailure("Paimon SDK append compaction failed", failure);
         }
+    }
+
+    private PaimonCompactionGroupBudget.Inventory measureOriginal(Runnable active) throws IOException {
+        if (keyed instanceof MowInput mow) {
+            return budget.measureMowInput(table.fileIO(), mow.group().inputs(), active);
+        }
+        var data = budget.measureInput(table.fileIO(), expected, active);
+        if (!(keyed instanceof DynamicHashInput dynamic)) return data;
+        var indexes = budget.measureMowInput(table.fileIO(), dynamic.original().bucketIndexes().get(bucket), active);
+        if (indexes.physicalObjects() > budget.maxInputObjects() - data.physicalObjects()
+                || indexes.bytes() > budget.maxInputBytes() - data.bytes()) {
+            throw new IOException("Dynamic Paimon cut exceeds the combined original data and hash index budget");
+        }
+        return new PaimonCompactionGroupBudget.Inventory(data.physicalObjects() + indexes.physicalObjects(),
+                data.bytes() + indexes.bytes());
     }
 
     private void requireMowOriginal(MowInput mow) throws IOException {
@@ -246,6 +291,15 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             active.run();
             return PaimonCompactionStageMessage.encodeFixedPrimaryKey(table, parent, fixed.original(), bucket,
                     message, spill, fixed.maxRowBytes(), active);
+        }
+        if (keyed instanceof DynamicHashInput dynamic) {
+            if (!(writer.getWrite() instanceof KeyValueFileStoreWrite)) {
+                throw new IOException("Paimon SDK writer differs from the qualified dynamic hash stage");
+            }
+            var message = compactFullBucket();
+            active.run();
+            return PaimonCompactionStageMessage.encodeDynamicHash(table, parent, dynamic.original(),
+                    dynamic.group(), message, spill, dynamic.maxRowBytes(), active);
         }
         if (!(writer.getWrite() instanceof BaseAppendFileStoreWrite append)) {
             throw new IOException("Paimon SDK writer differs from the plain append stage");

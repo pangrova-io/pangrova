@@ -5843,6 +5843,7 @@ artifacts:
         - org.pangrova.worker.catalog.IcebergDeleteAwareWorkerRole
         - org.pangrova.worker.catalog.PaimonMowWorkerRole
         - org.pangrova.worker.catalog.LanceOrdinaryWorkerCompactionStageRole
+        - org.pangrova.worker.catalog.PaimonDynamicHashWorkerRole
 unresolvedImports:
   main:
     []

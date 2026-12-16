@@ -92,6 +92,44 @@ final class PaimonCompactionStageMessage {
         return new Encoded(wire, Sha256Digests.sha256Hex(wire), effect.removed(), effect.produced());
     }
 
+    /** Private dynamic-hash SDK effect with the complete original bucket and logical row proof. */
+    static Encoded encodeDynamicHash(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.DynamicHashSelection selected, PaimonCompactionGroupCodec.Inputs group,
+            CommitMessage message, IOManager spill, long maxRowBytes, Runnable checkpoint) throws IOException {
+        PaimonDynamicHashCompactionEffects.verify(table, parent, selected, group, message, spill,
+                maxRowBytes, checkpoint);
+        var effect = dynamicHashEffect(table, group.bucket(), (CommitMessageImpl) message, checkpoint);
+        byte[] wire = PaimonCommitMessageCodec.encode(message);
+        return new Encoded(wire, Sha256Digests.sha256Hex(wire), effect.removed(), effect.produced());
+    }
+
+    static Verified decodeDynamicHash(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.DynamicHashSelection selected, PaimonCompactionGroupCodec.Inputs group, byte[] wire,
+            Runnable checkpoint) throws IOException {
+        var message = PaimonCommitMessageCodec.decode(wire);
+        PaimonDynamicHashCompactionEffects.inspect(table, parent, selected, group, message, checkpoint);
+        if (!Arrays.equals(wire, PaimonCommitMessageCodec.encode(message))) {
+            throw new IOException("Dynamic Paimon compact receipt differs from its canonical SDK wire");
+        }
+        return new Verified(message, wire.length, Sha256Digests.sha256Hex(wire),
+                dynamicHashEffect(table, group.bucket(), (CommitMessageImpl) message, checkpoint));
+    }
+
+    private static FileEffect dynamicHashEffect(FileStoreTable table, int bucket, CommitMessageImpl message,
+            Runnable checkpoint) {
+        var removed = new ArrayList<PaimonManifestClosure.DataFile>();
+        var produced = new ArrayList<PaimonManifestClosure.DataFile>();
+        for (var file : message.compactIncrement().compactBefore()) {
+            checkpoint.run();
+            removed.add(PaimonCompactionMaintenance.buildDataFile(table, BinaryRow.EMPTY_ROW, bucket, -1, file));
+        }
+        for (var file : message.compactIncrement().compactAfter()) {
+            checkpoint.run();
+            produced.add(PaimonCompactionMaintenance.buildDataFile(table, BinaryRow.EMPTY_ROW, bucket, -1, file));
+        }
+        return new FileEffect(removed, produced);
+    }
+
     /** Actual official MOW effects distinguish surviving originals, new data and the independent DV index. */
     static Encoded encodeMow(FileStoreTable table, Snapshot parent, PaimonMowCompactionEffects.Group group,
             CommitMessage message, IOManager spill, long maxRowBytes, Runnable checkpoint) throws IOException {

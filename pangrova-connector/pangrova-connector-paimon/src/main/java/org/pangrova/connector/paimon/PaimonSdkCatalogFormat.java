@@ -61,19 +61,24 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             4096, PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS,
             PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS, PaimonRetainedPublication.MAX_SDK_IDENTITY_BYTES);
 
-    private final boolean mowCompaction;
+    private final PaimonRetainedCompactionCohort compactionCohort;
 
     public PaimonSdkCatalogFormat() {
-        this(false);
+        this(PaimonRetainedCompactionCohort.ORIGINAL);
     }
 
-    private PaimonSdkCatalogFormat(boolean mowCompaction) {
-        this.mowCompaction = mowCompaction;
+    private PaimonSdkCatalogFormat(PaimonRetainedCompactionCohort compactionCohort) {
+        this.compactionCohort = compactionCohort;
     }
 
     @Override public org.pangrova.protocol.maintenance.CompactionCatalogFormat<PaimonCompactionAuthority.WorkerAccess>
             withMowCompaction() {
-        return new PaimonSdkCatalogFormat(true);
+        return new PaimonSdkCatalogFormat(PaimonRetainedCompactionCohort.FIXED_MOW);
+    }
+
+    @Override
+    public PaimonSdkCatalogFormat withDynamicHashCompaction() {
+        return new PaimonSdkCatalogFormat(PaimonRetainedCompactionCohort.DYNAMIC_HASH);
     }
 
     @Override
@@ -100,6 +105,10 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             PaimonCompactionAuthority.OriginalSource source, PaimonCompactionAuthority.Preparation preparation,
             Map<String, String> resolvedCatalog, boolean qualifiedMow, Runnable checkpoint) throws Exception {
         var recorded = source.recorded();
+        boolean dynamic = compactionCohort == PaimonRetainedCompactionCohort.DYNAMIC_HASH;
+        if (dynamic && qualifiedMow) {
+            throw new IllegalArgumentException("Dynamic Paimon recovery cannot use the original MOW role");
+        }
         boolean mow = PaimonRetainedMowScan.supports(org.apache.paimon.schema.TableSchema.fromJson(
                 recorded.admission().seed().json()));
         if (mow && !qualifiedMow) {
@@ -122,8 +131,11 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         Files.createDirectories(drafts);
         var local = Files.createTempDirectory(drafts, "paimon-compact-recovery-");
         try (var opening = new PaimonRetainedCompactionPlanning.Opening()) {
-            var session = opening.open(source, location, () -> ObjectStoreProviders.openExplicit(location.profile()),
-                    groupBudget, PaimonManifestClosure.Budget.maximum(), null, 0, mow, checkpoint);
+            var session = dynamic ? opening.openDynamicHash(source, location,
+                    () -> ObjectStoreProviders.openExplicit(location.profile()), groupBudget,
+                    PaimonManifestClosure.Budget.maximum(), null, 0, checkpoint)
+                    : opening.open(source, location, () -> ObjectStoreProviders.openExplicit(location.profile()),
+                            groupBudget, PaimonManifestClosure.Budget.maximum(), null, 0, mow, checkpoint);
             return session.publish(plan, preparation, local, PaimonSharedObjectFileIO.MAX_METADATA_BYTES,
                     PaimonWriteStage.MAX_SPOOL_BYTES, checkpoint);
         } finally {
@@ -134,7 +146,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     @Override
     public boolean supportsWorkerCompaction(SourceCatalogDeclaration declaration, TaskRequest request,
             org.pangrova.protocol.maintenance.CompactionStageCodec.Work work, long spoolLimit) {
-        return PaimonWorkerCompactionResources.recognizes(declaration, request, work, spoolLimit, mowCompaction);
+        return PaimonWorkerCompactionResources.recognizes(declaration, request, work, spoolLimit, compactionCohort);
     }
 
     @Override
@@ -142,7 +154,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             String tenant, Map<String, String> resolvedCatalog, PaimonCompactionAuthority.WorkerAccess authority,
             Path drafts, long fileLimit, long spoolLimit) {
         return new PaimonWorkerCompactionResources(declaration, tenant, resolvedCatalog, authority, drafts,
-                fileLimit, spoolLimit, ObjectStoreProviders::openExplicit, mowCompaction);
+                fileLimit, spoolLimit, ObjectStoreProviders::openExplicit, compactionCohort);
     }
 
     @Override public PaimonInitialSchema initialSchema(ConnectorTableMetadata definition, String tableRoot) {
@@ -466,7 +478,10 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                 }
                 consumer.accept(result.build());
             };
-            if (PaimonRetainedMowScan.supports(bound.schema())) {
+            if (qualifiedDynamicHash(bound.schema())) {
+                PaimonRetainedMergeScan.readAcceptedDynamicHashRows(accepted, input, snapshot, bound,
+                        requireOwner, rows);
+            } else if (PaimonRetainedMowScan.supports(bound.schema())) {
                 PaimonRetainedMowScan.readAcceptedRows(accepted, input, snapshot, bound, requireOwner, rows);
             } else if (PaimonFixedPrimaryKeyCompaction.supports(bound.schema())) {
                 PaimonRetainedMergeScan.readAcceptedRows(accepted, input, snapshot, bound, requireOwner, rows);
@@ -487,10 +502,12 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                 metadataSchema(initial.root(), initial.seed(), false));
     }
 
-    private static TableSchema metadataSchema(PaimonRetainedPublication.Root root, PaimonInitialSchema seed,
+    private TableSchema metadataSchema(PaimonRetainedPublication.Root root, PaimonInitialSchema seed,
             boolean acceptedRead) {
         var schema = TableSchema.fromJson(seed.json());
-        if (!acceptedRead || !PaimonRetainedMowScan.supports(schema)) requireIssuedSchema(schema);
+        if (!acceptedRead || (!qualifiedDynamicHash(schema) && !PaimonRetainedMowScan.supports(schema))) {
+            requireIssuedSchema(schema);
+        }
         String expectedUri = new org.apache.paimon.schema.FileSystemSchemaManager(null,
                 new org.apache.paimon.fs.Path(root.scope().tableRoot()), root.branch())
                 .toSchemaPath(schema.id()).toString();
@@ -544,7 +561,8 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception {
         var schema = TableSchema.fromJson(seed.json());
         boolean mow = PaimonRetainedMowScan.supports(schema);
-        if (!mow && !PaimonFixedPrimaryKeyCompaction.supports(schema)) {
+        boolean dynamic = qualifiedDynamicHash(schema);
+        if (!mow && !dynamic && !PaimonFixedPrimaryKeyCompaction.supports(schema)) {
             return inspect(accepted, members, resolvedCatalog, declaration, requireOwner, checkpoint, visitor);
         }
         var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog,
@@ -560,9 +578,19 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                     () -> ObjectStoreProviders.openExplicit(location.profile()), declaration, qualifiedOss,
                     requireOwner, checkpoint, visitor);
         }
+        if (dynamic) {
+            return PaimonRetainedMergeScan.inspectDynamicHash(accepted, members, location,
+                    () -> ObjectStoreProviders.openExplicit(location.profile()), declaration, qualifiedOss,
+                    requireOwner, checkpoint, visitor);
+        }
         return PaimonRetainedMergeScan.inspect(accepted, members, location,
                 () -> ObjectStoreProviders.openExplicit(location.profile()), declaration, qualifiedOss,
                 requireOwner, checkpoint, visitor);
+    }
+
+    private boolean qualifiedDynamicHash(TableSchema schema) {
+        return compactionCohort == PaimonRetainedCompactionCohort.DYNAMIC_HASH
+                && PaimonManifestClosure.supportsDynamicHash(schema);
     }
 
     private PaimonRetainedFileScan retainedScan(PaimonAcceptedRequest accepted,

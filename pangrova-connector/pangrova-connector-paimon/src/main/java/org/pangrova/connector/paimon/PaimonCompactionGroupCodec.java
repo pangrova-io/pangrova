@@ -27,6 +27,8 @@ import java.util.List;
  */
 final class PaimonCompactionGroupCodec {
     private static final int WIRE_VERSION = 1;
+    private static final int DYNAMIC_HASH_WIRE_VERSION =
+            org.pangrova.protocol.catalog.PaimonDynamicHashCompactionReference.WIRE_VERSION;
     private static final int MAX_FILE_BYTES = 1024 * 1024;
     private static final int MAX_WIRE_BYTES = 8 * 1024 * 1024;
     private static final int HEADER_BYTES = 2 * Integer.BYTES + 2 * Long.BYTES;
@@ -96,8 +98,46 @@ final class PaimonCompactionGroupCodec {
         return decoded;
     }
 
+    /** Separate private dynamic wire. Its parent UUID supplements the unchanged ordinary and fixed-key wire. */
+    static Encoded encodeDynamicHash(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.DynamicHashSelection original, int bucket, int maxFiles, long maxBytes,
+            Runnable checkpoint) throws IOException {
+        var group = PaimonDynamicHashBucketGroups.requireGroup(
+                table, parent, original, bucket, maxFiles, maxBytes, checkpoint);
+        var encoded = encodeDynamicHash(parent, group);
+        checkpoint.run();
+        return encoded;
+    }
+
+    /** For a group already checked against the original indexed inventory. */
+    static Encoded encodeDynamicHash(Snapshot parent, PaimonCompactionInputGroup group) throws IOException {
+        return encodeWire(parent, group.partition(), group.bucket(), group.totalBuckets(), group.files(), true);
+    }
+
+    /** Metadata-only role discriminator. Full canonical decode and authority checks still apply on reopen. */
+    static boolean isDynamicHashReference(String reference) {
+        return org.pangrova.protocol.catalog.PaimonDynamicHashCompactionReference.recognizes(reference);
+    }
+
+    static Inputs decodeDynamicHash(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.DynamicHashSelection original, byte[] wire, String digest,
+            int maxFiles, long maxBytes, Runnable checkpoint) throws IOException {
+        checkpoint.run();
+        var decoded = decodeMetadata(parent, wire, digest, true);
+        var expected = encodeDynamicHash(table, parent, original, decoded.bucket(), maxFiles, maxBytes, checkpoint);
+        if (!Arrays.equals(expected.bytes(), wire)) {
+            throw new IOException("Dynamic Paimon group differs from its original canonical complete bucket");
+        }
+        return decoded;
+    }
+
     private static Encoded encodeWire(Snapshot parent, BinaryRow partition, int bucket, int totalBuckets,
             List<DataFileMeta> files) throws IOException {
+        return encodeWire(parent, partition, bucket, totalBuckets, files, false);
+    }
+
+    private static Encoded encodeWire(Snapshot parent, BinaryRow partition, int bucket, int totalBuckets,
+            List<DataFileMeta> files, boolean dynamicHash) throws IOException {
         // Preserve the original official planner's order. The SDK starts the
         // rewritten sequence from the first file's minSequenceNumber and
         // consumes the input list in that order; URI ordering belongs only
@@ -106,9 +146,10 @@ final class PaimonCompactionGroupCodec {
         var serializer = new ManifestEntrySerializer();
         var bytes = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(bytes)) {
-            out.writeInt(WIRE_VERSION);
+            out.writeInt(dynamicHash ? DYNAMIC_HASH_WIRE_VERSION : WIRE_VERSION);
             out.writeLong(parent.id());
             out.writeLong(parent.schemaId());
+            if (dynamicHash) out.writeUTF(parent.uuid());
             out.writeInt(input.size());
             for (var file : input) {
                 // Validate and bound actual SDK metadata before handing it to
@@ -156,12 +197,19 @@ final class PaimonCompactionGroupCodec {
     // Decode the admitted wire once. The caller still establishes original input membership
     // before opening a stage; this method confers no storage or publication authority.
     static Inputs decodeMetadata(Snapshot parent, byte[] wire, String expectedSha256) throws IOException {
+        return decodeMetadata(parent, wire, expectedSha256, false);
+    }
+
+    private static Inputs decodeMetadata(Snapshot parent, byte[] wire, String expectedSha256,
+            boolean dynamicHash) throws IOException {
         if (wire.length <= HEADER_BYTES || wire.length > MAX_WIRE_BYTES
                 || !Sha256Digests.equalSha256(expectedSha256, Sha256Digests.sha256Hex(wire))) {
             throw new IOException("Paimon compaction group differs from its original immutable metadata");
         }
         try (var in = new DataInputStream(new ByteArrayInputStream(wire))) {
-            if (in.readInt() != WIRE_VERSION || in.readLong() != parent.id() || in.readLong() != parent.schemaId()) {
+            int version = dynamicHash ? DYNAMIC_HASH_WIRE_VERSION : WIRE_VERSION;
+            if (in.readInt() != version || in.readLong() != parent.id() || in.readLong() != parent.schemaId()
+                    || (dynamicHash && !parent.uuid().equals(in.readUTF()))) {
                 throw new IOException("Paimon compaction metadata differs from its original snapshot and schema");
             }
             int count = in.readInt();
@@ -169,13 +217,13 @@ final class PaimonCompactionGroupCodec {
                     || count > in.available() / (Integer.BYTES + 1)) {
                 throw new IOException("Paimon compaction metadata differs from its original group count");
             }
-            var decoded = readInputs(in, count);
+            var decoded = readInputs(in, count, dynamicHash);
             if (in.available() != 0) throw new IOException("Paimon compaction group has extra metadata");
             return decoded;
         }
     }
 
-    private static Inputs readInputs(DataInputStream in, int count) throws IOException {
+    private static Inputs readInputs(DataInputStream in, int count, boolean dynamicHash) throws IOException {
         var serializer = new ManifestEntrySerializer();
         var files = new ArrayList<DataFileMeta>(count);
         BinaryRow partition = null;
@@ -183,7 +231,10 @@ final class PaimonCompactionGroupCodec {
         int totalBuckets = -1;
         for (int i = 0; i < count; i++) {
             var entry = readFile(in, serializer);
-            if (entry.kind() != FileKind.ADD || !validLayout(entry.bucket(), entry.totalBuckets())
+            boolean valid = dynamicHash
+                    ? entry.bucket() >= 0 && entry.totalBuckets() == -1 && BinaryRow.EMPTY_ROW.equals(entry.partition())
+                    : validLayout(entry.bucket(), entry.totalBuckets());
+            if (entry.kind() != FileKind.ADD || !valid
                     || (partition != null && (!partition.equals(entry.partition()) || bucket != entry.bucket()
                             || totalBuckets != entry.totalBuckets()))) {
                 throw new IOException("Paimon compaction group differs from its original plain layout");

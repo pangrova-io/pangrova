@@ -93,6 +93,17 @@ final class PaimonPreparedCompactionCommit implements SnapshotCommit {
                 });
     }
 
+    /** Same catalog publication callback with the separately proven dynamic hash-index closure. */
+    static PaimonPreparedCompactionCommit dynamicHash(PaimonStagedObject.Plan plan, String baseUuid,
+            Snapshot original, PaimonSnapshotCommitPolicy.VerifiedDynamicHash verified,
+            List<PaimonCompactionStageMessage.Verified> stages, PaimonCompactionAuthority.Preparation owner,
+            Candidate candidate, Runnable active) {
+        var settled = List.copyOf(stages);
+        return new PaimonPreparedCompactionCommit(plan, baseUuid, owner, candidate, active,
+                (head, snapshot, read, checkpoint) -> PaimonSnapshotCommitPolicy.dynamicHashCompactionMembership(
+                        head, original, snapshot, verified, read, settled, checkpoint));
+    }
+
     private static CandidateProof appendProof(String schemaFingerprint, Snapshot original,
             PaimonManifestClosure.Selection originalSelection,
             List<PaimonCompactionStageMessage.FileEffect> stages) {

@@ -20,7 +20,18 @@ public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy pol
         Duration leaseTtl, StageControlFactory stageControl, Optional<PreparedRecoveryPolicy> preparedRecovery,
         java.util.List<IcebergCompactionQualification> ordinaryIceberg,
         java.util.List<PaimonMowCompactionQualification> paimonMow,
-        Optional<LanceRecordedPlanningRuns> lancePlanning) {
+        Optional<LanceRecordedPlanningRuns> lancePlanning,
+        java.util.List<PaimonDynamicHashCompactionQualification> paimonDynamicHash) {
+
+    public CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy policy,
+            WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns, Duration leaseTtl,
+            StageControlFactory stageControl, Optional<PreparedRecoveryPolicy> recovery,
+            java.util.List<IcebergCompactionQualification> ordinaryIceberg,
+            java.util.List<PaimonMowCompactionQualification> paimonMow,
+            Optional<LanceRecordedPlanningRuns> lancePlanning) {
+        this(policy, grants, maxActiveRuns, leaseTtl, stageControl, recovery, ordinaryIceberg, paimonMow,
+                lancePlanning, java.util.List.of());
+    }
 
     public CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy policy,
             WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns, Duration leaseTtl,
@@ -53,6 +64,7 @@ public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy pol
     public CoordinatorCompactionDeployment {
         ordinaryIceberg = java.util.List.copyOf(ordinaryIceberg);
         paimonMow = java.util.List.copyOf(paimonMow);
+        paimonDynamicHash = java.util.List.copyOf(paimonDynamicHash);
         Objects.requireNonNull(policy, "deployment qualification");
         Objects.requireNonNull(grants, "qualified Worker grants");
         Objects.requireNonNull(leaseTtl, "maintenance lease ttl");
@@ -62,6 +74,12 @@ public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy pol
         if (maxActiveRuns <= 0 || leaseTtl.isNegative() || leaseTtl.isZero()) {
             throw new IllegalArgumentException("Qualified compaction requires bounded run ownership");
         }
+    }
+
+    CoordinatorCompactionDeployment withPaimonDynamicHash(
+            java.util.List<PaimonDynamicHashCompactionQualification> dynamic) {
+        return new CoordinatorCompactionDeployment(policy, grants, maxActiveRuns, leaseTtl, stageControl,
+                preparedRecovery, ordinaryIceberg, paimonMow, lancePlanning, dynamic);
     }
 
     /**

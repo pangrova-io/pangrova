@@ -31,7 +31,8 @@ public final class MixedCompactionDeploymentFactory implements CoordinatorCompac
                 roles -> StaticCompactionTransport.start(fleet.listener(), fleet.workers(), credentials,
                         roles.withFrozenStageRead(List.of(IcebergCompactionDeploymentFactory.endpoint(roles),
                                 PaimonCompactionDeploymentFactory.endpoint(roles)))),
-                paimon.preparedRecovery(), iceberg.ordinaryIceberg());
+                paimon.preparedRecovery(), iceberg.ordinaryIceberg(), paimon.paimonMow(), Optional.empty(),
+                paimon.paimonDynamicHash());
     }
 
     record Manifest(int version, IcebergCompactionDeploymentFactory.Manifest iceberg,

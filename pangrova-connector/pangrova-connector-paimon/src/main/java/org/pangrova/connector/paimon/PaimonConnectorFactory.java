@@ -119,8 +119,12 @@ public class PaimonConnectorFactory implements ConnectorFactory {
                     .map(PaimonCompactionAuthority.Provider.class::cast)
                     .map(PaimonCompactionAuthority.Provider::paimonMowCompactionQualification)
                     .orElse(PaimonCompactionAuthority.MowQualification.NONE);
+            var dynamicHash = managed.filter(PaimonCompactionAuthority.Provider.class::isInstance)
+                    .map(PaimonCompactionAuthority.Provider.class::cast)
+                    .map(PaimonCompactionAuthority.Provider::paimonDynamicHashQualification)
+                    .orElse(PaimonCompactionAuthority.DynamicHashQualification.NONE);
             return new PaimonServingConnector(catalogName, config, host, compaction,
-                    compactionProviders, mow, external);
+                    compactionProviders, mow, dynamicHash, external);
         }
         String tempDir = config.getOrDefault("temp-dir", defaultTempDir());
         Catalog catalog = buildCatalog(config);

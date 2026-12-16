@@ -74,6 +74,7 @@ public final class PaimonAuthoritativeCatalogFactory {
     private final SecretResolver secrets;
     private final PaimonCatalogFormat format;
     private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification mow;
+    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification dynamicHash;
     private final JdbcPaimonCatalogAuthority.Security security;
     private final JdbcPaimonRetainedPublications retained;
     private final PostgresCatalogDeploymentRepository catalogs;
@@ -83,7 +84,9 @@ public final class PaimonAuthoritativeCatalogFactory {
     private PaimonAuthoritativeCatalogFactory(DataSource data, SecretResolver secrets,
             CurrentModelAuthority models, PaimonCatalogFormat format,
             TableControlRegistrationTransaction registrations,
-            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification mow) {
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification mow,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification dynamicHash) {
+        this.dynamicHash = Objects.requireNonNull(dynamicHash);
         this.mow = Objects.requireNonNull(mow);
         this.data = Objects.requireNonNull(data);
         this.secrets = Objects.requireNonNull(secrets);
@@ -105,12 +108,20 @@ public final class PaimonAuthoritativeCatalogFactory {
     static Optional<PaimonAuthoritativeCatalogFactory> create(DataSource data, SecretResolver secrets,
             CurrentModelAuthority models, Optional<PaimonCatalogFormat> installed, TableControlStore control,
             org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification mow) {
+        return create(data, secrets, models, installed, control, mow,
+                org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification.NONE);
+    }
+
+    static Optional<PaimonAuthoritativeCatalogFactory> create(DataSource data, SecretResolver secrets,
+            CurrentModelAuthority models, Optional<PaimonCatalogFormat> installed, TableControlStore control,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification mow,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification dynamicHash) {
         if (installed.isEmpty()) return Optional.empty();
         if (!(control instanceof TableControlRegistrationTransaction registrations)) {
             throw new IllegalStateException("Authoritative Paimon requires the installed atomic table registry");
         }
         return Optional.of(new PaimonAuthoritativeCatalogFactory(data, secrets, models, installed.orElseThrow(),
-                registrations, mow));
+                registrations, mow, dynamicHash));
     }
 
     /** Compose ordinary serving handles with the actual installed private declaration verifier. */
@@ -332,7 +343,7 @@ public final class PaimonAuthoritativeCatalogFactory {
                 run.runId(), run.details().get("lease_holder"), Long.parseLong(run.details().get("lease_epoch")),
                 run.versionBefore());
         var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority(
-                data, deployment);
+                data, deployment, dynamicHash);
         return Optional.of(new RecoveryTarget(key, original, admitted, descriptor, authority));
     }
 

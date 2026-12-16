@@ -75,8 +75,10 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     private final PaimonServingCatalog host;
     private final Optional<PaimonCompactionAuthority> compaction;
     private final PaimonCompactionAuthority.MowQualification mowCompaction;
+    private final PaimonCompactionAuthority.DynamicHashQualification dynamicHash;
     private final Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders;
     private final PaimonSdkCatalogFormat format = new PaimonSdkCatalogFormat();
+    private final PaimonSdkCatalogFormat dynamicFormat = format.withDynamicHashCompaction();
     private final Optional<ExternalSourceRegistrationService> externalRegistration;
     private final Map<ConnectorQueryAuthority, Map<PaimonRetainedPublication, SnapshotPinOwner>> holds =
             new IdentityHashMap<>();
@@ -99,6 +101,17 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders,
             PaimonCompactionAuthority.MowQualification mowCompaction,
             Optional<ExternalSourceRegistrationService> externalRegistration) {
+        this(catalog, config, host, compaction, compactionProviders, mowCompaction,
+                PaimonCompactionAuthority.DynamicHashQualification.NONE, externalRegistration);
+    }
+
+    PaimonServingReads(String catalog, Map<String, String> config, PaimonServingCatalog host,
+            Optional<PaimonCompactionAuthority> compaction,
+            Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders,
+            PaimonCompactionAuthority.MowQualification mowCompaction,
+            PaimonCompactionAuthority.DynamicHashQualification dynamicHash,
+            Optional<ExternalSourceRegistrationService> externalRegistration) {
+        this.dynamicHash = Objects.requireNonNull(dynamicHash);
         this.mowCompaction = Objects.requireNonNull(mowCompaction);
         this.externalRegistration = Objects.requireNonNull(externalRegistration);
         this.catalog = catalog;
@@ -199,7 +212,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     private Handle handle(Selected selected, boolean timeTravel) {
-        var schema = format.metadataSelection(selected.publication(), selected.seed());
+        var schema = servingFormat(selected).metadataSelection(selected.publication(), selected.seed());
         return new Handle(selected, selected.publication().snapshot(), schema, timeTravel);
     }
 
@@ -372,25 +385,31 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     @Override public Optional<CompactionMaintenance> compactionMaintenance(
             ConnectorSession session, ConnectorTableHandle table, ConnectorMaintenanceRun run) {
-        if (compaction.isEmpty() || table instanceof InitialHandle) return Optional.empty();
-        boolean mow = table instanceof Handle handle && isMow(handle);
+        if (compaction.isEmpty() || !(table instanceof Handle requested)) return Optional.empty();
+        boolean dynamic = isDynamicHash(requested.observed());
+        if (dynamic && (requested.timeTravel() || !qualifiedDynamicHash(requested.observed()))) {
+            return Optional.empty();
+        }
+        boolean mow = isMow(requested);
         if (mow && !mowCompaction.qualifies(((Handle) table).observed().declaration(), tenant(session))) {
             return Optional.empty();
         }
         var current = currentTarget(session, selected(session, table).observed());
         var root = current.publication().root();
         if (mow && !mowCompaction.qualifies(current.declaration(), root.tenant())) return Optional.empty();
+        if (dynamic && !qualifiedDynamicHash(current)) return Optional.empty();
         var key = new SourceTableKey(root.tenant(), new SchemaTableName(root.schema(), root.table()));
         var target = new PaimonRetainedCompactionMaintenance.Target(key, session.getUser(), run, current);
         var drafts = java.nio.file.Path.of(config.getOrDefault("temp-dir", PaimonConnectorFactory.defaultTempDir()))
                 .toAbsolutePath().normalize();
         return Optional.of(new PaimonRetainedCompactionMaintenance(target, compaction.orElseThrow(), config, drafts,
-                compactionProviders, mow));
+                compactionProviders, dynamic ? PaimonRetainedCompactionCohort.DYNAMIC_HASH
+                        : mow ? PaimonRetainedCompactionCohort.FIXED_MOW : PaimonRetainedCompactionCohort.ORIGINAL));
     }
 
     @Override public boolean supportsOriginalSdkInsert(ConnectorSession session, ConnectorTableHandle table) {
         return table instanceof InitialHandle || table instanceof Handle handle && !handle.timeTravel()
-                && !isMow(handle);
+                && !isMow(handle) && !isDynamicHash(handle.observed());
     }
 
     @Override public boolean supportsOriginalSdkMerge(ConnectorSession session, ConnectorTableHandle table) {
@@ -432,13 +451,26 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         if (requested.timeTravel()) {
             throw new IllegalArgumentException("Paimon historical selection cannot be an insert target");
         }
-        if (isMow(requested)) {
-            throw new IllegalArgumentException("Paimon read-only MOW selection cannot be an insert target");
+        if (isMow(requested) || isDynamicHash(requested.observed())) {
+            throw new IllegalArgumentException("Paimon read-only keyed selection cannot be an insert target");
         }
         var current = currentTarget(session, requested.observed());
         var parent = current.publication();
         return format.planAppendHandle(current.declaration(), new PaimonAppendSelection(parent.root(),
                 parent.revision(), parent.snapshot(), current.seed(), Optional.of(parent)));
+    }
+
+    private static boolean isDynamicHash(Selected selected) {
+        return PaimonManifestClosure.supportsDynamicHash(
+                org.apache.paimon.schema.TableSchema.fromJson(selected.seed().json()));
+    }
+
+    private boolean qualifiedDynamicHash(Selected selected) {
+        return isDynamicHash(selected) && dynamicHash.qualifies(selected.declaration(), selected.publication());
+    }
+
+    private PaimonSdkCatalogFormat servingFormat(Selected selected) {
+        return qualifiedDynamicHash(selected) ? dynamicFormat : format;
     }
 
     private static boolean isMow(Handle handle) {
@@ -547,7 +579,8 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             var members = publication.sdkMembers(
                     start -> host.members(publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), checkpoint);
             var splits = new ArrayList<ConnectorSplit>();
-            var checked = format.inspectServing(host.acceptedRequest(publication, owner), members, config,
+            var checked = servingFormat(selected).inspectServing(
+                    host.acceptedRequest(publication, owner), members, config,
                     selected.declaration(), selected.seed(), host::supportsOssLogicalRead,
                     value -> host.validate(value, owner), checkpoint,
                     candidates -> {

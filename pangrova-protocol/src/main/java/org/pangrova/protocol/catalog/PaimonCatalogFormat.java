@@ -37,6 +37,11 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
         throw new UnsupportedOperationException("Paimon deployment has no qualified MOW maintenance role");
     }
 
+    /** Independent, default-closed dynamic hash maintenance role. */
+    default PaimonCatalogFormat withDynamicHashCompaction() {
+        throw new UnsupportedOperationException("Paimon deployment has no qualified dynamic hash maintenance role");
+    }
+
     /** Immutable projection of the already locked and authenticated journal, never client-supplied authority. */
     record JournalIntent(String tableName, String writeMode, long baseSnapshotId, byte[] outputWire,
             String commitFingerprint, boolean ordinary) {

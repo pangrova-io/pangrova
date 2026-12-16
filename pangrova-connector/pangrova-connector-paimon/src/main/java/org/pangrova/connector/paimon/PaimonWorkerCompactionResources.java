@@ -1,6 +1,7 @@
 package org.pangrova.connector.paimon;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -10,6 +11,7 @@ import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonMowCompactionReference;
+import org.pangrova.protocol.catalog.PaimonDynamicHashCompactionReference;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.maintenance.CompactionStageReadBudget;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
@@ -34,7 +36,7 @@ import java.util.function.Function;
 @Internal
 public final class PaimonWorkerCompactionResources implements CompactionWorkerResources {
     private final SourceCatalogDeclaration declaration;
-    private final boolean mow;
+    private final PaimonRetainedCompactionCohort cohort;
     private final String tenant;
     private final Map<String, String> resolved;
     private final PaimonCompactionAuthority.WorkerAccess authority;
@@ -55,7 +57,15 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
             Path drafts, long fileLimit, long spoolLimit,
             Function<StorageProfile, ObjectStoreAccessorProvider> providers,
             boolean mow) {
-        this.mow = mow;
+        this(declaration, tenant, resolvedCatalog, authority, drafts, fileLimit, spoolLimit, providers,
+                mow ? PaimonRetainedCompactionCohort.FIXED_MOW : PaimonRetainedCompactionCohort.ORIGINAL);
+    }
+
+    PaimonWorkerCompactionResources(SourceCatalogDeclaration declaration, String tenant,
+            Map<String, String> resolvedCatalog, PaimonCompactionAuthority.WorkerAccess authority,
+            Path drafts, long fileLimit, long spoolLimit,
+            Function<StorageProfile, ObjectStoreAccessorProvider> providers, PaimonRetainedCompactionCohort cohort) {
+        this.cohort = Objects.requireNonNull(cohort);
         this.declaration = Objects.requireNonNull(declaration);
         this.tenant = Objects.requireNonNull(tenant);
         if (tenant.isBlank() || (!declaration.allowedTenants().isEmpty()
@@ -85,7 +95,7 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
     @Override
     public boolean supports(TaskRequest request, CompactionStageCodec.Work work) {
         return tenant.equals(request.getSecurity().getTenantId())
-                && recognizes(declaration, request, work, host.spoolBytes(), mow);
+                && recognizes(declaration, request, work, host.spoolBytes(), cohort);
     }
 
     static boolean recognizes(SourceCatalogDeclaration declaration, TaskRequest request, CompactionStageCodec.Work work,
@@ -95,6 +105,12 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
 
     static boolean recognizes(SourceCatalogDeclaration declaration, TaskRequest request, CompactionStageCodec.Work work,
             long spoolLimit, boolean mow) {
+        return recognizes(declaration, request, work, spoolLimit,
+                mow ? PaimonRetainedCompactionCohort.FIXED_MOW : PaimonRetainedCompactionCohort.ORIGINAL);
+    }
+
+    static boolean recognizes(SourceCatalogDeclaration declaration, TaskRequest request,
+            CompactionStageCodec.Work work, long spoolLimit, PaimonRetainedCompactionCohort cohort) {
         CanonicalTaskRequests.validateForAdmission(request);
         if (!CompactionStageCodec.decodeTask(request).equals(work)) return false;
         var target = declaration.deployment();
@@ -110,10 +126,28 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                 && (declaration.allowedTenants().isEmpty()
                         || declaration.allowedTenants().contains(request.getSecurity().getTenantId()))
                 && "PAIMON".equals(plan.table().format())
-                && mow == PaimonMowCompactionReference.fromOriginalGroup(work.attempt().group()).isPresent()
+                && matchesRole(cohort, work.attempt().group())
                 && coversTask(work.attempt(), grant, spoolLimit)
-                && (!mow || PaimonMowCompactionReference.metadataReadBytes(
-                        work.attempt(), grant.getObjectStoreReadBytes()) > 0);
+                && extraRoleMetadata(cohort, work.attempt(), grant.getObjectStoreReadBytes()) > 0;
+    }
+
+    private static long extraRoleMetadata(PaimonRetainedCompactionCohort cohort,
+            CompactionStage.Attempt attempt, long bytes) {
+        return switch (cohort) {
+            case ORIGINAL -> bytes;
+            case FIXED_MOW -> PaimonMowCompactionReference.metadataReadBytes(attempt, bytes);
+            case DYNAMIC_HASH -> PaimonDynamicHashCompactionReference.metadataReadBytes(attempt, bytes);
+        };
+    }
+
+    static boolean matchesRole(PaimonRetainedCompactionCohort cohort, CompactionPlan.Group group) {
+        boolean mow = PaimonMowCompactionReference.fromOriginalGroup(group).isPresent();
+        boolean dynamic = PaimonCompactionGroupCodec.isDynamicHashReference(group.inputReference());
+        return switch (cohort) {
+            case ORIGINAL -> !mow && !dynamic;
+            case FIXED_MOW -> mow && !dynamic;
+            case DYNAMIC_HASH -> !mow && dynamic;
+        };
     }
 
     /** The original input includes aligned SDK sidecars; each output is also independently read back. */
@@ -146,9 +180,9 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
         var attempt = work.attempt();
         long readBytes = request.getResourceGrant().getObjectStoreReadBytes();
         var schemaBudget = schemaBudget(attempt, readBytes);
-        if (mow) {
+        if (cohort != PaimonRetainedCompactionCohort.ORIGINAL) {
             schemaBudget = new PaimonManifestClosure.Budget(Math.min(schemaBudget.metadataBytes(),
-                    PaimonMowCompactionReference.metadataReadBytes(attempt, readBytes)),
+                    extraRoleMetadata(cohort, attempt, readBytes)),
                     schemaBudget.metadataOpens(), schemaBudget.records(),
                     schemaBudget.uniqueObjects(), schemaBudget.pathBytes());
         }
@@ -239,9 +273,12 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                 if (local != null) throw new IllegalStateException("Paimon Worker lease already staged");
                 // Resource acquisition occurs after the Worker owns the lease, so a
                 // partial opening or close failure cannot lose the original owner.
-                var session = opening.open(reservation, location,
-                        () -> providers.apply(location.profile()), physical,
-                        schemaBudget, reads, rowBound, mow, active);
+                var session = cohort == PaimonRetainedCompactionCohort.DYNAMIC_HASH
+                        ? opening.openDynamicHash(reservation, location, () -> providers.apply(location.profile()),
+                                physical, schemaBudget, reads, rowBound, active)
+                        : opening.open(reservation, location, () -> providers.apply(location.profile()), physical,
+                                schemaBudget, reads, rowBound,
+                                cohort == PaimonRetainedCompactionCohort.FIXED_MOW, active);
                 var cursor = PaimonCompactionMaintenance.issuedCursor(attempt.plan(), work.pageOrdinal());
                 var page = session.nextPage(cursor, active);
                 local = PaimonCompactionScratch.open(drafts);

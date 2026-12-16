@@ -10,7 +10,9 @@ public enum PaimonManifestSelectionKind {
     FIXED_PRIMARY_KEY_APPEND(Snapshot.CommitKind.APPEND, "fixed-primary-key-append", true),
     FIXED_PRIMARY_KEY_COMPACT(Snapshot.CommitKind.COMPACT, "fixed-primary-key-compaction", true),
     FIXED_MOW_APPEND(Snapshot.CommitKind.APPEND, "fixed-mow-append", true),
-    FIXED_MOW_COMPACT(Snapshot.CommitKind.COMPACT, "fixed-mow-compaction", true);
+    FIXED_MOW_COMPACT(Snapshot.CommitKind.COMPACT, "fixed-mow-compaction", true),
+    DYNAMIC_HASH_KEY_APPEND(Snapshot.CommitKind.APPEND, "dynamic-hash-key-append", true),
+    DYNAMIC_HASH_KEY_COMPACT(Snapshot.CommitKind.COMPACT, "dynamic-hash-key-compaction", true);
 
     private final Snapshot.CommitKind commitKind;
     private final String label;
@@ -35,10 +37,15 @@ public enum PaimonManifestSelectionKind {
         return this == FIXED_MOW_APPEND || this == FIXED_MOW_COMPACT;
     }
 
+    public boolean dynamicHashKey() {
+        return this == DYNAMIC_HASH_KEY_APPEND || this == DYNAMIC_HASH_KEY_COMPACT;
+    }
+
     /** APPEND delta is additive; the original base may contain compacted history. */
     public boolean allowsDeletes(boolean base) {
         return this == COMPACT || this == FIXED_PRIMARY_KEY_COMPACT || this == FIXED_MOW_COMPACT
+                || this == DYNAMIC_HASH_KEY_COMPACT
                 || (base && (this == APPEND_COMPACTED_BASE || this == FIXED_PRIMARY_KEY_APPEND
-                        || this == FIXED_MOW_APPEND));
+                        || this == FIXED_MOW_APPEND || this == DYNAMIC_HASH_KEY_APPEND));
     }
 }

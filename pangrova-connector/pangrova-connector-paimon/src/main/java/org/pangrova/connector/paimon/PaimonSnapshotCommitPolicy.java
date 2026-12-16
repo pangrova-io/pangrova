@@ -218,6 +218,88 @@ public final class PaimonSnapshotCommitPolicy {
         return selected;
     }
 
+    static final class VerifiedDynamicHash {
+        private final PaimonRetainedPublication publication;
+        private final PaimonManifestClosure.DynamicHashSelection selected;
+        private final PaimonRetainedObjects inventory;
+
+        private VerifiedDynamicHash(PaimonRetainedPublication publication,
+                PaimonManifestClosure.DynamicHashSelection selected, PaimonRetainedObjects inventory) {
+            this.publication = publication;
+            this.selected = selected;
+            this.inventory = inventory;
+        }
+
+        PaimonRetainedPublication publication() { return publication; }
+
+        PaimonManifestClosure.DynamicHashSelection selected() { return selected; }
+
+        void requireOriginalVersion(String uri, PaimonRetainedObjects.Member actual) throws IOException {
+            if (!inventory.findMember(uri).orElseThrow().equals(actual)) {
+                throw new IOException("Dynamic Paimon member version differs from its accepted immutable source");
+            }
+        }
+    }
+
+    /** Reopens the exact dynamic data and hash-index closure under the original publication owner. */
+    static VerifiedDynamicHash dynamicHashPlanningSelection(Head head, Snapshot snapshot,
+            PaimonRetainedSchema.Bound bound, PaimonSharedObjectFileIO historical,
+            PaimonRetainedPublication publication, Runnable checkpoint) throws IOException {
+        checkpoint.run();
+        historical.requireRetainedScope(head.scope());
+        if (!publication.root().scope().equals(head.scope())
+                || !publication.revision().equals(head.revision()) || publication.snapshot() != snapshot.id()
+                || head.snapshotId() != snapshot.id()
+                || publication.root().schemaId() != snapshot.schemaId()) {
+            throw new IOException("Dynamic Paimon plan differs from the original publication");
+        }
+        var selected = PaimonManifestClosure.inspectDynamicHashKey(
+                bound.table(), snapshot, historical, bound.remaining(), checkpoint);
+        var membership = verifyRetainedMembers(head, snapshot, selected.physical(), historical, checkpoint,
+                ignored -> {});
+        if (!membership.matches(publication)) {
+            throw new IOException("Dynamic Paimon plan differs from its original accepted complete membership");
+        }
+        return new VerifiedDynamicHash(publication, selected, historical.retainedInventory());
+    }
+
+    static VerifiedSelection dynamicHashCompactionMembership(Head parent, Snapshot original, Snapshot candidate,
+            VerifiedDynamicHash verified, PaimonSharedObjectFileIO historical,
+            java.util.List<PaimonCompactionStageMessage.Verified> stages, Runnable checkpoint) throws IOException {
+        var publication = verified.publication();
+        if (!publication.root().scope().equals(parent.scope()) || !publication.revision().equals(parent.revision())
+                || publication.snapshot() != parent.snapshotId() || original.id() != parent.snapshotId()) {
+            throw new IOException("Dynamic Paimon successor differs from its original publication owner");
+        }
+        historical.requireRetainedScope(parent.scope());
+        var bound = PaimonRetainedSchema.open(parent, publication.root().schemaFingerprint(), candidate, historical,
+                PaimonManifestClosure.Budget.maximum());
+        var selected = PaimonManifestClosure.inspectDynamicHashKey(
+                bound.table(), candidate, historical, bound.remaining(), checkpoint);
+        PaimonCompactionDelta.inspectDynamicHash(bound.table(), original, verified.selected(), candidate,
+                selected, stages, checkpoint);
+        var originalRequired = verified.selected().physical().objects();
+        var unchanged = new java.util.HashSet<String>();
+        for (var member : originalRequired) {
+            checkpoint.run();
+            unchanged.add(member.uri());
+        }
+        var receipts = new java.util.ArrayList<CatalogObjectMembership.Receipt>(selected.physical().objects().size());
+        var membership = verifyRetainedMembers(parent, candidate, selected.physical(), historical, checkpoint,
+                receipts::add);
+        for (var receipt : receipts) {
+            checkpoint.run();
+            if (unchanged.contains(receipt.uri())) {
+                var accepted = verified.inventory.findMember(receipt.uri()).orElseThrow();
+                if (!receipt.version().equals(accepted.revision().versionId())
+                        || !receipt.sha256().equals(accepted.sha256())) {
+                    throw new IOException("Dynamic Paimon successor changed a surviving original provider version");
+                }
+            }
+        }
+        return new VerifiedSelection(membership, receipts, selected.physical().dataFiles());
+    }
+
     private static PaimonManifestClosure.MowSelection selectMow(Head head, Snapshot snapshot,
             PaimonRetainedSchema.Bound bound, PaimonSharedObjectFileIO historical, Runnable checkpoint)
             throws IOException {

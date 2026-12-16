@@ -156,6 +156,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private final JdbcCatalogWriteGuard guard;
     private final IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier;
     private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow;
+    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification paimonDynamicHash;
     private final java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource>
             paimonOssLogicalRead;
     private final java.util.function.Predicate<
@@ -288,6 +289,21 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 icebergMixedRead);
     }
 
+    /** Explicitly qualified dynamic original alongside the existing independent deployment roles. */
+    public JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> paimonOssLogicalRead,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource> history,
+            java.util.function.Predicate<RetainedIcebergSnapshot> icebergEqualityRead,
+            java.util.function.Predicate<RetainedIcebergSnapshot> icebergMixedRead,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification paimonDynamicHash) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                NO_ICEBERG_FINAL_PUBLICATION, paimonMow, paimonOssLogicalRead, history, icebergEqualityRead,
+                icebergMixedRead, paimonDynamicHash);
+    }
+
     private JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
             Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
             CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
@@ -297,6 +313,22 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource> history,
             java.util.function.Predicate<RetainedIcebergSnapshot> icebergEqualityRead,
             java.util.function.Predicate<RetainedIcebergSnapshot> icebergMixedRead) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                icebergFinalVerifier, paimonMow, paimonOssLogicalRead, history, icebergEqualityRead, icebergMixedRead,
+                org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification.NONE);
+    }
+
+    private JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> paimonOssLogicalRead,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource> history,
+            java.util.function.Predicate<RetainedIcebergSnapshot> icebergEqualityRead,
+            java.util.function.Predicate<RetainedIcebergSnapshot> icebergMixedRead,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification paimonDynamicHash) {
+        this.paimonDynamicHash = Objects.requireNonNull(paimonDynamicHash);
         this.icebergMixedRead = Objects.requireNonNull(icebergMixedRead);
         this.icebergEqualityRead = Objects.requireNonNull(icebergEqualityRead);
         this.paimonSnapshotHistory = Objects.requireNonNull(history);
@@ -368,13 +400,28 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override
     public org.pangrova.protocol.catalog.PaimonCompactionAuthority paimonCompactionAuthority() {
-        return new JdbcPaimonCompactionAuthority(dataSource, deployment);
+        return new JdbcPaimonCompactionAuthority(dataSource, deployment, paimonDynamicHashCompactionPolicy());
     }
 
     @Override public org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification
             paimonMowCompactionQualification() {
         return (declaration, tenant) -> deployment.equals(declaration.deployment())
                 && paimonMow.qualifies(declaration, tenant);
+    }
+
+    @Override
+    public org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification
+            paimonDynamicHashQualification() {
+        return paimonDynamicHashCompactionPolicy();
+    }
+
+    private org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification
+            paimonDynamicHashCompactionPolicy() {
+        return (declaration, publication) -> deployment.equals(declaration.deployment())
+                && deployment.equals(publication.root().deployment())
+                && (declaration.allowedTenants().isEmpty()
+                        || declaration.allowedTenants().contains(publication.root().tenant()))
+                && paimonDynamicHash.qualifies(declaration, publication);
     }
 
     @Override

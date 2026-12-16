@@ -310,7 +310,8 @@ public final class CoordinatorBootstrap {
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         query.start(processStore == null ? null : processStore.identity());
         var installedCompaction = lanceCompactionStartup == null ? compactionDeployment
-                : lanceCompactionStartup.activate(compactionDeployment, query, lanceCompactionCatalogs());
+                : lanceCompactionStartup.activate(compactionDeployment, query, lanceCompactionCatalogs())
+                        .withPaimonDynamicHash(compactionDeployment.paimonDynamicHash());
         if (retainedStageFileRead != null) {
             if (installedCompaction == null) {
                 throw new IllegalStateException("Retained FILE requires the existing authenticated stage listener");
@@ -623,11 +624,13 @@ public final class CoordinatorBootstrap {
             var projections = new PostgresMetadataProjectionTransactions(metadataDataSource);
             ClassLoader cl = getClass().getClassLoader();
             var tableStores = loadTableStores(cl, metadataDataSource);
+            var dynamicHashPlacement = new PaimonDynamicHashPlacement(compactionDeployment == null
+                    ? java.util.List.of() : compactionDeployment.paimonDynamicHash()).catalogPolicy();
             nativeDatasetControl = new NativeDatasetControlBootstrap(config.internalAuthSecret(),
                     () -> query, () -> ha == null ? null : ha.haService(), metadataDataSource,
                     modelAuthority, secretResolver,
                     new PaimonMowPlacement(compactionDeployment == null ? java.util.List.of()
-                            : compactionDeployment.paimonMow()).catalogPolicy());
+                            : compactionDeployment.paimonMow()).catalogPolicy(), dynamicHashPlacement);
             if (equalityRead != null) {
                 nativeDatasetControl.installIcebergEqualityRead(equalityRead, nativeReadReceiptPorts);
             }
@@ -666,7 +669,7 @@ public final class CoordinatorBootstrap {
                     modelAuthority, java.util.Optional.ofNullable(paimonFormatLease).map(
                             org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease::scopedService),
                     tableStores.control(), new PaimonMowPlacement(compactionDeployment == null ? java.util.List.of()
-                            : compactionDeployment.paimonMow()).catalogPolicy());
+                            : compactionDeployment.paimonMow()).catalogPolicy(), dynamicHashPlacement);
             jdbc.catalogSeedDirectory().ifPresent(directory ->
                     StartupCatalogs.install(directory, deployments, connectorHandleFactory));
             var cache = jdbc.cache().open(cl);

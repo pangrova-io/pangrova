@@ -13,6 +13,7 @@ import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestEntrySerializer;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestFileMetaSerializer;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.utils.FileStorePathFactory;
@@ -73,6 +74,7 @@ final class PaimonManifestClosure {
     private final Map<String, DataFileMeta> sdkSelectedFiles = new LinkedHashMap<>();
     private final Map<String, org.apache.paimon.table.source.DeletionFile> mowVectors = new LinkedHashMap<>();
     private final Map<Integer, org.apache.paimon.index.IndexFileMeta> mowIndexes = new LinkedHashMap<>();
+    private final Map<Integer, List<CatalogObjectMembership.Required>> dynamicIndexes = new TreeMap<>();
     private final boolean retainOrdinarySdkFiles;
     private long pathBytes;
     private long encoded;
@@ -294,6 +296,51 @@ final class PaimonManifestClosure {
         return new SegmentedSelection(walk.selection(), walk.sdkSelectedFiles);
     }
 
+    record DynamicHashSelection(String tableRoot, long snapshotId, String snapshotUuid, Selection physical,
+            Map<Integer, List<CatalogObjectMembership.Required>> bucketIndexes, Map<String, DataFileMeta> sdkFiles,
+            Map<Integer, List<DataFile>> dataByBucket) {
+        DynamicHashSelection {
+            var detached = new TreeMap<Integer, List<CatalogObjectMembership.Required>>();
+            bucketIndexes.forEach((bucket, members) -> detached.put(bucket, List.copyOf(members)));
+            bucketIndexes = java.util.Collections.unmodifiableMap(detached);
+            sdkFiles = Map.copyOf(sdkFiles);
+            var ordered = new TreeMap<Integer, List<DataFile>>();
+            dataByBucket.forEach((bucket, files) -> ordered.put(bucket, List.copyOf(files)));
+            dataByBucket = java.util.Collections.unmodifiableMap(ordered);
+            if (!physical.dataFiles().keySet().equals(sdkFiles.keySet())) {
+                throw new IllegalArgumentException("Dynamic Paimon inventory lacks its original SDK descriptors");
+            }
+        }
+
+        CatalogObjectMembership verifyOriginal(Snapshot original, CatalogObjectMembership.Scope scope,
+                Iterator<CatalogObjectMembership.ExactReceipt> receipts) throws IOException {
+            if (!tableRoot.equals(scope.tableRoot()) || snapshotId != original.id()
+                    || !snapshotUuid.equals(original.uuid())) {
+                throw new IOException("Dynamic Paimon inventory belongs to a different exact table or snapshot");
+            }
+            return CatalogObjectMembership.verifyExact(scope, physical.objects().iterator(), receipts);
+        }
+    }
+
+    /** Bounded immutable layout evidence only; does not admit a Worker or a dynamic format commit. */
+    static DynamicHashSelection inspectDynamicHashKey(FileStoreTable table, Snapshot snapshot, FileIO reader,
+            Budget budget, Runnable checkpoint) throws IOException {
+        var kind = switch (snapshot.commitKind()) {
+            case APPEND -> PaimonManifestSelectionKind.DYNAMIC_HASH_KEY_APPEND;
+            case COMPACT -> PaimonManifestSelectionKind.DYNAMIC_HASH_KEY_COMPACT;
+            default -> throw new UnsupportedOperationException("Unsupported dynamic Paimon snapshot kind");
+        };
+        var closure = walk(table, snapshot, reader, budget, checkpoint, kind);
+        var selected = closure.selection();
+        var buckets = new TreeMap<Integer, List<DataFile>>();
+        for (var member : selected.dataFiles().values()) {
+            checkpoint.run();
+            buckets.computeIfAbsent(member.bucket(), ignored -> new java.util.ArrayList<>()).add(member);
+        }
+        return new DynamicHashSelection(table.location().toString(), snapshot.id(), snapshot.uuid(),
+                selected, closure.dynamicIndexes, closure.sdkSelectedFiles, buckets);
+    }
+
     private static Selection inspect(FileStoreTable table, Snapshot s, FileIO reader, Budget budget,
             Runnable checkpoint, PaimonManifestSelectionKind kind) throws IOException {
         return walk(table, s, reader, budget, checkpoint, kind).selection();
@@ -319,13 +366,23 @@ final class PaimonManifestClosure {
         readList(s.deltaManifestList(), s.deltaManifestListSize(), false);
         if (kind.mergesHistory()) addCompactedMembers();
         if (kind.fixedMow() && s.indexManifest() != null) readMowIndexes(s.indexManifest());
+        if (kind.dynamicHashKey()) {
+            readDynamicHashIndexes(s.indexManifest());
+            for (var file : dataFiles.values()) {
+                checkpoint.run();
+                if (!dynamicIndexes.containsKey(file.bucket())) {
+                    throw new IOException("Dynamic Paimon data bucket lacks its original hash index membership");
+                }
+            }
+        }
     }
 
     private void requireSnapshotScope(Snapshot s) {
         if (s.version() != 3 || s.commitKind() != kind.commitKind()
                 || !supportsTable()
                 || s.changelogManifestList() != null || s.changelogManifestListSize() != null
-                || (!kind.fixedMow() && s.indexManifest() != null) || s.statistics() != null
+                || (!kind.fixedMow() && !kind.dynamicHashKey() && s.indexManifest() != null)
+                || (kind.dynamicHashKey() && s.indexManifest() == null) || s.statistics() != null
                 || table.schema().id() != s.schemaId() || !ordinarySchema(table.rowType())
                 || !table.schemaManager().toSchemaPath(s.schemaId()).equals(new FileSystemSchemaManager(
                         reader, table.location(), "main").toSchemaPath(s.schemaId()))) {
@@ -338,7 +395,23 @@ final class PaimonManifestClosure {
     private boolean supportsTable() {
         if (kind.fixedMow()) return PaimonRetainedMowScan.supports(table);
         if (kind.fixedPrimaryKey()) return PaimonFixedPrimaryKeyCompaction.supports(table);
+        if (kind.dynamicHashKey()) {
+            return table.bucketMode() == BucketMode.HASH_DYNAMIC && supportsDynamicHash(table.schema());
+        }
         return table.primaryKeys().isEmpty();
+    }
+
+    /** Durable schema preflight only; the reopened SDK instance must also report HASH_DYNAMIC. */
+    static boolean supportsDynamicHash(org.apache.paimon.schema.TableSchema schema) {
+        var options = new CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()));
+        Integer maxBuckets = options.dynamicBucketMaxBuckets();
+        return options.bucket() == -1 && schema.id() == 0 && schema.partitionKeys().isEmpty()
+                && !schema.primaryKeys().isEmpty() && maxBuckets != null && maxBuckets > 0
+                && maxBuckets <= CoreOptions.MAX_DYNAMIC_BUCKETS
+                && options.mergeEngine() == CoreOptions.MergeEngine.DEDUPLICATE
+                && options.sequenceField().isEmpty() && !options.snapshotSequenceOrdering()
+                && !options.ignoreDelete() && ordinaryStorage(options) && ordinaryCompaction(options)
+                && ordinarySchema(schema.logicalRowType());
     }
 
     private void addCompactedMembers() {
@@ -393,6 +466,35 @@ final class PaimonManifestClosure {
         beforeOpen(manifest, path, bytes);
         var codec = new org.apache.paimon.manifest.IndexManifestEntrySerializer();
         readRows(manifest, path, bytes, row -> addMowIndex(codec.fromRow(row)));
+    }
+
+    private void readDynamicHashIndexes(String indexManifest) throws IOException {
+        name(indexManifest);
+        var manifest = table.store().indexManifestFileFactory().create();
+        var path = manifest.indexManifestFilePath(indexManifest);
+        long bytes = reader.getFileStatus(path).getLen();
+        beforeOpen(manifest, path, bytes);
+        var codec = new org.apache.paimon.manifest.IndexManifestEntrySerializer();
+        readRows(manifest, path, bytes, row -> addDynamicHashIndex(codec.fromRow(row)));
+    }
+
+    private void addDynamicHashIndex(org.apache.paimon.manifest.IndexManifestEntry entry) {
+        var index = entry.indexFile();
+        int bucket = entry.bucket();
+        if (entry.kind() != FileKind.ADD || entry.partition().getFieldCount() != 0
+                || bucket < 0 || bucket >= table.coreOptions().dynamicBucketMaxBuckets()
+                || !org.apache.paimon.index.HashIndexFile.HASH_INDEX.equals(index.indexType())
+                || index.externalPath() != null || index.globalIndexMeta() != null || index.dvRanges() != null
+                || index.fileSize() <= 0 || index.rowCount() <= 0) {
+            throw unsupported();
+        }
+        name(index.fileName());
+        var indexPaths = paths.indexFileFactory(entry.partition(), bucket);
+        if (indexPaths.isExternalPath()) throw unsupported();
+        var path = indexPaths.toPath(index);
+        if (!add(path, index.fileSize())) throw unsupported();
+        dynamicIndexes.computeIfAbsent(bucket, ignored -> new java.util.ArrayList<>())
+                .add(selected.get(path.toString()));
     }
 
     private void addMowIndex(org.apache.paimon.manifest.IndexManifestEntry entry) {
@@ -533,7 +635,7 @@ final class PaimonManifestClosure {
         dataFiles.put(primary, new DataFile(primary, file.fileSize(), file.rowCount(), file.schemaId(),
                 entry.partition(), entry.bucket(), entry.totalBuckets(), physicalFingerprint(entry), aligned));
         if (retainOrdinarySdkFiles && !kind.mergesHistory()) accountMergedIdentity(entry);
-        if (kind.fixedPrimaryKey() || kind.fixedMow() || retainOrdinarySdkFiles) {
+        if (kind.fixedPrimaryKey() || kind.fixedMow() || kind.dynamicHashKey() || retainOrdinarySdkFiles) {
             sdkSelectedFiles.put(primary, retainOrdinarySdkFiles ? file.copyWithoutStats() : file);
         }
     }
@@ -553,7 +655,8 @@ final class PaimonManifestClosure {
     private void mergeCompactionEntry(ManifestEntry entry) throws IOException {
         requireFile(entry);
         var file = entry.file();
-        if ((!kind.fixedPrimaryKey() && !kind.fixedMow() && !SimpleStats.EMPTY_STATS.equals(file.keyStats()))
+        if ((!kind.fixedPrimaryKey() && !kind.fixedMow() && !kind.dynamicHashKey()
+                && !SimpleStats.EMPTY_STATS.equals(file.keyStats()))
                 || file.firstRowId() != null
                 || (file.writeCols() != null && !file.writeCols().isEmpty())
                 || (file.writeColsSequences() != null && file.writeColsSequences().length != 0)) {
@@ -566,6 +669,11 @@ final class PaimonManifestClosure {
                 entry.totalBuckets(), file.copyWithoutStats());
         if (!entry.identifier().equals(detached.identifier())) throw unsupported();
         accountMergedIdentity(detached);
+        if (kind.dynamicHashKey() && (detached.partition().getFieldCount() != 0
+                || detached.bucket() < 0 || detached.bucket() >= table.coreOptions().dynamicBucketMaxBuckets()
+                || detached.file().level() < 0 || !"parquet".equals(detached.file().fileFormat()))) {
+            throw unsupported();
+        }
         if (kind.fixedPrimaryKey()) {
             PaimonFixedPrimaryKeyCompaction.descriptor(table, detached.partition(), detached.bucket(),
                     detached.totalBuckets(), detached.file());

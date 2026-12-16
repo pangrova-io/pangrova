@@ -43,6 +43,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
     private final PaimonCatalogAppendSession.AcceptedInput input;
     private final PaimonCompactionMaintenance maintenance;
     private final PaimonRetainedMowMaintenance mow;
+    private final PaimonRetainedDynamicHashMaintenance dynamic;
     private final ObjectLocation location;
     private final Supplier<ObjectStoreAccessorProvider> stores;
     private final TableSchema schema;
@@ -54,7 +55,8 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
 
     private PaimonRetainedCompactionPlanning(PaimonCompactionAuthority.OriginalSource source,
             PaimonCompactionAuthority.Recorded recorded, PaimonCatalogAppendSession.AcceptedInput input,
-            PaimonCompactionMaintenance maintenance, PaimonRetainedMowMaintenance mow, ObjectLocation location,
+            PaimonCompactionMaintenance maintenance, PaimonRetainedMowMaintenance mow,
+            PaimonRetainedDynamicHashMaintenance dynamic, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, TableSchema schema, PaimonStageReadBudget workerReads,
             long rowBound) {
         this.source = source;
@@ -62,6 +64,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         this.input = input;
         this.maintenance = maintenance;
         this.mow = mow;
+        this.dynamic = dynamic;
         this.location = location;
         this.stores = stores;
         this.schema = schema;
@@ -80,9 +83,19 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             PaimonCompactionAuthority.Recorded recorded, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, PaimonCompactionGroupBudget groupBudget,
             PaimonManifestClosure.Budget schemaBudget, boolean qualifiedMow, Runnable checkpoint) throws IOException {
+        return open(authority, recorded, location, stores, groupBudget, schemaBudget,
+                qualifiedMow ? PaimonRetainedCompactionCohort.FIXED_MOW : PaimonRetainedCompactionCohort.ORIGINAL,
+                checkpoint);
+    }
+
+    static PaimonRetainedCompactionPlanning open(PaimonCompactionAuthority authority,
+            PaimonCompactionAuthority.Recorded recorded, ObjectLocation location,
+            Supplier<ObjectStoreAccessorProvider> stores, PaimonCompactionGroupBudget groupBudget,
+            PaimonManifestClosure.Budget schemaBudget, PaimonRetainedCompactionCohort cohort,
+            Runnable checkpoint) throws IOException {
         var opening = new Opening();
         try {
-            return opening.open(authority, recorded, location, stores, groupBudget, schemaBudget, qualifiedMow,
+            return opening.open(authority, recorded, location, stores, groupBudget, schemaBudget, cohort,
                     checkpoint);
         } catch (IOException | RuntimeException | Error failure) {
             try {
@@ -115,13 +128,24 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                 PaimonCompactionAuthority.Recorded recorded, ObjectLocation location,
                 Supplier<ObjectStoreAccessorProvider> stores, PaimonCompactionGroupBudget groupBudget,
                 PaimonManifestClosure.Budget schemaBudget, Runnable checkpoint) throws IOException {
-            return open(authority, recorded, location, stores, groupBudget, schemaBudget, false, checkpoint);
+            return open(authority, recorded, location, stores, groupBudget, schemaBudget,
+                    PaimonRetainedCompactionCohort.ORIGINAL, checkpoint);
         }
 
         PaimonRetainedCompactionPlanning open(PaimonCompactionAuthority authority,
                 PaimonCompactionAuthority.Recorded recorded, ObjectLocation location,
                 Supplier<ObjectStoreAccessorProvider> stores, PaimonCompactionGroupBudget groupBudget,
                 PaimonManifestClosure.Budget schemaBudget, boolean qualifiedMow, Runnable checkpoint)
+                throws IOException {
+            return open(authority, recorded, location, stores, groupBudget, schemaBudget,
+                    qualifiedMow ? PaimonRetainedCompactionCohort.FIXED_MOW : PaimonRetainedCompactionCohort.ORIGINAL,
+                    checkpoint);
+        }
+
+        PaimonRetainedCompactionPlanning open(PaimonCompactionAuthority authority,
+                PaimonCompactionAuthority.Recorded recorded, ObjectLocation location,
+                Supplier<ObjectStoreAccessorProvider> stores, PaimonCompactionGroupBudget groupBudget,
+                PaimonManifestClosure.Budget schemaBudget, PaimonRetainedCompactionCohort cohort, Runnable checkpoint)
                 throws IOException {
             var source = new PaimonCompactionAuthority.OriginalSource() {
                 @Override public PaimonCompactionAuthority.Recorded recorded() { return recorded; }
@@ -143,7 +167,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                     return authority.originalMember(recorded, uri);
                 }
             };
-            return open(source, location, stores, groupBudget, schemaBudget, null, 0, qualifiedMow, checkpoint);
+            return open(source, location, stores, groupBudget, schemaBudget, null, 0, cohort, checkpoint);
         }
 
         PaimonRetainedCompactionPlanning open(PaimonCompactionAuthority.OriginalSource source,
@@ -164,6 +188,24 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                 ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores,
                 PaimonCompactionGroupBudget groupBudget, PaimonManifestClosure.Budget schemaBudget,
                 PaimonStageReadBudget workerReads, long rowBound, boolean qualifiedMow,
+                Runnable checkpoint) throws IOException {
+            return open(source, location, stores, groupBudget, schemaBudget, workerReads, rowBound,
+                    qualifiedMow ? PaimonRetainedCompactionCohort.FIXED_MOW : PaimonRetainedCompactionCohort.ORIGINAL,
+                    checkpoint);
+        }
+
+        PaimonRetainedCompactionPlanning openDynamicHash(PaimonCompactionAuthority.OriginalSource source,
+                ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores,
+                PaimonCompactionGroupBudget groupBudget, PaimonManifestClosure.Budget schemaBudget,
+                PaimonStageReadBudget workerReads, long rowBound, Runnable checkpoint) throws IOException {
+            return open(source, location, stores, groupBudget, schemaBudget, workerReads, rowBound,
+                    PaimonRetainedCompactionCohort.DYNAMIC_HASH, checkpoint);
+        }
+
+        private PaimonRetainedCompactionPlanning open(PaimonCompactionAuthority.OriginalSource source,
+                ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores,
+                PaimonCompactionGroupBudget groupBudget, PaimonManifestClosure.Budget schemaBudget,
+                PaimonStageReadBudget workerReads, long rowBound, PaimonRetainedCompactionCohort cohort,
                 Runnable checkpoint) throws IOException {
             var recorded = source.recorded();
             if (begun) throw new IllegalStateException("Original Paimon opening already started");
@@ -187,7 +229,12 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             checkpoint.run();
             PaimonRetainedMowMaintenance mow = null;
             PaimonCompactionMaintenance maintenance = null;
-            if (qualifiedMow) {
+            PaimonRetainedDynamicHashMaintenance dynamic = null;
+            if (cohort == PaimonRetainedCompactionCohort.DYNAMIC_HASH) {
+                var original = PaimonSnapshotCommitPolicy.dynamicHashPlanningSelection(
+                        input.head(), snapshot, bound, input.io(), publication, checkpoint);
+                dynamic = new PaimonRetainedDynamicHashMaintenance(admission, table, snapshot, original, groupBudget);
+            } else if (cohort == PaimonRetainedCompactionCohort.FIXED_MOW) {
                 var inventory = PaimonSnapshotCommitPolicy.mowPlanningSelection(input.head(), snapshot, bound,
                         input.io(), publication, checkpoint);
                 mow = new PaimonRetainedMowMaintenance(admission, table, snapshot,
@@ -199,7 +246,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                         }, admission) : new PaimonCompactionMaintenance(table, groupBudget, admission);
             }
             session = new PaimonRetainedCompactionPlanning(source, recorded, input,
-                    maintenance, mow, location, stores, bound.schema(), workerReads, rowBound);
+                    maintenance, mow, dynamic, location, stores, bound.schema(), workerReads, rowBound);
             input = null; // The session owns the complete accepted input.
             if (cancellationRequested) session.requestCancellation();
             return session;
@@ -229,12 +276,13 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         var identity = new TableIdentity("PAIMON", root.tableUuid().toString(), root.scope().tableRoot(),
                 root.schemaFingerprint());
         try {
-            var result = mow == null ? maintenance.plan(admission.run(), identity, budget, checkpoint)
-                    : mow.plan(admission.run(), identity, budget, checkpoint);
+            var result = dynamic != null ? dynamic.plan(admission.run(), identity, budget, checkpoint)
+                    : mow == null ? maintenance.plan(admission.run(), identity, budget, checkpoint)
+                            : mow.plan(admission.run(), identity, budget, checkpoint);
             requireActive(checkpoint);
             return result;
         } catch (IOException failure) {
-            throw new java.io.UncheckedIOException("Cannot reopen original MOW plan", failure);
+            throw new java.io.UncheckedIOException("Cannot reopen the original Paimon compaction plan", failure);
         }
     }
 
@@ -242,11 +290,12 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
     public synchronized CompactionPlanPage nextPage(CompactionPlanPage.Cursor cursor, Runnable checkpoint) {
         requireActive(checkpoint);
         try {
-            var result = mow == null ? maintenance.nextPage(cursor, checkpoint) : mow.nextPage(cursor, checkpoint);
+            var result = dynamic != null ? dynamic.nextPage(cursor, checkpoint)
+                    : mow == null ? maintenance.nextPage(cursor, checkpoint) : mow.nextPage(cursor, checkpoint);
             requireActive(checkpoint);
             return result;
         } catch (IOException failure) {
-            throw new java.io.UncheckedIOException("Cannot reopen original MOW page", failure);
+            throw new java.io.UncheckedIOException("Cannot reopen the original Paimon compaction page", failure);
         }
     }
 
@@ -254,8 +303,9 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
     public synchronized List<CatalogObjectMembership.ExactReceipt> retainedInputs(CompactionPlanPage page,
             CompactionPlan.Group group, Runnable checkpoint) throws IOException {
         requireActive(checkpoint);
-        var result = mow == null ? maintenance.retainedInputs(page, group, checkpoint)
-                : mow.retainedInputs(page, group, checkpoint);
+        var result = dynamic != null ? dynamic.retainedInputs(page, group, checkpoint)
+                : mow == null ? maintenance.retainedInputs(page, group, checkpoint)
+                        : mow.retainedInputs(page, group, checkpoint);
         requireActive(checkpoint);
         return result;
     }
@@ -333,6 +383,12 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
 
     private PaimonAppendCompactionStage openSdkStage(FileStoreTable table, CompactionPlanPage page,
             CompactionStage.Attempt attempt, java.nio.file.Path spill, Runnable active) throws IOException {
+        if (dynamic != null) {
+            if (workerReads == null || rowBound <= 0) {
+                throw new IOException("Dynamic Paimon stage requires the original cumulative Worker grant");
+            }
+            return dynamic.openStage(table, page, attempt, spill, rowBound, active);
+        }
         if (mow != null) {
             if (workerReads == null || rowBound <= 0) {
                 throw new IOException("MOW stage requires the original cumulative Worker grant");
@@ -444,9 +500,9 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         }
         var originalTable = FileStoreTableFactory.create(input.io(), new Path(publication.root().scope().tableRoot()),
                 schema, PaimonCatalogAppendSession.environment(input.loader(), null));
-        var fixed = mow == null && maintenance.fixedPrimaryKey()
+        var fixed = maintenance != null && maintenance.fixedPrimaryKey()
                 ? maintenance.fixedSelection(originalTable, parent, plan.budget(), active) : null;
-        var original = mow != null ? mow.original().physical()
+        var original = maintenance == null ? null
                 : fixed == null ? originalAppendSelection(originalTable, parent, active) : fixed.physical();
         preparation.begin();
         try (var io = openStage(stagedPlan, prior, preparation, drafts, fileBytes, spoolBytes)) {
@@ -457,9 +513,11 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             var effects = settled.effects();
             PaimonPreparedCompactionCommit.Candidate candidate =
                     snapshot -> openCandidate(io, publication.root().scope());
-            var callback = mow != null
-                    ? PaimonPreparedCompactionCommit.fixedMow(stagedPlan, input.loader().snapshotUuid(), parent,
-                            mow.original(), effects, preparation, candidate, active)
+            var callback = dynamic != null
+                    ? PaimonPreparedCompactionCommit.dynamicHash(stagedPlan, input.loader().snapshotUuid(), parent,
+                            dynamic.original(), effects, preparation, candidate, active)
+                    : mow != null ? PaimonPreparedCompactionCommit.fixedMow(stagedPlan, input.loader().snapshotUuid(),
+                            parent, mow.original(), effects, preparation, candidate, active)
                     : fixed == null ? new PaimonPreparedCompactionCommit(stagedPlan,
                             input.loader().snapshotUuid(), parent, original,
                             effects.stream().map(PaimonCompactionStageMessage.Verified::effect).toList(),
@@ -503,10 +561,11 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                     io.admitVerified(member.reservation(), member.receipt());
                 }
             }
-            var pageEffects = mow == null
-                    ? maintenance.verifyStagedPage(stagedTable, page,
+            var pageEffects = dynamic != null
+                    ? dynamic.verifyStagedPage(stagedTable, page, settled.attempts(), settled.receipts(), active)
+                    : mow == null ? maintenance.verifyStagedPage(stagedTable, page,
                             settled.attempts(), settled.receipts(), active)
-                    : mow.verifyStagedPage(stagedTable, page, settled.attempts(), settled.receipts(), active);
+                            : mow.verifyStagedPage(stagedTable, page, settled.attempts(), settled.receipts(), active);
             for (var message : pageEffects) {
                 messageBytes = Math.addExact(messageBytes, message.wireBytes());
                 if (messages.size() >= PaimonManifestClosure.Budget.MAX_OBJECTS
@@ -621,8 +680,13 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
     @Override
     public synchronized void close() throws IOException {
         closed = true;
-        if (mow == null) maintenance.releaseOriginalGroups();
-        else mow.releasePlan();
+        if (maintenance != null) {
+            maintenance.releaseOriginalGroups();
+        } else if (mow != null) {
+            mow.releasePlan();
+        } else {
+            dynamic.releasePlan();
+        }
         closePhysicalStage();
         input.close();
     }
