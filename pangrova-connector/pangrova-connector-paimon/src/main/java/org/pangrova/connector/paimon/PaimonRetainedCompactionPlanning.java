@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.connector.paimon.enums.PaimonRetainedCompactionCohort;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.schema.TableSchema;

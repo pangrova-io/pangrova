@@ -79,8 +79,7 @@ class BootstrapReachabilityTest {
             // Embedding façade entry point for embedded deployments; it is a public
             // API surface, not a process started by a BootstrapMain.
             "org.pangrova.server.coordinator.embedding.EmbeddedCoordinator",
-            "org.pangrova.planner.adaptivequery.StageReplanCoordinator",
-            "org.pangrova.streaming.commit.TwoPhaseCommitCoordinator"
+            "org.pangrova.planner.adaptivequery.StageReplanCoordinator"
     );
 
     private static JavaClasses importedClasses;

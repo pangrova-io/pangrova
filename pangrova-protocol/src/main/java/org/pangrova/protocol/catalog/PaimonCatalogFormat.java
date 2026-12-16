@@ -10,6 +10,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.types.value.TypedRow;
+import org.pangrova.protocol.catalog.enums.PaimonLookupChangeKind;
 import org.pangrova.protocol.maintenance.CompactionCatalogFormat;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
@@ -201,18 +202,11 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
     }
 
     /** One event within one immutable SDK changelog, not an offset acknowledgement or mutation grant. */
-    record LookupChange(long ordinal, RowKind kind, TypedRow row) {
+    record LookupChange(long ordinal, PaimonLookupChangeKind kind, TypedRow row) {
         public LookupChange {
             if (ordinal < 0) throw new IllegalArgumentException("Negative Paimon changelog ordinal");
             Objects.requireNonNull(kind);
             Objects.requireNonNull(row);
-        }
-
-        public enum RowKind {
-            INSERT,
-            UPDATE_BEFORE,
-            UPDATE_AFTER,
-            DELETE
         }
     }
 }

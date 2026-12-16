@@ -44,7 +44,6 @@ class StateEnumUniquenessPropertyTest {
             // SDK read copy of the engine lifecycle; pangrova-common imports nothing, so the wire text is
             // pinned by QueryLifecycleWireContractTest instead of a shared enum.
             "pangrova-common:QueryLifecycleState",
-            "pangrova-streaming-pipeline:CdcBatchPublicationState",
             "pangrova-coordination-control:ScheduledTaskState",
             "pangrova-scheduler-api:HealthState",
             "pangrova-worker:TaskState",
@@ -55,7 +54,6 @@ class StateEnumUniquenessPropertyTest {
             "pangrova-shuffle-pangrova:TaskEgressState",
             "pangrova-operations:DdlJobState",
             "pangrova-metadata-api:CatalogState",
-            "pangrova-streaming-pipeline:WatermarkState",
             "pangrova-security-api:TenantStatus",
             "pangrova-coordination-control:SplitRetryState",
             "pangrova-connector-api:ConnectorHealthStatus",

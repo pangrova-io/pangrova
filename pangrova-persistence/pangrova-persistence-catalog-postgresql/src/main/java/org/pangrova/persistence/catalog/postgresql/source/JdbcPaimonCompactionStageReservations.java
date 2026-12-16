@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.PaimonLookupOutputRole;
 import org.pangrova.protocol.catalog.enums.PaimonStagedObjectKind;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -131,7 +132,7 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
         }
         return transaction(c -> {
             requireStageOutputBudget(c, object.bytes(),
-                    output.role() == PaimonLookupMorCompactionReference.OutputRole.DELETION_VECTOR);
+                    output.role() == PaimonLookupOutputRole.DELETION_VECTOR);
             return JdbcPaimonStagedObjects.reserveLookup(c, output, event());
         });
     }
@@ -213,7 +214,7 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
     private void requireSlot(Connection c, PaimonStagedObject slot) throws SQLException {
         if (!plan.equals(slot.plan())) throw new IllegalArgumentException("Paimon reservation has another owner plan");
         var lookup = PaimonLookupMorCompactionReference.fromOriginalGroup(attempt().group());
-        var role = PaimonLookupMorCompactionReference.OutputRole.fromSlot(slot.kind());
+        var role = PaimonLookupOutputRole.fromSlot(slot.kind());
         if (lookup.isPresent() != role.isPresent()
                 || (lookup.isPresent() && !lookup.orElseThrow().ownsOutput(plan, slot.uri(), role.orElseThrow()))) {
             throw new IllegalArgumentException("Paimon reservation differs from its original LOOKUP output role");

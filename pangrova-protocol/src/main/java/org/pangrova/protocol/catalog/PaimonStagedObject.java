@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.PaimonLookupOutputRole;
 import org.pangrova.protocol.catalog.enums.PaimonStagedObjectKind;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -56,7 +57,7 @@ public record PaimonStagedObject(UUID reservation, Plan plan, String uri, long b
     private static boolean eligible(String relative, PaimonStagedObjectKind kind) {
         if (kind == PaimonStagedObjectKind.MOW_DELETION_VECTOR
                 || kind == PaimonStagedObjectKind.LOOKUP_DELETION_VECTOR) return officialIndexName(relative);
-        var role = PaimonLookupMorCompactionReference.OutputRole.fromSlot(kind);
+        var role = PaimonLookupOutputRole.fromSlot(kind);
         if (role.isPresent()) {
             int separator = relative.indexOf('/');
             return separator > 0 && relative.startsWith("bucket-")

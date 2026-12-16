@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.connector.paimon.enums.PaimonRetainedCompactionCohort;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.enums.DeleteMutationMode;
 import org.pangrova.connector.api.enums.MetadataTableKind;

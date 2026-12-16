@@ -402,35 +402,12 @@ See [Worker CDC publication and recovery](distributed-writes.md#worker-cdc-publi
 
 ### 2.6 Distributed Stream Recovery
 
-The `CdcStreamRecoveryOrchestrator` (`pangrova-streaming-pipeline`) detects and
-recovers CDC streams after coordinator or Worker failures. It is a caller-driven
-component: `recoverOnce(tenant)` performs one bounded pass, and the component is
-not yet installed in a production scheduler, so automatic leader-periodic
-recovery is not currently advertised. One pass handles three failure classes:
-
-1. **Orphaned streams**: streams assigned to a coordinator that is no longer in
-   the active membership set. The orchestrator reassigns them to the current
-   coordinator with an epoch bump, using `StreamStateStore.saveStateIfEpoch` so
-   the original epoch is the compare-and-set expectation. The epoch increment
-   fences any stale pipeline instances from the dead coordinator.
-
-2. **Failed streams**: streams in FAILED state whose failure may be transient
-   (source timeout, temporary catalog unavailability). After a configurable grace
-   period, the orchestrator transitions them back to RUNNING with an epoch bump
-   and clears the error message, using the same epoch compare-and-set.
-
-3. **In-flight transactions**: only the coordinator that currently owns a RUNNING
-   stream reconciles that stream's PREPARED or ROLLING_BACK transactions through
-   the `CdcCommitCoordinator.recover` protocol. A stream owned by another live
-   coordinator remains its responsibility, and a locally owned stream whose
-   transaction recovery fails is retried on a later pass without another epoch
-   bump.
-
-Recovery is idempotent and does not modify source offsets or replay data. Offset
-recovery is handled by the existing `CdcPipelineLoop.restoreCheckpoint` and the
-commit coordinator's `findLastCommittedOffsets`. The orchestrator reports
-per-stream outcomes through `CdcStreamRecoveryReport`, including error details
-for streams that could not be recovered.
+The legacy caller-driven stream-recovery loop prototype was never installed in a
+production scheduler and has been retired.
+Production CDC recovery is owned by Coordinator-managed `CdcStreamExecution`
+and `CdcWriteCommitCoordinator` over durable source cursors, fenced publication
+and the original ACK order; see
+[Worker CDC publication and recovery](distributed-writes.md#worker-cdc-publication-and-recovery).
 
 The materialization kernel provides a complementary `MaterializationRecoveryScheduler`
 that wraps the `MaterializationReconciler` in a recovery-pass entry point. The
@@ -446,9 +423,9 @@ and the periodic scheduler in `org.pangrova.table.maintenance`. Coordinator comp
 supplies `CoordinatorTableMaintenance` through the existing controlled-table policy
 and lease path; catalog-qualified `CALL` maintenance uses the same authority. The
 current startup flag and leader-gated scheduling behavior remain unchanged. Streaming
-does not depend on Table: the generic CDC loop only emits its existing synchronous
-write-completion notification before source acknowledgement, not a durable commit
-or maintenance receipt. See [Maintenance SQL](../sql-reference/maintenance.md).
+does not depend on Table: Coordinator-managed CDC publication records its own
+fenced write commit journal and source checkpoint rather than a durable table
+maintenance receipt. See [Maintenance SQL](../sql-reference/maintenance.md).
 
 A unified table maintenance interface supporting compaction, orphan cleanup, and snapshot expiration.
 
@@ -713,7 +690,7 @@ WHERE event_time <= CURRENT_WATERMARK('iceberg.db.events')
 GROUP BY TUMBLE(event_time, INTERVAL '1' HOUR);
 ```
 
-### 5.3 Watermark Tracker
+### 5.3 Watermark Store
 
 Embedded Java applications can use the in-memory or PostgreSQL watermark stores
 through the streaming persistence API. PostgreSQL also provides an independent
@@ -722,50 +699,14 @@ Coordinator-managed CDC records fenced publication and source checkpoints in the
 write commit journal.
 
 ```java
-/**
- * Watermark tracker
- */
-public class WatermarkTracker {
-
-    private final Map<String, Instant> tableWatermarks = new ConcurrentHashMap<>();
-    private final WatermarkStore store;
-
-    /**
-     * Update the Watermark
-     */
-    public void updateWatermark(String tableName, Instant watermark) {
-        Instant current = tableWatermarks.get(tableName);
-
-        // The Watermark can only advance, not go backward
-        if (current == null || watermark.isAfter(current)) {
-            tableWatermarks.put(tableName, watermark);
-            store.persist(tableName, watermark);
-        }
-    }
-
-    /**
-     * Infer the Watermark from data
-     */
-    public Instant inferWatermark(String tableName, List<Record> records,
-                                   WatermarkConfig config) {
-        // Find the maximum event time
-        Instant maxEventTime = records.stream()
-            .map(r -> r.getTimestamp(config.getWatermarkColumn()))
-            .max(Instant::compareTo)
-            .orElse(Instant.MIN);
-
-        // Subtract the lateness tolerance
-        return maxEventTime.minus(config.getWatermarkDelay());
-    }
-
-    /**
-     * Get the current Watermark
-     */
-    public Instant getWatermark(String tableName) {
-        return tableWatermarks.getOrDefault(tableName, Instant.MIN);
-    }
-}
+WatermarkStore store = new InMemoryWatermarkStore(); // or the PostgreSQL-backed store
+Instant recorded = store.advance("orders", proposed); // atomically keeps the later position
+Optional<Instant> watermark = store.load("orders");    // empty until a position exists
 ```
+
+`WatermarkStore.advance` never regresses a source and returns the stored position.
+`CdcWatermarkState` separately reports the eligibility and progress of the durable
+CDC watermark policy.
 
 ---
 

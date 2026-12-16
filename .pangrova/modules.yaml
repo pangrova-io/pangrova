@@ -516,9 +516,9 @@ artifacts:
   pangrova-streaming-pipeline:
     path: pangrova-streaming/pangrova-streaming-pipeline
     moduleName: org.pangrova.streaming.pipeline
-    packageRoots: [org.pangrova.streaming.enums, org.pangrova.streaming.exception, org.pangrova.streaming.aggregation, org.pangrova.streaming.cdc, org.pangrova.streaming.commit, org.pangrova.streaming.coordinator, org.pangrova.streaming.watermark]
+    packageRoots: [org.pangrova.streaming.exception, org.pangrova.streaming.cdc, org.pangrova.streaming.coordinator]
     testPackageRoots: [org.pangrova.streaming.property]
-    exports: [org.pangrova.streaming.enums, org.pangrova.streaming.exception, org.pangrova.streaming.aggregation, org.pangrova.streaming.cdc, org.pangrova.streaming.commit, org.pangrova.streaming.coordinator, org.pangrova.streaming.watermark]
+    exports: [org.pangrova.streaming.exception, org.pangrova.streaming.cdc, org.pangrova.streaming.coordinator]
     allowedImports: [pangrova-streaming-api, pangrova-common, pangrova-types, pangrova-batch, pangrova-parser, pangrova-observability-api, pangrova-connector-api]
     forbiddenImports: [pangrova-streaming-source-kafka, pangrova-streaming-formats-builtin, pangrova-persistence-streaming-postgresql, pangrova-coordination-control, pangrova-worker, pangrova-table]
     providers: {}

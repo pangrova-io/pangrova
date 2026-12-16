@@ -1,7 +1,7 @@
-package org.pangrova.connector.paimon;
+package org.pangrova.connector.paimon.enums;
 
 /** Internally provisioned exact roles; never selected from a task request or catalog option. */
-enum PaimonRetainedCompactionCohort {
+public enum PaimonRetainedCompactionCohort {
     ORIGINAL,
     FIXED_MOW,
     DYNAMIC_HASH,

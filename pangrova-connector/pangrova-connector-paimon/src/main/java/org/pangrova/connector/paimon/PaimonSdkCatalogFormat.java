@@ -1,5 +1,7 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.connector.paimon.enums.PaimonRetainedCompactionCohort;
+import org.pangrova.protocol.catalog.enums.PaimonLookupChangeKind;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.SnapshotCommit;
 import org.apache.paimon.data.InternalRow;
@@ -532,10 +534,10 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                     data.put(field.name(), PaimonRowExtractor.getColumnValue(raw, i, field.type()));
                 }
                 var kind = switch (raw.getRowKind()) {
-                    case INSERT -> LookupChange.RowKind.INSERT;
-                    case UPDATE_BEFORE -> LookupChange.RowKind.UPDATE_BEFORE;
-                    case UPDATE_AFTER -> LookupChange.RowKind.UPDATE_AFTER;
-                    case DELETE -> LookupChange.RowKind.DELETE;
+                    case INSERT -> PaimonLookupChangeKind.INSERT;
+                    case UPDATE_BEFORE -> PaimonLookupChangeKind.UPDATE_BEFORE;
+                    case UPDATE_AFTER -> PaimonLookupChangeKind.UPDATE_AFTER;
+                    case DELETE -> PaimonLookupChangeKind.DELETE;
                 };
                 consumer.accept(new LookupChange(ordinal, kind, data.build()));
             });

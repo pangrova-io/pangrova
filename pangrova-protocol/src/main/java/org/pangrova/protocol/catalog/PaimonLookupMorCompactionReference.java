@@ -4,7 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionStage;
-import org.pangrova.protocol.catalog.enums.PaimonStagedObjectKind;
+import org.pangrova.protocol.catalog.enums.PaimonLookupOutputRole;
 
 import java.util.Optional;
 import java.util.UUID;
@@ -33,49 +33,28 @@ public record PaimonLookupMorCompactionReference(long snapshot, UUID publication
 
     public String digest() { return Sha256Digests.sha256Hex(wire()); }
 
-    public enum OutputRole {
-        DATA(PaimonStagedObjectKind.LOOKUP_DATA),
-        CHANGELOG(PaimonStagedObjectKind.LOOKUP_CHANGELOG),
-        DELETION_VECTOR(PaimonStagedObjectKind.LOOKUP_DELETION_VECTOR);
-
-        private final PaimonStagedObjectKind slot;
-
-        OutputRole(PaimonStagedObjectKind slot) { this.slot = slot; }
-        public PaimonStagedObjectKind slot() { return slot; }
-
-        /** Interpret only LOOKUP slot kinds; older reservation roles remain distinct. */
-        public static Optional<OutputRole> fromSlot(PaimonStagedObjectKind slot) {
-            return switch (slot) {
-                case LOOKUP_DATA -> Optional.of(DATA);
-                case LOOKUP_CHANGELOG -> Optional.of(CHANGELOG);
-                case LOOKUP_DELETION_VECTOR -> Optional.of(DELETION_VECTOR);
-                case ORDINARY, MOW_DELETION_VECTOR -> Optional.empty();
-            };
-        }
-    }
-
 
     /** SDK names are an additional boundary; they do not replace finite slots or byte receipts. */
-    public boolean ownsOutput(PaimonStagedObject.Plan plan, String uri, OutputRole role) {
+    public boolean ownsOutput(PaimonStagedObject.Plan plan, String uri, PaimonLookupOutputRole role) {
         if (role == null || !publicationRevision.equals(plan.parentRevision())
                 || snapshot != plan.parentSnapshot()) return false;
         String table = plan.root().scope().tableRoot();
-        if (role == OutputRole.DELETION_VECTOR) return PaimonStagedObject.isMowIndexUri(plan, uri);
+        if (role == PaimonLookupOutputRole.DELETION_VECTOR) return PaimonStagedObject.isMowIndexUri(plan, uri);
         String bucketPrefix = table + "/bucket-" + bucket + "/";
         if (!uri.startsWith(bucketPrefix)) return false;
         return validBucketMember(uri.substring(bucketPrefix.length()), role);
     }
 
     /** Determine an immutable slot kind solely within the same sealed group and publication. */
-    public Optional<OutputRole> outputRole(PaimonStagedObject.Plan plan, String uri) {
-        for (var role : OutputRole.values()) {
+    public Optional<PaimonLookupOutputRole> outputRole(PaimonStagedObject.Plan plan, String uri) {
+        for (var role : PaimonLookupOutputRole.values()) {
             if (ownsOutput(plan, uri, role)) return Optional.of(role);
         }
         return Optional.empty();
     }
 
-    static boolean validBucketMember(String name, OutputRole role) {
-        String prefix = role == OutputRole.DATA ? "data-" : "changelog-";
+    static boolean validBucketMember(String name, PaimonLookupOutputRole role) {
+        String prefix = role == PaimonLookupOutputRole.DATA ? "data-" : "changelog-";
         return name.length() <= MAX_OUTPUT_NAME_CHARS && name.startsWith(prefix) && name.endsWith(".parquet")
                 && immutableName(name.substring(prefix.length(), name.length() - ".parquet".length()));
     }

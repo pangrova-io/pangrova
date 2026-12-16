@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.protocol.catalog.enums.PaimonLookupOutputRole;
 import org.pangrova.protocol.catalog.enums.PaimonStagedObjectKind;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
@@ -56,7 +57,7 @@ final class PaimonReservedObjectWriter {
         // Validate before making a ledger mutation, then validate the returned durable slot as well.
         var candidate = draft(uri, bytes, sha256);
         requireWritableTarget(candidate);
-        var role = PaimonLookupMorCompactionReference.OutputRole.fromSlot(candidate.kind());
+        var role = PaimonLookupOutputRole.fromSlot(candidate.kind());
         var reserved = switch (candidate.kind()) {
             case ORDINARY -> ledger.reserve(plan, uri, bytes, sha256);
             case MOW_DELETION_VECTOR -> ledger.reserveMowIndex(plan, uri, bytes, sha256);

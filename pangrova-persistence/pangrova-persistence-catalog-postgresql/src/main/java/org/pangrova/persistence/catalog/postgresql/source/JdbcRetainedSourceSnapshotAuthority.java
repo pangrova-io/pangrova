@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.catalog.postgresql.enums.PublicationSelection;
 import org.pangrova.persistence.catalog.postgresql.enums.RetainedSourceSnapshotOperation;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
@@ -129,8 +130,6 @@ final class JdbcRetainedSourceSnapshotAuthority {
         if (hold.releasing()) throw new IllegalArgumentException("Original historical source acquisition only");
         return byPublication(c, deployment, hold, expected, reads, PublicationSelection.HISTORICAL_OSS_BLOB);
     }
-
-    private enum PublicationSelection { ORDINARY, CURRENT_OSS_BLOB, HISTORICAL_OSS_BLOB }
 
     private static SourceSnapshot byPublication(Connection c, SourceCatalogDeployment deployment, Hold hold,
             SourceRetentionIdentity expected, ReadAccess reads, PublicationSelection selection) throws SQLException {

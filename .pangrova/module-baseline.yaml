@@ -3443,7 +3443,6 @@ artifacts:
       test:
         - pangrova-common
         - pangrova-streaming-api
-        - pangrova-streaming-pipeline
         - pangrova-testing-kit
     exportedPackages:
       - org.pangrova.persistence.streaming.postgresql
@@ -5070,14 +5069,10 @@ artifacts:
   pangrova-streaming-pipeline:
     path: pangrova-streaming/pangrova-streaming-pipeline
     mainPackages:
-      - org.pangrova.streaming.aggregation
       - org.pangrova.streaming.cdc
       - org.pangrova.streaming.cdc.enums
-      - org.pangrova.streaming.commit
       - org.pangrova.streaming.coordinator
-      - org.pangrova.streaming.enums
       - org.pangrova.streaming.exception
-      - org.pangrova.streaming.watermark
     pomDependencies:
       pangrova-batch: compile
       pangrova-common: compile
@@ -5093,7 +5088,6 @@ artifacts:
         - pangrova-batch
         - pangrova-common
         - pangrova-connector-api
-        - pangrova-observability-api
         - pangrova-parser
         - pangrova-streaming-api
         - pangrova-types
@@ -5101,17 +5095,12 @@ artifacts:
         - pangrova-batch
         - pangrova-common
         - pangrova-connector-api
-        - pangrova-observability-api
-        - pangrova-observability-noop
         - pangrova-streaming-api
         - pangrova-types
     exportedPackages:
       - org.pangrova.streaming.cdc
-      - org.pangrova.streaming.commit
       - org.pangrova.streaming.coordinator
-      - org.pangrova.streaming.enums
       - org.pangrova.streaming.exception
-      - org.pangrova.streaming.watermark
     providers:
       {}
   pangrova-streaming-source-kafka:

@@ -297,10 +297,10 @@ class PaimonDeletionVectorCompactionIntegrationTest {
                 plan.parentRevision(), group.bucket(), group.files().size(), group.inputs().size(), group.bytes(),
                 "c".repeat(64), "d".repeat(64));
         var outputs = Map.of(
-                org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference.OutputRole.DATA, verified.data(),
-                org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference.OutputRole.CHANGELOG,
+                org.pangrova.protocol.catalog.enums.PaimonLookupOutputRole.DATA, verified.data(),
+                org.pangrova.protocol.catalog.enums.PaimonLookupOutputRole.CHANGELOG,
                 verified.changelog(),
-                org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference.OutputRole.DELETION_VECTOR,
+                org.pangrova.protocol.catalog.enums.PaimonLookupOutputRole.DELETION_VECTOR,
                 verified.indexes());
         outputs.forEach((role, objects) -> objects.forEach(object -> {
             String uri = root + object.uri().substring(table.location().toString().length());

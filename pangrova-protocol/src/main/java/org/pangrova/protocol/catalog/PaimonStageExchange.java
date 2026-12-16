@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.PaimonLookupOutputRole;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -74,7 +75,7 @@ public final class PaimonStageExchange {
     public record Reserve(PaimonStagedObject.Plan plan, String uri, long bytes, String sha256) {}
 
     /** Worker requests a single typed output; the hold and role must be rechecked by the durable owner. */
-    public record LookupReserve(Reserve object, PaimonLookupMorCompactionReference.OutputRole role) {
+    public record LookupReserve(Reserve object, PaimonLookupOutputRole role) {
         public LookupReserve {
             Objects.requireNonNull(object, "original object");
             Objects.requireNonNull(role, "original LOOKUP effect");
