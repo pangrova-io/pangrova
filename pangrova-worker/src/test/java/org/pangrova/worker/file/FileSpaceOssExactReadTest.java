@@ -173,6 +173,29 @@ class FileSpaceOssExactReadTest {
     }
 
     @Test
+    void retirementClosesTheOpenedVersionBeforeTheHttpWriterEnters() throws IOException {
+        advance = true;
+        try (var response = get(FIRST, "bytes=2-4", tag(FIRST), tag(FIRST))) {
+            assertThat(response.getStatus()).isEqualTo(206);
+            assertThat(heads).hasValue(1);
+            assertThat(gets).hasValue(1);
+            assertThat(readVersion).isEqualTo(FIRST);
+            assertThat(current).isEqualTo(SECOND);
+
+            // The provider was opened before Jersey invoked the entity writer.
+            // Shutdown must also retire the stream that never entered delivery.
+            worker.close();
+            var sink = new ByteArrayOutputStream();
+            var stream = (StreamingOutput) response.getEntity();
+            assertThatThrownBy(() -> stream.write(sink)).isInstanceOf(IllegalStateException.class);
+            assertThat(sink.size()).isZero();
+            assertThat(downloads).isEmpty();
+            assertThat(gets).hasValue(1);
+            assertThat(deleteEvents).hasValue(0);
+        }
+    }
+
+    @Test
     void streamsOneAdmittedImmutableVersionWithoutAnotherMetadataLookup() throws IOException {
         advance = true;
         try (var response = get(FIRST, "bytes=2-4", tag(FIRST), tag(FIRST))) {

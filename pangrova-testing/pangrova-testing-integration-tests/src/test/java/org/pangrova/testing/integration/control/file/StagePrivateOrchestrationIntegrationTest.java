@@ -251,6 +251,11 @@ class StagePrivateOrchestrationIntegrationTest {
                                         var claimed = store.claimIssuedFrozenExactRoster(
                                                 id, digest, issue, USER, recovered);
                                         assertThat(claimed).isEqualTo(roster);
+                                        assertThatThrownBy(() -> store.abort(id, digest, USER, recovered))
+                                                .isInstanceOf(IllegalStateException.class)
+                                                .hasMessageContaining("Original frozen FILE read drain is not proved");
+                                        assertThat(store.observeFrozenWriteTerminal(
+                                                opened.manifest(), USER, recovered)).isEmpty();
                                         int beforeDuplicate = http.requestCount();
                                         assertThatThrownBy(() -> store.claimIssuedFrozenExactRoster(id, digest, issue,
                                                 USER, recovered)).isInstanceOf(AccessDeniedException.class);
