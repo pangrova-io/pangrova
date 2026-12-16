@@ -1,6 +1,5 @@
 package org.pangrova.coordinator.query;
 
-import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.coordinator.query.execution.QueryDispatcherContext;
 import org.pangrova.planner.adaptivequery.AdaptiveQueryConfig;
 import org.pangrova.planner.analysis.PangrovaPlanner;
@@ -13,7 +12,6 @@ import java.util.Arrays;
 import java.util.Set;
 import java.util.stream.Collectors;
 
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -45,29 +43,6 @@ class PlannerAdvancedFeatureIntegrationStatusTest {
             assertTrue(Arrays.stream(QueryDispatcherContext.class.getRecordComponents())
                     .anyMatch(component -> component.getName().equals("adaptiveQueryConfig")
                             && component.getType().equals(AdaptiveQueryConfig.class)));
-        }
-
-        @Test
-        @DisplayName("QueryDispatcher methods do NOT reference AQE classes directly")
-        void dispatcherMethodsDoNotReferenceAqe() {
-            Set<String> returnTypes = Arrays.stream(QueryDispatcher.class.getDeclaredMethods())
-                    .map(m -> m.getReturnType().getSimpleName())
-                    .collect(Collectors.toSet());
-
-            Set<String> paramTypes = Arrays.stream(QueryDispatcher.class.getDeclaredMethods())
-                    .flatMap(m -> Arrays.stream(m.getParameterTypes()))
-                    .map(Class::getSimpleName)
-                    .collect(Collectors.toSet());
-
-            Set<String> allTypes = new java.util.HashSet<>(returnTypes);
-            allTypes.addAll(paramTypes);
-
-            assertFalse(allTypes.contains("AdaptiveQueryExecutor"),
-                    "AQE not yet wired into QueryDispatcher method signatures");
-            assertFalse(allTypes.contains("ReOptimizationResult"),
-                    "AQE ReOptimizationResult not yet used in QueryDispatcher");
-            assertFalse(allTypes.contains("ShuffleStageStats"),
-                    "AQE ShuffleStageStats not yet consumed by QueryDispatcher");
         }
     }
 
@@ -124,11 +99,8 @@ class PlannerAdvancedFeatureIntegrationStatusTest {
         @Test
         @DisplayName("AQE classes are loadable")
         void adaptiveQueryClassesExist() throws ClassNotFoundException {
-            Class.forName("org.pangrova.planner.adaptivequery.AdaptiveQueryExecutor");
             Class.forName("org.pangrova.planner.adaptivequery.PartitionCoalescer");
-            Class.forName("org.pangrova.planner.adaptivequery.SkewJoinHandler");
             Class.forName("org.pangrova.planner.adaptivequery.ShuffleStageStats");
-            Class.forName("org.pangrova.planner.api.adaptivequery.ReOptimizationResult");
         }
 
         @Test

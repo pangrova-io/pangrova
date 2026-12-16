@@ -78,8 +78,7 @@ class BootstrapReachabilityTest {
     private static final Set<String> BASELINED_ORPHANS = Set.of(
             // Embedding façade entry point for embedded deployments; it is a public
             // API surface, not a process started by a BootstrapMain.
-            "org.pangrova.server.coordinator.embedding.EmbeddedCoordinator",
-            "org.pangrova.planner.adaptivequery.StageReplanCoordinator"
+            "org.pangrova.server.coordinator.embedding.EmbeddedCoordinator"
     );
 
     private static JavaClasses importedClasses;

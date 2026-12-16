@@ -3768,7 +3768,6 @@ artifacts:
         - pangrova-security-api
         - pangrova-security-policy-builtin
         - pangrova-shuffle-api
-        - pangrova-shuffle-exchange
         - pangrova-testing-kit
         - pangrova-types
     exportedPackages:
