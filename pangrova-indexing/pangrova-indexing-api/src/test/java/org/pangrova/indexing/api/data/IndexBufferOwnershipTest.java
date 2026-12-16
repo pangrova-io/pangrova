@@ -5,7 +5,6 @@ import org.pangrova.indexing.api.data.bitmap.BitmapIndexData;
 import org.pangrova.indexing.api.data.btree.BTreePage;
 import org.pangrova.indexing.api.data.text.GinIndexData;
 import org.pangrova.indexing.api.data.text.NGramBloomIndexData;
-import org.pangrova.indexing.api.statistics.DynamicFilterSummary.ColumnRangeSummary;
 import org.pangrova.indexing.api.statistics.RowGroupSkipInfo;
 
 import java.nio.ByteBuffer;
@@ -99,13 +98,5 @@ class IndexBufferOwnershipTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
-    @Test
-    void dynamicFilterDigestIsIsolatedOnInputAndOutput() {
-        byte[] digest = {1, 2};
-        var range = new ColumnRangeSummary("key", 1, 10, digest, 2);
-        digest[0] = 9;
-        range.bloomFilter()[1] = 8;
-        assertThat(range.bloomFilter()).containsExactly(1, 2);
-        assertThat(new ColumnRangeSummary("key", null, null, null, 0).bloomFilter()).isEmpty();
-    }
+
 }

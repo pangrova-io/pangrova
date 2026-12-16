@@ -33,10 +33,9 @@ values belong to `org.pangrova.types`; pages, blocks and `RowPageConverter` belo
 `ConnectorSplitSource.fixed(splits)` is a JDK-only convenience factory in Connector
 API. `ConnectorBinaryPageCodec` lives in Batch (`org.pangrova.batch.codec`), with
 no Connector Runtime or Arrow SDK dependency. Iceberg and Paimon use these helpers
-without depending on the plugin host. `PartitionDiscoveryCache` and
-`ConnectorExceptionTranslator` remain in Connector Runtime; these helpers are not
-proof of a wired capability. `IndexPredicateCodec` belongs to `indexing-codec` and
-is not currently used by a production transport.
+without depending on the plugin host. The former partition-discovery cache, connector
+exception translator, split converter and index predicate codec prototypes were retired
+because they had no production caller.
 
 The connector API owns the canonical table formats and their provider IDs in
 `ConnectorFormat`. A retained Dataset split must match the exact format recorded

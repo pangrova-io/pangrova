@@ -551,7 +551,6 @@ artifacts:
       - org.pangrova.connector.api.plugin
       - org.pangrova.connector.api.protocol
       - org.pangrova.connector.api.query
-      - org.pangrova.connector.api.scan
       - org.pangrova.connector.api.session
       - org.pangrova.connector.api.transaction
       - org.pangrova.connector.api.write
@@ -795,11 +794,9 @@ artifacts:
   pangrova-connector-runtime:
     path: pangrova-connector/pangrova-connector-runtime
     mainPackages:
-      - org.pangrova.connector.runtime.cache
       - org.pangrova.connector.runtime.classloader
       - org.pangrova.connector.runtime.discovery
       - org.pangrova.connector.runtime.enums
-      - org.pangrova.connector.runtime.error
       - org.pangrova.connector.runtime.lifecycle
       - org.pangrova.connector.runtime.lifecycle.exception
     pomDependencies:
@@ -1837,7 +1834,6 @@ artifacts:
     path: pangrova-indexing/pangrova-indexing-codec
     mainPackages:
       - org.pangrova.indexing.codec.data
-      - org.pangrova.indexing.codec.predicate
     pomDependencies:
       pangrova-common: compile
       pangrova-connector-api: compile
@@ -1845,7 +1841,6 @@ artifacts:
     imports:
       main:
         - pangrova-common
-        - pangrova-connector-api
         - pangrova-indexing-api
       test:
         - pangrova-indexing-api
