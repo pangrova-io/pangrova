@@ -3656,7 +3656,6 @@ artifacts:
       - org.pangrova.planner.cost.convention
       - org.pangrova.planner.cost.distribution
       - org.pangrova.planner.cost.join
-      - org.pangrova.planner.cost.sort
       - org.pangrova.planner.declaration
       - org.pangrova.planner.embedding
       - org.pangrova.planner.enums
@@ -4129,7 +4128,6 @@ artifacts:
       - org.pangrova.security.api.policy
       - org.pangrova.security.api.rowfilter
       - org.pangrova.security.api.secret
-      - org.pangrova.security.api.session
       - org.pangrova.security.api.tenant
     pomDependencies:
       pangrova-batch: test
