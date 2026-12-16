@@ -129,6 +129,8 @@ final class QueryBootstrap {
     private SpeculativeTaskLauncher speculativeTaskLauncher;
     private org.pangrova.scheduler.speculation.SpeculativeExecutionScheduler speculationScheduler;
     private RemoteTaskDispatcher remoteTaskDispatcher;
+    private RetainedStageFileRuns retainedStageFileRuns;
+    private RetainedStageFileQueryRead retainedStageFileQueryRead;
     private TaskScheduler taskScheduler;
     private org.pangrova.persistence.generation.api.job.GenerationJobStore artifactBuildStore;
     private org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
@@ -235,6 +237,27 @@ final class QueryBootstrap {
         recoveredTaskDrains.installCompactionRecovery(compactionRecovery);
     }
 
+    synchronized void installRetainedStageFileRead(CoordinatorRetainedStageFileDeployment deployment) {
+        requireWorkerCompactionAvailable();
+        if (retainedStageFileRuns != null || remoteTaskDispatcher == null) {
+            throw new IllegalStateException("Retained FILE query owner already installed or unavailable");
+        }
+        var runs = new RetainedStageFileRuns(deployment.maxConcurrent());
+        var issuer = new org.pangrova.coordinator.file.importing.RetainedStageFileIssuer(
+                event -> stateJournal.appendTaskIssuancesSync(java.util.List.of(event)), java.time.Clock.systemUTC());
+        retainedStageFileQueryRead = new RetainedStageFileQueryRead(issuer, deployment.worker(), runs,
+                workerManager::getActiveWorkers, coordinationService::getCurrentEpoch,
+                queryDispatcher, remoteTaskDispatcher);
+        retainedStageFileRuns = runs;
+    }
+
+    RetainedStageFileQueryRead requireRetainedStageFileQueryRead() {
+        if (retainedStageFileQueryRead == null || compactionStageTransport == null) {
+            throw new UnsupportedOperationException("No independently installed retained FILE query owner");
+        }
+        return retainedStageFileQueryRead;
+    }
+
     /** The transport and Worker route become live before any public query or maintenance entry. */
     synchronized void startQualifiedCompaction(CoordinatorCompactionDeployment deployment,
             java.util.Optional<PaimonAuthoritativeCatalogFactory> factory,
@@ -245,6 +268,7 @@ final class QueryBootstrap {
         if (stageImports != null) {
             stageImports.frozenReadRuns().ifPresent(runs -> roles.put(FrozenStageReadRuns.class, () -> runs));
         }
+        if (retainedStageFileRuns != null) roles.put(RetainedStageFileRuns.class, () -> retainedStageFileRuns);
         deployment.lancePlanning().ifPresent(runs -> roles.put(LanceRecordedPlanningRuns.class, () -> runs));
         factory.ifPresent(paimon -> roles.put(PaimonWorkerStageOperations.class,
                 () -> paimonStageOperations(paimon)));
@@ -1120,6 +1144,44 @@ final class QueryBootstrap {
         return queryManager.submitAdmittedRead(queryId, "READ ORIGINAL OFFICIAL INDEX", caller,
                 (state, session) -> queryDispatcher.startOfficialRankedRead(state, request.sourceSelect(),
                         session, request.table(), request.selected(), request.accepted(), request.intent()));
+    }
+
+    java.util.concurrent.CompletionStage<byte[]> submitRetainedStageFile(
+            TrustedRetainedStageFileRequest request, QuerySession caller, NativeDatasetControlBootstrap catalogOwner) {
+        var read = requireRetainedStageFileQueryRead();
+        String queryId = java.util.UUID.randomUUID().toString();
+        var result = new java.util.concurrent.atomic.AtomicReference<byte[]>();
+        return queryManager.submitAdmittedRead(queryId, "READ ORIGINAL RETAINED STAGE FILE", caller,
+                (state, session) -> {
+                    if (!state.hasJournalOwnership() || state.journalGrant() == null
+                            || !queryId.equals(state.journalGrant().executionId())
+                            || !state.tryTransition(QueryState.PLANNING)) {
+                        throw new IllegalStateException("Retained FILE lacks its original admitted query grant");
+                    }
+                    var anchor = coordinationService.requireExecutionAnchor(queryId);
+                    var source = request.snapshot();
+                    var table = request.table();
+                    var file = request.file();
+                    var name = new org.pangrova.connector.api.metadata.table.SchemaTableName(
+                            table.schema(), table.table());
+                    var key = new org.pangrova.connector.api.metadata.SourceTableKey(session.tenantId(), name);
+                    var selected = new org.pangrova.protocol.catalog.StageFileSnapshotAuthority.Selection(
+                            key, source, anchor, request.field(), file.publicationId(),
+                            org.pangrova.common.crypto.Sha256Digests.sha256Hex(file.uri()), file.object().checksum(),
+                            file.object().size(), file.mimeType());
+                    var authority = catalogOwner.catalogAuthority(source.deployment());
+                    result.set(read.read(session, table, request.selection(), authority, selected, file,
+                            request.offset(), request.bytes()).content());
+                    state.markNoResult();
+                    state.toFinisher().run();
+                    return java.util.concurrent.CompletableFuture.completedFuture(QueryDispatchOutcome.none());
+                }).thenApply(status -> {
+                    if (!queryId.equals(status.queryId()) || status.state() != QueryState.FINISHED
+                            || status.resultDisposition() != ResultDisposition.NONE) {
+                        throw new IllegalStateException("Original retained FILE read did not finish");
+                    }
+                    return java.util.Objects.requireNonNull(result.get(), "Missing original retained FILE window");
+                });
     }
 
     java.util.concurrent.CompletionStage<SourceSnapshot> publishOfficialIndex(

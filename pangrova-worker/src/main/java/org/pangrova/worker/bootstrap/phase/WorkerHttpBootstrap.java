@@ -109,6 +109,7 @@ public final class WorkerHttpBootstrap {
                 refs.lanceRecordedPlanning().ifPresent(role ->
                         server.installOriginalLancePlanning(role.endpoint(refs)));
                 refs.frozenStageRead().ifPresent(role -> role.install(server, refs));
+                refs.retainedStageFileRead().ifPresent(role -> role.install(server, refs));
             } catch (RuntimeException | Error failure) {
                 try {
                     server.stop();

@@ -107,6 +107,7 @@ public final class CoordinatorBootstrap {
     private StreamingBootstrap streamingBootstrap;
     private JournaledCdcRuntime cdcRuntime;
     private QueryBootstrap query;
+    private CoordinatorRetainedStageFileDeployment retainedStageFileRead;
     private HttpBootstrap http;
     private HighAvailabilityBootstrap ha;
     private org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection maintenanceLeaderElection;
@@ -310,6 +311,12 @@ public final class CoordinatorBootstrap {
         query.start(processStore == null ? null : processStore.identity());
         var installedCompaction = lanceCompactionStartup == null ? compactionDeployment
                 : lanceCompactionStartup.activate(compactionDeployment, query, lanceCompactionCatalogs());
+        if (retainedStageFileRead != null) {
+            if (installedCompaction == null) {
+                throw new IllegalStateException("Retained FILE requires the existing authenticated stage listener");
+            }
+            query.installRetainedStageFileRead(retainedStageFileRead);
+        }
         if (installedCompaction != null) {
             query.prepareQualifiedCompactionRecovery(installedCompaction, paimonCatalogFactory);
         }
@@ -1006,6 +1013,19 @@ public final class CoordinatorBootstrap {
                 acceptance.cohorts(), verified.observedArtifacts().inventorySha256());
     }
 
+    synchronized void configureRetainedStageFileRead(CoordinatorRetainedStageFileDeployment installed) {
+        if (retainedStageFileRead != null || !lifecycle.canConfigureStartup()) {
+            throw new IllegalStateException("Retained FILE read must be configured once before startup");
+        }
+        if (!config.role().isQuery() || !config.metadataEnabled() || !config.tenantEnabled()
+                || config.shuffleTlsConfig() == null || config.transport().fileCustodyPeerRoster().isEmpty()
+                || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+            throw new IllegalArgumentException("Retained FILE requires authenticated durable query control");
+        }
+        config.requireAuthenticatedTenancy();
+        retainedStageFileRead = java.util.Objects.requireNonNull(installed);
+    }
+
     /** Receives only the already verified signed profile from the packaged startup owner. */
     synchronized void configureIcebergEqualityRead(IcebergEqualityReadQualification qualification) {
         if (icebergEqualityRead != null || !lifecycle.canConfigureStartup()) {
@@ -1120,6 +1140,18 @@ public final class CoordinatorBootstrap {
         }
         config.requireAuthenticatedTenancy();
         return query.submitOfficialRankedRead(request, caller);
+    }
+
+    /** Admits only a typed private FILE query under the separately configured launch and its actual user. */
+    @org.pangrova.common.api.annotation.Internal
+    public java.util.concurrent.CompletionStage<byte[]> submitRetainedStageFile(
+            TrustedRetainedStageFileRequest request, org.pangrova.query.api.session.QuerySession caller) {
+        if (!isStarted() || retainedStageFileRead == null || query == null || nativeDatasetControl == null
+                || caller.userIdentity() == null || !request.snapshot().tenant().equals(caller.tenantId())) {
+            throw new IllegalStateException("Retained FILE query or authenticated caller is unavailable");
+        }
+        config.requireAuthenticatedTenancy();
+        return query.submitRetainedStageFile(request, caller, nativeDatasetControl);
     }
 
     /** Trusted in-process entry for an independently installed original format publication role. */

@@ -497,6 +497,15 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
         pipelineExecutor.authorizeBlobRead(session, table, selected, version, column);
     }
 
+    /** Rechecks the signed session's untransformed SELECT for the original managed FILE column and snapshot. */
+    @org.pangrova.common.api.annotation.Internal
+    public void authorizeRetainedStageFile(QuerySession session,
+            org.pangrova.connector.api.metadata.table.QualifiedTableName source,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected,
+            org.pangrova.protocol.catalog.StageFileSnapshotAuthority.Selection file) {
+        pipelineExecutor.authorizeRetainedStageFile(session, source, selected, file);
+    }
+
     /** Borrows the same exact Native receipt authority as ordinary dispatched reads. */
     public Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort> nativeReadReceipts(
             org.pangrova.metadata.api.catalog.CatalogDescriptor catalog) {

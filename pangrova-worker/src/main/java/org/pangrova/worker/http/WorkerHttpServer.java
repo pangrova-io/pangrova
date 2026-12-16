@@ -51,6 +51,7 @@ public final class WorkerHttpServer {
     // Guarded by this: route installation ends when start or stop begins.
     private boolean listenerLifecycleStarted;
     private AutoCloseable frozenStageReadClose;
+    private AutoCloseable retainedStageFileReadClose;
     private final TaskResource taskResource;
     private final org.pangrova.worker.dataset.NativeDatasetControlService datasetControl;
     private final org.pangrova.worker.copy.CopyStageLeases copyStageLeases;
@@ -265,6 +266,26 @@ public final class WorkerHttpServer {
         frozenStageReadClose = resources;
     }
 
+    /** Separately qualified retained FILE delivery never inherits a frozen publication read installation. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installRetainedStageFileRead(
+            org.pangrova.worker.http.endpoint.RetainedStageFileReadResource endpoint, AutoCloseable resources) {
+        if (listenerLifecycleStarted || !server.isStopped()
+                || copyTaskTlsConnector == null || retainedStageFileReadClose != null) {
+            throw new IllegalStateException("Retained FILE requires an unstarted private Worker listener");
+        }
+        checkNotNull(resources, "resources must not be null");
+        endpointConfig.register(checkNotNull(endpoint, "endpoint must not be null"));
+        retainedStageFileReadClose = resources;
+    }
+
+    private synchronized AutoCloseable detachRetainedStageFileReadAfterStop() {
+        if (!server.isStopped()) return null;
+        var owner = retainedStageFileReadClose;
+        retainedStageFileReadClose = null;
+        return owner;
+    }
+
     private synchronized void beginListenerLifecycle() {
         listenerLifecycleStarted = true;
     }
@@ -305,7 +326,8 @@ public final class WorkerHttpServer {
             failure = stopFailure;
         }
         for (AutoCloseable endpoint : new AutoCloseable[] {
-                datasetControl, taskResource, copyStageLeases, fileSpaceClose, frozenStageReadOwner}) {
+                datasetControl, taskResource, copyStageLeases, fileSpaceClose, frozenStageReadOwner,
+                detachRetainedStageFileReadAfterStop()}) {
             if (endpoint == null) continue;
             try {
                 endpoint.close();

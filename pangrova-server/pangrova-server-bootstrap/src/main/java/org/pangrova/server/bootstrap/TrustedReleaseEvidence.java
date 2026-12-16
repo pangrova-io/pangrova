@@ -89,6 +89,7 @@ public final class TrustedReleaseEvidence {
                 case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
                         OSS_RETAINED_BLOB_READ, LANCE_GENERATED_SOURCE, LANCE_EXTERNAL_REGISTRATION,
                         LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION, FILE_FROZEN_STAGE_READ,
+                        FILE_RETAINED_STAGE_QUERY_READ,
                         FILE_FROZEN_NATIVE_CHILD, LANCE_COMPACT_RECORDED_PLANNER, LANCE_COMPACT_FINAL_PRODUCER,
                         LANCE_COMPACT_FINAL_OBSERVER -> 1;
                 case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
@@ -128,6 +129,10 @@ public final class TrustedReleaseEvidence {
             if (role == TrustedReleaseRole.FILE_FROZEN_STAGE_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("FILE:FROZEN_READ_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Frozen FILE read requires an independent exact storage cohort");
+            }
+            if (role == TrustedReleaseRole.FILE_RETAINED_STAGE_QUERY_READ && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("FILE:RETAINED_STAGE_QUERY_READ_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Retained FILE query requires an independent exact storage cohort");
             }
             if (role == TrustedReleaseRole.FILE_FROZEN_NATIVE_CHILD && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("FILE:FROZEN_NATIVE_CHILD_V1:[0-9a-f]{64}"))) {
@@ -227,6 +232,17 @@ public final class TrustedReleaseEvidence {
             String backend = cohort.substring("FILE:FROZEN_READ_V1:".length());
             requireDigest(backend);
             return backend;
+        }
+
+        /** Returns only the separately signed retained FILE query role. */
+        public org.pangrova.protocol.stage.RetainedStageFileQualification retainedStageFileQualification() {
+            if (acceptance.role() != TrustedReleaseRole.FILE_RETAINED_STAGE_QUERY_READ) {
+                throw new IllegalArgumentException("Expected independent retained FILE query acceptance");
+            }
+            String scope = acceptance.cohorts().iterator().next()
+                    .substring("FILE:RETAINED_STAGE_QUERY_READ_V1:".length());
+            return new org.pangrova.protocol.stage.RetainedStageFileQualification(scope,
+                    acceptance.acceptanceSha256(), observed.inventorySha256());
         }
 
         /** An independently witnessed Native target scope; ordinary FILE read evidence cannot supply it. */

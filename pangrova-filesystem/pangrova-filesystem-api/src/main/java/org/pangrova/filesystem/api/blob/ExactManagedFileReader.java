@@ -126,6 +126,9 @@ public final class ExactManagedFileReader {
         ExactObjectRangeTransfer.requireRange(revision, offset, length, destination);
         requireCurrent();
         reserveRead.accept(length);
+        // Budget admission may wait. A retained read must still hold the same original
+        // selection when it enters storage, not merely when it asked to reserve bytes.
+        requireCurrent();
         int position = ExactObjectRangeTransfer.copy(accessor, location, revision, offset, length, destination,
                 checkpoint, drain);
         requireCurrent();

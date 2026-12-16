@@ -73,6 +73,9 @@ public final class PangrovaCoordinatorMain {
             var release = loadRelease(args, VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class));
             CoordinatorBootstrap bootstrap = configuredBootstrap(pangrovaConfig, config, java.util.Optional.empty(),
                     java.util.Optional.empty(), release);
+            CoordinatorRetainedStageFileDeployment.load(args,
+                    VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
+                    .ifPresent(bootstrap::configureRetainedStageFileRead);
             Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdown, "coordinator-shutdown"));
             bootstrap.start();
             LOG.info("event=coordinator_process_started coordinatorId={}", config.coordinatorId());

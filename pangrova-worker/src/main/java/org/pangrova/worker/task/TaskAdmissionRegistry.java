@@ -9,6 +9,7 @@ import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.security.MessageDigest;
@@ -63,6 +64,38 @@ final class TaskAdmissionRegistry {
         return reserve(authority.getAttempt(), authority.getDeadlineEpochMs(),
                 authority.getCanonicalRequestChecksum().getDigest().toByteArray(), "",
                 TaskAdmissionOwnerKind.SOURCE_PREPARATION);
+    }
+
+    Reservation reserveRetainedStageFileRead(TaskAdmissionSealRequest authority) {
+        CanonicalTaskAdmissionSeals.validate(authority, authority.getAttempt().getTaskId());
+        return reserve(authority.getAttempt(), authority.getDeadlineEpochMs(),
+                authority.getCanonicalRequestChecksum().getDigest().toByteArray(), "",
+                TaskAdmissionOwnerKind.RETAINED_STAGE_FILE_READ);
+    }
+
+    /** The private JVM reader may report success only after its exact source and provider have joined. */
+    void retainedStageFileReadJoined(TaskAdmissionSealRequest authority, TaskReport result) {
+        TaskReport compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(result);
+        synchronized (entries) {
+            var entry = entries.get(authority.getAttempt().getTaskId());
+            if (entry == null || entry.ownerKind != TaskAdmissionOwnerKind.RETAINED_STAGE_FILE_READ
+                    || !entry.handedOff || !entry.attempt.equals(compact.getAttempt())
+                    || compact.getExecutionDrainState()
+                            != ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED) {
+                throw new IllegalStateException("Retained Stage FILE read has no original joined Worker task");
+            }
+            requireSealMatch(entry, authority);
+            if (entry.drainReceipt != null) {
+                if (!entry.drainReceipt.equals(compact)) {
+                    throw new IllegalStateException("Original retained Stage FILE drain changed");
+                }
+                return;
+            }
+            entry.sealed = true;
+            closeOwnership(entry);
+            entry.drainReceipt = compact;
+            entry.drainRecordedNanos = nanoTime.getAsLong();
+        }
     }
 
     Reservation reserveRecordedLancePlanning(TaskAdmissionSealRequest authority) {

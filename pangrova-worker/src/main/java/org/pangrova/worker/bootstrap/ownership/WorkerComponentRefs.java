@@ -226,6 +226,18 @@ public final class WorkerComponentRefs {
         frozenStageRead = java.util.Optional.of(deployment);
     }
 
+    private java.util.Optional<WorkerRetainedStageFileDeployment> retainedStageFileRead = java.util.Optional.empty();
+
+    public java.util.Optional<WorkerRetainedStageFileDeployment> retainedStageFileRead() {
+        return retainedStageFileRead;
+    }
+
+    /** Holds this role independently of the frozen publication read owner. */
+    public void installRetainedStageFileRead(WorkerRetainedStageFileDeployment deployment) {
+        if (retainedStageFileRead.isPresent()) throw new IllegalStateException("Retained FILE read already installed");
+        retainedStageFileRead = java.util.Optional.of(deployment);
+    }
+
     private java.util.Optional<ExactStagePreparationQualification> exactStagePreparation = java.util.Optional.empty();
 
     public java.util.Optional<ExactStagePreparationQualification> exactStagePreparation() {

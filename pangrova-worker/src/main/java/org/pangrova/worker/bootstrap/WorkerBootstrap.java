@@ -121,6 +121,22 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Retained FILE query release is absent by default and only installed on private COPY mTLS. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedRetainedStageFileRead(
+            org.pangrova.worker.bootstrap.ownership.WorkerRetainedStageFileDeployment deployment) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().copyTaskTlsPort() == 0
+                    || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+                throw new IllegalStateException("Retained FILE requires authenticated COPY mTLS");
+            }
+            refs.installRetainedStageFileRead(deployment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Explicit trusted release installation; normal Worker startup keeps this read owner absent. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedRealtimeHistoryRead(

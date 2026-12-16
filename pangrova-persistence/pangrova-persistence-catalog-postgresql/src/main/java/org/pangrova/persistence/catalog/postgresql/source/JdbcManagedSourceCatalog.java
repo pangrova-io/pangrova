@@ -123,6 +123,7 @@ import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
 import org.pangrova.protocol.catalog.LanceOfficialIndexProposal;
 import org.pangrova.protocol.catalog.LanceScalarIndexCommandProof;
 import org.pangrova.protocol.catalog.LanceOfficialIndexCommandProof;
+import org.pangrova.protocol.catalog.StageFileSnapshotAuthority;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
 public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority,
@@ -131,7 +132,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         org.pangrova.protocol.catalog.PaimonCompactionAuthority.Provider, IcebergCompactionAdmission.Provider,
         LanceCompactionAuthority, LanceCompactionAuthority.Provider, LanceOrdinaryFileAuthority,
         LanceScalarIndexAuthority, LanceOfficialIndexAuthority, SourceRealtimeEventInitializationAuthority,
-        RealtimeEventHistoryAuthority {
+        RealtimeEventHistoryAuthority, StageFileSnapshotAuthority {
     private static final String HEAD_KEY = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
         + "AND schema_name=? AND table_name=?";
     private static final int RESERVATION_GENERATION_PARAMETER = 11;
@@ -3650,6 +3651,33 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, RetainedSourceSnapshotOperation.VALIDATE),
                     SourceRetentionIdentity.from(source), retainedReads());
             return JdbcLanceBlobStages.acceptedField(connection, source);
+        });
+    }
+
+    @Override
+    public ExactObjectRevision pinRetainedStageFile(StageFileSnapshotAuthority.Selection selection) {
+        return retainedStageFile(selection, RetainedSourceSnapshotOperation.PIN);
+    }
+
+    @Override
+    public ExactObjectRevision requireRetainedStageFile(StageFileSnapshotAuthority.Selection selection) {
+        return retainedStageFile(selection, RetainedSourceSnapshotOperation.VALIDATE);
+    }
+
+    private ExactObjectRevision retainedStageFile(StageFileSnapshotAuthority.Selection selection,
+            RetainedSourceSnapshotOperation operation) {
+        var source = selection.snapshot();
+        if (!source.deployment().equals(deployment)) {
+            throw new IllegalArgumentException("Retained Stage FILE differs from its original catalog deployment");
+        }
+        return transaction(connection -> {
+            requireExecutionOwner(connection, selection.owner());
+            guard.requireCatalog(connection, selection.key().tenant());
+            JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment,
+                    new JdbcRetainedSourceSnapshotAuthority.Hold(selection.key(), selection.pin(), operation),
+                    SourceRetentionIdentity.from(source), retainedReads());
+            // If there is no positive Stage FILE root, even a new pin rolls back with this transaction.
+            return JdbcRetainedStageFile.requireOriginal(connection, selection);
         });
     }
 

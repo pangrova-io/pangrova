@@ -46,6 +46,8 @@ import org.pangrova.protocol.rest.task.ExecutionOwnerIdentity;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.stage.FrozenStageReadAssignment;
 import org.pangrova.protocol.stage.FrozenStageReadCommand;
+import org.pangrova.protocol.stage.RetainedStageFileAdmission;
+import org.pangrova.protocol.stage.RetainedStageFileWindow;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.query.api.journal.TaskStateEvent;
@@ -783,6 +785,88 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
         } catch (InterruptedException failure) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Stage FILE read interrupted; outcome unknown");
+        }
+    }
+
+    /** Sends a previously journaled retained read only to the exact original private Worker. */
+    public RetainedStageFileWindow.Joined readRetainedStageFile(TaskStateEvent issued,
+            RetainedStageFileAdmission admission) {
+        var window = admission.window(issued.context().eventId());
+        var transport = copyTaskTlsClient;
+        var fact = issued.issuance();
+        if (transport == null || internalAuthSecret == null || internalAuthSecret.isBlank()
+                || fact == null || !"SCHEDULED".equals(issued.state())
+                || fact.managedSourceReads() == null
+                || fact.managedSourceReads().memberships().size() != 1
+                || !fact.managedSourceReads().paimonMemberships().isEmpty()
+                || controlEpochSupplier == null || executionOwnerResolver == null) {
+            throw new IllegalStateException("Retained FILE requires its original journaled private Worker issuance");
+        }
+        try {
+            var seal = admission.seal();
+            var source = admission.identity();
+            var membership = fact.managedSourceReads().memberships().get(0);
+            if (!java.util.Arrays.equals(fact.admissionSeal(), seal.toByteArray())
+                    || !membership.catalog().equals(source.deployment().catalog())
+                    || !membership.incarnation().equals(source.deployment().incarnation())
+                    || membership.revision() != source.deployment().revision()
+                    || !membership.tenant().equals(source.table().tenant())
+                    || !membership.fingerprint().equals(source.snapshot().membershipId())
+                    || membership.version() != source.snapshot().version()
+                    || !membership.manifestSha256().equals(source.snapshot().manifestSha256())
+                    || !membership.schemaSha256().equals(source.snapshot().schemaSha256())) {
+                throw new IllegalStateException("Retained FILE assignment differs from the committed source root");
+            }
+            var attempt = seal.getAttempt();
+            var checksum = java.util.HexFormat.of().formatHex(
+                    seal.getCanonicalRequestChecksum().getDigest().toByteArray());
+            if (controlEpochSupplier.getAsLong() != attempt.getControlEpoch()
+                    || !ExecutionOwnerIdentity.from(attempt.getExecutionOwner())
+                            .equals(executionOwnerResolver.apply(issued.queryId()))
+                    || !checksum.equals(window.admissionSha256())
+                    || !checksum.equals(fact.managedSourceReads().attemptSha256())) {
+                throw new IllegalStateException("Retained FILE window differs from its original task owner");
+            }
+            var worker = originalWorker(issued).filter(candidate -> candidate.copyTaskTlsPort() > 0
+                    && candidate.healthState() == org.pangrova.scheduler.api.enums.HealthState.ACTIVE)
+                    .orElseThrow(() -> new IllegalStateException("Retained FILE original Worker is unavailable"));
+            long remaining = seal.getDeadlineEpochMs() - System.currentTimeMillis();
+            if (remaining <= 0) throw new IllegalStateException("Retained FILE owner has expired");
+            var endpoint = new URI("https", null, worker.host(), worker.copyTaskTlsPort(),
+                    RetainedStageFileWindow.PATH, null, null);
+            var builder = HttpRequest.newBuilder(endpoint).timeout(Duration.ofMillis(remaining))
+                    .header("Content-Type", "application/json").header("Accept", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(
+                            CompactionStageFrames.write(window, RetainedStageFileWindow.MAX_REQUEST_BYTES)));
+            injectTraceContext(builder);
+            injectInternalAuth(builder);
+            var operation = transport.sendAsync(builder.build(),
+                    ignored -> new BoundedSourceReceipt(RetainedStageFileWindow.MAX_REPLY_BYTES));
+            HttpResponse<byte[]> response;
+            try {
+                response = operation.get(remaining, TimeUnit.MILLISECONDS);
+            } catch (ExecutionException | TimeoutException failure) {
+                operation.cancel(true);
+                throw new IllegalStateException("Retained FILE Worker outcome unknown");
+            } catch (InterruptedException failure) {
+                operation.cancel(true);
+                throw failure;
+            }
+            if (response.statusCode() != HTTP_OK
+                    || !response.headers().firstValue("Content-Type").orElse("")
+                            .split(";", 2)[0].equalsIgnoreCase("application/json")) {
+                throw new IllegalStateException("Retained FILE Worker outcome not established");
+            }
+            var joined = CompactionStageFrames.read(new java.io.ByteArrayInputStream(response.body()),
+                    RetainedStageFileWindow.MAX_REPLY_BYTES, RetainedStageFileWindow.Joined.class);
+            if (joined == null) throw new IllegalStateException("Missing original retained FILE response");
+            joined.require(window);
+            return joined;
+        } catch (IOException | java.net.URISyntaxException failure) {
+            throw new IllegalStateException("Retained FILE Worker outcome unknown");
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Retained FILE read interrupted; outcome unknown");
         }
     }
 

@@ -430,6 +430,31 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         admissionFences.verifyExecution(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
     }
 
+    /** Reserves the exact durable FILE query attempt before it can acquire any provider resource. */
+    @org.pangrova.common.api.annotation.Internal
+    public RetainedStageFileTaskAdmission admitRetainedStageFileRead(
+            org.pangrova.protocol.stage.RetainedStageFileAdmission original) {
+        var seal = original.seal();
+        var attempt = seal.getAttempt();
+        if (drainExecutor.isDraining()) throw new IllegalStateException("Worker admission is draining");
+        verifyWorkerExecutionIdentity(attempt);
+        verifyControlEpochForAdmission(attempt.getControlEpoch());
+        verifyAdmissionDeadline(seal.getDeadlineEpochMs());
+        verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
+        var reservation = taskAdmissions.reserveRetainedStageFileRead(seal);
+        if (!reservation.first()) {
+            throw new TaskAdmissionException(TaskAdmissionReason.IDENTITY_CONFLICT,
+                    "Original retained Stage FILE read is already owned");
+        }
+        try {
+            reservation.admitted();
+        } catch (RuntimeException | Error beforeOwnership) {
+            reservation.rejectedBeforeOwnership(beforeOwnership);
+            throw beforeOwnership;
+        }
+        return new RetainedStageFileTaskAdmission(this, seal, reservation);
+    }
+
     /** Admits only a private planner whose exact journal issuance was already independently established. */
     @org.pangrova.common.api.annotation.Internal
     public LanceMaintenanceAdmission admitRecordedLancePlanning(

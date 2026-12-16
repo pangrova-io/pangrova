@@ -93,6 +93,13 @@ public final class VerifiedRoleDeployment {
         return Map.copyOf(roles);
     }
 
+    /** Verifies one retained FILE query proof against the live Worker/Coordinator artifacts. */
+    public static VerifiedRole verifiedRetainedStageFile(Path key, Path manifest, Path coordinator,
+            Optional<Path> runningWorker) throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.FILE_RETAINED_STAGE_QUERY_READ;
+        return verify(key, manifest, coordinator, runningWorker, Set.of(role)).get(role);
+    }
+
     /** One independent planner proof. Finalization and Dataset roles are not accepted by this entry. */
     public static VerifiedRole verifiedLancePlanner(Path key, Path manifest, Path coordinator, Path runningWorker)
             throws IOException, GeneralSecurityException {

@@ -90,6 +90,9 @@ public final class CoordinatorStageServices {
             List<CompactionStageControlTransport.Endpoint<?>> existing) {
         var routes = new java.util.ArrayList<>(existing);
         if (roles.containsKey(FrozenStageReadRuns.class)) routes.addAll(frozenStageReadEndpoints());
+        if (roles.containsKey(RetainedStageFileRuns.class)) {
+            routes.addAll(require(RetainedStageFileRuns.class).endpoints());
+        }
         return List.copyOf(routes);
     }
 

@@ -274,12 +274,13 @@ class JournalManagedSourceReadRootsTest {
         assertThat(terminal(source)).isOne();
         assertThat(confirm(source, claim)).isEqualTo(RecoveredTaskDrainOutcome.CONFIRMED);
         assertThat(new JdbcExecutionAnchorStore(source).releaseDrainedQuery(claim, false)).isTrue();
-        assertThat(releasedSourcePins(source)).isEqualTo(2);
+        assertThat(releasedSourcePins(source)).isEqualTo(3);
         assertThat(count(source, """
                 SELECT count(DISTINCT owner_namespace) FROM managed_source_retained_snapshot_pins
-                WHERE owner_namespace IN ('index-read:query', 'scalar-read:query') AND owner_generation=0
+                WHERE owner_namespace IN ('index-read:query', 'scalar-read:query', 'stage-file-read:query')
+                  AND owner_generation=0
                   AND owner_attempt=fingerprint AND released_at IS NOT NULL
-                """)).isEqualTo(2);
+                """)).isEqualTo(3);
         assertThat(held(source)).isZero();
         assertThat(count(source, "SELECT count(*) FROM managed_source_task_read_roots")).isOne();
         assertThat(count(source, "SELECT count(*) FROM task_state_journal")).isZero();
@@ -302,12 +303,13 @@ class JournalManagedSourceReadRootsTest {
         }
         assertThat(confirm(source, claim)).isEqualTo(RecoveredTaskDrainOutcome.CONFIRMED);
         assertThat(new JdbcExecutionAnchorStore(source).releaseDrainedQuery(claim, false)).isTrue();
-        assertThat(releasedSourcePins(source)).isEqualTo(2);
+        assertThat(releasedSourcePins(source)).isEqualTo(3);
         assertThat(count(source, """
                 SELECT count(DISTINCT owner_namespace) FROM managed_source_retained_snapshot_pins
-                WHERE owner_namespace IN ('index-read:query', 'scalar-read:query') AND owner_generation=0
+                WHERE owner_namespace IN ('index-read:query', 'scalar-read:query', 'stage-file-read:query')
+                  AND owner_generation=0
                   AND owner_attempt=fingerprint AND released_at IS NOT NULL
-                """)).isEqualTo(2);
+                """)).isEqualTo(3);
     }
 
     private static void seedIndexHolds(DataSource source) throws SQLException {
@@ -323,6 +325,8 @@ class JournalManagedSourceReadRootsTest {
                     ('index-read:query',1,true), ('index-read:query',0,false),
                     ('scalar-read:query',0,true), ('scalar-read:other',0,true),
                     ('scalar-read:query',1,true), ('scalar-read:query',0,false),
+                    ('stage-file-read:query',0,true), ('stage-file-read:other',0,true),
+                    ('stage-file-read:query',1,true), ('stage-file-read:query',0,false),
                     ('blob-read:query',0,true)) owners(namespace,generation,matching_attempt)
                 """);
     }

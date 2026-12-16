@@ -653,6 +653,33 @@ final class QueryPipelineExecutor {
         return new RetainedMedia(input, projection);
     }
 
+    void authorizeRetainedStageFile(QuerySession session, QualifiedTableName source,
+            ConnectorReadSelection selected, org.pangrova.protocol.catalog.StageFileSnapshotAuthority.Selection file) {
+        if (!session.queryId().equals(file.owner().executionId()) || !session.tenantId().equals(file.key().tenant())
+                || !source.catalog().equals(file.snapshot().deployment().catalog())
+                || !source.schema().equals(file.key().table().schema())
+                || !source.table().equals(file.key().table().table())) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException(
+                    "Retained FILE requires the original query and table");
+        }
+        var connector = org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(
+                session, source.catalog(), source.schema());
+        var metadata = catalogRegistry.queryCatalog(source.catalog(), connector).metadata();
+        var actual = metadata.retainedPublication(connector, selected).orElseThrow();
+        if (!org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(actual)
+                    .equals(org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(file.snapshot()))
+                || !actual.tableId().equals(file.snapshot().tableId())
+                || !actual.deployment().equals(file.snapshot().deployment())
+                || !actual.tenant().equals(file.key().tenant())
+                || metadata.getTableMetadata(connector, selected.handle()).fileColumns().stream().noneMatch(
+                        field -> field.columnName().equals(file.field()) && field.storage()
+                                == org.pangrova.connector.api.enums.FileColumnStorageMode.MANAGED)) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException(
+                    "Retained FILE requires an original managed FILE column on the selected snapshot");
+        }
+        authorizeBlobRead(session, source, selected, file.snapshot().version(), file.field());
+    }
+
     org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission authorizeBlobRead(
             QuerySession session, QualifiedTableName source, ConnectorReadSelection selected, long version,
             String column) {

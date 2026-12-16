@@ -59,6 +59,38 @@ class TaskAdmissionRegistryTest {
     }
 
     @Test
+    void retainedStageFileExpiryAndSealCannotClaimExitWhileItsProviderIsOpen() {
+        var clock = new AdmissionClock(1000);
+        var registry = new TaskAdmissionRegistry(3, clock);
+        var attempt = TaskAttemptId.newBuilder().setTaskId("retained-stage-file").setQueryOrJobId("query")
+                .setPlanEpoch(1).setFencingToken(1).setControlEpoch(1)
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
+                        .setOwnerIncarnation("process").setFencingToken(7));
+        var request = request("retained-stage-file", 2000).toBuilder().setAttempt(attempt).build();
+        var seal = sealRequest(request).toBuilder().setProtocol(CanonicalProtocolIdentity.current()).build();
+        var accepted = registry.reserveRetainedStageFileRead(seal);
+        assertThat(accepted.first()).isTrue();
+        assertThat(registry.reserveRetainedStageFileRead(seal).first()).isFalse();
+        assertThatThrownBy(() -> registry.reserveSourcePreparation(seal))
+                .isInstanceOf(TaskAdmissionException.class).hasMessageContaining("different execution owner kind");
+        accepted.admitted();
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).isEmpty();
+        assertThatThrownBy(accepted::checkCanPublish).isInstanceOf(TaskAdmissionException.class);
+        clock.time.set(3000);
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).isEmpty();
+        assertThat(registry.inFlightTaskCount()).isOne();
+
+        var receipt = TaskReport.newBuilder().setAttempt(seal.getAttempt()).setState(TaskState.TASK_STATE_FINISHED)
+                .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED)
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED).build();
+        registry.retainedStageFileReadJoined(seal, receipt);
+        registry.retainedStageFileReadJoined(seal, receipt);
+        assertThat(registry.inFlightTaskCount()).isZero();
+        assertThat(registry.seal(seal, true).exitReceipt(seal).orElseThrow().getExecutionDrainState())
+                .isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED);
+    }
+
+    @Test
     void recordedPlanningSealingWaitsForTheActualNativeOwner() {
         var registry = new TaskAdmissionRegistry(3, NOW);
         var run = java.util.UUID.randomUUID();
