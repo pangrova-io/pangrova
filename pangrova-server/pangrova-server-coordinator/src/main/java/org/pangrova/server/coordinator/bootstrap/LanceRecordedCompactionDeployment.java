@@ -137,10 +137,11 @@ public final class LanceRecordedCompactionDeployment {
             Objects.requireNonNull(journal);
             Objects.requireNonNull(tasks);
             // Provide the two operations that borrow the journal; never hand its lifecycle to a caller.
-            this.recordedCompactionDispatchFactory = (remote, peers, transport, authorization, maxActiveRuns) -> new JournalControls(
-                    new LanceRecordedPlanningDispatch(journal, tasks, remote, transport.exitWait()),
-                    new LanceQualifiedFinalization(peers, transport.mutualTlsClient(), authorization,
-                            transport.clock(), journal, tasks, transport.exitWait(), maxActiveRuns));
+            this.recordedCompactionDispatchFactory = (remote, peers, transport, authorization, maxActiveRuns) ->
+                    new JournalControls(
+                            new LanceRecordedPlanningDispatch(journal, tasks, remote, transport.exitWait()),
+                            new LanceQualifiedFinalization(peers, transport.mutualTlsClient(), authorization,
+                                    transport.clock(), journal, tasks, transport.exitWait(), maxActiveRuns));
         }
     }
 
