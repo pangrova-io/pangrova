@@ -19,15 +19,21 @@ import java.util.stream.Stream;
 /** The deployment owner supplies references and independent preparation evidence, never a public FILE grant. */
 @Internal
 public record TrustedExactStageRelease(TrustedReleaseEvidence.VerifiedRole verified, FileStorageConfig file,
-        FileCapabilityKeys keys, Optional<FrozenRead> frozenRead, Optional<FrozenNativeChild> frozenNativeChild) {
+        FileCapabilityKeys keys, Optional<FrozenRead> frozenRead, Optional<FrozenNativeChild> frozenNativeChild,
+        Optional<TrustedReleaseEvidence.VerifiedRole> displacedRetirement) {
     public TrustedExactStageRelease(TrustedReleaseEvidence.VerifiedRole verified, FileStorageConfig file,
             FileCapabilityKeys keys) {
-        this(verified, file, keys, Optional.empty(), Optional.empty());
+        this(verified, file, keys, Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     public TrustedExactStageRelease(TrustedReleaseEvidence.VerifiedRole verified, FileStorageConfig file,
             FileCapabilityKeys keys, Optional<FrozenRead> frozenRead) {
-        this(verified, file, keys, frozenRead, Optional.empty());
+        this(verified, file, keys, frozenRead, Optional.empty(), Optional.empty());
+    }
+
+    public TrustedExactStageRelease(TrustedReleaseEvidence.VerifiedRole verified, FileStorageConfig file,
+            FileCapabilityKeys keys, Optional<FrozenRead> frozenRead, Optional<FrozenNativeChild> frozenNativeChild) {
+        this(verified, file, keys, frozenRead, frozenNativeChild, Optional.empty());
     }
 
     public TrustedExactStageRelease {
@@ -36,6 +42,17 @@ public record TrustedExactStageRelease(TrustedReleaseEvidence.VerifiedRole verif
         Objects.requireNonNull(keys);
         Objects.requireNonNull(frozenRead).ifPresent(
                 installed -> requireSameFrozenRead(verified, installed.verified()));
+        Objects.requireNonNull(displacedRetirement).ifPresent(retirement -> {
+            if (!verified.acceptance().release().equals(retirement.acceptance().release())
+                    || !verified.observedArtifacts().equals(retirement.observedArtifacts())
+                    || !Sha256Digests.equalSha256(verified.exactStageBackendSha256(),
+                            retirement.displacedStageRetirementBackendSha256())
+                    || Sha256Digests.equalSha256(verified.acceptance().acceptanceSha256(),
+                            retirement.acceptance().acceptanceSha256())) {
+                throw new IllegalArgumentException(
+                        "Displaced FILE retirement requires independent exact scope evidence");
+            }
+        });
         Objects.requireNonNull(frozenNativeChild).ifPresent(child -> {
             var reader = frozenRead.orElseThrow(() -> new IllegalArgumentException(
                     "Native FILE child requires an installed original frozen read"));

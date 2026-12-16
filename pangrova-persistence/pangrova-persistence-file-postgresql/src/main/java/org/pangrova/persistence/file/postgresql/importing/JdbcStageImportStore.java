@@ -117,6 +117,42 @@ public final class JdbcStageImportStore implements StageImportStore {
     }
 
     @Override
+    public Optional<DisplacedVersion> inspectDisplacedVersion(UUID importId, String manifestSha256, UUID candidate,
+            UserIdentity actor, ExecutionAnchor owner) {
+        Objects.requireNonNull(candidate);
+        if (exactDestination.isEmpty()) return Optional.empty();
+        return transaction(owner, connection -> {
+            // Use the same parent/manifest order as cancel or settle. This only reads custody; it cannot delete.
+            lockPublicJob(connection, importId);
+            StageImportManifest manifest;
+            try (var select = connection.prepareStatement("""
+                    SELECT manifest_json::text,manifest_sha256
+                    FROM stage_import_manifests WHERE import_id=? FOR UPDATE
+                    """)) {
+                select.setObject(1, importId);
+                try (var rows = select.executeQuery()) {
+                    if (!rows.next() || !Sha256Digests.equalSha256(manifestSha256, rows.getString(2))) throw denied();
+                    manifest = decode(rows.getString(1), StageImportManifest.class);
+                }
+            }
+            if (manifest.publicationMode() != StagePublicationMode.EXACT_VERSIONED
+                    || !Sha256Digests.equalSha256(manifestSha256, manifest.sha256())) throw denied();
+            requireIdentity(connection, manifest, actor, owner);
+            var destination = exactDestination.orElseThrow();
+            return JdbcStageDisplacedObjectEvidence.find(connection, manifest.tenantId(), importId, candidate)
+                    .map(evidence -> {
+                        String exactPath = destination.requireRevisionPath(destination.profile().type(),
+                                evidence.revision());
+                        String tenantScope = Sha256Digests.sha256Hex(manifest.tenantId());
+                        if (!exactPath.equals(StageExactPublication.publicationPath(candidate, tenantScope))) {
+                            throw denied();
+                        }
+                        return evidence;
+                    });
+        });
+    }
+
+    @Override
     public StageImportAccess.Ticket issue(UUID id, String digest, String sourceSha256,
             StageImportAccess.Attempt attempt, UserIdentity identity, ExecutionAnchor anchor) {
         byte[] nonce = new byte[32];

@@ -2,6 +2,7 @@ package org.pangrova.persistence.file.api.importing;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
@@ -27,6 +28,24 @@ public interface StageImportStore {
     State seal(StageImportManifest manifest, UserIdentity identity, ExecutionAnchor anchor);
     /** Reads only the exact manifest with renewed current authority. */
     State read(UUID id, String manifestSha256, UserIdentity identity, ExecutionAnchor anchor);
+    /** Reads original single-object evidence under the current Stage owner, never grants provider mutation. */
+    default Optional<DisplacedVersion> inspectDisplacedVersion(UUID importId, String manifestSha256, UUID candidate,
+            UserIdentity actor, ExecutionAnchor owner) {
+        return Optional.empty();
+    }
+
+    record DisplacedVersion(UUID candidate, UUID retainedWinner, ExactObjectRevision revision, String contentSha256) {
+        public DisplacedVersion {
+            Objects.requireNonNull(candidate);
+            Objects.requireNonNull(retainedWinner);
+            Objects.requireNonNull(revision);
+            Sha256Digests.requireSha256(contentSha256, "displaced Stage object SHA-256");
+            if (candidate.equals(retainedWinner)) {
+                throw new IllegalArgumentException("The retained Stage winner is not a displaced object");
+            }
+        }
+    }
+
     /** Issues a single exact Worker copy admission. */
     StageImportAccess.Ticket issue(UUID id, String manifestSha256, String sourceSha256,
             StageImportAccess.Attempt attempt, UserIdentity identity, ExecutionAnchor anchor);

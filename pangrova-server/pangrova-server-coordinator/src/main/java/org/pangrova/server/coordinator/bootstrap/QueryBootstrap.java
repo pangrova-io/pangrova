@@ -251,7 +251,7 @@ final class QueryBootstrap {
         retainedStageFileRuns = runs;
     }
 
-    RetainedStageFileQueryRead requireRetainedStageFileQueryRead() {
+    synchronized RetainedStageFileQueryRead requireRetainedStageFileQueryRead() {
         if (retainedStageFileQueryRead == null || compactionStageTransport == null) {
             throw new UnsupportedOperationException("No independently installed retained FILE query owner");
         }

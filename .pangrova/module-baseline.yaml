@@ -4775,9 +4775,12 @@ artifacts:
       main:
         - pangrova-common
         - pangrova-config
+        - pangrova-file
+        - pangrova-filesystem-api
         - pangrova-observability-sdk
         - pangrova-protocol
         - pangrova-security-access
+        - pangrova-security-secrets
         - pangrova-server-bootstrap
         - pangrova-shuffle-api
         - pangrova-streaming-pipeline

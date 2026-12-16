@@ -5,20 +5,25 @@ import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader;
 import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority;
 import org.pangrova.common.enums.StagePublicationMode;
+import org.pangrova.common.file.ExactObjectReclaimEvidence;
 import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.file.api.FileCapabilityKeys;
+import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import org.pangrova.filesystem.api.blob.BlobStorageFactory;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.server.coordinator.http.endpoint.file.StageExactPublicationResource;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.file.importing.FrozenStageNativeInput;
+import org.pangrova.coordinator.file.importing.StageDisplacedObjectRetirement;
 import org.pangrova.coordinator.file.importing.StageImportChildWriter;
 import org.pangrova.coordinator.file.importing.StageImportJobService;
 import org.pangrova.coordinator.file.importing.StageImportWriteAdmission;
@@ -39,6 +44,7 @@ import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.query.api.session.StageImportWritePermit;
 import org.pangrova.query.runtime.QueryManager;
@@ -50,13 +56,17 @@ import org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResou
 import org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource;
 
 import javax.sql.DataSource;
+import java.io.IOException;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 
 /** Optional first-cohort Stage composition; only explicit trusted backend identity enables the surface. */
 final class StageImportRuntime implements AutoCloseable {
     private static final String BACKEND_PROPERTY = "pangrova.stage-import.managed-backend-sha256";
     private static final int POLL_BATCH = 8;
+    private static final Duration DISPLACED_RETIREMENT_LEASE = Duration.ofSeconds(30);
     private final Dependencies deps;
     private final JdbcStageImportJobStore jobs;
     private final JdbcStageImportStore imports;
@@ -64,6 +74,7 @@ final class StageImportRuntime implements AutoCloseable {
     private final FileSpaceAccessService fileAccess;
     private final WorkerFileClient fileClient;
     private final StagePublicationMode publicationMode;
+    private final Optional<ObjectLocation> exactRetirementDestination;
     private final ManagedFileCapabilityKeyring exactKeys;
     private final Optional<ExactStagePreparationQualification> exactQualification;
     private final Optional<FrozenReadHost> frozenRead;
@@ -146,6 +157,7 @@ final class StageImportRuntime implements AutoCloseable {
         this.deps = deps;
         this.exactKeys = exactKeys;
         this.publicationMode = Objects.requireNonNull(publicationMode);
+        this.exactRetirementDestination = Optional.ofNullable(exactDestination);
         if (publicationMode == StagePublicationMode.GOVERNED_CONTENT ? exactDestination != null || exactKeys != null
                 : exactDestination == null || exactKeys == null) {
             throw new IllegalArgumentException("Storage host does not match its installed Stage publication mode");
@@ -180,6 +192,59 @@ final class StageImportRuntime implements AutoCloseable {
                 new FileGrantAudit(Objects.requireNonNull(deps.audit())::emit), secret, subjects);
         fileAccess = new FileSpaceAccessService(spaces, profiles, access, context);
         fileClient = WorkerFileClient.create(secret);
+    }
+
+    /** Reentry after a sent delete or lost response resolves the same private candidate and original Stage job. */
+    synchronized Optional<ExactObjectReclaimEvidence> retireDisplaced(TrustedExactStageRelease release,
+            UUID importId, UUID candidate, String tenant, UserIdentity actor) throws IOException {
+        if (closed || service == null || publicationMode != StagePublicationMode.EXACT_VERSIONED) {
+            throw new IllegalStateException("Displaced FILE retirement requires a live private Stage owner");
+        }
+        var role = release.displacedRetirement()
+                .orElseThrow(() -> new IllegalStateException("Independent displaced FILE retirement is not installed"));
+        var job = jobs.find(importId, tenant, actor.principal())
+                .orElseThrow(() -> new org.pangrova.security.api.exception.AccessDeniedException("Unknown Stage job"));
+        if (job.terminal().isEmpty() || job.manifest().isEmpty()) {
+            throw new IllegalStateException("Displaced FILE retirement requires the original terminal Stage job");
+        }
+        var manifest = job.manifest().orElseThrow();
+        var anchors = new JdbcExecutionAnchorStore(deps.source());
+        // A fresh durable lease only: do not borrow a cached live or recovery owner from another execution path.
+        var owner = anchors.tryAcquire(manifest.executionId(), deps.config().coordinatorId(),
+                deps.coordination().getLocalIncarnation(), DISPLACED_RETIREMENT_LEASE)
+                .orElseThrow(() -> new IllegalStateException("Original Stage job already has a live owner"));
+        try {
+            return reclaimDisplaced(role, manifest, candidate, actor, owner);
+        } finally {
+            anchors.release(owner);
+        }
+    }
+
+    /** Private stage owner operation. An exact preparation or read role alone never enables reclamation. */
+    private Optional<ExactObjectReclaimEvidence> reclaimDisplaced(VerifiedRole role, StageImportManifest manifest,
+            UUID candidate, UserIdentity actor, ExecutionAnchor owner) throws IOException {
+        String signedScope = role.displacedStageRetirementBackendSha256();
+        var destination = exactRetirementDestination
+                .orElseThrow(() -> new IllegalStateException("No private exact Stage storage installed"));
+        long started = System.nanoTime();
+        var current = new StageDisplacedObjectRetirement(imports, route -> {
+            if (System.nanoTime() - started >= DISPLACED_RETIREMENT_LEASE.toNanos()) {
+                throw new IllegalStateException("Stage retirement deadline elapsed");
+            }
+            if (publicationMode != StagePublicationMode.EXACT_VERSIONED || exactQualification.isEmpty()
+                    || !Sha256Digests.equalSha256(route.revisionScopeSha256(), signedScope)) {
+                throw new IllegalStateException("Stage retirement destination differs from the signed exact scope");
+            }
+        });
+        // Revalidate authority before opening the actual provider; only the same storage SPI is used.
+        if (exactQualification.isEmpty()
+                || !Sha256Digests.equalSha256(destination.revisionScopeSha256(), signedScope)) {
+            throw new IllegalStateException("Stage retirement has no matching exact storage and release");
+        }
+        try (var storage = ObjectStoreProviders.open(destination.profile().type(), getClass().getClassLoader())) {
+            return current.reclaim(manifest, candidate, actor, owner, destination,
+                    storage.accessor(destination.profile()));
+        }
     }
 
     StageImportWriteAdmission writeAdmission() {

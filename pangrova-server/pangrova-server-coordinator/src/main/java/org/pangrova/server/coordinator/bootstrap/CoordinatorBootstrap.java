@@ -918,6 +918,16 @@ public final class CoordinatorBootstrap {
         admission.runtime().cancelPrivateExact(importId, admission.tenant(), admission.identity());
     }
 
+    /** Private authenticated replay for one immutable never-selected Stage object; not an HTTP endpoint. */
+    @org.pangrova.common.api.annotation.Internal
+    public java.util.Optional<org.pangrova.common.file.ExactObjectReclaimEvidence> retireDisplacedStageVersion(
+            TrustedExactStageRelease owner, AuthenticationRequest authentication, java.util.UUID importId,
+            java.util.UUID candidate) throws java.io.IOException {
+        var admission = exactStageAdmission(owner, authentication);
+        return admission.runtime().retireDisplaced(owner, importId, candidate, admission.tenant(),
+                admission.identity());
+    }
+
     private record StageAdmission(StageImportRuntime runtime, String tenant,
             org.pangrova.security.api.identity.UserIdentity identity) {}
 

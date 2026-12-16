@@ -1,7 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
-import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.file.importing.RetainedStageFileIssuer;
@@ -61,11 +60,9 @@ final class RetainedStageFileQueryRead {
             };
             var joined = runs.dispatch(issued, reference, requireCurrent,
                     () -> tasks.readRetainedStageFile(issued.event(), issued.assignment()));
-            // Both original claim-close and the Worker response must match. An exception retains the pin,
-            // and the already committed task read root remains owned by query recovery/physical drain.
+            // Keep the hold through terminal retirement. The fenced retirement transaction releases it
+            // only after the original physical read roots have drained, even on loss of this response.
             requireCurrent.run();
-            catalog.unpinRetainedSnapshot(selected.key(), SourceRetentionIdentity.from(selected.snapshot()),
-                    selected.pin());
             return joined;
         }
     }

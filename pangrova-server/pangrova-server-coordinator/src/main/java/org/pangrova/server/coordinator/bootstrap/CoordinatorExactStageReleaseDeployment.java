@@ -49,7 +49,10 @@ public final class CoordinatorExactStageReleaseDeployment {
         var key = VerifiedRoleDeployment.argument(args, "--exact-stage-coordinator-trust-key");
         var evidence = VerifiedRoleDeployment.argument(args, "--exact-stage-coordinator-release");
         var enrolled = VerifiedRoleDeployment.argument(args, "--exact-stage-coordinator-settings");
-        if (key.isEmpty() && evidence.isEmpty() && enrolled.isEmpty()) return Optional.empty();
+        var retirementPath = VerifiedRoleDeployment.argument(args, "--exact-stage-retirement-release");
+        if (key.isEmpty() && evidence.isEmpty() && enrolled.isEmpty() && retirementPath.isEmpty()) {
+            return Optional.empty();
+        }
         if (key.isEmpty() || evidence.isEmpty() || enrolled.isEmpty()) {
             throw new IllegalArgumentException("Exact FILE Coordinator requires all three explicit deployment paths");
         }
@@ -61,8 +64,13 @@ public final class CoordinatorExactStageReleaseDeployment {
                 worker, settings.maxConcurrent(), settings.maxReadBytes());
         var child = new TrustedExactStageRelease.FrozenNativeChild(
                 roles.get(TrustedReleaseRole.FILE_FROZEN_NATIVE_CHILD), worker.id(), worker.execution());
+        var retirement = retirementPath.isEmpty()
+                ? Optional.<org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole>empty()
+                : Optional.of(VerifiedRoleDeployment.verifiedDisplacedStageRetirement(key.orElseThrow(),
+                        retirementPath.orElseThrow(), runningCoordinator));
         return Optional.of(new TrustedExactStageRelease(roles.get(TrustedReleaseRole.FILE_EXACT_STAGE_PREPARATION),
-                new FileStorageConfig(settings.storage()), settings.keys(), Optional.of(read), Optional.of(child)));
+                new FileStorageConfig(settings.storage()), settings.keys(), Optional.of(read), Optional.of(child),
+                retirement));
     }
 
     static Settings readSettings(Path file) throws IOException {

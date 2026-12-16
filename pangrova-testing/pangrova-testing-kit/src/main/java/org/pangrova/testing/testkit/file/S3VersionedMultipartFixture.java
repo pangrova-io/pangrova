@@ -214,6 +214,7 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
                 case "head" -> head(exchange, key, query);
                 case "range" -> range(exchange, key, query);
                 case "abort" -> abort(exchange, key, query);
+                case "delete-version" -> deleteVersion(exchange, key, query);
                 case "probe" -> probe(exchange, key, query);
                 default -> throw new IOException("Unexpected fixture operation");
             }
@@ -350,7 +351,9 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
         String range = exchange.getRequestHeaders().getFirst("Range");
         boolean ordinary = ordinaryCurrentRead(key, query);
         if (range == null) {
-            if (!ordinary) throw new IOException("Fixture requires an exact bounded range");
+            if (!ordinary && value(query, "versionId") == null) {
+                throw new IOException("Fixture requires an exact version or enabled ordinary read");
+            }
             exchange.sendResponseHeaders(200, object.size());
             stream(exchange, object, 0, object.size());
             return;
@@ -391,6 +394,20 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
     private Stored object(String key, String query) {
         String version = value(query, "versionId");
         return version == null ? current.get(key) : revisions.get(new Revision(key, version));
+    }
+
+    private void deleteVersion(HttpExchange exchange, String key, String query) throws IOException {
+        String version = value(query, "versionId");
+        calls.add("delete-version:" + version);
+        if (!owner.equals(exchange.getRequestHeaders().getFirst("x-amz-expected-bucket-owner"))
+                || !key.startsWith("managed/publications/") || version == null || version.isBlank()) {
+            xml(exchange, 403, "<Error><Code>AccessDenied</Code></Error>");
+            return;
+        }
+        var removed = revisions.remove(new Revision(key, version));
+        if (removed != null) current.remove(key, removed);
+        exchange.getResponseHeaders().set("x-amz-version-id", version);
+        exchange.sendResponseHeaders(204, -1);
     }
 
     private void abort(HttpExchange exchange, String key, String query) throws IOException {
@@ -442,7 +459,7 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
         return switch (method) {
             case "HEAD" -> "head";
             case "PUT" -> value(query, "partNumber") == null ? "put" : "part";
-            case "DELETE" -> "abort";
+            case "DELETE" -> value(query, "versionId") == null ? "abort" : "delete-version";
             case "POST" -> query.startsWith("uploads") ? "initiate" : "complete";
             case "GET" -> value(query, "uploadId") == null ? "range" : "probe";
             default -> "";

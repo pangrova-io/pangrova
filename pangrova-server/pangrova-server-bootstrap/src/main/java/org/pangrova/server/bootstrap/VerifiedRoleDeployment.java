@@ -100,6 +100,13 @@ public final class VerifiedRoleDeployment {
         return verify(key, manifest, coordinator, runningWorker, Set.of(role)).get(role);
     }
 
+    /** Verifies the independent, scope-bound Stage retirement qualification for an explicit Coordinator host. */
+    public static VerifiedRole verifiedDisplacedStageRetirement(Path key, Path manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.FILE_STAGE_DISPLACED_RETIREMENT;
+        return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
+    }
+
     /** One independent planner proof. Finalization and Dataset roles are not accepted by this entry. */
     public static VerifiedRole verifiedLancePlanner(Path key, Path manifest, Path coordinator, Path runningWorker)
             throws IOException, GeneralSecurityException {

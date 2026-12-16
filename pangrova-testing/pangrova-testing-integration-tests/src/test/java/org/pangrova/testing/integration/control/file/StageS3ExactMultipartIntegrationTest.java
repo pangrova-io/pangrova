@@ -12,6 +12,7 @@ import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
+import org.pangrova.coordinator.file.importing.StageDisplacedObjectRetirement;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
@@ -24,6 +25,9 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAncho
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.protocol.storage.ExactManagedPublicationCodec;
+import org.pangrova.protocol.v2.PreparedFileSource;
+import org.pangrova.protocol.v2.SourcePreparationResult;
 import org.pangrova.testing.testkit.file.S3VersionedMultipartFixture;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -59,6 +63,80 @@ class StageS3ExactMultipartIntegrationTest {
     private static final String KMS = "arn:aws:kms:us-east-1:123456789012:key/fixture-key";
 
     @TempDir Path directory;
+
+    @Test
+    void originalS3DisplacedStageVersionRetiresWithoutDeletingWinnerOrReplacement() throws Exception {
+        exerciseDisplacedStageVersion(MigratedPostgres.create(), directory);
+    }
+
+    static void exerciseDisplacedStageVersion(DataSource db, Path directory) throws Exception {
+        try (var fixture = new S3VersionedMultipartFixture(directory, "bucket", OWNER);
+                var ignored = fixture.trustInIsolatedJvm(); var provider = provider()) {
+            var incoming = location(fixture, "source-profile", "incoming");
+            var destination = location(fixture, "managed", "managed");
+            byte[] bytes = {19, 21, 36};
+            Path draft = Files.write(directory.resolve("retirement-draft.bin"), bytes);
+            var incomingAccessor = provider.accessor(incoming.profile());
+            var managed = provider.accessor(destination.profile());
+            var revision = incomingAccessor.putReservedRevision(incoming, "original.bin",
+                    new ByteArrayInputStream(bytes), bytes.length, null);
+            var original = new StageImportManifest.Source("original.bin", revision.versionId(),
+                    incomingAccessor.statReservedRevision(incoming, revision).etag(), bytes.length);
+            var content = new BlobObjectId(Sha256Digests.sha256Hex("tenant"), Sha256Digests.sha256Hex(bytes),
+                    bytes.length);
+            UUID winner = null;
+            StageOriginalLateReceiptIntegrationTest.Attempt latest = null;
+            for (int n = 0; n < 2; n++) {
+                var issued = StageOriginalLateReceiptIntegrationTest.openIssuedOriginal(db, destination,
+                        incoming.profile().name(), original, content, 120_000);
+                var attempt = issued.attempt();
+                latest = attempt;
+                var selected = StageExactPublication.publish(attempt.store().exactPublication(attempt.request(),
+                        USER, attempt.owner()), managed, destination, attempt.receipt(), draft,
+                        new Budget(Long.MAX_VALUE));
+                var source = PreparedFileSource.newBuilder().setSourceVersionId(original.immutableVersion())
+                        .setTenantScope(content.tenantScope()).setContentSha256(content.checksum())
+                        .setContentSize(content.size()).setMimeType(attempt.receipt().mimeType())
+                        .setExactManagedPublication(ExactManagedPublicationCodec.encode(
+                                selected.publicationId(), selected.revision()));
+                // Synthetic terminal bytes isolate S3 provider behavior; actual journal, store and join are used.
+                var result = SourcePreparationResult.newBuilder().setAttempt(issued.seal().getAttempt())
+                        .setRequestSha256(issued.seal().getCanonicalRequestChecksum()).setIoJoined(true)
+                        .setSource(source).build();
+                attempt.store().join(attempt.request(), result.toByteArray(), true, USER, attempt.owner());
+                if (winner == null) winner = selected.publicationId();
+                else assertThat(selected.publicationId()).isEqualTo(winner);
+            }
+            var owner = java.util.Objects.requireNonNull(latest);
+            var manifest = owner.manifest();
+            owner.jobs().cancel(manifest.importId(), manifest.tenantId(), USER);
+            assertThat(owner.store().abort(manifest.importId(), manifest.sha256(), USER, owner.owner()).aborted())
+                    .isTrue();
+            assertThat(owner.jobs().finish(manifest.importId(), StageImportTerminal.ABORTED, owner.owner()).terminal())
+                    .contains(StageImportTerminal.ABORTED);
+            var anchors = new JdbcExecutionAnchorStore(db);
+            assertThat(anchors.release(owner.owner())).isTrue();
+            var retirement = new StageDisplacedObjectRetirement(owner.store(),
+                    installed -> assertThat(installed.revisionScopeSha256())
+                            .isEqualTo(destination.revisionScopeSha256()));
+            try (var connection = db.getConnection()) {
+                StageDisplacedEvidenceAssertions.verifyProviderRetirement(connection, managed, destination, winner,
+                        candidate -> {
+                            var renewed = anchors.tryAcquire(manifest.executionId(), "maintenance", "fixture",
+                                    Duration.ofSeconds(30)).orElseThrow();
+                            assertThat(renewed.fencingToken()).isGreaterThan(owner.owner().fencingToken());
+                            try {
+                                return retirement.reclaim(manifest, candidate, USER, renewed, destination, managed)
+                                        .orElseThrow();
+                            } finally {
+                                assertThat(anchors.release(renewed)).isTrue();
+                            }
+                        });
+            }
+            assertThat(fixture.calls().stream().filter(value -> value.startsWith("delete-version:")).count()).isOne();
+            assertThat(fixture.observedSignedOwner()).isTrue();
+        }
+    }
 
     @Test
     void actualS3OriginalPartCustodySurvivesCanonicalPredecessorDrainAndCompletesOnlyUntouchedTail() throws Exception {

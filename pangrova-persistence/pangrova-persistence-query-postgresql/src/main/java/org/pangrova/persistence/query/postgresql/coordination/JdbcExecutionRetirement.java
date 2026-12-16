@@ -125,6 +125,14 @@ public final class JdbcExecutionRetirement {
                         (pending.drained_at IS NULL OR pending.owner_fencing_token>r.fencing_token)
                   )
             ),
+            retained_stage_file_pins AS (
+                -- Release only when removing the current owner after all physical read roots drained.
+                -- A terminal query, expired lease or lost result is not a Worker exit receipt.
+                UPDATE managed_source_retained_snapshot_pins pin SET released_at=retired.retired_at
+                FROM removed r JOIN retirement retired ON retired.execution_id=r.execution_id
+                WHERE pin.owner_namespace='stage-file-read:' || r.execution_id
+                  AND pin.owner_generation=0 AND pin.owner_attempt=pin.fingerprint AND pin.released_at IS NULL
+            ),
             staging_handoff AS (
                 UPDATE write_commit_journal w SET staging_drain_token = r.fencing_token,
                     staging_observed_due_at = clock_timestamp()

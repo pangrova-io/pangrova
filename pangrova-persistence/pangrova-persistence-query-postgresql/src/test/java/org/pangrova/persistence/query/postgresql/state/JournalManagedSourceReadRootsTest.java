@@ -312,6 +312,31 @@ class JournalManagedSourceReadRootsTest {
                 """)).isEqualTo(3);
     }
 
+    @Test
+    void liveRetirementReleasesOnlyItsOriginalStageFilePin() throws Exception {
+        exerciseLiveStageFileRetirement(MigratedPostgres.create());
+    }
+
+    static void exerciseLiveStageFileRetirement(DataSource source) throws Exception {
+        seedIssuance(source);
+        seedIndexHolds(source);
+        var now = Instant.now();
+        var store = new JdbcExecutionAnchorStore(source);
+        var stale = new ExecutionAnchor("query", "coordinator", "stale-process", 1, now, now.plusSeconds(600));
+        var owner = new ExecutionAnchor("query", "coordinator", "process", 1, now, now.plusSeconds(600));
+        assertThat(store.releaseLocallyDrainedQuery(stale)).isFalse();
+        assertThat(releasedSourcePins(source)).isZero();
+        assertThat(store.releaseLocallyDrainedQuery(owner)).isTrue();
+        assertThat(releasedSourcePins(source)).isOne();
+        assertThat(count(source, """
+                SELECT count(*) FROM managed_source_retained_snapshot_pins
+                WHERE owner_namespace='stage-file-read:query' AND owner_generation=0
+                  AND owner_attempt=fingerprint AND released_at IS NOT NULL
+                """)).isOne();
+        assertThat(store.releaseLocallyDrainedQuery(owner)).isFalse();
+        assertThat(releasedSourcePins(source)).isOne();
+    }
+
     private static void seedIndexHolds(DataSource source) throws SQLException {
         execute(source, """
                 INSERT INTO managed_source_retained_snapshot_pins

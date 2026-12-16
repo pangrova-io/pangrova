@@ -89,7 +89,7 @@ public final class TrustedReleaseEvidence {
                 case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
                         OSS_RETAINED_BLOB_READ, LANCE_GENERATED_SOURCE, LANCE_EXTERNAL_REGISTRATION,
                         LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION, FILE_FROZEN_STAGE_READ,
-                        FILE_RETAINED_STAGE_QUERY_READ,
+                        FILE_RETAINED_STAGE_QUERY_READ, FILE_STAGE_DISPLACED_RETIREMENT,
                         FILE_FROZEN_NATIVE_CHILD, LANCE_COMPACT_RECORDED_PLANNER, LANCE_COMPACT_FINAL_PRODUCER,
                         LANCE_COMPACT_FINAL_OBSERVER -> 1;
                 case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
@@ -133,6 +133,10 @@ public final class TrustedReleaseEvidence {
             if (role == TrustedReleaseRole.FILE_RETAINED_STAGE_QUERY_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("FILE:RETAINED_STAGE_QUERY_READ_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Retained FILE query requires an independent exact storage cohort");
+            }
+            if (role == TrustedReleaseRole.FILE_STAGE_DISPLACED_RETIREMENT && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("FILE:DISPLACED_RETIREMENT_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Displaced FILE retirement requires its independently tested scope");
             }
             if (role == TrustedReleaseRole.FILE_FROZEN_NATIVE_CHILD && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("FILE:FROZEN_NATIVE_CHILD_V1:[0-9a-f]{64}"))) {
@@ -241,6 +245,17 @@ public final class TrustedReleaseEvidence {
             }
             String scope = acceptance.cohorts().iterator().next()
                     .substring("FILE:RETAINED_STAGE_QUERY_READ_V1:".length());
+            requireDigest(scope);
+            return scope;
+        }
+
+        /** A signed destination scope only; the live source owner still supplies authority for any exact object. */
+        public String displacedStageRetirementBackendSha256() {
+            if (acceptance.role() != TrustedReleaseRole.FILE_STAGE_DISPLACED_RETIREMENT) {
+                throw new IllegalArgumentException("Expected independent displaced FILE retirement acceptance");
+            }
+            String scope = acceptance.cohorts().iterator().next()
+                    .substring("FILE:DISPLACED_RETIREMENT_V1:".length());
             requireDigest(scope);
             return scope;
         }

@@ -139,6 +139,22 @@ class PrivateExactStageRuntimeTest {
                 new TrustedReleaseEvidence.Observation(
                         release, coordinator, worker, nativeArtifact, inventory, report));
         var exact = new TrustedExactStageRelease(verified, file, keyReferences());
+        assertThat(exact.displacedRetirement()).isEmpty();
+        assertThatThrownBy(verified::displacedStageRetirementBackendSha256)
+                .isInstanceOf(IllegalArgumentException.class);
+        Path retirementReport = Files.writeString(directory.resolve("retirement-report"), "fixture retirement");
+        var retirementAcceptance = new TrustedReleaseEvidence.Acceptance(
+                TrustedReleaseRole.FILE_STAGE_DISPLACED_RETIREMENT, release, artifacts, "exact-file-retirement", digest(retirementReport),
+                java.util.Set.of("FILE:DISPLACED_RETIREMENT_V1:" + scope));
+        signature.initSign(keys.getPrivate());
+        signature.update(retirementAcceptance.canonicalPayload());
+        var retirement = TrustedReleaseEvidence.verify(keys.getPublic(), retirementAcceptance, signature.sign(),
+                new TrustedReleaseEvidence.Observation(release, coordinator, worker, nativeArtifact, inventory,
+                        retirementReport));
+        assertThat(new TrustedExactStageRelease(verified, file, keyReferences(), Optional.empty(), Optional.empty(),
+                Optional.of(retirement)).displacedRetirement()).contains(retirement);
+        assertThatThrownBy(() -> new TrustedExactStageRelease(verified, file, keyReferences(), Optional.empty(),
+                Optional.empty(), Optional.of(verified))).isInstanceOf(IllegalArgumentException.class);
         var role = exact.qualification();
         assertThat(role.matchesInventory(actual)).isTrue();
         assertThat(StageImportRuntime.exactDestination(exact.file(), Optional.of(role)).revisionScopeSha256())
