@@ -42,7 +42,10 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
     }
 
     public LanceScalarIndexIdentityMode mode() {
-        return VerifiedDatasetDeployment.scalarPublicationCohort(producer.proof()).mode();
+        return switch (VerifiedDatasetDeployment.scalarPublicationCohort(producer.proof()).mode()) {
+            case RESERVED -> LanceScalarIndexIdentityMode.RESERVED;
+            case SDK_ASSIGNED -> LanceScalarIndexIdentityMode.SDK_ASSIGNED;
+        };
     }
 
     /** A signed role cannot be reused with an inventory from another registered process. */

@@ -59,8 +59,12 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
                 default -> throw new IllegalArgumentException("Expected an independent scalar Worker role");
             };
             var cohort = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarPublicationCohort(proof);
+            var mode = switch (cohort.mode()) {
+                case RESERVED -> org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode.RESERVED;
+                case SDK_ASSIGNED -> org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode.SDK_ASSIGNED;
+            };
             return new LanceScalarIndexWorkerQualification(role, acceptance.acceptanceSha256(),
-                    proof.observedArtifacts().inventorySha256(), cohort.segments(), cohort.mode());
+                    proof.observedArtifacts().inventorySha256(), cohort.segments(), mode);
         });
     }
 

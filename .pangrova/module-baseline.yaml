@@ -4414,7 +4414,6 @@ artifacts:
       main:
         - pangrova-common
         - pangrova-config
-        - pangrova-protocol
       test:
         - pangrova-common
     exportedPackages:

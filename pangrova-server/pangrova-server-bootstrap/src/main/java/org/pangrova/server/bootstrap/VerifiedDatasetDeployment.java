@@ -1,6 +1,6 @@
 package org.pangrova.server.bootstrap;
 
-import org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode;
+import org.pangrova.server.bootstrap.enums.ScalarPublicationIdentityKind;
 import org.pangrova.server.bootstrap.enums.ScalarReadKind;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
@@ -139,20 +139,20 @@ public final class VerifiedDatasetDeployment {
         String sdkThree = "LANCE15:S3:STABLE_ID:BTREE_SDK_EXACT_THREE:";
         if (cohort.startsWith(single) && cohort.length() > single.length()) {
             return new ScalarPublicationCohort(cohort.substring(single.length()), 1,
-                    LanceScalarIndexIdentityMode.RESERVED);
+                    ScalarPublicationIdentityKind.RESERVED);
         }
         if (cohort.startsWith(dual) && cohort.length() > dual.length()) {
             return new ScalarPublicationCohort(cohort.substring(dual.length()), 2,
-                    LanceScalarIndexIdentityMode.RESERVED);
+                    ScalarPublicationIdentityKind.RESERVED);
         }
         if (cohort.startsWith(sdkThree) && cohort.length() > sdkThree.length()) {
             return new ScalarPublicationCohort(cohort.substring(sdkThree.length()), 3,
-                    LanceScalarIndexIdentityMode.SDK_ASSIGNED);
+                    ScalarPublicationIdentityKind.SDK_ASSIGNED);
         }
         throw new IllegalArgumentException("Expected an independent exact S3 B-tree Worker cohort");
     }
 
-    public record ScalarPublicationCohort(String workerId, int segments, LanceScalarIndexIdentityMode mode) {}
+    public record ScalarPublicationCohort(String workerId, int segments, ScalarPublicationIdentityKind mode) {}
 
     /** Read grants are independent of both publication roles and name exactly one registered process. */
     public static String scalarReadWorkerId(VerifiedRole proof) {
