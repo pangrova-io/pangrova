@@ -414,19 +414,19 @@ still pins its own immutable metadata and source identity through the query life
 
 ![Protocol Layer Architecture](../../website/static/img/diagrams/generated/connectors-06-2512adf421.svg)
 
-### 3.3 Responsibility Boundary Between PangrovaReadExtension and DataSplit
+### 3.3 Responsibility Boundary Between the Read Extension and DataSplit
 
 Pangrova's read protocol is split into two layers:
 
 | Layer | Proto Message | Definition Location | Responsibility | Consumer |
 |---|---|---|---|---|
-| Substrait extension layer | `PangrovaReadExtension` | This section (connectors.md) | Table-level read description within the Substrait Plan, used by the Planner for optimization | Calcite Planner → Substrait Converter |
+| Substrait extension layer | read-extension descriptor (conceptual) | This section (connectors.md) | Table-level read description within the Substrait Plan, used by the Planner for optimization | Calcite Planner → Substrait Converter |
 | JNI transport layer | `DataSplit` | canonical v2 `task.proto` (single authority) | Snapshot-pinned generic execution input for one source range, executed directly by Native | Java SplitManager → canonical TaskRequest → Native task parser |
 
 Conversion flow:
 ![PangrovaReadExtension (table-level, Planner phase)](../../website/static/img/diagrams/generated/connectors-07-599361ec6d.svg)
 
-The following PangrovaReadExtension sketch illustrates an intermediate Planner representation and is not
+The following read-extension sketch illustrates an intermediate Planner representation and is not
 passed directly to Native. Native receives only canonical `DataSplit` values;
 Iceberg/Paimon split fields use the canonical typed DataSplit.file_detail (FileSplitDetail); connector_detail is reserved. The following planner message is conceptual, not the canonical wire schema.
 
@@ -633,9 +633,9 @@ Rules:
 - New Keys must be registered in this table; Connector implementations must not define unregistered Keys on their own
 - When the Native layer encounters an unrecognized Key, it ignores it (without erroring), ensuring forward compatibility
 
-#### 5.2.3 PangrovaReadExtension.properties Key Specification
+#### 5.2.3 Read-Extension Properties Key Specification
 
-`PangrovaReadExtension.properties` (defined in §3.3 of this document) is used to pass format-specific properties during the Planner phase.
+The read-extension properties map (defined in §3.3 of this document) passes format-specific properties during the Planner phase.
 
 | Key | Value | Consumer | Description |
 |-----|-----|--------|------|

@@ -78,14 +78,12 @@ and uses one instance monitor, with no durability or cross-process guarantee.
 outward metastore error code; a commit exception does not prove rejection.
 
 
-`SecurityPolicyEventPublisher` is a notification contract. `LocalSecurityPolicyEventBus`
-is now a Testing Kit fixture after the caller audit found only test consumers. It
-is synchronous and process-local: listener exceptions are logged and isolated, with
-no durability, replay or atomic-outbox guarantee. Empty row-policy and column-mask
-stores are also test-only fixtures, never a production authorization fallback. The former
-SecurityStatementHandler/event bus mutation path has been removed. Production SQL privilege
-and tenant mutations are registered by `SecurityAdministrationBootstrap` and recheck current
-PostgreSQL authority; test-only event delivery is not an alternative authorization path.
+`SecurityPolicyEventPublisher` is a notification contract with no wired publisher
+implementation today. Empty row-policy and column-mask stores are test-only fixtures,
+never a production authorization fallback. The former SecurityStatementHandler/event bus
+mutation path has been removed. Production SQL privilege and tenant mutations are
+registered by `SecurityAdministrationBootstrap` and recheck current PostgreSQL authority;
+event delivery is not an alternative authorization path.
 
 The lightweight `pangrova-security-secrets` runtime owns template expansion and
 provider discovery for Coordinator, Worker, and AI. Its registry rejects duplicate
@@ -964,7 +962,7 @@ The query result cache includes security dimensions in its fingerprint to preven
   - RLS policy change → invalidates all cache entries for the affected table
   - Column mask change → invalidates all cache entries for the affected table
   - Role assignment change → invalidates all cache entries for the affected user
-- `SecurityPolicyChangeEvent` and `SecurityPolicyEventPublisher` define the event contract. A production cache-invalidation subscriber is target design; the current test-kit implementation is `LocalSecurityPolicyEventBus`.
+- `SecurityPolicyChangeEvent` and `SecurityPolicyEventPublisher` define the event contract. A production publisher, subscriber, and cache-invalidation path are target design; none is wired today.
 
 This design ensures that the result cache respects all security boundaries defined in this document (authentication, RBAC, RLS, column masking) without requiring callers to manually manage cache coherence.
 

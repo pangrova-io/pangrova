@@ -290,7 +290,7 @@ SecurityPolicyEventPublisher.publish(SecurityPolicyChangeEvent)
 ```
 
 **Design points**:
-- Events are defined in `pangrova-security-api`; the only current implementation is the test-kit `LocalSecurityPolicyEventBus`. A production subscriber and cache-tag/user-index invalidation remain to be implemented.
+- Events are defined in `pangrova-security-api`; no publisher implementation is wired today. A production publisher, subscriber, and cache-tag/user-index invalidation remain to be implemented.
 - Per-table invalidation uses a cache tag mechanism: each cache entry is associated with the list of tables it involves, and is invalidated in bulk by tag on change.
 - Per-user invalidation uses a user index: cache entries are given a secondary index by `tenant_id + user_principal`.
 - L1/L2 invalidation and Redis Pub/Sub broadcast are target design; no `result-cache.l1.degraded-ttl` config key exists today.
