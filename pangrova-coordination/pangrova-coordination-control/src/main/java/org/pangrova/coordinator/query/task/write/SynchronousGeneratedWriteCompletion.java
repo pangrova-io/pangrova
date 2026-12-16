@@ -3,7 +3,7 @@ package org.pangrova.coordinator.query.task.write;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.coordinator.query.execution.SynchronousInsertObservation;
+import org.pangrova.coordinator.query.task.observation.SynchronousInsertObservation;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.TaskRequest;

@@ -8,7 +8,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
 import org.pangrova.execution.task.DispatchResult;
-import org.pangrova.coordinator.materialization.MaterializationSourceReadAdmission;
+import org.pangrova.coordinator.materialization.contract.PinnedEmptySourceRead;
 import org.pangrova.query.api.session.QuerySession;
 import java.util.function.BiFunction;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
@@ -79,7 +79,7 @@ public final class CtasTask implements MetadataTask<CreateTableAsSelectStatement
         // 1. Compile the inner SELECT to derive output schema
         String innerSql = new AstPrinter().print(statement.query());
         PlannedQuery plannedQuery = compileSource.apply(innerSql, context.session());
-        MaterializationSourceReadAdmission.verifyEmptySources(context.session(), plannedQuery);
+        PinnedEmptySourceRead.verifyEmptySources(context.session(), plannedQuery);
 
         // 2. Build column definitions from derived schema
         List<CreateTableStatement.ColumnDefinition> columns = deriveColumnDefinitions(plannedQuery);

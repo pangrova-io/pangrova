@@ -1,25 +1,24 @@
 package org.pangrova.coordinator.maintenance;
 
-import org.pangrova.coordinator.indexing.lifecycle.gc.IndexGarbageCollector;
-import org.pangrova.coordinator.indexing.lifecycle.gc.GcResult;
+import org.pangrova.coordinator.maintenance.contract.ExactGcContext;
 
 import java.time.Duration;
 import java.util.Objects;
+import java.util.function.Function;
 import org.pangrova.coordinator.maintenance.enums.GcDomain;
 
 /**
- * Adapts the existing {@link IndexGarbageCollector} to the unified
+ * Adapts the existing index collector to the unified
  * {@link PhysicalGcExecutor} SPI.
  *
- * <p>Delegates to the index GC's internal runGc() method and extracts the
- * distinct orphan mapping and fully purged index counts. The index GC already implements
+ * <p>Delegates to the index GC’s bounded scheduled action. The index GC already implements
  * exact physical GC with referential integrity checks via generation fencing
  * and lifecycle locks, and it keeps applying its own grace period; the declared
  * minimum retention exists so the coordinator can refuse to grant a looser floor.</p>
  */
 public final class IndexGcExecutor implements PhysicalGcExecutor {
 
-    private final IndexGarbageCollector delegate;
+    private final Function<ExactGcContext, Result> delegate;
     private final Duration minimumRetention;
 
     /**
@@ -29,7 +28,7 @@ public final class IndexGcExecutor implements PhysicalGcExecutor {
      * @param minimumRetention  the collector's configured grace period, so the coordinator
      *                          cannot grant a floor that would delete a still-grace-period index
      */
-    public IndexGcExecutor(IndexGarbageCollector delegate, Duration minimumRetention) {
+    public IndexGcExecutor(Function<ExactGcContext, Result> delegate, Duration minimumRetention) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         if (minimumRetention == null || minimumRetention.isNegative()) {
             throw new IllegalArgumentException("minimumRetention must be nonnegative");
@@ -50,7 +49,6 @@ public final class IndexGcExecutor implements PhysicalGcExecutor {
     @Override
     public Result collectExact(ExactGcContext context) {
         Objects.requireNonNull(context, "context");
-        GcResult result = delegate.runCoordinatedGc(context);
-        return new Result(result.orphanedCount(), result.purgedCount(), result.dropped().failedCount());
+        return delegate.apply(context);
     }
 }

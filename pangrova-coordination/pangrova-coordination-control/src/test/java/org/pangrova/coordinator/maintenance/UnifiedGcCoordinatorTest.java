@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.maintenance;
 
+import org.pangrova.coordinator.maintenance.contract.ExactGcContext;
 import org.junit.jupiter.api.Test;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.coordinator.maintenance.PhysicalGcExecutor.Result;

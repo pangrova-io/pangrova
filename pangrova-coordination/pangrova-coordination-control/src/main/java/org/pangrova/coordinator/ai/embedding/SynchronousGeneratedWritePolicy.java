@@ -4,12 +4,6 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.security.api.authorization.SynchronousGeneratedWrite;
-import org.pangrova.protocol.capability.CapabilityIdentities;
-import org.pangrova.protocol.v2.CapabilityInventory;
-import org.pangrova.protocol.v2.OperatorBinding;
-import org.pangrova.scheduler.placement.WorkerCapabilityMatcher;
-
-import java.util.List;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -51,23 +45,6 @@ public final class SynchronousGeneratedWritePolicy {
             throw new IllegalArgumentException("Synchronous qualification belongs to another Coordinator artifact");
         }
         return new SynchronousGeneratedWritePolicy(Optional.of(observed));
-    }
-
-    /** Both original model resolution and the exact selected Worker must carry the same deployment contract. */
-    public static boolean supportsInventory(CapabilityInventory inventory, String expected,
-            List<OperatorBinding> bindings) {
-        if (!Sha256Digests.matchesSha256(inventory.toByteArray(), expected)
-                || !WorkerCapabilityMatcher.supports(inventory, bindings)) {
-            return false;
-        }
-        return bindings.stream().filter(OperatorBinding::hasModel).allMatch(binding ->
-                inventory.getModelsList().stream().filter(value -> value.getModel().equals(
-                        binding.getModel().getModel())).anyMatch(value ->
-                        value.getCapabilityContractsList().stream().anyMatch(contract ->
-                                CapabilityIdentities.matches(contract.getCapability(), binding.getCapability())
-                                        && contract.getOutputType().equals(binding.getModel().getOutputType())
-                                        && contract.getBindingContractSha256().equals(
-                                                binding.getModel().getBindingContractSha256()))));
     }
 
     Optional<SynchronousGeneratedWrite.Qualification> qualification(ConnectorFormat format) {

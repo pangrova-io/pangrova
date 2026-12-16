@@ -1,11 +1,11 @@
-package org.pangrova.coordinator.maintenance;
+package org.pangrova.coordinator.maintenance.contract;
 
 import java.time.Instant;
 import java.util.Objects;
 import java.util.OptionalLong;
 
 /**
- * Scheduling-cycle metadata passed to each {@link PhysicalGcExecutor}.
+ * Scheduling-cycle metadata passed to each physical GC executor.
  *
  * <p>The fields identify the coordinated pass. Actual eligibility remains
  * owned by each resource domain, which may apply a stricter cutoff than the

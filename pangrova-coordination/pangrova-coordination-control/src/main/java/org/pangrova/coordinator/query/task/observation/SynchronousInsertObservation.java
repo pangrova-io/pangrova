@@ -1,6 +1,7 @@
-package org.pangrova.coordinator.query.execution;
+package org.pangrova.coordinator.query.task.observation;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.planner.analysis.GeneratedSynchronousInsertProof;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.DefinitionSnapshot;
@@ -8,12 +9,16 @@ import org.pangrova.security.api.authorization.SynchronousGeneratedWrite;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.protocol.capability.CapabilityIdentities;
 import org.pangrova.protocol.type.VectorLogicalType;
+import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.CoveragePolicy;
 import org.pangrova.protocol.v2.FallbackPolicy;
 import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.protocol.v2.RetryClass;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 
+import org.pangrova.scheduler.placement.WorkerCapabilityMatcher;
+
+import java.util.List;
 import java.util.Objects;
 
 /** Joins the protected write input with the existing write owner's exact model observation. */
@@ -67,5 +72,22 @@ public record SynchronousInsertObservation(GeneratedSynchronousInsertProof proof
             throw new IllegalArgumentException("Original write receipt declaration differs from its exact scope");
         }
         return new SynchronousInsertObservation(proof, definition);
+    }
+
+    /** Both original model resolution and the exact selected Worker must carry the same deployment contract. */
+    public static boolean supportsInventory(CapabilityInventory inventory, String expected,
+            List<OperatorBinding> bindings) {
+        if (!Sha256Digests.matchesSha256(inventory.toByteArray(), expected)
+                || !WorkerCapabilityMatcher.supports(inventory, bindings)) {
+            return false;
+        }
+        return bindings.stream().filter(OperatorBinding::hasModel).allMatch(binding ->
+                inventory.getModelsList().stream().filter(value -> value.getModel().equals(
+                        binding.getModel().getModel())).anyMatch(value ->
+                        value.getCapabilityContractsList().stream().anyMatch(contract ->
+                                CapabilityIdentities.matches(contract.getCapability(), binding.getCapability())
+                                        && contract.getOutputType().equals(binding.getModel().getOutputType())
+                                        && contract.getBindingContractSha256().equals(
+                                                binding.getModel().getBindingContractSha256()))));
     }
 }

@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.indexing.ddl;
+package org.pangrova.coordinator.indexing.read;
 
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;

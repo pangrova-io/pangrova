@@ -40,7 +40,7 @@ import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder;
 import org.pangrova.planner.substrait.SubstraitConverter;
 import org.pangrova.planner.substrait.SubstraitPlanSerializer;
-import org.pangrova.coordinator.materialization.MaterializationSourceReadAdmission;
+import org.pangrova.coordinator.materialization.contract.PinnedEmptySourceRead;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -111,11 +111,11 @@ class EmptyMaterializationSourceSdkIntegrationTest {
                     var selection = new QuerySession.SourceSelection(Map.of(), Map.of(),
                             Map.of("lake.db.events", binding.sourceIdentity()));
                     var internal = actor.withInternalMaterializationExecution();
-                    MaterializationSourceReadAdmission.verifyEmptySources(internal.withSourceSelection(selection), planned);
+                    PinnedEmptySourceRead.verifyEmptySources(internal.withSourceSelection(selection), planned);
                     for (var changed : java.util.List.of(Map.of("lake.db.events", "different"),
                             Map.of("lake.db.other", binding.sourceIdentity()))) {
                         var invalid = internal.withSourceSelection(new QuerySession.SourceSelection(Map.of(), Map.of(), changed));
-                        assertThatThrownBy(() -> MaterializationSourceReadAdmission.verifyEmptySources(invalid, planned))
+                        assertThatThrownBy(() -> PinnedEmptySourceRead.verifyEmptySources(invalid, planned))
                                 .isInstanceOf(MaterializationException.class);
                     }
                     append(table);
@@ -150,7 +150,7 @@ class EmptyMaterializationSourceSdkIntegrationTest {
             var rebound = compiler.compileDefinitionQuery(SQL);
             var internal = actor.withInternalMaterializationExecution().withSourceSelection(
                     new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of("lake.db.events", originalIdentity)));
-            assertThatThrownBy(() -> MaterializationSourceReadAdmission.verifyEmptySources(internal, rebound))
+            assertThatThrownBy(() -> PinnedEmptySourceRead.verifyEmptySources(internal, rebound))
                     .isInstanceOf(MaterializationException.class).hasMessageContaining("selection changed");
             var planner = new CoordinatorMaterializationPlanner(compiler, actor, registry,
                     new DynamicTablePublicationFixtures.InMemoryCatalog(), TENANT, authority);

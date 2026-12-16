@@ -4,7 +4,7 @@ import org.pangrova.execution.authority.MaterializationScanScope;
 import java.util.Optional;
 import org.pangrova.planner.enums.StagePlanMode;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
-import org.pangrova.coordinator.indexing.ddl.OfficialRankedReadPlan;
+import org.pangrova.coordinator.indexing.read.OfficialRankedReadPlan;
 import org.pangrova.connector.api.enums.FileGranularity;
 
 import java.util.List;

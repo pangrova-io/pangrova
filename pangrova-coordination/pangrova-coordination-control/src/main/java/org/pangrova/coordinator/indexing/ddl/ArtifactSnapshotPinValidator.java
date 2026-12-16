@@ -6,7 +6,6 @@ import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.coordinator.task.ConnectorMetadataCompilation;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
@@ -15,7 +14,7 @@ import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.coordinator.ai.embedding.GeneratedValueRetainedSource;
+import org.pangrova.coordinator.generation.source.GeneratedValueSourceEvidence;
 import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
@@ -88,7 +87,7 @@ public final class ArtifactSnapshotPinValidator {
             var deployment = RetainedCatalogDeployment.open(catalogs, table.catalog(), job.tenantId())
                     .requireExpected(reservation.source().catalogDeploymentSha256());
             var metadata = deployment.queryCatalog(scoped).metadata();
-            GeneratedValueRetainedSource.validate(table, scoped, metadata, reservation, deployment);
+            GeneratedValueSourceEvidence.validate(table, scoped, metadata, reservation, deployment);
             return Boolean.TRUE;
         });
         var confirmed = store.loadAuthorizedGeneratedValueSnapshotPin(job.tenantId(), job.jobId())
@@ -152,7 +151,7 @@ public final class ArtifactSnapshotPinValidator {
         sourceCompilation.execute(resolved.session(), session -> {
             var scoped = new DeferredIndexAuthorityResolver.Resolved(resolved.tenantId(), resolved.table(), session);
             var deployment = RetainedCatalogDeployment.open(catalogs, scoped.table().catalog(), job.tenantId());
-            if (!SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT.equals(authorized.sourceSnapshot())) {
+            if (!GenerationDependencySet.EMPTY_SOURCE_SNAPSHOT.equals(authorized.sourceSnapshot())) {
                 validatePhysicalPin(authorized, scoped);
             }
             deployment.verifyCurrent();

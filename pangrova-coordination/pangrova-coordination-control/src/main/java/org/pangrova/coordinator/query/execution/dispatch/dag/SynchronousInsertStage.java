@@ -2,7 +2,7 @@ package org.pangrova.coordinator.query.execution.dispatch.dag;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.query.stage.StageDAG;
-import org.pangrova.coordinator.query.execution.SynchronousInsertObservation;
+import org.pangrova.coordinator.query.task.observation.SynchronousInsertObservation;
 import org.pangrova.execution.stage.QueryExecutionScope;
 import org.pangrova.planner.analysis.CompiledStagePlan;
 import org.pangrova.planner.analysis.GeneratedSynchronousInsertProof;
@@ -69,7 +69,7 @@ final class SynchronousInsertStage {
     }
 
     boolean supportsWorker(org.pangrova.coordinator.worker.WorkerInfo worker) {
-        return org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy.supportsInventory(
+        return SynchronousInsertObservation.supportsInventory(
                 worker.capabilityInventory(), inventorySha256, bindings);
     }
 

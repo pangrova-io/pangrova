@@ -22,7 +22,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import org.pangrova.query.lifecycle.QueryStateMachine;
-import org.pangrova.coordinator.materialization.MaterializationSourceReadAdmission;
+import org.pangrova.coordinator.materialization.contract.PinnedEmptySourceRead;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.coordinator.query.execution.phase.CompilationPhase;
@@ -314,7 +314,7 @@ final class QueryPipelineExecutor {
         return new ProtectedRelationCompile(relation, plan, compiler);
     }
 
-    record RankedReadCompile(org.pangrova.coordinator.indexing.ddl.OfficialRankedReadPlan.LiveStage stage,
+    record RankedReadCompile(org.pangrova.coordinator.indexing.read.OfficialRankedReadPlan.LiveStage stage,
             SqlCompiler compiler) {}
 
     private RankedReadCompile prepareSearch(OfficialRankedSql request, QuerySession session) {
@@ -398,7 +398,7 @@ final class QueryPipelineExecutor {
         if (topology.stages().size() != 1 || !topology.transfers().isEmpty() || !topology.runtimeFilters().isEmpty()) {
             throw new IllegalArgumentException("Official ranked read requires one unfiltered output stage");
         }
-        var stage = org.pangrova.coordinator.indexing.ddl.OfficialRankedReadPlan.stage(
+        var stage = org.pangrova.coordinator.indexing.read.OfficialRankedReadPlan.stage(
                 session, original.relation(), accepted, intent, topology.stages().get(0).fragment());
         return new RankedReadCompile(stage, original.compiler());
     }
@@ -686,7 +686,7 @@ final class QueryPipelineExecutor {
             Statement stmt, QuerySession session) {
         var observed = security.applyPoliciesObserved(compiler.compileStatementToPlannedQuery(stmt), session);
         PlannedQuery plan = observed.plan();
-        MaterializationSourceReadAdmission.verifyEmptySources(session, plan);
+        PinnedEmptySourceRead.verifyEmptySources(session, plan);
         if (stmt instanceof MergeStatement merge) {
             plan = plan.withOriginalMergeActions(merge);
             observed = new SecurityPolicyApplier.ObservedPlan(plan, observed.policies());

@@ -78,7 +78,7 @@ public final class DdlExecutor {
     public DdlExecutor(CatalogRegistry catalogRegistry,
             org.pangrova.indexing.evolution.IndexSchemaEvolutionHandler schemaEvolutionHandler,
             Runnable schemaInvalidator,
-            org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator generatedValues) {
+            org.pangrova.coordinator.generation.port.GeneratedValueOperations generatedValues) {
         this.synchronousDefinitions = generatedValues == null ? null : generatedValues::requireSynchronousDefinition;
         this.catalogRegistry = catalogRegistry;
         this.tableControlOperations = new TableControlDdlOperations(catalogRegistry);

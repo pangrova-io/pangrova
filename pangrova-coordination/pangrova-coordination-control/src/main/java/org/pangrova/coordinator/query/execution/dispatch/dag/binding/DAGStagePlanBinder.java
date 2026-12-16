@@ -1,7 +1,7 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.binding;
 
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
-import org.pangrova.coordinator.indexing.ddl.OfficialRankedReadPlan;
+import org.pangrova.coordinator.indexing.read.OfficialRankedReadPlan;
 
 import org.pangrova.planner.api.result.ResultColumnModel;
 

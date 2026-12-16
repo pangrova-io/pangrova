@@ -54,7 +54,7 @@ import org.pangrova.coordinator.query.task.QueryStageObservations;
 import org.pangrova.coordinator.task.TaskCancelRetrier;
 import org.pangrova.query.profiling.enums.DispatchPhase;
 import org.pangrova.planner.analysis.SqlCompiler;
-import org.pangrova.coordinator.query.execution.SynchronousInsertObservation;
+import org.pangrova.coordinator.query.task.observation.SynchronousInsertObservation;
 import org.pangrova.protocol.execution.BoundExecutionPlan;
 import org.pangrova.query.api.error.QueryFailure;
 import org.slf4j.Logger;
@@ -639,7 +639,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                 probeFilter == null && buildFilter == null, compiled.retrievalTopKHints().isEmpty());
         var official = nativeReadPlanner.planOfficial(state.session(), boundPlan, splits, state.workerSelector(),
                 wholeRoot);
-        if (plan.stagePlan() instanceof org.pangrova.coordinator.indexing.ddl.OfficialRankedReadPlan.LiveStage
+        if (plan.stagePlan() instanceof org.pangrova.coordinator.indexing.read.OfficialRankedReadPlan.LiveStage
                 && official.isEmpty()) {
             throw new IllegalStateException("Private ranked stage requires its original qualified Worker dispatch");
         }

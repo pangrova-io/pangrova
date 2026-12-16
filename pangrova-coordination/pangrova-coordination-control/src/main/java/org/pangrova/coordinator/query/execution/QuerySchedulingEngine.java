@@ -15,6 +15,7 @@ package org.pangrova.coordinator.query.execution;
 
 import org.pangrova.connector.api.enums.DeleteMutationMode;
 import org.pangrova.connector.api.enums.MergeMutationMode;
+import org.pangrova.coordinator.query.task.observation.SynchronousInsertObservation;
 import org.pangrova.coordinator.query.execution.dispatch.OriginalInputInsertAdmission;
 import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAdmission;
 import org.pangrova.execution.authority.MaterializationScanScope;

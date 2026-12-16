@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.ai.embedding;
 
+import org.pangrova.coordinator.generation.source.GeneratedValueSourceEvidence;
+import org.pangrova.coordinator.generation.port.GeneratedValueOperations;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.workflow.api.security.TableControlWriteAuthority;
 
@@ -46,7 +48,7 @@ import java.util.Set;
  * the connector's exact commit snapshot is then compiled into the shared
  * durable artifact state machine. No source row enters this component.</p>
  */
-public final class GeneratedValueMaterializationCoordinator implements CommitListener {
+public final class GeneratedValueMaterializationCoordinator implements CommitListener, GeneratedValueOperations {
 
     private final CatalogRegistry catalogRegistry;
     private final DurableGeneratedValueBuildService buildService;
@@ -107,12 +109,14 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
     }
 
     /** Reports the original user's own currently authorized generated job progress. */
+    @Override
     public List<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildStatus> ownedBuildStatus(
             org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target) {
         return buildService.ownedBuildStatus(target);
     }
 
     /** Resumes only the caller's current cancelled target while its original read is still retained. */
+    @Override
     public int resumeOwnedBuild(
             org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target,
             String column, Instant now) {
@@ -120,6 +124,7 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
     }
 
     /** Cancels only the original subject's already-existing unfinished generated jobs. */
+    @Override
     public int cancelOwnedBuilds(
             org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target,
             String column, Instant now) {
@@ -158,12 +163,14 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
     }
 
     /** CREATE is compiled normally, with the same original owner qualifying the whole SYNC-only definition. */
+    @Override
     public void requireSynchronousDefinition(QualifiedTableName table, GeneratedColumnSet definitions,
             UserIdentity user, ConnectorSession session, ConnectorMetadata metadata) {
         requireSynchronousQualification(table, definitions, user, session, metadata, Optional.empty(), "CREATE");
     }
 
     /** Before the protected write compiler, observe eligibility only; this never allocates or authorizes output. */
+    @Override
     public void requireWritePreflight(QualifiedTableName table, GeneratedColumnSet definitions,
             UserIdentity user, ConnectorSession session, String operation, boolean ordinaryInsert) {
         if (!containsSynchronous(definitions)) {
@@ -294,7 +301,7 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
         var deployment = org.pangrova.coordinator.metadata.RetainedCatalogDeployment.open(
                 catalogRegistry, table.catalog(), entry.tenantId());
         var metadata = deployment.queryCatalog(scoped).metadata();
-        var selected = GeneratedValueRetainedSource.select(table, sourceSnapshot, scoped, metadata);
+        var selected = GeneratedValueSourceEvidence.select(table, sourceSnapshot, scoped, metadata);
         var originalMetadata = selected.read().declaration().requireExactDeclaration();
         var definitions = GeneratedColumnMetadataCodec.decode(originalMetadata.properties());
         var originalDeclaration = WriteDeclarationSnapshot.capture(table, originalMetadata,

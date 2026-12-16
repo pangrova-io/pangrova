@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.maintenance;
 
+import org.pangrova.coordinator.maintenance.contract.ExactGcContext;
 import org.pangrova.materialization.usecase.GcPolicy;
 import org.pangrova.materialization.usecase.GcReport;
 import org.pangrova.materialization.usecase.GenerationGarbageCollector;

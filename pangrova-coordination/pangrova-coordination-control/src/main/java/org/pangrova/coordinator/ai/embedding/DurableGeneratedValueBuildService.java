@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.ai.embedding;
 
+import org.pangrova.coordinator.generation.source.GeneratedValueSourceEvidence;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.planner.constants.GeneratedColumnSourceEncoding;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -8,6 +9,7 @@ import org.pangrova.generation.submission.GenerationStageGraphFactory;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.coordinator.query.task.observation.SynchronousInsertObservation;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.generation.execution.template.GenerationStageTemplateCodec;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.AiInvocationOperatorBinder;
@@ -170,7 +172,7 @@ public final class DurableGeneratedValueBuildService {
             ConnectorSession scoped, UserIdentity user, DeferredAuthorizationScope authorizationScope) {
         var deployment = RetainedCatalogDeployment.open(catalogs, table.catalog(), write.tenantId());
         var metadata = deployment.queryCatalog(scoped).metadata();
-        var selected = GeneratedValueRetainedSource.select(table, sourceSnapshot, scoped, metadata);
+        var selected = GeneratedValueSourceEvidence.select(table, sourceSnapshot, scoped, metadata);
         var declaration = org.pangrova.connector.api.commit.WriteDeclarationSnapshot.capture(table,
                 selected.read().declaration().requireExactDeclaration(), definitions.toByteArray(), true);
         if (!declaration.equals(write.authorizationReceipt().declaration())) {
@@ -189,13 +191,13 @@ public final class DurableGeneratedValueBuildService {
                     GeneratedValueRetainedSource.acquire(table, scoped, metadata, item.snapshot(), deployment);
                     submissions.markSnapshotPinPinned(write, item.snapshot(), Instant.now());
                 } else {
-                    GeneratedValueRetainedSource.validate(table, scoped, metadata, item.snapshot(), deployment);
+                    GeneratedValueSourceEvidence.validate(table, scoped, metadata, item.snapshot(), deployment);
                 }
             }
             prepared.add(item);
         }
-        var confirmed = GeneratedValueRetainedSource.select(table, sourceSnapshot, scoped, metadata);
-        if (!GeneratedValueRetainedSource.matches(source, deployment, confirmed)) {
+        var confirmed = GeneratedValueSourceEvidence.select(table, sourceSnapshot, scoped, metadata);
+        if (!GeneratedValueSourceEvidence.matches(source, deployment, confirmed)) {
             throw new IllegalStateException("Generated source changed during original held compilation");
         }
         metadata.validateReadBinding(scoped, selected.read());
@@ -244,7 +246,7 @@ public final class DurableGeneratedValueBuildService {
             requireModelDimension(definition, model);
             bindings.add(model);
         }
-        workerSelector.selectMatching(tenantId(user), candidate -> SynchronousGeneratedWritePolicy.supportsInventory(
+        workerSelector.selectMatching(tenantId(user), candidate -> SynchronousInsertObservation.supportsInventory(
                 candidate.capabilityInventory(), inventorySha256, bindings));
     }
 

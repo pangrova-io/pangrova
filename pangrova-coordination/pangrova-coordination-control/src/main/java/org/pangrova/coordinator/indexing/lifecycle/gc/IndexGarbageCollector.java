@@ -3,7 +3,7 @@ package org.pangrova.coordinator.indexing.lifecycle.gc;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.coordinator.indexing.lifecycle.IndexLifecycleMetrics;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
-import org.pangrova.coordinator.maintenance.ExactGcContext;
+import org.pangrova.coordinator.maintenance.contract.ExactGcContext;
 import org.pangrova.coordinator.maintenance.IndexGcExecutor;
 import org.pangrova.coordinator.maintenance.UnifiedGcCoordinator;
 import org.pangrova.coordinator.maintenance.UnifiedGcCoordinator.ScheduledFence;
@@ -73,7 +73,11 @@ public final class IndexGarbageCollector implements AutoCloseable {
         this.deps = deps;
         this.lifecycleMetrics = lifecycleMetrics;
         this.leaderElection = leaderElection;
-        this.coordinated = new IndexGcExecutor(this, Duration.ofMinutes(deps.config().gcGracePeriodMinutes()));
+        this.coordinated = new IndexGcExecutor(context -> {
+            var result = runCoordinatedGc(context);
+            return new org.pangrova.coordinator.maintenance.PhysicalGcExecutor.Result(
+                    result.orphanedCount(), result.purgedCount(), result.dropped().failedCount());
+        }, Duration.ofMinutes(deps.config().gcGracePeriodMinutes()));
         this.scheduler = ManagedExecutorFactory.newSingleThreadScheduledExecutor("index-gc");
     }
 

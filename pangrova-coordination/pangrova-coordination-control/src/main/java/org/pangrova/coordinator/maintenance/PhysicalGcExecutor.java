@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.maintenance;
 
+import org.pangrova.coordinator.maintenance.contract.ExactGcContext;
 import org.pangrova.coordinator.maintenance.enums.GcDomain;
 
 import java.time.Duration;

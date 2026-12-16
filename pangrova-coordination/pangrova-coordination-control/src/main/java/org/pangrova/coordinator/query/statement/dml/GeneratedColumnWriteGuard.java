@@ -24,7 +24,7 @@ public final class GeneratedColumnWriteGuard {
             ConnectorSession session,
             QualifiedTableName tableName,
             String operation,
-            org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
+            org.pangrova.coordinator.generation.port.GeneratedValueOperations
                     materializationCoordinator,
             UserIdentity user) {
         requireNativeMaterializationPlan(table, session, tableName, operation, materializationCoordinator, user,
@@ -34,7 +34,7 @@ public final class GeneratedColumnWriteGuard {
     /** The parser, not a caller property, identifies the qualified ordinary INSERT route. */
     public static void requireNativeMaterializationPlan(ConnectorTableMetadata table, ConnectorSession session,
             QualifiedTableName tableName, String operation,
-            org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator materializationCoordinator,
+            org.pangrova.coordinator.generation.port.GeneratedValueOperations materializationCoordinator,
             UserIdentity user, boolean ordinaryInsert) {
         var definitions = GeneratedColumnMetadataCodec.decode(table.properties());
         if (definitions.getDefinitionsCount() == 0) {

@@ -52,7 +52,7 @@ import org.apache.calcite.schema.impl.AbstractTable;
 import org.pangrova.planner.api.enums.AiInvocationOperation;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.coordinator.query.execution.SynchronousInsertObservation;
+import org.pangrova.coordinator.query.task.observation.SynchronousInsertObservation;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.v2.CapabilityDescriptor;

@@ -19,7 +19,7 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
-import org.pangrova.coordinator.ai.embedding.GeneratedValueRetainedSource;
+import org.pangrova.coordinator.generation.source.GeneratedValueSourceEvidence;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.coordinator.query.execution.split.NativeSplitAuthorizer;
@@ -156,7 +156,7 @@ public final class GeneratedValueReadResolver {
             metadata.validateReadBinding(session, selected);
             var owner = selected.physicalOwner().isPresent() && selected.schemaIdentity().isPresent()
                     ? selected.physicalOwner().orElseThrow()
-                    : GeneratedValueRetainedSource.observe(session, metadata, selected).evidence().owner();
+                    : GeneratedValueSourceEvidence.observe(session, metadata, selected).evidence().owner();
             deployment.verifyCurrent();
             return new GeneratedValueGenerationBindingResolver.SourceProof(
                     new NativeSourceIdentity(selected.sourceIdentity(), owner.identity()), deployment.fingerprint());

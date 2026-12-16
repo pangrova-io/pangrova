@@ -1,6 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.task;
 
-import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator;
+import org.pangrova.coordinator.generation.port.GeneratedValueOperations;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
 import org.pangrova.coordinator.query.execution.dispatch.PermissionChecker;
 import org.pangrova.parser.api.ast.Statement;
@@ -27,17 +27,17 @@ public final class GeneratedValueBackfillTasks {
     private static final List<String> STATUS_COLUMNS = List.of("column_name", "source_snapshot", "state",
             "expected_pages", "completed_pages", "updated_at");
 
-    private final GeneratedValueMaterializationCoordinator owner;
+    private final GeneratedValueOperations owner;
     private final AccessControl accessControl;
 
-    private GeneratedValueBackfillTasks(GeneratedValueMaterializationCoordinator owner, AccessControl accessControl) {
+    private GeneratedValueBackfillTasks(GeneratedValueOperations owner, AccessControl accessControl) {
         this.owner = Objects.requireNonNull(owner);
         this.accessControl = Objects.requireNonNull(accessControl);
     }
 
     /** Installs maintenance statements when an actual materialization owner is available. */
     public static void register(Map<Class<? extends Statement>, MetadataTask<?>> tasks,
-            GeneratedValueMaterializationCoordinator owner, AccessControl accessControl) {
+            GeneratedValueOperations owner, AccessControl accessControl) {
         var operations = new GeneratedValueBackfillTasks(owner, accessControl);
         tasks.put(ShowBackfillStatusStatement.class,
                 (MetadataTask<ShowBackfillStatusStatement>) operations::show);

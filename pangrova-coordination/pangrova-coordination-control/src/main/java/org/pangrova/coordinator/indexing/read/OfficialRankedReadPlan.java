@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.indexing.ddl;
+package org.pangrova.coordinator.indexing.read;
 
 import com.google.protobuf.Any;
 import com.google.protobuf.InvalidProtocolBufferException;
