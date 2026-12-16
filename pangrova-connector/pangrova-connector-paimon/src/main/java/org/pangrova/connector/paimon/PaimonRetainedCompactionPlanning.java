@@ -213,7 +213,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             input = PaimonCatalogAppendSession.openOriginalCompact(source, location, () -> {
                 provider = Objects.requireNonNull(stores.get());
                 return provider;
-            }, workerReads == null ? ignored -> {} : workerReads, checkpoint);
+            }, workerReads == null ? ignored -> {} : workerReads, checkpoint, this::requireLocalOpeningActive);
             provider = null; // The created FileIO owns the provider now.
             var snapshot = input.loader().load().orElseThrow();
             var bound = PaimonRetainedSchema.open(input.head(), publication.root().schemaFingerprint(),
@@ -250,6 +250,12 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             input = null; // The session owns the complete accepted input.
             if (cancellationRequested) session.requestCancellation();
             return session;
+        }
+
+        private void requireLocalOpeningActive() {
+            if (cancellationRequested || Thread.currentThread().isInterrupted()) {
+                throw new CancellationException("Paimon original member capture was cancelled");
+            }
         }
 
         @Override public void close() throws IOException {
@@ -685,10 +691,15 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
 
     static Iterator<CatalogObjectMembership.Receipt> originalMembers(long count,
             PaimonCompactionAuthority.OriginalSource source, Runnable checkpoint) {
+        return originalMembers(count, source, checkpoint, () -> {});
+    }
+
+    static Iterator<CatalogObjectMembership.Receipt> originalMembers(long count,
+            PaimonCompactionAuthority.OriginalSource source, Runnable pageCheckpoint, Runnable consumeCheckpoint) {
         return PaimonFrozenMemberPages.open(count, source::originalMembers, () -> {
-            checkpoint.run();
+            pageCheckpoint.run();
             source.requireActive();
-        });
+        }, consumeCheckpoint);
     }
 
     @Override

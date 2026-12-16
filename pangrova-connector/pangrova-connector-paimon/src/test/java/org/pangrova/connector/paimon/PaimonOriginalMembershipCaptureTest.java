@@ -177,6 +177,76 @@ class PaimonOriginalMembershipCaptureTest {
     }
 
     @Test
+    void compactionCanOpenALargeOriginalRosterWithoutWideningResidentSdkReaders() throws Exception {
+        var location = location(StorageType.OSS);
+        var scope = scope(location);
+        int count = PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS + PaimonRetainedFileRead.MAX_BATCH + 9;
+        var expected = CatalogObjectMembership.retained(scope,
+                IntStream.range(0, count).mapToObj(index -> receipt(scope, index)).iterator());
+        var last = receipt(scope, count - 1);
+        var pointCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var pageCalls = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.function.Function<String, java.util.Optional<CatalogObjectMembership.Receipt>> point = uri -> {
+            pointCalls.incrementAndGet();
+            return last.uri().equals(uri) ? java.util.Optional.of(last) : java.util.Optional.empty();
+        };
+        var cursor = PaimonFrozenMemberPages.open(count, (start, limit) -> {
+            pageCalls.incrementAndGet();
+            return IntStream.range(0, limit).mapToObj(i -> receipt(scope, Math.toIntExact(start) + i)).toList();
+        }, () -> {});
+        assertThatThrownBy(() -> PaimonRetainedObjects.capturePointLookup(scope, count, expected.digest(scope),
+                location, cursor, () -> {}, point, 2, 4096)).hasMessageContaining("inventory exceeds");
+        assertThatThrownBy(() -> PaimonRetainedObjects.captureCompactionPointLookup(
+                scope, PaimonRetainedPublication.MAX_FROZEN_MEMBERS + 1, expected.digest(scope), location,
+                cursor, () -> {}, point, 2, 4096)).hasMessageContaining("inventory exceeds");
+        assertThat(pageCalls.get()).isZero();
+        var accepted = PaimonRetainedObjects.captureCompactionPointLookup(scope, count, expected.digest(scope),
+                location, cursor, () -> {}, point, 2, 4096);
+        assertThat(accepted.memberCount()).isEqualTo(count);
+        assertThat(pageCalls.get()).isEqualTo((count - 1) / PaimonRetainedFileRead.MAX_BATCH + 1);
+        assertThat(pointCalls.get()).isZero();
+        assertThat(accepted.findMember(last.uri()).orElseThrow().revision().versionId()).isEqualTo(last.version());
+        assertThat(accepted.findMember(last.uri()).orElseThrow().revision().sizeBytes()).isEqualTo(last.bytes());
+        assertThat(pointCalls.get()).isEqualTo(1);
+        String relative = "bucket-0/newly-staged.parquet";
+        var addition = new PaimonRetainedObjects.Member(scope.namespaceId(),
+                location.exactRevision(relative, "stage-version", 4096), "c".repeat(64));
+        var overlay = accepted.withStagedMembers(java.util.Map.of(scope.tableRoot() + "/" + relative, addition));
+        assertThat(overlay.memberCount()).isEqualTo(count + 1L);
+        assertThat(overlay.findMember(scope.tableRoot() + "/" + relative)).contains(addition);
+        assertThat(overlay.findMember(last.uri()).orElseThrow().revision().versionId()).isEqualTo(last.version());
+        assertThat(pointCalls.get()).isEqualTo(1);
+    }
+
+    @Test
+    void cancellationWhileDrainingOneBufferedPageCannotEmitOrSkipAnOrdinal() {
+        var scope = scope(location(StorageType.OSS));
+        var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        var pageChecks = new java.util.concurrent.atomic.AtomicInteger();
+        var readOffsets = new java.util.ArrayList<Long>();
+        int count = PaimonRetainedFileRead.MAX_BATCH + 1;
+        java.util.function.BiFunction<Long, Integer, List<CatalogObjectMembership.Receipt>> fetch = (start, limit) -> {
+            readOffsets.add(start);
+            return IntStream.range(0, limit).mapToObj(i -> receipt(scope, Math.toIntExact(start) + i)).toList();
+        };
+        var first = PaimonFrozenMemberPages.open(count, fetch, pageChecks::incrementAndGet, () -> {
+            if (cancelled.get()) throw new java.util.concurrent.CancellationException("original task cancelled");
+        });
+        assertThat(first.next()).isEqualTo(receipt(scope, 0));
+        cancelled.set(true);
+        assertThatThrownBy(first::next).isInstanceOf(java.util.concurrent.CancellationException.class);
+        assertThatThrownBy(first::hasNext).hasMessageContaining("cursor failed");
+        assertThat(pageChecks.get()).isEqualTo(2);
+        assertThat(readOffsets).containsExactly(0L);
+        var replayed = CatalogObjectMembership.retained(scope,
+                PaimonFrozenMemberPages.open(count, fetch, pageChecks::incrementAndGet, () -> {}));
+        var expected = CatalogObjectMembership.retained(scope, rows(scope, count).iterator());
+        assertThat(replayed.digest(scope)).isEqualTo(expected.digest(scope));
+        assertThat(readOffsets).containsExactly(0L, 0L, (long) count - 1);
+        assertThat(pageChecks.get()).isEqualTo(6);
+    }
+
+    @Test
     void truncatedPageFailsClosedAndOnlyANewCursorCanReplayFromZero() {
         var scope = scope(location(StorageType.OSS));
         var requested = new java.util.ArrayList<Long>();

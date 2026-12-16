@@ -19,27 +19,37 @@ public final class PaimonFrozenMemberPages {
     /** Borrow complete ordinal pages under the original owner's checkpoint. */
     public static Iterator<CatalogObjectMembership.Receipt> open(long count,
             BiFunction<Long, Integer, List<CatalogObjectMembership.Receipt>> source, Runnable checkpoint) {
+        return open(count, source, checkpoint, () -> {});
+    }
+
+    /** Check cancellation while consuming a buffered page without adding per-row remote owner calls. */
+    public static Iterator<CatalogObjectMembership.Receipt> open(long count,
+            BiFunction<Long, Integer, List<CatalogObjectMembership.Receipt>> source, Runnable pageCheckpoint,
+            Runnable consumeCheckpoint) {
         if (count <= 0 || count > PaimonRetainedPublication.MAX_FROZEN_MEMBERS) {
             throw new IllegalArgumentException("Paimon frozen membership count exceeds its publication bounds");
         }
         Objects.requireNonNull(source);
-        Objects.requireNonNull(checkpoint);
-        return new Cursor(count, source, checkpoint);
+        Objects.requireNonNull(pageCheckpoint);
+        Objects.requireNonNull(consumeCheckpoint);
+        return new Cursor(count, source, pageCheckpoint, consumeCheckpoint);
     }
 
     private static final class Cursor implements Iterator<CatalogObjectMembership.Receipt> {
         private final long count;
         private final BiFunction<Long, Integer, List<CatalogObjectMembership.Receipt>> source;
-        private final Runnable checkpoint;
+        private final Runnable pageCheckpoint;
+        private final Runnable consumeCheckpoint;
         private Iterator<CatalogObjectMembership.Receipt> page = List.<CatalogObjectMembership.Receipt>of().iterator();
         private long fetched;
         private boolean failed;
 
         private Cursor(long count, BiFunction<Long, Integer, List<CatalogObjectMembership.Receipt>> source,
-                Runnable checkpoint) {
+                Runnable pageCheckpoint, Runnable consumeCheckpoint) {
             this.count = count;
             this.source = source;
-            this.checkpoint = checkpoint;
+            this.pageCheckpoint = pageCheckpoint;
+            this.consumeCheckpoint = consumeCheckpoint;
         }
 
         @Override public boolean hasNext() {
@@ -48,9 +58,9 @@ public final class PaimonFrozenMemberPages {
             if (fetched == count) return false;
             int limit = (int) Math.min(count - fetched, PaimonRetainedFileRead.MAX_BATCH);
             try {
-                checkpoint.run();
+                pageCheckpoint.run();
                 var rows = source.apply(fetched, limit);
-                checkpoint.run();
+                pageCheckpoint.run();
                 if (rows.size() != limit) {
                     throw new IllegalStateException("Paimon original membership page is incomplete or oversized");
                 }
@@ -65,9 +75,16 @@ public final class PaimonFrozenMemberPages {
 
         @Override public CatalogObjectMembership.Receipt next() {
             if (!hasNext()) throw new NoSuchElementException();
-            var receipt = page.next();
-            if (!page.hasNext()) page = List.<CatalogObjectMembership.Receipt>of().iterator();
-            return receipt;
+            try {
+                consumeCheckpoint.run();
+                var receipt = page.next();
+                if (!page.hasNext()) page = List.<CatalogObjectMembership.Receipt>of().iterator();
+                return receipt;
+            } catch (RuntimeException | Error failure) {
+                failed = true;
+                page = List.<CatalogObjectMembership.Receipt>of().iterator();
+                throw failure;
+            }
         }
     }
 }

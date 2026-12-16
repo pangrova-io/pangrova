@@ -42,7 +42,7 @@ public record PaimonRetainedPublication(Root root, UUID revision, long snapshot,
 
     /** Canonical table-root route for retained SDK and private Native file preparation. */
 
-    static final long MAX_FROZEN_MEMBERS = 1_048_576;
+    public static final long MAX_FROZEN_MEMBERS = 1_048_576;
     public static final int MAX_SDK_INVENTORY_OBJECTS = 32768;
     public static final long MAX_SDK_IDENTITY_BYTES = 16L * 1024 * 1024;
 

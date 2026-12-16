@@ -195,7 +195,7 @@ class PaimonMowPageSdkIntegrationTest {
         };
         try (var input = PaimonCatalogAppendSession.openOriginalCompact(sourceView,
                 location, () -> new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),
-                ignored -> {}, () -> {})) {
+                ignored -> {}, () -> {}, () -> {})) {
             var parent = input.loader().load().orElseThrow();
             var bound = PaimonRetainedSchema.open(input.head(), root.schemaFingerprint(), parent, input.io(),
                     PaimonManifestClosure.Budget.maximum());

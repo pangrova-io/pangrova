@@ -375,17 +375,18 @@ public final class PaimonCatalogAppendSession {
      */
     static AcceptedInput openOriginalCompact(PaimonCompactionAuthority.OriginalSource source,
             ObjectLocation location, Supplier<ObjectStoreAccessorProvider> openingOwner, LongConsumer reserveRead,
-            Runnable checkpoint) throws IOException {
+            Runnable checkpoint, Runnable consumeCheckpoint) throws IOException {
         var accepted = source.recorded().admission().source();
         var proof = accepted.accepted();
-        var ordinals = PaimonRetainedCompactionPlanning.originalMembers(proof.memberCount(), source, checkpoint);
+        var ordinals = PaimonRetainedCompactionPlanning.originalMembers(
+                proof.memberCount(), source, checkpoint, consumeCheckpoint);
         Runnable requireOwner = () -> {
             checkpoint.run();
             source.requireActive();
             checkpoint.run();
         };
         return openAccepted(accepted, location, reserveRead, checkpoint,
-                () -> PaimonRetainedObjects.capturePointLookup(proof.root().scope(), proof.memberCount(),
+                () -> PaimonRetainedObjects.captureCompactionPointLookup(proof.root().scope(), proof.memberCount(),
                         proof.membershipSha256(), location, ordinals, requireOwner, source::originalMember,
                         RETAINED_MEMBER_CACHE_OBJECTS, RETAINED_MEMBER_CACHE_BYTES),
                 factory -> factory.create(Objects.requireNonNull(openingOwner.get())));

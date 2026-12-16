@@ -17,6 +17,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.common.file.StorageObjectScope;
 
 /**
@@ -25,6 +26,8 @@ import org.pangrova.common.file.StorageObjectScope;
  * Above the budget a separate durable, immutable paged lookup is required; never switch to current keys.
  */
 final class PaimonRetainedObjects {
+    // Whole-roster verification streams the original rows. This byte budget is not the resident SDK cache.
+    private static final long COMPACTION_FROZEN_IDENTITY_BYTES = 256L * 1024 * 1024;
     private final CatalogObjectMembership.Scope scope;
     private final Map<String, Member> exact;
     private final long identityBytes;
@@ -32,6 +35,7 @@ final class PaimonRetainedObjects {
     private final PaimonRetainedMemberLookup points;
     private final long capturedCount;
     private final PaimonRetainedObjects parent;
+    private final boolean streamingCompaction;
 
     PaimonRetainedObjects(CatalogObjectMembership.Scope scope, Map<String, Member> source) {
         this.scope = Objects.requireNonNull(scope);
@@ -61,6 +65,7 @@ final class PaimonRetainedObjects {
         points = null;
         capturedCount = exact.size();
         parent = null;
+        streamingCompaction = false;
     }
 
     private PaimonRetainedObjects(CatalogObjectMembership.Scope scope, ReceiptCapture capture,
@@ -73,10 +78,11 @@ final class PaimonRetainedObjects {
         this.points = null;
         this.capturedCount = exact.size();
         this.parent = null;
+        this.streamingCompaction = false;
     }
 
     private PaimonRetainedObjects(CatalogObjectMembership.Scope scope, long count, long bytes,
-            CapturedPublication proof, PaimonRetainedMemberLookup points) {
+            CapturedPublication proof, PaimonRetainedMemberLookup points, boolean streamingCompaction) {
         this.scope = scope;
         this.capturedCount = count;
         this.capturedPublication = proof;
@@ -84,6 +90,7 @@ final class PaimonRetainedObjects {
         this.exact = Map.of();
         this.identityBytes = bytes;
         this.parent = null;
+        this.streamingCompaction = streamingCompaction;
     }
 
     /** Freeze verified new members without materializing the old snapshot's catalog receipts. */
@@ -91,10 +98,15 @@ final class PaimonRetainedObjects {
         additions.requireScope(parent.scope);
         this.scope = parent.scope;
         this.parent = parent;
+        this.streamingCompaction = parent.streamingCompaction;
         this.capturedCount = Math.addExact(parent.capturedCount, additions.capturedCount);
         this.identityBytes = Math.addExact(parent.identityBytes, additions.identityBytes);
-        if (capturedCount > PaimonManifestClosure.Budget.MAX_OBJECTS
-                || identityBytes > PaimonManifestClosure.Budget.MAX_PATH_BYTES) {
+        // A captured parent owns its full original point roster; only the new immutable additions reside here.
+        long maxCount = streamingCompaction ? PaimonRetainedPublication.MAX_FROZEN_MEMBERS
+                : PaimonManifestClosure.Budget.MAX_OBJECTS;
+        long maxBytes = streamingCompaction ? COMPACTION_FROZEN_IDENTITY_BYTES
+                : PaimonManifestClosure.Budget.MAX_PATH_BYTES;
+        if (capturedCount > maxCount || identityBytes > maxBytes) {
             throw new IllegalArgumentException("Paimon staged candidate exceeds its retained inventory bound");
         }
         this.exact = additions.exact;
@@ -146,7 +158,28 @@ final class PaimonRetainedObjects {
             String membership, ObjectLocation location, Iterator<CatalogObjectMembership.Receipt> rows,
             Runnable requireOwner, Function<String, Optional<CatalogObjectMembership.Receipt>> original,
             int cacheObjects, long cacheBytes) {
-        if (count <= 0 || count > PaimonManifestClosure.Budget.MAX_OBJECTS) {
+        return capturePointLookup(scope, count, membership, location, rows, requireOwner, original,
+                cacheObjects, cacheBytes, false);
+    }
+
+    /** Only an original admitted compaction may prove a roster larger than the resident SDK inventory. */
+    static PaimonRetainedObjects captureCompactionPointLookup(CatalogObjectMembership.Scope scope, long count,
+            String membership, ObjectLocation location, Iterator<CatalogObjectMembership.Receipt> rows,
+            Runnable requireOwner, Function<String, Optional<CatalogObjectMembership.Receipt>> original,
+            int cacheObjects, long cacheBytes) {
+        return capturePointLookup(scope, count, membership, location, rows, requireOwner, original,
+                cacheObjects, cacheBytes, true);
+    }
+
+    private static PaimonRetainedObjects capturePointLookup(CatalogObjectMembership.Scope scope, long count,
+            String membership, ObjectLocation location, Iterator<CatalogObjectMembership.Receipt> rows,
+            Runnable requireOwner, Function<String, Optional<CatalogObjectMembership.Receipt>> original,
+            int cacheObjects, long cacheBytes, boolean compaction) {
+        long maxObjects = compaction ? PaimonRetainedPublication.MAX_FROZEN_MEMBERS
+                : PaimonManifestClosure.Budget.MAX_OBJECTS;
+        long maxIdentityBytes = compaction ? COMPACTION_FROZEN_IDENTITY_BYTES
+                : PaimonManifestClosure.Budget.MAX_PATH_BYTES;
+        if (count <= 0 || count > maxObjects) {
             throw new IllegalArgumentException("Paimon original catalog member inventory exceeds its bound");
         }
 
@@ -166,7 +199,7 @@ final class PaimonRetainedObjects {
                 var revision = location.exactRevision(relative, row.version(), row.bytes());
                 var member = new Member(row.namespaceId(), revision, row.sha256());
                 long bytes = uri.getBytes(StandardCharsets.UTF_8).length + member.identityBytes();
-                if (bytes > PaimonManifestClosure.Budget.MAX_PATH_BYTES - capturedBytes) {
+                if (bytes > maxIdentityBytes - capturedBytes) {
                     throw new IllegalArgumentException("Paimon original catalog member inventory exceeds its bound");
                 }
                 capturedBytes += bytes;
@@ -182,7 +215,8 @@ final class PaimonRetainedObjects {
         requireOwner.run();
         return new PaimonRetainedObjects(scope, count, bounded.capturedBytes,
                 new CapturedPublication(location.revisionScopeSha256(), digest),
-                new PaimonRetainedMemberLookup(scope, location, cacheObjects, cacheBytes, requireOwner, original));
+                new PaimonRetainedMemberLookup(scope, location, cacheObjects, cacheBytes, requireOwner, original),
+                compaction);
     }
 
     /** Builds a compact immutable lookup once; the caller still proves the original publication before use. */
