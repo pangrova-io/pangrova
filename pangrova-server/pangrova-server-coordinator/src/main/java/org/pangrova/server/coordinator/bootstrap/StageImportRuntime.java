@@ -355,7 +355,11 @@ final class StageImportRuntime implements AutoCloseable {
             return Optional.of(StageImportTerminal.PUBLISHED);
         }
         var claim = imports.observeFrozenNativeClaim(id, sha, actor, parent);
-        if (claim.isEmpty() && !cancel) return Optional.empty();
+        if (claim.isEmpty() && (!cancel || !imports.frozenReadMayRelease(id, sha, actor, parent))) {
+            // A cancelled parent without a writer is still waiting for the original FILE reader.
+            // Reconcile its exit as pending; abort independently rechecks the durable evidence.
+            return Optional.empty();
+        }
         var binding = imports.requireFrozenExactIntent(id, sha, actor, parent).write();
         var writer = requireFrozenWriter();
         if (claim.isEmpty() || writer.terminalFailure(binding)) {

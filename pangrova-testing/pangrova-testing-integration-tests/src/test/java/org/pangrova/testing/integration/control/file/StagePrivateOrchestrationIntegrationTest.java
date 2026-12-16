@@ -130,6 +130,18 @@ class StagePrivateOrchestrationIntegrationTest {
 
     static void verifyPrivateExactReadback(DataSource db, Path directory, boolean claimChild,
             boolean cancelClaimBeforeAdmission, boolean stopBeforeStorage, boolean stopAfterRangeOpen) throws Exception {
+        verifyPrivateExactReadback(db, directory, claimChild, cancelClaimBeforeAdmission,
+                stopBeforeStorage, stopAfterRangeOpen, false);
+    }
+
+    @Test
+    void missingOriginalStorageExitReceiptBlocksRetirementAfterOwnerChange() throws Exception {
+        verifyPrivateExactReadback(MigratedPostgres.create(), directory, false, false, false, true, true);
+    }
+
+    static void verifyPrivateExactReadback(DataSource db, Path directory, boolean claimChild,
+            boolean cancelClaimBeforeAdmission, boolean stopBeforeStorage, boolean stopAfterRangeOpen,
+            boolean loseStorageExitReceipt) throws Exception {
         try (var http = new StageExactOssFixture(directory); var uploader = http.provider()) {
             var incoming = http.location("incoming");
             var destination = StageExactJoinedTaskIntegrationTest.exactDestination(incoming.profile().endpoint());
@@ -273,6 +285,9 @@ class StagePrivateOrchestrationIntegrationTest {
                                     @Override public void recordStoppedAfterStorageJoined() {
                                         assertThat(providerOpens.get()).isOne();
                                         assertThat(claimJoins.get()).isOne();
+                                        if (loseStorageExitReceipt) {
+                                            throw new IllegalStateException("Fixture loses the exit receipt before persistence");
+                                        }
                                         store.recordFrozenReadStoppedAfterStorageJoined(
                                                 id, digest, issue, USER, recovered);
                                         store.recordFrozenReadStoppedAfterStorageJoined(
@@ -349,7 +364,7 @@ class StagePrivateOrchestrationIntegrationTest {
                                 .isEqualTo(new StageImportStore.FrozenReadObservation.Pending(
                                         issued.event().context().eventId(), worker.workerId()));
                         assertThat(store.frozenReadMayRelease(id, digest, USER, recovered)).isFalse();
-                        assertRetirementGuard(db, recovered, false);
+                        assertRetirementGuard(db, recovered, false, 1);
                         assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
                                 List.of(worker), 1, combinedBytes + 1)).isInstanceOf(RuntimeException.class);
                         return issued;
@@ -357,6 +372,22 @@ class StagePrivateOrchestrationIntegrationTest {
                 }, readOwner, stopBeforeStorage || stopAfterRangeOpen);
                 if (stopBeforeStorage || stopAfterRangeOpen) {
                     var issuedId = acquired.original().event().context().eventId();
+                    if (loseStorageExitReceipt) {
+                        assertThat(ownership.release(recovered)).isTrue();
+                        var successor = ownership.acquire(opened.manifest().executionId()).orElseThrow();
+                        assertThat(successor.fencingToken()).isGreaterThan(recovered.fencingToken());
+                        assertThat(store.observeFrozenRead(id, digest, USER, successor))
+                                .isEqualTo(new StageImportStore.FrozenReadObservation.Pending(issuedId, "worker"));
+                        assertThat(store.frozenReadMayRelease(id, digest, USER, successor)).isFalse();
+                        opened.jobs().cancel(id, "tenant", USER);
+                        assertThatThrownBy(() -> store.abort(id, digest, USER, successor))
+                                .isInstanceOf(IllegalStateException.class)
+                                .hasMessageContaining("Original frozen FILE read drain is not proved");
+                        assertRetirementGuard(db, successor, false, 2);
+                        StageExactIntentFixture.assertNoChild(db, id, frozen);
+                        assertThat(http.requestCount()).isEqualTo(requestsBeforeWorker + 2);
+                        return;
+                    }
                     var stopped = stopBeforeStorage
                             ? new StageImportStore.FrozenReadObservation.StoppedBeforeStorage(issuedId, "worker")
                             : new StageImportStore.FrozenReadObservation.StoppedAfterStorageJoined(issuedId, "worker");
@@ -368,8 +399,17 @@ class StagePrivateOrchestrationIntegrationTest {
                     StageExactIntentFixture.assertNoChild(db, id, frozen);
                     int expectedRequests = requestsBeforeWorker + (stopBeforeStorage ? 0 : 2);
                     assertThat(http.requestCount()).isEqualTo(expectedRequests);
+                    // The transport has already unwound with an error. Only the persisted stop
+                    // can release this original owner; a replacement must not claim the FILE again.
+                    assertThat(ownership.release(recovered)).isTrue();
+                    var successor = ownership.acquire(opened.manifest().executionId()).orElseThrow();
+                    assertThat(successor.fencingToken()).isGreaterThan(recovered.fencingToken());
+                    assertThat(store.observeFrozenRead(id, digest, USER, successor)).isEqualTo(stopped);
+                    assertThat(store.frozenReadMayRelease(id, digest, USER, successor)).isTrue();
                     opened.jobs().cancel(id, "tenant", USER);
-                    assertThat(store.abort(id, digest, USER, recovered).aborted()).isTrue();
+                    assertThat(store.abort(id, digest, USER, successor).aborted()).isTrue();
+                    StageExactIntentFixture.assertNoChild(db, id, frozen);
+                    assertThat(http.requestCount()).isEqualTo(expectedRequests);
                     return;
                 }
                 var readback = acquired.observation();
@@ -397,7 +437,7 @@ class StagePrivateOrchestrationIntegrationTest {
                         .isEqualTo(new StageImportStore.FrozenReadObservation.Joined(command.issuanceEventId(),
                                 "worker", combinedBytes, selected.rowManifestSha256()));
                 assertThat(store.frozenReadMayRelease(id, digest, USER, recovered)).isTrue();
-                assertRetirementGuard(db, recovered, true);
+                assertRetirementGuard(db, recovered, true, 3);
                 store.recordFrozenReadback(id, digest, issue, readback.verifiedBytes(), USER, recovered);
                 assertThat(durableReadback(db, recovered, issue)).contains(combinedBytes);
                 assertThatThrownBy(() -> store.requireLiveFrozenRead(id, digest, issue, USER, recovered))
@@ -717,7 +757,7 @@ class StagePrivateOrchestrationIntegrationTest {
                 assignment.maxReadBytes(), issuance);
     }
 
-    private static void assertRetirementGuard(DataSource db, ExecutionAnchor owner, boolean shouldRetire) {
+    private static void assertRetirementGuard(DataSource db, ExecutionAnchor owner, boolean shouldRetire, int expectedEvents) {
         try (var connection = db.getConnection()) {
             connection.setAutoCommit(false);
             try {
@@ -729,7 +769,7 @@ class StagePrivateOrchestrationIntegrationTest {
                     retained.setString(1, owner.executionId());
                     try (var rows = retained.executeQuery()) {
                         assertThat(rows.next()).isTrue();
-                        assertThat(rows.getInt(1)).isEqualTo(shouldRetire ? 3 : 1);
+                        assertThat(rows.getInt(1)).isEqualTo(expectedEvents);
                     }
                 }
             } finally {

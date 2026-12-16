@@ -394,6 +394,10 @@ class PrivateExactStageRuntimeTest {
             assertFrozenReadChannel(composition, peer, command, roster, true);
             assertThat(drained.get()).isTrue();
         }
+        drained.set(false);
+        var late = new FrozenStageReadSourceExchange.StoppedAfterStorageJoined(command);
+        assertThatThrownBy(() -> runs.recordDrained(peer, late)).isInstanceOf(IllegalStateException.class);
+        assertThat(drained.get()).isFalse();
     }
 
     private void assertFrozenReadChannel(CoordinatorStageServices composition, IssuedCompactionStages.Peer peer,
