@@ -3887,7 +3887,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return pinObservedIndex(key, source, field, queryId, owner, "CREATE_SCALAR_INDEX", 2, true);
     }
 
-    public record ObservedIndexAdmission(int fieldId, com.google.protobuf.ByteString residualSha256) {}
+    public record ObservedIndexAdmission(int fieldId, String residualSha256Hex) {
+        public com.google.protobuf.ByteString residualSha256() {
+            return com.google.protobuf.ByteString.copyFrom(java.util.HexFormat.of().parseHex(residualSha256Hex));
+        }
+    }
 
     /** Require an independently observed vector or text publication before an exact ranked read. */
     public Optional<Integer> pinObservedSearchIndex(SourceTableKey key, AcceptedSourceSnapshot source,
@@ -3911,7 +3915,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireExecutionOwner(connection, expected);
             guard.requireCatalog(connection, key.tenant());
             int id;
-            var residualSha = com.google.protobuf.ByteString.EMPTY;
+            String residualSha = "";
             try (var statement = connection.prepareStatement("""
                     SELECT i.field_id,m.index_observation_request,m.index_observation_response
                     FROM managed_source_mutation_intents i
@@ -3945,7 +3949,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                             var coverage = LanceScalarIndexEvidence.acceptedResidualCoverage(
                                     source, id, field, request, observation);
                             if (coverage.segments().size() != scalarSegments) return Optional.empty();
-                            residualSha = coverage.residualSha256();
+                            residualSha = java.util.HexFormat.of().formatHex(coverage.residualSha256().toByteArray());
                         } else if (LanceScalarIndexEvidence.acceptedSegments(source, id, field, request, observation)
                                 .size() != scalarSegments) {
                             return Optional.empty();

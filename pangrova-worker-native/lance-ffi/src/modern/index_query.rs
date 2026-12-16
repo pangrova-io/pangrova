@@ -139,7 +139,7 @@ fn collect_scalar_matches_with_residual<F: Fn(u64) -> bool>(
         let matched = if let Some(ordinal) = by_fragment.get(&fragment).copied() {
             let segment = &segments[ordinal];
             let query_id = if segment.address_domain { address } else { id };
-            if segment.selected(query_id) {
+            if (segment.selected)(query_id) {
                 remaining[ordinal] = remaining[ordinal].checked_sub(1)
                     .ok_or_else(|| invalid("Selected scalar contributor exceeds its exact cardinality"))?;
                 true
