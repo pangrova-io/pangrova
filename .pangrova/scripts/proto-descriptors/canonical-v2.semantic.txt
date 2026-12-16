@@ -3720,6 +3720,16 @@ file {
   dependency: "pangrova/protocol/v2/connector.proto"
   dependency: "pangrova/protocol/v2/task.proto"
   message_type {
+    name: "LanceScalarIndexSdkFragment"
+    field { name: "fragment_id" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "fragmentId" }
+    field { name: "visible_rows" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "visibleRows" }
+  }
+  message_type {
+    name: "LanceScalarIndexSdkSegment"
+    field { name: "fragment_id" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "fragmentId" }
+    field { name: "physical_index_uuid" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "physicalIndexUuid" }
+  }
+  message_type {
     name: "LanceScalarIndexPrepareRequest"
     field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
     field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
@@ -3745,6 +3755,7 @@ file {
     field { name: "target_worker" number: 22 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "targetWorker" }
     field { name: "expected_rows" number: 23 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "expectedRows" }
     field { name: "second_segment_uuid" number: 24 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "secondSegmentUuid" }
+    field { name: "sdk_fragments" number: 25 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarIndexSdkFragment" json_name: "sdkFragments" }
   }
   message_type {
     name: "LanceScalarIndexMemberFact"
@@ -3766,6 +3777,7 @@ file {
     field { name: "transaction_sha256" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "transactionSha256" }
     field { name: "index_members" number: 11 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarIndexMemberFact" json_name: "indexMembers" }
     field { name: "sdk_joined" number: 12 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+    field { name: "sdk_segments" number: 13 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarIndexSdkSegment" json_name: "sdkSegments" }
   }
   message_type {
     name: "LanceScalarIndexMemberPutRequest"
@@ -3802,6 +3814,7 @@ file {
     field { name: "observer_worker_id" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "observerWorkerId" }
     field { name: "observer_worker" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "observerWorker" }
     field { name: "object_read_budget_bytes" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "objectReadBudgetBytes" }
+    field { name: "sdk_segments" number: 12 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarIndexSdkSegment" json_name: "sdkSegments" }
   }
   message_type {
     name: "LanceScalarIndexObserveResult"
@@ -3822,6 +3835,7 @@ file {
     field { name: "index_members" number: 15 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "indexMembers" }
     field { name: "complete_membership_sha256" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "completeMembershipSha256" }
     field { name: "sdk_joined" number: 17 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+    field { name: "sdk_roster_sha256" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "sdkRosterSha256" }
   }
   message_type {
     name: "LanceScalarIndexRetireRequest"
