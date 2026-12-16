@@ -181,6 +181,9 @@ public final class PangrovaCoordinatorMain {
         datasets.icebergEqualityPolicy(java.util.stream.Stream.concat(
                 originalProofs.stream(), release.exactStage().stream().map(TrustedExactStageRelease::verified)))
                 .ifPresent(bootstrap::configureIcebergEqualityRead);
+        datasets.icebergMixedPolicy(java.util.stream.Stream.concat(
+                originalProofs.stream(), release.exactStage().stream().map(TrustedExactStageRelease::verified)))
+                .ifPresent(bootstrap::configureIcebergMixedRead);
         return bootstrap;
     }
 

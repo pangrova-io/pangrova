@@ -91,6 +91,14 @@ public record IcebergEqualityReadQualification(Set<String> cohorts, String accep
             long maximumDecodedKeys, long maximumEncodedKeyBytes) {
         var digest = Sha256Digests.sha256();
         Sha256Digests.updateUtf8Frame(digest, "pangrova-iceberg-equality-read-cohort-v1");
+        updateOriginalScope(digest, catalog, tenant, root, revision, worker);
+        Sha256Digests.updateUtf8Frame(digest, Long.toString(maximumDecodedKeys));
+        Sha256Digests.updateUtf8Frame(digest, Long.toString(maximumEncodedKeyBytes));
+        return PREFIX + HexFormat.of().formatHex(digest.digest());
+    }
+
+    static void updateOriginalScope(java.security.MessageDigest digest, CatalogExecutionBinding catalog,
+            String tenant, String root, ExactObjectRevision revision, WorkerExecutionIdentity worker) {
         Sha256Digests.updateUtf8Frame(digest, HexFormat.of().formatHex(catalog.toByteArray()));
         Sha256Digests.updateUtf8Frame(digest, tenant);
         Sha256Digests.updateUtf8Frame(digest, root);
@@ -98,8 +106,5 @@ public record IcebergEqualityReadQualification(Set<String> cohorts, String accep
         Sha256Digests.updateUtf8Frame(digest, revision.scopeSha256());
         Sha256Digests.updateUtf8Frame(digest, worker.admissionDomainId());
         Sha256Digests.updateUtf8Frame(digest, worker.incarnationId());
-        Sha256Digests.updateUtf8Frame(digest, Long.toString(maximumDecodedKeys));
-        Sha256Digests.updateUtf8Frame(digest, Long.toString(maximumEncodedKeyBytes));
-        return PREFIX + HexFormat.of().formatHex(digest.digest());
     }
 }

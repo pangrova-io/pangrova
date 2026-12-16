@@ -69,6 +69,7 @@ class SelectedOssPackagedStartupTest {
             case PAIMON_OSS_LOGICAL_READ -> "PAIMON211:OSS:FIXED_PK_LOGICAL_V1:" + "a".repeat(64);
             case PAIMON_SNAPSHOT_HISTORY -> "PAIMON211:S3:ACCEPTED_HISTORY_V2:" + "a".repeat(64);
             case ICEBERG_RETAINED_EQUALITY_READ -> "ICEBERG112:EQUALITY_READ_V1:" + "a".repeat(64);
+            case ICEBERG_RETAINED_MIXED_READ -> "ICEBERG112:MIXED_READ_V2:" + "a".repeat(64);
             case LANCE_COMPACT_RECORDED_PLANNER -> LanceRecordedPlanningQualification.COHORT;
             case LANCE_COMPACT_FINAL_PRODUCER, LANCE_COMPACT_FINAL_OBSERVER ->
                 org.pangrova.protocol.catalog.LanceFinalizationQualification.COHORT;

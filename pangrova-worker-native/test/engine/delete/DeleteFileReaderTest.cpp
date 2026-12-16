@@ -20,6 +20,7 @@
 
 #include "engine/delete/EqualityDeleteKey.h"
 #include "engine/delete/EqualityDeleteKeyBudget.h"
+#include "engine/delete/RowDeleteFilter.h"
 #include "engine/delete/io/DeleteFileReader.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/velox/connector/MetadataReadContext.h"
@@ -266,6 +267,34 @@ TEST(DeleteFileReaderTest, ScanKeepsPhysicalPositionsBeforePredicateFiltering) {
   sdk::DecodedVector ids(*output->childAt(0));
   EXPECT_EQ(ids.valueAt<int64_t>(0), 4);
   EXPECT_EQ(ids.valueAt<int64_t>(1), 44);
+}
+
+TEST(DeleteFileReaderTest, MixedDeletesUnionOriginalPhysicalRowsBeforeCompaction) {
+  namespace sdk = facebook::velox;
+  auto pool = pangrova::test::testLeafPool("mixed-delete-physical-rows");
+  sdk::test::VectorMaker maker(pool.get());
+  auto data = maker.rowVector({"visible_id", "delete_key"}, {
+      maker.flatVector<int64_t>({0, 1, 2, 3, 4, 5, 6, 7}),
+      maker.flatVector<int64_t>({41, 10, 10, 41, 10, 10, 10, 10})});
+  std::string key;
+  appendEqualityKey(key, "41");
+  EqualityDeleteFilter equality({"delete_key"}, {key});
+  PositionDeleteFilter positions({101, 104});
+  constexpr int64_t firstPhysicalRow = 100;
+  for (bool equalityFirst : {true, false}) {
+    sdk::SelectivityVector rows(data->size());
+    if (equalityFirst) {
+      equality.apply(*data, rows, firstPhysicalRow);
+      positions.apply(*data, rows, firstPhysicalRow);
+    } else {
+      positions.apply(*data, rows, firstPhysicalRow);
+      equality.apply(*data, rows, firstPhysicalRow);
+    }
+    sdk::DecodedVector visible(*data->childAt(0));
+    std::vector<int64_t> survivors;
+    rows.applyToSelected([&](auto i) { survivors.push_back(visible.valueAt<int64_t>(i)); });
+    EXPECT_EQ(survivors, (std::vector<int64_t>{2, 5, 6, 7}));
+  }
 }
 
 // Actual Iceberg SDK Parquet.writeDeletes().buildEqualityWriter() output from

@@ -68,6 +68,14 @@ struct IcebergEqualityDependencyConfig {
   bool operator==(const IcebergEqualityDependencyConfig&) const = default;
 };
 
+struct IcebergPositionDependencyConfig {
+  std::string original_revision_wire;
+  std::string content_sha256;
+  uint64_t data_record_count;
+
+  bool operator==(const IcebergPositionDependencyConfig&) const = default;
+};
+
 // Delete file descriptor for Iceberg splits.
 struct DeleteFileConfig {
   std::string file_path;
@@ -80,6 +88,7 @@ struct DeleteFileConfig {
   std::string dv_file_path;
   std::vector<int32_t> equality_field_ids;
   std::optional<IcebergEqualityDependencyConfig> retained_equality;
+  std::optional<IcebergPositionDependencyConfig> retained_position;
 
   bool operator==(const DeleteFileConfig&) const = default;
 };

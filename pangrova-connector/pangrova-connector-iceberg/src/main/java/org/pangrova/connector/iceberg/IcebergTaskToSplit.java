@@ -68,7 +68,7 @@ final class IcebergTaskToSplit {
             IcebergRetainedEqualityInputs closure) {
         if (!task.file().location().equals(closure.data().uri())
                 || !java.util.Objects.equals(task.file().dataSequenceNumber(), closure.dataSequence())
-                || task.deletes().size() != closure.deletes().size()) {
+                || task.deletes().size() != closure.deletes().size() + closure.positions().size()) {
             throw new IllegalArgumentException("Iceberg equality closure differs from the SDK task");
         }
         var split = build(task, qualifiedTableName, "TIME_TRAVEL", snapshotId, 0, 0,
@@ -78,7 +78,9 @@ final class IcebergTaskToSplit {
                 .toList();
         var ordinary = split.toBuilder().clearPartitionValues().addAllPartitionValues(partitions).build();
         var base = ExactSourceReadContract.attachIceberg(ordinary, closure.data().revision(), root);
-        return ExactSourceReadContract.sealIcebergEqualityCandidate(base, closure.dependencyDetails());
+        return closure.positions().isEmpty()
+                ? ExactSourceReadContract.sealIcebergEqualityCandidate(base, closure.dependencyDetails())
+                : ExactSourceReadContract.sealIcebergMixedCandidate(base, closure.dependencyDetails());
     }
 
     private IcebergSplit build(FileScanTask task, String qualifiedTableName, String readMode,

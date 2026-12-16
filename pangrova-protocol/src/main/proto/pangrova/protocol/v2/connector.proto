@@ -146,6 +146,14 @@ message DeleteFileDetail {
   // A retained dependency candidate is not a read grant. The Worker must
   // observe its original task/storage admission before opening the revision.
   IcebergEqualityDependency equality_dependency = 9;
+  // Retained v2 Parquet position dependency; not an ordinary path-based delete.
+  IcebergPositionDependency position_dependency = 10;
+}
+
+message IcebergPositionDependency {
+  ExactObjectRevisionRef original_revision = 1;
+  bytes content_sha256 = 2;
+  optional uint64 data_record_count = 3;
 }
 
 message IcebergEqualityDependency {

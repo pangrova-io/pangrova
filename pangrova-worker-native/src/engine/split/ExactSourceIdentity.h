@@ -13,6 +13,7 @@
 namespace pangrova::split {
 
 struct IcebergEqualityDependencyConfig;
+struct IcebergPositionDependencyConfig;
 
 // Original split and authenticated Worker-local context retained together for DWIO.
 struct ExactSourceReadContext {
@@ -53,9 +54,14 @@ std::string inspectPaimonExactSourceIdentity(const protocol::v2::DataSplit& spli
 IcebergEqualityDependencyConfig requireIcebergEqualityDependencyShape(
     const protocol::v2::DataSplit& source, const protocol::v2::DeleteFileDetail& file);
 
+// Checks an original v2 positional dependency without admitting a task or opening a provider.
+IcebergPositionDependencyConfig requireIcebergPositionDependencyShape(
+    const protocol::v2::DataSplit& source, const protocol::v2::DeleteFileDetail& file);
+
 // Returns the original candidate's data identity only after checking the whole
 // canonical Iceberg split and every dependency; never authorizes a provider.
 ExactSourceIdentity inspectIcebergEqualityCandidate(const protocol::v2::DataSplit& split);
+ExactSourceIdentity inspectIcebergMixedCandidate(const protocol::v2::DataSplit& split);
 
 // The already admitted MOW split is the sole owner of its optional exact vector.
 // A separate provider read neither creates a new split nor changes its task budget.
@@ -100,6 +106,9 @@ class ExactIcebergEqualityReadContext final {
   uint64_t maximumDecodedKeys() const { return storage_->qualified_iceberg_equality_read().maximum_decoded_keys() / dependent_splits_; }
   uint64_t maximumEncodedKeyBytes() const {
     return storage_->qualified_iceberg_equality_read().maximum_encoded_key_bytes() / dependent_splits_;
+  }
+  uint64_t maximumDecodedPositionRows() const {
+    return storage_->qualified_iceberg_equality_read().maximum_decoded_position_rows();
   }
 
  private:

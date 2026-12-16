@@ -158,6 +158,13 @@ public final class IcebergRetainedFileScan {
     static List<EqualityCandidate> planEqualityQualification(RetainedIcebergSnapshot retained,
             Supplier<ObjectStoreAccessorProvider> stores, SplitPlanningBudget planning, int maximumFooterBytes)
             throws IOException {
+        return planEqualityQualification(retained, stores, planning, maximumFooterBytes, false);
+    }
+
+    /** Emits a private candidate only; no reader placement or runtime grant is changed. */
+    static List<EqualityCandidate> planEqualityQualification(RetainedIcebergSnapshot retained,
+            Supplier<ObjectStoreAccessorProvider> stores, SplitPlanningBudget planning, int maximumFooterBytes,
+            boolean mixedPlanning) throws IOException {
         planning.check(0);
         var footers = new IcebergRetainedEqualityProjection.FooterBudget(maximumFooterBytes);
         int granted = planning.encodedMetadata().reserve(maximumFooterBytes);
@@ -185,7 +192,8 @@ public final class IcebergRetainedFileScan {
                         throw new IllegalStateException("Duplicate data file in the original Iceberg SDK plan");
                     }
                     if (task.deletes().stream().anyMatch(file -> file.content() == FileContent.EQUALITY_DELETES)) {
-                        var inputs = IcebergRetainedEqualityInputs.inspect(task, schema, retained, view.io(), footers);
+                        var inputs = IcebergRetainedEqualityInputs.inspect(
+                                task, schema, retained, view.io(), footers, mixedPlanning);
                         var sealed = converter.convertRetainedEqualityCandidate(task, qualified(retained),
                                 retained.snapshot(), schema, mappings, binding, retained.tableRoot(), inputs);
                         candidates.add(new EqualityCandidate(inputs, sealed));
@@ -214,12 +222,19 @@ public final class IcebergRetainedFileScan {
     static ConnectorSplitSource open(RetainedIcebergSnapshot retained, Supplier<ObjectStoreAccessorProvider> stores,
             IcebergTableHandle handle, Constraint constraint, SplitPlanningBudget budget, boolean equalityQualified,
             java.util.function.Consumer<BaseTable> validate) throws IOException {
+        return open(retained, stores, handle, constraint, budget, equalityQualified, false, validate);
+    }
+
+    static ConnectorSplitSource open(RetainedIcebergSnapshot retained, Supplier<ObjectStoreAccessorProvider> stores,
+            IcebergTableHandle handle, Constraint constraint, SplitPlanningBudget budget, boolean equalityQualified,
+            boolean mixedQualified, java.util.function.Consumer<BaseTable> validate) throws IOException {
         var view = openTable(retained, stores);
         try {
             validate.accept(view.table());
-            var planning = equalityQualified && budget == null ? SplitPlanningBudget.standard() : budget;
+            boolean exactDeletes = equalityQualified || mixedQualified;
+            var planning = exactDeletes && budget == null ? SplitPlanningBudget.standard() : budget;
             return source(retained, view.table(), handle, constraint, planning, view::close,
-                    equalityQualified ? view.io() : null);
+                    exactDeletes ? view.io() : null, mixedQualified);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, view);
             throw failure;
@@ -228,12 +243,12 @@ public final class IcebergRetainedFileScan {
 
     static ConnectorSplitSource source(RetainedIcebergSnapshot retained, BaseTable table, IcebergTableHandle handle,
             Constraint constraint, SplitPlanningBudget budget, Runnable closeView) {
-        return source(retained, table, handle, constraint, budget, closeView, null);
+        return source(retained, table, handle, constraint, budget, closeView, null, false);
     }
 
     private static ConnectorSplitSource source(RetainedIcebergSnapshot retained, BaseTable table,
             IcebergTableHandle handle, Constraint constraint, SplitPlanningBudget budget, Runnable closeView,
-            IcebergRetainedFileIO equalityInput) {
+            IcebergRetainedFileIO equalityInput, boolean mixedQualified) {
         var binding = retainedBinding(retained.catalog());
         String source = qualified(retained);
         var scan = table.newScan().useSnapshot(retained.snapshot());
@@ -252,7 +267,7 @@ public final class IcebergRetainedFileScan {
             if (equalityInput != null
                     && task.deletes().stream().anyMatch(file -> file.content() == FileContent.EQUALITY_DELETES)) {
                 return qualifiedEqualitySplit(retained, table, budget, equalityInput, binding,
-                        converter, selectedScan.schema(), mappings, task);
+                        converter, selectedScan.schema(), mappings, task, mixedQualified);
             }
             var planned = converter.convert(task, source, handle == null ? "TIME_TRAVEL" : handle.readMode(),
                     retained.snapshot(),
@@ -270,7 +285,7 @@ public final class IcebergRetainedFileScan {
     private static CanonicalConnectorSplit qualifiedEqualitySplit(RetainedIcebergSnapshot retained, BaseTable table,
             SplitPlanningBudget budget, IcebergRetainedFileIO input, CatalogExecutionBinding binding,
             IcebergTaskToSplit converter, org.apache.iceberg.Schema projection, List<ColumnMapping> mappings,
-            org.apache.iceberg.FileScanTask task) {
+            org.apache.iceberg.FileScanTask task, boolean mixedQualified) {
         var schemaId = table.snapshot(retained.snapshot()).schemaId();
         var schema = schemaId == null ? null : table.schemas().get(schemaId);
         if (schema == null) throw new IllegalStateException("Retained Iceberg equality source lacks its schema");
@@ -278,7 +293,8 @@ public final class IcebergRetainedFileScan {
         if (bytes == 0) throw new IllegalStateException("Retained Iceberg equality source lacks footer budget");
         var footerBudget = new IcebergRetainedEqualityProjection.FooterBudget(bytes);
         try {
-            var inputs = IcebergRetainedEqualityInputs.inspect(task, schema, retained, input, footerBudget);
+            var inputs = IcebergRetainedEqualityInputs.inspect(
+                    task, schema, retained, input, footerBudget, mixedQualified);
             var candidate = converter.convertRetainedEqualityCandidate(task, qualified(retained),
                     retained.snapshot(), projection, mappings, binding, retained.tableRoot(), inputs);
             return new EqualitySelectedSplit(candidate, task.estimatedRowsCount(), task.sizeBytes());

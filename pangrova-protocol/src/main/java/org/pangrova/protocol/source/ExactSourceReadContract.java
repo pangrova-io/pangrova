@@ -88,6 +88,87 @@ public final class ExactSourceReadContract {
         return receipt;
     }
 
+    /** Seals only a private v2 mixed candidate; existing equality and ordinary admission still reject it. */
+    @Internal
+    public static DataSplit sealIcebergMixedCandidate(DataSplit base, List<DeleteFileDetail> deletes) {
+        var receipt = require(base);
+        if (!base.hasIcebergExactTableRoot()) throw unsupportedIcebergMixed();
+        var builder = base.toBuilder();
+        builder.getFileDetailBuilder().getIcebergBuilder().addAllDeleteFiles(deletes);
+        var candidate = builder.build();
+        requireIcebergMixedDependencies(candidate, receipt);
+        return candidate.toBuilder().setSplitId(ID_PREFIX + identity(candidate, receipt)).build();
+    }
+
+    /** Verifies the exact original mixed dependency enrollment without opening any provider. */
+    @Internal
+    public static ExactObjectRevision inspectIcebergMixedCandidate(DataSplit candidate) {
+        if (!candidate.hasExactSourceRevision() || !candidate.hasIcebergExactTableRoot()) {
+            throw unsupportedIcebergMixed();
+        }
+        var receipt = ObjectRevisionCodec.decode(candidate.getExactSourceRevision());
+        requireIcebergMixedDependencies(candidate, receipt);
+        if (!candidate.getSplitId().startsWith(ID_PREFIX)
+                || !Sha256Digests.equalSha256(identity(candidate, receipt),
+                        candidate.getSplitId().substring(ID_PREFIX.length()))) {
+            throw unsupportedIcebergMixed();
+        }
+        return receipt;
+    }
+
+    private static void requireIcebergMixedDependencies(DataSplit candidate, ExactObjectRevision data) {
+        var iceberg = candidate.getFileDetail().getIceberg();
+        var equalityOnly = candidate.toBuilder();
+        var equality = equalityOnly.getFileDetailBuilder().getIcebergBuilder().clearDeleteFiles();
+        String previous = null;
+        Long dataRecords = null;
+        for (var file : iceberg.getDeleteFilesList()) {
+            String location = file.getOpaqueLocation();
+            if (previous != null && Utf8Order.compareUnsigned(previous, location) >= 0) {
+                throw unsupportedIcebergMixed();
+            }
+            previous = location;
+            if (file.getDeleteType() == DeleteFileType.DELETE_FILE_TYPE_EQUALITY) {
+                equality.addDeleteFiles(file);
+                continue;
+            }
+            long rows = requireIcebergPositionDependency(candidate, data, file);
+            if (dataRecords != null && dataRecords != rows) throw unsupportedIcebergMixed();
+            dataRecords = rows;
+        }
+        if (dataRecords == null) throw unsupportedIcebergMixed();
+        requireIcebergEqualityDependencies(equalityOnly.build(), data);
+    }
+
+    private static long requireIcebergPositionDependency(DataSplit candidate, ExactObjectRevision data,
+            DeleteFileDetail file) {
+        var evidence = file.getPositionDependency();
+        if (file.getDeleteType() != DeleteFileType.DELETE_FILE_TYPE_POSITION || file.hasEqualityDependency()
+                || !file.hasPositionDependency() || !evidence.hasOriginalRevision()
+                || !evidence.hasDataRecordCount() || evidence.getDataRecordCount() < 0
+                || !file.getUnknownFields().asMap().isEmpty() || !evidence.getUnknownFields().asMap().isEmpty()
+                || file.getEqualityFieldsCount() != 0 || file.getEqualityFieldIdsCount() != 0
+                || !file.getDeletionVectorLocation().isEmpty() || evidence.getContentSha256().size() != 32
+                || file.getOpaqueLocation().equals(candidate.getOpaqueLocation()) || file.getFileSize() <= 0
+                || file.getRecordCount() < 0
+                || file.getDataSequenceNumber() < candidate.getFileDetail().getIceberg().getDataSequenceNumber()) {
+            throw unsupportedIcebergMixed();
+        }
+        var original = ObjectRevisionCodec.decode(evidence.getOriginalRevision());
+        if (original.provider() != data.provider() || !original.scopeSha256().equals(data.scopeSha256())
+                || original.sizeBytes() != file.getFileSize()) {
+            throw unsupportedIcebergMixed();
+        }
+        StorageObjectScope.object(data.provider().name().toLowerCase(Locale.ROOT),
+                candidate.getIcebergExactTableRoot(), file.getOpaqueLocation());
+        requireCanonicalUri(file.getOpaqueLocation(), original);
+        return evidence.getDataRecordCount();
+    }
+
+    private static IllegalArgumentException unsupportedIcebergMixed() {
+        return new IllegalArgumentException("Expected original exact Iceberg mixed delete dependency evidence");
+    }
+
     private static void requireIcebergEqualityDependencies(DataSplit candidate, ExactObjectRevision data) {
         var detail = candidate.getFileDetail();
         var iceberg = detail.getIceberg();
@@ -105,7 +186,7 @@ public final class ExactSourceReadContract {
             var evidence = file.getEqualityDependency();
             int arity = evidence.getFieldsCount();
             if (file.getDeleteType() != DeleteFileType.DELETE_FILE_TYPE_EQUALITY
-                    || !file.hasEqualityDependency() || !evidence.hasOriginalRevision()
+                    || !file.hasEqualityDependency() || file.hasPositionDependency() || !evidence.hasOriginalRevision()
                     || !file.getUnknownFields().asMap().isEmpty() || !evidence.getUnknownFields().asMap().isEmpty()
                     || file.getRecordCount() < 0 || file.getFileSize() <= 0
                     || file.getDataSequenceNumber() <= iceberg.getDataSequenceNumber()

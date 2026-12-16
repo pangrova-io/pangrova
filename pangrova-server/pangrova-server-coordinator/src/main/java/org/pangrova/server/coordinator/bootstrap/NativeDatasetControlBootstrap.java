@@ -171,6 +171,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     }
 
     private org.pangrova.protocol.catalog.IcebergEqualityReadQualification icebergEqualityRead;
+    private org.pangrova.protocol.catalog.IcebergMixedReadQualification icebergMixedRead;
 
     /** Enrolls original retained read placement independently of every other Native capability. */
     synchronized void installIcebergEqualityRead(
@@ -180,12 +181,31 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             throw new IllegalStateException("Original Iceberg equality release cannot be replaced");
         }
         var verified = java.util.Objects.requireNonNull(qualification);
-        receiptPorts.bindPrivateIcebergEqualityRead(this::supportsIcebergEqualityWorker);
+        if (icebergMixedRead == null) receiptPorts.bindPrivateIcebergEqualityRead(this::supportsIcebergEqualityWorker);
         icebergEqualityRead = verified;
+    }
+
+    synchronized void installIcebergMixedRead(org.pangrova.protocol.catalog.IcebergMixedReadQualification qualification,
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts receiptPorts) {
+        if (closed || icebergMixedRead != null) {
+            throw new IllegalStateException("Original Iceberg mixed release cannot be replaced");
+        }
+        var verified = java.util.Objects.requireNonNull(qualification);
+        if (icebergEqualityRead == null) {
+            receiptPorts.bindPrivateIcebergEqualityRead(this::supportsIcebergEqualityWorker);
+        }
+        icebergMixedRead = verified;
     }
 
     private synchronized boolean supportsIcebergEqualityWorker(org.pangrova.protocol.v2.DataSplit source,
             String tenant, org.pangrova.coordinator.worker.WorkerInfo worker) {
+        if (org.pangrova.protocol.source.IcebergMixedReadContract.hasPositions(source)) {
+            var mixed = icebergMixedRead;
+            return !closed && mixed != null
+                    && worker.healthState() == org.pangrova.scheduler.api.enums.HealthState.ACTIVE
+                    && mixed.inventoryMatches(worker.capabilityInventory())
+                    && mixed.supports(source, tenant, worker.workerExecutionIdentity());
+        }
         var installed = icebergEqualityRead;
         return !closed && installed != null
                 && worker.healthState() == org.pangrova.scheduler.api.enums.HealthState.ACTIVE
@@ -196,6 +216,15 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private synchronized boolean supportsIcebergEqualityRoot(
             org.pangrova.connector.api.metadata.RetainedIcebergSnapshot source) {
         var installed = icebergEqualityRead;
+        return !closed && installed != null && dependencies.workers().get().stream().anyMatch(worker ->
+                worker.healthState() == org.pangrova.scheduler.api.enums.HealthState.ACTIVE
+                        && installed.inventoryMatches(worker.capabilityInventory())
+                        && installed.supports(source, worker.workerExecutionIdentity()));
+    }
+
+    private synchronized boolean supportsIcebergMixedRoot(
+            org.pangrova.connector.api.metadata.RetainedIcebergSnapshot source) {
+        var installed = icebergMixedRead;
         return !closed && installed != null && dependencies.workers().get().stream().anyMatch(worker ->
                 worker.healthState() == org.pangrova.scheduler.api.enums.HealthState.ACTIVE
                         && installed.inventoryMatches(worker.capabilityInventory())
@@ -704,7 +733,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                         modelAuthority,
                 CoordinatorTableWriteAuthority.create()::requireCurrent, paimonMow,
                 this::supportsPaimonOssLogicalRoot, this::supportsPaimonHistorySource,
-                this::supportsIcebergEqualityRoot);
+                this::supportsIcebergEqualityRoot, this::supportsIcebergMixedRoot);
     }
 
     /** Separate original-task authority. Ordinary source catalog handles retain their disabled verifier. */

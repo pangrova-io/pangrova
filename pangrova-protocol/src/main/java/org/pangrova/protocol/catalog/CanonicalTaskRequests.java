@@ -678,6 +678,11 @@ public final class CanonicalTaskRequests {
     /** The full original task contract is required for retained export stages, never the task kind alone. */
     public static void requireTaskReadersSupported(TaskRequest request) {
         PaimonAcceptedSnapshotReadContract.requireTask(request);
+        if (request.getSplitsList().stream().anyMatch(
+                org.pangrova.protocol.source.IcebergMixedReadContract::hasPositions)) {
+            IcebergMixedReadQualification.requireAdmissionShape(request);
+            return;
+        }
         if (IcebergEqualityReadContract.containsCandidate(request)) {
             IcebergEqualityReadContract.requireTask(request);
             return;

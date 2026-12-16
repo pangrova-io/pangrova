@@ -270,6 +270,21 @@ public final class WorkerComponentRefs {
         paimonOssLogicalRead = java.util.Optional.of(role);
     }
 
+    private java.util.Optional<org.pangrova.protocol.catalog.IcebergMixedReadQualification> icebergMixedRead =
+            java.util.Optional.empty();
+
+    public java.util.Optional<org.pangrova.protocol.catalog.IcebergMixedReadQualification> icebergMixedRead() {
+        return icebergMixedRead;
+    }
+
+    /** Installs the independent mix profile once before Worker startup. */
+    public void installIcebergMixedRead(org.pangrova.protocol.catalog.IcebergMixedReadQualification role) {
+        if (icebergMixedRead.isPresent()) {
+            throw new IllegalStateException("Original Iceberg mixed READ already configured");
+        }
+        icebergMixedRead = java.util.Optional.of(role);
+    }
+
     private java.util.Optional<org.pangrova.protocol.catalog.IcebergEqualityReadQualification> icebergEqualityRead =
             java.util.Optional.empty();
 

@@ -59,6 +59,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private volatile org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification historyReadQualification;
     private volatile org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification paimonOssLogicalRead;
     private volatile org.pangrova.worker.catalog.NativeIcebergEqualityReadQualification icebergEqualityRead;
+    private volatile org.pangrova.worker.catalog.NativeIcebergEqualityReadQualification icebergMixedRead;
     private volatile org.pangrova.worker.catalog.NativePaimonSnapshotHistoryQualification paimonSnapshotHistory;
 
     private volatile org.pangrova.worker.catalog.NativeLanceOssSelectedReadTask ossSelectedRead;
@@ -125,6 +126,15 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             throw new IllegalStateException("Original Iceberg equality reader already qualified");
         }
         icebergEqualityRead = java.util.Objects.requireNonNull(qualification);
+    }
+
+    /** Independently installs the original version-two Iceberg mixed delete reader. */
+    public synchronized void installIcebergMixedRead(
+            org.pangrova.worker.catalog.NativeIcebergEqualityReadQualification qualification) {
+        if (icebergMixedRead != null) {
+            throw new IllegalStateException("Original Iceberg mixed reader already qualified");
+        }
+        icebergMixedRead = java.util.Objects.requireNonNull(qualification);
     }
 
     /** Serializes only in-memory admission with close; never held during JNI. */
@@ -238,6 +248,12 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
                 org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract::isCandidate)) {
             return java.util.Optional.ofNullable(ossSelectedRead).orElseThrow(() ->
                     new IllegalStateException("Original Lance OSS Dataset read is not qualified"))
+                    .prepare(request, catalogRuntime);
+        }
+        if (request.getSplitsList().stream().anyMatch(
+                org.pangrova.protocol.source.IcebergMixedReadContract::hasPositions)) {
+            return java.util.Optional.ofNullable(icebergMixedRead).orElseThrow(() ->
+                    new IllegalStateException("No independently qualified original Iceberg mixed READ owner"))
                     .prepare(request, catalogRuntime);
         }
         if (org.pangrova.protocol.source.IcebergEqualityReadContract.containsCandidate(request)) {

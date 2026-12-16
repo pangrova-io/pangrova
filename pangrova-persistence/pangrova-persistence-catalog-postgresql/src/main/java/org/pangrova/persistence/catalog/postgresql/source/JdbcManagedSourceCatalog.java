@@ -160,6 +160,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private final java.util.function.Predicate<
             org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource> paimonSnapshotHistory;
     private final java.util.function.Predicate<RetainedIcebergSnapshot> icebergEqualityRead;
+    private final java.util.function.Predicate<RetainedIcebergSnapshot> icebergMixedRead;
     private static final IcebergCompactionAdmission.FinalPublicationVerifier NO_ICEBERG_FINAL_PUBLICATION =
             (source, settlements, request) -> {
                 throw new UnsupportedOperationException("Exact Iceberg final publication SDK is not installed");
@@ -268,6 +269,34 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             java.util.function.Predicate<
                     org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource> history,
             java.util.function.Predicate<RetainedIcebergSnapshot> icebergEqualityRead) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                icebergFinalVerifier, paimonMow, paimonOssLogicalRead, history, icebergEqualityRead, ignored -> false);
+    }
+
+    /** Adds the separately signed original mixed read role to the retained catalog authority. */
+    public JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> paimonOssLogicalRead,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource> history,
+            java.util.function.Predicate<RetainedIcebergSnapshot> icebergEqualityRead,
+            java.util.function.Predicate<RetainedIcebergSnapshot> icebergMixedRead) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                NO_ICEBERG_FINAL_PUBLICATION, paimonMow, paimonOssLogicalRead, history, icebergEqualityRead,
+                icebergMixedRead);
+    }
+
+    private JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> paimonOssLogicalRead,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource> history,
+            java.util.function.Predicate<RetainedIcebergSnapshot> icebergEqualityRead,
+            java.util.function.Predicate<RetainedIcebergSnapshot> icebergMixedRead) {
+        this.icebergMixedRead = Objects.requireNonNull(icebergMixedRead);
         this.icebergEqualityRead = Objects.requireNonNull(icebergEqualityRead);
         this.paimonSnapshotHistory = Objects.requireNonNull(history);
         this.paimonOssLogicalRead = Objects.requireNonNull(paimonOssLogicalRead);
@@ -1073,6 +1102,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override
     public boolean supportsRetainedIcebergEquality(RetainedIcebergSnapshot snapshot) {
         return deployment.equals(snapshot.catalog().deployment()) && icebergEqualityRead.test(snapshot);
+    }
+
+    @Override
+    public boolean supportsRetainedIcebergMixed(RetainedIcebergSnapshot snapshot) {
+        return deployment.equals(snapshot.catalog().deployment()) && icebergMixedRead.test(snapshot);
     }
 
     @Override

@@ -133,6 +133,12 @@ public final class WorkerStorageRevisionScope {
                 split.getIcebergExactTableRoot(), ExactSourceReadContract.inspectIcebergEqualityCandidate(split));
     }
 
+    static ObjectLocation icebergMixedFileLocation(DataSplit split, ObjectStoreExecutionBinding storage) {
+        NativeStorageScopeResolver.requireLocation(storage, split.getIcebergExactTableRoot());
+        return sourceFileLocation(split, storage, ExactSourceReadContract.ICEBERG_REVISION_PROFILE,
+                split.getIcebergExactTableRoot(), ExactSourceReadContract.inspectIcebergMixedCandidate(split));
+    }
+
     private static ObjectLocation sourceFileLocation(DataSplit split, ObjectStoreExecutionBinding storage,
             String profile, String root) {
         return sourceFileLocation(split, storage, profile, root, ExactSourceReadContract.require(split));

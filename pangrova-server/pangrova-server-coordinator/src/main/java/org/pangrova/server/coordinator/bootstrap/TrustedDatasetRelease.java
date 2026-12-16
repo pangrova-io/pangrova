@@ -33,6 +33,7 @@ public record TrustedDatasetRelease(
         Optional<org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole> searchRead,
         Optional<TrustedReleaseEvidence.VerifiedRole> paimonSnapshotHistory,
         Optional<TrustedReleaseEvidence.VerifiedRole> icebergEqualityRead,
+        Optional<TrustedReleaseEvidence.VerifiedRole> icebergMixedRead,
         Optional<TrustedReleaseEvidence.VerifiedRole> physicalSingleton,
         Optional<TrustedReleaseEvidence.VerifiedRole> singletonTerminalExport) {
     public TrustedDatasetRelease {
@@ -47,6 +48,8 @@ public record TrustedDatasetRelease(
         Objects.requireNonNull(paimonSnapshotHistory);
         Objects.requireNonNull(icebergEqualityRead);
         icebergEqualityRead.ifPresent(TrustedDatasetRelease::icebergEqualityQualification);
+        Objects.requireNonNull(icebergMixedRead);
+        icebergMixedRead.ifPresent(TrustedDatasetRelease::icebergMixedQualification);
         paimonSnapshotHistory.ifPresent(CoordinatorBootstrap::paimonSnapshotHistoryProof);
         Objects.requireNonNull(scalarPublication);
         Objects.requireNonNull(searchPublication);
@@ -70,7 +73,7 @@ public record TrustedDatasetRelease(
             Optional<TrustedReleaseEvidence.VerifiedRole> paimonSnapshotHistory) {
         this(physicalVector, terminalExport, computeExport, publicMaterialized, selectedOssPartition,
                 paimonOssLogicalRead, retainedOssBlob, scalarPublication, scalarRead, searchPublication, searchRead,
-                paimonSnapshotHistory, Optional.empty(), Optional.empty(), Optional.empty());
+                paimonSnapshotHistory, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     Optional<org.pangrova.protocol.catalog.IcebergEqualityReadQualification> icebergEqualityPolicy(
@@ -86,6 +89,24 @@ public record TrustedDatasetRelease(
         var proof = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.icebergEqualityEvidence(role);
         return org.pangrova.protocol.catalog.IcebergEqualityReadQualification.v1(proof.acceptance().cohorts(),
                 proof.acceptance().acceptanceSha256(), proof.observedArtifacts().inventorySha256());
+    }
+
+    Optional<org.pangrova.protocol.catalog.IcebergMixedReadQualification> icebergMixedPolicy(
+            Stream<TrustedReleaseEvidence.VerifiedRole> otherRoles) {
+        return icebergMixedRead.map(verified -> {
+            otherRoles.forEach(other -> requireSameCoordinatorRelease(verified, other));
+            icebergEqualityRead.ifPresent(other -> requireSameCoordinatorRelease(verified, other));
+            return icebergMixedQualification(verified);
+        });
+    }
+
+    private static org.pangrova.protocol.catalog.IcebergMixedReadQualification icebergMixedQualification(
+            TrustedReleaseEvidence.VerifiedRole verified) {
+        if (verified.acceptance().role() != TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ) {
+            throw new IllegalArgumentException("Expected independent original Iceberg mixed READ acceptance");
+        }
+        return new org.pangrova.protocol.catalog.IcebergMixedReadQualification(verified.acceptance().cohorts(),
+                verified.acceptance().acceptanceSha256(), verified.observedArtifacts().inventorySha256());
     }
 
     /** Previously installed Dataset roles do not imply the independent history role. */

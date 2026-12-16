@@ -285,6 +285,8 @@ message QualifiedIcebergEqualityRead {
   bytes scope_sha256 = 2;
   uint64 maximum_decoded_keys = 3;
   uint64 maximum_encoded_key_bytes = 4;
+  // Worker-local evidence for the independently qualified retained v2 mixed reader.
+  optional uint64 maximum_decoded_position_rows = 5;
 }
 
 message QualifiedLanceOssSelectedRead {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <roaring.hh>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -71,6 +72,11 @@ class DeleteFileReader {
   // For an independently admitted immutable dependency. No pathname-based
   // reopen, alternate decoder pool, or ordinary storage fallback is allowed.
   // Verify the accepted bytes before any row may be treated as deleted.
+  static std::vector<int64_t> readExactPositions(
+      const std::shared_ptr<pangrova::resource::ExactSourceReadFile>& file,
+      std::string_view acceptedContentSha256, std::string_view dataFilePath,
+      uint64_t originalRecordCount, uint64_t originalDataRows, uint64_t remainingDecodedRows);
+
   static std::unordered_set<std::string> readExactEqualityKeys(
       const std::shared_ptr<pangrova::resource::ExactSourceReadFile>& file,
       std::string_view acceptedContentSha256, const std::vector<std::string>& equalityColumns,

@@ -17,6 +17,7 @@ import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
@@ -643,6 +644,65 @@ class IcebergRetainedFileIOTest {
         }
     }
 
+    @Test
+    @Timeout(90)
+    void mixedSdkDeletesMakePrivateCandidateButRemainUnavailableToExistingReaders() throws Exception {
+        try (var ca = new TestTlsAuthority(directory);
+                var wire = versionedWire(TestHttpsEndpoint.serverContext(
+                        ca.root(), ca.issue("sdk-mixed-delete-inputs", "localhost", false)));
+                var writer = provider(TestHttpsEndpoint.trustContext(ca.root()));
+                var staging = new StagedFileIO(directory.resolve("mixed-delete-inputs"))) {
+            var trust = TestHttpsEndpoint.trustContext(ca.root());
+            var declaration = new SourceCatalogDeclaration(new SourceCatalogDeployment("lake", "original", 1),
+                    "iceberg", Map.of("type", "jdbc", "warehouse", "oss://fixture-bucket/",
+                            "native.storage.oss.endpoint", wire.endpoint(), "native.storage.oss.region", "cn-hangzhou",
+                            "native.storage.oss.path-style-access", "true"), java.util.Set.of());
+            var location = IcebergReservedWritePlan.location(declaration, ROOT);
+            var retained = equalityCandidate(staging, writer.accessor(location.profile()), location, declaration, 1,
+                    true);
+            assertThat(retained.members()).containsKeys(ROOT + "/data/original-equality.parquet",
+                    ROOT + "/data/original-position.parquet");
+            wire.clearRequests();
+            assertThatThrownBy(() -> IcebergRetainedFileScan.planEqualityQualification(retained,
+                    () -> provider(trust), SplitPlanningBudget.standard(), 65_536))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("dependency lacks an exact equality identity");
+            assertThat(wire.requests()).filteredOn(request -> request.method().equals("GET"))
+                    .noneSatisfy(request -> assertThat(request.path()).endsWith(".parquet"));
+            var candidates = IcebergRetainedFileScan.planEqualityQualification(retained,
+                    () -> provider(trust), SplitPlanningBudget.standard(), 65_536, true);
+            assertThat(candidates).singleElement().satisfies(qualified -> {
+                var split = qualified.sealedSplit();
+                assertThat(org.pangrova.protocol.source.ExactSourceReadContract.inspectIcebergMixedCandidate(split))
+                        .isEqualTo(retained.members().get(ROOT + "/" + DATA).revision());
+                assertThatThrownBy(() -> org.pangrova.protocol.source.ExactSourceReadContract
+                        .inspectIcebergEqualityCandidate(split)).isInstanceOf(IllegalArgumentException.class);
+                var deleted = split.getFileDetail().getIceberg().getDeleteFilesList();
+                assertThat(deleted).hasSize(2);
+                assertThat(deleted.get(0).hasEqualityDependency()).isTrue();
+                var position = deleted.get(1).getPositionDependency();
+                assertThat(position.getDataRecordCount()).isEqualTo(3);
+                assertThat(org.pangrova.protocol.storage.ObjectRevisionCodec.decode(position.getOriginalRevision()))
+                        .isEqualTo(retained.members().get(ROOT + "/data/original-position.parquet").revision());
+                assertThat(deleted.get(1).getRecordCount()).isEqualTo(1);
+            });
+            var emitted = new ArrayList<org.pangrova.protocol.v2.DataSplit>();
+            var source = IcebergRetainedFileScan.open(retained, () -> provider(trust), null, null,
+                    SplitPlanningBudget.standard(), false, true, ignored -> {});
+            try {
+                while (!source.isFinished()) {
+                    source.getNextBatch(2).forEach(split -> emitted.add(
+                            org.pangrova.protocol.source.CanonicalConnectorSplit.from(split)));
+                }
+            } finally {
+                source.close();
+            }
+            assertThat(emitted).hasSize(2).filteredOn(
+                    org.pangrova.protocol.source.IcebergMixedReadContract::hasPositions)
+                    .singleElement().isEqualTo(candidates.get(0).sealedSplit());
+        }
+    }
+
     private static long dataGets(OssVersionedObjectFixture wire) {
         return wire.requests().stream()
                 .filter(request -> request.method().equals("GET") && request.path().endsWith(DATA)).count();
@@ -655,12 +715,20 @@ class IcebergRetainedFileIOTest {
 
     private static RetainedIcebergSnapshot equalityCandidate(StagedFileIO staging, ObjectStoreAccessor accessor,
             ObjectLocation location, SourceCatalogDeclaration declaration, int deleteCount) throws IOException {
+        return equalityCandidate(staging, accessor, location, declaration, deleteCount, false);
+    }
+
+    private static RetainedIcebergSnapshot equalityCandidate(StagedFileIO staging, ObjectStoreAccessor accessor,
+            ObjectLocation location, SourceCatalogDeclaration declaration, int deleteCount, boolean includePosition)
+            throws IOException {
         var operations = new StagedOperations(staging);
         var table = new BaseTable(operations, "sdk-equality-candidate");
         String dataUri = ROOT + "/" + DATA;
         String replacementUri = ROOT + "/data/replacement.parquet";
-        table.newFastAppend().appendFile(candidateData(staging, dataUri)).commit();
-        var rowDelta = table.newRowDelta().addRows(candidateData(staging, replacementUri));
+        var original = includePosition ? candidateData(staging, dataUri, 41, 42, 43)
+                : candidateData(staging, dataUri, 41);
+        table.newFastAppend().appendFile(original).commit();
+        var rowDelta = table.newRowDelta().addRows(candidateData(staging, replacementUri, 41));
         var deleteUris = new ArrayList<String>();
         for (int ordinal = 0; ordinal < deleteCount; ordinal++) {
             String name = ordinal == 0 ? "original-equality.parquet" : "extra-equality-" + ordinal + ".parquet";
@@ -674,8 +742,26 @@ class IcebergRetainedFileIOTest {
             rowDelta.addDeletes(equality.toDeleteFile());
             deleteUris.add(equalityUri);
         }
+        if (includePosition) {
+            String uri = ROOT + "/data/original-position.parquet";
+            var position = positionWriter(staging.newOutputFile(uri), SPEC);
+            try (position) {
+                position.write(PositionDelete.<Record>create().set(dataUri, 1));
+            }
+            rowDelta.addDeletes(position.toDeleteFile());
+            deleteUris.add(uri);
+        }
         rowDelta.commit();
         var snapshot = table.currentSnapshot();
+        if (includePosition) {
+            // Position 1 belongs to the original file, not the batch after id=41 was removed.
+            // Project away the equality key and assert exact surviving labels, not just COUNT.
+            try (var rows = IcebergGenerics.read(table).useSnapshot(snapshot.snapshotId()).select("label").build()) {
+                var labels = new ArrayList<String>();
+                rows.forEach(row -> labels.add(row.getField("label").toString()));
+                assertThat(labels).containsExactlyInAnyOrder("row-43", "row-41");
+            }
+        }
         String metadata = ROOT + "/metadata/equality-candidate.metadata.json";
         TableMetadataParser.write(operations.current(), staging.newOutputFile(metadata));
 
@@ -699,12 +785,12 @@ class IcebergRetainedFileIOTest {
                 CatalogObjectMembership.retained(scope, receipts.iterator()).digest(scope), members);
     }
 
-    private static DataFile candidateData(StagedFileIO staging, String uri) throws IOException {
+    private static DataFile candidateData(StagedFileIO staging, String uri, long... ids) throws IOException {
         Path path = staging.local(uri);
         Files.createDirectories(path.getParent());
-        writeParquet(path, 41);
+        writeParquet(path, ids);
         return DataFiles.builder(SPEC).withPath(uri).withFormat("PARQUET")
-                .withFileSizeInBytes(Files.size(path)).withRecordCount(1).build();
+                .withFileSizeInBytes(Files.size(path)).withRecordCount(ids.length).build();
     }
 
     private static EqualityDeleteWriter<Record> equalityWriter(OutputFile output, PartitionSpec spec) throws IOException {

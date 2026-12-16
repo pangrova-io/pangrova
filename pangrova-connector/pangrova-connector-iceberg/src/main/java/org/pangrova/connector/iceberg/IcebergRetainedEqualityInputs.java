@@ -14,12 +14,17 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 
-/** Private candidate closure of one SDK-selected data file and its ordered equality deletes. */
+/** Private candidate closure of one SDK-selected data file and its exact v2 deletes. */
 record IcebergRetainedEqualityInputs(ExactReceipt data, long dataSequence,
-        List<DeleteInput> deletes) {
+        List<DeleteInput> deletes, List<PositionInput> positions) {
 
     record DeleteInput(ExactReceipt receipt, long dataSequence, long records,
             List<IcebergRetainedEqualityProjection.PhysicalField> fields) {}
+
+    record PositionInput(ExactReceipt receipt, long dataSequence, long records, long dataRecords) {}
+
+    private record PlannedDelete(ExactReceipt receipt, long sequence, long records,
+            List<IcebergEqualityKeyFields.EqualityFieldMapping> keys) {}
 
     List<DeleteFileDetail> dependencyDetails() {
         return IcebergRetainedEqualityWire.dependencies(this);
@@ -28,6 +33,12 @@ record IcebergRetainedEqualityInputs(ExactReceipt data, long dataSequence,
     static IcebergRetainedEqualityInputs inspect(FileScanTask task, Schema schema,
             RetainedIcebergSnapshot retained, IcebergRetainedFileIO files,
             IcebergRetainedEqualityProjection.FooterBudget budget) throws IOException {
+        return inspect(task, schema, retained, files, budget, false);
+    }
+
+    static IcebergRetainedEqualityInputs inspect(FileScanTask task, Schema schema,
+            RetainedIcebergSnapshot retained, IcebergRetainedFileIO files,
+            IcebergRetainedEqualityProjection.FooterBudget budget, boolean mixedPlanning) throws IOException {
         var dataFile = task.file();
         var data = requireMember(retained, dataFile.location(), dataFile.fileSizeInBytes());
         files.requireRevision(data.uri(), data.revision());
@@ -36,30 +47,46 @@ record IcebergRetainedEqualityInputs(ExactReceipt data, long dataSequence,
                 || dataSequence > retained.sequence()) {
             throw new IllegalArgumentException("Iceberg equality candidate needs an original Parquet data sequence");
         }
-        var inputs = new ArrayList<DeleteInput>();
+        var plans = new ArrayList<PlannedDelete>();
+        var positions = new ArrayList<PositionInput>();
         var seen = new HashSet<String>();
-        IcebergRetainedEqualityProjection.DataFooter dataFooter = null;
+        // Validate the entire original dependency roster before spending any data/footer I/O.
         for (var delete : task.deletes()) {
             Long sequence = delete.dataSequenceNumber();
-            if (delete.content() != FileContent.EQUALITY_DELETES || delete.format() != FileFormat.PARQUET
-                    || sequence == null || sequence <= dataSequence || sequence > retained.sequence()
-                    || delete.recordCount() < 0 || !seen.add(delete.location())) {
+            boolean position = mixedPlanning && delete.content() == FileContent.POSITION_DELETES;
+            if ((!position && delete.content() != FileContent.EQUALITY_DELETES)
+                    || delete.format() != FileFormat.PARQUET || delete.contentOffset() != null
+                    || delete.contentSizeInBytes() != null || sequence == null
+                    || sequence < dataSequence || (!position && sequence.equals(dataSequence))
+                    || sequence > retained.sequence() || delete.recordCount() < 0
+                    || data.uri().equals(delete.location()) || !seen.add(delete.location())) {
                 throw new IllegalArgumentException("Iceberg candidate dependency lacks an exact equality identity");
             }
             var receipt = requireMember(retained, delete.location(), delete.fileSizeInBytes());
             files.requireRevision(receipt.uri(), receipt.revision());
-            var keys = IcebergEqualityKeyFields.bind(delete.equalityFieldIds(), task.spec().schema(), schema);
-            if (dataFooter == null) {
-                dataFooter = IcebergRetainedEqualityProjection.readData(
-                        files, data.uri(), data.revision().sizeBytes(), budget);
+            if (position) {
+                if (dataFile.recordCount() < 0 || (delete.equalityFieldIds() != null
+                        && !delete.equalityFieldIds().isEmpty())) {
+                    throw new IllegalArgumentException("Iceberg position delete lacks its original v2 SDK metadata");
+                }
+                positions.add(new PositionInput(receipt, sequence, delete.recordCount(), dataFile.recordCount()));
+                continue;
             }
-            var fields = dataFooter.resolveDelete(receipt.uri(), receipt.revision().sizeBytes(), keys);
-            inputs.add(new DeleteInput(receipt, sequence, delete.recordCount(), fields));
+            var keys = IcebergEqualityKeyFields.bind(delete.equalityFieldIds(), task.spec().schema(), schema);
+            plans.add(new PlannedDelete(receipt, sequence, delete.recordCount(), keys));
         }
-        if (inputs.isEmpty()) {
+        if (plans.isEmpty()) {
             throw new IllegalArgumentException("Iceberg equality candidate has no delete dependencies");
         }
-        return new IcebergRetainedEqualityInputs(data, dataSequence, List.copyOf(inputs));
+        var dataFooter = IcebergRetainedEqualityProjection.readData(
+                files, data.uri(), data.revision().sizeBytes(), budget);
+        var inputs = new ArrayList<DeleteInput>(plans.size());
+        for (var plan : plans) {
+            var receipt = plan.receipt();
+            var fields = dataFooter.resolveDelete(receipt.uri(), receipt.revision().sizeBytes(), plan.keys());
+            inputs.add(new DeleteInput(receipt, plan.sequence(), plan.records(), fields));
+        }
+        return new IcebergRetainedEqualityInputs(data, dataSequence, List.copyOf(inputs), List.copyOf(positions));
     }
 
     private static ExactReceipt requireMember(

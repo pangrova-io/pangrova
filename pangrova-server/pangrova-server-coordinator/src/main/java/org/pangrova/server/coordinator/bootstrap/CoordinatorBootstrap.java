@@ -29,6 +29,7 @@ import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.metadata.WorkerNativeDatasetControl;
+import org.pangrova.protocol.catalog.IcebergEqualityReadQualification;
 import org.pangrova.protocol.catalog.LanceOssBlobReadQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores;
@@ -90,7 +91,9 @@ public final class CoordinatorBootstrap {
     private MetadataBootstrap metadataBootstrap;
     private PluginConnectorHandleFactory connectorHandleFactory;
     private NativeDatasetControlBootstrap nativeDatasetControl;
-    private org.pangrova.protocol.catalog.IcebergEqualityReadQualification icebergEqualityRead;
+    @javax.annotation.concurrent.GuardedBy("this")
+    private IcebergEqualityReadQualification icebergEqualityRead;
+    private org.pangrova.protocol.catalog.IcebergMixedReadQualification icebergMixedRead;
     private java.util.Optional<IcebergCompactionCatalogs> icebergCompactionCatalogs = java.util.Optional.empty();
     private org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease<
             org.pangrova.protocol.catalog.PaimonCatalogFormat> paimonFormatLease;
@@ -234,17 +237,24 @@ public final class CoordinatorBootstrap {
 
     /** Starts configured subsystems and rolls back all owned resources if any phase fails. */
     public void start() {
-        lifecycle.beginStart();
+        IcebergEqualityReadQualification equalityRead;
+        org.pangrova.protocol.catalog.IcebergMixedReadQualification mixedRead;
+        synchronized (this) {
+            lifecycle.beginStart();
+            equalityRead = icebergEqualityRead;
+            mixedRead = icebergMixedRead;
+        }
         boolean succeeded = false;
         try {
-            startOwned();
+            startOwned(equalityRead, mixedRead);
             succeeded = true;
         } finally {
             lifecycle.endStart(succeeded);
         }
     }
 
-    private void startOwned() {
+    private void startOwned(IcebergEqualityReadQualification equalityRead,
+            org.pangrova.protocol.catalog.IcebergMixedReadQualification mixedRead) {
         config.requireAuthenticatedTenancy();
         LOG.info("event=coordinator_bootstrap_start coordinatorId={} role={}",
                 config.coordinatorId(), config.role());
@@ -252,7 +262,7 @@ public final class CoordinatorBootstrap {
         try {
             observability = new ObservabilityBootstrap(config);
             observability.start();
-            startMetadata();
+            startMetadata(equalityRead, mixedRead);
             bindExecutionAuthority();
             startRoleSubsystems();
             LOG.info("event=coordinator_bootstrap_completed coordinatorId={} role={}",
@@ -576,7 +586,8 @@ public final class CoordinatorBootstrap {
         return java.util.Optional.of(roles.control(dependencies));
     }
 
-    private void startMetadata() {
+    private void startMetadata(IcebergEqualityReadQualification equalityRead,
+            org.pangrova.protocol.catalog.IcebergMixedReadQualification mixedRead) {
         if (!config.metadataEnabled()) {
             if (releasePolicies.realtimeEvents().present() || !releasePolicies.externalRegistrations().isEmpty()) {
                 throw new IllegalStateException("Qualified realtime event roles require the durable metadata owner");
@@ -610,8 +621,11 @@ public final class CoordinatorBootstrap {
                     modelAuthority, secretResolver,
                     new PaimonMowPlacement(compactionDeployment == null ? java.util.List.of()
                             : compactionDeployment.paimonMow()).catalogPolicy());
-            if (icebergEqualityRead != null) {
-                nativeDatasetControl.installIcebergEqualityRead(icebergEqualityRead, nativeReadReceiptPorts);
+            if (equalityRead != null) {
+                nativeDatasetControl.installIcebergEqualityRead(equalityRead, nativeReadReceiptPorts);
+            }
+            if (mixedRead != null) {
+                nativeDatasetControl.installIcebergMixedRead(mixedRead, nativeReadReceiptPorts);
             }
             releasePolicies.realtimeEvents().install(nativeDatasetControl);
             releasePolicies.generatedSource().ifPresent(role -> role.install(nativeDatasetControl));
@@ -993,9 +1007,8 @@ public final class CoordinatorBootstrap {
     }
 
     /** Receives only the already verified signed profile from the packaged startup owner. */
-    synchronized void configureIcebergEqualityRead(
-            org.pangrova.protocol.catalog.IcebergEqualityReadQualification qualification) {
-        if (icebergEqualityRead != null || nativeDatasetControl != null) {
+    synchronized void configureIcebergEqualityRead(IcebergEqualityReadQualification qualification) {
+        if (icebergEqualityRead != null || !lifecycle.canConfigureStartup()) {
             throw new IllegalStateException("Iceberg equality release must be configured once before startup");
         }
         if (!config.role().isQuery() || !config.metadataEnabled() || !config.tenantEnabled()
@@ -1005,6 +1018,20 @@ public final class CoordinatorBootstrap {
         }
         config.requireAuthenticatedTenancy();
         icebergEqualityRead = java.util.Objects.requireNonNull(qualification);
+    }
+
+    synchronized void configureIcebergMixedRead(
+            org.pangrova.protocol.catalog.IcebergMixedReadQualification qualification) {
+        if (icebergMixedRead != null || !lifecycle.canConfigureStartup()) {
+            throw new IllegalStateException("Iceberg mixed release must be configured once before startup");
+        }
+        if (!config.role().isQuery() || !config.metadataEnabled() || !config.tenantEnabled()
+                || config.shuffleTlsConfig() == null || config.transport().fileCustodyPeerRoster().isEmpty()
+                || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+            throw new IllegalArgumentException("Iceberg mixed READ requires authenticated durable query control");
+        }
+        config.requireAuthenticatedTenancy();
+        icebergMixedRead = java.util.Objects.requireNonNull(qualification);
     }
 
     /** Independent verified Paimon OSS authority; default startup never supplies this read role. */

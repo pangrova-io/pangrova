@@ -488,10 +488,23 @@ void PangrovaVeloxDataSource::prepareSplitDeletes(const split::SplitConfig& conf
     }
     const auto& group = *config.exact_iceberg_equality;
     delete_filter::EqualityDeleteKeyBudget bounds(group.maximumDecodedKeys(), group.maximumEncodedKeyBytes());
+    auto remainingPositionRows = group.maximumDecodedPositionRows();
     for (size_t ordinal = 0; ordinal < config.iceberg->delete_files.size(); ++ordinal) {
       const auto& deletion = config.iceberg->delete_files[ordinal];
-      if (!deletion.retained_equality || deletion.file_path != group.dependency(ordinal).uri) {
-        throw std::invalid_argument("Exact Iceberg equality read has a different dependency");
+      if (deletion.file_path != group.dependency(ordinal).uri ||
+          deletion.retained_equality.has_value() == deletion.retained_position.has_value()) {
+        throw std::invalid_argument("Exact Iceberg read has a different delete dependency");
+      }
+      const auto handle = resource::ExactSourceReadFile::openIcebergEqualityMember(
+          group, ordinal, read_budget_, pool_->shared_from_this(), cancellation_token_);
+      if (deletion.retained_position) {
+        const auto& position = *deletion.retained_position;
+        const auto recordCount = static_cast<uint64_t>(deletion.record_count);
+        auto positions = delete_filter::DeleteFileReader::readExactPositions(handle, position.content_sha256,
+            group.data().uri, recordCount, position.data_record_count, remainingPositionRows);
+        remainingPositionRows -= recordCount;
+        delete_filters_.push_back(std::make_unique<delete_filter::PositionDeleteFilter>(std::move(positions)));
+        continue;
       }
       const auto& evidence = *deletion.retained_equality;
       std::vector<std::string> dataColumns;
@@ -500,8 +513,6 @@ void PangrovaVeloxDataSource::prepareSplitDeletes(const split::SplitConfig& conf
         dataColumns.push_back(column.data_column);
         deleteColumns.push_back(column.delete_column);
       }
-      const auto handle = resource::ExactSourceReadFile::openIcebergEqualityMember(
-          group, ordinal, read_budget_, pool_->shared_from_this(), cancellation_token_);
       std::vector<facebook::velox::TypePtr> types;
       auto keys = delete_filter::DeleteFileReader::readExactEqualityKeys(
           handle, evidence.content_sha256, deleteColumns, bounds, &types);

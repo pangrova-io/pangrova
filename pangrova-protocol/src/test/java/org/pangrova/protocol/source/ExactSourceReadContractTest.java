@@ -9,6 +9,8 @@ import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.catalog.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.IcebergMixedReadQualification;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.DeleteFileDetail;
@@ -229,6 +231,62 @@ class ExactSourceReadContractTest {
                 .setVersionId("delete-b");
         assertThatThrownBy(() -> ExactSourceReadContract.inspectIcebergEqualityCandidate(tampered.build()))
                 .isInstanceOf(IllegalArgumentException.class);
+        var positionRevision = new ExactObjectRevision(
+                StorageType.S3, SCOPE, "warehouse/position.parquet", "position-a", SIZE);
+        var position = DeleteFileDetail.newBuilder().setDeleteType(DeleteFileType.DELETE_FILE_TYPE_POSITION)
+                .setOpaqueLocation(root + "/position.parquet").setRecordCount(1)
+                .setFileSize(SIZE).setDataSequenceNumber(9);
+        position.getPositionDependencyBuilder().setOriginalRevision(ObjectRevisionCodec.encode(positionRevision))
+                .setContentSha256(ByteString.copyFrom(new byte[32])).setDataRecordCount(5);
+        var mixed = ExactSourceReadContract.sealIcebergMixedCandidate(base, List.of(dependency, position.build()));
+        assertThat(ExactSourceReadContract.inspectIcebergMixedCandidate(mixed)).isEqualTo(data);
+        assertThat(mixed.getSplitId()).isNotEqualTo(sealed.getSplitId());
+        assertThatThrownBy(() -> ExactSourceReadContract.require(mixed)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ExactSourceReadContract.inspectIcebergEqualityCandidate(mixed))
+                .isInstanceOf(IllegalArgumentException.class);
+        var mixedRequest = request.clone().clearSplits().addSplits(mixed).build();
+        assertThatThrownBy(() -> CanonicalTaskRequests.requireTaskReadersSupported(mixedRequest))
+                .hasMessageContaining("bounded original READ grant");
+        var granted = mixedRequest.toBuilder();
+        granted.getResourceGrantBuilder().setObjectStoreReadBytes(3 * SIZE).setNativeMemoryBytes(4096);
+        assertThat(IcebergMixedReadContract.requireTask(granted.build(), 1, 1024)).isEqualTo(mixed);
+        assertThatThrownBy(() -> IcebergMixedReadContract.requireTask(granted.build(), 1024, 1024))
+                .hasMessageContaining("bounded original READ grant");
+        granted.getResourceGrantBuilder().setObjectStoreReadBytes(6 * SIZE);
+        assertThatThrownBy(() -> IcebergMixedReadContract.requireTask(granted.clone().addSplits(mixed).build(),
+                1, 1024)).hasMessageContaining("original decoder grant");
+        granted.getResourceGrantBuilder().setObjectStoreReadBytes(3 * SIZE - 1);
+        assertThatThrownBy(() -> IcebergMixedReadContract.requireTask(granted.build(), 1, 1024))
+                .hasMessageContaining("original I/O grant");
+        assertThatThrownBy(() -> ExactSourceReadContract.sealIcebergMixedCandidate(base,
+                List.of(position.build(), dependency))).isInstanceOf(IllegalArgumentException.class);
+        var worker = new WorkerExecutionIdentity("11111111-1111-1111-1111-111111111111",
+                "22222222-2222-2222-2222-222222222222");
+        var tenant = mixedRequest.getSecurity().getTenantId();
+        var cohort = IcebergMixedReadQualification.cohort(mixed, tenant, worker);
+        var qualification = new IcebergMixedReadQualification(
+                java.util.Set.of(cohort), "a".repeat(64), "b".repeat(64));
+        granted.getResourceGrantBuilder().setObjectStoreReadBytes(3 * SIZE).setNativeMemoryBytes(8L * 1024 * 1024);
+        granted.getAttemptBuilder().setWorkerExecutionIdentity(worker.toProto());
+        assertThat(qualification.requireOriginalTask(granted.build(), worker)).isEqualTo(mixed);
+        CanonicalTaskRequests.requireTaskReadersSupported(granted.build());
+        var differentWorker = new WorkerExecutionIdentity(worker.admissionDomainId(),
+                "33333333-3333-3333-3333-333333333333");
+        granted.getAttemptBuilder().setWorkerExecutionIdentity(differentWorker.toProto());
+        assertThatThrownBy(() -> qualification.requireOriginalTask(granted.build(), differentWorker))
+                .hasMessageContaining("accepted Worker cohort");
+        assertThatThrownBy(() -> new IcebergMixedReadQualification(
+                java.util.Set.of("ICEBERG112:EQUALITY_READ_V1:" + "a".repeat(64)), "a".repeat(64), "b".repeat(64)))
+                .isInstanceOf(IllegalArgumentException.class);
+        var changedMixed = mixed.toBuilder();
+        changedMixed.getFileDetailBuilder().getIcebergBuilder().getDeleteFilesBuilder(1)
+                .getPositionDependencyBuilder().getOriginalRevisionBuilder().setVersionId("position-b");
+        assertThatThrownBy(() -> ExactSourceReadContract.inspectIcebergMixedCandidate(changedMixed.build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        position.getPositionDependencyBuilder().clearDataRecordCount();
+        assertThatThrownBy(() -> ExactSourceReadContract.sealIcebergMixedCandidate(base,
+                List.of(dependency, position.build()))).isInstanceOf(IllegalArgumentException.class);
+
         tampered.getFileDetailBuilder().getIcebergBuilder().clearDeleteFiles();
         assertThatThrownBy(() -> ExactSourceReadContract.require(tampered.build()))
                 .hasMessageContaining("identity differs");

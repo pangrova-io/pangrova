@@ -59,16 +59,14 @@ std::shared_ptr<facebook::velox::ReadFile> openDeleteFile(
   return file_system->openFileForRead(normalized);
 }
 
-}  // namespace
-
-std::vector<int64_t> DeleteFileReader::readPositions(
+std::vector<int64_t> readPositionsWithin(
     const std::string& deleteFilePath,
-    const std::string& dataFilePath,
-    const pangrova::velox::MetadataReadContext* reads) {
-  auto standalonePool = reads ? nullptr : standaloneDeleteReaderPool();
-  auto& pool = reads ? reads->requireMemoryPool() : *standalonePool;
-  auto format = resolveDeleteFileFormat(deleteFilePath);
-
+    std::string_view dataFilePath,
+    facebook::velox::memory::MemoryPool& pool,
+    facebook::velox::dwio::common::FileFormat format,
+    const std::function<std::shared_ptr<facebook::velox::ReadFile>()>& open,
+    const std::function<void()>& checkpoint,
+    const uint64_t* exactRows, uint64_t originalDataRows) {
   // Open the delete file with Velox native reader.
   facebook::velox::dwio::common::ReaderOptions readerOpts(&pool);
   readerOpts.setFileFormat(format);
@@ -79,13 +77,23 @@ std::vector<int64_t> DeleteFileReader::readPositions(
         facebook::velox::dwio::common::getReaderFactory(format)
             ->createReader(
                 std::make_unique<facebook::velox::dwio::common::BufferedInput>(
-                    reads ? reads->open(deleteFilePath) : openDeleteFile(deleteFilePath),
-                    pool),
+                    open(), pool),
                 readerOpts);
   } catch (const std::exception& e) {
     throw std::runtime_error(
         "Cannot open position delete file: path=" + deleteFilePath +
         ", error=" + e.what());
+  }
+
+  // Retained positional deletes must expose the physical SDK columns, even for a zero-row file.
+  if (exactRows) {
+    const auto& physical = reader->rowType();
+    const auto path = physical->getChildIdxIfExists("file_path");
+    const auto ordinal = physical->getChildIdxIfExists("pos");
+    if (!path || !ordinal || physical->childAt(*path)->kind() != facebook::velox::TypeKind::VARCHAR ||
+        physical->childAt(*ordinal)->kind() != facebook::velox::TypeKind::BIGINT) {
+      throw std::invalid_argument("Invalid retained Iceberg position delete schema");
+    }
   }
 
   // Position delete schema: (file_path: VARCHAR, pos: BIGINT).
@@ -109,9 +117,10 @@ std::vector<int64_t> DeleteFileReader::readPositions(
   // Read batches and filter by dataFilePath.
   std::vector<int64_t> positions;
   constexpr uint64_t kBatchSize = 4096;
+  uint64_t decodedRows = 0;
 
   while (true) {
-    if (reads) reads->checkpoint();
+    checkpoint();
     auto result =
         facebook::velox::BaseVector::create(outputType, 0, &pool);
     uint64_t rowsRead = rowReader->next(kBatchSize, result);
@@ -121,6 +130,13 @@ std::vector<int64_t> DeleteFileReader::readPositions(
         std::dynamic_pointer_cast<facebook::velox::RowVector>(result);
     if (!rowVector) {
       throw std::runtime_error("Delete reader returned a non-row batch: " + deleteFilePath);
+    }
+    if (exactRows) {
+      const auto batchRows = static_cast<uint64_t>(rowVector->size());
+      if (batchRows > *exactRows - decodedRows) {
+        throw std::invalid_argument("Iceberg position delete exceeds its original record count");
+      }
+      decodedRows += batchRows;
     }
     // Parquet may return lazy, constant or dictionary children. Typed flat
     // access is valid only after materializing those encodings.
@@ -139,20 +155,59 @@ std::vector<int64_t> DeleteFileReader::readPositions(
 
     for (facebook::velox::vector_size_t i = 0;
          i < rowVector->size(); ++i) {
-      if (pathVector->isNullAt(i) || posVector->isNullAt(i)) continue;
+      if (pathVector->isNullAt(i) || posVector->isNullAt(i)) {
+        if (exactRows) throw std::invalid_argument("Iceberg position delete contains NULL");
+        continue;
+      }
+      if (exactRows && posVector->valueAt(i) < 0) {
+        throw std::invalid_argument("Iceberg position delete contains a negative position");
+      }
 
       auto filePath = pathVector->valueAt(i);
       // Match against dataFilePath. Empty dataFilePath means "all files".
       if (dataFilePath.empty() ||
           std::string_view(filePath.data(), filePath.size()) ==
               dataFilePath) {
-        positions.push_back(posVector->valueAt(i));
+        const auto position = posVector->valueAt(i);
+        if (exactRows && static_cast<uint64_t>(position) >= originalDataRows) {
+          throw std::invalid_argument("Iceberg position delete exceeds its original data row range");
+        }
+        positions.push_back(position);
       }
     }
   }
 
-  if (reads) reads->checkpoint();
+  checkpoint();
+  if (exactRows && decodedRows != *exactRows) {
+    throw std::invalid_argument("Iceberg position delete differs from its original record count");
+  }
   return positions;
+}
+
+}  // namespace
+
+std::vector<int64_t> DeleteFileReader::readPositions(
+    const std::string& deleteFilePath,
+    const std::string& dataFilePath,
+    const pangrova::velox::MetadataReadContext* reads) {
+  auto standalonePool = reads ? nullptr : standaloneDeleteReaderPool();
+  auto& pool = reads ? reads->requireMemoryPool() : *standalonePool;
+  return readPositionsWithin(deleteFilePath, dataFilePath, pool, resolveDeleteFileFormat(deleteFilePath),
+      [&] { return reads ? reads->open(deleteFilePath) : openDeleteFile(deleteFilePath); },
+      [&] { if (reads) reads->checkpoint(); }, nullptr, 0);
+}
+
+std::vector<int64_t> DeleteFileReader::readExactPositions(
+    const std::shared_ptr<pangrova::resource::ExactSourceReadFile>& file,
+    std::string_view acceptedContentSha256, std::string_view dataFilePath,
+    uint64_t originalRecordCount, uint64_t originalDataRows, uint64_t remainingDecodedRows) {
+  if (!file || dataFilePath.empty() || originalRecordCount > remainingDecodedRows) {
+    throw std::invalid_argument("Iceberg position delete requires an admitted file and original record budget");
+  }
+  file->requireContentSha256(acceptedContentSha256);
+  return readPositionsWithin(file->getName(), dataFilePath, file->requireDecodePool(),
+      facebook::velox::dwio::common::FileFormat::PARQUET, [&] { return file; },
+      [&] { file->requireActive(); }, &originalRecordCount, originalDataRows);
 }
 
 namespace {

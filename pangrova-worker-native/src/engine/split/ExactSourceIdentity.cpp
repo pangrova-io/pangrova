@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
@@ -487,6 +488,49 @@ std::string inspectPaimonExactSourceIdentity(const DataSplit& split) {
   return requireReceiptIdentity(split, receipt);
 }
 
+namespace {
+
+void requireIcebergDeleteScope(const DataSplit& source, const DeleteFileDetail& file,
+    const ExactObjectRevisionRef& base, const ExactObjectRevisionRef& original) {
+  const auto [bucket, key] = resource::requireExactObjectLocation(original.provider(), file.opaque_location(), false);
+  const auto [baseBucket, baseKey] = resource::requireExactObjectLocation(base.provider(), source.opaque_location(), false);
+  const auto [rootBucket, rootKey] = resource::requireExactObjectLocation(
+      base.provider(), source.iceberg_exact_table_root(), true);
+  const auto prefix = std::string(rootKey) + "/";
+  if (bucket != rootBucket || baseBucket != rootBucket || rootKey.empty() ||
+      key != original.object_key() || baseKey != base.object_key() || key == baseKey ||
+      !key.starts_with(prefix) || !baseKey.starts_with(prefix)) {
+    throw std::invalid_argument("Retained Iceberg delete dependency differs from its original table root");
+  }
+}
+
+}  // namespace
+
+IcebergPositionDependencyConfig requireIcebergPositionDependencyShape(
+    const DataSplit& source, const DeleteFileDetail& file) {
+  const auto& evidence = file.position_dependency();
+  const auto& original = evidence.original_revision();
+  const auto& base = source.exact_source_revision();
+  const auto& iceberg = source.file_detail().iceberg();
+  if (!source.has_file_detail() || !source.file_detail().has_iceberg() ||
+      !source.has_iceberg_exact_table_root() || !source.has_exact_source_revision() ||
+      !file.has_position_dependency() || file.has_equality_dependency() ||
+      file.delete_type() != DELETE_FILE_TYPE_POSITION || !file.equality_field_ids().empty() ||
+      !file.equality_fields().empty() || !file.deletion_vector_location().empty() ||
+      !known(file) || !known(evidence) || !resource::validExactObjectRevisionEnvelope(base) ||
+      !evidence.has_original_revision() || !resource::validExactObjectRevisionEnvelope(original) ||
+      original.provider() != base.provider() || original.scope_sha256() != base.scope_sha256() ||
+      evidence.content_sha256().size() != 32 || !evidence.has_data_record_count() ||
+      evidence.data_record_count() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+      file.file_size() <= 0 || original.size_bytes() != static_cast<uint64_t>(file.file_size()) ||
+      file.record_count() < 0 || iceberg.data_sequence_number() < 0 ||
+      file.data_sequence_number() < iceberg.data_sequence_number()) {
+    throw std::invalid_argument("Invalid retained Iceberg position dependency descriptor");
+  }
+  requireIcebergDeleteScope(source, file, base, original);
+  return {original.SerializeAsString(), evidence.content_sha256(), evidence.data_record_count()};
+}
+
 IcebergEqualityDependencyConfig requireIcebergEqualityDependencyShape(
     const DataSplit& source, const DeleteFileDetail& file) {
   const auto& evidence = file.equality_dependency();
@@ -494,7 +538,8 @@ IcebergEqualityDependencyConfig requireIcebergEqualityDependencyShape(
   const auto& base = source.exact_source_revision();
   const auto& iceberg = source.file_detail().iceberg();
   if (!source.has_file_detail() || !source.file_detail().has_iceberg() ||
-      !file.has_equality_dependency() || file.delete_type() != DELETE_FILE_TYPE_EQUALITY ||
+      !file.has_equality_dependency() || file.has_position_dependency() ||
+      file.delete_type() != DELETE_FILE_TYPE_EQUALITY ||
       !file.GetReflection()->GetUnknownFields(file).empty() ||
       !evidence.GetReflection()->GetUnknownFields(evidence).empty() ||
       !source.has_iceberg_exact_table_root() || !source.has_exact_source_revision() ||
@@ -509,16 +554,7 @@ IcebergEqualityDependencyConfig requireIcebergEqualityDependencyShape(
       evidence.fields_size() != file.equality_fields_size()) {
     throw std::invalid_argument("Invalid retained Iceberg equality dependency descriptor");
   }
-  const auto [bucket, key] = resource::requireExactObjectLocation(original.provider(), file.opaque_location(), false);
-  const auto [baseBucket, baseKey] = resource::requireExactObjectLocation(base.provider(), source.opaque_location(), false);
-  const auto [rootBucket, rootKey] = resource::requireExactObjectLocation(
-      base.provider(), source.iceberg_exact_table_root(), true);
-  const auto prefix = std::string(rootKey) + "/";
-  if (bucket != rootBucket || baseBucket != rootBucket || rootKey.empty() ||
-      key != original.object_key() || baseKey != base.object_key() || key == baseKey ||
-      !key.starts_with(prefix) || !baseKey.starts_with(prefix)) {
-    throw std::invalid_argument("Retained Iceberg equality dependency differs from its original table root");
-  }
+  requireIcebergDeleteScope(source, file, base, original);
   IcebergEqualityDependencyConfig result{original.SerializeAsString(), evidence.content_sha256(), {}};
   result.columns.reserve(evidence.fields_size());
   std::unordered_set<int32_t> fieldIds;
@@ -539,7 +575,9 @@ IcebergEqualityDependencyConfig requireIcebergEqualityDependencyShape(
   return result;
 }
 
-ExactSourceIdentity inspectIcebergEqualityCandidate(const DataSplit& original) {
+namespace {
+
+ExactSourceIdentity inspectIcebergDeleteCandidate(const DataSplit& original, bool mixed) {
   const auto& iceberg = original.file_detail().iceberg();
   if (!original.has_iceberg_exact_table_root() || original.has_paimon_exact_table_root() ||
       original.has_lance_exact_table_root() || iceberg.delete_files().empty()) {
@@ -554,15 +592,39 @@ ExactSourceIdentity inspectIcebergEqualityCandidate(const DataSplit& original) {
   base.set_split_id(identity(base, receipt));
   auto data = requireExactSourceIdentity(base);
   std::string_view previous;
+  std::optional<uint64_t> dataRows;
+  size_t equalityFiles = 0;
   for (const auto& file : iceberg.delete_files()) {
     if (!previous.empty() && previous >= file.opaque_location()) {
-      throw std::invalid_argument("Iceberg equality dependencies are not in unique canonical order");
+      throw std::invalid_argument("Iceberg delete dependencies are not in unique canonical order");
     }
-    (void)requireIcebergEqualityDependencyShape(original, file);
+    if (mixed && file.has_position_dependency()) {
+      const auto position = requireIcebergPositionDependencyShape(original, file);
+      if (dataRows && *dataRows != position.data_record_count) {
+        throw std::invalid_argument("Iceberg position dependencies disagree on the original data row count");
+      }
+      dataRows = position.data_record_count;
+    } else {
+      (void)requireIcebergEqualityDependencyShape(original, file);
+      ++equalityFiles;
+    }
     previous = file.opaque_location();
+  }
+  if (equalityFiles == 0 || (mixed && !dataRows)) {
+    throw std::invalid_argument("Iceberg mixed candidate requires both original delete dependency types");
   }
   data.read_name = exactCandidate;
   return data;
+}
+
+}  // namespace
+
+ExactSourceIdentity inspectIcebergEqualityCandidate(const DataSplit& original) {
+  return inspectIcebergDeleteCandidate(original, false);
+}
+
+ExactSourceIdentity inspectIcebergMixedCandidate(const DataSplit& original) {
+  return inspectIcebergDeleteCandidate(original, true);
 }
 
 ExactSourceIdentity requirePaimonExactDeletionVectorIdentity(const DataSplit& split) {
@@ -602,7 +664,13 @@ std::shared_ptr<const ExactIcebergEqualityReadContext> ExactIcebergEqualityReadC
     throw std::invalid_argument("Iceberg equality read requires its original admitted Worker task");
   }
   const auto& marker = storage->qualified_iceberg_equality_read();
-  auto data = inspectIcebergEqualityCandidate(split);
+  const auto& deletes = split.file_detail().iceberg().delete_files();
+  const bool mixed = std::any_of(deletes.begin(), deletes.end(),
+      [](const auto& file) { return file.has_position_dependency(); });
+  if (mixed && (!marker.has_maximum_decoded_position_rows() || marker.maximum_decoded_position_rows() == 0)) {
+    throw std::invalid_argument("Retained position dependency requires its independently admitted mixed reader");
+  }
+  auto data = mixed ? inspectIcebergMixedCandidate(split) : inspectIcebergEqualityCandidate(split);
   if (!known(marker) || marker.task_sha256().size() != originalTaskDigest.size() ||
       CRYPTO_memcmp(marker.task_sha256().data(), originalTaskDigest.data(), originalTaskDigest.size()) != 0 ||
       marker.scope_sha256() != data.scope_sha256 || marker.maximum_decoded_keys() < dependentSplits ||
@@ -613,13 +681,14 @@ std::shared_ptr<const ExactIcebergEqualityReadContext> ExactIcebergEqualityReadC
   }
   (void)requireExactSourceStorageRoute(data, *storage, tenant);
   std::vector<ExactSourceIdentity> dependencies;
-  const auto& deletes = split.file_detail().iceberg().delete_files();
   dependencies.reserve(deletes.size());
   for (const auto& file : deletes) {
-    const auto& revision = file.equality_dependency().original_revision();
+    const bool positional = file.has_position_dependency();
+    const auto& revision = positional ? file.position_dependency().original_revision()
+                                      : file.equality_dependency().original_revision();
     ExactSourceIdentity identity{data.provider, file.opaque_location(), revision.object_key(),
         revision.version_id(), data.scope_sha256, data.catalog,
-        data.read_name + ":equality:" + std::to_string(dependencies.size()),
+        data.read_name + (positional ? ":position:" : ":equality:") + std::to_string(dependencies.size()),
         revision.size_bytes(), data.table_root};
     (void)requireExactSourceStorageRoute(identity, *storage, tenant);
     dependencies.push_back(std::move(identity));

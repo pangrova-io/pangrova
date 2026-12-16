@@ -221,6 +221,23 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Installs only independently accepted mixed-read evidence on the original packaged Worker. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedIcebergMixedRead(
+            org.pangrova.protocol.catalog.IcebergMixedReadQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Iceberg mixed READ requires registered catalog control and mTLS");
+            }
+            refs.installIcebergMixedRead(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Explicit independent original official index role injection; no inventory alone authorizes it. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedOfficialIndex(String enrolledWorkerId,

@@ -207,10 +207,12 @@ final class IcebergAcceptedReads {
             ConnectorReadSelection binding, Constraint constraint, SplitPlanningBudget budget) {
         try {
             boolean equality = authority.filter(owner -> owner.supportsRetainedIcebergEquality(selected)).isPresent();
-            return IcebergRetainedFileScan.open(selected, stores, handle, constraint, budget, equality, table -> {
-                if (binding != null) IcebergReadBinder.validate(table, handle, binding);
-                else IcebergReadBinder.validateSelected(table, handle);
-            });
+            boolean mixed = authority.filter(owner -> owner.supportsRetainedIcebergMixed(selected)).isPresent();
+            return IcebergRetainedFileScan.open(selected, stores, handle, constraint, budget, equality, mixed,
+                    table -> {
+                        if (binding != null) IcebergReadBinder.validate(table, handle, binding);
+                        else IcebergReadBinder.validateSelected(table, handle);
+                    });
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot read the original Iceberg publication", failure);
         }

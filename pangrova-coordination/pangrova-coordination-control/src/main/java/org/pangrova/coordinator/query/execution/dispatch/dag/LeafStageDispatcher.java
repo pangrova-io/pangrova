@@ -481,7 +481,9 @@ final class LeafStageDispatcher {
                     || !input.boundPlan().operatorBindings().isEmpty()) {
                 throw new IllegalArgumentException("Iceberg equality requires its original READ stage");
             }
-            var original = splits.stream().filter(IcebergEqualityReadContract::isCandidate).findFirst().orElseThrow();
+            var original = splits.stream().filter(org.pangrova.protocol.source.IcebergMixedReadContract::hasPositions)
+                    .findFirst().orElseGet(() ->
+                            splits.stream().filter(IcebergEqualityReadContract::isCandidate).findFirst().orElseThrow());
             for (var split : splits) IcebergEqualityReadContract.requireSameSource(original, split);
             return Optional.of(worker -> retainedReadPlacement.supportsIcebergEqualityRead(
                     original, input.session().tenantId(), worker));

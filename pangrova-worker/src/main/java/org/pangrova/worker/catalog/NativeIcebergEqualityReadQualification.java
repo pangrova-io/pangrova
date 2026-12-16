@@ -3,7 +3,9 @@ package org.pangrova.worker.catalog;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.IcebergEqualityReadQualification;
+import org.pangrova.protocol.catalog.IcebergMixedReadQualification;
 import org.pangrova.protocol.source.IcebergEqualityReadContract;
+import org.pangrova.protocol.source.IcebergMixedReadContract;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.CanonicalTaskRequests;
@@ -23,34 +25,57 @@ public final class NativeIcebergEqualityReadQualification {
     private static final int KEY_ACCOUNTING_OVERHEAD_BYTES = 64;
 
     private final CurrentOwner owner;
-    private final IcebergEqualityReadQualification qualification;
+    private final Optional<IcebergEqualityReadQualification> qualification;
+    private final Optional<IcebergMixedReadQualification> mixedQualification;
 
     /** Binds the verified release to the Native inventory registered by the same process. */
     public NativeIcebergEqualityReadQualification(CurrentOwner owner,
             IcebergEqualityReadQualification qualification, CapabilityInventory registered) {
+        this(owner, Optional.of(qualification), Optional.empty(), registered);
+    }
+
+    /** Installs a separate signed mixed cohort; an equality-only proof is not accepted here. */
+    public NativeIcebergEqualityReadQualification(CurrentOwner owner,
+            IcebergMixedReadQualification qualification, CapabilityInventory registered) {
+        this(owner, Optional.empty(), Optional.of(qualification), registered);
+    }
+
+    private NativeIcebergEqualityReadQualification(CurrentOwner owner,
+            Optional<IcebergEqualityReadQualification> qualification,
+            Optional<IcebergMixedReadQualification> mixedQualification, CapabilityInventory registered) {
         this.owner = Objects.requireNonNull(owner);
-        this.qualification = Objects.requireNonNull(qualification);
+        this.qualification = qualification;
+        this.mixedQualification = mixedQualification;
         var installed = NativeCapabilityLoader.loadInventory().inventory();
         if (!installed.equals(registered)) {
             throw new IllegalStateException("Iceberg equality read requires its registered Native inventory");
         }
-        qualification.requireInventory(installed);
+        qualification.ifPresent(role -> role.requireInventory(installed));
+        mixedQualification.ifPresent(role -> role.requireInventory(installed));
     }
 
     /** Adds only original task-local readonly evidence to the authenticated envelope. */
     public TaskRequest prepare(TaskRequest original, WorkerCatalogRuntime catalogs) {
         CanonicalTaskRequests.validateForAdmission(original);
-        var source = IcebergEqualityReadContract.requireTask(original);
         requireCurrent(original);
+        boolean mixed = original.getSplitsList().stream().anyMatch(IcebergMixedReadContract::hasPositions);
+        var source = mixed ? mixedQualification.orElseThrow(
+                () -> new IllegalStateException("No independently qualified original Iceberg mixed READ owner"))
+                        .requireOriginalTask(original, owner.workerExecutionIdentity())
+                : IcebergEqualityReadContract.requireTask(original);
+        var equalityRole = mixed ? null : qualification.orElseThrow(
+                () -> new IllegalStateException("No independently qualified original Iceberg equality READ owner"));
+        long maximumKeys = mixed ? IcebergMixedReadQualification.MAXIMUM_EQUALITY_KEYS
+                : equalityRole.maximumDecodedKeys();
+        long maximumKeyBytes = mixed ? IcebergMixedReadQualification.MAXIMUM_EQUALITY_KEY_BYTES
+                : equalityRole.maximumEncodedKeyBytes();
         long memory = original.getResourceGrant().getNativeMemoryBytes();
         long dependentSplits = original.getSplitsList().stream()
                 .filter(IcebergEqualityReadContract::isCandidate).count();
-        if (catalogs == null || !qualification.supports(source, original.getSecurity().getTenantId(),
-                owner.workerExecutionIdentity()) || qualification.maximumEncodedKeyBytes() >= memory
-                || qualification.maximumDecodedKeys() < dependentSplits
-                || qualification.maximumEncodedKeyBytes() < dependentSplits
-                || qualification.maximumDecodedKeys()
-                        > (memory - qualification.maximumEncodedKeyBytes()) / KEY_ACCOUNTING_OVERHEAD_BYTES) {
+        if (catalogs == null || (!mixed && !equalityRole.supports(source, original.getSecurity().getTenantId(),
+                owner.workerExecutionIdentity())) || maximumKeyBytes >= memory || maximumKeys < dependentSplits
+                || maximumKeyBytes < dependentSplits
+                || maximumKeys > (memory - maximumKeyBytes) / KEY_ACCOUNTING_OVERHEAD_BYTES) {
             throw new IllegalStateException("Iceberg equality READ lacks its qualified original Worker budgets");
         }
         try (var lease = catalogs.leaseControl(source.getCatalog(), original.getSecurity(), Optional.empty())) {
@@ -59,12 +84,16 @@ public final class NativeIcebergEqualityReadQualification {
             lease.requireDatasetLocation(source.getIcebergExactTableRoot());
             for (var split : original.getSplitsList()) {
                 lease.requireDatasetLocation(split.getOpaqueLocation());
-                var route = IcebergEqualityReadContract.isCandidate(split)
-                        ? WorkerStorageRevisionScope.icebergEqualityFileLocation(split, storage)
-                        : WorkerStorageRevisionScope.sourceFileLocation(split, storage);
+                var route = IcebergMixedReadContract.hasPositions(split)
+                        ? WorkerStorageRevisionScope.icebergMixedFileLocation(split, storage)
+                        : IcebergEqualityReadContract.isCandidate(split)
+                                ? WorkerStorageRevisionScope.icebergEqualityFileLocation(split, storage)
+                                : WorkerStorageRevisionScope.sourceFileLocation(split, storage);
                 for (var file : split.getFileDetail().getIceberg().getDeleteFilesList()) {
                     lease.requireDatasetLocation(file.getOpaqueLocation());
-                    var revision = ObjectRevisionCodec.decode(file.getEqualityDependency().getOriginalRevision());
+                    var revision = ObjectRevisionCodec.decode(file.hasPositionDependency()
+                            ? file.getPositionDependency().getOriginalRevision()
+                            : file.getEqualityDependency().getOriginalRevision());
                     route.requireRevisionPath(revision.provider(), revision);
                 }
             }
@@ -72,8 +101,8 @@ public final class NativeIcebergEqualityReadQualification {
             var role = QualifiedIcebergEqualityRead.newBuilder()
                     .setTaskSha256(ByteString.copyFrom(CanonicalTaskAdmissionSeals.digest(original)))
                     .setScopeSha256(source.getExactSourceRevision().getScopeSha256())
-                    .setMaximumDecodedKeys(qualification.maximumDecodedKeys())
-                    .setMaximumEncodedKeyBytes(qualification.maximumEncodedKeyBytes());
+                    .setMaximumDecodedKeys(maximumKeys).setMaximumEncodedKeyBytes(maximumKeyBytes);
+            if (mixed) role.setMaximumDecodedPositionRows(IcebergMixedReadQualification.MAXIMUM_POSITION_ROWS);
             return original.toBuilder().addWorkerLocalStorageBindings(
                     storage.toBuilder().setQualifiedIcebergEqualityRead(role)).build();
         }

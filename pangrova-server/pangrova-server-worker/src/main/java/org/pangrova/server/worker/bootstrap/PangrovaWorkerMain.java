@@ -63,6 +63,8 @@ public final class PangrovaWorkerMain {
                         .ifPresent(bootstrap::installQualifiedPaimonSnapshotHistory);
                 datasets.icebergEqualityRead().map(PangrovaWorkerMain::icebergEqualityReadQualification)
                         .ifPresent(bootstrap::installQualifiedIcebergEqualityRead);
+                datasets.icebergMixedRead().map(PangrovaWorkerMain::icebergMixedReadQualification)
+                        .ifPresent(bootstrap::installQualifiedIcebergMixedRead);
                 Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
                 bootstrap.start();
             } catch (RuntimeException | Error failure) {
@@ -254,6 +256,15 @@ public final class PangrovaWorkerMain {
             org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole role) {
         var proof = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.icebergEqualityEvidence(role);
         return org.pangrova.protocol.catalog.IcebergEqualityReadQualification.v1(proof.acceptance().cohorts(),
+                proof.acceptance().acceptanceSha256(), proof.observedArtifacts().inventorySha256());
+    }
+
+    static org.pangrova.protocol.catalog.IcebergMixedReadQualification icebergMixedReadQualification(
+            TrustedReleaseEvidence.VerifiedRole proof) {
+        if (proof.acceptance().role() != TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ) {
+            throw new IllegalArgumentException("Expected independent retained Iceberg mixed READ acceptance");
+        }
+        return new org.pangrova.protocol.catalog.IcebergMixedReadQualification(proof.acceptance().cohorts(),
                 proof.acceptance().acceptanceSha256(), proof.observedArtifacts().inventorySha256());
     }
 

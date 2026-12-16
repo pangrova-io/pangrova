@@ -136,6 +136,16 @@ public final class WorkerTaskBootstrap {
         installOfficialIndexReadQualification(refs, ordinaryFileOwner, tm);
         installPaimonOssLogicalReadQualification(refs, ordinaryFileOwner, tm);
         installIcebergEqualityReadQualification(refs, ordinaryFileOwner, tm);
+        refs.icebergMixedRead().ifPresent(role -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered Native Iceberg mixed READ owner");
+            }
+            var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                    refs.nativeCapabilityInventory());
+            ordinaryFileOwner.installIcebergMixedRead(
+                    new org.pangrova.worker.catalog.NativeIcebergEqualityReadQualification(
+                            tm.currentAdmissionOwner(), role, actual));
+        });
         installPaimonSnapshotHistoryQualification(config.workerId(), refs, ordinaryFileOwner, tm);
         refs.originalOssSelectedQualification().ifPresent(role -> {
             if (ordinaryFileOwner == null) {

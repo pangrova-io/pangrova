@@ -542,7 +542,7 @@ std::string mergeEngineToString(proto::PaimonMergeEngine engine) {
   }
 }
 
-IcebergConfig parseIceberg(const proto::DataSplit& source, const SplitConfig& split) {
+IcebergConfig parseIceberg(const proto::DataSplit& source, const SplitConfig& split, bool qualifiedDeletes) {
   const auto& detail = source.file_detail().iceberg();
   IcebergConfig config;
   config.snapshot_id = detail.snapshot_id();
@@ -561,6 +561,10 @@ IcebergConfig parseIceberg(const proto::DataSplit& source, const SplitConfig& sp
   config.delete_files.reserve(detail.delete_files_size());
   std::unordered_set<std::string_view> retainedLocations;
   for (const auto& file : detail.delete_files()) {
+    // Exact positional evidence cannot be downgraded to the ordinary location-based reader.
+    if (file.has_position_dependency() && !qualifiedDeletes) {
+      throw std::invalid_argument("Retained Iceberg mixed deletes require their independently qualified reader");
+    }
     DeleteFileConfig parsed;
     parsed.file_path = file.opaque_location();
     parsed.delete_type = deleteTypeToString(file.delete_type());
@@ -586,6 +590,12 @@ IcebergConfig parseIceberg(const proto::DataSplit& source, const SplitConfig& sp
         throw std::invalid_argument("Duplicate retained Iceberg equality dependency");
       }
       parsed.retained_equality = split::requireIcebergEqualityDependencyShape(source, file);
+    }
+    if (file.has_position_dependency()) {
+      if (!retainedLocations.insert(file.opaque_location()).second) {
+        throw std::invalid_argument("Duplicate retained Iceberg positional dependency");
+      }
+      parsed.retained_position = split::requireIcebergPositionDependencyShape(source, file);
     }
     config.delete_files.push_back(std::move(parsed));
   }
@@ -863,6 +873,12 @@ const proto::ObjectStoreExecutionBinding* qualifiedIcebergEqualityRead(
     throw std::invalid_argument("Iceberg equality original task lacks per-member decoder budget");
   }
   auto remaining = static_cast<uint64_t>(grant.object_store_read_bytes());
+  uint64_t positionRows = marker.maximum_decoded_position_rows();
+  const uint64_t equalityMemory = marker.maximum_encoded_key_bytes() + marker.maximum_decoded_keys() * 64;
+  if (marker.has_maximum_decoded_position_rows() && (positionRows == 0 || positionRows > 16'384 ||
+      positionRows > (nativeBytes - equalityMemory) / 16)) {
+    throw std::invalid_argument("Retained Iceberg position deletes exceed the original Native decoder grant");
+  }
   const auto charge = [&](uint64_t bytes) {
     if (bytes == 0 || bytes > remaining) {
       throw std::invalid_argument("Exact Iceberg source objects exceed the original I/O grant");
@@ -880,7 +896,16 @@ const proto::ObjectStoreExecutionBinding* qualifiedIcebergEqualityRead(
     }
     charge(split.exact_source_revision().size_bytes());
     for (const auto& file : split.file_detail().iceberg().delete_files()) {
-      charge(file.equality_dependency().original_revision().size_bytes());
+      if (file.has_position_dependency()) {
+        if (file.record_count() < 0 || !marker.has_maximum_decoded_position_rows() ||
+            static_cast<uint64_t>(file.record_count()) > positionRows) {
+          throw std::invalid_argument("Retained Iceberg position deletes exceed the original task row budget");
+        }
+        positionRows -= static_cast<uint64_t>(file.record_count());
+        charge(file.position_dependency().original_revision().size_bytes());
+      } else {
+        charge(file.equality_dependency().original_revision().size_bytes());
+      }
     }
   }
   return &local;
@@ -1489,7 +1514,7 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
   }
 
   if (detail.has_iceberg()) {
-    config.iceberg = parseIceberg(split, config);
+    config.iceberg = parseIceberg(split, config, icebergEqualityRead && isIcebergEqualityCandidate(split));
   } else if (detail.has_paimon()) {
     config.paimon = parsePaimon(detail.paimon(), config);
     config.paimon->partition_values = config.partition_values;

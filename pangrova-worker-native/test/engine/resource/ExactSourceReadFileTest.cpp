@@ -145,6 +145,11 @@ TEST(ExactSourceReadFileTest, EqualityDecodeBorrowsOnlyTheImmutableReadHandle) {
   std::string expected;
   pangrova::delete_filter::appendEqualityKey(expected, "41");
   const auto digest = unhex("395011a3bbb29753aae9f77eb44b2242a81e177fab8a5c48fce2fa67d858a9f0");
+  // An exact position decoder must reject an exhausted original row budget
+  // before it reads even a single byte of the admitted dependency.
+  EXPECT_THROW(pangrova::delete_filter::DeleteFileReader::readExactPositions(
+      exact, digest, split.opaque_location(), 1, 3, 0), std::invalid_argument);
+  EXPECT_EQ(budget->requestedBytes(), 0);
   pangrova::delete_filter::EqualityDeleteKeyBudget bounds(1, expected.size());
   EXPECT_THROW(pangrova::delete_filter::DeleteFileReader::readExactEqualityKeys(
       exact, std::string(32, 'x'), {"id"}, bounds), FileContentError);
@@ -153,8 +158,14 @@ TEST(ExactSourceReadFileTest, EqualityDecodeBorrowsOnlyTheImmutableReadHandle) {
       std::unordered_set<std::string>({expected}));
   EXPECT_GT(budget->requestedBytes(), 2 * bytes.size());
   EXPECT_EQ(budget->activeReads(), 0);
+  // The accepted bytes are an equality-delete Parquet, not a positional
+  // delete; its missing physical file_path/pos columns cannot become no-ops.
+  EXPECT_THROW(pangrova::delete_filter::DeleteFileReader::readExactPositions(
+      exact, digest, split.opaque_location(), 1, 3, 1), std::invalid_argument);
   const auto attempted = budget->requestedBytes();
   cancelled.requestCancellation();
+  EXPECT_THROW(pangrova::delete_filter::DeleteFileReader::readExactPositions(
+      exact, digest, split.opaque_location(), 1, 3, 1), ScopedRangeReadError);
   pangrova::delete_filter::EqualityDeleteKeyBudget unused(1, expected.size());
   EXPECT_THROW(pangrova::delete_filter::DeleteFileReader::readExactEqualityKeys(exact, digest, {"id"}, unused),
       ScopedRangeReadError);
