@@ -26,6 +26,34 @@ class PaimonCompactionPageWindowTest {
     private static final UUID RUN = new UUID(0, 2);
 
     @Test
+    void lookupMorReferenceKeepsItsOriginalBucketAndSeparatesNoChangelogMow() {
+        var reference = new org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference(
+                7, java.util.UUID.randomUUID(), 0, 3, 4, 901, "a".repeat(64), "b".repeat(64));
+        var scope = new CompactionPlan.Scope("c".repeat(64), "d".repeat(64), java.util.OptionalInt.of(0));
+        var group = new CompactionPlan.Group(0, scope, reference.digest(), reference.wire(), 3, 901, 901);
+        assertThat(org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference.fromOriginalGroup(group))
+                .contains(reference);
+        assertThat(PaimonMowCompactionReference.fromOriginalGroup(group)).isEmpty();
+        assertThat(PaimonWorkerCompactionResources.matchesRole(PaimonRetainedCompactionCohort.LOOKUP_MOR, group))
+                .isTrue();
+        for (var role : PaimonRetainedCompactionCohort.values()) {
+            if (role != PaimonRetainedCompactionCohort.LOOKUP_MOR) {
+                assertThat(PaimonWorkerCompactionResources.matchesRole(role, group)).isFalse();
+            }
+        }
+        var wrongBytes = new CompactionPlan.Group(0, scope, reference.digest(), reference.wire(), 3, 902, 902);
+        assertThatThrownBy(() ->
+                org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference.fromOriginalGroup(wrongBytes))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("original group");
+        var changedVersion = new org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference(
+                7, reference.publicationRevision(), 0, 3, 4, 901, "a".repeat(64), "e".repeat(64));
+        var wrongVersion = new CompactionPlan.Group(0, scope, reference.digest(), changedVersion.wire(), 3, 901, 901);
+        assertThatThrownBy(() ->
+                org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference.fromOriginalGroup(wrongVersion))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("original group");
+    }
+
+    @Test
     void firstPageReservesItsOutgoingCursorBeforeAcceptingAnotherGroup() {
         var groups = groups(3);
         var plan = plan(length(groups.get(0)) + length(groups.get(1)));

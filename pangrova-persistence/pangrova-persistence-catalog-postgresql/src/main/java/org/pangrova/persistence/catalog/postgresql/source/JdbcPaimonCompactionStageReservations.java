@@ -7,6 +7,8 @@ import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonMowCompactionReference;
+import org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference;
+import org.pangrova.protocol.catalog.PaimonStageExchange;
 import org.pangrova.protocol.catalog.PaimonStageOutputCommitment;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 import org.pangrova.protocol.catalog.PaimonCompactionStageRequest;
@@ -88,14 +90,18 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
 
     @Override public PaimonStagedObject reserve(PaimonStagedObject.Plan expected, String uri, long bytes, String digest) {
         if (!plan.equals(expected)) throw new IllegalArgumentException("Paimon object belongs to another stage plan");
-        var mow = PaimonMowCompactionReference.fromOriginalGroup(attempt().group());
+        var group = attempt().group();
+        if (PaimonLookupMorCompactionReference.fromOriginalGroup(group).isPresent()) {
+            throw new IllegalArgumentException("LOOKUP output cannot reserve an ordinary stage slot");
+        }
+        var mow = PaimonMowCompactionReference.fromOriginalGroup(group);
         if (mow.isPresent()) {
             requireMowGroup();
             if (!mow.orElseThrow().ownsDataOutput(plan, uri)) {
                 throw new IllegalArgumentException("MOW data output differs from its original fixed bucket");
             }
             return transaction(c -> {
-                requireMowOutputBudget(c, bytes, false);
+                requireStageOutputBudget(c, bytes, false);
                 return JdbcPaimonStagedObjects.reserve(c, plan, uri, bytes, digest, event());
             });
         }
@@ -111,15 +117,29 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
         }
         // The original stage transaction verifies the exact registered Worker request and live lease.
         return transaction(c -> {
-            requireMowOutputBudget(c, bytes, true);
+            requireStageOutputBudget(c, bytes, true);
             return JdbcPaimonStagedObjects.reserveMowIndex(c, plan, uri, bytes, digest, event());
         });
     }
 
-    private void requireMowOutputBudget(Connection c, long bytes, boolean index) throws SQLException {
+    @Override public PaimonStagedObject reserveLookupOutput(PaimonStageExchange.LookupReserve output) {
+        var object = output.object();
+        var group = PaimonLookupMorCompactionReference.fromOriginalGroup(attempt().group()).orElseThrow(
+                () -> new IllegalArgumentException("Original task is not the separately planned LOOKUP group"));
+        if (!plan.equals(object.plan()) || !group.ownsOutput(plan, object.uri(), output.role())) {
+            throw new IllegalArgumentException("LOOKUP reservation differs from the original durable typed group");
+        }
+        return transaction(c -> {
+            requireStageOutputBudget(c, object.bytes(),
+                    output.role() == PaimonLookupMorCompactionReference.OutputRole.DELETION_VECTOR);
+            return JdbcPaimonStagedObjects.reserveLookup(c, output, event());
+        });
+    }
+
+    private void requireStageOutputBudget(Connection c, long bytes, boolean index) throws SQLException {
         var budget = attempt().plan().budget();
         if (bytes <= 0 || bytes > budget.maxOutputBytesPerGroup()) {
-            throw new IllegalArgumentException("MOW output exceeds its original stage byte limit");
+            throw new IllegalArgumentException("Paimon output exceeds its original stage byte limit");
         }
         try (var lock = c.prepareStatement("""
                 SELECT 1 FROM paimon_compaction_stage_executions
@@ -128,7 +148,7 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
             lock.setObject(1, event());
             lock.setString(2, plan.fingerprint());
             try (var rows = lock.executeQuery()) {
-                if (!rows.next()) throw new IllegalStateException("Original MOW stage is absent or sealed");
+                if (!rows.next()) throw new IllegalStateException("Original Paimon stage is absent or sealed");
             }
         }
         try (var slots = c.prepareStatement("""
@@ -142,7 +162,7 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
                 if (!rows.next() || rows.getLong("objects") >= budget.maxOutputFilesPerGroup()
                         || rows.getLong("bytes") > budget.maxOutputBytesPerGroup() - bytes
                         || index && rows.getLong("index_objects") != 0) {
-                    throw new IllegalStateException("MOW output exceeds its original physical reservation set");
+                    throw new IllegalStateException("Paimon output exceeds its original physical reservation set");
                 }
             }
         }
@@ -192,6 +212,12 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
 
     private void requireSlot(Connection c, PaimonStagedObject slot) throws SQLException {
         if (!plan.equals(slot.plan())) throw new IllegalArgumentException("Paimon reservation has another owner plan");
+        var lookup = PaimonLookupMorCompactionReference.fromOriginalGroup(attempt().group());
+        var role = PaimonLookupMorCompactionReference.OutputRole.fromSlot(slot.kind());
+        if (lookup.isPresent() != role.isPresent()
+                || (lookup.isPresent() && !lookup.orElseThrow().ownsOutput(plan, slot.uri(), role.orElseThrow()))) {
+            throw new IllegalArgumentException("Paimon reservation differs from its original LOOKUP output role");
+        }
         if (slot.kind() == PaimonStagedObjectKind.MOW_DELETION_VECTOR) requireMowGroup();
         try (var select = c.prepareStatement("""
                 SELECT 1 FROM paimon_reserved_append_objects

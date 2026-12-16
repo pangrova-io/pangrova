@@ -32,7 +32,8 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
                         manifest.listener(), manifest.workers(), credentials,
                         roles.withFrozenStageRead(List.of(endpoint(roles)))),
                 recoveryPolicy(policy, manifest), List.of(), List.of(), java.util.Optional.empty(),
-                manifest.dynamicSources().stream().map(source -> source.qualification(manifest)).toList());
+                manifest.dynamicSources().stream().map(source -> source.qualification(manifest)).toList(),
+                manifest.lookupSources().stream().map(source -> source.qualification(manifest)).toList());
     }
 
     private static java.util.Optional<CoordinatorCompactionDeployment.PreparedRecoveryPolicy> recoveryPolicy(
@@ -68,7 +69,17 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
             List<StaticCompactionAdmission.PeerResources> workers,
             List<StaticCompactionAdmission.CatalogScope> preparedRecoveryCatalogs,
             List<StaticCompactionAdmission.CatalogScope> metadataPreparationRecoveryCatalogs,
-            List<DynamicSource> dynamicSources) {
+            List<DynamicSource> dynamicSources, List<LookupSource> lookupSources) {
+        Manifest(int version, StaticCompactionTransport.Listener listener, StaticCompactionTransport.Run run,
+                List<StaticCompactionAdmission.CatalogScope> catalogs,
+                List<StaticCompactionAdmission.PeerResources> workers,
+                List<StaticCompactionAdmission.CatalogScope> preparedRecoveryCatalogs,
+                List<StaticCompactionAdmission.CatalogScope> metadataPreparationRecoveryCatalogs,
+                List<DynamicSource> dynamicSources) {
+            this(version, listener, run, catalogs, workers, preparedRecoveryCatalogs,
+                    metadataPreparationRecoveryCatalogs, dynamicSources, List.of());
+        }
+
         Manifest(int version, StaticCompactionTransport.Listener listener, StaticCompactionTransport.Run run,
                 List<StaticCompactionAdmission.CatalogScope> catalogs,
                 List<StaticCompactionAdmission.PeerResources> workers,
@@ -95,8 +106,9 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
             metadataPreparationRecoveryCatalogs = metadataPreparationRecoveryCatalogs == null
                     ? List.of() : List.copyOf(metadataPreparationRecoveryCatalogs);
             dynamicSources = dynamicSources == null ? List.of() : List.copyOf(dynamicSources);
+            lookupSources = lookupSources == null ? List.of() : List.copyOf(lookupSources);
             if (version != 1 || catalogs.size() > StaticCompactionTransport.MAX_PEERS
-                    || dynamicSources.size() > StaticCompactionTransport.MAX_PEERS
+                    || dynamicSources.size() + lookupSources.size() > StaticCompactionTransport.MAX_PEERS
                     || workers.size() > StaticCompactionTransport.MAX_PEERS) {
                 throw new IllegalArgumentException("Invalid qualified compaction manifest version or deployment bound");
             }
@@ -142,6 +154,47 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
         }
     }
 
+    /** Explicit immutable SDK table scope and the exact already provisioned LOOKUP Worker subset. */
+    record LookupSource(StaticCompactionAdmission.CatalogScope catalog, String tableUuid, String schema,
+            String table, String tableRoot, String namespaceSha256, long schemaId, String schemaSha256,
+            List<LookupPeer> workers) {
+        LookupSource {
+            java.util.Objects.requireNonNull(catalog);
+            workers = List.copyOf(workers);
+            if (workers.isEmpty() || workers.size() > StaticCompactionTransport.MAX_PEERS || schemaId < 0) {
+                throw new IllegalArgumentException("Invalid qualified LOOKUP Paimon source");
+            }
+        }
+
+        PaimonLookupMorCompactionQualification qualification(Manifest manifest) {
+            if (!manifest.catalogs().contains(catalog)
+                    || !manifest.metadataPreparationRecoveryCatalogs().contains(catalog)) {
+                throw new IllegalArgumentException("LOOKUP Paimon requires separately qualified original recovery");
+            }
+            var peers = new java.util.HashSet<PaimonLookupMorCompactionQualification.Peer>();
+            for (var peer : workers) {
+                var identity = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                        peer.admissionDomainId(), peer.incarnationId());
+                var registered = manifest.workers().stream().anyMatch(worker ->
+                        worker.key().equals(new StaticCompactionAdmission.PeerKey(peer.workerId(), identity))
+                                && worker.tenants().contains(catalog.tenant()));
+                if (!registered || !peers.add(new PaimonLookupMorCompactionQualification.Peer(
+                        peer.workerId(), identity))) {
+                    throw new IllegalArgumentException("LOOKUP Paimon Worker is not an original qualified peer");
+                }
+            }
+            var root = new org.pangrova.protocol.catalog.PaimonRetainedPublication.Root(
+                    new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
+                            catalog.name(), catalog.incarnation(), catalog.revision()),
+                    catalog.tenant(), java.util.UUID.fromString(tableUuid), "main", schema, table,
+                    new org.pangrova.protocol.catalog.CatalogObjectMembership.Scope(namespaceSha256, tableRoot),
+                    schemaId, schemaSha256);
+            return new PaimonLookupMorCompactionQualification(catalog.binding(ConnectorFormat.PAIMON), root, peers);
+        }
+    }
+
     record DynamicPeer(String workerId, String admissionDomainId, String incarnationId) {}
+
+    record LookupPeer(String workerId, String admissionDomainId, String incarnationId) {}
 
 }

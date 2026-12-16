@@ -49,9 +49,20 @@ final class PaimonServingConnector implements Connector {
             PaimonCompactionAuthority.MowQualification mow,
             PaimonCompactionAuthority.DynamicHashQualification dynamicHash,
             Optional<ExternalSourceRegistrationService> externalRegistration) {
+        this(name, config, authority, compaction, providers, mow, dynamicHash,
+                PaimonCompactionAuthority.LookupMorQualification.NONE, externalRegistration);
+    }
+
+    PaimonServingConnector(String name, Map<String, String> config, Optional<PaimonServingCatalog> authority,
+            Optional<PaimonCompactionAuthority> compaction,
+            Function<StorageProfile, ObjectStoreAccessorProvider> providers,
+            PaimonCompactionAuthority.MowQualification mow,
+            PaimonCompactionAuthority.DynamicHashQualification dynamicHash,
+            PaimonCompactionAuthority.LookupMorQualification lookupMor,
+            Optional<ExternalSourceRegistrationService> externalRegistration) {
         outputCodec = PaimonOutputHandleCodec.forServingCatalog(name);
         reads = authority.map(host -> new PaimonServingReads(
-                name, config, host, compaction, providers, mow, dynamicHash, externalRegistration));
+                name, config, host, compaction, providers, mow, dynamicHash, lookupMor, externalRegistration));
     }
 
     @Override public ConnectorMetadata getMetadata(ConnectorSession session) { return coordinator(); }

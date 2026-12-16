@@ -11,6 +11,7 @@ import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonMowCompactionReference;
+import org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference;
 import org.pangrova.protocol.catalog.PaimonDynamicHashCompactionReference;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.maintenance.CompactionStageReadBudget;
@@ -137,16 +138,19 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
             case ORIGINAL -> bytes;
             case FIXED_MOW -> PaimonMowCompactionReference.metadataReadBytes(attempt, bytes);
             case DYNAMIC_HASH -> PaimonDynamicHashCompactionReference.metadataReadBytes(attempt, bytes);
+            case LOOKUP_MOR -> PaimonLookupMorCompactionReference.metadataReadBytes(attempt, bytes);
         };
     }
 
     static boolean matchesRole(PaimonRetainedCompactionCohort cohort, CompactionPlan.Group group) {
         boolean mow = PaimonMowCompactionReference.fromOriginalGroup(group).isPresent();
         boolean dynamic = PaimonCompactionGroupCodec.isDynamicHashReference(group.inputReference());
+        boolean lookup = PaimonLookupMorCompactionReference.fromOriginalGroup(group).isPresent();
         return switch (cohort) {
-            case ORIGINAL -> !mow && !dynamic;
-            case FIXED_MOW -> mow && !dynamic;
-            case DYNAMIC_HASH -> !mow && dynamic;
+            case ORIGINAL -> !mow && !dynamic && !lookup;
+            case FIXED_MOW -> mow && !dynamic && !lookup;
+            case DYNAMIC_HASH -> !mow && dynamic && !lookup;
+            case LOOKUP_MOR -> !mow && !dynamic && lookup;
         };
     }
 
@@ -273,12 +277,8 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                 if (local != null) throw new IllegalStateException("Paimon Worker lease already staged");
                 // Resource acquisition occurs after the Worker owns the lease, so a
                 // partial opening or close failure cannot lose the original owner.
-                var session = cohort == PaimonRetainedCompactionCohort.DYNAMIC_HASH
-                        ? opening.openDynamicHash(reservation, location, () -> providers.apply(location.profile()),
-                                physical, schemaBudget, reads, rowBound, active)
-                        : opening.open(reservation, location, () -> providers.apply(location.profile()), physical,
-                                schemaBudget, reads, rowBound,
-                                cohort == PaimonRetainedCompactionCohort.FIXED_MOW, active);
+                var session = opening.open(reservation, location, () -> providers.apply(location.profile()),
+                        physical, schemaBudget, reads, rowBound, cohort, active);
                 var cursor = PaimonCompactionMaintenance.issuedCursor(attempt.plan(), work.pageOrdinal());
                 var page = session.nextPage(cursor, active);
                 local = PaimonCompactionScratch.open(drafts);

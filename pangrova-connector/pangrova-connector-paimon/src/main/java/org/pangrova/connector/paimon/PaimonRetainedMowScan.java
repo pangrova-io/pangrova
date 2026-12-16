@@ -84,8 +84,13 @@ final class PaimonRetainedMowScan {
 
     static void requireDataFile(FileStoreTable table, BinaryRow partition, int bucket, int total, DataFileMeta file)
             throws IOException {
+        requireDataFile(table, partition, bucket, total, file, table.schema().id());
+    }
+
+    static void requireDataFile(FileStoreTable table, BinaryRow partition, int bucket, int total, DataFileMeta file,
+            long acceptedSchema) throws IOException {
         if (partition.getFieldCount() != 0 || total != table.coreOptions().bucket()
-                || bucket < 0 || bucket >= total || file.level() < 0 || file.schemaId() != table.schema().id()
+                || bucket < 0 || bucket >= total || file.level() < 0 || file.schemaId() != acceptedSchema
                 || file.fileSize() <= 0 || file.rowCount() <= 0 || file.minSequenceNumber() < 0
                 || file.maxSequenceNumber() < file.minSequenceNumber() || !file.extraFiles().isEmpty()
                 || file.externalPath().isPresent() || !"parquet".equalsIgnoreCase(file.fileFormat())) {

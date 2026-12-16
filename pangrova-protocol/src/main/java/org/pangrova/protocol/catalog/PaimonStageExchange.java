@@ -73,6 +73,19 @@ public final class PaimonStageExchange {
 
     public record Reserve(PaimonStagedObject.Plan plan, String uri, long bytes, String sha256) {}
 
+    /** Worker requests a single typed output; the hold and role must be rechecked by the durable owner. */
+    public record LookupReserve(Reserve object, PaimonLookupMorCompactionReference.OutputRole role) {
+        public LookupReserve {
+            Objects.requireNonNull(object, "original object");
+            Objects.requireNonNull(role, "original LOOKUP effect");
+            Objects.requireNonNull(object.plan(), "original stage plan");
+            new MemberKey(object.uri());
+            if (object.bytes() <= 0 || !Sha256Digests.isSha256Hex(object.sha256())) {
+                throw new IllegalArgumentException("LOOKUP output needs bounded bytes and a content commitment");
+            }
+        }
+    }
+
     public record Acknowledged(PaimonStagedObject slot, ExactObjectRevision revision) {}
 
     public record Confirmed(PaimonStagedObject slot, ExactObjectRevision revision, String sha256) {}

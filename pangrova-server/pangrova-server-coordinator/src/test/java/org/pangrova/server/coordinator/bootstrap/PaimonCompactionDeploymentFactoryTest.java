@@ -204,6 +204,40 @@ class PaimonCompactionDeploymentFactoryTest {
     }
 
     @Test
+    void lookupDeploymentRequiresItsOwnExactSourceAndRecoveryScope() throws Exception {
+        var file = Files.createFile(directory.resolve("lookup-deployment.json"));
+        var listener = new StaticCompactionTransport.Listener("localhost", 8443,
+                file.toString(), file.toString(), file.toString(), 4, 2, 4, 5000);
+        var catalog = catalog();
+        var worker = worker(file);
+        var peer = new PaimonCompactionDeploymentFactory.LookupPeer(
+                worker.workerId(), worker.admissionDomainId(), worker.incarnationId());
+        var lookup = new PaimonCompactionDeploymentFactory.LookupSource(catalog, UUID.randomUUID().toString(),
+                "db", "events", "oss://bucket/table/events", "a".repeat(64), 1, "b".repeat(64), List.of(peer));
+        var factory = new PaimonCompactionDeploymentFactory();
+        var properties = Map.of("manifest-file", file.toString());
+        var allowed = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN, List.of(catalog),
+                List.of(worker), List.of(catalog), List.of(catalog), List.of(), List.of(lookup));
+        JsonMapperFactory.writer().writeValue(file.toFile(), allowed);
+        var installed = factory.prepare(properties, ignored -> {});
+        assertThat(installed.paimonLookupMor()).singleElement().satisfies(role -> {
+            assertThat(role.root().scope().tableRoot()).isEqualTo(lookup.tableRoot());
+            assertThat(role.workers()).containsExactly(
+                    new PaimonLookupMorCompactionQualification.Peer(worker.workerId(), worker.key().identity()));
+        });
+        assertThat(installed.paimonDynamicHash()).isEmpty();
+        var lacksRecovery = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN, List.of(catalog),
+                List.of(worker), List.of(catalog), List.of(), List.of(), List.of(lookup));
+        JsonMapperFactory.writer().writeValue(file.toFile(), lacksRecovery);
+        assertThatThrownBy(() -> factory.prepare(properties, ignored -> {}))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("qualified original recovery");
+        var defaultClosed = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN, List.of(catalog),
+                List.of(worker), List.of(catalog), List.of(catalog));
+        JsonMapperFactory.writer().writeValue(file.toFile(), defaultClosed);
+        assertThat(factory.prepare(properties, ignored -> {}).paimonLookupMor()).isEmpty();
+    }
+
+    @Test
     void preparedRecoveryCannotExtendOrDuplicateTheQualifiedScope() {
         var first = catalog();
         var second = catalog();

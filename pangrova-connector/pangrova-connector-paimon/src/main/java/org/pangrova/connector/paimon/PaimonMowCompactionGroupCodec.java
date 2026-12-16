@@ -34,21 +34,27 @@ final class PaimonMowCompactionGroupCodec {
                 || group.snapshotId() != parent.id() || group.schemaId() != parent.schemaId()) {
             throw new IOException("MOW original group differs from the retained SDK source");
         }
+        return new PaimonMowCompactionReference(parent.id(), group.bucket(), group.files().size(),
+                group.inputs().size(), group.inputs().stream().map(CatalogObjectMembership.Required::expectedBytes)
+                        .reduce(0L, Math::addExact), sdkDigest(table, parent, group.bucket(), group.files(),
+                        group.index(), "pangrova-paimon-fixed-mow-sdk-group-v1", checkpoint),
+                exactMembers(group.inputs(), retained, scope, checkpoint));
+    }
+
+    static String exactMembers(java.util.List<CatalogObjectMembership.Required> inputs, PaimonRetainedObjects retained,
+            CatalogObjectMembership.Scope scope, Runnable checkpoint) throws IOException {
+        retained.requireScope(scope);
         var receipts = new ArrayList<CatalogObjectMembership.Receipt>();
-        long bytes = 0;
-        for (var object : group.inputs()) {
+        for (var object : inputs) {
             checkpoint.run();
             var member = retained.findMember(object.uri()).orElse(null);
             if (member == null || member.revision().sizeBytes() != object.expectedBytes()) {
-                throw new IOException("MOW complete group lacks the admitted exact object version");
+                throw new IOException("Paimon complete group lacks the admitted exact object version");
             }
             receipts.add(new CatalogObjectMembership.ExactReceipt(object.uri(), member.revision(), member.sha256())
                     .toMembershipReceipt(scope));
-            bytes = Math.addExact(bytes, object.expectedBytes());
         }
-        var proof = CatalogObjectMembership.verify(scope, group.inputs().iterator(), receipts.iterator());
-        return new PaimonMowCompactionReference(parent.id(), group.bucket(), group.files().size(),
-                receipts.size(), bytes, sdkDigest(table, parent, group, checkpoint), proof.digest(scope));
+        return CatalogObjectMembership.verify(scope, inputs.iterator(), receipts.iterator()).digest(scope);
     }
 
     /** The source and exact provider receipts are reopened from the original sealed group. */
@@ -58,29 +64,30 @@ final class PaimonMowCompactionGroupCodec {
         }
     }
 
-    private static String sdkDigest(FileStoreTable table, Snapshot parent, PaimonMowCompactionEffects.Group group,
-            Runnable checkpoint) throws IOException {
+    static String sdkDigest(FileStoreTable table, Snapshot parent, int bucket,
+            java.util.List<org.apache.paimon.io.DataFileMeta> files, org.apache.paimon.index.IndexFileMeta index,
+            String domain, Runnable checkpoint) throws IOException {
         var hash = Sha256Digests.sha256();
-        Sha256Digests.updateUtf8Frame(hash, "pangrova-paimon-fixed-mow-sdk-group-v1");
+        Sha256Digests.updateUtf8Frame(hash, domain);
         Sha256Digests.updateUtf8Frame(hash, table.location().toString());
         Sha256Digests.updateUtf8Frame(hash, Long.toString(parent.id()));
         Sha256Digests.updateUtf8Frame(hash, Long.toString(parent.schemaId()));
-        Sha256Digests.updateUtf8Frame(hash, Integer.toString(group.bucket()));
+        Sha256Digests.updateUtf8Frame(hash, Integer.toString(bucket));
         Sha256Digests.updateUtf8Frame(hash, Integer.toString(table.coreOptions().bucket()));
-        Sha256Digests.updateUtf8Frame(hash, Integer.toString(group.files().size()));
+        Sha256Digests.updateUtf8Frame(hash, Integer.toString(files.size()));
         long remaining = MAX_SDK_DESCRIPTOR_BYTES;
         var serializer = new ManifestEntrySerializer();
-        for (var file : group.files()) {
+        for (var file : files) {
             checkpoint.run();
             byte[] sdk = serializer.serializeToBytes(ManifestEntry.create(FileKind.ADD, BinaryRow.EMPTY_ROW,
-                    group.bucket(), table.coreOptions().bucket(), file.copyWithoutStats()));
+                    bucket, table.coreOptions().bucket(), file.copyWithoutStats()));
             remaining = field(hash, sdk, remaining);
         }
-        if (group.index() != null) {
+        if (index != null) {
             checkpoint.run();
             Sha256Digests.updateUtf8Frame(hash, "index");
             byte[] sdk = new IndexManifestEntrySerializer().serializeToBytes(new IndexManifestEntry(
-                    FileKind.ADD, BinaryRow.EMPTY_ROW, group.bucket(), group.index()));
+                    FileKind.ADD, BinaryRow.EMPTY_ROW, bucket, index));
             field(hash, sdk, remaining);
         } else {
             Sha256Digests.updateUtf8Frame(hash, "no-index");

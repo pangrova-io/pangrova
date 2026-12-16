@@ -157,6 +157,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private final IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier;
     private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow;
     private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification paimonDynamicHash;
+    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification paimonLookupMor;
     private final java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource>
             paimonOssLogicalRead;
     private final java.util.function.Predicate<
@@ -304,6 +305,22 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 icebergMixedRead, paimonDynamicHash);
     }
 
+    /** Independently qualified exact LOOKUP original alongside the existing deployment roles. */
+    public JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> paimonOssLogicalRead,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource> history,
+            java.util.function.Predicate<RetainedIcebergSnapshot> icebergEqualityRead,
+            java.util.function.Predicate<RetainedIcebergSnapshot> icebergMixedRead,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification paimonDynamicHash,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification paimonLookupMor) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                NO_ICEBERG_FINAL_PUBLICATION, paimonMow, paimonOssLogicalRead, history, icebergEqualityRead,
+                icebergMixedRead, paimonDynamicHash, paimonLookupMor);
+    }
+
     private JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
             Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
             CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
@@ -328,6 +345,23 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             java.util.function.Predicate<RetainedIcebergSnapshot> icebergEqualityRead,
             java.util.function.Predicate<RetainedIcebergSnapshot> icebergMixedRead,
             org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification paimonDynamicHash) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                icebergFinalVerifier, paimonMow, paimonOssLogicalRead, history, icebergEqualityRead, icebergMixedRead,
+                paimonDynamicHash, org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification.NONE);
+    }
+
+    private JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> paimonOssLogicalRead,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource> history,
+            java.util.function.Predicate<RetainedIcebergSnapshot> icebergEqualityRead,
+            java.util.function.Predicate<RetainedIcebergSnapshot> icebergMixedRead,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification paimonDynamicHash,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification paimonLookupMor) {
+        this.paimonLookupMor = Objects.requireNonNull(paimonLookupMor);
         this.paimonDynamicHash = Objects.requireNonNull(paimonDynamicHash);
         this.icebergMixedRead = Objects.requireNonNull(icebergMixedRead);
         this.icebergEqualityRead = Objects.requireNonNull(icebergEqualityRead);
@@ -400,7 +434,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override
     public org.pangrova.protocol.catalog.PaimonCompactionAuthority paimonCompactionAuthority() {
-        return new JdbcPaimonCompactionAuthority(dataSource, deployment, paimonDynamicHashCompactionPolicy());
+        return new JdbcPaimonCompactionAuthority(dataSource, deployment, paimonDynamicHashCompactionPolicy(),
+                paimonLookupMorCompactionQualification());
     }
 
     @Override public org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification
@@ -422,6 +457,16 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 && (declaration.allowedTenants().isEmpty()
                         || declaration.allowedTenants().contains(publication.root().tenant()))
                 && paimonDynamicHash.qualifies(declaration, publication);
+    }
+
+    @Override
+    public org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification
+            paimonLookupMorCompactionQualification() {
+        return (declaration, publication) -> deployment.equals(declaration.deployment())
+                && deployment.equals(publication.root().deployment())
+                && (declaration.allowedTenants().isEmpty()
+                        || declaration.allowedTenants().contains(publication.root().tenant()))
+                && paimonLookupMor.qualifies(declaration, publication);
     }
 
     @Override

@@ -7,6 +7,10 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonObjectReservationAuthority;
+import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference;
+import org.pangrova.protocol.catalog.PaimonMowCompactionReference;
+import org.pangrova.protocol.catalog.PaimonStageExchange;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 
 import java.io.IOException;
@@ -52,8 +56,14 @@ final class PaimonReservedObjectWriter {
         // Validate before making a ledger mutation, then validate the returned durable slot as well.
         var candidate = draft(uri, bytes, sha256);
         requireWritableTarget(candidate);
-        var reserved = candidate.kind() == PaimonStagedObjectKind.MOW_DELETION_VECTOR
-                ? ledger.reserveMowIndex(plan, uri, bytes, sha256) : ledger.reserve(plan, uri, bytes, sha256);
+        var role = PaimonLookupMorCompactionReference.OutputRole.fromSlot(candidate.kind());
+        var reserved = switch (candidate.kind()) {
+            case ORDINARY -> ledger.reserve(plan, uri, bytes, sha256);
+            case MOW_DELETION_VECTOR -> ledger.reserveMowIndex(plan, uri, bytes, sha256);
+            case LOOKUP_DATA, LOOKUP_CHANGELOG, LOOKUP_DELETION_VECTOR ->
+                ledger.reserveLookupOutput(new PaimonStageExchange.LookupReserve(
+                        new PaimonStageExchange.Reserve(plan, uri, bytes, sha256), role.orElseThrow()));
+        };
         if (reserved.kind() != candidate.kind() || !reserved.uri().equals(uri) || reserved.bytes() != bytes
                 || !Sha256Digests.equalSha256(reserved.sha256(), sha256)) {
             throw new IllegalStateException("Ledger did not reserve the intended SDK object");
@@ -64,11 +74,17 @@ final class PaimonReservedObjectWriter {
 
     PaimonStagedObject draft(String uri, long bytes, String sha256) {
         var kind = PaimonStagedObjectKind.ORDINARY;
-        if (ledger instanceof org.pangrova.protocol.catalog.PaimonCompactionAuthority.StageReservations stage
-                && org.pangrova.protocol.catalog.PaimonMowCompactionReference.fromOriginalGroup(stage.attempt().group())
-                        .filter(reference -> reference.snapshot() == plan.parentSnapshot()).isPresent()
-                && PaimonStagedObject.isMowIndexUri(plan, uri)) {
-            kind = PaimonStagedObjectKind.MOW_DELETION_VECTOR;
+        if (ledger instanceof PaimonCompactionAuthority.StageReservations stage) {
+            var group = stage.attempt().group();
+            var lookup = PaimonLookupMorCompactionReference.fromOriginalGroup(group);
+            if (lookup.isPresent()) {
+                kind = lookup.orElseThrow().outputRole(plan, uri).orElseThrow(
+                        () -> new IllegalArgumentException("SDK output differs from its original LOOKUP role")).slot();
+            } else if (PaimonMowCompactionReference.fromOriginalGroup(group)
+                    .filter(reference -> reference.snapshot() == plan.parentSnapshot()).isPresent()
+                    && PaimonStagedObject.isMowIndexUri(plan, uri)) {
+                kind = PaimonStagedObjectKind.MOW_DELETION_VECTOR;
+            }
         }
         return new PaimonStagedObject(new java.util.UUID(0, 0), plan, uri, bytes, sha256, kind);
     }

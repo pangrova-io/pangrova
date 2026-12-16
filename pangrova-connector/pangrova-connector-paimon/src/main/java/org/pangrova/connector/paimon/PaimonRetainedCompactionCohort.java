@@ -4,5 +4,6 @@ package org.pangrova.connector.paimon;
 enum PaimonRetainedCompactionCohort {
     ORIGINAL,
     FIXED_MOW,
-    DYNAMIC_HASH
+    DYNAMIC_HASH,
+    LOOKUP_MOR
 }

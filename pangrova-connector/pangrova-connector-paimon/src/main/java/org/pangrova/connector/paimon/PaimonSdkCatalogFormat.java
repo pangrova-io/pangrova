@@ -82,6 +82,11 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     }
 
     @Override
+    public PaimonSdkCatalogFormat withLookupMorCompaction() {
+        return new PaimonSdkCatalogFormat(PaimonRetainedCompactionCohort.LOOKUP_MOR);
+    }
+
+    @Override
     public void verifyCompactionProposal(PaimonCompactionAuthority.Recorded recorded, PaimonCatalogProposal proposal) {
         var admitted = recorded.admission();
         var source = admitted.publication();
@@ -106,8 +111,9 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             Map<String, String> resolvedCatalog, boolean qualifiedMow, Runnable checkpoint) throws Exception {
         var recorded = source.recorded();
         boolean dynamic = compactionCohort == PaimonRetainedCompactionCohort.DYNAMIC_HASH;
-        if (dynamic && qualifiedMow) {
-            throw new IllegalArgumentException("Dynamic Paimon recovery cannot use the original MOW role");
+        boolean lookup = compactionCohort == PaimonRetainedCompactionCohort.LOOKUP_MOR;
+        if ((dynamic || lookup) && qualifiedMow) {
+            throw new IllegalArgumentException("Independent Paimon recovery cannot use the original MOW role");
         }
         boolean mow = PaimonRetainedMowScan.supports(org.apache.paimon.schema.TableSchema.fromJson(
                 recorded.admission().seed().json()));
@@ -131,11 +137,11 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         Files.createDirectories(drafts);
         var local = Files.createTempDirectory(drafts, "paimon-compact-recovery-");
         try (var opening = new PaimonRetainedCompactionPlanning.Opening()) {
-            var session = dynamic ? opening.openDynamicHash(source, location,
+            var cohort = dynamic || lookup ? compactionCohort
+                    : mow ? PaimonRetainedCompactionCohort.FIXED_MOW : PaimonRetainedCompactionCohort.ORIGINAL;
+            var session = opening.open(source, location,
                     () -> ObjectStoreProviders.openExplicit(location.profile()), groupBudget,
-                    PaimonManifestClosure.Budget.maximum(), null, 0, checkpoint)
-                    : opening.open(source, location, () -> ObjectStoreProviders.openExplicit(location.profile()),
-                            groupBudget, PaimonManifestClosure.Budget.maximum(), null, 0, mow, checkpoint);
+                    PaimonManifestClosure.Budget.maximum(), null, 0, cohort, checkpoint);
             return session.publish(plan, preparation, local, PaimonSharedObjectFileIO.MAX_METADATA_BYTES,
                     PaimonWriteStage.MAX_SPOOL_BYTES, checkpoint);
         } finally {
@@ -488,6 +494,51 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             } else {
                 PaimonRetainedFileScan.readAcceptedRows(accepted, input, location, snapshot, bound, requireOwner, rows);
             }
+        }
+    }
+
+    @Override
+    public void readLookupChanges(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
+            Map<String, String> resolvedCatalog, Consumer<PaimonRetainedPublication> requireOwner,
+            Consumer<LookupChange> consumer) throws Exception {
+        var publication = accepted.accepted();
+        var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog, publication.root().scope().tableRoot());
+        readLookupChanges(accepted, members, location, () -> ObjectStoreProviders.openExplicit(location.profile()),
+                requireOwner, consumer);
+    }
+
+    static void readLookupChanges(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
+            org.pangrova.filesystem.api.object.ObjectLocation location,
+            java.util.function.Supplier<org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider> providers,
+            Consumer<PaimonRetainedPublication> requireOwner, Consumer<LookupChange> consumer) throws Exception {
+        if (accepted.kind() != org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind.COMPACT) {
+            throw new IllegalArgumentException("Lookup changelog requires the exact accepted Paimon COMPACT");
+        }
+        var publication = accepted.accepted();
+        Runnable checkpoint = () -> requireOwner.accept(publication);
+        checkpoint.run();
+        try (var input = PaimonCatalogAppendSession.openOrderedAccepted(
+                accepted, members, location, providers, checkpoint)) {
+            var snapshot = input.loader().load().orElseThrow();
+            var bound = PaimonRetainedSchema.open(input.head(), publication.root().schemaFingerprint(), snapshot,
+                    input.io(), PaimonManifestClosure.Budget.maximum());
+            var proof = PaimonSnapshotCommitPolicy.lookupChangelogMembership(
+                    input.head(), snapshot, bound, input.io(), publication, checkpoint);
+            var fields = bound.schema().logicalRowType().getFields();
+            PaimonRetainedLookupChangelog.read(bound.table(), snapshot, proof, checkpoint, (ordinal, raw) -> {
+                var data = TypedRow.builder();
+                for (int i = 0; i < fields.size(); i++) {
+                    var field = fields.get(i);
+                    data.put(field.name(), PaimonRowExtractor.getColumnValue(raw, i, field.type()));
+                }
+                var kind = switch (raw.getRowKind()) {
+                    case INSERT -> LookupChange.RowKind.INSERT;
+                    case UPDATE_BEFORE -> LookupChange.RowKind.UPDATE_BEFORE;
+                    case UPDATE_AFTER -> LookupChange.RowKind.UPDATE_AFTER;
+                    case DELETE -> LookupChange.RowKind.DELETE;
+                };
+                consumer.accept(new LookupChange(ordinal, kind, data.build()));
+            });
         }
     }
 

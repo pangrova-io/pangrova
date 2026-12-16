@@ -5844,6 +5844,7 @@ artifacts:
         - org.pangrova.worker.catalog.PaimonMowWorkerRole
         - org.pangrova.worker.catalog.LanceOrdinaryWorkerCompactionStageRole
         - org.pangrova.worker.catalog.PaimonDynamicHashWorkerRole
+        - org.pangrova.worker.catalog.PaimonLookupMorWorkerRole
 unresolvedImports:
   main:
     []

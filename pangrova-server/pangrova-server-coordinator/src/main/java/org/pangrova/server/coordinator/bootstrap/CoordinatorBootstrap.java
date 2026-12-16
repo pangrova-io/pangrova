@@ -311,7 +311,8 @@ public final class CoordinatorBootstrap {
         query.start(processStore == null ? null : processStore.identity());
         var installedCompaction = lanceCompactionStartup == null ? compactionDeployment
                 : lanceCompactionStartup.activate(compactionDeployment, query, lanceCompactionCatalogs())
-                        .withPaimonDynamicHash(compactionDeployment.paimonDynamicHash());
+                        .withPaimonDynamicHash(compactionDeployment.paimonDynamicHash())
+                        .withPaimonLookupMor(compactionDeployment.paimonLookupMor());
         if (retainedStageFileRead != null) {
             if (installedCompaction == null) {
                 throw new IllegalStateException("Retained FILE requires the existing authenticated stage listener");
@@ -626,11 +627,14 @@ public final class CoordinatorBootstrap {
             var tableStores = loadTableStores(cl, metadataDataSource);
             var dynamicHashPlacement = new PaimonDynamicHashPlacement(compactionDeployment == null
                     ? java.util.List.of() : compactionDeployment.paimonDynamicHash()).catalogPolicy();
+            var lookupMorPlacement = new PaimonLookupMorPlacement(compactionDeployment == null
+                    ? java.util.List.of() : compactionDeployment.paimonLookupMor()).catalogPolicy();
             nativeDatasetControl = new NativeDatasetControlBootstrap(config.internalAuthSecret(),
                     () -> query, () -> ha == null ? null : ha.haService(), metadataDataSource,
                     modelAuthority, secretResolver,
                     new PaimonMowPlacement(compactionDeployment == null ? java.util.List.of()
-                            : compactionDeployment.paimonMow()).catalogPolicy(), dynamicHashPlacement);
+                            : compactionDeployment.paimonMow()).catalogPolicy(), dynamicHashPlacement,
+                    lookupMorPlacement);
             if (equalityRead != null) {
                 nativeDatasetControl.installIcebergEqualityRead(equalityRead, nativeReadReceiptPorts);
             }

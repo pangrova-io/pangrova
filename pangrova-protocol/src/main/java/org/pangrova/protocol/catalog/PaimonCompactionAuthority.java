@@ -37,6 +37,9 @@ public interface PaimonCompactionAuthority {
         /** A separately verified immutable dynamic source; absence leaves this cohort unavailable. */
         default DynamicHashQualification paimonDynamicHashQualification() { return DynamicHashQualification.NONE; }
 
+        /** Only a separately qualified original LOOKUP source can select the cohort. */
+        default LookupMorQualification paimonLookupMorCompactionQualification() { return LookupMorQualification.NONE; }
+
     }
 
     @FunctionalInterface
@@ -49,6 +52,13 @@ public interface PaimonCompactionAuthority {
     @FunctionalInterface
     interface DynamicHashQualification {
         DynamicHashQualification NONE = (declaration, publication) -> false;
+
+        boolean qualifies(SourceCatalogDeclaration declaration, PaimonRetainedPublication publication);
+    }
+
+    @FunctionalInterface
+    interface LookupMorQualification {
+        LookupMorQualification NONE = (declaration, publication) -> false;
 
         boolean qualifies(SourceCatalogDeclaration declaration, PaimonRetainedPublication publication);
     }

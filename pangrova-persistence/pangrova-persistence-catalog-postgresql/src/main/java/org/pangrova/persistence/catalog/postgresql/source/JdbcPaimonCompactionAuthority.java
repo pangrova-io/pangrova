@@ -36,6 +36,7 @@ public final class JdbcPaimonCompactionAuthority implements PaimonHostCompaction
 
     /** Reuses the serving catalog's deployment and authoritative source selection. */
     private final PaimonCompactionAuthority.DynamicHashQualification dynamicHash;
+    private final PaimonCompactionAuthority.LookupMorQualification lookupMor;
 
     public JdbcPaimonCompactionAuthority(DataSource db, SourceCatalogDeployment deployment) {
         this(db, deployment, PaimonCompactionAuthority.DynamicHashQualification.NONE);
@@ -43,6 +44,14 @@ public final class JdbcPaimonCompactionAuthority implements PaimonHostCompaction
 
     public JdbcPaimonCompactionAuthority(DataSource db, SourceCatalogDeployment deployment,
             PaimonCompactionAuthority.DynamicHashQualification dynamicHash) {
+        this(db, deployment, dynamicHash, PaimonCompactionAuthority.LookupMorQualification.NONE);
+    }
+
+    /** Recovery resolves the exact deployment and its separately qualified cohorts. */
+    public JdbcPaimonCompactionAuthority(DataSource db, SourceCatalogDeployment deployment,
+            PaimonCompactionAuthority.DynamicHashQualification dynamicHash,
+            PaimonCompactionAuthority.LookupMorQualification lookupMor) {
+        this.lookupMor = Objects.requireNonNull(lookupMor);
         this.dynamicHash = Objects.requireNonNull(dynamicHash);
         this.deployment = Objects.requireNonNull(deployment);
         this.selection = new JdbcPaimonCatalogSelection(db, deployment);
@@ -170,8 +179,13 @@ public final class JdbcPaimonCompactionAuthority implements PaimonHostCompaction
         boolean qualifiedDynamic = dynamicHash.qualifies(declaration, recorded.admission().publication());
         // Dynamic qualification is bound to an exact root; a catalog-wide MOW grant
         // may cover other tables and does not select the dynamic original's recovery route.
-        boolean qualifiedMow = !qualifiedDynamic && mow.qualifies(declaration, key.tenant());
-        var admittedFormat = qualifiedDynamic ? format.withDynamicHashCompaction() : format;
+        boolean qualifiedLookup = lookupMor.qualifies(declaration, recorded.admission().publication());
+        if (qualifiedDynamic && qualifiedLookup) {
+            throw new IllegalStateException("One retained Paimon source cannot use two independent compaction roles");
+        }
+        boolean qualifiedMow = !qualifiedDynamic && !qualifiedLookup && mow.qualifies(declaration, key.tenant());
+        var admittedFormat = qualifiedLookup ? format.withLookupMorCompaction()
+                : qualifiedDynamic ? format.withDynamicHashCompaction() : format;
         var preparation = new JdbcPaimonCompactionPreparation(this,
                 new JdbcPaimonCompletedStages(this, recorded, grant), admittedFormat, grant);
         var source = recoverySource(recorded, grant);

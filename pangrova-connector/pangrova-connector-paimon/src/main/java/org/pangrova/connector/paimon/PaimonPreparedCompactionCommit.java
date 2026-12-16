@@ -104,6 +104,17 @@ final class PaimonPreparedCompactionCommit implements SnapshotCommit {
                         head, original, snapshot, verified, read, settled, checkpoint));
     }
 
+    /** Compare authoritative versions of both data and LOOKUP changelog before the same catalog CAS. */
+    static PaimonPreparedCompactionCommit lookupMor(PaimonStagedObject.Plan plan, String baseUuid,
+            Snapshot original, PaimonSnapshotCommitPolicy.VerifiedLookupMor verified,
+            List<org.apache.paimon.table.sink.CommitMessageImpl> stages, PaimonCompactionAuthority.Preparation owner,
+            Candidate candidate, Runnable active) {
+        var settled = List.copyOf(stages);
+        return new PaimonPreparedCompactionCommit(plan, baseUuid, owner, candidate, active,
+                (head, snapshot, read, checkpoint) -> PaimonSnapshotCommitPolicy.lookupMorCompactionMembership(
+                        head, original, snapshot, verified, read, settled, checkpoint));
+    }
+
     private static CandidateProof appendProof(String schemaFingerprint, Snapshot original,
             PaimonManifestClosure.Selection originalSelection,
             List<PaimonCompactionStageMessage.FileEffect> stages) {

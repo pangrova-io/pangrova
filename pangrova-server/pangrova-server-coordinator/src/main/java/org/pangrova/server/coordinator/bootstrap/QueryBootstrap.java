@@ -297,6 +297,7 @@ final class QueryBootstrap {
         var grants = iceberg.map(catalogs -> catalogs.grants(deployment.grants())).orElse(deployment.grants());
         grants = new PaimonMowPlacement(deployment.paimonMow()).grants(grants);
         grants = new PaimonDynamicHashPlacement(deployment.paimonDynamicHash()).grants(grants);
+        grants = new PaimonLookupMorPlacement(deployment.paimonLookupMor()).grants(grants);
         installWorkerCompaction(policy, grants, deployment.maxActiveRuns(),
                 deployment.leaseTtl());
         if (compactionRecovery != null) compactionRecovery.enable();

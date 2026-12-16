@@ -42,6 +42,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final CurrentModelAuthority modelAuthority;
     private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow;
     private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification paimonDynamicHash;
+    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification paimonLookupMor;
     private final org.pangrova.security.api.secret.SecretResolver secrets;
     private boolean closed;
     private TrustedScalarIndexCoordinatorRelease scalarIndexRelease;
@@ -79,6 +80,17 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             CurrentModelAuthority modelAuthority, org.pangrova.security.api.secret.SecretResolver secrets,
             org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
             org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification paimonDynamicHash) {
+        this(secret, queries, coordination, metadataDataSource, modelAuthority, secrets, paimonMow, paimonDynamicHash,
+                org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification.NONE);
+    }
+
+    NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
+            Supplier<HighAvailabilityCoordinationService> coordination, javax.sql.DataSource metadataDataSource,
+            CurrentModelAuthority modelAuthority, org.pangrova.security.api.secret.SecretResolver secrets,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification paimonDynamicHash,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification paimonLookupMor) {
+        this.paimonLookupMor = java.util.Objects.requireNonNull(paimonLookupMor);
         this.paimonDynamicHash = java.util.Objects.requireNonNull(paimonDynamicHash);
         this.paimonMow = java.util.Objects.requireNonNull(paimonMow);
         this.metadataDataSource = java.util.Objects.requireNonNull(metadataDataSource);
@@ -744,7 +756,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                         modelAuthority,
                 CoordinatorTableWriteAuthority.create()::requireCurrent, paimonMow,
                 this::supportsPaimonOssLogicalRoot, this::supportsPaimonHistorySource,
-                this::supportsIcebergEqualityRoot, this::supportsIcebergMixedRoot, paimonDynamicHash);
+                this::supportsIcebergEqualityRoot, this::supportsIcebergMixedRoot, paimonDynamicHash, paimonLookupMor);
     }
 
     /** Separate original-task authority. Ordinary source catalog handles retain their disabled verifier. */

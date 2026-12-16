@@ -8,6 +8,7 @@ import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAut
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.CompactionStageLocator;
 import org.pangrova.protocol.catalog.PaimonStageExchange;
+import org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.PaimonStageMessages;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
@@ -127,6 +128,15 @@ public final class PaimonWorkerStageOperations implements AutoCloseable {
             case RESERVE_MOW_INDEX -> {
                 var slot = CompactionStageFrames.read(data, PaimonStageExchange.Reserve.class);
                 yield stage.reserveMowIndex(slot.plan(), slot.uri(), slot.bytes(), slot.sha256());
+            }
+            case RESERVE_LOOKUP_OUTPUT -> {
+                var output = CompactionStageFrames.read(data, PaimonStageExchange.LookupReserve.class);
+                var group = PaimonLookupMorCompactionReference.fromOriginalGroup(work.attempt().group());
+                if (group.filter(ref -> ref.ownsOutput(output.object().plan(), output.object().uri(), output.role()))
+                        .isEmpty()) {
+                    throw new IllegalArgumentException("LOOKUP output differs from its original typed group");
+                }
+                yield stage.reserveLookupOutput(output);
             }
             case START -> {
                 stage.start(CompactionStageFrames.read(data, PaimonStagedObject.class));

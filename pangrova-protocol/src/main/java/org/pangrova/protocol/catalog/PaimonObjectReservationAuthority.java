@@ -17,6 +17,11 @@ public interface PaimonObjectReservationAuthority {
         throw new UnsupportedOperationException("Original MOW index stage is not installed");
     }
 
+    /** The ordinary and no-changelog MOW owners must not accept LOOKUP stages implicitly. */
+    default PaimonStagedObject reserveLookupOutput(PaimonStageExchange.LookupReserve output) {
+        throw new UnsupportedOperationException("Original LOOKUP compaction stage is not installed");
+    }
+
     void start(PaimonStagedObject slot);
     void acknowledge(PaimonStagedObject slot, ExactObjectRevision revision);
     ExactObjectRevision observed(PaimonStagedObject slot);

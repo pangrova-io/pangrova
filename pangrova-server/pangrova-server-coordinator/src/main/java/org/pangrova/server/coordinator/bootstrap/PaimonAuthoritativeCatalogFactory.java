@@ -678,6 +678,22 @@ public final class PaimonAuthoritativeCatalogFactory {
             requireComplete(input, owner);
         }
 
+        /** Read one exact SDK LOOKUP COMPACT under the original durable reader, without acknowledging offsets. */
+        public void readLookupChanges(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner,
+                Runnable checkpoint, Consumer<PaimonCatalogFormat.LookupChange> consumer) throws Exception {
+            Objects.requireNonNull(consumer);
+            checkpoint.run();
+            var input = retainedInput(reference, owner, checkpoint, true);
+            var callbacks = new PaimonHostCallbacks();
+            format.readLookupChanges(input.accepted(), callbacks.iterator(input.members()), input.resolvedCatalog(),
+                    callbacks.consumer(proof -> {
+                        checkpoint.run();
+                        retained.validate(proof, owner);
+                    }), callbacks.consumer(consumer));
+            checkpoint.run();
+            requireComplete(input, owner);
+        }
+
         /**
          * Exact protected schema and accepted per-file membership for private Dataset planning only.
          * The visitor is metadata-only. An incomplete or failed inspection cannot certify coverage or dispatch.

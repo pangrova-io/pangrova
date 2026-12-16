@@ -262,7 +262,7 @@ final class PaimonMowCompactionEffects {
         return result;
     }
 
-    private static PaimonFixedPrimaryKeyCompaction.LogicalRows logical(FileStoreTable table, Snapshot parent,
+    static PaimonFixedPrimaryKeyCompaction.LogicalRows logical(FileStoreTable table, Snapshot parent,
             int bucket, List<DataFileMeta> files, Map<String, DeletionFile> vectors, IOManager io,
             long maxRows, long maxRowBytes, Runnable checkpoint) throws IOException {
         var layout = table.store().pathFactory().createDataFilePathFactory(BinaryRow.EMPTY_ROW, bucket);

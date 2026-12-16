@@ -76,6 +76,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     private final Optional<PaimonCompactionAuthority> compaction;
     private final PaimonCompactionAuthority.MowQualification mowCompaction;
     private final PaimonCompactionAuthority.DynamicHashQualification dynamicHash;
+    private final PaimonCompactionAuthority.LookupMorQualification lookupMor;
     private final Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders;
     private final PaimonSdkCatalogFormat format = new PaimonSdkCatalogFormat();
     private final PaimonSdkCatalogFormat dynamicFormat = format.withDynamicHashCompaction();
@@ -111,6 +112,18 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             PaimonCompactionAuthority.MowQualification mowCompaction,
             PaimonCompactionAuthority.DynamicHashQualification dynamicHash,
             Optional<ExternalSourceRegistrationService> externalRegistration) {
+        this(catalog, config, host, compaction, compactionProviders, mowCompaction, dynamicHash,
+                PaimonCompactionAuthority.LookupMorQualification.NONE, externalRegistration);
+    }
+
+    PaimonServingReads(String catalog, Map<String, String> config, PaimonServingCatalog host,
+            Optional<PaimonCompactionAuthority> compaction,
+            Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders,
+            PaimonCompactionAuthority.MowQualification mowCompaction,
+            PaimonCompactionAuthority.DynamicHashQualification dynamicHash,
+            PaimonCompactionAuthority.LookupMorQualification lookupMor,
+            Optional<ExternalSourceRegistrationService> externalRegistration) {
+        this.lookupMor = Objects.requireNonNull(lookupMor);
         this.dynamicHash = Objects.requireNonNull(dynamicHash);
         this.mowCompaction = Objects.requireNonNull(mowCompaction);
         this.externalRegistration = Objects.requireNonNull(externalRegistration);
@@ -386,6 +399,8 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     @Override public Optional<CompactionMaintenance> compactionMaintenance(
             ConnectorSession session, ConnectorTableHandle table, ConnectorMaintenanceRun run) {
         if (compaction.isEmpty() || !(table instanceof Handle requested)) return Optional.empty();
+        boolean lookup = isLookupMor(requested.observed());
+        if (lookup && (requested.timeTravel() || !qualifiedLookupMor(requested.observed()))) return Optional.empty();
         boolean dynamic = isDynamicHash(requested.observed());
         if (dynamic && (requested.timeTravel() || !qualifiedDynamicHash(requested.observed()))) {
             return Optional.empty();
@@ -398,18 +413,20 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         var root = current.publication().root();
         if (mow && !mowCompaction.qualifies(current.declaration(), root.tenant())) return Optional.empty();
         if (dynamic && !qualifiedDynamicHash(current)) return Optional.empty();
+        if (lookup && !qualifiedLookupMor(current)) return Optional.empty();
         var key = new SourceTableKey(root.tenant(), new SchemaTableName(root.schema(), root.table()));
         var target = new PaimonRetainedCompactionMaintenance.Target(key, session.getUser(), run, current);
         var drafts = java.nio.file.Path.of(config.getOrDefault("temp-dir", PaimonConnectorFactory.defaultTempDir()))
                 .toAbsolutePath().normalize();
         return Optional.of(new PaimonRetainedCompactionMaintenance(target, compaction.orElseThrow(), config, drafts,
-                compactionProviders, dynamic ? PaimonRetainedCompactionCohort.DYNAMIC_HASH
+                compactionProviders, lookup ? PaimonRetainedCompactionCohort.LOOKUP_MOR
+                        : dynamic ? PaimonRetainedCompactionCohort.DYNAMIC_HASH
                         : mow ? PaimonRetainedCompactionCohort.FIXED_MOW : PaimonRetainedCompactionCohort.ORIGINAL));
     }
 
     @Override public boolean supportsOriginalSdkInsert(ConnectorSession session, ConnectorTableHandle table) {
         return table instanceof InitialHandle || table instanceof Handle handle && !handle.timeTravel()
-                && !isMow(handle) && !isDynamicHash(handle.observed());
+                && !isMow(handle) && !isDynamicHash(handle.observed()) && !isLookupMor(handle.observed());
     }
 
     @Override public boolean supportsOriginalSdkMerge(ConnectorSession session, ConnectorTableHandle table) {
@@ -458,6 +475,15 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         var parent = current.publication();
         return format.planAppendHandle(current.declaration(), new PaimonAppendSelection(parent.root(),
                 parent.revision(), parent.snapshot(), current.seed(), Optional.of(parent)));
+    }
+
+    private static boolean isLookupMor(Selected selected) {
+        return PaimonManifestClosure.supportsLookupMor(
+                org.apache.paimon.schema.TableSchema.fromJson(selected.seed().json()));
+    }
+
+    private boolean qualifiedLookupMor(Selected selected) {
+        return isLookupMor(selected) && lookupMor.qualifies(selected.declaration(), selected.publication());
     }
 
     private static boolean isDynamicHash(Selected selected) {

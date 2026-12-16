@@ -54,7 +54,15 @@ public record PaimonStagedObject(UUID reservation, Plan plan, String uri, long b
     private static String objectKey(String uri) { return URI.create(uri).getPath().substring(1); }
 
     private static boolean eligible(String relative, PaimonStagedObjectKind kind) {
-        if (kind == PaimonStagedObjectKind.MOW_DELETION_VECTOR) return officialIndexName(relative);
+        if (kind == PaimonStagedObjectKind.MOW_DELETION_VECTOR
+                || kind == PaimonStagedObjectKind.LOOKUP_DELETION_VECTOR) return officialIndexName(relative);
+        var role = PaimonLookupMorCompactionReference.OutputRole.fromSlot(kind);
+        if (role.isPresent()) {
+            int separator = relative.indexOf('/');
+            return separator > 0 && relative.startsWith("bucket-")
+                    && PaimonLookupMorCompactionReference.validBucketMember(
+                            relative.substring(separator + 1), role.orElseThrow());
+        }
         String first = relative.split("/", 2)[0];
         // Scope deliberately excludes direct snapshot, tag, branch and changelog authority.
         return !List.of("snapshot", "tag", "branch", "changelog", "statistics", "index").contains(first)

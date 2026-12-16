@@ -9,6 +9,7 @@ import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonMowCompactionReference;
+import org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 import org.pangrova.protocol.catalog.PaimonCompactionStageRequest;
@@ -168,6 +169,7 @@ final class JdbcPaimonCompletedStages implements PaimonCompactionAuthority.Compl
         }
         return transaction(c -> {
             var inventory = originalInventory(c, attempt, receipt);
+            var lookup = PaimonLookupMorCompactionReference.fromOriginalGroup(attempt.group());
             String digest = inventory.digest();
             int count = inventory.count();
             var result = new ArrayList<PaimonCompactionAuthority.CompletedObject>(count);
@@ -186,7 +188,10 @@ final class JdbcPaimonCompletedStages implements PaimonCompactionAuthority.Compl
                         if (result.size() >= count || !"VERIFIED".equals(rows.getString("state"))) throw mismatch();
                         var uri = rows.getString("uri");
                         var kind = PaimonStagedObjectKind.ORDINARY;
-                        if (PaimonStagedObject.isMowIndexUri(plan, uri)) {
+                        if (lookup.isPresent()) {
+                            kind = lookup.orElseThrow().outputRole(plan, uri)
+                                    .orElseThrow(JdbcPaimonCompletedStages::mismatch).slot();
+                        } else if (PaimonStagedObject.isMowIndexUri(plan, uri)) {
                             var group = PaimonMowCompactionReference.fromOriginalGroup(attempt.group()).orElseThrow(
                                     () -> new IllegalStateException("Original completed stage has no MOW index role"));
                             if (group.snapshot() != recorded.admission().publication().snapshot()) throw mismatch();

@@ -53,7 +53,7 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
     private final PaimonCompactionPlanAlgorithm algorithm;
     private final KeyedInput keyed;
 
-    private sealed interface KeyedInput permits FixedKeyInput, MowInput, DynamicHashInput {}
+    private sealed interface KeyedInput permits FixedKeyInput, MowInput, DynamicHashInput, LookupMorInput {}
 
     private record MowInput(PaimonMowCompactionEffects.Group group, long maxRowBytes) implements KeyedInput {}
 
@@ -62,6 +62,11 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
 
     private record DynamicHashInput(PaimonManifestClosure.DynamicHashSelection original,
             PaimonCompactionGroupCodec.Inputs group, long maxRowBytes) implements KeyedInput {}
+
+    private record LookupMorInput(PaimonManifestClosure.LookupMorSelection original,
+            PaimonLookupMorCompactionInputs.Group group, long maxRowBytes) implements KeyedInput {}
+
+    private PaimonLookupMorCompactionEffect.Verified lookupEffect;
 
     private volatile boolean cancellationRequested;
     private boolean started;
@@ -190,9 +195,27 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
                 PaimonCompactionPlanAlgorithm.COMPLETE_GROUP, new MowInput(group, maxRowBytes));
     }
 
+    static PaimonAppendCompactionStage lookupMor(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.LookupMorSelection original, int bucket, String commitUser, Path spillDirectory,
+            PaimonCompactionGroupBudget budget, long maxRowBytes, Runnable checkpoint) throws IOException {
+        if (maxRowBytes <= 0) throw new IOException("LOOKUP MOR stage requires its original logical row bound");
+        var group = PaimonLookupMorCompactionInputs.group(table, parent, original, bucket,
+                budget.maxInputObjects(), budget.maxInputBytes(), checkpoint);
+        return new PaimonAppendCompactionStage(table, parent, original.data().bucketFiles(bucket),
+                BinaryRow.EMPTY_ROW, group.files(), commitUser, spillDirectory, budget,
+                PaimonCompactionPlanAlgorithm.COMPLETE_GROUP, new LookupMorInput(original, group, maxRowBytes));
+    }
+
     /** Actual SDK effect and observed object counts, not durable output or exit evidence. */
     record Result(PaimonCompactionStageMessage.Encoded message, PaimonCompactionGroupBudget.Inventory input,
-            PaimonCompactionGroupBudget.Inventory output) {}
+            PaimonCompactionGroupBudget.Inventory output,
+            java.util.Optional<PaimonLookupMorCompactionEffect.Verified> lookup) {
+        List<org.pangrova.protocol.catalog.CatalogObjectMembership.Required> physicalOutputs() {
+            if (lookup.isPresent()) return lookupOutputs(lookup.orElseThrow());
+            return message.mow().isPresent() ? message.mow().orElseThrow().effect().physicalOutputs()
+                    : message.produced().stream().flatMap(file -> file.alignedObjects().stream()).toList();
+        }
+    }
 
     /** Performs the actual admitted SDK task once; no I/O is opened by construction. */
     synchronized Result execute(Runnable requireActive) throws IOException {
@@ -205,6 +228,8 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             requireMowOriginal(mow);
         } else if (keyed instanceof FixedKeyInput fixed) {
             fixed.original().requireOriginal(table, parent);
+        } else if (keyed instanceof LookupMorInput lookup) {
+            lookup.original().requireOriginal(table, parent);
         } else if (!(keyed instanceof DynamicHashInput)) {
             PaimonCompactionStageMessage.requireOriginalInputs(table, parent, expected, partition, bucket, totalBuckets,
                     inputs);
@@ -221,10 +246,7 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             // The SDK's default full compaction may skip groups with fewer than three
             // files. Only this exact maintenance writer must rewrite the full group,
             // including when ingestion disables compaction.
-            var writerTable = algorithm == PaimonCompactionPlanAlgorithm.COMPLETE_GROUP
-                    && (table.bucketMode() == BucketMode.HASH_FIXED || keyed instanceof DynamicHashInput)
-                    ? table.copy(Map.of(CoreOptions.WRITE_ONLY.key(), "false",
-                            CoreOptions.COMPACTION_FORCE_REWRITE_ALL_FILES.key(), "true")) : table;
+            var writerTable = writerTable();
             writer = writerTable.newWrite(commitUser);
             writer.withCompactExecutor(compactExecutor).withIOManager(spill);
             if (table.bucketMode() == BucketMode.HASH_FIXED || keyed instanceof DynamicHashInput) {
@@ -235,11 +257,9 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
                         writerTable.store().newIndexFileHandler(), parent.id()));
             }
             var encoded = executeWriter(active);
-            var produced = keyed instanceof MowInput ? budget.measureMowOutput(table.fileIO(),
-                    encoded.mow().orElseThrow().effect().physicalOutputs(), active)
-                    : budget.measureOutput(table.fileIO(), encoded.produced(), active);
+            var produced = measureProduced(encoded, active);
             active.run();
-            return new Result(encoded, original, produced);
+            return new Result(encoded, original, produced, java.util.Optional.ofNullable(lookupEffect));
         } catch (RuntimeException | Error failure) {
             throw failure;
         } catch (IOException failure) {
@@ -249,9 +269,41 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
         }
     }
 
+    private FileStoreTable writerTable() {
+        if (keyed instanceof LookupMorInput) {
+            // The official LOOKUP worker has different changelog semantics from force-rewrite fixed MOW.
+            return table.copy(Map.of(CoreOptions.WRITE_ONLY.key(), "false"));
+        }
+        return algorithm == PaimonCompactionPlanAlgorithm.COMPLETE_GROUP
+                && (table.bucketMode() == BucketMode.HASH_FIXED || keyed instanceof DynamicHashInput)
+                ? table.copy(Map.of(CoreOptions.WRITE_ONLY.key(), "false",
+                        CoreOptions.COMPACTION_FORCE_REWRITE_ALL_FILES.key(), "true")) : table;
+    }
+
+    private PaimonCompactionGroupBudget.Inventory measureProduced(PaimonCompactionStageMessage.Encoded encoded,
+            Runnable active) throws IOException {
+        if (lookupEffect != null) {
+            return budget.measureMowOutput(table.fileIO(), lookupOutputs(lookupEffect), active);
+        }
+        return keyed instanceof MowInput ? budget.measureMowOutput(table.fileIO(),
+                encoded.mow().orElseThrow().effect().physicalOutputs(), active)
+                : budget.measureOutput(table.fileIO(), encoded.produced(), active);
+    }
+
+    private static List<org.pangrova.protocol.catalog.CatalogObjectMembership.Required> lookupOutputs(
+            PaimonLookupMorCompactionEffect.Verified effect) {
+        var physical = new ArrayList<>(effect.data());
+        physical.addAll(effect.changelog());
+        physical.addAll(effect.indexes());
+        return List.copyOf(physical);
+    }
+
     private PaimonCompactionGroupBudget.Inventory measureOriginal(Runnable active) throws IOException {
         if (keyed instanceof MowInput mow) {
             return budget.measureMowInput(table.fileIO(), mow.group().inputs(), active);
+        }
+        if (keyed instanceof LookupMorInput lookup) {
+            return budget.measureMowInput(table.fileIO(), lookup.group().inputs(), active);
         }
         var data = budget.measureInput(table.fileIO(), expected, active);
         if (!(keyed instanceof DynamicHashInput dynamic)) return data;
@@ -300,6 +352,23 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             active.run();
             return PaimonCompactionStageMessage.encodeDynamicHash(table, parent, dynamic.original(),
                     dynamic.group(), message, spill, dynamic.maxRowBytes(), active);
+        }
+        if (keyed instanceof LookupMorInput lookup) {
+            if (!(writer.getWrite() instanceof KeyValueFileStoreWrite)) {
+                throw new IOException("Paimon SDK writer differs from the qualified LOOKUP MOR stage");
+            }
+            var message = compactFullBucket();
+            lookupEffect = PaimonLookupMorCompactionEffect.verify(table, parent, lookup.original(), lookup.group(),
+                    message, budget.maxOutputObjects(), budget.maxOutputBytes(), active);
+            var sdk = (org.apache.paimon.table.sink.CommitMessageImpl) message;
+            PaimonLookupMorCompactionEffect.verifyLogicalRows(
+                    table, parent, lookup.group(), sdk, spill, lookup.maxRowBytes(), active);
+            byte[] wire = PaimonCommitMessageCodec.encode(message);
+            return new PaimonCompactionStageMessage.Encoded(wire,
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(wire), expected,
+                    sdk.compactIncrement().compactAfter().stream()
+                            .map(file -> PaimonCompactionMaintenance.buildDataFile(
+                                    table, BinaryRow.EMPTY_ROW, bucket, totalBuckets, file)).toList());
         }
         if (!(writer.getWrite() instanceof BaseAppendFileStoreWrite append)) {
             throw new IOException("Paimon SDK writer differs from the plain append stage");

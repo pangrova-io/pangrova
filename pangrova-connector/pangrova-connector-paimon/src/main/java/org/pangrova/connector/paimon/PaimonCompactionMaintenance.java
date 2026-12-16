@@ -730,7 +730,8 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         long outputBytes = result.output().bytes();
         return new CompactionStage.Receipt(attempt.identity(), outputInventorySha256,
                 receiptReference,
-                message.mow().isPresent() ? result.output().physicalObjects() : message.produced().size(),
+                message.mow().isPresent() || result.lookup().isPresent()
+                        ? result.output().physicalObjects() : message.produced().size(),
                 outputBytes);
     }
 }

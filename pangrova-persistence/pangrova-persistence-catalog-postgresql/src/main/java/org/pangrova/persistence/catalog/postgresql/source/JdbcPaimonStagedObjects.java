@@ -37,6 +37,14 @@ final class JdbcPaimonStagedObjects {
         return reserve(c, plan, uri, bytes, sha, compactionEvent, false, PaimonStagedObjectKind.MOW_DELETION_VECTOR);
     }
 
+    static PaimonStagedObject reserveLookup(Connection c,
+            org.pangrova.protocol.catalog.PaimonStageExchange.LookupReserve output, UUID event) throws SQLException {
+        var request = output.object();
+        if (event == null) throw new IllegalArgumentException("LOOKUP output requires its original stage");
+        return reserve(c, request.plan(), request.uri(), request.bytes(), request.sha256(), event, false,
+                output.role().slot());
+    }
+
     private static PaimonStagedObject reserve(Connection c, PaimonStagedObject.Plan plan, String uri,
             long bytes, String sha, UUID compactionEvent, boolean preparation, PaimonStagedObjectKind kind)
             throws SQLException {

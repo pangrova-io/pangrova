@@ -21,7 +21,19 @@ public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy pol
         java.util.List<IcebergCompactionQualification> ordinaryIceberg,
         java.util.List<PaimonMowCompactionQualification> paimonMow,
         Optional<LanceRecordedPlanningRuns> lancePlanning,
-        java.util.List<PaimonDynamicHashCompactionQualification> paimonDynamicHash) {
+        java.util.List<PaimonDynamicHashCompactionQualification> paimonDynamicHash,
+        java.util.List<PaimonLookupMorCompactionQualification> paimonLookupMor) {
+
+    public CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy policy,
+            WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns, Duration leaseTtl,
+            StageControlFactory stageControl, Optional<PreparedRecoveryPolicy> recovery,
+            java.util.List<IcebergCompactionQualification> ordinaryIceberg,
+            java.util.List<PaimonMowCompactionQualification> paimonMow,
+            Optional<LanceRecordedPlanningRuns> lancePlanning,
+            java.util.List<PaimonDynamicHashCompactionQualification> paimonDynamicHash) {
+        this(policy, grants, maxActiveRuns, leaseTtl, stageControl, recovery, ordinaryIceberg, paimonMow,
+                lancePlanning, paimonDynamicHash, java.util.List.of());
+    }
 
     public CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy policy,
             WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns, Duration leaseTtl,
@@ -65,6 +77,12 @@ public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy pol
         ordinaryIceberg = java.util.List.copyOf(ordinaryIceberg);
         paimonMow = java.util.List.copyOf(paimonMow);
         paimonDynamicHash = java.util.List.copyOf(paimonDynamicHash);
+        paimonLookupMor = java.util.List.copyOf(paimonLookupMor);
+        var roots = new java.util.HashSet<org.pangrova.protocol.catalog.PaimonRetainedPublication.Root>();
+        paimonDynamicHash.forEach(role -> roots.add(role.root()));
+        for (var role : paimonLookupMor) {
+            if (!roots.add(role.root())) throw new IllegalArgumentException("Paimon original has overlapping roles");
+        }
         Objects.requireNonNull(policy, "deployment qualification");
         Objects.requireNonNull(grants, "qualified Worker grants");
         Objects.requireNonNull(leaseTtl, "maintenance lease ttl");
@@ -79,7 +97,13 @@ public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy pol
     CoordinatorCompactionDeployment withPaimonDynamicHash(
             java.util.List<PaimonDynamicHashCompactionQualification> dynamic) {
         return new CoordinatorCompactionDeployment(policy, grants, maxActiveRuns, leaseTtl, stageControl,
-                preparedRecovery, ordinaryIceberg, paimonMow, lancePlanning, dynamic);
+                preparedRecovery, ordinaryIceberg, paimonMow, lancePlanning, dynamic, paimonLookupMor);
+    }
+
+    CoordinatorCompactionDeployment withPaimonLookupMor(
+            java.util.List<PaimonLookupMorCompactionQualification> lookup) {
+        return new CoordinatorCompactionDeployment(policy, grants, maxActiveRuns, leaseTtl, stageControl,
+                preparedRecovery, ordinaryIceberg, paimonMow, lancePlanning, paimonDynamicHash, lookup);
     }
 
     /**

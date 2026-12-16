@@ -42,6 +42,11 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
         throw new UnsupportedOperationException("Paimon deployment has no qualified dynamic hash maintenance role");
     }
 
+    /** Independent LOOKUP maintenance role; provisioning never comes from task or table options. */
+    default PaimonCatalogFormat withLookupMorCompaction() {
+        throw new UnsupportedOperationException("Paimon deployment has no qualified LOOKUP MOR maintenance role");
+    }
+
     /** Immutable projection of the already locked and authenticated journal, never client-supplied authority. */
     record JournalIntent(String tableName, String writeMode, long baseSnapshotId, byte[] outputWire,
             String commitFingerprint, boolean ordinary) {
@@ -187,4 +192,27 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
     void read(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
             Map<String, String> resolvedCatalog, Consumer<PaimonRetainedPublication> requireOwner,
             Consumer<TypedRow> consumer) throws Exception;
+
+    /** The owning service must supply the exact already-retained COMPACT and live reader proof. */
+    default void readLookupChanges(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
+            Map<String, String> resolvedCatalog, Consumer<PaimonRetainedPublication> requireOwner,
+            Consumer<LookupChange> consumer) throws Exception {
+        throw new UnsupportedOperationException("Exact retained Paimon lookup changes are unavailable");
+    }
+
+    /** One event within one immutable SDK changelog, not an offset acknowledgement or mutation grant. */
+    record LookupChange(long ordinal, RowKind kind, TypedRow row) {
+        public LookupChange {
+            if (ordinal < 0) throw new IllegalArgumentException("Negative Paimon changelog ordinal");
+            Objects.requireNonNull(kind);
+            Objects.requireNonNull(row);
+        }
+
+        public enum RowKind {
+            INSERT,
+            UPDATE_BEFORE,
+            UPDATE_AFTER,
+            DELETE
+        }
+    }
 }

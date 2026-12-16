@@ -32,7 +32,7 @@ public final class MixedCompactionDeploymentFactory implements CoordinatorCompac
                         roles.withFrozenStageRead(List.of(IcebergCompactionDeploymentFactory.endpoint(roles),
                                 PaimonCompactionDeploymentFactory.endpoint(roles)))),
                 paimon.preparedRecovery(), iceberg.ordinaryIceberg(), paimon.paimonMow(), Optional.empty(),
-                paimon.paimonDynamicHash());
+                paimon.paimonDynamicHash(), paimon.paimonLookupMor());
     }
 
     record Manifest(int version, IcebergCompactionDeploymentFactory.Manifest iceberg,

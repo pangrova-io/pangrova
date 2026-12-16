@@ -186,6 +186,86 @@ final class PaimonCompactionDelta {
         }
     }
 
+    /** Match the independently observed successor to official LOOKUP rewrite descriptors. */
+    static void inspectLookupMor(FileStoreTable table, Snapshot originalSnapshot,
+            PaimonManifestClosure.LookupMorSelection original, Snapshot candidateSnapshot,
+            PaimonManifestClosure.LookupMorSelection candidate, List<CommitMessageImpl> stages,
+            Runnable checkpoint) throws IOException {
+        requireSuccessor(originalSnapshot, candidateSnapshot);
+        original.requireOriginal(table, originalSnapshot);
+        candidate.requireOriginal(table, candidateSnapshot);
+        var data = normalized(original.data().sdkFiles());
+        var vectors = new HashMap<>(original.data().vectors());
+        var indexes = new HashMap<>(original.data().indexes());
+        var events = new HashMap<String, PaimonManifestClosure.ChangelogFile>();
+        var buckets = new java.util.HashSet<Integer>();
+        for (var stage : stages) {
+            checkpoint.run();
+            int bucket = stage.bucket();
+            if (!buckets.add(bucket)) throw new IOException("LOOKUP successor repeats a settled complete bucket");
+            var layout = table.store().pathFactory().createDataFilePathFactory(BinaryRow.EMPTY_ROW, bucket);
+            var effect = stage.compactIncrement();
+            for (var removed : effect.compactBefore()) {
+                checkpoint.run();
+                String uri = layout.toPath(removed).toString();
+                if (!removed.copyWithoutStats().equals(data.remove(uri))) {
+                    throw new IOException("LOOKUP successor removes a different original DATA descriptor");
+                }
+                vectors.remove(uri);
+            }
+            for (var added : effect.compactAfter()) {
+                checkpoint.run();
+                if (data.putIfAbsent(layout.toPath(added).toString(), added.copyWithoutStats()) != null) {
+                    throw new IOException("LOOKUP successor repeats an immutable DATA descriptor");
+                }
+            }
+            lookupIndexes(indexes, bucket, effect);
+            for (var change : effect.changelogFiles()) {
+                checkpoint.run();
+                var entry = org.apache.paimon.manifest.ManifestEntry.create(org.apache.paimon.manifest.FileKind.ADD,
+                        BinaryRow.EMPTY_ROW, bucket, table.coreOptions().bucket(), change);
+                String uri = layout.toPath(change).toString();
+                var descriptor = new PaimonManifestClosure.ChangelogFile(uri, change.fileSize(), change.rowCount(),
+                        bucket, change.schemaId(), PaimonManifestClosure.physicalFingerprint(entry));
+                if (events.putIfAbsent(uri, descriptor) != null) {
+                    throw new IOException("LOOKUP successor repeats an immutable changelog descriptor");
+                }
+            }
+        }
+        var changes = candidate.changelog().orElseThrow(() -> new IOException("LOOKUP successor lacks changelog"));
+        for (var selected : changes.files()) {
+            checkpoint.run();
+            if (!selected.equals(events.remove(selected.uri()))) {
+                throw new IOException("LOOKUP successor selected a different changelog descriptor");
+            }
+        }
+        if (buckets.isEmpty() || !events.isEmpty() || !data.equals(normalized(candidate.data().sdkFiles()))
+                || !vectors.equals(candidate.data().vectors()) || !indexes.equals(candidate.data().indexes())) {
+            throw new IOException("LOOKUP successor differs from the original DATA, DV and changelog effects");
+        }
+        checkpoint.run();
+    }
+
+    private static void lookupIndexes(Map<Integer, org.apache.paimon.index.IndexFileMeta> indexes, int bucket,
+            org.apache.paimon.io.CompactIncrement effect) throws IOException {
+        for (var deleted : effect.deletedIndexFiles()) {
+            if (!deleted.equals(indexes.remove(bucket))) {
+                throw new IOException("LOOKUP successor removes a different immutable index");
+            }
+        }
+        if (effect.newIndexFiles().size() > 1) throw new IOException("LOOKUP successor repeats its DV index");
+        for (var added : effect.newIndexFiles()) {
+            var prior = indexes.get(bucket);
+            if (!org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX
+                        .equals(added.indexType()) || added.dvRanges() == null || !added.dvRanges().isEmpty()
+                    || (prior != null && prior.fileName().equals(added.fileName()))) {
+                throw new IOException("LOOKUP successor requires one distinct empty replacement DV index");
+            }
+            // The SDK replaces the bucket's DV index as one keyed effect, even without a DELETE entry.
+            indexes.put(bucket, added);
+        }
+    }
+
     /** A dynamic rewrite must exactly match settled bucket effects and preserve the hash index. */
     static void inspectDynamicHash(FileStoreTable table, Snapshot originalSnapshot,
             PaimonManifestClosure.DynamicHashSelection original, Snapshot candidateSnapshot,

@@ -309,6 +309,102 @@ public final class PaimonSnapshotCommitPolicy {
                 bound.table(), snapshot, historical, bound.remaining(), checkpoint);
     }
 
+    record VerifiedLookupMor(PaimonManifestClosure.LookupMorSelection selected,
+            PaimonRetainedPublication publication, PaimonRetainedObjects inventory) {}
+
+    /** Bind the original live files, DV dependencies and changelog objects to one exact published root. */
+    static VerifiedLookupMor verifyLookupMorOriginal(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
+            PaimonSharedObjectFileIO historical, PaimonRetainedPublication publication, Runnable checkpoint)
+            throws IOException {
+        checkpoint.run();
+        var scope = head.scope();
+        historical.requireRetainedScope(scope);
+        if (!publication.root().scope().equals(scope) || !publication.root().tableUuid().equals(head.tableId())
+                || !publication.revision().equals(head.revision()) || publication.snapshot() != head.snapshotId()
+                || snapshot.id() != head.snapshotId() || publication.root().schemaId() != snapshot.schemaId()) {
+            throw new IOException("Lookup MOR plan differs from its original accepted publication");
+        }
+        var selected = PaimonManifestClosure.inspectLookupMor(
+                bound.table(), snapshot, historical, bound.remaining(), checkpoint);
+        var all = new PaimonManifestClosure.Selection(
+                selected.completeObjects(), selected.data().physical().dataFiles());
+        var sealed = verifyRetainedMembers(head, snapshot, all, historical, checkpoint, ignored -> {});
+        if (!sealed.matches(publication)) {
+            throw new IOException("Lookup MOR plan differs from the original DATA, DV and changelog membership");
+        }
+        return new VerifiedLookupMor(selected, publication, historical.retainedInventory());
+    }
+
+    static VerifiedSelection lookupMorCompactionMembership(Head head, Snapshot original, Snapshot candidate,
+            VerifiedLookupMor verified, PaimonSharedObjectFileIO candidateRead,
+            java.util.List<org.apache.paimon.table.sink.CommitMessageImpl> stages, Runnable checkpoint)
+            throws IOException {
+        var publication = verified.publication();
+        if (!publication.root().scope().equals(head.scope()) || !publication.revision().equals(head.revision())
+                || publication.snapshot() != head.snapshotId() || original.id() != head.snapshotId()) {
+            throw new IOException("LOOKUP MOR successor differs from the original publication owner");
+        }
+        candidateRead.requireRetainedScope(head.scope());
+        var bound = PaimonRetainedSchema.open(head, publication.root().schemaFingerprint(), candidate, candidateRead,
+                PaimonManifestClosure.Budget.maximum());
+        var selected = PaimonManifestClosure.inspectLookupMor(
+                bound.table(), candidate, candidateRead, bound.remaining(), checkpoint);
+        PaimonCompactionDelta.inspectLookupMor(bound.table(), original, verified.selected(), candidate,
+                selected, stages, checkpoint);
+        var unchanged = new java.util.HashSet<String>();
+        for (var member : verified.selected().completeObjects()) {
+            checkpoint.run();
+            unchanged.add(member.uri());
+        }
+        var requirements = new PaimonManifestClosure.Selection(
+                selected.completeObjects(), selected.data().physical().dataFiles());
+        var receipts = new java.util.ArrayList<CatalogObjectMembership.Receipt>(requirements.objects().size());
+        var sealed = verifyRetainedMembers(head, candidate, requirements, candidateRead, checkpoint, receipts::add);
+        for (var receipt : receipts) {
+            checkpoint.run();
+            if (unchanged.contains(receipt.uri())) {
+                var prior = verified.inventory().findMember(receipt.uri()).orElseThrow();
+                if (!receipt.version().equals(prior.revision().versionId())
+                        || !receipt.sha256().equals(prior.sha256())) {
+                    throw new IOException("LOOKUP MOR successor changed a surviving original provider version");
+                }
+            }
+        }
+        return new VerifiedSelection(sealed, receipts, requirements.dataFiles());
+    }
+
+    record VerifiedLookupChangelog(PaimonManifestClosure.LookupChangelogSelection selected,
+            java.util.List<CatalogObjectMembership.ExactReceipt> receipts) {
+        VerifiedLookupChangelog {
+            receipts = java.util.List.copyOf(receipts);
+        }
+    }
+
+    /** Project only the changelog sidecar from an exact, already reopened and pinned SDK COMPACT. */
+    static VerifiedLookupChangelog lookupChangelogMembership(Head head, Snapshot snapshot,
+            PaimonRetainedSchema.Bound bound, PaimonSharedObjectFileIO historical,
+            PaimonRetainedPublication publication, Runnable checkpoint) throws IOException {
+        checkpoint.run();
+        var scope = head.scope();
+        historical.requireRetainedScope(scope);
+        if (!publication.root().scope().equals(scope) || !publication.root().tableUuid().equals(head.tableId())
+                || !publication.revision().equals(head.revision()) || publication.snapshot() != head.snapshotId()
+                || snapshot.id() != head.snapshotId() || publication.root().schemaId() != snapshot.schemaId()) {
+            throw new IOException("Lookup changelog selection differs from the original pinned COMPACT");
+        }
+        var selected = PaimonManifestClosure.inspectLookupChangelog(
+                bound.table(), snapshot, historical, bound.remaining(), checkpoint);
+        var exact = new java.util.ArrayList<CatalogObjectMembership.ExactReceipt>(selected.objects().size());
+        for (var object : selected.objects()) {
+            checkpoint.run();
+            var member = historical.admittedMember(object.uri());
+            exact.add(new CatalogObjectMembership.ExactReceipt(object.uri(), member.revision(), member.sha256()));
+        }
+        selected.verifyOriginal(snapshot, scope, exact.iterator());
+        checkpoint.run();
+        return new VerifiedLookupChangelog(selected, exact);
+    }
+
     record VerifiedSegments(VerifiedSelection proof, Map<String, org.apache.paimon.io.DataFileMeta> sdkFiles) {}
 
     static VerifiedSegments segmentedSelection(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,

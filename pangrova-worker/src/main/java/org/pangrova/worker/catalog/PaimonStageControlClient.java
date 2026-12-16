@@ -95,6 +95,9 @@ public final class PaimonStageControlClient implements AutoCloseable {
             return exchange(PaimonStageOperation.RESERVE_MOW_INDEX, new PaimonStageExchange.Reserve(plan, uri, bytes,
                     hash), PaimonStagedObject.class);
         }
+        @Override public PaimonStagedObject reserveLookupOutput(PaimonStageExchange.LookupReserve output) {
+            return exchange(PaimonStageOperation.RESERVE_LOOKUP_OUTPUT, output, PaimonStagedObject.class);
+        }
         @Override public void start(PaimonStagedObject slot) { action(PaimonStageOperation.START, slot); }
         @Override public void acknowledge(PaimonStagedObject slot, ExactObjectRevision revision) {
             action(PaimonStageOperation.ACKNOWLEDGE, new PaimonStageExchange.Acknowledged(slot, revision));
