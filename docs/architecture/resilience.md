@@ -225,6 +225,8 @@ production caller.
 
 ### 7.1 Retry Ownership
 
+<!-- behaviour: query.stage-retry-ownership -->
+
 Retries are bounded by the owner of each operation:
 
 - Failed query tasks use `coordinator.worker.max-retry`; the query stage owns the retry
@@ -235,8 +237,22 @@ Retries are bounded by the owner of each operation:
   and checkpoints; an uncertain acknowledgement is resolved from the original authority
   rather than retried blindly.
 
+An admitted replacement can recover a lost physical task without failing the
+query. The stage preserves its own retry budget and attempt generation; a late
+or unrelated report cannot take ownership of the replacement attempt. An explicit
+control cancellation does not become a retry merely because a task disappeared.
+
 The former process-local error-classifier and backoff-policy prototypes were retired
 because they were not called by production paths.
+
+### 7.1.1 Process Incarnation Ownership
+
+<!-- behaviour: coordination.process-incarnation-ownership -->
+
+A successor that acquires the lock on the same durable process ledger can prove
+that a known predecessor exited. A missing heartbeat or a different ledger is
+not proof of exit. During graceful shutdown, the owner keeps the lock until its
+execution owners have joined; a failed join does not release it.
 
 ### 7.2 Idempotency Design
 
