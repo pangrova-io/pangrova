@@ -7,6 +7,7 @@ import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess;
+import org.pangrova.coordinator.query.statement.LanceFinalizationPeerEnrollments;
 import org.pangrova.coordinator.query.statement.LanceQualifiedFinalization;
 import org.pangrova.coordinator.query.statement.LanceRecordedPlanningClient;
 import org.pangrova.coordinator.query.statement.LanceRecordedPlanningDispatch;
@@ -48,15 +49,28 @@ public final class LanceRecordedCompactionDeployment {
     record CatalogTenant(CatalogExecutionBinding catalog, String tenant) {}
 
     /** Exact existing catalog deployment, trusted resolved options and original Native SDK profile. */
-    public record Catalog(CatalogExecutionBinding catalog, String tenant, SourceCatalogDeclaration declaration,
-            ManagedSourceCatalog authority, Map<String, String> originalOptions,
-            LanceOrdinaryRewriteGroup.Profile profile) {
-        public Catalog {
+    public static final class Catalog {
+        private final CatalogTenant scope;
+        private final Map<String, String> originalOptions;
+        private final Function<LanceCompactionPlanningArtifact, WorkerCompactionRunHost.RecordedPlanner> planner;
+
+        /**
+         * Binds the original planner to one qualified catalog deployment and tenant.
+         * @param catalog built execution binding for the catalog revision
+         * @param tenant tenant allowed by the deployment
+         * @param declaration authoritative source declaration
+         * @param authority source owner borrowed only by this planner
+         * @param originalOptions resolved options, copied at binding time
+         * @param profile original Native rewrite profile
+         */
+        public Catalog(CatalogExecutionBinding catalog, String tenant, SourceCatalogDeclaration declaration,
+                ManagedSourceCatalog authority, Map<String, String> originalOptions,
+                LanceOrdinaryRewriteGroup.Profile profile) {
             Objects.requireNonNull(catalog);
             Objects.requireNonNull(declaration);
             Objects.requireNonNull(authority);
             Objects.requireNonNull(profile);
-            originalOptions = Map.copyOf(originalOptions);
+            this.originalOptions = Map.copyOf(originalOptions);
             var id = declaration.deployment();
             if (tenant == null || tenant.isBlank() || !ConnectorFormat.LANCE.connectorId()
                     .equals(declaration.provider())
@@ -68,19 +82,67 @@ public final class LanceRecordedCompactionDeployment {
                     || (!declaration.allowedTenants().isEmpty() && !declaration.allowedTenants().contains(tenant))) {
                 throw new IllegalArgumentException("Lance planner requires one exact qualified deployment and tenant");
             }
+            scope = new CatalogTenant(catalog, tenant);
+            planner = artifact -> artifact.recordedPlanner(declaration, authority, profile);
         }
 
+        /** The resolved immutable options used by the planner constructor. */
+        Map<String, String> originalOptions() { return originalOptions; }
+
         @Override public String toString() {
-            return "LancePlanningCatalog[catalog=" + catalog.getCatalogName() + ", revision="
-                    + catalog.getCatalogRevision() + "]";
+            return "LancePlanningCatalog[catalog=" + scope.catalog().getCatalogName() + ", revision="
+                    + scope.catalog().getCatalogRevision() + "]";
         }
     }
 
+    private record JournalControls(LanceRecordedPlanningDispatch dispatch, LanceQualifiedFinalization publisher) {}
+
+    @FunctionalInterface
+    private interface JournalBinding {
+        JournalControls bind(LanceRecordedPlanningClient remote, LanceFinalizationPeerEnrollments peers,
+                PrivateTransport transport, String authorization, int maxActiveRuns);
+    }
+
     /** Uses actual admitted owners and existing Coordinator runtime resources, not a configuration-created lease. */
-    public record Runtime(ConnectorServiceAccess inventory, QueryStateJournal journal, TaskDispatcher tasks,
-            WorkerSelector placement, Supplier<List<WorkerInfo>> liveWorkers, LongSupplier controlEpoch,
-            Function<CompactionPlanningRequest, ExecutionAnchor> originalOwner,
-            LanceCompactionPlanningArtifact.GrantSource originalGrants) {}
+    public static final class Runtime {
+        private final ConnectorServiceAccess inventory;
+        private final WorkerSelector placement;
+        private final Supplier<List<WorkerInfo>> liveWorkers;
+        private final LongSupplier controlEpoch;
+        private final Function<CompactionPlanningRequest, ExecutionAnchor> originalOwner;
+        private final LanceCompactionPlanningArtifact.GrantSource originalGrants;
+        private final JournalBinding journalBinding;
+
+        /**
+         * Composes the planner and publisher from the existing Coordinator owners.
+         * @param inventory installed connector service inventory
+         * @param journal live execution journal borrowed by the planner and publisher
+         * @param tasks existing task dispatcher
+         * @param placement scheduler for the admitted worker set
+         * @param liveWorkers current registered workers
+         * @param controlEpoch current Coordinator ownership epoch
+         * @param originalOwner durable owner of each original planning run
+         * @param originalGrants physical grants of the original publication
+         */
+        public Runtime(ConnectorServiceAccess inventory, QueryStateJournal journal, TaskDispatcher tasks,
+                WorkerSelector placement, Supplier<List<WorkerInfo>> liveWorkers, LongSupplier controlEpoch,
+                Function<CompactionPlanningRequest, ExecutionAnchor> originalOwner,
+                LanceCompactionPlanningArtifact.GrantSource originalGrants) {
+            this.inventory = Objects.requireNonNull(inventory);
+            this.placement = Objects.requireNonNull(placement);
+            this.liveWorkers = Objects.requireNonNull(liveWorkers);
+            this.controlEpoch = Objects.requireNonNull(controlEpoch);
+            this.originalOwner = Objects.requireNonNull(originalOwner);
+            this.originalGrants = Objects.requireNonNull(originalGrants);
+            Objects.requireNonNull(journal);
+            Objects.requireNonNull(tasks);
+            // Provide the two operations that borrow the journal; never hand its lifecycle to a caller.
+            this.journalBinding = (remote, peers, transport, authorization, maxActiveRuns) -> new JournalControls(
+                    new LanceRecordedPlanningDispatch(journal, tasks, remote, transport.exitWait()),
+                    new LanceQualifiedFinalization(peers, transport.mutualTlsClient(), authorization,
+                            transport.clock(), journal, tasks, transport.exitWait(), maxActiveRuns));
+        }
+    }
 
     /** Existing private client transport and explicit listener policy. */
     public record PrivateTransport(HttpClient mutualTlsClient, Supplier<String> serviceAuthorization, Clock clock,
@@ -209,31 +271,29 @@ public final class LanceRecordedCompactionDeployment {
             throw new IllegalArgumentException("Lance compaction requires separate roles of one installed release");
         }
         var runs = new LanceRecordedPlanningRuns(base.maxActiveRuns());
-        var registered = new LanceRecordedPlannerSelection(runtime.placement(), planning.bind(runtime.liveWorkers()),
-                runtime.originalOwner(), runtime.controlEpoch());
+        var registered = new LanceRecordedPlannerSelection(runtime.placement, planning.bind(runtime.liveWorkers),
+                runtime.originalOwner, runtime.controlEpoch);
         var authorization = transport.serviceAuthorization().get();
         var remote = new LanceRecordedPlanningClient(transport.mutualTlsClient(), authorization, transport.clock());
-        var dispatch = new LanceRecordedPlanningDispatch(runtime.journal(), runtime.tasks(), remote,
-                transport.exitWait());
-        var publish = new LanceQualifiedFinalization(finalization.bind(runtime.liveWorkers()),
-                transport.mutualTlsClient(), authorization, transport.clock(), runtime.journal(),
-                runtime.tasks(), transport.exitWait(), base.maxActiveRuns());
-        var recorded = LanceCompactionPlanningArtifact.registeredWorker(dispatch, registered);
+        var controls = runtime.journalBinding.bind(remote, finalization.bind(runtime.liveWorkers),
+                transport, authorization, base.maxActiveRuns());
+        var publish = controls.publisher();
+        var recorded = LanceCompactionPlanningArtifact.registeredWorker(controls.dispatch(), registered);
         var scopes = new HashMap<CatalogTenant, WorkerCompactionRunHost.RecordedPlanner>();
         for (var catalog : catalogs) {
             if (!isQualifiedStorage(catalog.originalOptions().get("warehouse"), provider)) {
                 throw new IllegalArgumentException("Lance maintenance catalog differs from its signed provider");
             }
-            var artifact = new LanceCompactionPlanningArtifact(runtime.inventory(), catalog.originalOptions(), publish,
+            var artifact = new LanceCompactionPlanningArtifact(runtime.inventory, catalog.originalOptions(), publish,
                     recorded, request -> {
-                        var grants = runtime.originalGrants().original(request);
-                        if (!runtime.originalOwner().apply(request).equals(grants.owner())) {
+                        var grants = runtime.originalGrants.original(request);
+                        if (!runtime.originalOwner.apply(request).equals(grants.owner())) {
                             throw new IllegalStateException("Lance publisher no longer owns the original planning run");
                         }
                         return grants;
                     }, runs);
-            var original = artifact.recordedPlanner(catalog.declaration(), catalog.authority(), catalog.profile());
-            if (scopes.putIfAbsent(new CatalogTenant(catalog.catalog(), catalog.tenant()), original) != null) {
+            var original = catalog.planner.apply(artifact);
+            if (scopes.putIfAbsent(catalog.scope, original) != null) {
                 throw new IllegalArgumentException("Duplicate exact Lance planning catalog");
             }
         }
