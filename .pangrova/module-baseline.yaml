@@ -3997,7 +3997,6 @@ artifacts:
       - org.pangrova.scheduler.api.admission
       - org.pangrova.scheduler.api.enums
       - org.pangrova.scheduler.api.exception
-      - org.pangrova.scheduler.api.health
       - org.pangrova.scheduler.api.placement
       - org.pangrova.scheduler.api.quota
       - org.pangrova.scheduler.api.resource
@@ -4014,7 +4013,6 @@ artifacts:
       - org.pangrova.scheduler.api.admission
       - org.pangrova.scheduler.api.enums
       - org.pangrova.scheduler.api.exception
-      - org.pangrova.scheduler.api.health
       - org.pangrova.scheduler.api.placement
       - org.pangrova.scheduler.api.quota
       - org.pangrova.scheduler.api.resource
@@ -4028,7 +4026,6 @@ artifacts:
       - org.pangrova.scheduler.admission
       - org.pangrova.scheduler.enums
       - org.pangrova.scheduler.placement
-      - org.pangrova.scheduler.retry
       - org.pangrova.scheduler.speculation
     pomDependencies:
       pangrova-common: compile
