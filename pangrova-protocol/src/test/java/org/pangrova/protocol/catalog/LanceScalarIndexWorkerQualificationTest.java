@@ -2,6 +2,9 @@ package org.pangrova.protocol.catalog;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
+import org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode;
+import org.pangrova.protocol.v2.LanceScalarIndexKind;
+import org.pangrova.protocol.v2.LanceScalarIndexSdkFragment;
 import org.pangrova.protocol.v2.LanceScalarIndexPrepareRequest;
 import org.pangrova.protocol.v2.RuntimeCommandType;
 
@@ -42,6 +45,29 @@ class LanceScalarIndexWorkerQualificationTest {
         dual.requireOriginalProfile(two);
         assertThatThrownBy(() -> single.requireOriginalProfile(two)).isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> dual.requireOriginalProfile(original)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void sdkGeneratedRosterRequiresItsOwnSignedExactThreeProfile() {
+        var build = LanceIndexQualificationRole.BUILD;
+        var sdk = new LanceScalarIndexWorkerQualification(build, DIGEST, DIGEST, 3,
+                LanceScalarIndexIdentityMode.SDK_ASSIGNED);
+        var legacy = new LanceScalarIndexWorkerQualification(build, DIGEST, DIGEST, 2);
+        var request = LanceScalarIndexPrepareRequest.newBuilder()
+                .setKind(LanceScalarIndexKind.LANCE_SCALAR_INDEX_KIND_BTREE)
+                .setExpectedRows(3).setMaximumIndexMembers(3);
+        for (int fragment : new int[] {2, 4, 8}) {
+            request.addSdkFragments(LanceScalarIndexSdkFragment.newBuilder().setFragmentId(fragment).setVisibleRows(1));
+        }
+        sdk.requireOriginalProfile(request.build());
+        assertThatThrownBy(() -> legacy.requireOriginalProfile(request.build())).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> sdk.requireOriginalProfile(request.build().toBuilder().clearSdkFragments().build()))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> sdk.requireOriginalProfile(request.build().toBuilder()
+                .setSecondSegmentUuid("00000000-0000-4000-8000-000000000001").build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new LanceScalarIndexWorkerQualification(build, DIGEST, DIGEST, 3))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static LanceScalarIndexWorkerQualification qualification(LanceIndexQualificationRole role) {

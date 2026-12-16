@@ -25,7 +25,8 @@ import java.util.UUID;
  */
 @Internal
 public record LanceScalarIndexCandidate(LanceScalarIndexProposal proposal, UUID indexId, UUID transactionId,
-        int fieldId, long indexedRows, ByteString manifest, ByteString transaction, List<IndexMember> indexMembers) {
+        int fieldId, long indexedRows, ByteString manifest, ByteString transaction, List<IndexMember> indexMembers,
+        Optional<LanceSdkScalarIndexRoster.Joined> sdkRoster) {
     /** One actual closed SDK index object, not its bytes or authority to write a storage key. */
     public record IndexMember(String relativePath, long bytes, String sha256) {
         public IndexMember {
@@ -58,10 +59,19 @@ public record LanceScalarIndexCandidate(LanceScalarIndexProposal proposal, UUID 
         }
     }
 
+    public LanceScalarIndexCandidate(LanceScalarIndexProposal proposal, UUID indexId, UUID transactionId,
+            int fieldId, long indexedRows, ByteString manifest, ByteString transaction, List<IndexMember> members) {
+        this(proposal, indexId, transactionId, fieldId, indexedRows, manifest, transaction, members, Optional.empty());
+    }
+
     public LanceScalarIndexCandidate {
         Objects.requireNonNull(proposal);
         Objects.requireNonNull(manifest);
         Objects.requireNonNull(transaction);
+        Objects.requireNonNull(sdkRoster);
+        if (sdkRoster.isPresent() != !proposal.sdkFragments().isEmpty()) {
+            throw new IllegalArgumentException("SDK BTree stage lacks its original physical roster profile");
+        }
         if (!proposal.indexId().equals(indexId) || !proposal.transactionId().equals(transactionId)
                 || proposal.fieldId() != fieldId || indexedRows != proposal.source().table().rows()
                 || manifest.isEmpty() || transaction.isEmpty()
@@ -76,7 +86,18 @@ public record LanceScalarIndexCandidate(LanceScalarIndexProposal proposal, UUID 
         long bytes = 0;
         var paths = new HashSet<String>();
         var coveredSegments = new HashSet<String>();
-        var directories = proposal.segmentDirectories();
+        List<String> directories;
+        if (sdkRoster.isPresent()) {
+            var joined = sdkRoster.orElseThrow();
+            var bound = LanceSdkScalarIndexRoster.join(proposal.fingerprint(), indexId, transactionId, indexedRows,
+                    proposal.sdkFragments(), joined.segments(), proposal.budget());
+            if (!bound.sha256().equals(joined.sha256()) || !indexMembers.equals(bound.indexMembers())) {
+                throw new IllegalArgumentException("SDK BTree stage differs from its complete original joined roster");
+            }
+            directories = bound.segments().stream().map(segment -> "_indices/" + segment.sdkId()).toList();
+        } else {
+            directories = proposal.segmentDirectories();
+        }
         for (var member : indexMembers) {
             coveredSegments.add(requireMember(proposal, directories, member));
             bytes = Math.addExact(bytes, member.bytes());

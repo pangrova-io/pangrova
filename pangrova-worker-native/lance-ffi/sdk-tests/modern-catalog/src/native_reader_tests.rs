@@ -2362,7 +2362,8 @@ fn exact_selected_sdk_stable_scalar_preserves_original_identity() {
         }
     });
     #[cfg(feature = "qualification")]
-    super::index_query::exact_multi_scalar_sdk_tests::exact_scalar_plan_and_sdk_consume_both_original_contributors();
+    use super::index_query::exact_multi_scalar_sdk_tests;
+    exact_multi_scalar_sdk_tests::exact_scalar_plan_and_sdk_consume_two_and_three_original_contributors();
 }
 
 #[test]

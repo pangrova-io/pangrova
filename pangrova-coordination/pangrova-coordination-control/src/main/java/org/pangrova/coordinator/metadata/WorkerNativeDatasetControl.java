@@ -54,6 +54,8 @@ import org.pangrova.protocol.v2.LanceOfficialIndexRowDomain;
 import org.pangrova.protocol.v2.LanceIvfFlatL2Spec;
 import org.pangrova.protocol.v2.LanceUtf8Bm25Spec;
 import org.pangrova.protocol.v2.LanceBm25TokenizerProfile;
+import org.pangrova.protocol.catalog.LanceSdkScalarIndexRoster;
+import org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode;
 import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
 import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
 import org.pangrova.connector.api.metadata.SourceScalarIndexIntent;
@@ -338,6 +340,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
         /** Existing independently qualified releases remain single-segment. */
         default int segmentCount() { return 1; }
+
+        /** Identity assignment is decided by the independently signed process pair. */
+        default LanceScalarIndexIdentityMode mode() { return LanceScalarIndexIdentityMode.RESERVED; }
     }
 
     /** The original private installation must qualify each registered process for this exact SDK profile. */
@@ -2619,7 +2624,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     @Override
     public SourceSnapshot publishScalarIndex(ConnectorSession session,
             SourceScalarIndexIntent intent, byte[] originalAuthorizationScope) {
-        int segments = dependencies.requireScalarIndexQualification().segmentCount();
+        var qualification = dependencies.requireScalarIndexQualification();
+        int segments = qualification.segmentCount();
+        boolean sdkAssigned = qualification.mode() == LanceScalarIndexIdentityMode.SDK_ASSIGNED;
         if (StorageObjectScope.remoteProvider(intent.base().table().datasetUri())
                 .filter(provider -> provider == StorageType.S3).isEmpty()) {
             throw new UnsupportedOperationException("Scalar index release covers only retained S3 sources");
@@ -2643,17 +2650,27 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 if (!principal.equals(issued.request().wire().getSecurity())) {
                     throw new IllegalArgumentException("Scalar index retry differs from its original principal");
                 }
-                if (issued.request().proposal().segmentCount() != segments) {
+                var recorded = issued.request().proposal();
+                boolean recordedSdk = !recorded.sdkFragments().isEmpty();
+                int recordedCount = recordedSdk ? recorded.sdkFragments().size() : recorded.segmentCount();
+                if (recordedSdk != sdkAssigned || recordedCount != segments) {
                     throw new IllegalStateException("Scalar retry needs the signed pair for its original segment mode");
                 }
             } else {
+                if (!sdkAssigned && segments != 1) {
+                    throw new UnsupportedOperationException(
+                            "Pinned Lance does not accept preassigned UUIDs for new segmented BTree builds");
+                }
                 var selected = selectScalarIndexWorker(false, Optional.empty());
-                selectScalarIndexWorker(true, Optional.of(selected.worker()));
+                var observer = selectScalarIndexWorker(true, Optional.of(selected.worker()));
+                var admitted = sdkAssigned
+                        ? proposal.withSdkFragments(scalarIndexOriginalFragments(session, proposal, observer, segments))
+                        : proposal.withSegmentCount(segments);
                 var lease = mutationLease(query, intent.executionId());
                 var now = java.time.Instant.now();
                 long timestamp = Math.addExact(Math.multiplyExact(now.getEpochSecond(), NANOS_PER_SECOND),
                         now.getNano());
-                var request = LanceScalarIndexEvidence.request(proposal.withSegmentCount(segments),
+                var request = LanceScalarIndexEvidence.request(admitted,
                         catalogBinding(), principal, ScalarIndexDispatcher.evidenceLease(lease),
                         selected.worker(), timestamp);
                 issued = authority.issueIndex(request, selected.endpoint().toString(), originalAuthorizationScope);
@@ -2692,6 +2709,42 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 intent.indexName(), intent.kind(), new LanceScalarIndexProposal.Budget(
                         budget.sourceReadBytes(), budget.indexWriteBytes(), budget.maximumIndexMembers(),
                         budget.metadataBytes()));
+    }
+
+    private List<LanceSdkScalarIndexRoster.Fragment> scalarIndexOriginalFragments(ConnectorSession session,
+            LanceScalarIndexProposal proposal, ScalarIndexDispatcher.Target observer, int segments) {
+        if (segments != 3) {
+            throw new IllegalStateException("The signed SDK BTree pilot requires exactly three retained fragments");
+        }
+        var original = proposal.source().reference();
+        var qualified = dependencies.requireScalarIndexQualification();
+        var worker = dependencies.workers().get().stream().filter(WorkerNativeDatasetControl::activeScalarIndexWorker)
+                .filter(candidate -> candidate.workerId().equals(observer.worker().id())
+                        && sameScalarIndexProcess(candidate, observer.worker()) && qualified.qualifies(candidate, true))
+                .findFirst().orElseThrow(NativeDatasetWorkerUnavailableException::new);
+        var page = scan(session, original, OptionalLong.empty(), segments, SplitPlanningBudget.standard(),
+                Optional.of(worker)).page();
+        var current = dependencies.requireScalarIndexQualification();
+        if (current.mode() != LanceScalarIndexIdentityMode.SDK_ASSIGNED || current.segmentCount() != segments
+                || dependencies.workers().get().stream().filter(WorkerNativeDatasetControl::activeScalarIndexWorker)
+                        .noneMatch(candidate -> candidate.workerId().equals(observer.worker().id())
+                                && sameScalarIndexProcess(candidate, observer.worker())
+                                && current.qualifies(candidate, true))
+                || page.version() != original.version()
+                || !java.security.MessageDigest.isEqual(page.manifestSha256(), original.manifestSha256())
+                || !java.security.MessageDigest.isEqual(page.schemaFingerprint(), original.schemaSha256())
+                || page.nextAfter().isPresent() || page.totalPartitions() != segments
+                || page.partitions().size() != segments) {
+            throw new IllegalStateException("SDK BTree scope differs from the exact independently qualified base");
+        }
+        return page.partitions().stream().map(partition -> {
+            long visible = partition.visibleRows().orElseThrow(
+                    () -> new IllegalStateException("Original SDK BTree fragment lacks a visible-row proof"));
+            if (visible != partition.physicalRows()) {
+                throw new IllegalStateException("The first SDK BTree release does not admit deleted row positions");
+            }
+            return new LanceSdkScalarIndexRoster.Fragment(partition.id(), visible);
+        }).toList();
     }
 
     private ScalarIndexDispatcher.Target selectScalarIndexWorker(boolean observer,

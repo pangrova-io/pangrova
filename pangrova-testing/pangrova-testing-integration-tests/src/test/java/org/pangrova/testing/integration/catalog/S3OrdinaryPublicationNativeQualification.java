@@ -83,13 +83,14 @@ public final class S3OrdinaryPublicationNativeQualification {
             wire.copyTrustAnchor(caFile);
             try (var trust = wire.trustInIsolatedJvm();
                     var nativeWorker = new ActualNativeTaskFixture(NativeFunctionConfig.DISABLED,
-                        directory.resolve("native-admission"), Files.createDirectory(directory.resolve("native-spill")))) {
+                        directory.resolve("native-admission"),
+                        Files.createDirectory(directory.resolve("native-spill")))) {
                 if (args[2].startsWith("s3-official-")) {
                     verifyOfficialGenerations(db, wire, nativeWorker, directory, args[2].equals("s3-official-vector"));
                 } else {
                     int scalarSegments = switch (args[2]) {
                         case "s3-index" -> 1;
-                        case "s3-index-two" -> 2;
+                        case "s3-index-sdk-three" -> 3;
                         default -> 0;
                     };
                     verifyGenerations(db, wire, nativeWorker, directory, scalarSegments);
@@ -147,7 +148,20 @@ public final class S3OrdinaryPublicationNativeQualification {
                     assertThat(second.members()).containsAll(first.members()).hasSize(2);
                     verifyRead(cohort, append, second, credentials, directory.resolve("second"));
                     verifyRead(cohort, append, first, credentials, directory.resolve("history"));
-                    if (scalar) {
+                    if (scalarSegments == 3) {
+                        var thirdInput = List.of(100, 101, 102);
+                        var thirdAppend = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(db, append,
+                                second.snapshot(), worker, inputPlan(thirdInput, true), NATIVE_MEMORY, storage);
+                        try (var thirdCa = new TestTlsAuthority(directory);
+                                var thirdControl = new OrdinaryFileCustodyTestTransport(thirdCa,
+                                        new JdbcWorkerRegistry(db), enrollment, thirdAppend.exchange())) {
+                            var third = publish(cohort, thirdAppend, thirdControl, thirdInput, Optional.of(second));
+                            assertThat(third.snapshot().version()).isEqualTo(3);
+                            assertThat(third.members()).containsAll(second.members()).hasSize(3);
+                            ScalarIndexSameRunnerQualification.verify(db, wire, deployment, nativeWorker, manager,
+                                    thirdAppend, third.members(), third.rows(), credentials, directory, scalarSegments);
+                        }
+                    } else if (scalar) {
                         ScalarIndexSameRunnerQualification.verify(db, wire, deployment, nativeWorker, manager, append,
                                 second.members(), second.rows(), credentials, directory, scalarSegments);
                     }

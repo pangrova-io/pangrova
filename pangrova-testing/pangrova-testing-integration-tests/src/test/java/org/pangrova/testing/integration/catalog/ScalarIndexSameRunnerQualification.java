@@ -21,6 +21,7 @@ import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
 import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
+import org.pangrova.protocol.catalog.LanceSdkScalarIndexRoster.Fragment;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
@@ -69,8 +70,10 @@ final class ScalarIndexSameRunnerQualification {
         String execution = UUID.randomUUID().toString();
         var owner = anchors.tryAcquire(execution, "coordinator", "instance", Duration.ofMinutes(8)).orElseThrow();
         var catalog = sourceAuthority(db, original, owner);
-        var proposal = OrdinaryPublicationAcceptanceProbe.scalarIndexProposal(catalog, original.output(), execution,
-                0, new LanceScalarIndexProposal.Budget(8 * MIB, 8 * MIB, 8, 4 * MIB)).withSegmentCount(segments);
+        var base = OrdinaryPublicationAcceptanceProbe.scalarIndexProposal(catalog, original.output(), execution,
+                0, new LanceScalarIndexProposal.Budget(8 * MIB, 8 * MIB, 16, 4 * MIB));
+        var proposal = segments == 3 ? base.withSdkFragments(originalSdkFragments(base, catalog, original,
+                priorData, credentials, directory.resolve("index-base-sdk-scope"))) : base.withSegmentCount(segments);
         assertThat(proposal.sourceData()).containsExactlyInAnyOrderElementsOf(priorData);
         assertThat(proposal.source().table().rows()).isEqualTo(rows.size());
         var registry = new JdbcWorkerRegistry(db);
@@ -107,7 +110,8 @@ final class ScalarIndexSameRunnerQualification {
                     var producerWorker = new ScalarIndexNativeWorkerFixture()) {
                 // Both actual local endpoints are installed on the same existing isolated registry.
                 var producerEndpoint = producerWorker.endpoint();
-                String producerInventory = CapabilityInventoryCodec.encode(NativeCapabilityLoader.loadInventory().inventory());
+                String producerInventory = CapabilityInventoryCodec.encode(
+                        NativeCapabilityLoader.loadInventory().inventory());
                 String observerInventory = actual.getProperty("inventory");
                 assertThat(CapabilityInventoryCodec.decode(observerInventory).getProtocol())
                         .isEqualTo(CapabilityInventoryCodec.decode(producerInventory).getProtocol());
@@ -126,25 +130,35 @@ final class ScalarIndexSameRunnerQualification {
                         producerEndpoint, producerIdentity, observerEndpoint, observer, wire);
                 assertThat(accepted.reference().version()).isEqualTo(proposal.source().reference().version() + 1);
                 assertThat(accepted.table().rows()).isEqualTo(rows.size());
-                var reopened = catalog.reopenIssuedIndex(proposal.withSegmentCount(3 - segments)).orElseThrow();
+                var reopened = catalog.reopenIssuedIndex(base).orElseThrow();
                 assertThat(reopened.firstDispatch()).isFalse();
-                assertThat(reopened.request().proposal().segmentCount()).isEqualTo(segments);
+                var recorded = reopened.request().proposal();
+                if (segments == 3) assertThat(recorded.sdkFragments()).hasSize(3);
+                else assertThat(recorded.segmentCount()).isEqualTo(segments);
                 assertThat(reopened.request().proposal().fingerprint()).isEqualTo(proposal.fingerprint());
                 assertThat(reopened.joined()).isPresent();
                 var members = new ArrayList<ExactReceipt>();
                 catalog.visitAcceptedExactMembers(accepted.reference(), members::add);
                 assertThat(members).containsAll(priorData);
                 assertThat(members).anyMatch(member -> member.uri().contains("/_indices/"));
-                for (String segment : proposal.segmentDirectories()) {
+                var candidate = reopened.joined().orElseThrow().candidate();
+                var directories = candidate.sdkRoster()
+                        .map(roster -> roster.segments().stream().map(segment -> "_indices/" + segment.sdkId()).toList())
+                        .orElseGet(proposal::segmentDirectories);
+                assertThat(directories).hasSize(segments);
+                for (String segment : directories) {
                     assertThat(members).anyMatch(member ->
                             member.uri().startsWith(accepted.reference().datasetUri() + "/" + segment + "/"));
                 }
-                var readOwner = anchors.tryAcquire(UUID.randomUUID().toString(), "coordinator", "instance",
-                        Duration.ofMinutes(5)).orElseThrow();
-                var retainedCatalog = sourceAuthority(db, original, readOwner);
-                ScalarIndexSelectedReadQualification.verify(nativeWorker, producerTasks, registry, retainedCatalog,
-                        original.descriptor(), accepted, proposal.fieldId(),
-                        new ScalarIndexSelectedReadQualification.ReadOwner(anchors, readOwner), secret, rows, segments);
+                if (segments != 3) {
+                    var readOwner = anchors.tryAcquire(UUID.randomUUID().toString(), "coordinator", "instance",
+                            Duration.ofMinutes(5)).orElseThrow();
+                    var retainedCatalog = sourceAuthority(db, original, readOwner);
+                    ScalarIndexSelectedReadQualification.verify(nativeWorker, producerTasks, registry, retainedCatalog,
+                            original.descriptor(), accepted, proposal.fieldId(),
+                            new ScalarIndexSelectedReadQualification.ReadOwner(anchors, readOwner), secret,
+                            rows, segments);
+                }
                 try (var provider = new S3ObjectStoreAccessorProvider(credentials)) {
                     OrdinaryAcceptedReadQualification.verifyI64(catalog, accepted.reference(), members,
                             original.location(), provider.accessor(original.location().profile()),
@@ -164,6 +178,26 @@ final class ScalarIndexSameRunnerQualification {
                 }
             }
             assertThat(child.exitValue()).isZero();
+        }
+    }
+
+    private static List<Fragment> originalSdkFragments(LanceScalarIndexProposal proposal,
+            JdbcManagedSourceCatalog catalog, LanceOrdinaryFileOwnerIntegrationTest.Original original,
+            List<ExactReceipt> data, StaticCredentialsProvider credentials, Path path) throws Exception {
+        try (var provider = new S3ObjectStoreAccessorProvider(credentials, Set.of(),
+                Set.of(original.location().profile().endpoint()));
+                var allocator = new org.apache.arrow.memory.RootAllocator(16 * MIB)) {
+            var reference = proposal.source().reference();
+            var root = OrdinaryAcceptedReadQualification.reopen(catalog, reference, data, original.location(),
+                    provider.accessor(original.location().profile()), path);
+            try (var sdk = com.lancedb.lance.Dataset.open(allocator, root.toString(),
+                    new com.lancedb.lance.ReadOptions.Builder().setVersion(Math.toIntExact(reference.version()))
+                            .build())) {
+                var fragments = sdk.getFragments();
+                assertThat(fragments).hasSize(3).allMatch(fragment -> fragment.metadata().getNumDeletions() == 0);
+                return fragments.stream().map(fragment -> new Fragment(Integer.toUnsignedLong(fragment.getId()),
+                        fragment.metadata().getPhysicalRows())).toList();
+            }
         }
     }
 

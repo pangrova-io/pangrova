@@ -1,5 +1,6 @@
 package org.pangrova.server.bootstrap;
 
+import org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode;
 import org.pangrova.server.bootstrap.enums.ScalarReadKind;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
@@ -104,6 +105,7 @@ public final class VerifiedDatasetDeployment {
                     || observer.acceptance().role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE
                     || scalarWorkerId(producer).equals(scalarWorkerId(observer))
                     || scalarPublicationCohort(producer).segments() != scalarPublicationCohort(observer).segments()
+                    || scalarPublicationCohort(producer).mode() != scalarPublicationCohort(observer).mode()
                     || !producer.acceptance().release().equals(observer.acceptance().release())
                     || !producer.observedArtifacts().equals(observer.observedArtifacts())) {
                 throw new IllegalArgumentException("Expected two independently qualified S3 B-tree Workers");
@@ -123,7 +125,7 @@ public final class VerifiedDatasetDeployment {
         return scalarPublicationCohort(proof).workerId();
     }
 
-    /** A signed publication cohort is either the original one segment or exactly two. */
+    /** SDK-assigned publication uses an explicit signed cohort, never a legacy segment-count inference. */
     public static ScalarPublicationCohort scalarPublicationCohort(VerifiedRole proof) {
         var acceptance = proof.acceptance();
         if ((acceptance.role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD
@@ -134,16 +136,23 @@ public final class VerifiedDatasetDeployment {
         String cohort = acceptance.cohorts().iterator().next();
         String single = "LANCE15:S3:STABLE_ID:BTREE:";
         String dual = "LANCE15:S3:STABLE_ID:BTREE_TWO:";
+        String sdkThree = "LANCE15:S3:STABLE_ID:BTREE_SDK_EXACT_THREE:";
         if (cohort.startsWith(single) && cohort.length() > single.length()) {
-            return new ScalarPublicationCohort(cohort.substring(single.length()), 1);
+            return new ScalarPublicationCohort(cohort.substring(single.length()), 1,
+                    LanceScalarIndexIdentityMode.RESERVED);
         }
         if (cohort.startsWith(dual) && cohort.length() > dual.length()) {
-            return new ScalarPublicationCohort(cohort.substring(dual.length()), 2);
+            return new ScalarPublicationCohort(cohort.substring(dual.length()), 2,
+                    LanceScalarIndexIdentityMode.RESERVED);
+        }
+        if (cohort.startsWith(sdkThree) && cohort.length() > sdkThree.length()) {
+            return new ScalarPublicationCohort(cohort.substring(sdkThree.length()), 3,
+                    LanceScalarIndexIdentityMode.SDK_ASSIGNED);
         }
         throw new IllegalArgumentException("Expected an independent exact S3 B-tree Worker cohort");
     }
 
-    public record ScalarPublicationCohort(String workerId, int segments) {}
+    public record ScalarPublicationCohort(String workerId, int segments, LanceScalarIndexIdentityMode mode) {}
 
     /** Read grants are independent of both publication roles and name exactly one registered process. */
     public static String scalarReadWorkerId(VerifiedRole proof) {

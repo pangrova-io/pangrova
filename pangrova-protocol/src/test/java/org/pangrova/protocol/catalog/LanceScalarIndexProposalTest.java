@@ -5,6 +5,9 @@ import org.pangrova.protocol.catalog.enums.LanceIndexObjectRole;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceScalarIndexKind;
+import org.pangrova.protocol.v2.LanceScalarIndexMemberFact;
+import org.pangrova.protocol.v2.LanceScalarIndexPrepareResult;
+import org.pangrova.protocol.v2.LanceScalarIndexSdkSegment;
 import org.pangrova.protocol.v2.LanceScalarIndexObserveRequest;
 import org.pangrova.protocol.v2.LanceScalarIndexObserveResult;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -23,6 +26,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 import java.util.HexFormat;
 import java.util.List;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
@@ -130,6 +134,7 @@ class LanceScalarIndexProposalTest {
                         dualRequest.wire().toBuilder().clearSecondSegmentUuid().build().toByteArray()));
         assertThatIllegalArgumentException().isThrownBy(() ->
                 LanceScalarIndexEvidence.reopenRequest(proposal, dualRequest.bytes()));
+        verifySdkPreparedRoundTrip(proposal, catalog, security, lease, worker);
         var left = new LanceScalarIndexCandidate.IndexMember(
                 dual.segmentDirectories().get(0) + "/pages.lance", 300, "c".repeat(64));
         var right = new LanceScalarIndexCandidate.IndexMember(
@@ -178,6 +183,47 @@ class LanceScalarIndexProposalTest {
         assertThatIllegalArgumentException().isThrownBy(() ->
                 LanceScalarIndexEvidence.acceptedSegments(accepted, 18, "id", observation.toByteArray(),
                         observed.toByteArray()));
+    }
+
+    private static void verifySdkPreparedRoundTrip(LanceScalarIndexProposal base, CatalogExecutionBinding catalog,
+            SecurityContext security, LanceScalarIndexEvidence.Lease lease, LanceScalarIndexEvidence.Worker worker) {
+        var proposal = base.withSdkFragments(List.of(new LanceSdkScalarIndexRoster.Fragment(8, 12),
+                new LanceSdkScalarIndexRoster.Fragment(2, 10), new LanceSdkScalarIndexRoster.Fragment(4, 10)));
+        var request = LanceScalarIndexEvidence.request(proposal, catalog, security, lease, worker, 20);
+        assertThat(proposal.fingerprint()).isNotEqualTo(base.fingerprint());
+        assertThat(request.wire().getSdkFragmentsCount()).isEqualTo(3);
+        assertThat(request.wire().getSecondSegmentUuid()).isEmpty();
+        assertThat(LanceScalarIndexEvidence.reopenRequest(proposal, request.bytes()).bytes())
+                .isEqualTo(request.bytes());
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                LanceScalarIndexEvidence.reopenRequest(base, request.bytes()));
+        var manifest = ByteString.copyFromUtf8("fixture SDK manifest");
+        var transaction = ByteString.copyFromUtf8("fixture SDK transaction");
+        var result = LanceScalarIndexPrepareResult.newBuilder().setProposalFingerprint(proposal.fingerprint())
+                .setPrepareRequestSha256(sum(ByteString.copyFrom(request.bytes())))
+                .setIndexUuid(proposal.indexId().toString()).setTransactionUuid(proposal.transactionId().toString())
+                .setStableFieldId(proposal.fieldId()).setIndexedRows(proposal.target().rows()).setSdkJoined(true)
+                .setManifestBytes(manifest).setManifestSha256(sum(manifest))
+                .setTransactionBytes(transaction).setTransactionSha256(sum(transaction));
+        for (var fragment : proposal.sdkFragments()) {
+            var id = new UUID(0, fragment.id());
+            result.addSdkSegments(LanceScalarIndexSdkSegment.newBuilder().setFragmentId((int) fragment.id())
+                    .setPhysicalIndexUuid(id.toString()));
+            result.addIndexMembers(LanceScalarIndexMemberFact.newBuilder()
+                    .setRelativePath("_indices/" + id + "/pages.lance").setSizeBytes(5).setContentSha256(sum(manifest)));
+        }
+        var prepared = LanceScalarIndexEvidence.prepared(request, result.build());
+        var reopened = LanceScalarIndexEvidence.reopenPrepared(request, prepared.bytes());
+        assertThat(reopened.candidate().sdkRoster().orElseThrow().segments()).hasSize(3);
+        assertThat(reopened.bytes()).isEqualTo(prepared.bytes());
+        assertThat(reopened.candidate().outputs()).hasSize(5);
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                LanceScalarIndexEvidence.prepared(request, result.clearSdkSegments().build()));
+    }
+
+    private static Checksum sum(ByteString payload) {
+        return Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                .setDigest(ByteString.copyFrom(Sha256Digests.sha256().digest(payload.toByteArray()))).build();
     }
 
     private static CatalogObjectMembership.ExactReceipt receipt(String path, long size, String version) {

@@ -170,15 +170,14 @@ without either publication role. Selection requires the original observed
 publication, matching field, live Worker incarnation and signed inventory.
 The Coordinator pins that exact publication until the query drains.
 
-The default publication cohort above builds one segment. A release that has
-independently qualified the exact two-fragment S3 case may instead sign
-`LANCE15:S3:STABLE_ID:BTREE_TWO:<worker.id>` for **both** the producer and
-observer. Mixing the one-segment and two-segment roles is not supported.
-Retried commands keep their recorded segment mode and require the matching
-signed pair. For two-segment BIGINT equality reads, the independent reader
-cohort is `LANCE15:S3:STABLE_ID:BTREE:EQUALITY_TWO:<reader worker.id>`.
-The Coordinator only selects it for an accepted publication whose original
-observation covers both segments. These profiles do not enable a wider
+The original publication cohort above builds one segment. Lance 15 owns the
+physical UUID for fragment-scoped BTree builds, so the Coordinator does not
+issue new builds under the historical `BTREE_TWO` preassigned-UUID profile.
+Previously joined commands retain their recorded identity and require the
+matching signed pair for recovery. Historical two-segment BIGINT equality
+reads retain a separate `LANCE15:S3:STABLE_ID:BTREE:EQUALITY_TWO:<reader worker.id>`
+qualification and require an accepted observation covering both segments.
+These profiles do not enable a wider
 multi-segment, incremental index or cross-format deployment.
 
 For [format-owned search indexes](../getting-started/connectors/lance.md#publishing-format-owned-search-indexes),

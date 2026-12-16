@@ -1,7 +1,7 @@
 //! Actual private canonical scalar-index preparation and observation. Reopen
 //! the original immutable retained S3 members through the same joined source
 //! transport, and never echo a request as proof of SDK completion.
-use std::{path::Path as FsPath, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use std::{collections::HashSet, path::Path as FsPath, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 use futures::TryStreamExt;
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -11,6 +11,7 @@ use crate::{
     canonical::pangrova::protocol::v2::{
         checksum::Algorithm, AcceptedSourceSnapshotRef, Checksum, LanceScalarIndexKind,
         LanceScalarIndexPrepareRequest, LanceScalarIndexPrepareResult, LanceScalarIndexMemberFact,
+        LanceScalarIndexSdkSegment,
         LanceScalarIndexObserveRequest, LanceScalarIndexObserveResult, LanceReadObjectReceipt,
         LanceScalarIndexMemberPutRequest, LanceScalarIndexMemberPutResult,
         LanceScalarIndexRetireRequest, LanceScalarIndexRetireResult, ExactObjectRevisionRef,
@@ -24,7 +25,9 @@ use crate::{
     },
     modern_read::{ReadMembership, SnapshotReadInput, SnapshotReadSession, MAX_DECODED_BYTES, MAX_PARTITION_REQUIREMENTS,
         MAX_PARTITION_REQUIREMENT_BYTES, index_query},
-    modern_read::scalar_index_build::{observe_scalar_candidate, ScalarBuildGrant, ScalarIndexStage},
+    modern_read::scalar_index_build::{
+        observe_scalar_candidate, observe_sdk_scalar_candidate, ScalarBuildGrant, ScalarIndexStage,
+    },
     modern_retained_source::{digest32, joined_source, manifest_input, RetainedSource},
     storage::StorageContext,
     physical_payload::OwnedPayload,
@@ -118,6 +121,25 @@ fn original_grant(request: &LanceScalarIndexPrepareRequest) -> Result<(ScalarBui
         timestamp_nanos: u128::from(request.timestamp_epoch_nanos), output_bytes: request.index_write_budget_bytes,
         output_objects: request.maximum_index_members as usize, metadata_bytes: request.metadata_budget_bytes,
     }, second))
+}
+
+fn generated_fragment_scope(request: &LanceScalarIndexPrepareRequest) -> Result<Vec<(u32, u64)>> {
+    let scope = request.sdk_fragments.iter().map(|fragment| (fragment.fragment_id, fragment.visible_rows))
+        .collect::<Vec<_>>();
+    if scope.is_empty() { return Ok(scope); }
+    if !request.second_segment_uuid.is_empty() || scope.len() < 2
+        || scope.len() > index_query::MAX_QUERY_FRAGMENTS || scope.len() > request.maximum_index_members as usize
+        || scope.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+    {
+        return Err("SDK BTree preparation mixes profiles or has a noncanonical fragment scope".into());
+    }
+    let total = scope.iter().try_fold(0u64, |rows, (_, count)| {
+        rows.checked_add(*count).filter(|_| *count > 0).ok_or("Invalid SDK BTree fragment row count")
+    })?;
+    if total != request.expected_rows {
+        return Err("SDK BTree fragment scope differs from its exact original row population".into());
+    }
+    Ok(scope)
 }
 
 fn require_complete_original(request: &LanceScalarIndexPrepareRequest) -> Result<&AcceptedSourceSnapshotRef> {
@@ -216,6 +238,7 @@ pub(crate) async fn prepare_scalar_stage(
     local_read_bytes: u64, local_spill_bytes: u64, local_decoded_bytes: usize,
 ) -> Result<PreparedScalarStage> {
     let (grant, second) = original_grant(&request)?;
+    let sdk_fragments = generated_fragment_scope(&request)?;
     let accepted = require_complete_original(&request)?;
     let catalog = request.catalog.as_ref().unwrap();
     if request.source_read_budget_bytes > local_read_bytes
@@ -232,7 +255,11 @@ pub(crate) async fn prepare_scalar_stage(
         let source = joined_source(storage, accepted, request.deadline_epoch_ms,
             request.source_read_budget_bytes, task.clone())?;
         let session = open_complete_original(&source, &request, accepted, local_decoded_bytes, &task).await?;
-        session.prepare_scalar_index(&grant, spill, second).await.map_err(|error| error.to_string())
+        if sdk_fragments.is_empty() {
+            session.prepare_scalar_index(&grant, spill, second).await
+        } else {
+            session.prepare_sdk_scalar_index(&grant, spill, &sdk_fragments).await
+        }.map_err(|error| error.to_string())
     }.await;
     task.close().await.map_err(|error| error.to_string())?;
     remaining_commit_time(request.deadline_epoch_ms)?;
@@ -252,6 +279,9 @@ pub(crate) async fn prepare_scalar_stage(
         index_members: stage.outputs().iter().map(|member| LanceScalarIndexMemberFact {
             relative_path: member.relative.clone(), size_bytes: member.size(),
             content_sha256: Some(checksum(member.sha256)),
+        }).collect(),
+        sdk_segments: stage.sdk_segments.iter().map(|(fragment_id, uuid)| LanceScalarIndexSdkSegment {
+            fragment_id: *fragment_id, physical_index_uuid: uuid.hyphenated().to_string(),
         }).collect(),
         sdk_joined: true,
     };
@@ -288,6 +318,54 @@ pub(crate) fn decode_observe(bytes: &[u8]) -> Result<LanceScalarIndexObserveRequ
     Ok(request)
 }
 
+fn canonical_sdk_roster(original: &LanceScalarIndexPrepareRequest, request: &LanceScalarIndexObserveRequest,
+    fragments: &[(u32, u64)], grant: &ScalarBuildGrant) -> Result<Vec<(u32, Uuid)>> {
+    if fragments.len() != request.sdk_segments.len() {
+        return Err("Independent SDK BTree observation has incomplete original fragment assignments".into());
+    }
+    let mut distinct = HashSet::new();
+    fragments.iter().zip(&request.sdk_segments).map(|((fragment, _), received)| {
+        let id = canonical_uuid(&received.physical_index_uuid)?;
+        if received.fragment_id != *fragment || id == grant.index_uuid || id == grant.transaction_uuid
+            || !distinct.insert(id)
+        {
+            return Err("SDK BTree observer found a changed original fragment or physical identity".into());
+        }
+        if request.observer_worker_id == original.target_worker_id
+            || request.observer_worker.as_ref() == original.target_worker.as_ref()
+        {
+            return Err("SDK BTree producer cannot act as its own independent observer".into());
+        }
+        Ok((*fragment, id))
+    }).collect()
+}
+
+fn sdk_roster_digest(original: &LanceScalarIndexPrepareRequest, fragments: &[(u32, u64)], ids: &[(u32, Uuid)],
+    by_segment: &[Vec<(&LanceReadObjectReceipt, u64, [u8; 32])>]) -> [u8; 32] {
+    fn frame(digest: &mut Sha256, value: &str) {
+        digest.update((value.len() as u32).to_be_bytes());
+        digest.update(value.as_bytes());
+    }
+    let mut digest = Sha256::new();
+    for value in ["pangrova-sdk-btree-physical-roster-v1", &original.proposal_fingerprint,
+        &original.index_uuid, &original.transaction_uuid, &ids.len().to_string()]
+    {
+        frame(&mut digest, value);
+    }
+    for (((fragment, rows), (_, uuid)), files) in fragments.iter().zip(ids).zip(by_segment) {
+        for value in [fragment.to_string(), rows.to_string(), uuid.hyphenated().to_string(), files.len().to_string()] {
+            frame(&mut digest, &value);
+        }
+        for (member, size, checksum) in files {
+            let hex = checksum.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            frame(&mut digest, &member.relative_path);
+            frame(&mut digest, &size.to_string());
+            frame(&mut digest, &hex);
+        }
+    }
+    digest.finalize().into()
+}
+
 struct ObserveScope<'a> {
     original: &'a LanceScalarIndexPrepareRequest,
     accepted: &'a AcceptedSourceSnapshotRef,
@@ -296,12 +374,17 @@ struct ObserveScope<'a> {
     expected_manifest_sha256: [u8; 32],
     expected_transaction_sha256: [u8; 32],
     complete_membership_sha256: [u8; 32],
+    sdk_fragments: Vec<(u32, u64)>,
+    sdk_ids: Vec<(u32, Uuid)>,
+    sdk_roster_sha256: Option<[u8; 32]>,
 }
 
 fn require_observe_scope(request: &LanceScalarIndexObserveRequest) -> Result<ObserveScope<'_>> {
     let original = request.original.as_ref().ok_or("Observation lacks original scalar prepare")?;
     let accepted = require_complete_original(original)?;
     let (grant, second) = original_grant(original)?;
+    let sdk_fragments = generated_fragment_scope(original)?;
+    let sdk_ids = canonical_sdk_roster(original, request, &sdk_fragments, &grant)?;
     let owner = request.execution_owner.as_ref().ok_or("Missing current original scalar observer owner")?;
     let worker = request.observer_worker.as_ref().ok_or("Missing actual original scalar observer Worker")?;
     let original_upper_read = original.source_read_budget_bytes.checked_add(original.index_write_budget_bytes)
@@ -335,18 +418,19 @@ fn require_observe_scope(request: &LanceScalarIndexObserveRequest) -> Result<Obs
     {
         return Err("Scalar observation exceeds the original complete immutable receipt bound".into());
     }
-    let prefixes = [
-        Some(format!("_indices/{}/", original.index_uuid)),
-        second.map(|id| format!("_indices/{}/", id.hyphenated())),
-    ];
-    let mut covered = [false; 2];
+    let prefixes = if sdk_ids.is_empty() {
+        [Some(grant.index_uuid), second].into_iter().flatten().map(|id| format!("_indices/{id}/"))
+            .collect::<Vec<_>>()
+    } else {
+        sdk_ids.iter().map(|(_, id)| format!("_indices/{id}/")).collect()
+    };
+    let mut by_segment = vec![Vec::new(); prefixes.len()];
     let mut members = original_data.clone();
     let mut previous: Option<&str> = None;
     let mut bytes = 0u64;
     for member in &request.index_members {
         let object = original_managed_object(&root, &accepted.exact_revision_scope_sha256, member)?;
-        let segment = prefixes.iter().position(|prefix| prefix.as_deref()
-            .and_then(|prefix| member.relative_path.strip_prefix(prefix))
+        let segment = prefixes.iter().position(|prefix| member.relative_path.strip_prefix(prefix.as_str())
             .is_some_and(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance")))
             .ok_or("Scalar observed member differs from its original allocated segments")?;
         if previous.is_some_and(|path| path >= member.relative_path.as_str())
@@ -354,19 +438,21 @@ fn require_observe_scope(request: &LanceScalarIndexObserveRequest) -> Result<Obs
         {
             return Err("Scalar observed member differs from its original closed index namespace".into());
         }
-        covered[segment] = true;
+        by_segment[segment].push((member, object.bytes, object.sha256));
         previous = Some(&member.relative_path);
         bytes = bytes.checked_add(object.bytes).filter(|total| *total <= grant.output_bytes)
             .ok_or("Scalar observed index bytes exceed the original stage grant")?;
         members.push(member.clone());
     }
-    if !covered[0] || (second.is_some() && !covered[1]) {
+    if by_segment.iter().any(Vec::is_empty) {
         return Err("Scalar observation lacks an original segment's immutable members".into());
     }
     members.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     let closure = lance_object_membership_digest(&accepted.dataset_uri, &accepted.exact_revision_scope_sha256, &members)?;
+    let sdk_roster_sha256 = (!sdk_ids.is_empty())
+        .then(|| sdk_roster_digest(original, &sdk_fragments, &sdk_ids, &by_segment));
     Ok(ObserveScope {
-        original, accepted, manifest, transaction,
+        original, accepted, manifest, transaction, sdk_fragments, sdk_ids, sdk_roster_sha256,
         expected_manifest_sha256: observed_manifest.sha256,
         expected_transaction_sha256: observed_transaction.sha256,
         complete_membership_sha256: closure,
@@ -423,8 +509,13 @@ pub(crate) async fn observe_scalar_index(
             manifest: candidate_manifest, dataset_root: source.root.clone(),
             bases: std::collections::HashMap::new(), objects,
         }, &task, grant.rows, grant.metadata_bytes, local_decoded_bytes).await.map_err(|error| error.to_string())?;
-        let rows = observe_scalar_candidate(&original, &candidate, &transaction,
-            scope.expected_transaction_sha256, &grant, second).await.map_err(|error| error.to_string())?;
+        let rows = if scope.sdk_ids.is_empty() {
+            observe_scalar_candidate(&original, &candidate, &transaction,
+                scope.expected_transaction_sha256, &grant, second).await
+        } else {
+            observe_sdk_scalar_candidate(&original, &candidate, &transaction,
+                scope.expected_transaction_sha256, &grant, &scope.sdk_fragments, &scope.sdk_ids).await
+        }.map_err(|error| error.to_string())?;
         Ok(LanceScalarIndexObserveResult {
             proposal_fingerprint: scope.original.proposal_fingerprint.clone(),
             observe_request_sha256: Some(checksum(Sha256::digest(request.encode_to_vec()).into())),
@@ -437,6 +528,7 @@ pub(crate) async fn observe_scalar_index(
             transaction_sha256: Some(checksum(scope.expected_transaction_sha256)),
             original_data_members: original_members.clone(), index_members: request.index_members.clone(),
             complete_membership_sha256: Some(checksum(scope.complete_membership_sha256)),
+            sdk_roster_sha256: scope.sdk_roster_sha256.map(checksum),
             sdk_joined: true,
         })
     }.await;
@@ -616,6 +708,8 @@ impl PreparedScalarStage {
         let scope = require_observe_scope(observation)?;
         let observed_sha = digest32(request.observation_response_sha256.as_ref())?;
         if scope.original != &self.original
+            || observation.sdk_segments != self.response.sdk_segments
+            || observed.sdk_roster_sha256 != scope.sdk_roster_sha256.map(checksum)
             || digest32(observation.prepare_response_sha256.as_ref())? != self.response_sha256
             || observed_sha != <[u8; 32]>::from(Sha256::digest(observed.encode_to_vec()))
             || digest32(observed.observe_request_sha256.as_ref())? != <[u8; 32]>::from(Sha256::digest(observation.encode_to_vec()))
@@ -791,3 +885,32 @@ pub unsafe extern "C" fn lance_ffi_scalar_index_stage_close(stage: *mut LanceCSc
 // not the old scalar qualification or persisted canonical command bytes.
 #[path = "modern_official_index_control.rs"]
 pub(crate) mod official;
+
+#[cfg(test)]
+mod sdk_roster_wire_tests {
+    use super::*;
+
+    #[test]
+    fn independent_commitment_matches_java_canonical_roster() {
+        let logical = Uuid::from_u128(10);
+        let transaction = Uuid::from_u128(11);
+        let original = LanceScalarIndexPrepareRequest {
+            proposal_fingerprint: "a".repeat(64),
+            index_uuid: logical.hyphenated().to_string(),
+            transaction_uuid: transaction.hyphenated().to_string(),
+            ..Default::default()
+        };
+        let fragments = [(2, 7), (4, 9), (8, 11)];
+        let ids = [(2, Uuid::from_u128(12)), (4, Uuid::from_u128(13)), (8, Uuid::from_u128(14))];
+        let receipts = ids.map(|(_, id)| LanceReadObjectReceipt {
+            relative_path: format!("_indices/{id}/index.lance"),
+            ..Default::default()
+        });
+        let members = receipts.each_ref().map(|receipt| vec![(receipt, 10u64, [0xaa; 32])]);
+        let hash = sdk_roster_digest(&original, &fragments, &ids, &members);
+        assert_eq!(hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            "b762303368419d431ba187d6cbdf3e85b3297b3642f7b729a81a49e286cf8b45");
+        let changed = [ids[1], ids[0], ids[2]];
+        assert_ne!(sdk_roster_digest(&original, &fragments, &changed, &members), hash);
+    }
+}

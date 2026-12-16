@@ -57,6 +57,18 @@ fn exact_index_coverage<'a>(
     Ok(IndexCoverageFacts { covered_rows, uncovered_fragments })
 }
 
+/// The independent observer takes a canonical sealed roster, not an arbitrary caller-supplied fanout.
+#[cfg(any(test, feature = "official-candidate"))]
+fn require_scalar_observation_roster(segments: &[uuid::Uuid]) -> Result<usize> {
+    if segments.is_empty() || segments.len() > MAX_QUERY_FRAGMENTS
+        || segments.iter().any(uuid::Uuid::is_nil)
+        || segments.windows(2).any(|pair| pair[0].as_bytes() >= pair[1].as_bytes())
+    {
+        return Err(invalid("Scalar observation lacks a canonical exact contributor roster"));
+    }
+    Ok(segments.len())
+}
+
 /// Exact row selection for one bounded physical contributor. The segment's
 /// immutable coverage, not a returned ID, determines which rows it may select.
 struct ScalarSegmentSelection<'a, F> {
@@ -686,6 +698,19 @@ mod contributor_roster_tests {
     }
 
     #[test]
+    fn accepts_three_distinct_observed_segments_only_in_canonical_order() {
+        let roster = [1, 3, 6].map(uuid::Uuid::from_u128);
+        assert_eq!(require_scalar_observation_roster(&roster).unwrap(), 3);
+        assert!(require_scalar_observation_roster(&[]).is_err());
+        assert!(require_scalar_observation_roster(&[roster[0], roster[0]]).is_err());
+        assert!(require_scalar_observation_roster(&[roster[1], roster[0], roster[2]]).is_err());
+        assert!(require_scalar_observation_roster(&[uuid::Uuid::nil(), roster[0]]).is_err());
+        let oversized = (1..=MAX_QUERY_FRAGMENTS + 1)
+            .map(|id| uuid::Uuid::from_u128(id as u128)).collect::<Vec<_>>();
+        assert!(require_scalar_observation_roster(&oversized).is_err());
+    }
+
+    #[test]
     fn existing_single_contributor_contract_stays_closed_to_multiple() {
         let first = metadata(3, 7, "key_index");
         let second = metadata(1, 7, "key_index");
@@ -712,7 +737,12 @@ pub(super) mod exact_multi_scalar_sdk_tests {
         }
     }
 
-    pub(crate) fn exact_scalar_plan_and_sdk_consume_both_original_contributors() {
+    pub(crate) fn exact_scalar_plan_and_sdk_consume_two_and_three_original_contributors() {
+        exercise_official_contributors(3);
+        exercise_official_contributors(2);
+    }
+
+    fn exercise_official_contributors(segment_count: usize) {
         let directory = OwnedFixture(std::env::temp_dir().join(format!("pangrova-scalar-{}", uuid::Uuid::new_v4())));
         std::fs::create_dir(&directory.0).unwrap();
         let (version, field_id, schema_sha, manifest_bytes, files, roster) =
@@ -727,13 +757,21 @@ pub(super) mod exact_multi_scalar_sdk_tests {
             let second = RecordBatch::try_new(schema.clone(), vec![
                 Arc::new(Int64Array::from(vec![7, 2])), Arc::new(Int64Array::from(vec![20, 21])),
             ]).unwrap();
-            let reader = RecordBatchIterator::new([Ok(first), Ok(second)], schema.clone());
+            let mut batches = vec![Ok(first), Ok(second)];
+            if segment_count == 3 {
+                let third = RecordBatch::try_new(schema.clone(), vec![
+                    Arc::new(Int64Array::from(vec![Some(7), None])),
+                    Arc::new(Int64Array::from(vec![30, 31])),
+                ]).unwrap();
+                batches.push(Ok(third));
+            }
+            let reader = RecordBatchIterator::new(batches, schema.clone());
             let mut dataset = Dataset::write(reader, directory.0.to_str().unwrap(), Some(WriteParams {
                 max_rows_per_file: 2, max_rows_per_group: 2, enable_stable_row_ids: true, ..Default::default()
             })).await.unwrap();
             let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
             let fragments = dataset.get_fragments();
-            assert_eq!(fragments.len(), 2);
+            assert_eq!(fragments.len(), segment_count);
             #[cfg(feature = "official-candidate")]
             {
                 use object_store::ObjectStoreExt;
@@ -767,7 +805,18 @@ pub(super) mod exact_multi_scalar_sdk_tests {
                     version: original.version, manifest_sha256, manifest, dataset_root: root,
                     bases: HashMap::new(), objects,
                 }, MAX_QUERY_ROWS, METADATA_BUDGET, MAX_DECODED_BYTES).await.unwrap();
-                super::super::scalar_index_build::exercise_private_two_contributor_stage(&source, &directory.0).await;
+                super::super::scalar_index_build::exercise_sdk_allocated_fragment_stages(
+                    &source, &directory.0, (segment_count * 2) as u64).await;
+
+            }
+            if segment_count == 3 {
+                // The pinned SDK owns physical UUIDs for real fragment-scoped BTree builds.
+                // A future publisher must bind actual returned metadata, not invent those IDs.
+                let supplied = uuid::Uuid::new_v4();
+                let error = dataset.create_index_builder(&["key"], IndexType::BTree, &params)
+                    .name("key_index".into()).fragments(vec![fragments[0].id() as u32])
+                    .index_uuid(supplied).execute_uncommitted().await.err().unwrap();
+                assert!(error.to_string().contains("index_uuid"));
             }
             let mut segments = Vec::new();
             for fragment in &fragments {
@@ -776,10 +825,11 @@ pub(super) mod exact_multi_scalar_sdk_tests {
                     .execute_uncommitted().await.unwrap());
             }
             #[cfg(feature = "official-candidate")]
-            super::super::scalar_index_build::exercise_frozen_scalar_roster(dataset.manifest(), &segments).await;
+            super::super::scalar_index_build::exercise_frozen_scalar_roster(
+                dataset.manifest(), &segments, (segment_count * 2) as u64).await;
             dataset.commit_existing_index_segments("key_index", "key", segments).await.unwrap();
             let segments = dataset.load_indices_by_name("key_index").await.unwrap();
-            assert_eq!(segments.len(), 2);
+            assert_eq!(segments.len(), segment_count);
             let field_id = segments[0].fields[0];
             let mut roster = segments.iter().map(|item| item.uuid.as_bytes().to_vec()).collect::<Vec<_>>();
             roster.sort_unstable();
@@ -805,9 +855,12 @@ pub(super) mod exact_multi_scalar_sdk_tests {
                 bases: HashMap::new(), objects: HashMap::new(),
             }, MAX_QUERY_ROWS, METADATA_BUDGET, MAX_DECODED_BYTES).await.unwrap();
             assert!(session.plan_indexed_i64(digest, field_id).await.is_err());
-            let plan = session.plan_index_contributors(digest, field_id, IndexCohort::ScalarI64, 2).await.unwrap();
-            assert_eq!(plan.rows, 4);
-            assert_eq!(plan.contributors.iter().map(|item| item.rows).collect::<Vec<_>>(), vec![2, 2]);
+            if segment_count == 3 {
+                assert!(session.plan_scalar_contributors(digest, field_id, 2).await.is_err());
+            }
+            let plan = session.plan_scalar_contributors(digest, field_id, segment_count).await.unwrap();
+            assert_eq!(plan.rows, (segment_count * 2) as u64);
+            assert_eq!(plan.contributors.iter().map(|item| item.rows).collect::<Vec<_>>(), vec![2; segment_count]);
             let mut objects = HashMap::new();
             let files = plan.objects.iter().map(|required| {
                 let relative = required.path.as_ref().strip_prefix(session.objects.root(None).unwrap().as_ref())
@@ -824,22 +877,27 @@ pub(super) mod exact_multi_scalar_sdk_tests {
             #[cfg(feature = "official-candidate")]
             {
                 let ids = roster.iter().map(|bytes| uuid::Uuid::from_slice(bytes).unwrap()).collect::<Vec<_>>();
-                assert_eq!(session.observe_scalar_i64_roster(digest, field_id, &ids).await.unwrap(), 4);
+                assert_eq!(session.observe_scalar_i64_roster(digest, field_id, &ids).await.unwrap(),
+                    (segment_count * 2) as u64);
+                assert!(session.observe_scalar_i64_roster(digest, field_id, &ids[..segment_count - 1])
+                    .await.is_err());
             }
             let active = session.open_planned_index(plan).await.unwrap();
             let result = session.collect_indexed_i64_addresses(digest, active, 7).await.unwrap();
             let page = result.read_page(digest, 0, 8, &["key", "payload"]).await.unwrap();
             let keys = page.batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
             let payloads = page.batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
-            assert_eq!(keys.values().as_ref(), &[7, 7]);
-            assert_eq!(payloads.values().as_ref(), &[10, 20]);
-            assert_eq!(page.total_matches, 2);
+            assert_eq!(keys.values().as_ref(), &[7, 7, 7][..segment_count]);
+            assert_eq!(payloads.values().as_ref(), &[10, 20, 30][..segment_count]);
+            assert_eq!(page.total_matches, segment_count);
             (manifest.version, field_id, schema_sha, manifest_bytes, files, roster)
         });
         #[cfg(not(feature = "native-owner-fixtures"))]
-        crate::modern_selected_read_ffi::tests::exercise_exact_multi_scalar_abi(
-            version, field_id, schema_sha, manifest_bytes, files, roster,
-        );
+        if segment_count == 2 {
+            crate::modern_selected_read_ffi::tests::exercise_exact_multi_scalar_abi(
+                version, field_id, schema_sha, manifest_bytes, files, roster,
+            );
+        }
         #[cfg(feature = "native-owner-fixtures")]
         let _ = (version, field_id, schema_sha, manifest_bytes, files, roster);
     }
@@ -1567,10 +1625,11 @@ impl SnapshotReadSession {
     pub(crate) async fn observe_scalar_i64_roster(
         &self, manifest_sha256: [u8; 32], field_id: i32, expected_segments: &[uuid::Uuid],
     ) -> Result<u64> {
-        let plan = match expected_segments.len() {
-            1 => self.plan_indexed_i64(manifest_sha256, field_id).await?,
-            2 => self.plan_scalar_contributors(manifest_sha256, field_id, 2).await?,
-            _ => return Err(invalid("Scalar observation lacks an exact qualified contributor count")),
+        let count = require_scalar_observation_roster(expected_segments)?;
+        let plan = if count == 1 {
+            self.plan_indexed_i64(manifest_sha256, field_id).await?
+        } else {
+            self.plan_scalar_contributors(manifest_sha256, field_id, count).await?
         };
         if !plan.stable || plan.contributors.iter().any(|contributor| !contributor.address_domain)
             || !plan.scalar_contributor_uuids().eq(expected_segments.iter().map(uuid::Uuid::as_bytes))

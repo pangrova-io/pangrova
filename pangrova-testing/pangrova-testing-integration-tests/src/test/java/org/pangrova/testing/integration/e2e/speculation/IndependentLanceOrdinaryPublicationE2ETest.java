@@ -47,9 +47,9 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         run(directory, "s3-index");
     }
 
-    @Test void actualIndependentNativeWorkersBuildObserveAndReadTwoScalarSegments(@TempDir Path directory)
+    @Test void actualIndependentNativeWorkersBuildAndObserveThreeSdkAssignedScalarSegments(@TempDir Path directory)
             throws Exception {
-        run(directory, "s3-index-two");
+        run(directory, "s3-index-sdk-three");
     }
 
     @Test void actualIndependentNativeWorkersBuildAndReadOriginalOfficialVectorIndex(@TempDir Path directory)

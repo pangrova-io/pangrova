@@ -135,7 +135,9 @@ public final class LanceScalarIndexEvidence {
                 .setMetadataBudgetBytes(proposal.budget().metadataBytes())
                 .setTargetWorkerId(worker.id()).setTargetWorker(worker.wire())
                 .setExpectedRows(proposal.target().rows());
-        if (proposal.segmentCount() == 2) {
+        if (!proposal.sdkFragments().isEmpty()) {
+            wire.addAllSdkFragments(LanceSdkScalarIndexRosterWire.encodeScope(proposal.sdkFragments()));
+        } else if (proposal.segmentCount() == 2) {
             wire.setSecondSegmentUuid(proposal.segmentIds().stream().filter(id -> !id.equals(proposal.indexId()))
                     .findFirst().orElseThrow().toString());
         }
@@ -155,6 +157,24 @@ public final class LanceScalarIndexEvidence {
             return expected;
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Stored original index request is malformed", malformed);
+        }
+    }
+
+    /** Recover the original admitted layout from durable bytes, never from a Worker command or current settings. */
+    public static LanceScalarIndexProposal reopenProposal(LanceScalarIndexProposal base, String fingerprint,
+            byte[] originalBytes) {
+        try {
+            var original = LanceScalarIndexPrepareRequest.parseFrom(originalBytes);
+            var exact = original.getSdkFragmentsCount() == 0 ? base.forRecordedFingerprint(fingerprint)
+                    : base.sdkFragments().isEmpty()
+                            ? base.withSdkFragments(LanceSdkScalarIndexRosterWire.requireOriginalScope(original))
+                            : base;
+            if (!Sha256Digests.equalSha256(exact.fingerprint(), fingerprint)) {
+                throw new IllegalArgumentException("Stored scalar index layout differs from the issued fingerprint");
+            }
+            return reopenRequest(exact, originalBytes).proposal();
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Stored index layout is malformed", malformed);
         }
     }
 
@@ -210,9 +230,12 @@ public final class LanceScalarIndexEvidence {
         var members = actual.getIndexMembersList().stream()
                 .map(member -> new IndexMember(member.getRelativePath(), member.getSizeBytes(),
                         requireDigest(member.getContentSha256()))).toList();
+        var roster = proposal.sdkFragments().isEmpty() ? Optional.<LanceSdkScalarIndexRoster.Joined>empty()
+                : Optional.of(LanceSdkScalarIndexRosterWire.requireJoined(request.wire(),
+                        actual.getSdkSegmentsList(), members));
         var candidate = new LanceScalarIndexCandidate(proposal, UUID.fromString(actual.getIndexUuid()),
                 UUID.fromString(actual.getTransactionUuid()), actual.getStableFieldId(), actual.getIndexedRows(),
-                actual.getManifestBytes(), actual.getTransactionBytes(), members);
+                actual.getManifestBytes(), actual.getTransactionBytes(), members, roster);
         var expected = LanceScalarIndexPrepareResult.newBuilder().setProposalFingerprint(proposal.fingerprint())
                 .setPrepareRequestSha256(checksum(request.digest()))
                 .setIndexUuid(proposal.indexId().toString()).setTransactionUuid(proposal.transactionId().toString())
@@ -222,6 +245,9 @@ public final class LanceScalarIndexEvidence {
                 .setTransactionBytes(candidate.transaction())
                 .setTransactionSha256(ProtocolChecksums.sha256(candidate.transaction())).setSdkJoined(true);
         candidate.indexMembers().forEach(member -> expected.addIndexMembers(member(member)));
+        if (roster.isPresent()) {
+            expected.addAllSdkSegments(actual.getSdkSegmentsList());
+        }
         if (!actual.equals(expected.build())) {
             throw new IllegalArgumentException("Original index SDK output differs from its immutable proposal");
         }
@@ -383,6 +409,7 @@ public final class LanceScalarIndexEvidence {
                 .setObjectReadBudgetBytes(objectReadBudget);
         canonical.indexMembers().forEach(receipt ->
                 wire.addIndexMembers(NativeDatasetReadReceiptCodec.encodeObject(root, receipt)));
+        wire.addAllSdkSegments(prepared.wire().getSdkSegmentsList());
         return new Observe(prepared, canonical, wire.build());
     }
 
@@ -436,6 +463,8 @@ public final class LanceScalarIndexEvidence {
                 .setCompleteCoverage(true).setManifestSha256(checksum(verified.manifest().sha256()))
                 .setTransactionSha256(checksum(verified.transaction().sha256()))
                 .setCompleteMembershipSha256(checksum(membership)).setSdkJoined(true);
+        original.prepared().candidate().sdkRoster().ifPresent(roster ->
+                expected.setSdkRosterSha256(checksum(roster.sha256())));
         proposal.sourceData().forEach(receipt ->
                 expected.addOriginalDataMembers(NativeDatasetReadReceiptCodec.encodeObject(root, receipt)));
         verified.indexMembers().forEach(receipt ->
@@ -530,6 +559,22 @@ public final class LanceScalarIndexEvidence {
                     || !original.getExactReceipts().getObjectsList().equals(result.getOriginalDataMembersList())
                     || !request.getIndexMembersList().equals(result.getIndexMembersList())) {
                 throw new IllegalArgumentException("Scalar observation differs from the exact accepted publication");
+            }
+            if (original.getSdkFragmentsCount() > 0) {
+                var indexMembers = result.getIndexMembersList().stream()
+                        .map(member -> new IndexMember(member.getRelativePath(),
+                                member.getRevision().getSizeBytes(), requireDigest(member.getContentSha256())))
+                        .toList();
+                var joined = LanceSdkScalarIndexRosterWire.requireJoined(original,
+                        request.getSdkSegmentsList(), indexMembers);
+                if (!result.getSdkRosterSha256().equals(checksum(joined.sha256()))) {
+                    throw new IllegalArgumentException("Accepted scalar observation lost its exact SDK roster");
+                }
+                return joined.segments().stream().map(LanceSdkScalarIndexRoster.Segment::sdkId)
+                        .sorted(Comparator.comparing(UUID::toString)).toList();
+            }
+            if (request.getSdkSegmentsCount() != 0 || result.hasSdkRosterSha256()) {
+                throw new IllegalArgumentException("Legacy scalar observation unexpectedly contains an SDK roster");
             }
             var ids = new ArrayList<UUID>();
             ids.add(canonicalSegmentId(original.getIndexUuid()));

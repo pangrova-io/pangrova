@@ -190,6 +190,11 @@ final class JdbcSourceMutationPreparations {
 
     private static Optional<Wire> readWire(Connection connection, SourcePublicationReservation reservation)
             throws SQLException {
+        return readWire(connection, reservation.executionId(), reservation.fingerprint());
+    }
+
+    private static Optional<Wire> readWire(Connection connection, String executionId, String fingerprint)
+            throws SQLException {
         try (var statement = connection.prepareStatement("""
                 SELECT m.*, i.worker_endpoint, intent.operation
                 FROM managed_source_mutation_preparations m
@@ -197,19 +202,35 @@ final class JdbcSourceMutationPreparations {
                 JOIN managed_source_mutation_intents intent ON intent.execution_id=m.execution_id
                 WHERE m.execution_id=? FOR UPDATE OF m
                 """)) {
-            statement.setString(1, reservation.executionId());
+            statement.setString(1, executionId);
             try (var row = statement.executeQuery()) {
                 if (!row.next()) return Optional.empty();
-                if (!reservation.fingerprint().equals(row.getString("fingerprint"))) {
+                if (!fingerprint.equals(row.getString("fingerprint"))) {
                     throw new IllegalArgumentException("Mutation candidate differs from original issuance");
                 }
-                var invocation = new SourcePrepareInvocation(reservation.executionId(), reservation.fingerprint(),
+                var invocation = new SourcePrepareInvocation(executionId, fingerprint,
                         row.getString("invocation_id"), 0, "", row.getString("worker_endpoint"),
                         row.getBytes("request_sha256"));
                 return Optional.of(new Wire(invocation, row.getString("principal"), row.getBytes("authorization_scope"),
                         row.getBytes("request_bytes"), row.getBytes("response_bytes"), row.getString("operation")));
             }
         }
+    }
+
+    static Optional<LanceScalarIndexProposal> reopenIndexLayout(Connection connection,
+            LanceScalarIndexProposal base) throws SQLException {
+        var issued = fingerprint(connection, base.executionId());
+        if (issued.isEmpty()) return Optional.empty();
+        String fingerprint = issued.orElseThrow();
+        var original = readWire(connection, base.executionId(), fingerprint).orElseThrow();
+        if (!"CREATE_SCALAR_INDEX".equals(original.operation()) || !base.principal().equals(original.principal())) {
+            throw new IllegalArgumentException("Expected original scalar index mutation");
+        }
+        if (!Arrays.equals(original.invocation().requestSha256(),
+                org.pangrova.common.crypto.Sha256Digests.sha256().digest(original.request()))) {
+            throw new IllegalStateException("Original scalar index issuance bytes fail their durable digest");
+        }
+        return Optional.of(LanceScalarIndexEvidence.reopenProposal(base, fingerprint, original.request()));
     }
 
     static Optional<String> fingerprint(Connection connection, String executionId) throws SQLException {

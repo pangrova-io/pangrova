@@ -5,7 +5,7 @@
 use std::{
     collections::{BTreeMap, HashSet}, fmt::{Debug, Display, Formatter},
     path::{Path as FsPath, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use async_trait::async_trait;
 use futures::{FutureExt, stream::{self, BoxStream}};
@@ -25,19 +25,49 @@ pub(crate) fn canonical_inverted_partition_ordinal(ordinal: &str) -> bool {
         && ordinal.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum OutputKind {
     ManagedBlob,
     OrdinaryRewrite,
-    ScalarIndex(uuid::Uuid, Option<uuid::Uuid>),
+    ScalarIndex(Box<[uuid::Uuid]>),
+    SdkScalarSegment,
     IvfFlatIndex(uuid::Uuid),
     InvertedIndex(uuid::Uuid),
     RealtimeInitialization,
 }
 
+fn scalar_namespace(relative: &str) -> Option<(uuid::Uuid, &str)> {
+    let path = relative.strip_prefix("_indices/")?;
+    let (spelling, member) = path.split_once('/').unwrap_or((path, ""));
+    let id = uuid::Uuid::parse_str(spelling).ok()?;
+    if id.is_nil() || id.hyphenated().to_string() != spelling {
+        return None;
+    }
+    Some((id, member))
+}
+
 fn scalar_member(relative: &str, id: uuid::Uuid) -> bool {
-    relative.strip_prefix(&format!("_indices/{}/", id.hyphenated()))
-        .is_some_and(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance"))
+    scalar_namespace(relative).is_some_and(|(actual, name)| actual == id
+        && !name.is_empty() && !name.contains('/') && name.ends_with(".lance"))
+}
+
+/// One SDK build invocation owns at most one provider-independent physical ID.
+/// Reads and metadata probes never allocate it; the first actual writer does.
+#[derive(Debug, Default)]
+pub(crate) struct SdkScalarSegmentNamespace(OnceLock<uuid::Uuid>);
+impl SdkScalarSegmentNamespace {
+    fn bind_write(&self, relative: &str) -> bool {
+        let Some((id, _)) = scalar_namespace(relative) else { return false; };
+        scalar_member(relative, id) && *self.0.get_or_init(|| id) == id
+    }
+
+    pub(crate) fn allows_scope(&self, relative: &str) -> bool {
+        scalar_namespace(relative).is_some_and(|(id, member)|
+            self.0.get().is_none_or(|actual| *actual == id)
+                && (member.is_empty() || scalar_member(relative, id)))
+    }
+
+    fn captured(&self, id: uuid::Uuid) -> bool { self.0.get() == Some(&id) }
 }
 
 fn error(message: &'static str) -> object_store::Error {
@@ -83,6 +113,7 @@ pub(crate) struct GeneratedStageStore {
     limit: u64,
     object_limit: usize,
     kind: OutputKind,
+    sdk_scalar: Arc<SdkScalarSegmentNamespace>,
     ledger: Arc<Mutex<Ledger>>,
 }
 impl Debug for GeneratedStageStore {
@@ -100,13 +131,22 @@ impl GeneratedStageStore {
         Self::new(parent, limit, object_limit, OutputKind::OrdinaryRewrite)
     }
 
-    pub(crate) fn new_scalar_index(parent: &FsPath, limit: u64, object_limit: usize, index: uuid::Uuid,
-        second: Option<uuid::Uuid>) -> std::result::Result<Arc<Self>, String> {
-        if index.is_nil() || second.is_some_and(|id| id.is_nil() || id == index) {
-            return Err("Scalar stage lacks distinct allocated index identities".into());
+    pub(crate) fn new_scalar_index(parent: &FsPath, limit: u64, object_limit: usize, roster: &[uuid::Uuid])
+        -> std::result::Result<Arc<Self>, String> {
+        if roster.is_empty() || roster.len() > object_limit || roster.iter().any(uuid::Uuid::is_nil)
+            || roster.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err("Scalar stage lacks distinct canonical allocated index identities".into());
         }
-        Self::new(parent, limit, object_limit, OutputKind::ScalarIndex(index, second))
+        Self::new(parent, limit, object_limit, OutputKind::ScalarIndex(roster.into()))
     }
+
+    pub(crate) fn new_sdk_scalar_segment(parent: &FsPath, limit: u64, object_limit: usize)
+        -> std::result::Result<Arc<Self>, String> {
+        Self::new(parent, limit, object_limit, OutputKind::SdkScalarSegment)
+    }
+
+    pub(crate) fn sdk_scalar_namespace(&self) -> Arc<SdkScalarSegmentNamespace> { self.sdk_scalar.clone() }
 
     pub(crate) fn new_ivf_flat_index(parent: &FsPath, limit: u64, object_limit: usize, index: uuid::Uuid)
         -> std::result::Result<Arc<Self>, String> {
@@ -133,10 +173,10 @@ impl GeneratedStageStore {
         }
         let parent = parent.canonicalize().map_err(|error| error.to_string())?;
         if !parent.is_dir() { return Err("Generated spill parent is not a directory".into()); }
-        let prefix = match kind {
+        let prefix = match &kind {
             OutputKind::ManagedBlob => "managed-blob",
             OutputKind::OrdinaryRewrite => "ordinary-compact",
-            OutputKind::ScalarIndex(..) => "scalar-index",
+            OutputKind::ScalarIndex(..) | OutputKind::SdkScalarSegment => "scalar-index",
             OutputKind::IvfFlatIndex(_) => "ivf-flat-index",
             OutputKind::InvertedIndex(_) => "inverted-index",
             OutputKind::RealtimeInitialization => "realtime-event-init",
@@ -152,7 +192,8 @@ impl GeneratedStageStore {
         let root = Path::from_absolute_path(&directory).map_err(|error| error.to_string())?;
         Ok(Arc::new(Self {
             directory: owner, root, inner: object_store::local::LocalFileSystem::new(),
-            limit, object_limit, kind, ledger: Arc::new(Mutex::new(Ledger::default())),
+            limit, object_limit, kind, sdk_scalar: Arc::new(SdkScalarSegmentNamespace::default()),
+            ledger: Arc::new(Mutex::new(Ledger::default())),
         }))
     }
     pub(crate) fn root(&self) -> &Path { &self.root }
@@ -170,26 +211,31 @@ impl GeneratedStageStore {
         let relative = self.relative(object)?;
         // Sharing a local stage implementation never shares an allocation or
         // a format's authority. Ordinary COMPACT may only create data files.
-        if !self.allows_relative_output(&relative) {
-            return Err(error("SDK requested an unallocated generated output namespace"));
-        }
         let mut ledger = self.ledger.lock().map_err(|_| error("Generated write ledger unavailable"))?;
         if ledger.sealed || ledger.entries.len() >= self.object_limit || ledger.entries.contains_key(object) {
             return Err(error("Generated staged output count or single allocation exceeded"));
+        }
+        let allowed = if self.kind == OutputKind::SdkScalarSegment {
+            self.sdk_scalar.bind_write(&relative)
+        } else {
+            self.allows_relative_output(&relative)
+        };
+        if !allowed {
+            return Err(error("SDK requested an unallocated generated output namespace"));
         }
         ledger.entries.insert(object.clone(), Entry::default());
         Ok(())
     }
 
     fn allows_relative_output(&self, relative: &str) -> bool {
-        match self.kind {
+        match &self.kind {
             OutputKind::ManagedBlob => relative.starts_with("data/") || relative.starts_with("_blobs/"),
             OutputKind::OrdinaryRewrite => relative.strip_prefix("data/")
                 .is_some_and(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance")),
-            // Both allocated namespaces, when present, share one byte and
-            // object ledger. Neither opens the source DATA namespace.
-            OutputKind::ScalarIndex(index, second) => [Some(index), second].into_iter().flatten()
-                .any(|id| scalar_member(relative, id)),
+            // All allocated namespaces share one byte and object ledger.
+            // None opens the source DATA namespace.
+            OutputKind::ScalarIndex(roster) => roster.iter().any(|id| scalar_member(relative, *id)),
+            OutputKind::SdkScalarSegment => self.sdk_scalar.allows_scope(relative),
             // Pinned official Lance15 IVF_FLAT has exactly these two files.
             // Do not let a typed vector stage write arbitrary .idx objects.
             OutputKind::RealtimeInitialization => {
@@ -272,16 +318,31 @@ impl GeneratedStageStore {
         Ok(inventory)
     }
 
-    pub(crate) fn seal_scalar_index(&self, index: uuid::Uuid, second: Option<uuid::Uuid>)
-        -> Result<BTreeMap<Path, u64>> {
-        if self.kind != OutputKind::ScalarIndex(index, second) || Arc::strong_count(&self.directory) != 1 {
-            return Err(error("Scalar index has unjoined local output owners"));
+    pub(crate) fn seal_scalar_index(&self, roster: &[uuid::Uuid]) -> Result<BTreeMap<Path, u64>> {
+        if !matches!(&self.kind, OutputKind::ScalarIndex(allocated) if allocated.as_ref() == roster)
+            || Arc::strong_count(&self.directory) != 1
+        {
+            return Err(error("Scalar index has a different roster or unjoined local output owners"));
         }
         let inventory = self.seal()?;
-        for id in [Some(index), second].into_iter().flatten() {
-            if !inventory.keys().any(|path| self.relative(path).is_ok_and(|name| scalar_member(&name, id))) {
+        for id in roster {
+            if !inventory.keys().any(|path| self.relative(path).is_ok_and(|name| scalar_member(&name, *id))) {
                 return Err(error("Scalar stage lacks an allocated contributor's closed members"));
             }
+        }
+        Ok(inventory)
+    }
+
+    /// Admit only the ID the official build returned, and only after its writers joined.
+    pub(crate) fn seal_sdk_scalar_segment(&self, actual: uuid::Uuid) -> Result<BTreeMap<Path, u64>> {
+        if self.kind != OutputKind::SdkScalarSegment || !self.sdk_scalar.captured(actual)
+            || Arc::strong_count(&self.directory) != 1
+        {
+            return Err(error("SDK scalar output differs from its joined physical identity"));
+        }
+        let inventory = self.seal()?;
+        if inventory.is_empty() {
+            return Err(error("SDK scalar build did not close its physical members"));
         }
         Ok(inventory)
     }
@@ -494,5 +555,53 @@ impl ObjectStore for GeneratedStageOverlay {
     }
     async fn rename_opts(&self, _: &Path, _: &Path, _: RenameOptions) -> object_store::Result<()> {
         Err(error("Generated stage cannot rename source objects"))
+    }
+}
+
+#[cfg(test)]
+mod scalar_roster_tests {
+    use super::*;
+
+    #[test]
+    fn sdk_generated_uuid_is_bound_only_by_a_closed_write() {
+        use object_store::ObjectStoreExt;
+        let owner = GeneratedStageStore::new_sdk_scalar_segment(&std::env::temp_dir(), 4, 3).unwrap();
+        let assigned = uuid::Uuid::from_u128(4);
+        let other = uuid::Uuid::from_u128(3);
+        let namespace = owner.sdk_scalar_namespace();
+        assert!(namespace.allows_scope(&format!("_indices/{other}")));
+        assert!(owner.seal_sdk_scalar_segment(other).is_err());
+        let local = |relative: &str| Path::from_iter(
+            owner.root().parts().chain(Path::parse(relative).unwrap().parts()));
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let data = bytes::Bytes::from_static(b"ab");
+            assert!(owner.put(&local("data/input.lance"), data.clone().into()).await.is_err());
+            owner.put(&local(&format!("_indices/{assigned}/index.lance")), data.clone().into()).await.unwrap();
+            assert!(!namespace.allows_scope(&format!("_indices/{other}")));
+            assert!(owner.put(&local(&format!("_indices/{other}/index.lance")), data.clone().into())
+                .await.is_err());
+            owner.put(&local(&format!("_indices/{assigned}/pages.lance")), data.into()).await.unwrap();
+        });
+        assert!(owner.seal_sdk_scalar_segment(other).is_err());
+        let closed = owner.seal_sdk_scalar_segment(assigned).unwrap();
+        assert_eq!(closed.values().copied().sum::<u64>(), 4);
+        assert_eq!(closed.len(), 2);
+    }
+
+    #[test]
+    fn scalar_spill_owns_only_the_three_allocated_namespaces() {
+        let roster = [1, 3, 5].map(uuid::Uuid::from_u128);
+        let staging = std::env::temp_dir();
+        assert!(GeneratedStageStore::new_scalar_index(&staging, 1024, 2, &roster).is_err());
+        assert!(GeneratedStageStore::new_scalar_index(&staging, 1024, 3, &[roster[1], roster[0]]).is_err());
+        let owner = GeneratedStageStore::new_scalar_index(&staging, 1024, 3, &roster).unwrap();
+        for id in roster {
+            assert!(owner.allows_relative_output(&format!("_indices/{id}/index.lance")));
+            assert!(!owner.allows_relative_output(&format!("_indices/{id}/extra/index.lance")));
+        }
+        assert!(!owner.allows_relative_output(&format!("_indices/{}/index.lance", uuid::Uuid::from_u128(6))));
+        assert!(!owner.allows_relative_output("data/input.lance"));
+        assert!(owner.seal_scalar_index(&roster[..2]).is_err());
+        assert!(owner.seal_scalar_index(&roster).is_err());
     }
 }

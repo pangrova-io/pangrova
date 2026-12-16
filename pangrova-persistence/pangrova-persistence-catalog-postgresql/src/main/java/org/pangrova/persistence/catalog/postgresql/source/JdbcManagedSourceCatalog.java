@@ -2411,8 +2411,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var inventory = completeCompactionInventory(connection, source.reference());
             var proposal = new LanceScalarIndexProposal(proof.executionId(), proof.principal(), source,
                     target, inventory.closure(), inventory.data(), intent.fieldId(), intent.fieldName(),
-                    intent.indexName(), proof.kind(), proof.budget(), proof.segmentCount());
-            var original = reopenIndex(connection, proposal, owner).orElseThrow().issued();
+                    intent.indexName(), proof.kind(), proof.budget());
+            var exact = JdbcSourceMutationPreparations.reopenIndexLayout(connection, proposal).orElseThrow();
+            var original = reopenIndex(connection, exact, owner).orElseThrow().issued();
             proof.requireOriginal(original);
             if (proof.operation() != LanceIndexCommandOperation.RETIRE) {
                 requireCurrentMutationBase(connection, source);
@@ -2516,12 +2517,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override public Optional<LanceScalarIndexAuthority.Issued> reopenIssuedIndex(LanceScalarIndexProposal proposal) {
         var owner = currentOwner.apply(proposal.executionId());
         return sourceMutationTransaction(proposal.executionId(), proposal.source(), owner, connection -> {
-            var recorded = JdbcSourceMutationPreparations.fingerprint(connection, proposal.executionId());
-            if (recorded.isEmpty()) {
-                return Optional.empty();
-            }
-            var exact = proposal.forRecordedFingerprint(recorded.orElseThrow());
-            return Optional.of(reopenIndex(connection, exact, owner).orElseThrow().issued());
+            var exact = JdbcSourceMutationPreparations.reopenIndexLayout(connection, proposal);
+            if (exact.isEmpty()) return Optional.empty();
+            return Optional.of(reopenIndex(connection, exact.orElseThrow(), owner).orElseThrow().issued());
         });
     }
 

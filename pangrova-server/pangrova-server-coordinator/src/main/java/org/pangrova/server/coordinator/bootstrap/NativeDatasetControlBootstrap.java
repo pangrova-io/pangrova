@@ -557,6 +557,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             currentScalarIndexQualification() {
         if (!scalarIndexPublicationInstalled()) return Optional.empty();
         int segments = scalarIndexRelease.segmentCount();
+        var mode = scalarIndexRelease.mode();
         return Optional.of(new WorkerNativeDatasetControl.ScalarIndexWorkerQualification() {
             @Override
             public boolean qualifies(org.pangrova.coordinator.worker.WorkerInfo worker, boolean observer) {
@@ -565,6 +566,9 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
 
             @Override
             public int segmentCount() { return segments; }
+
+            @Override
+            public org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode mode() { return mode; }
         });
     }
 

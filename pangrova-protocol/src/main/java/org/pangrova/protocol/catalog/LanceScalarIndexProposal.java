@@ -25,7 +25,8 @@ import java.util.UUID;
 @Internal
 public record LanceScalarIndexProposal(String executionId, String principal, SourceSnapshot source,
         SourceTableState target, AcceptedSourceClosure closure, List<CatalogObjectMembership.ExactReceipt> sourceData,
-        int fieldId, String fieldName, String indexName, SourceScalarIndexKind kind, Budget budget, int segmentCount) {
+        int fieldId, String fieldName, String indexName, SourceScalarIndexKind kind, Budget budget, int segmentCount,
+        List<LanceSdkScalarIndexRoster.Fragment> sdkFragments) {
     public static final int MAX_MEMBERS = SourceExactClosureAuthority.MAX_SELECTED_MEMBERS;
     public static final long MAX_METADATA_BYTES = 8L * 1024 * 1024;
     public static final long MAX_INDEX_BYTES = 64L * 1024 * 1024;
@@ -56,6 +57,15 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
                 fieldId, fieldName, indexName, kind, budget, 1);
     }
 
+    public LanceScalarIndexProposal(String executionId, String principal, SourceSnapshot source,
+            SourceTableState target, AcceptedSourceClosure closure,
+            List<CatalogObjectMembership.ExactReceipt> sourceData,
+            int fieldId, String fieldName, String indexName, SourceScalarIndexKind kind, Budget budget,
+            int segmentCount) {
+        this(executionId, principal, source, target, closure, sourceData, fieldId, fieldName, indexName,
+                kind, budget, segmentCount, List.of());
+    }
+
     public LanceScalarIndexProposal {
         requireText(executionId);
         requireText(principal);
@@ -72,6 +82,20 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
         }
         if (fieldId < 0 || "_pangrova_logical_row_id".equalsIgnoreCase(fieldName)) {
             throw new IllegalArgumentException("Original scalar index requires one user field identity");
+        }
+        sdkFragments = List.copyOf(sdkFragments).stream()
+                .sorted(Comparator.comparingLong(LanceSdkScalarIndexRoster.Fragment::id)).toList();
+        if (!sdkFragments.isEmpty()) {
+            if (segmentCount != 1 || kind != SourceScalarIndexKind.BTREE
+                    || sdkFragments.size() > budget.indexMembers()) {
+                throw new IllegalArgumentException("SDK BTree physical roster cannot reuse the deterministic profile");
+            }
+            LanceSdkScalarIndexRosterWire.encodeScope(sdkFragments);
+            long rows = 0;
+            for (var fragment : sdkFragments) rows = Math.addExact(rows, fragment.rows());
+            if (rows != source.table().rows()) {
+                throw new IllegalArgumentException("SDK BTree profile is not the complete original row population");
+            }
         }
         requireOriginalSource(source, closure);
         requireTarget(source.table(), target);
@@ -155,7 +179,8 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
         var digest = Sha256Digests.sha256();
         // Keep previously persisted requests byte-identifiable. A two-segment
         // proposal must never share the single-segment reservation identity.
-        String domain = segmentCount == 1 ? "pangrova-lance-scalar-index-proposal-v1"
+        String domain = !sdkFragments.isEmpty() ? "pangrova-lance-scalar-index-sdk-physical-roster-v1"
+                : segmentCount == 1 ? "pangrova-lance-scalar-index-proposal-v1"
                 : "pangrova-lance-scalar-index-proposal-exact-two-v1";
         for (String value : new String[] {domain, executionId, principal,
                 reference.deployment().catalog(), reference.deployment().incarnation(),
@@ -172,11 +197,30 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
                 Integer.toString(budget.indexMembers()), Long.toString(budget.metadataBytes())}) {
             Sha256Digests.updateUtf8Frame(digest, value);
         }
+        if (!sdkFragments.isEmpty()) {
+            Sha256Digests.updateUtf8Frame(digest, Integer.toString(sdkFragments.size()));
+            for (var fragment : sdkFragments) {
+                Sha256Digests.updateUtf8Frame(digest, Long.toString(fragment.id()));
+                Sha256Digests.updateUtf8Frame(digest, Long.toString(fragment.rows()));
+            }
+        }
         return HexFormat.of().formatHex(digest.digest());
+    }
+
+    /** Bind the exact source manifest fragment scope before reserving any Worker or publishing anything. */
+    public LanceScalarIndexProposal withSdkFragments(List<LanceSdkScalarIndexRoster.Fragment> fragments) {
+        if (segmentCount != 1 || !sdkFragments.isEmpty() || fragments.isEmpty()) {
+            throw new IllegalArgumentException("SDK BTree layout requires a previously unassigned original proposal");
+        }
+        return new LanceScalarIndexProposal(executionId, principal, source, target, closure, sourceData,
+                fieldId, fieldName, indexName, kind, budget, 1, fragments);
     }
 
     /** Select a qualified profile without changing any of the original source or budget facts. */
     public LanceScalarIndexProposal withSegmentCount(int segments) {
+        if (!sdkFragments.isEmpty() && segments != segmentCount) {
+            throw new IllegalArgumentException("SDK BTree proposal cannot fall back to a different index profile");
+        }
         return segments == segmentCount ? this : new LanceScalarIndexProposal(executionId, principal, source, target,
                 closure, sourceData, fieldId, fieldName, indexName, kind, budget, segments);
     }
@@ -189,7 +233,8 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
         if (Sha256Digests.equalSha256(fingerprint(), recorded)) {
             return this;
         }
-        if (segmentCount == 2 || (kind == SourceScalarIndexKind.BTREE && budget.indexMembers() >= 2)) {
+        if (sdkFragments.isEmpty()
+                && (segmentCount == 2 || (kind == SourceScalarIndexKind.BTREE && budget.indexMembers() >= 2))) {
             var alternate = withSegmentCount(segmentCount == 1 ? 2 : 1);
             if (Sha256Digests.equalSha256(alternate.fingerprint(), recorded)) {
                 return alternate;

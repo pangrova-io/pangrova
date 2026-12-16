@@ -60,7 +60,7 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
             };
             var cohort = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarPublicationCohort(proof);
             return new LanceScalarIndexWorkerQualification(role, acceptance.acceptanceSha256(),
-                    proof.observedArtifacts().inventorySha256(), cohort.segments());
+                    proof.observedArtifacts().inventorySha256(), cohort.segments(), cohort.mode());
         });
     }
 

@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
+import org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.LanceScalarIndexPrepareRequest;
@@ -14,16 +15,26 @@ import java.util.Objects;
 /** One independently accepted original S3 B-tree role, bound to a Native capability inventory. */
 @Internal
 public record LanceScalarIndexWorkerQualification(LanceIndexQualificationRole role,
-        String acceptanceEvidenceSha256, String nativeInventorySha256, int segments) {
+        String acceptanceEvidenceSha256, String nativeInventorySha256, int segments,
+        LanceScalarIndexIdentityMode mode) {
     public LanceScalarIndexWorkerQualification(LanceIndexQualificationRole role,
             String acceptanceEvidenceSha256, String nativeInventorySha256) {
         this(role, acceptanceEvidenceSha256, nativeInventorySha256, 1);
     }
 
+    public LanceScalarIndexWorkerQualification(LanceIndexQualificationRole role,
+            String acceptanceEvidenceSha256, String nativeInventorySha256, int segments) {
+        this(role, acceptanceEvidenceSha256, nativeInventorySha256, segments, LanceScalarIndexIdentityMode.RESERVED);
+    }
+
     public LanceScalarIndexWorkerQualification {
         Objects.requireNonNull(role);
+        boolean admitted = switch (Objects.requireNonNull(mode)) {
+            case RESERVED -> segments == 1 || segments == 2;
+            case SDK_ASSIGNED -> segments == 3;
+        };
         if ((role != LanceIndexQualificationRole.BUILD && role != LanceIndexQualificationRole.INDEPENDENT_OBSERVE)
-                || segments < 1 || segments > 2
+                || !admitted
                 || !Sha256Digests.isSha256Hex(acceptanceEvidenceSha256)
                 || !Sha256Digests.isSha256Hex(nativeInventorySha256)) {
             throw new IllegalArgumentException("Expected a signed original scalar publication role");
@@ -39,9 +50,14 @@ public record LanceScalarIndexWorkerQualification(LanceIndexQualificationRole ro
         }
     }
 
-    /** A previously signed one-segment process cannot serve a two-segment request, or vice versa. */
+    /** The mode and exact count must match the independently signed release cohort. */
     public void requireOriginalProfile(LanceScalarIndexPrepareRequest original) {
-        int requested = original.getSecondSegmentUuid().isEmpty() ? 1 : 2;
+        boolean generated = original.getSdkFragmentsCount() != 0;
+        if (generated != (mode == LanceScalarIndexIdentityMode.SDK_ASSIGNED)) {
+            throw new IllegalStateException("Original scalar request differs from this signed Worker identity mode");
+        }
+        int requested = generated ? LanceSdkScalarIndexRosterWire.requireOriginalScope(original).size()
+                : original.getSecondSegmentUuid().isEmpty() ? 1 : 2;
         if (requested != segments) {
             throw new IllegalStateException("Original scalar request differs from this signed Worker cohort");
         }

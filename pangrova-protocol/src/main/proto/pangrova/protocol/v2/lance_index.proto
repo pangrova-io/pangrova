@@ -14,6 +14,18 @@ enum LanceScalarIndexKind {
   LANCE_SCALAR_INDEX_KIND_BTREE = 1;
 }
 
+// Scoped by the exact accepted source manifest in the enclosing request.
+message LanceScalarIndexSdkFragment {
+  uint32 fragment_id = 1;
+  uint64 visible_rows = 2;
+}
+
+// Original logical attempt IDs do not determine this physical SDK identity.
+message LanceScalarIndexSdkSegment {
+  uint32 fragment_id = 1;
+  string physical_index_uuid = 2;
+}
+
 // Original immutable proposal. Exact receipts contain the complete accepted DATA cohort, not a subset.
 // The actual Worker and owner are fixed before the existing original preparation invocation is issued.
 message LanceScalarIndexPrepareRequest {
@@ -42,6 +54,9 @@ message LanceScalarIndexPrepareRequest {
   uint64 expected_rows = 23;
   // Empty for original single-segment requests. Bound to the exact dual proposal when present.
   string second_segment_uuid = 24;
+  // Nonempty only for SDK-assigned BTree builds; sorted exact original fragments.
+  // Mutually exclusive with the historical deterministic two-segment contract.
+  repeated LanceScalarIndexSdkFragment sdk_fragments = 25;
 }
 
 // Actual closed official stage member. This value does not authorize a provider write or carry index bytes.
@@ -66,6 +81,8 @@ message LanceScalarIndexPrepareResult {
   Checksum transaction_sha256 = 10;
   repeated LanceScalarIndexMemberFact index_members = 11;
   bool sdk_joined = 12;
+  // Original preparation owns the actual complete SDK-generated physical roster.
+  repeated LanceScalarIndexSdkSegment sdk_segments = 13;
 }
 
 // One existing V192 original reserved/started member. The Worker transfers only its actual closed member
@@ -108,6 +125,8 @@ message LanceScalarIndexObserveRequest {
   string observer_worker_id = 9;
   WorkerExecutionIdentity observer_worker = 10;
   uint64 object_read_budget_bytes = 11;
+  // Same joined physical roster as the prepared candidate; checked independently against metadata.
+  repeated LanceScalarIndexSdkSegment sdk_segments = 12;
 }
 
 message LanceScalarIndexObserveResult {
@@ -128,6 +147,8 @@ message LanceScalarIndexObserveResult {
   repeated LanceReadObjectReceipt index_members = 15;
   Checksum complete_membership_sha256 = 16;
   bool sdk_joined = 17;
+  // Optional commitment to the original joined physical roster, only for SDK-assigned builds.
+  Checksum sdk_roster_sha256 = 18;
 }
 
 // Retire only the original local closed SDK stage after the host retained the actual

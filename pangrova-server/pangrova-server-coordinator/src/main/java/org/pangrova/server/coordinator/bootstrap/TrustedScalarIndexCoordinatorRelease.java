@@ -6,6 +6,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts.ScalarQualificationResolver;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget;
+import org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode;
 import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole;
@@ -26,6 +27,8 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
         if (!produced.acceptance().release().equals(observed.acceptance().release())
                 || VerifiedDatasetDeployment.scalarPublicationCohort(produced).segments()
                         != VerifiedDatasetDeployment.scalarPublicationCohort(observed).segments()
+                || VerifiedDatasetDeployment.scalarPublicationCohort(produced).mode()
+                        != VerifiedDatasetDeployment.scalarPublicationCohort(observed).mode()
                 || !Sha256Digests.equalSha256(produced.observedArtifacts().coordinatorSha256(),
                         observed.observedArtifacts().coordinatorSha256())
                 || producer.worker().workerId().equals(observer.worker().workerId())
@@ -36,6 +39,10 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
 
     public int segmentCount() {
         return VerifiedDatasetDeployment.scalarPublicationCohort(producer.proof()).segments();
+    }
+
+    public LanceScalarIndexIdentityMode mode() {
+        return VerifiedDatasetDeployment.scalarPublicationCohort(producer.proof()).mode();
     }
 
     /** A signed role cannot be reused with an inventory from another registered process. */

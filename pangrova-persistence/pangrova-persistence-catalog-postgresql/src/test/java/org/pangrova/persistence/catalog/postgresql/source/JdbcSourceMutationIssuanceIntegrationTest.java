@@ -34,6 +34,7 @@ import org.pangrova.protocol.catalog.LanceOfficialIndexEvidence;
 import org.pangrova.protocol.catalog.LanceOfficialIndexProposal;
 import org.pangrova.protocol.catalog.LanceOfficialIndexCommandProof;
 import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
+import org.pangrova.protocol.catalog.LanceSdkScalarIndexRoster.Fragment;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
@@ -59,6 +60,9 @@ import org.pangrova.protocol.v2.LanceObservedMutationManifest;
 import org.pangrova.protocol.v2.LanceObservedMutationMember;
 import org.pangrova.protocol.v2.LanceObservedSchemaField;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
+import org.pangrova.protocol.v2.LanceScalarIndexMemberFact;
+import org.pangrova.protocol.v2.LanceScalarIndexPrepareResult;
+import org.pangrova.protocol.v2.LanceScalarIndexSdkSegment;
 import org.pangrova.protocol.v2.ObserveRowDeletionResult;
 import org.pangrova.protocol.v2.PrepareRowDeleteRequest;
 import org.pangrova.protocol.v2.PrepareRowDeleteResult;
@@ -413,6 +417,74 @@ class JdbcSourceMutationIssuanceIntegrationTest {
     }
 
     @Test
+    void sdkAssignedIndexRosterSurvivesOriginalOwnerRestart() throws Exception {
+        verifySdkIndexIssuance(MigratedPostgres.create());
+    }
+
+    /** Uses real PostgreSQL owner/race checks and typed SDK receipt fixtures, not real Native/S3 publication. */
+    static void verifySdkIndexIssuance(DataSource source) throws Exception {
+        var fixture = fixture("scalar-sdk-index", source, 3);
+        var catalog = fixture.catalog();
+        var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
+        var table = base.table();
+        var target = new SourceTableState(KEY, table.tableId(), ROOT, table.generation(), table.revision() + 1,
+                table.version() + 1, table.rows(), table.schemaSha256(), new byte[]{2});
+        var plain = new LanceScalarIndexProposal(fixture.owner().get().executionId(), "writer", base, target,
+                catalog.acceptedExactClosure(base.reference()).orElseThrow(), members(catalog, base.reference()),
+                7, "label", "by_label", SourceScalarIndexKind.BTREE,
+                new LanceScalarIndexProposal.Budget(1024, 1024 * 1024, 8, 1024 * 1024));
+        var proposal = plain.withSdkFragments(List.of(new Fragment(2, 1), new Fragment(3, 1), new Fragment(5, 1)));
+        var owner = fixture.owner().get();
+        var lease = new LanceScalarIndexEvidence.Lease(owner.ownerId(), owner.ownerIncarnation(),
+                owner.fencingToken(), 1, owner.expiresAt().toEpochMilli());
+        var worker = new LanceScalarIndexEvidence.Worker("worker", UUID.randomUUID().toString(),
+                UUID.randomUUID().toString());
+        var request = LanceScalarIndexEvidence.request(proposal, CATALOG, SECURITY, lease, worker, 1_000_000);
+        byte[] scope = DeferredAuthorizationScopeCodec.encode(DeferredAuthorizationScope.raw(TABLE, Set.of("label"),
+                TABLE));
+        var issued = catalog.issueIndex(request, "https://worker.fixture", scope);
+        var command = org.pangrova.protocol.v2.RuntimeCommand.newBuilder()
+                .setProtocol(org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current())
+                .setCommandType(org.pangrova.protocol.v2.RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_LANCE_SCALAR_INDEX)
+                .setPayload(com.google.protobuf.Any.pack(request.wire())).build();
+        catalog.requireIndexCommandProof(org.pangrova.protocol.catalog.LanceScalarIndexCommandProof.from(
+                command, worker));
+        var output = sdkResult(request, 40);
+        var joined = catalog.joinIndex(issued, LanceScalarIndexEvidence.prepared(request, output));
+        assertThat(joined.joined()).isPresent();
+        fixture.moveOwner();
+        var restarted = newCatalog(source, fixture.owner());
+        var recovered = restarted.reopenIssuedIndex(plain).orElseThrow();
+        assertThat(recovered.invocation().invocationId()).isEqualTo(issued.invocation().invocationId());
+        assertThat(recovered.request().bytes()).containsExactly(request.bytes());
+        assertThat(recovered.joined().orElseThrow().wire()).isEqualTo(output);
+        assertThat(recovered.firstDispatch()).isFalse();
+        var different = LanceScalarIndexEvidence.prepared(request, sdkResult(request, 90));
+        assertThatThrownBy(() -> restarted.joinIndex(recovered, different)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("original joined SDK output");
+        assertThat(restarted.reopenIssuedIndex(plain).orElseThrow().joined().orElseThrow().wire()).isEqualTo(output);
+        assertThat(restarted.load(KEY).orElseThrow().version()).isOne();
+    }
+
+    private static LanceScalarIndexPrepareResult sdkResult(LanceScalarIndexEvidence.Request request, int offset) {
+        var proposal = request.proposal();
+        var result = LanceScalarIndexPrepareResult.newBuilder().setProposalFingerprint(proposal.fingerprint())
+                .setPrepareRequestSha256(ProtocolChecksums.sha256(ByteString.copyFrom(request.bytes())))
+                .setIndexUuid(proposal.indexId().toString()).setTransactionUuid(proposal.transactionId().toString())
+                .setStableFieldId(proposal.fieldId()).setIndexedRows(proposal.target().rows()).setSdkJoined(true)
+                .setManifestBytes(MANIFEST).setManifestSha256(ProtocolChecksums.sha256(MANIFEST))
+                .setTransactionBytes(TRANSACTION).setTransactionSha256(ProtocolChecksums.sha256(TRANSACTION));
+        for (var fragment : proposal.sdkFragments()) {
+            var id = new UUID(0, offset + fragment.id()).toString();
+            result.addSdkSegments(LanceScalarIndexSdkSegment.newBuilder().setFragmentId((int) fragment.id())
+                    .setPhysicalIndexUuid(id));
+            result.addIndexMembers(LanceScalarIndexMemberFact.newBuilder().setRelativePath("_indices/" + id
+                    + "/index.lance").setSizeBytes(3).setContentSha256(ProtocolChecksums.sha256(MANIFEST)));
+        }
+        return result.build();
+    }
+
+    @Test
     void officialVectorIndexRetainsOriginalTypedIssuanceAndReopen() throws Exception {
         var spec = LanceOfficialIndexSpec.newBuilder()
                 .setRowDomain(LanceOfficialIndexRowDomain.LANCE_OFFICIAL_INDEX_ROW_DOMAIN_STABLE_ID)
@@ -666,10 +738,14 @@ class JdbcSourceMutationIssuanceIntegrationTest {
     }
 
     private static Fixture fixture(String execution, DataSource source) throws Exception {
+        return fixture(execution, source, 2);
+    }
+
+    private static Fixture fixture(String execution, DataSource source, int rows) throws Exception {
         try (var connection = source.getConnection()) {
             connection.setAutoCommit(false);
-            provision(connection);
-            acceptBase(connection);
+            provision(connection, rows);
+            acceptBase(connection, rows);
             connection.commit();
         }
         var anchors = new JdbcExecutionAnchorStore(source);
@@ -694,7 +770,7 @@ class JdbcSourceMutationIssuanceIntegrationTest {
                 });
     }
 
-    private static void provision(Connection connection) throws Exception {
+    private static void provision(Connection connection, int rows) throws Exception {
         try (var s = connection.createStatement()) {
             s.execute("""
                     INSERT INTO catalog_definitions(name,type,provider,state,properties,incarnation_id,revision)
@@ -706,9 +782,9 @@ class JdbcSourceMutationIssuanceIntegrationTest {
             s.execute("INSERT INTO managed_source_schemas VALUES ('lake','instance','tenant','db')");
             s.execute("""
                     INSERT INTO managed_source_heads VALUES('lake','instance','tenant','db','records',
-                        'table-id','s3://bucket/warehouse/table.lance',1,2,1,2,
+                        'table-id','s3://bucket/warehouse/table.lance',1,2,1,%d,
                         decode(repeat('ab',32),'hex'),decode('01','hex'))
-                    """);
+                    """.formatted(rows));
             s.execute("""
                     INSERT INTO tenants(tenant_id,name,status,created_at,updated_at)
                     VALUES('tenant','fixture tenant','ACTIVE',clock_timestamp(),clock_timestamp())
@@ -717,7 +793,7 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         }
     }
 
-    private static void acceptBase(Connection connection) throws Exception {
+    private static void acceptBase(Connection connection, int rows) throws Exception {
         String scope = JdbcSourceNamespace.exactRevisionScope(connection, DEPLOYMENT, ROOT);
         String fingerprint = "1".repeat(64);
         String path = "_pangrova/prepared/" + fingerprint + ".manifest";
@@ -744,7 +820,7 @@ class JdbcSourceMutationIssuanceIntegrationTest {
                 new SourceObjectPage.ObjectReference("data/first.lance", 13, SourceObjectPurpose.SOURCE),
                 new SourceObjectPage.ObjectReference("data/second.lance", 17, SourceObjectPurpose.SOURCE));
         var digest = SourceObjectPage.digest(objects);
-        var publication = new PreparedSourcePublication(snapshot, 2, objects.size(), digest, "");
+        var publication = new PreparedSourcePublication(snapshot, rows, objects.size(), digest, "");
         JdbcSourceExactClosures.enroll(connection, DEPLOYMENT, reservation);
         var now = Instant.now();
         var invocation = JdbcSourcePreparationInvocations.issue(connection, reservation,
