@@ -16,9 +16,9 @@ sidebar_label: "Day-2 Operations"
 | Recovery | The Coordinator constructs `RecoveryPlaybook` when `operations.enabled` is true. Explicit incidents with no installed handler are counted as escalations. Worker loss, timeout and OOM have no installed automatic remediation. |
 | Scaling | `AutoScalingController` implements scaling decisions for an injected worker-count source, executor and shuffle residency policy. Unknown residency keeps the current worker pool on scale-in. `KubernetesScalingExecutor` requires a host-supplied deployment client. The server has no Kubernetes client, autoscaling loop or predictive model wired. |
 | Upgrade | The distribution ships `bin/pangrova-rolling-upgrade.sh`. The experimental Java controller requires a caller-supplied `NodeOperations` implementation. Verification must succeed before a node is reported upgraded. |
-| Asynchronous DDL | `AsyncDdlExecutor` requires a job store with atomic state transitions and a callback. There is no shipped production job store or SQL dispatcher for this executor. Cancelling fences completion and skips queued work. A callback already executing can finish its external side effects. |
+| Asynchronous DDL | Not shipped. The experimental asynchronous DDL executor prototype was retired because there was no production job store or SQL dispatcher. Use synchronous DDL and reconcile the committed outcome. |
 | JVM diagnostics | `JvmDiagnostics` uses the JDK for thread dumps, heap dumps and Flight Recorder. Trusted hosts supply caller identity for heap dumps and close the diagnostic service to release active recordings and the scavenger. The distribution does not register a diagnostics HTTP endpoint. |
-| DR and config | The replication target, failover executor and hot-reload callbacks require host integration. The running Coordinator does not wire them from the examples below. |
+| DR and config | Host integration is required for the remaining operations extension points; the running Coordinator does not wire them from the examples below. |
 
 ## Operate an existing deployment
 
@@ -62,7 +62,7 @@ See [JNI runtime](../architecture/jni-runtime.md) for protocol and artifact iden
 
 ## Online DDL
 
-Use the published [DDL reference](../sql-reference/ddl.md) for supported synchronous operations and connector-specific restrictions. The experimental asynchronous executor has no public `SHOW DDL JOBS`, `CANCEL DDL JOB` or `ALTER ... ASYNC` SQL route in this distribution. Coordinate maintenance with table owners, and reconcile the committed operation outcome before retrying any ambiguous DDL.
+Use the published [DDL reference](../sql-reference/ddl.md) for supported synchronous operations and connector-specific restrictions. Asynchronous DDL submission is not available in this distribution; there is no public `SHOW DDL JOBS`, `CANCEL DDL JOB` or `ALTER ... ASYNC` SQL route. Coordinate maintenance with table owners, and reconcile the committed operation outcome before retrying any ambiguous DDL.
 
 ## Disaster recovery
 

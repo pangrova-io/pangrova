@@ -52,7 +52,6 @@ class StateEnumUniquenessPropertyTest {
             "pangrova-worker:WorkerBootstrapState",
             "pangrova-shuffle-pangrova:ProducerStreamState",
             "pangrova-shuffle-pangrova:TaskEgressState",
-            "pangrova-operations:DdlJobState",
             "pangrova-metadata-api:CatalogState",
             "pangrova-security-api:TenantStatus",
             "pangrova-connector-api:ConnectorHealthStatus",
