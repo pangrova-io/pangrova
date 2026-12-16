@@ -246,6 +246,11 @@ jobs:
               --features qualification modern_read::tests::official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate \
               -- --exact --test-threads=1 2>&1 | tee "$work/official-scalar-stage.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-scalar-stage.log"
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+            --features qualification \
+            modern_read::ordinary_compaction::indexed_compaction_fixture::indexed_btree_rewrite_reopens_frozen_objects_without_original_writer_state \
+            -- --exact --test-threads=1 2>&1 | tee "$work/official-indexed-rewrite-stage.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-indexed-rewrite-stage.log"
           PANGROVA_LANCE_OFFICIAL_SEARCH_FIXTURE_ROOT="$work/official-search" \
             cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
               --features qualification modern_read::tests::official_search_stages_reopen_original_vector_and_text_candidates \

@@ -8,6 +8,7 @@ use std::io::{self, Write};
 const SDK_OPTIONS_CODEC: &[u8] = b"pangrova.lance.sdk15.compaction-options.v1\0";
 const SDK_TASK_CODEC: &[u8] = b"pangrova.lance.sdk15.compaction-task.v1\0";
 const PLAN_CODEC: &[u8] = b"pangrova.lance.ordinary-plan.v1\0";
+const INDEXED_PLAN_CODEC: &[u8] = b"pangrova.lance.indexed-btree-plan.v1\0";
 const STAGE_CODEC: &[u8] = b"pangrova.lance.ordinary-stage.v1\0";
 
 pub(super) fn hash_frame(hash: &mut Sha256, bytes: &[u8]) {
@@ -56,6 +57,7 @@ pub(crate) struct OrdinaryCompactionDescriptor {
     pub(crate) source_version: u64,
     pub(crate) source_manifest_sha256: [u8; 32],
     pub(crate) source_membership: String,
+    pub(crate) indexed_contributor: Option<uuid::Uuid>,
     pub(crate) sdk_options_sha256: [u8; 32],
     pub(crate) plan_sha256: [u8; 32],
     pub(crate) groups: Vec<OrdinaryCompactionGroupDescriptor>,
@@ -65,7 +67,12 @@ impl OrdinaryCompactionDescriptor {
     /// the original group already carries its exact input inventory digest.
     pub(crate) fn group_reference(&self, ordinal: usize) -> Result<String> {
         let group = self.groups.get(ordinal).ok_or_else(|| invalid("Absent original SDK plan group"))?;
-        Ok(format!("lance-ordinary-sdk15-v1:{}:{}:{}:{}",
+        let prefix = if self.indexed_contributor.is_some() {
+            "lance-indexed-btree-sdk15-v1"
+        } else {
+            "lance-ordinary-sdk15-v1"
+        };
+        Ok(format!("{prefix}:{}:{}:{}:{}",
             crate::write_identity::hex_digest(&self.source_manifest_sha256),
             crate::write_identity::hex_digest(&self.plan_sha256), group.ordinal,
             crate::write_identity::hex_digest(&group.sdk_task_sha256)))
@@ -94,6 +101,7 @@ pub(super) struct DescriptorBuilder {
     source_version: u64,
     source_manifest_sha256: [u8; 32],
     source_membership: String,
+    indexed_contributor: Option<uuid::Uuid>,
     sdk_options_sha256: [u8; 32],
     remaining: u64,
     groups: Vec<OrdinaryCompactionGroupDescriptor>,
@@ -107,7 +115,15 @@ impl DescriptorBuilder {
             .map_err(|error| invalid(format!("Cannot retain original SDK options identity: {error}")))?;
         let sdk_options_sha256 = sink.finish();
         Ok(Self { source_version, source_manifest_sha256, source_membership: source_membership.to_owned(),
-            sdk_options_sha256, remaining, groups: Vec::new() })
+            indexed_contributor: None, sdk_options_sha256, remaining, groups: Vec::new() })
+    }
+
+    pub(super) fn for_indexed_contributor(mut self, contributor: uuid::Uuid) -> Result<Self> {
+        if contributor.is_nil() || self.indexed_contributor.is_some() {
+            return Err(invalid("Indexed SDK plan requires exactly one explicit contributor"));
+        }
+        self.indexed_contributor = Some(contributor);
+        Ok(self)
     }
 
     pub(super) fn push(&mut self, task: &CompactionTask, facts: OriginalGroupFacts) -> Result<()> {
@@ -125,7 +141,12 @@ impl DescriptorBuilder {
 
     pub(super) fn finish(self) -> OrdinaryCompactionDescriptor {
         let mut hash = Sha256::new();
-        hash.update(PLAN_CODEC);
+        if let Some(contributor) = self.indexed_contributor {
+            hash.update(INDEXED_PLAN_CODEC);
+            hash.update(contributor.as_bytes());
+        } else {
+            hash.update(PLAN_CODEC);
+        }
         hash.update(self.source_version.to_be_bytes());
         hash.update(self.source_manifest_sha256);
         hash_frame(&mut hash, self.source_membership.as_bytes());
@@ -141,8 +162,24 @@ impl DescriptorBuilder {
         }
         OrdinaryCompactionDescriptor {
             source_version: self.source_version, source_manifest_sha256: self.source_manifest_sha256,
-            source_membership: self.source_membership, sdk_options_sha256: self.sdk_options_sha256,
+            source_membership: self.source_membership, indexed_contributor: self.indexed_contributor,
+            sdk_options_sha256: self.sdk_options_sha256,
             plan_sha256: hash.finalize().into(), groups: self.groups,
         }
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn exact_indexed_plan_identity_cannot_replay_as_ordinary_or_swap_contributors() {
+    let build = || DescriptorBuilder::new(2, [0xA5; 32], "original", &CompactionOptions::default(), 16_384).unwrap();
+    let ordinary = build().finish();
+    let first = uuid::Uuid::from_u128(1);
+    let second = uuid::Uuid::from_u128(2);
+    let indexed = build().for_indexed_contributor(first).unwrap().finish();
+    assert_eq!(indexed, build().for_indexed_contributor(first).unwrap().finish());
+    assert_ne!(indexed.plan_sha256, ordinary.plan_sha256);
+    assert_ne!(indexed.plan_sha256, build().for_indexed_contributor(second).unwrap().finish().plan_sha256);
+    assert!(build().for_indexed_contributor(uuid::Uuid::nil()).is_err());
 }

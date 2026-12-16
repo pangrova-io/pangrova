@@ -7,7 +7,7 @@ use super::index_query::OfficialSearchKind;
 use async_trait::async_trait;
 use futures::{stream, StreamExt};
 use lance::{
-    dataset::builder::DatasetBuilder, index::{DatasetIndexExt, vector::VectorIndexParams}, session::Session,
+    dataset::builder::DatasetBuilder, index::{DatasetIndexExt, vector::VectorIndexParams}, session::Session, Dataset,
 };
 use lance_file::reader::FileReaderOptions;
 use lance_index::{IndexType, scalar::{BuiltinIndexType, ScalarIndexParams}};
@@ -29,9 +29,9 @@ use crate::{
     private_generated_stage::{GeneratedStageStore, SdkScalarSegmentNamespace},
 };
 
-const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
-const IO_CHUNK: usize = 64 * 1024;
+pub(super) const IO_CHUNK: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct IndexBuildGrant {
@@ -221,6 +221,30 @@ impl ObjectStore for IndexBuildStore {
     }
 }
 
+/// A newly generated SDK segment owns exactly its declared private members.
+pub(super) fn seal_exact_sdk_btree_members(output: &GeneratedStageStore, id: Uuid,
+    files: Option<&[lance_table::format::IndexFile]>,
+) -> Result<BTreeMap<Path, u64>> {
+    let files = files.filter(|files| !files.is_empty())
+        .ok_or_else(|| invalid("SDK BTree contributor has no members"))?;
+    let sealed = output.seal_sdk_scalar_segment(id)?;
+    let prefix = format!("_indices/{}/", id.hyphenated());
+    let mut expected = BTreeMap::new();
+    for member in files {
+        if member.size_bytes == 0
+            || expected.insert(format!("{prefix}{}", member.path), member.size_bytes).is_some()
+        {
+            return Err(invalid("SDK BTree contributor declared a member twice"));
+        }
+    }
+    let staged = sealed.iter().map(|(path, length)| output.relative(path).map(|relative| (relative, *length)))
+        .collect::<object_store::Result<BTreeMap<_, _>>>()?;
+    if staged != expected {
+        return Err(invalid("SDK BTree contributor differs from its exact closed members"));
+    }
+    Ok(sealed)
+}
+
 fn valid_identifier(value: &str) -> bool {
     !value.is_empty() && value.len() <= 8192 &&
         value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
@@ -305,34 +329,8 @@ impl SnapshotReadSession {
         if !fragments.contains(&fragment) {
             return Err(invalid("BTree fragment lies outside the original snapshot"));
         }
-        self.manifest_object.verify().await?;
-        let mut inputs = self.objects.receipts.values()
-            .map(|object| (object.location().clone(), object.clone())).collect::<HashMap<_, _>>();
-        inputs.insert(self.manifest_object.location().clone(), self.manifest_object.clone());
-        let selected = inputs.keys().cloned().collect();
-        let source = Arc::new(ExactReadOnlyStore::with_inventory(inputs, self.metadata_budget)?);
-        let base = self.objects.root(None)?.clone();
-        let output = GeneratedStageStore::new_sdk_scalar_segment(spill, grant.output_bytes, grant.output_objects)
-            .map_err(invalid)?;
-        let overlay = Arc::new(IndexBuildStore {
-            source: source.clone(), selected, base: base.clone(), output: output.clone(),
-            scope: IndexOutputScope::SdkSegment { table_root: base.clone(), namespace: output.sdk_scalar_namespace() },
-        });
-        let resolver = Arc::new(CatalogReadResolver::new(base.clone(), ManifestLocation {
-            version: self.manifest.version, path: self.manifest_object.location().clone(),
-            size: Some(self.manifest_object.size()), naming_scheme: ManifestNamingScheme::V1,
-            e_tag: None, identity: Some(self.membership.id().to_owned()), last_modified: None,
-        }));
-        let mut dataset = DatasetBuilder::load_by_uri(
-            Arc::new(Session::new(0, self.metadata_budget as usize, Default::default())),
-            Some(self.manifest.clone()), Some(FileReaderOptions::default()),
-            "pangrova-exact://selected/".to_owned(), Some(self.manifest.version),
-            Arc::new(crate::storage_sdk::scoped_lance_store(overlay)), base, resolver, None, None,
-        ).await?;
-        if dataset.version_id() != self.manifest.version || dataset.manifest().tag != self.manifest.tag {
-            return Err(invalid("SDK BTree fragment build differs from its original accepted snapshot"));
-        }
-        source.allow_data_reads();
+        let (mut dataset, source, output) =
+            self.open_private_sdk_btree_stage(spill, grant.output_bytes, grant.output_objects).await?;
         let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
         let actual = dataset.create_index_builder(&[grant.field_name.as_str()], IndexType::BTree, &params)
             .name(grant.index_name.clone()).fragments(vec![fragment]).execute_uncommitted().await?;
@@ -352,22 +350,43 @@ impl SnapshotReadSession {
         if !consumed || Arc::strong_count(&output) != 1 {
             return Err(invalid("SDK BTree contributor did not join its original carrier and output owner"));
         }
-        let sealed = output.seal_sdk_scalar_segment(actual.uuid)?;
-        let prefix = format!("_indices/{}/", actual.uuid.hyphenated());
-        let mut expected = BTreeMap::new();
-        for member in actual.files.as_ref().ok_or_else(|| invalid("SDK BTree contributor has no members"))? {
-            if member.size_bytes == 0
-                || expected.insert(format!("{prefix}{}", member.path), member.size_bytes).is_some()
-            {
-                return Err(invalid("SDK BTree contributor declared a member twice"));
-            }
-        }
-        let sealed = sealed.iter().map(|(path, length)| output.relative(path).map(|relative| (relative, *length)))
-            .collect::<object_store::Result<BTreeMap<_, _>>>()?;
-        if sealed != expected {
-            return Err(invalid("SDK BTree contributor differs from its exact closed members"));
-        }
+        seal_exact_sdk_btree_members(&output, actual.uuid, actual.files.as_deref())?;
         Ok((actual, output))
+    }
+
+    /// One official operation reads the frozen source inventory and writes
+    /// only a single newly elected SDK index namespace in private spill.
+    pub(super) async fn open_private_sdk_btree_stage(&self, spill: &FsPath, output_bytes: u64, output_objects: usize,
+    ) -> Result<(Dataset, Arc<ExactReadOnlyStore>, Arc<GeneratedStageStore>)> {
+        self.manifest_object.verify().await?;
+        let mut inputs = self.objects.receipts.values()
+            .map(|object| (object.location().clone(), object.clone())).collect::<HashMap<_, _>>();
+        inputs.insert(self.manifest_object.location().clone(), self.manifest_object.clone());
+        let selected = inputs.keys().cloned().collect();
+        let source = Arc::new(ExactReadOnlyStore::with_inventory(inputs, self.metadata_budget)?);
+        let base = self.objects.root(None)?.clone();
+        let output = GeneratedStageStore::new_sdk_scalar_segment(spill, output_bytes, output_objects)
+            .map_err(invalid)?;
+        let overlay = Arc::new(IndexBuildStore {
+            source: source.clone(), selected, base: base.clone(), output: output.clone(),
+            scope: IndexOutputScope::SdkSegment { table_root: base.clone(), namespace: output.sdk_scalar_namespace() },
+        });
+        let resolver = Arc::new(CatalogReadResolver::new(base.clone(), ManifestLocation {
+            version: self.manifest.version, path: self.manifest_object.location().clone(),
+            size: Some(self.manifest_object.size()), naming_scheme: ManifestNamingScheme::V1,
+            e_tag: None, identity: Some(self.membership.id().to_owned()), last_modified: None,
+        }));
+        let dataset = DatasetBuilder::load_by_uri(
+            Arc::new(Session::new(0, self.metadata_budget as usize, Default::default())),
+            Some(self.manifest.clone()), Some(FileReaderOptions::default()),
+            "pangrova-exact://selected/".to_owned(), Some(self.manifest.version),
+            Arc::new(crate::storage_sdk::scoped_lance_store(overlay)), base, resolver, None, None,
+        ).await?;
+        if dataset.version_id() != self.manifest.version || dataset.manifest().tag != self.manifest.tag {
+            return Err(invalid("SDK BTree stage differs from its original accepted snapshot"));
+        }
+        source.allow_data_reads();
+        Ok((dataset, source, output))
     }
 
     /// Prepare one atomic candidate from the complete generated BTree roster.
@@ -538,7 +557,7 @@ impl SnapshotReadSession {
     }
 }
 
-async fn closed_index_output(owner: &Arc<GeneratedStageStore>, path: &Path, size: u64)
+pub(super) async fn closed_index_output(owner: &Arc<GeneratedStageStore>, path: &Path, size: u64)
     -> Result<OfficialIndexOutput> {
     let metadata = crate::control_metadata::observe(owner.as_ref(), path, None).await?;
     if metadata.size != size {
@@ -691,7 +710,7 @@ async fn freeze_index_candidate(original: &Manifest, original_sha256: [u8; 32], 
         .uuid(transaction_uuid.clone()).tag(Some(grant.intent.clone())).build();
     let config = ManifestBuildConfig::new().with_timestamp_nanos(grant.timestamp_nanos)
         .with_use_stable_row_ids(true).with_disable_transaction_file(false);
-    let (mut candidate, indices) = transaction.build_manifest(Some(original), vec![], &transaction_file, &config)?;
+    let (candidate, indices) = transaction.build_manifest(Some(original), vec![], &transaction_file, &config)?;
     if indices.as_slice() != segments || candidate.version != next_version
         || candidate.schema.fields != original.schema.fields || candidate.schema.metadata != original.schema.metadata
         || candidate.fragments != original.fragments || candidate.next_row_id != original.next_row_id
@@ -710,12 +729,33 @@ async fn freeze_index_candidate(original: &Manifest, original_sha256: [u8; 32], 
         return Err(invalid("Official scalar index transaction changed original snapshot data or identity"));
     }
     let transaction_bytes = pb::Transaction::try_from(&transaction)?.encode_to_vec();
-    let remaining = grant.metadata_bytes.checked_sub(transaction_bytes.len() as u64)
-        .filter(|bytes| *bytes > 0).ok_or_else(|| invalid("Scalar candidate metadata exceeds its grant"))?;
-    let path = Path::from("scalar-candidate.manifest");
+    freeze_prepared_indexed_snapshot(crate::modern_snapshot_change::PreparedSnapshotChange {
+        source_manifest_sha256: original_sha256, transaction, transaction_bytes, manifest: candidate,
+        #[cfg(feature = "qualification")]
+        files: Vec::new(),
+    }, indices, grant.metadata_bytes).await
+}
+
+pub(super) async fn freeze_prepared_indexed_snapshot(
+    prepared: crate::modern_snapshot_change::PreparedSnapshotChange, indices: Vec<IndexMetadata>, metadata_budget: u64,
+) -> Result<FrozenSnapshotCandidate> {
+    let crate::modern_snapshot_change::PreparedSnapshotChange {
+        source_manifest_sha256: original_sha256, transaction, transaction_bytes, manifest: mut candidate, ..
+    } = prepared;
+    let next_version = candidate.version;
+    let transaction_uuid = transaction.uuid.clone();
+    let intent = candidate.tag.clone().ok_or_else(|| invalid("Indexed candidate lacks its immutable intent"))?;
+    let transaction_file = candidate.transaction_file.clone()
+        .ok_or_else(|| invalid("Indexed candidate lacks its original transaction file"))?;
+    if indices.is_empty() || transaction_bytes.is_empty() {
+        return Err(invalid("Indexed candidate lacks sealed transaction or index metadata"));
+    }
+    let remaining = metadata_budget.checked_sub(transaction_bytes.len() as u64)
+        .filter(|bytes| *bytes > 0).ok_or_else(|| invalid("Indexed candidate metadata exceeds its original grant"))?;
+    let path = Path::from("indexed-candidate.manifest");
     let store = Arc::new(crate::physical_stage::BoundedStore::private_metadata(path.clone(), remaining));
     let sdk = crate::storage_sdk::scoped_lance_store(store.clone());
-    let written = write_manifest_file_to_path(&sdk, &mut candidate, Some(indices), &path,
+    let written = write_manifest_file_to_path(&sdk, &mut candidate, Some(indices.clone()), &path,
         Some(lance_table::format::Transaction::try_from(&transaction)?)).await?;
     let size = store.head(&path).await?.size;
     if size == 0 || size > remaining || size != written.size as u64 {
@@ -724,15 +764,16 @@ async fn freeze_index_candidate(original: &Manifest, original_sha256: [u8; 32], 
     let reopened = read_manifest(&sdk, &path, Some(size)).await?;
     let location = ManifestLocation {
         version: next_version, path: path.clone(), size: Some(size), naming_scheme: ManifestNamingScheme::V1,
-        e_tag: None, identity: Some(grant.intent.clone()), last_modified: None,
+        e_tag: None, identity: Some(intent.clone()), last_modified: None,
     };
     let reopened_indices = read_manifest_indexes(&sdk, &location, &reopened).await?;
     // Lance persists index creation time at millisecond resolution.
     // Compare all persisted fields using the SDK's protobuf representation.
-    let same_roster = reopened_indices.len() == segments.len() && reopened_indices.iter().zip(segments)
+    let same_roster = reopened_indices.len() == indices.len() && reopened_indices.iter().zip(&indices)
         .all(|(actual, expected)| pb::IndexMetadata::from(actual) == pb::IndexMetadata::from(expected));
     if !same_roster || reopened.version != candidate.version
         || reopened.tag != candidate.tag || reopened.transaction_file != candidate.transaction_file
+        || reopened.index_section != candidate.index_section
         || reopened.schema.fields != candidate.schema.fields || reopened.schema.metadata != candidate.schema.metadata
         || reopened.fragments != candidate.fragments || reopened.next_row_id != candidate.next_row_id
         || reopened.timestamp_nanos != candidate.timestamp_nanos
@@ -753,7 +794,7 @@ async fn freeze_index_candidate(original: &Manifest, original_sha256: [u8; 32], 
         source_manifest_sha256: original_sha256,
         candidate_manifest_sha256: Sha256::digest(&bytes).into(),
         transaction_sha256: Sha256::digest(&transaction_bytes).into(),
-        version: next_version, publication_intent_id: grant.intent.clone(),
+        version: next_version, publication_intent_id: intent,
         transaction_uuid, transaction_file, transaction_bytes, manifest_bytes: bytes.to_vec(),
     })
 }
