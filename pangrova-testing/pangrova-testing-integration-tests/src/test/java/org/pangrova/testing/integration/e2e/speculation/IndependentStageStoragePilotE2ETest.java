@@ -6,6 +6,7 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.security.MessageDigest;
 import software.amazon.awssdk.services.s3.model.ObjectVersion;
+import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.json.JsonMapperFactory;
 
 import org.junit.jupiter.api.Tag;
@@ -29,6 +30,7 @@ import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Public Stage/import/SQL/Flight through independent production services and real versioned MinIO. */
 @E2ETest
@@ -136,13 +138,33 @@ class IndependentStageStoragePilotE2ETest extends ContainerTestBase {
                         assertThat(imports.submitImport(request).importId()).isEqualTo(id);
                         var terminal = imports.await(id, java.time.Duration.ofSeconds(90));
                         assertThat(terminal.state()).as("Stage receipt %s", terminal).isEqualTo(StageImportState.PUBLISHED);
+                        // A newer object must not turn a previously issued current-object condition into a historical grant.
+                        var replacement = new byte[payload.length];
+                        var replaced = storage.objects().putObject(builder -> builder.bucket(storage.sourceBucket())
+                                .key(stored.get(0).key()), software.amazon.awssdk.core.sync.RequestBody.fromBytes(
+                                        replacement));
+                        assertThat(replaced.versionId()).isNotBlank().isNotEqualTo(version.version());
+                        assertThat(files.stat(location).version()).isEqualTo(replaced.versionId());
                         // Governed-path baseline for the process harness; this is not private Native qualification.
                         long originalCoordinator = processes.coordinatorPid();
                         processes.restartStageCoordinatorKeepingWorkers(() -> {});
                         assertThat(processes.coordinatorPid()).isNotEqualTo(originalCoordinator);
                         try (var replayConnection = processes.openJdbc()) {
-                            var replay = replayConnection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class)
-                                    .stageImports();
+                            var restarted = replayConnection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
+                            try (var reopenedFiles = restarted.files(processes.fileTransportConfig())) {
+                                assertThatThrownBy(() -> reopenedFiles.openRange(version, 65530, 65558))
+                                        .isInstanceOfSatisfying(PangrovaProtocolException.class,
+                                                failure -> assertThat(failure.httpStatusCode()).isEqualTo(412));
+                                var latest = reopenedFiles.stat(location);
+                                assertThat(latest.version()).isEqualTo(replaced.versionId());
+                                try (var reader = reopenedFiles.openRange(latest, 65530, 65558)) {
+                                    var window = new java.io.ByteArrayOutputStream();
+                                    reader.transferTo(window);
+                                    assertThat(window.toByteArray()).isEqualTo(
+                                            java.util.Arrays.copyOfRange(replacement, 65530, 65558));
+                                }
+                            }
+                            var replay = restarted.stageImports();
                             assertThat(replay.submitImport(request).importId()).isEqualTo(id);
                             assertThat(replay.await(id, java.time.Duration.ofSeconds(90))).isEqualTo(terminal);
                         }
