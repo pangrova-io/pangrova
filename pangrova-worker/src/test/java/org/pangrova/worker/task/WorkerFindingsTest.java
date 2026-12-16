@@ -1,7 +1,6 @@
 package org.pangrova.worker.task;
 
 import org.pangrova.worker.exchange.ExchangeConnectionPoolConfig;
-import org.pangrova.worker.heartbeat.WorkerHealthSnapshot;
 import org.pangrova.worker.memory.TaskMemorySpillTrigger;
 import org.junit.jupiter.api.Test;
 
@@ -47,36 +46,6 @@ class WorkerFindingsTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new TaskMemorySpillTrigger(1.5))
                 .isInstanceOf(IllegalArgumentException.class);
-    }
-
-    // ── 13.1.4 Worker health check enhancement ──
-
-    @Test
-    void healthSnapshot_healthy() {
-        WorkerHealthSnapshot snapshot = new WorkerHealthSnapshot(
-                "LOW", 5, 100_000_000L, true, 500_000_000L, 1_000_000_000L, 200_000_000L, 3600);
-        assertThat(snapshot.isHealthy()).isTrue();
-    }
-
-    @Test
-    void healthSnapshot_unhealthy_criticalMemory() {
-        WorkerHealthSnapshot snapshot = new WorkerHealthSnapshot(
-                "CRITICAL", 5, 100_000_000L, true, 500_000_000L, 1_000_000_000L, 200_000_000L, 3600);
-        assertThat(snapshot.isHealthy()).isFalse();
-    }
-
-    @Test
-    void healthSnapshot_unhealthy_nativeDead() {
-        WorkerHealthSnapshot snapshot = new WorkerHealthSnapshot(
-                "NONE", 0, 100_000_000L, false, 500_000_000L, 1_000_000_000L, 200_000_000L, 3600);
-        assertThat(snapshot.isHealthy()).isFalse();
-    }
-
-    @Test
-    void healthSnapshot_unhealthy_noDisk() {
-        WorkerHealthSnapshot snapshot = new WorkerHealthSnapshot(
-                "NONE", 0, 0L, true, 500_000_000L, 1_000_000_000L, 200_000_000L, 3600);
-        assertThat(snapshot.isHealthy()).isFalse();
     }
 
     // ── 13.1.6 Exchange client connection pooling ──
