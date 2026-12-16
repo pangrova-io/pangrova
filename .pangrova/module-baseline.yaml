@@ -884,8 +884,10 @@ artifacts:
       - org.pangrova.coordinator.file.importing
       - org.pangrova.coordinator.file.importing.enums
       - org.pangrova.coordinator.generation
+      - org.pangrova.coordinator.generation.port
       - org.pangrova.coordinator.generation.read
       - org.pangrova.coordinator.generation.runtime
+      - org.pangrova.coordinator.generation.source
       - org.pangrova.coordinator.generation.template
       - org.pangrova.coordinator.indexing
       - org.pangrova.coordinator.indexing.connector
@@ -893,9 +895,12 @@ artifacts:
       - org.pangrova.coordinator.indexing.lifecycle
       - org.pangrova.coordinator.indexing.lifecycle.gc
       - org.pangrova.coordinator.indexing.lifecycle.gc.enums
+      - org.pangrova.coordinator.indexing.read
       - org.pangrova.coordinator.maintenance
+      - org.pangrova.coordinator.maintenance.contract
       - org.pangrova.coordinator.maintenance.enums
       - org.pangrova.coordinator.materialization
+      - org.pangrova.coordinator.materialization.contract
       - org.pangrova.coordinator.metadata
       - org.pangrova.coordinator.query
       - org.pangrova.coordinator.query.audit
@@ -930,6 +935,7 @@ artifacts:
       - org.pangrova.coordinator.query.statement.dml
       - org.pangrova.coordinator.query.statement.enums
       - org.pangrova.coordinator.query.task
+      - org.pangrova.coordinator.query.task.observation
       - org.pangrova.coordinator.query.task.report
       - org.pangrova.coordinator.query.task.write
       - org.pangrova.coordinator.resilience.breaker
