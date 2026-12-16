@@ -343,7 +343,7 @@ impl SnapshotReadSession {
         {
             return Err(invalid("SDK BTree contributor differs from the exact admitted fragment"));
         }
-        let original = self.manifest.fragments.iter().find(|item| item.id == u64::from(fragment))
+        let original = self.manifest.fragments.iter().find(|item| u32::try_from(item.id).ok() == Some(fragment))
             .ok_or_else(|| invalid("BTree fragment is not in the original manifest"))?;
         let mut consumed = false;
         for file in original.files.iter().filter(|file| file.fields.contains(&grant.field)) {
@@ -378,12 +378,52 @@ impl SnapshotReadSession {
         require_sdk_fragment_scope(&self.manifest, admitted, grant)?;
         let mut remaining = grant.clone();
         let mut sdk_segments = Vec::with_capacity(admitted.len());
-        let index = match kind {
-            IndexBuildKind::ScalarI64 => {
-                let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
-                dataset.create_index_builder(&[grant.field_name.as_str()], IndexType::BTree, &params)
-                    .name(grant.index_name.clone()).index_uuid(grant.index_uuid).execute_uncommitted().await?
+        let mut segments = Vec::with_capacity(admitted.len());
+        let mut owners = Vec::with_capacity(admitted.len());
+        let mut outputs = Vec::new();
+        for &(fragment, _) in admitted {
+            let (actual, output) = self.prepare_sdk_btree_fragment(&remaining, spill, fragment).await?;
+            let inventory = output.seal_sdk_scalar_segment(actual.uuid)?;
+            let count = inventory.len();
+            if outputs.len().checked_add(count).and_then(|total| total.checked_add(self.objects.receipts.len()))
+                .is_none_or(|total| total >= MAX_PARTITION_REQUIREMENTS)
+            {
+                return Err(invalid("SDK BTree roster exceeds its original joined object limit"));
             }
+            remaining.output_objects = remaining.output_objects.checked_sub(count)
+                .ok_or_else(|| invalid("SDK BTree roster exceeds its admitted output count"))?;
+            for (path, size) in inventory {
+                remaining.output_bytes = remaining.output_bytes.checked_sub(size)
+                    .ok_or_else(|| invalid("SDK BTree roster exceeds its admitted output bytes"))?;
+                outputs.push(closed_index_output(&output, &path, size).await?);
+            }
+            sdk_segments.push((fragment, actual.uuid));
+            segments.push(actual);
+            owners.push((output, count));
+        }
+        segments.sort_unstable_by_key(|segment| segment.uuid);
+        outputs.sort_unstable_by(|left, right| left.relative.cmp(&right.relative));
+        let index = segments.first().cloned()
+            .ok_or_else(|| invalid("SDK BTree candidate lacks its original segment roster"))?;
+        let frozen = freeze_index_candidate(&self.manifest, self.manifest_sha256, &segments, grant,
+            IndexBuildKind::ScalarI64, Some(&sdk_segments)).await?;
+        Ok(OfficialIndexStage { frozen, index, rows: grant.rows, outputs, sdk_segments, owners })
+    }
+
+    async fn prepare_index(&self, grant: &IndexBuildGrant, kind: IndexBuildKind, spill: &FsPath)
+        -> Result<OfficialIndexStage> {
+        let fragments = self.require_index_build(grant, kind).await?;
+        self.manifest_object.verify().await?;
+        let mut sources = self.objects.receipts.values()
+            .map(|object| (object.location().clone(), object.clone())).collect::<HashMap<_, _>>();
+        sources.insert(self.manifest_object.location().clone(), self.manifest_object.clone());
+        let selected = sources.keys().cloned().collect();
+        let source = Arc::new(ExactReadOnlyStore::with_inventory(sources, self.metadata_budget)?);
+        let base = self.objects.root(None)?.clone();
+        let roster = [grant.index_uuid];
+        let output = match kind {
+            IndexBuildKind::ScalarI64 => GeneratedStageStore::new_scalar_index(
+                spill, grant.output_bytes, grant.output_objects, grant.index_uuid, None),
             IndexBuildKind::Search(OfficialSearchKind::IvfFlatL2 { .. }) =>
                 GeneratedStageStore::new_ivf_flat_index(spill, grant.output_bytes, grant.output_objects,
                     grant.index_uuid),
@@ -418,19 +458,11 @@ impl SnapshotReadSession {
             // neither an index declaration nor a generic Artifact is a source.
             self.read_official_search_source(&dataset, &grant.field_name, search, grant.rows).await?;
         }
-        let mut segments = Vec::with_capacity(if second.is_some() { 2 } else { 1 });
-        // The previously allocated primary ID remains the request and stage ID.
-        // Its ordering relative to a second UUID only determines which original
-        // fragment it owns, not whether the invocation is admitted.
-        let primary_position = usize::from(second.is_some_and(|id| id < grant.index_uuid));
         let index = match kind {
             IndexBuildKind::ScalarI64 => {
                 let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
-                let columns = [grant.field_name.as_str()];
-                let mut first = dataset.create_index_builder(&columns, IndexType::BTree, &params)
-                    .name(grant.index_name.clone()).index_uuid(grant.index_uuid);
-                if second.is_some() { first = first.fragments(vec![fragments[primary_position]]); }
-                first.execute_uncommitted().await?
+                dataset.create_index_builder(&[grant.field_name.as_str()], IndexType::BTree, &params)
+                    .name(grant.index_name.clone()).index_uuid(grant.index_uuid).execute_uncommitted().await?
             }
             IndexBuildKind::Search(OfficialSearchKind::IvfFlatL2 { .. }) => {
                 let metric = "l2".try_into()
