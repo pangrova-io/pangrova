@@ -2085,7 +2085,6 @@ artifacts:
       - org.pangrova.metadata.api.exception
       - org.pangrova.metadata.api.object
       - org.pangrova.metadata.api.object.enums
-      - org.pangrova.metadata.api.relation
       - org.pangrova.metadata.api.resolution
       - org.pangrova.metadata.api.schema
       - org.pangrova.metadata.api.schema.enums
@@ -2393,14 +2392,12 @@ artifacts:
     path: pangrova-operations
     mainPackages:
       - org.pangrova.operations.recovery
-      - org.pangrova.operations.upgrade.enums
     pomDependencies:
       pangrova-common: compile
       pangrova-observability-api: compile
       pangrova-shuffle-api: compile
     imports:
-      main:
-        - pangrova-common
+      main: []
       test: []
     exportedPackages:
       - org.pangrova.operations.recovery
@@ -4075,7 +4072,6 @@ artifacts:
       - org.pangrova.security.exception
       - org.pangrova.security.mask
       - org.pangrova.security.rowfilter
-      - org.pangrova.security.session
       - org.pangrova.security.tenant
     pomDependencies:
       pangrova-common: compile
@@ -4165,7 +4161,6 @@ artifacts:
       - org.pangrova.security.api.policy
       - org.pangrova.security.api.rowfilter
       - org.pangrova.security.api.secret
-      - org.pangrova.security.api.session
       - org.pangrova.security.api.tenant
     providers:
       {}
