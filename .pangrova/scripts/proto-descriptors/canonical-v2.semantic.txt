@@ -2280,6 +2280,14 @@ file {
     field { name: "deletion_vector_location" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "deletionVectorLocation" }
     field { name: "equality_field_ids" number: 8 label: LABEL_REPEATED type: TYPE_INT32 json_name: "equalityFieldIds" }
     field { name: "equality_dependency" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.IcebergEqualityDependency" json_name: "equalityDependency" }
+    field { name: "position_dependency" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.IcebergPositionDependency" json_name: "positionDependency" }
+  }
+  message_type {
+    name: "IcebergPositionDependency"
+    field { name: "original_revision" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "originalRevision" }
+    field { name: "content_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "contentSha256" }
+    field { name: "data_record_count" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "dataRecordCount" proto3_optional: true }
+    oneof_decl { name: "_data_record_count" }
   }
   message_type {
     name: "IcebergEqualityDependency"
@@ -3380,6 +3388,8 @@ file {
     field { name: "scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
     field { name: "maximum_decoded_keys" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maximumDecodedKeys" }
     field { name: "maximum_encoded_key_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maximumEncodedKeyBytes" }
+    field { name: "maximum_decoded_position_rows" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "maximumDecodedPositionRows" proto3_optional: true }
+    oneof_decl { name: "_maximum_decoded_position_rows" }
   }
   message_type {
     name: "QualifiedLanceOssSelectedRead"
