@@ -423,7 +423,7 @@ impl SnapshotReadSession {
         let roster = [grant.index_uuid];
         let output = match kind {
             IndexBuildKind::ScalarI64 => GeneratedStageStore::new_scalar_index(
-                spill, grant.output_bytes, grant.output_objects, grant.index_uuid, None),
+                spill, grant.output_bytes, grant.output_objects, &roster),
             IndexBuildKind::Search(OfficialSearchKind::IvfFlatL2 { .. }) =>
                 GeneratedStageStore::new_ivf_flat_index(spill, grant.output_bytes, grant.output_objects,
                     grant.index_uuid),
