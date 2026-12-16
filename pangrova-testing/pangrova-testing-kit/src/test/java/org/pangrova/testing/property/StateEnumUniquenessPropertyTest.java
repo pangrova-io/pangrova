@@ -55,7 +55,6 @@ class StateEnumUniquenessPropertyTest {
             "pangrova-operations:DdlJobState",
             "pangrova-metadata-api:CatalogState",
             "pangrova-security-api:TenantStatus",
-            "pangrova-coordination-control:SplitRetryState",
             "pangrova-connector-api:ConnectorHealthStatus",
             "pangrova-observability-api:StatusCode",  // trace outcome, not query/task lifecycle
             "pangrova-planner:ValidationStatus",

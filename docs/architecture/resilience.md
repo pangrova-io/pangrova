@@ -262,73 +262,14 @@ records an RPC timeout.
 
 ![Degradation Strategy](../../website/static/img/diagrams/generated/resilience-08-75fec7bb63.svg)
 
-### 5.2 Degradation Manager
+### 5.2 Degradation Behavior
 
-```java
-/**
- * Degradation manager
- */
-public class DegradationManager {
-
-    private final AtomicReference<DegradationLevel> currentLevel =
-        new AtomicReference<>(DegradationLevel.NONE);
-
-    public enum DegradationLevel {
-        NONE,           // normal
-        LIGHT,          // light degradation: limit large queries
-        MODERATE,       // moderate degradation: limit concurrency, queue
-        SEVERE,         // severe degradation: read-only, reject writes
-        CRITICAL        // critical degradation: allow system queries only
-    }
-
-    @Scheduled(fixedRate = 5000)
-    public void evaluateDegradation() {
-        SystemHealth health = healthChecker.check();
-
-        //
-        DegradationLevel newLevel;
-        if (health.getAvailableWorkerRatio() < 0.1 || health.getMemoryPressure() > 0.95) {
-            newLevel = DegradationLevel.CRITICAL;
-        } else if (health.getAvailableWorkerRatio() < 0.3) {
-            newLevel = DegradationLevel.SEVERE;
-        } else if (health.getMemoryPressure() > 0.9) {
-            newLevel = DegradationLevel.MODERATE;
-        } else if (health.getAvailableWorkerRatio() < 0.7 ||
-                   health.getMemoryPressure() > 0.7) {
-            newLevel = DegradationLevel.LIGHT;
-        } else {
-            newLevel = DegradationLevel.NONE;
-        }
-
-        DegradationLevel oldLevel = currentLevel.getAndSet(newLevel);
-        if (oldLevel != newLevel) {
-            notifyDegradationChange(oldLevel, newLevel);
-        }
-    }
-
-    public void checkQueryAllowed(QueryRequest request) {
-        DegradationLevel level = currentLevel.get();
-
-        switch (level) {
-            case CRITICAL:
-                if (!request.isSystemQuery()) {
-                    throw new DegradationException("Only system queries allowed");
-                }
-                break;
-            case SEVERE:
-                if (request.isWriteQuery()) {
-                    throw new DegradationException("Write queries not allowed");
-                }
-                break;
-            case MODERATE:
-                if (isLargeQuery(request)) {
-                    throw new DegradationException("Large queries not allowed");
-                }
-                break;
-        }
-    }
-}
-```
+Query admission applies live tenant concurrency and memory limits, shared slot reservation,
+and Worker health eligibility. Saturation in the slot store returns HTTP 429 with
+`TENANT-0001`; a draining Coordinator or an open admission breaker returns HTTP 503 with
+`COORDINATOR-0002`. The process-local degradation-manager prototype was retired because it
+had no production caller; degradation is expressed through those admission and placement
+outcomes.
 
 ---
 
@@ -392,38 +333,10 @@ for non-idempotent operations. Max retries by category are defined in
 
 ### 7.2 Idempotency Design
 
-```java
-/**
- * Idempotency manager
- */
-public class IdempotencyManager {
-
-    private final IdempotencyStore store;
-    private final Duration keyTtl = Duration.ofHours(24);
-
-    public <T> T executeIdempotent(String idempotencyKey, Supplier<T> operation) {
-        Optional<CachedResult<T>> cached = store.get(idempotencyKey);
-        if (cached.isPresent()) {
-            if (cached.get().isSuccess()) {
-                return cached.get().getResult();
-            } else {
-                throw cached.get().getException();
-            }
-        }
-
-        try {
-            T result = operation.get();
-            store.put(idempotencyKey, CachedResult.success(result), keyTtl);
-            return result;
-        } catch (Exception e) {
-            store.put(idempotencyKey, CachedResult.failure(e), keyTtl);
-            throw e;
-        }
-    }
-}
-```
-
-
+Idempotency is owned by the durable authority for each side effect: query admission and
+slots share an execution anchor, writes use their commit journal and receipts, and CDC uses
+its stream journal and watermark store. A process-local key/TTL cache is not a durability
+mechanism, and the former in-memory idempotency-manager prototype was retired.
 
 ### 7.3 Target Shuffle S3 Recovery Path
 
@@ -563,7 +476,6 @@ This section defines the metrics and tracing integration points for the resilien
 | `pangrova.resilience.retries.exhausted` | RetryPolicy | Retries exhausted (final failure) |
 | `pangrova.resilience.circuit_breaker.state` | CircuitBreaker | Current state (CLOSED/OPEN/HALF_OPEN) |
 | `pangrova.resilience.circuit_breaker.trips` | CircuitBreaker | Circuit breaker trip count |
-| `pangrova.resilience.degradation.active` | DegradationManager | Active degradation count |
 
 ### 11.2 Tracing Spans
 
@@ -577,7 +489,6 @@ Resilience operations annotate existing spans with error and retry attributes:
 - Error classification events with ErrorCategory and error code (INFO)
 - Retry attempt events with attempt number and backoff delay (INFO)
 - Circuit breaker state transitions (WARN)
-- Degradation activation/deactivation events (WARN)
 
 See [14 §7](./observability.md) for structured logging format.
 

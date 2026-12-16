@@ -14,9 +14,6 @@ import net.jqwik.api.lifecycle.AfterProperty;
 import org.pangrova.coordinator.resilience.breaker.CircuitBreaker;
 import org.pangrova.coordinator.resilience.checkpoint.CheckpointManager;
 import org.pangrova.coordinator.resilience.checkpoint.CheckpointManager.CheckpointEntry;
-import org.pangrova.coordinator.resilience.degradation.DegradationManager;
-import org.pangrova.coordinator.enums.DegradationLevel;
-import org.pangrova.coordinator.resilience.idempotency.IdempotencyManager;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -26,10 +23,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
-import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.pangrova.server.coordinator.testinfra.QuerySubmissionTestSupport.assertAdmissionThenWorkerFailure;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -65,16 +60,6 @@ class ResilienceChainTest extends org.pangrova.server.coordinator.testinfra.Sign
         return Arbitraries.integers().between(5, 20);
     }
 
-    @Provide
-    Arbitrary<Double> workerRatios() {
-        return Arbitraries.doubles().between(0.0, 1.0);
-    }
-
-    @Provide
-    Arbitrary<Double> memoryPressures() {
-        return Arbitraries.doubles().between(0.0, 1.0);
-    }
-
     // -- Property tests --
 
     /**
@@ -97,53 +82,7 @@ class ResilienceChainTest extends org.pangrova.server.coordinator.testinfra.Sign
         assertThat(breaker.allowRequest()).isFalse();
     }
 
-    /**
-     * P30b: For any workerRatio and memoryPressure, degradation level is
-     * monotonically worse as health degrades (lower ratio or higher pressure).
-     */
-    @Property(tries = 5)
-    @Label("Degradation level correlates monotonically with health metrics")
-    void degradationLevelCorrelatesWithHealth(
-            @ForAll("workerRatios") double workerRatio,
-            @ForAll("memoryPressures") double memoryPressure) {
-
-        DegradationManager manager = new DegradationManager();
-        DegradationLevel level = manager.evaluateDegradation(workerRatio, memoryPressure);
-
-        DegradationLevel worseLevel = manager.evaluateDegradation(
-                Math.max(0.0, workerRatio - 0.3),
-                Math.min(1.0, memoryPressure + 0.1));
-
-        assertThat(worseLevel.ordinal()).isGreaterThanOrEqualTo(level.ordinal());
-
-        boolean criticalAllowed = manager.checkQueryAllowed(DegradationLevel.CRITICAL);
-        assertThat(criticalAllowed).isFalse();
-    }
-
     // -- Scenario tests --
-
-    /**
-     * IdempotencyManager executes supplier only once for the same key.
-     */
-    @Test
-    void idempotencyManagerPreventsDuplicateExecution() {
-        IdempotencyManager idempotency = new IdempotencyManager(
-                Duration.ofMinutes(5), Clock.systemUTC());
-        AtomicInteger callCount = new AtomicInteger(0);
-
-        String first = idempotency.executeIdempotent("key-1", () -> {
-            callCount.incrementAndGet();
-            return "result-1";
-        });
-        String second = idempotency.executeIdempotent("key-1", () -> {
-            callCount.incrementAndGet();
-            return "result-2";
-        });
-
-        assertThat(callCount.get()).isEqualTo(1);
-        assertThat(first).isEqualTo("result-1");
-        assertThat(second).isEqualTo("result-1");
-    }
 
     /**
      * CheckpointManager saves and recovers task state with byte[] fidelity.

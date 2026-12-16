@@ -481,46 +481,13 @@ Query owner loss requires reconciliation of the exact durable owner and result s
 
 ### 4.2 Split-Level Retry
 
-![Split-Level Retry Design](../../website/static/img/diagrams/generated/distributed-17-c0d42254ac.svg)
-
-```java
-/**
- * Split-level retry management
- */
-public class SplitRetryManager {
-
-    private final Map<SplitId, SplitState> splitStates = new ConcurrentHashMap<>();
-    private final int maxSplitRetries = 3;
-
-    public void handleSplitFailure(TaskId taskId, SplitId splitId, Throwable error) {
-        SplitState state = splitStates.get(splitId);
-
-        if (!isRetryable(error) || state.getRetryCount() >= maxSplitRetries) {
-            state.setState(SplitStatus.ABANDONED);
-            // Fail entire task only if split is abandoned
-            failTask(taskId, splitId, error);
-            return;
-        }
-
-        // Retry only this split
-        state.incrementRetryCount();
-        state.setState(SplitStatus.RETRY);
-
-        // Schedule to different worker (avoid same failure)
-        WorkerId failedWorker = state.getLastWorker();
-        WorkerId newWorker = selectWorkerExcluding(failedWorker);
-
-        scheduleSplit(taskId, splitId, newWorker);
-    }
-
-    /** Check if all splits are done */
-    public boolean isTaskComplete(TaskId taskId) {
-        return splitStates.values().stream()
-            .filter(s -> s.getTaskId().equals(taskId))
-            .allMatch(s -> s.getStatus() == SplitStatus.DONE);
-    }
-}
-```
+Failed-task retries use `coordinator.worker.max-retry`. The query stage owns the retry
+budget for each original task and its replacements. The launcher looks up the original
+query and an alternative worker before requesting a slot through `TaskRetryAdmission`;
+the DAG records the replacement route before submission and refunds the reservation if
+dispatch fails. A speculative duplicate follows a separate path controlled by
+`coordinator.speculation.enabled`. The former process-local split-retry-manager prototype
+was retired because it had no production caller.
 
 ### 4.3 Shuffle Buffering and Recovery Boundary
 
