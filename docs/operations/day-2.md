@@ -14,8 +14,8 @@ sidebar_label: "Day-2 Operations"
 | Capability | Entry and authority in this distribution |
 | --- | --- |
 | Recovery | The Coordinator constructs `RecoveryPlaybook` when `operations.enabled` is true. Explicit incidents with no installed handler are counted as escalations. Worker loss, timeout and OOM have no installed automatic remediation. |
-| Scaling | `AutoScalingController` implements scaling decisions for an injected worker-count source, executor and shuffle residency policy. Unknown residency keeps the current worker pool on scale-in. `KubernetesScalingExecutor` requires a host-supplied deployment client. The server has no Kubernetes client, autoscaling loop or predictive model wired. |
-| Upgrade | The distribution ships `bin/pangrova-rolling-upgrade.sh`. The experimental Java controller requires a caller-supplied `NodeOperations` implementation. Verification must succeed before a node is reported upgraded. |
+| Scaling | No in-process autoscaler is shipped. Experimental scaling and suspend controller prototypes were retired because no server loop or Kubernetes client was wired. Use the deployment platform Worker controls and verify endpoint, resource and registry evidence before scaling in. |
+| Upgrade | The distribution ships `bin/pangrova-rolling-upgrade.sh` for process lifecycle, library backup and readiness checks. The experimental Java controller prototype was retired because it required a host-supplied node operations implementation. |
 | Asynchronous DDL | Not shipped. The experimental asynchronous DDL executor prototype was retired because there was no production job store or SQL dispatcher. Use synchronous DDL and reconcile the committed outcome. |
 | JVM diagnostics | `JvmDiagnostics` uses the JDK for thread dumps, heap dumps and Flight Recorder. Trusted hosts supply caller identity for heap dumps and close the diagnostic service to release active recordings and the scavenger. The distribution does not register a diagnostics HTTP endpoint. |
 | DR and config | Host integration is required for the remaining operations extension points; the running Coordinator does not wire them from the examples below. |
@@ -38,17 +38,9 @@ Record those engine receipts alongside the rollout revision and an
 authenticated query result. A Pod readiness response alone covers process
 readiness.
 
-A host embedding the experimental Java controller supplies `NodeOperations`.
-Its `verify` method reads the healthy runtime's actual version. The controller
-checks the starting version before drain and the deployed version before
-restoring traffic. On failure it stops before the next node. A rollback
-restores the prior runtime in the drained state, then verifies its version
-before allowing traffic. Each node result records the forward failure phase,
-observed version when available, and one of `UPGRADED`,
-`FAILED_WITHOUT_ROLLBACK`, `ROLLED_BACK`, or `ROLLBACK_FAILED`. Recovery
-failures carry their own reason alongside the forward failure. Results belong
-to that Java invocation. The deployment owner maintains its durable rollout
-record.
+Upgrade safety remains the deployment owner's responsibility. The deployment
+owner verifies the actual healthy runtime version before traffic restoration,
+stops the rollout on failure, and records the durable rollout outcome.
 
 Before upgrading a role:
 
@@ -74,7 +66,7 @@ Plan database backup/restore, failover, object retention and persistent role ide
 
 Adjust the deployed Worker count using the deployment's supported controls. Verify advertised endpoints, resource budgets and the authenticated Worker registry. Drain affected executions and confirm exact shuffle ownership and cleanup before removing a Worker. Unknown residency is not an authorization to remove artifacts or scale in.
 
-The experimental scaling module is an extension point, not a running Kubernetes autoscaler. Configure and qualify any external scaling integration separately. See the [Helm guide](../deployment/helm-kubernetes.md) and [resource configuration](../configuration/resources.md).
+No in-process autoscaler is shipped. Configure and qualify any external scaling integration separately. See the [Helm guide](../deployment/helm-kubernetes.md) and [resource configuration](../configuration/resources.md).
 
 ## Configuration changes
 

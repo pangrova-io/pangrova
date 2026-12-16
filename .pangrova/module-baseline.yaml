@@ -2402,8 +2402,6 @@ artifacts:
       - org.pangrova.operations.enums
       - org.pangrova.operations.exception
       - org.pangrova.operations.recovery
-      - org.pangrova.operations.scaling
-      - org.pangrova.operations.upgrade
       - org.pangrova.operations.upgrade.enums
     pomDependencies:
       pangrova-common: compile
@@ -2412,12 +2410,9 @@ artifacts:
     imports:
       main:
         - pangrova-common
-      test:
-        - pangrova-common
+      test: []
     exportedPackages:
       - org.pangrova.operations.recovery
-      - org.pangrova.operations.scaling
-      - org.pangrova.operations.upgrade
     providers:
       {}
   pangrova-parser:
