@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.file.importing.RetainedStageFileIssuer;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.stage.RetainedStageFileQualification;
 import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
 
 import java.io.IOException;
@@ -38,7 +39,10 @@ record CoordinatorRetainedStageFileDeployment(RetainedStageFileIssuer.Installed 
             throw new IllegalArgumentException("Retained FILE Coordinator requires three explicit deployment paths");
         }
         var verified = VerifiedRoleDeployment.verifiedRetainedStageFile(key.orElseThrow(), manifest.orElseThrow(),
-                coordinator, Optional.empty()).retainedStageFileQualification();
+                coordinator, Optional.empty());
+        var qualification = new RetainedStageFileQualification(
+                verified.retainedStageFileBackendSha256(), verified.acceptance().acceptanceSha256(),
+                verified.observedArtifacts().inventorySha256());
         try (var input = Files.newInputStream(settings.orElseThrow())) {
             var bytes = input.readNBytes(MAX_SETTINGS_BYTES + 1);
             if (bytes.length == 0 || bytes.length > MAX_SETTINGS_BYTES) {
@@ -47,7 +51,7 @@ record CoordinatorRetainedStageFileDeployment(RetainedStageFileIssuer.Installed 
             var loaded = JsonMapperFactory.create().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                     .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                     .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION).readValue(bytes, Settings.class);
-            var installed = new RetainedStageFileIssuer.Installed(loaded.workerId(), loaded.execution(), verified);
+            var installed = new RetainedStageFileIssuer.Installed(loaded.workerId(), loaded.execution(), qualification);
             return Optional.of(new CoordinatorRetainedStageFileDeployment(installed, loaded.maxConcurrent()));
         }
     }

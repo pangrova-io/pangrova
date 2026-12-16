@@ -235,14 +235,14 @@ public final class TrustedReleaseEvidence {
         }
 
         /** Returns only the separately signed retained FILE query role. */
-        public org.pangrova.protocol.stage.RetainedStageFileQualification retainedStageFileQualification() {
+        public String retainedStageFileBackendSha256() {
             if (acceptance.role() != TrustedReleaseRole.FILE_RETAINED_STAGE_QUERY_READ) {
                 throw new IllegalArgumentException("Expected independent retained FILE query acceptance");
             }
             String scope = acceptance.cohorts().iterator().next()
                     .substring("FILE:RETAINED_STAGE_QUERY_READ_V1:".length());
-            return new org.pangrova.protocol.stage.RetainedStageFileQualification(scope,
-                    acceptance.acceptanceSha256(), observed.inventorySha256());
+            requireDigest(scope);
+            return scope;
         }
 
         /** An independently witnessed Native target scope; ordinary FILE read evidence cannot supply it. */

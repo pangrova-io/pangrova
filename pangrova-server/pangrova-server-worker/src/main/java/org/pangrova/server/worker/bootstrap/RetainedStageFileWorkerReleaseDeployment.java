@@ -7,6 +7,7 @@ import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.file.api.FileCapabilityKeys;
 import org.pangrova.filesystem.api.blob.BlobStorageFactory;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
+import org.pangrova.protocol.stage.RetainedStageFileQualification;
 import org.pangrova.security.secret.resolution.SecretResolverRegistry;
 import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
 import org.pangrova.worker.bootstrap.ownership.WorkerRetainedStageFileDeployment;
@@ -35,10 +36,12 @@ final class RetainedStageFileWorkerReleaseDeployment {
         if (key.isEmpty() || manifest.isEmpty() || coordinator.isEmpty() || settings.isEmpty()) {
             throw new IllegalArgumentException("Retained FILE Worker requires its four explicit deployment paths");
         }
-        var proof = VerifiedRoleDeployment.verifiedRetainedStageFile(key.orElseThrow(), manifest.orElseThrow(),
+        var verified = VerifiedRoleDeployment.verifiedRetainedStageFile(key.orElseThrow(), manifest.orElseThrow(),
                 coordinator.orElseThrow(),
-                Optional.of(VerifiedRoleDeployment.runningArtifact(PangrovaWorkerMain.class)))
-                .retainedStageFileQualification();
+                Optional.of(VerifiedRoleDeployment.runningArtifact(PangrovaWorkerMain.class)));
+        var proof = new RetainedStageFileQualification(
+                verified.retainedStageFileBackendSha256(), verified.acceptance().acceptanceSha256(),
+                verified.observedArtifacts().inventorySha256());
         var deployment = FrozenStageWorkerReleaseDeployment.readSettings(settings.orElseThrow());
         var peer = FrozenStageWorkerReleaseDeployment.peerCredential(deployment.peerCredentialFile());
         if (peer.equals(config.getString(WorkerOptions.INTERNAL_AUTH_SECRET))) {
