@@ -2,6 +2,8 @@ package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
@@ -70,12 +72,30 @@ public final class LanceFinalizationPeerEnrollments {
         LanceFinalizationWorkers.requireCurrent(pair, registration.get(), this::qualifies);
     }
 
+    private boolean qualifies(WorkerInfo current, LanceFinalizationRole role, StorageType provider) {
+        var enrolled = accepted.get(new Key(current.workerId(), role));
+        return enrolled != null && enrolled.registered().matches(current)
+                && enrolled.qualification().provider() == provider;
+    }
+
+    Optional<LanceFinalizationWorkers.Pair> selectFor(String originalLocation) {
+        var provider = StorageObjectScope.requireRemoteProvider(originalLocation);
+        return LanceFinalizationWorkers.select(registration.get(), (worker, role) -> qualifies(worker, role, provider));
+    }
+
+    void requireCurrentFor(LanceFinalizationWorkers.Pair pair, String originalLocation) {
+        var provider = StorageObjectScope.requireRemoteProvider(originalLocation);
+        LanceFinalizationWorkers.requireCurrent(pair, registration.get(),
+                (worker, role) -> qualifies(worker, role, provider));
+    }
+
     WorkerInfo requireOriginalRegistration(FinalizationDispatch dispatch) throws IOException {
         var role = dispatch.lease().role();
         var expected = dispatch.lease().target();
         var candidate = registration.get().stream().filter(worker -> worker.workerId().equals(expected.workerId()))
                 .toList();
-        if (candidate.size() != 1 || !qualifies(candidate.get(0), role)) {
+        var provider = StorageObjectScope.requireRemoteProvider(dispatch.admission().source().reference().datasetUri());
+        if (candidate.size() != 1 || !qualifies(candidate.get(0), role, provider)) {
             throw new IOException("The original Lance Worker release registration is no longer current");
         }
         var worker = candidate.get(0);

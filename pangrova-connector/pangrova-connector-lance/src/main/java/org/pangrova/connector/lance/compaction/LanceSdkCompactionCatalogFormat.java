@@ -32,8 +32,7 @@ public final class LanceSdkCompactionCatalogFormat implements LanceCompactionCat
             CompactionPlanningRequest request, PlanningAccess original) {
         if (!"lance".equals(declaration.provider()) || !request.matchesDeployment(declaration)
                 || (!declaration.allowedTenants().isEmpty() && !declaration.allowedTenants().contains(request.tenant()))
-                || !request.table().location().startsWith("s3://")
-                || !declaration.properties().getOrDefault("warehouse", "").startsWith("s3://")) {
+                || !supportsOriginalStorage(declaration, request.table().location())) {
             throw new IllegalArgumentException("Original ordinary Lance metadata planning is unavailable");
         }
         return Objects.requireNonNull(original.open(request));
@@ -54,7 +53,8 @@ public final class LanceSdkCompactionCatalogFormat implements LanceCompactionCat
             var profile = LanceOrdinaryRewriteGroup.fromAttempt(attempt).profile();
             return CompactionStageCodec.decodeTask(request).equals(work)
                     && matchesDeployment(declaration, work, tenant)
-                    && "LANCE".equals(plan.table().format()) && plan.table().location().startsWith("s3://")
+                    && "LANCE".equals(plan.table().format())
+                    && supportsOriginalStorage(declaration, plan.table().location())
                     && !request.getSecurity().getPrincipal().isBlank()
                     && fitsGrant(request, attempt, profile, spoolLimit);
         } catch (IllegalArgumentException | IllegalStateException absent) {
@@ -71,8 +71,12 @@ public final class LanceSdkCompactionCatalogFormat implements LanceCompactionCat
                 && declaration.deployment().revision() == catalog.getCatalogRevision()
                 && CatalogDeploymentFingerprint.checksum(declaration).equals(catalog.getConfigurationFingerprint())
                 && !tenant.isBlank() && (declaration.allowedTenants().isEmpty()
-                        || declaration.allowedTenants().contains(tenant))
-                && declaration.properties().getOrDefault("warehouse", "").startsWith("s3://");
+                        || declaration.allowedTenants().contains(tenant));
+    }
+
+    private static boolean supportsOriginalStorage(SourceCatalogDeclaration declaration, String tableLocation) {
+        return LanceCompactionStorageRoute.originalVersionedRoute(declaration.properties().get("warehouse"),
+                tableLocation);
     }
 
     private static boolean fitsGrant(TaskRequest request, CompactionStage.Attempt attempt,

@@ -82,7 +82,10 @@ class OrdinaryFileAcceptedBaseTest {
                 .setBaseSnapshot(SourceSnapshotCodec.encode(accepted, catalog)).setOrdinaryFile(file).build();
         OrdinaryFileTaskLease.requireOrdinaryOperation(output);
         var replacement = output.toBuilder().setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_OVERWRITE);
-        assertThatThrownBy(() -> OrdinaryFileTaskLease.requireOrdinaryOperation(replacement.build()))
+        OrdinaryFileTaskLease.requireOrdinaryOperation(replacement.build());
+        OrdinaryFileTaskLease.requireBaseStorage(replacement.build(), storage);
+        assertThatThrownBy(() -> OrdinaryFileTaskLease.requireOrdinaryOperation(
+                replacement.clone().setSchemaProfileValue(1).build()))
                 .isInstanceOf(IllegalArgumentException.class);
         var s3 = replacement.setDatasetUri("s3://bucket/warehouse/events.lance").build();
         assertThat(org.pangrova.protocol.catalog.LanceOrdinaryFilePlan.matchesMode(s3, "OVERWRITE")).isTrue();
@@ -93,6 +96,12 @@ class OrdinaryFileAcceptedBaseTest {
         assertThatThrownBy(() -> OrdinaryFileTaskLease.requireOrdinaryOperation(s3.toBuilder()
                 .setSchemaProfileValue(1).build())).isInstanceOf(IllegalArgumentException.class);
         OrdinaryFileTaskLease.requireBaseStorage(output, storage);
+        var maintenance = WorkerStorageRevisionScope.ordinaryMaintenanceLocation(output.getBaseSnapshot(), storage);
+        assertThat(maintenance.revisionScopeSha256()).isEqualTo(scope);
+        assertThatThrownBy(() -> WorkerStorageRevisionScope.ordinaryMaintenanceLocation(
+                output.getBaseSnapshot().toBuilder()
+                        .setExactRevisionScopeSha256(com.google.protobuf.ByteString.copyFrom(new byte[32])).build(),
+                storage)).isInstanceOf(SecurityException.class);
         assertThat(storage.getOrdinaryOssWritePolicy().getServerSideEncryption().name()).isEqualTo(algorithm);
         assertThat(storage.getOrdinaryOssWritePolicy().getKmsKeyId()).isEqualTo(kms);
     }

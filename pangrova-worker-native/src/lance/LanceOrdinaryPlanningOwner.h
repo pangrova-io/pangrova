@@ -11,9 +11,7 @@
 #include <vector>
 
 #include "engine/resource/OrdinaryMaintenancePlanner.h"
-#include "lance/LanceOriginalReadOwners.h"
-#include "lance/LanceStorageContext.h"
-#include "engine/resource/s3/S3ScopedVersionReader.h"
+#include "lance/LanceOrdinaryMaintenanceReads.h"
 
 namespace pangrova::lance {
 
@@ -34,7 +32,7 @@ class LanceOrdinaryPlanningOwner final : public resource::OrdinaryMaintenancePla
       : accepted_wire_(std::move(acceptedWire)), receipt_wire_(std::move(receiptWire)),
         storage_(std::move(storage)), profile_(profile), deadline_(deadline), row_bound_(rowBound),
         metadata_bytes_(metadataBytes), decoded_bytes_(decodedBytes) {
-    require(accepted_.ParseFromString(accepted_wire_) && accepted_.has_catalog() && storage_.has_s3() &&
+    require(accepted_.ParseFromString(accepted_wire_) && accepted_.has_catalog() &&
         storage_.catalog().SerializeAsString() == accepted_.catalog().SerializeAsString() &&
         !storage_.tenant_id().empty() && storage_.tenant_id() == accepted_.tenant_id() &&
         receipt_wire_.size() >= 2 && receipt_wire_.size() <= 257 && completeDigest.size() == 32 &&
@@ -62,22 +60,15 @@ class LanceOrdinaryPlanningOwner final : public resource::OrdinaryMaintenancePla
     requireActive();
     require(!entered_);
     entered_ = true;
-    authority_ = std::make_shared<const LanceStorageContext>(storage_.SerializeAsString());
     std::vector<const Receipt*> members;
     members.reserve(receipts_.size());
     for (const auto& receipt : receipts_) members.push_back(&receipt);
-    LanceOriginalReadOwners owners(accepted_, members, storage_, accepted_.tenant_id(), lease_, deadline_,
-        Lease::Deadline::max(),
-        [authority = authority_, storage = storage_, accepted = accepted_](const auto& receipt) {
-          return resource::openScopedS3RetainedReader(authority->get(), accepted, receipt, storage, storage.tenant_id());
-        });
     std::vector<LanceCRewriteBytes> wire;
     wire.reserve(receipt_wire_.size());
     for (const auto& value : receipt_wire_) wire.push_back({reinterpret_cast<const uint8_t*>(value.data()), value.size()});
     LanceCRewriteBytes accepted{reinterpret_cast<const uint8_t*>(accepted_wire_.data()), accepted_wire_.size()};
-    auto slots = owners.slots();
-    task_ = lance_ffi_ordinary_rewrite_open(&accepted, wire.data(), wire.size(), complete_.data(), slots.data(),
-        &profile_, deadline_, row_bound_, metadata_bytes_, decoded_bytes_);
+    task_ = openOrdinaryMaintenanceReads(accepted_, storage_, members, lease_, accepted,
+        wire, complete_.data(), profile_, deadline_, row_bound_, metadata_bytes_, decoded_bytes_);
     if (!task_) ffiError();
     requireActive();
   }
@@ -111,7 +102,6 @@ class LanceOrdinaryPlanningOwner final : public resource::OrdinaryMaintenancePla
     }
     lease_->revokeAndDrain();
     budget_->stopAndDrain();
-    authority_.reset();
   }
 
  private:
@@ -147,7 +137,6 @@ class LanceOrdinaryPlanningOwner final : public resource::OrdinaryMaintenancePla
   std::array<uint8_t, 32> complete_{};
   std::shared_ptr<Budget> budget_;
   std::shared_ptr<Lease> lease_;
-  std::shared_ptr<const LanceStorageContext> authority_;
   LanceCOrdinaryRewriteTask* task_ = nullptr;
   bool entered_ = false;
 };

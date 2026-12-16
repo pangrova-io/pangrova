@@ -68,6 +68,12 @@ public interface LanceCompactionAuthority {
         }
     }
 
+    /** Reopen the current OSS maintenance source; not a public snapshot, file or retention grant. */
+    default SourceSnapshot reopenOriginalOssMaintenanceSource(
+            org.pangrova.connector.api.metadata.SourceTableState requested) {
+        throw new UnsupportedOperationException("Original OSS maintenance source is not installed");
+    }
+
     /** Bounded complete metadata-only original source before V249. No stage, mutation or read grant is allocated. */
     StageSource openPlanningSource(PlanningAdmission admission);
 
@@ -227,9 +233,11 @@ public interface LanceCompactionAuthority {
             if (!request.run().equals(plan.run()) || !request.budget().equals(plan.budget())
                     || !request.table().equals(plan.table()) || !request.principal().equals(admission.principal())
                     || !request.key().equals(admission.source().table().key())
-                    || !request.table().location().startsWith("s3://")) {
-                throw new IllegalArgumentException("Empty Lance plan differs from the original recorded S3 run");
+                    || !request.table().location().equals(admission.source().reference().datasetUri())) {
+                throw new IllegalArgumentException(
+                        "Empty Lance plan differs from the original recorded run and source");
             }
+            org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(request.table().location());
             prepared.requireNoRewrite(plan, empty);
         }
     }

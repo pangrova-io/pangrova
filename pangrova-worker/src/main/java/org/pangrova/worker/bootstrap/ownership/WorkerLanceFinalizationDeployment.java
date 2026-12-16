@@ -28,7 +28,9 @@ public record WorkerLanceFinalizationDeployment(LanceFinalizationQualification q
         var owner = catalogs.lanceFinalizationOwner(refs.nodeMemoryPool(), refs.memoryArbitrator(), workerId,
                 refs.taskManager(), (certificate, command) -> {
                     qualification.requireRole(command.role());
-                    return original.requireIssued(certificate, command);
+                    var issued = original.requireIssued(certificate, command);
+                    qualification.requireStorage(issued.context().source().datasetUri());
+                    return issued;
                 });
         return new LanceFinalizationResource(owner, maxConcurrent);
     }

@@ -36,7 +36,6 @@ final class LanceFinalizationSession implements AutoCloseable {
             var reference = admission.source();
             var plan = admission.plan();
             if (!accepted.equals(SourceSnapshotCodec.encode(reference, storage.getCatalog()))
-                    || !storage.hasS3() || storage.hasOss() || storage.hasOrdinaryOssWritePolicy()
                     || !storage.getTenantId().equals(reference.tenant())
                     || !identity.root().equals(reference.datasetUri())
                     || !identity.scopeSha256().equals(reference.exactRevisionScopeSha256())
@@ -49,7 +48,7 @@ final class LanceFinalizationSession implements AutoCloseable {
                     || profile.maxSourceFragments() > plan.budget().maxInputFilesPerGroup()) {
                 throw new IllegalArgumentException("Finalization differs from the original admitted Lance run");
             }
-            WorkerStorageRevisionScope.requireSourceSnapshot(accepted, storage);
+            WorkerStorageRevisionScope.requireOrdinaryMaintenanceSource(accepted, storage);
         }
 
         long[] nativeProfile() {

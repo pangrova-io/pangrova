@@ -180,9 +180,10 @@ public final class LanceQualifiedFinalization {
         if (!original.run().runId().toString().equals(grants.owner().executionId())
                 || grants.deadlineEpochMs() > original.deadlineEpochMs()
                 || !admitted.table().key().equals(original.key())
-                || !admitted.table().datasetUri().startsWith("s3://")) {
-            throw new IllegalArgumentException("Lance finalization must retain the original recorded S3 run");
+                || !admitted.reference().datasetUri().equals(original.table().location())) {
+            throw new IllegalArgumentException("Lance finalization must retain the original recorded run and source");
         }
+        org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(admitted.reference().datasetUri());
         return (plan, settled, checkpoint) -> {
             if (!(settled instanceof CompactionSettlementReplay.BoundedSource receiptSource)) {
                 throw new IllegalArgumentException("Lance finalization requires the original sealed settlement source");
@@ -212,7 +213,7 @@ public final class LanceQualifiedFinalization {
             }
             Runnable currentPeer = () -> {
                 current.run();
-                peers.requireCurrent(pair);
+                peers.requireCurrentFor(pair, admitted.reference().datasetUri());
             };
             var sequence = new LanceFinalizationSequence(authority,
 
@@ -241,10 +242,12 @@ public final class LanceQualifiedFinalization {
         current.run();
         return authority.finalAssignment(admission, reservation, request, Optional.empty())
                 .orElseGet(() -> {
-                    var selected = peers.select().orElseThrow(() ->
-                            new IllegalStateException("No independently qualified Lance pair"));
+                    var originalLocation = admission.source().reference().datasetUri();
+                    var selected = peers.selectFor(originalLocation).orElseThrow(() ->
+                            new IllegalStateException(
+                                    "No independently qualified Lance pair for the original provider"));
                     current.run();
-                    peers.requireCurrent(selected);
+                    peers.requireCurrentFor(selected, originalLocation);
                     return authority.finalAssignment(admission, reservation, request,
                             Optional.of(assignment(grants, selected))).orElseThrow();
                 });

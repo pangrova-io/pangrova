@@ -33,6 +33,38 @@ public final class WorkerStorageRevisionScope {
         requireSource(source.getDatasetUri(), source.getExactRevisionScopeSha256(), storage);
     }
 
+    static void requireOrdinaryMaintenanceSource(AcceptedSourceSnapshotRef source,
+            ObjectStoreExecutionBinding storage) {
+        if (!source.hasCatalog() || !source.getCatalog().equals(storage.getCatalog())
+                || !source.getTenantId().equals(storage.getTenantId())
+                || source.getExactRevisionScopeSha256().size() != 32
+                || storage.hasQualifiedLanceOssBlobRead() || storage.hasQualifiedLanceOssBlobWrite()
+                || storage.hasQualifiedLanceOssSelectedRead()
+                || !ordinaryScope(source.getDatasetUri(), storage).equals(source.getExactRevisionScopeSha256())) {
+            throw new SecurityException("Original Lance maintenance source differs from its admitted provider scope");
+        }
+    }
+
+    /** Resolve an exact ordinary maintenance location only from the already admitted local provider. */
+    public static ObjectLocation ordinaryMaintenanceLocation(AcceptedSourceSnapshotRef source,
+            ObjectStoreExecutionBinding storage) {
+        requireOrdinaryMaintenanceSource(source, storage);
+        if (storage.hasS3()) {
+            return sourceLocation(source.getDatasetUri(), source.getExactRevisionScopeSha256(), storage);
+        }
+        var settings = storage.getOss();
+        var encryption = storage.getOrdinaryOssWritePolicy();
+        var mode = CatalogStorageRoutingContract.ossAddressing(settings);
+        Map<String, String> options = Map.of("path-style-access", Boolean.toString(mode.pathStyle()),
+                StorageAddressingMode.OPTION, mode.literal(), "sse-type", encryption.getServerSideEncryption().name(),
+                "sse-kms-key-id", encryption.getKmsKeyId());
+        var route = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.OSS,
+                source.getDatasetUri(), settings.getEndpoint(), settings.getRegion(),
+                credentials(settings.getAccessKey(), settings.getSecretKey(), settings.getSecurityToken()), options);
+        verify(source.getExactRevisionScopeSha256(), route);
+        return route;
+    }
+
     /** Verifies the original managed-source reservation scope before preparing its objects. */
     public static void requireSource(String datasetUri, ByteString scope, ObjectStoreExecutionBinding storage) {
         require(AcceptedSourceSnapshot.REVISION_PROFILE, datasetUri, scope, storage);

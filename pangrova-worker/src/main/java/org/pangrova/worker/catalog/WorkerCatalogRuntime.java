@@ -601,12 +601,10 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             try (var lease = catalogs.acquirePrivateDeclaration(request.catalog(), request.tenant(), verify)) {
                 var exposed = lease.declaration();
                 var source = expected.source();
-                var storage = NativeStorageScopeResolver.create(request.catalog(), request.tenant(),
-                        exposed.resolved());
-                NativeStorageScopeResolver.requireLocation(storage, source.datasetUri());
+                var storage = NativeStorageScopeResolver.ordinaryMaintenance(request.catalog(), request.tenant(),
+                        source.datasetUri(), exposed);
                 var accepted = org.pangrova.protocol.source.SourceSnapshotCodec.encode(source, request.catalog());
-                var location = WorkerStorageRevisionScope.sourceLocation(source.datasetUri(),
-                        accepted.getExactRevisionScopeSha256(), storage);
+                var location = WorkerStorageRevisionScope.ordinaryMaintenanceLocation(accepted, storage);
                 var accessor = accessors.accessor(location.profile());
                 current.run();
                 return LanceFinalizationTaskClient.OriginalSource.from(accessor, location, current);

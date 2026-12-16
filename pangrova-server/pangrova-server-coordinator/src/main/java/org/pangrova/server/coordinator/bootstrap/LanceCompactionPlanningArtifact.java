@@ -103,7 +103,9 @@ public final class LanceCompactionPlanningArtifact {
                     && !declaration.allowedTenants().contains(request.tenant()))) {
                 throw new IllegalArgumentException("Recorded Lance planning requires the original deployment");
             }
-            var original = catalog.snapshot(catalog.load(request.key()).orElseThrow());
+            var head = catalog.load(request.key()).orElseThrow();
+            var original = head.datasetUri().startsWith("oss://")
+                    ? authority.reopenOriginalOssMaintenanceSource(head) : catalog.snapshot(head);
             var admission = new LanceCompactionAuthority.PlanningAdmission(request, original);
             var retained = authority.openPlanningSource(admission);
             var locator = LanceRecordedPlanningCommand.from(request, retained, profile);

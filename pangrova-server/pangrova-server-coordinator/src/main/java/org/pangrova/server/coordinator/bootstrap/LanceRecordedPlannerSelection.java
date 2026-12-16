@@ -42,7 +42,12 @@ public final class LanceRecordedPlannerSelection implements LanceCompactionPlann
         }
         long epoch = controlEpoch.getAsLong();
         if (epoch <= 0) throw new IllegalStateException("No live Coordinator epoch for recorded Lance planning");
-        var selected = workers.selectMatching(request.tenant(), signedPeers::qualifies);
+        String originalLocation = retained.accepted().getDatasetUri();
+        if (!originalLocation.equals(request.table().location())) {
+            throw new IllegalArgumentException("Lance planner placement differs from its original accepted source");
+        }
+        var selected = workers.selectMatching(request.tenant(), worker -> signedPeers.qualifiesFor(worker,
+                originalLocation));
         var exact = signedPeers.requireOriginal(selected);
         var locator = LanceRecordedPlanningCommand.from(request, retained, profile);
         var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(owner.executionId()).setTaskId(locator.taskId())

@@ -75,6 +75,23 @@ class LanceFinalizationWorkersTest {
     }
 
     @Test
+    void mixedStorageRolesCannotPairForEitherProvider() {
+        var producer = worker("producer", "worker-a", PRIVATE_PORT, 1, 1);
+        var observer = worker("observer", "worker-b", PRIVATE_PORT, 2, 2);
+        var shared = Sha256Digests.sha256Hex(producer.capabilityInventory().toByteArray());
+        var s3Producer = new LanceFinalizationQualification(LanceFinalizationRole.PRODUCER, "a".repeat(64), shared,
+                org.pangrova.common.enums.StorageType.S3);
+        var ossObserver = new LanceFinalizationQualification(LanceFinalizationRole.OBSERVER, "b".repeat(64), shared,
+                org.pangrova.common.enums.StorageType.OSS);
+        var peers = new LanceFinalizationPeerEnrollments(List.of(
+                new LanceFinalizationPeerEnrollments.Enrollment(producer, s3Producer, "c".repeat(64)),
+                new LanceFinalizationPeerEnrollments.Enrollment(observer, ossObserver, "d".repeat(64))),
+                () -> List.of(producer, observer));
+        assertThat(peers.selectFor("s3://bucket/warehouse/table")).isEmpty();
+        assertThat(peers.selectFor("oss://bucket/warehouse/table")).isEmpty();
+    }
+
+    @Test
     void recordedPlannerRequiresItsIndependentCohortAndOriginalAdmission() {
         var planner = worker("planner", "worker-a", PRIVATE_PORT, 1, 1);
         var alternate = worker("other", "worker-b", PRIVATE_PORT, 2, 2);
@@ -87,6 +104,8 @@ class LanceFinalizationWorkersTest {
                 java.util.Set.of(LanceRecordedPlanningQualification.COHORT), "a".repeat(64), inventory);
         var peers = new LanceRecordedPlanningPeers(List.of(
                 new LanceRecordedPlanningPeers.Enrollment(planner, qualification, "b".repeat(64))), live::get);
+        assertThat(peers.qualifiesFor(planner, "s3://bucket/warehouse/table")).isTrue();
+        assertThat(peers.qualifiesFor(planner, "oss://bucket/warehouse/table")).isFalse();
         var original = peers.requireOriginal(planner);
         assertThat(original.endpoint().toString())
                 .isEqualTo("https://worker-a:8443/v1/task/maintenance/lance-recorded-planning");

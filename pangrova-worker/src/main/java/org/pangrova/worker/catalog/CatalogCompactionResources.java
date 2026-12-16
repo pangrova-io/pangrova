@@ -179,8 +179,8 @@ public final class CatalogCompactionResources<A, S extends CompactionCatalogForm
             if (nativeRewriteBudget().isEmpty()) {
                 throw new IllegalStateException("Original catalog lease has no Native rewrite role");
             }
-            return NativeStorageScopeResolver.create(work.catalog(), request.getSecurity().getTenantId(),
-                    declaration.declaration().resolved());
+            return NativeStorageScopeResolver.ordinaryMaintenance(work.catalog(), request.getSecurity().getTenantId(),
+                    work.attempt().plan().table().location(), declaration.declaration());
         }
 
         @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive,

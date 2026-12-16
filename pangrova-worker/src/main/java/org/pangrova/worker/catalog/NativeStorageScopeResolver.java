@@ -69,6 +69,16 @@ final class NativeStorageScopeResolver {
                 .setWarehouseUri(warehouse).setOss(oss).build();
     }
 
+    /** Reopens only the original signed maintenance source. No task or output grant is created here. */
+    static ObjectStoreExecutionBinding ordinaryMaintenance(CatalogExecutionBinding catalog, String tenant,
+            String datasetUri, WorkerCatalogRegistry.ResolvedDeclaration selected) {
+        var provider = org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(datasetUri);
+        return provider == org.pangrova.common.enums.StorageType.OSS
+                ? ordinaryOssWrite(catalog, tenant, datasetUri, selected.declaration().properties(),
+                        selected.resolved())
+                : create(catalog, tenant, selected.resolved());
+    }
+
     /** Resolve only the explicitly issued original ordinary output through the installed provider. */
     static ObjectStoreExecutionBinding ordinaryWrite(CatalogExecutionBinding catalog, String tenant,
             String datasetUri, Map<String, String> raw, Map<String, String> resolved) {

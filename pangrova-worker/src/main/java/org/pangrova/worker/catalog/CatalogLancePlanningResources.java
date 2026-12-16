@@ -57,8 +57,8 @@ public final class CatalogLancePlanningResources {
                 var source = service.call(format ->
                         format.openPlanningSource(selected.declaration(), request, initial));
                 requireOwned.run();
-                var storage = NativeStorageScopeResolver.create(
-                        request.catalog(), request.tenant(), selected.resolved());
+                var storage = NativeStorageScopeResolver.ordinaryMaintenance(
+                        request.catalog(), request.tenant(), source.accepted().getDatasetUri(), selected);
                 var planner = CatalogLanceNativePlanner.open(request, source, profile, storage, node, arbitrator);
                 return new Session(request, declaration, service, original, planner);
             } catch (RuntimeException | Error failure) {

@@ -22,9 +22,11 @@ public final class LanceSdkRecordedCompactionPlanning implements LanceRecordedCo
     public Lease open(CompactionPlanningRequest request, OriginalAccess host, Map<String, String> resolvedCatalog,
             Runnable requireOwned) {
         if (!"lance".equals(request.catalog().getConnectorProvider())
-                || !"LANCE".equals(request.table().format()) || !request.table().location().startsWith("s3://")
-                || !resolvedCatalog.getOrDefault("warehouse", "").startsWith("s3://")) {
-            throw new IllegalArgumentException("Recorded ordinary Lance planning requires its qualified S3 deployment");
+                || !"LANCE".equals(request.table().format())
+                || !LanceCompactionStorageRoute.originalVersionedRoute(resolvedCatalog.get("warehouse"),
+                        request.table().location())) {
+            throw new IllegalArgumentException(
+                    "Recorded ordinary Lance planning requires its qualified exact deployment");
         }
         requireOwned.run();
         var original = Objects.requireNonNull(host.prepare(request, requireOwned));

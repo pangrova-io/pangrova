@@ -109,8 +109,8 @@ final class CatalogLanceFinalizationResources {
                 if (!MessageDigest.isEqual(original.invocation().requestSha256(), HexFormat.of().parseHex(digest))) {
                     throw new IllegalStateException("Lance finalization request differs from its durable issuance");
                 }
-                var storage = NativeStorageScopeResolver.create(
-                        request.catalog(), request.tenant(), exposed.resolved());
+                var storage = NativeStorageScopeResolver.ordinaryMaintenance(
+                        request.catalog(), request.tenant(), source.accepted().getDatasetUri(), exposed);
                 var run = new LanceFinalizationSession.Run(original.readPlan(), source, original.identity(),
                         original.profile(), storage, lease.deadlineEpochMs(), lease.readBytes(), lease.memoryBytes(),
                         lease.role() == LanceFinalizationRole.OBSERVER

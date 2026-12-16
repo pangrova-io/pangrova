@@ -76,15 +76,14 @@ public final class CatalogLanceNativePlanner implements AutoCloseable {
     private static void requireScope(CompactionPlanningRequest request,
             LanceCompactionAuthority.StageSource original, ObjectStoreExecutionBinding storage) {
         var accepted = original.accepted();
-        if (!storage.hasS3() || !storage.getCatalog().equals(request.catalog())
+        if (!storage.getCatalog().equals(request.catalog())
                 || !storage.getTenantId().equals(request.tenant()) || !request.catalog().equals(accepted.getCatalog())
                 || !request.tenant().equals(accepted.getTenantId())
                 || !request.table().location().equals(accepted.getDatasetUri())
                 || !request.table().formatTableUuid().equals(accepted.getTableId())) {
             throw new IllegalArgumentException("Original Native metadata planning requires its admitted source");
         }
-        WorkerStorageRevisionScope.sourceLocation(accepted.getDatasetUri(),
-                accepted.getExactRevisionScopeSha256(), storage);
+        WorkerStorageRevisionScope.requireOrdinaryMaintenanceSource(accepted, storage);
     }
 
     private static void requireBudget(CompactionPlanningRequest request, LanceOrdinaryRewriteGroup.Profile profile) {

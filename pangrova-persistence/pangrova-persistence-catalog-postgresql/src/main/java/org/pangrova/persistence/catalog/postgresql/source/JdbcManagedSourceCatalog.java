@@ -584,12 +584,31 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return requireOriginalCompactionHead(c, admission.source());
     }
 
+    @Override
+    public SourceSnapshot reopenOriginalOssMaintenanceSource(SourceTableState requested) {
+        return transaction(c -> {
+            guard.requireCatalog(c, requested.key().tenant());
+            requireBase(head(c, requested.key(), true), requested);
+            if (!requested.datasetUri().startsWith("oss://") || requested.version() <= 0
+                    || !"lance".equals(guard.currentDeclaration(c).provider())) {
+                throw new IllegalArgumentException("Original OSS maintenance requires its positive managed Lance head");
+            }
+            JdbcSourceNamespace.requireCurrent(c, deployment, requested.datasetUri());
+            var accepted = retainedSnapshot(c, requested);
+            originalCompactionScope(c, accepted);
+            JdbcSourceExactClosures.accepted(c, accepted.reference()).orElseThrow(
+                    () -> new IllegalStateException("Original OSS maintenance requires its sealed exact closure"));
+            return accepted;
+        });
+    }
+
     private SourceSnapshot requireOriginalCompactionHead(Connection c, SourceSnapshot source) throws SQLException {
         var key = source.table().key();
         var base = head(c, key, true);
         requireBase(base, source.table());
         JdbcSourceNamespace.requireCurrent(c, deployment, base.datasetUri());
-        var original = exactSnapshot(c, base);
+        var original = base.datasetUri().startsWith("oss://") ? retainedSnapshot(c, base) : exactSnapshot(c, base);
+        originalCompactionScope(c, original);
         if (!sameReference(original.reference(), source.reference())) {
             throw new IllegalStateException("Lance compaction lost its exact accepted source");
         }
@@ -642,8 +661,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             throws SQLException {
         var scope = new CatalogObjectMembership.Scope(original.reference().exactRevisionScopeSha256(),
                 original.table().datasetUri());
-        if (!scope.namespaceId().equals(JdbcSourceNamespace.exactRevisionScope(
-                connection, deployment, original.table().datasetUri()))) {
+        String currentScope = original.table().datasetUri().startsWith("oss://")
+                ? JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
+                        original.table().key().tenant(), original.table().datasetUri()).revisionScopeSha256()
+                : JdbcSourceNamespace.exactRevisionScope(connection, deployment, original.table().datasetUri());
+        if (!scope.namespaceId().equals(currentScope)) {
             throw new IllegalStateException("Original Lance maintenance storage scope differs");
         }
         return scope;
@@ -937,7 +959,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 throw new SecurityException("Lance finalization belongs to another original deployment");
             }
             JdbcLanceCompactionTerminal.lock(connection, admission.plan().run().runId());
-            var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint());
+            var accepted = compactionFingerprint(connection, reservation.base(), reservation.fingerprint());
             if (accepted.isPresent()) {
                 return replayLanceFinalization(connection, adoption, accepted.orElseThrow());
             }
@@ -968,12 +990,25 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    private Optional<SourceSnapshot> compactionFingerprint(Connection connection, SourceTableState base,
+            String fingerprint) throws SQLException {
+        if (!base.datasetUri().startsWith("oss://")) return byFingerprint(connection, base, fingerprint);
+        var accepted = retainedFingerprint(connection, base, fingerprint);
+        if (accepted.isPresent()) {
+            var snapshot = accepted.orElseThrow();
+            originalCompactionScope(connection, snapshot);
+            JdbcSourceExactClosures.accepted(connection, snapshot.reference()).orElseThrow(
+                    () -> new IllegalStateException("Original OSS compaction replay has no sealed exact closure"));
+        }
+        return accepted;
+    }
+
     private SourceSnapshot replayLanceFinalization(Connection connection,
             LanceCompactionAuthority.FinalizationAdoption adoption, SourceSnapshot accepted) throws SQLException {
         var dispatch = adoption.dispatch();
         var reservation = dispatch.reservation();
         var admission = dispatch.admission();
-        var base = byFingerprint(connection, reservation.base(),
+        var base = compactionFingerprint(connection, reservation.base(),
                 reservation.baseSnapshot().orElseThrow().membershipId()).orElseThrow();
         if (!sameReference(base.reference(), admission.source().reference())) {
             throw new IllegalStateException("Lance replay differs from the original immutable source");

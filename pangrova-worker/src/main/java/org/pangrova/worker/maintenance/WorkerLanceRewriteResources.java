@@ -65,7 +65,7 @@ final class WorkerLanceRewriteResources implements Resources, AutoCloseable {
         budget.requireWithin(original.getResourceGrant());
         var work = CompactionStageCodec.decodeTask(original);
         var binding = LanceOrdinaryRewriteGroup.fromAttempt(work.attempt());
-        if (binding.profile().nativeBytes() != budget.nativeBytes() || !storage.hasS3()
+        if (binding.profile().nativeBytes() != budget.nativeBytes()
                 || !storage.getCatalog().equals(work.catalog())
                 || !storage.getTenantId().equals(original.getSecurity().getTenantId())
                 || spill == null || !Path.of(spill).isAbsolute()) {
@@ -107,8 +107,7 @@ final class WorkerLanceRewriteResources implements Resources, AutoCloseable {
                 || !accepted.getDatasetUri().equals(work.attempt().plan().table().location())) {
             throw new IllegalArgumentException("Original Native rewrite source differs from the Worker task");
         }
-        var location = WorkerStorageRevisionScope.sourceLocation(accepted.getDatasetUri(),
-                accepted.getExactRevisionScopeSha256(), storage);
+        var location = WorkerStorageRevisionScope.ordinaryMaintenanceLocation(accepted, storage);
         var accessor = stores.accessor(location.profile());
         Runnable checkpoint = () -> {
             requireActive.run();

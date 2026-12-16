@@ -1,6 +1,8 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
@@ -198,6 +200,7 @@ public final class LanceRecordedCompactionDeployment {
             TrustedLanceRecordedPlanningCoordinatorRelease planning,
             TrustedLanceFinalizationCoordinatorRelease finalization, List<Catalog> catalogs,
             Runtime runtime, PrivateTransport transport, StageAdmission stages) {
+        var provider = LanceCoordinatorRoleEvidence.provider(planning, finalization);
         var planner = planning.workers().get(0).verified();
         var publisher = finalization.workers().get(0).verified();
         if (!planner.acceptance().release().equals(publisher.acceptance().release())
@@ -218,6 +221,9 @@ public final class LanceRecordedCompactionDeployment {
         var recorded = LanceCompactionPlanningArtifact.registeredWorker(dispatch, registered);
         var scopes = new HashMap<CatalogTenant, WorkerCompactionRunHost.RecordedPlanner>();
         for (var catalog : catalogs) {
+            if (!isQualifiedStorage(catalog.originalOptions().get("warehouse"), provider)) {
+                throw new IllegalArgumentException("Lance maintenance catalog differs from its signed provider");
+            }
             var artifact = new LanceCompactionPlanningArtifact(runtime.inventory(), catalog.originalOptions(), publish,
                     recorded, request -> {
                         var grants = runtime.originalGrants().original(request);
@@ -231,8 +237,8 @@ public final class LanceRecordedCompactionDeployment {
                 throw new IllegalArgumentException("Duplicate exact Lance planning catalog");
             }
         }
-        var deploymentPolicy = policy(base.policy(), Map.copyOf(scopes), stages.limits());
-        var deploymentGrants = qualifiedStageGrants(base.grants(), stages, Set.copyOf(scopes.keySet()));
+        var deploymentPolicy = policy(base.policy(), Map.copyOf(scopes), stages.limits(), provider);
+        var deploymentGrants = qualifiedStageGrants(base.grants(), stages, Set.copyOf(scopes.keySet()), provider);
         return new CoordinatorCompactionDeployment(deploymentPolicy, deploymentGrants, base.maxActiveRuns(),
                 base.leaseTtl(), roles -> start(transport, roles, publish),
                 base.preparedRecovery(),
@@ -254,7 +260,8 @@ public final class LanceRecordedCompactionDeployment {
     }
 
     private static WorkerCompactionRunHost.Policy policy(WorkerCompactionRunHost.Policy base,
-            Map<CatalogTenant, WorkerCompactionRunHost.RecordedPlanner> scopes, WorkerCompactionRunHost.Limits limits) {
+            Map<CatalogTenant, WorkerCompactionRunHost.RecordedPlanner> scopes, WorkerCompactionRunHost.Limits limits,
+            StorageType provider) {
         return new WorkerCompactionRunHost.Policy() {
             @Override public Optional<WorkerCompactionRunHost.Limits> qualify(WorkerCompactionRunHost.Target target) {
                 return isLance(target) ? recordedPlanner(target).map(ignored -> limits) : base.qualify(target);
@@ -264,7 +271,7 @@ public final class LanceRecordedCompactionDeployment {
                     WorkerCompactionRunHost.Target target) {
                 if (!isLance(target)) return base.recordedPlanner(target);
                 if (target.operation() != MaintenanceOperation.COMPACT
-                        || !target.physical().location().startsWith("s3://")
+                        || !isQualifiedStorage(target.physical().location(), provider)
                         || !target.qualifiesCatalog((catalog, tenant) ->
                                 scopes.containsKey(new CatalogTenant(catalog, tenant)))) {
                     return Optional.empty();
@@ -281,6 +288,11 @@ public final class LanceRecordedCompactionDeployment {
 
     static QualifiedGrantPolicy qualifiedStageGrants(QualifiedGrantPolicy original, StageAdmission stages,
             Set<CatalogTenant> scopes) {
+        return qualifiedStageGrants(original, stages, scopes, StorageType.S3);
+    }
+
+    static QualifiedGrantPolicy qualifiedStageGrants(QualifiedGrantPolicy original, StageAdmission stages,
+            Set<CatalogTenant> scopes, StorageType provider) {
         return new QualifiedGrantPolicy() {
             @Override public Optional<StageResourceGrant> grant(
                     WorkerInfo worker, SecurityContext security, CompactionStageCodec.Work work) {
@@ -299,12 +311,20 @@ public final class LanceRecordedCompactionDeployment {
                         .equals(work.catalog().getConnectorProvider());
                 boolean lanceTable = ConnectorFormat.LANCE.formatName().equals(table.format());
                 if (!lanceProvider && !lanceTable) return Optional.of(original);
-                return lanceProvider && lanceTable && table.location().startsWith("s3://")
+                return lanceProvider && lanceTable && isQualifiedStorage(table.location(), provider)
                         && scopes.contains(new CatalogTenant(work.catalog(), security.getTenantId()))
                         && stages.limits().budget().equals(work.attempt().plan().budget())
                         ? Optional.of(stages.grants()) : Optional.empty();
             }
         };
+    }
+
+    private static boolean isQualifiedStorage(String location, StorageType provider) {
+        try {
+            return StorageObjectScope.requireRemoteProvider(location) == provider;
+        } catch (IllegalArgumentException unsupported) {
+            return false;
+        }
     }
 
     private static boolean isLance(WorkerCompactionRunHost.Target target) {

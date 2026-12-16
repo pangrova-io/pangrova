@@ -52,10 +52,10 @@ public final class LanceWorkerStageOperations implements AutoCloseable {
             var task = issued.reopen(peer, call.ref());
             var original = CompactionStageRequest.admitted(task);
             var plan = original.attempt().plan();
-            if (!ConnectorFormat.LANCE.formatName().equals(plan.table().format())
-                    || !plan.table().location().startsWith("s3://")) {
-                throw new IllegalArgumentException("Original task does not belong to the installed Lance S3 stage");
+            if (!ConnectorFormat.LANCE.formatName().equals(plan.table().format())) {
+                throw new IllegalArgumentException("Original task does not belong to the installed Lance stage");
             }
+            org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(plan.table().location());
             var key = new Key(peer, call.ref());
             var stage = open.get(key, ignored -> stage(original, task.getSerializedSize()));
             stage.stage().objects().requireActive();
@@ -76,9 +76,11 @@ public final class LanceWorkerStageOperations implements AutoCloseable {
             throw new IllegalStateException("The original Lance stage catalog is not installed");
         }
         var head = catalog.load(original.key()).orElseThrow();
-        var source = catalog.snapshot(head);
+        var authority = provider.lanceCompactionAuthority();
+        var source = head.datasetUri().startsWith("oss://")
+                ? authority.reopenOriginalOssMaintenanceSource(head) : catalog.snapshot(head);
         var admission = new LanceCompactionAuthority.Admission(original.principal(), original.attempt().plan(), source);
-        var stage = Objects.requireNonNull(provider.lanceCompactionAuthority().openStage(admission, original));
+        var stage = Objects.requireNonNull(authority.openStage(admission, original));
         int bytes = Math.addExact(ENTRY_OVERHEAD_BYTES, Math.addExact(requestBytes, stage.source().accepted()
                 .getSerializedSize()));
         for (var receipt : stage.source().orderedReceipts()) {

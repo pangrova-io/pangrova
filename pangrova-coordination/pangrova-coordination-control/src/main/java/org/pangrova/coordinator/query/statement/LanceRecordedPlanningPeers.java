@@ -2,6 +2,7 @@ package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningQualification;
@@ -52,6 +53,13 @@ public final class LanceRecordedPlanningPeers {
     public boolean qualifies(WorkerInfo candidate) {
         var exact = registered.get(candidate.workerId());
         return exact != null && exact.worker().matches(candidate);
+    }
+
+    /** An independent planner cohort never authorizes a different storage provider. */
+    public boolean qualifiesFor(WorkerInfo candidate, String originalLocation) {
+        var exact = registered.get(candidate.workerId());
+        return exact != null && exact.worker().matches(candidate)
+                && exact.qualification().provider() == StorageObjectScope.requireRemoteProvider(originalLocation);
     }
 
     /** Builds a target only for the existing admitted Worker, never another member of the compatible cohort. */
