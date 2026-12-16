@@ -374,8 +374,14 @@ impl SnapshotReadSession {
     /// Each SDK invocation owns a disjoint fragment under one admitted aggregate budget.
     pub(crate) async fn prepare_sdk_scalar_index(&self, grant: &IndexBuildGrant, spill: &FsPath,
         admitted: &[(u32, u64)]) -> Result<ScalarIndexStage> {
+        self.prepare_sdk_scalar_candidate(grant, spill, admitted, None).await
+    }
+
+    pub(crate) async fn prepare_sdk_scalar_candidate(&self, grant: &IndexBuildGrant, spill: &FsPath,
+        admitted: &[(u32, u64)], residual: Option<(u32, u64)>) -> Result<ScalarIndexStage> {
         self.require_index_build(grant, IndexBuildKind::ScalarI64).await?;
-        require_sdk_fragment_scope(&self.manifest, admitted, grant)?;
+        require_sdk_fragment_scope(&self.manifest, admitted, residual, grant)?;
+        let indexed_rows = admitted.iter().map(|(_, count)| count).sum::<u64>();
         let mut remaining = grant.clone();
         let mut sdk_segments = Vec::with_capacity(admitted.len());
         let mut segments = Vec::with_capacity(admitted.len());
@@ -406,8 +412,8 @@ impl SnapshotReadSession {
         let index = segments.first().cloned()
             .ok_or_else(|| invalid("SDK BTree candidate lacks its original segment roster"))?;
         let frozen = freeze_index_candidate(&self.manifest, self.manifest_sha256, &segments, grant,
-            IndexBuildKind::ScalarI64, Some(&sdk_segments)).await?;
-        Ok(OfficialIndexStage { frozen, index, rows: grant.rows, outputs, sdk_segments, owners })
+            IndexBuildKind::ScalarI64, Some(&sdk_segments), residual.map(|(id, _)| id)).await?;
+        Ok(OfficialIndexStage { frozen, index, rows: indexed_rows, outputs, sdk_segments, owners })
     }
 
     async fn prepare_index(&self, grant: &IndexBuildGrant, kind: IndexBuildKind, spill: &FsPath)
@@ -525,7 +531,7 @@ impl SnapshotReadSession {
         for (path, size) in inventory {
             outputs.push(closed_index_output(&output, &path, size).await?);
         }
-        let frozen = freeze_index_candidate(&self.manifest, self.manifest_sha256, &segments, grant, kind, None)
+        let frozen = freeze_index_candidate(&self.manifest, self.manifest_sha256, &segments, grant, kind, None, None)
             .await?;
         Ok(OfficialIndexStage { frozen, index, rows: grant.rows, outputs, sdk_segments: Vec::new(),
             owners: vec![(output, count)] })
@@ -550,10 +556,14 @@ async fn closed_index_output(owner: &Arc<GeneratedStageStore>, path: &Path, size
     Ok(OfficialIndexOutput { relative: owner.relative(path)?, sha256: hash.finalize().into(), object: exact })
 }
 
-fn require_sdk_fragment_scope(original: &Manifest, admitted: &[(u32, u64)], grant: &IndexBuildGrant)
-    -> Result<()> {
-    if admitted.len() < 2 || admitted.len() > index_query::MAX_QUERY_FRAGMENTS
-        || admitted.len() != original.fragments.len() || admitted.len() > grant.output_objects
+fn require_sdk_fragment_scope(original: &Manifest, admitted: &[(u32, u64)], residual: Option<(u32, u64)>,
+    grant: &IndexBuildGrant) -> Result<()> {
+    let all_fragments = admitted.len() + residual.is_some() as usize;
+    if admitted.len() < 2 || all_fragments > index_query::MAX_QUERY_FRAGMENTS
+        || all_fragments != original.fragments.len() || admitted.len() > grant.output_objects
+        || (residual.is_some() && admitted.len() != 2)
+        || admitted.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+        || residual.is_some_and(|(id, rows)| rows == 0 || admitted.iter().any(|(covered, _)| *covered == id))
     {
         return Err(invalid("SDK BTree request lacks its complete bounded fragment scope"));
     }
@@ -564,7 +574,10 @@ fn require_sdk_fragment_scope(original: &Manifest, admitted: &[(u32, u64)], gran
         Ok((id, rows as u64))
     }).collect::<Result<Vec<_>>>()?;
     actual.sort_unstable();
-    if actual.as_slice() != admitted || admitted.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+    let mut claimed = admitted.to_vec();
+    claimed.extend(residual);
+    claimed.sort_unstable();
+    if actual != claimed || actual.iter().try_fold(0u64, |total, (_, rows)| total.checked_add(*rows)) != Some(grant.rows) {
         return Err(invalid("SDK BTree request differs from the actual immutable original fragment scope"));
     }
     Ok(())
@@ -615,12 +628,14 @@ fn expected_writer_flags(original: &Manifest, index: &IndexMetadata) -> u64 {
 // publications. Only the bounded B-tree cohort can carry multiple contributors;
 // the union must be exactly the original physical scope, with no overlap.
 fn require_frozen_index_roster(original: &Manifest, segments: &[IndexMetadata],
-    grant: &IndexBuildGrant, kind: IndexBuildKind, sdk_segments: Option<&[(u32, Uuid)]>) -> Result<()> {
+    grant: &IndexBuildGrant, kind: IndexBuildKind, sdk_segments: Option<&[(u32, Uuid)]>,
+    residual_fragment: Option<u32>) -> Result<()> {
     if segments.is_empty() || segments.len() > index_query::MAX_QUERY_FRAGMENTS
         || segments.len() > grant.output_objects
         || (segments.len() > 1 && !matches!(kind, IndexBuildKind::ScalarI64))
         || sdk_segments.is_none() && !segments.iter().any(|segment| segment.uuid == grant.index_uuid)
         || segments.windows(2).any(|pair| pair[0].uuid >= pair[1].uuid)
+        || residual_fragment.is_some() && (sdk_segments.is_none() || segments.len() != 2)
     {
         return Err(invalid("Official candidate index roster differs from its admitted cohort"));
     }
@@ -656,16 +671,16 @@ fn require_frozen_index_roster(original: &Manifest, segments: &[IndexMetadata],
             }
         }
     }
-    if !remaining.is_empty() {
-        return Err(invalid("Official candidate index coverage is incomplete"));
+    if residual_fragment.is_some_and(|fragment| !remaining.remove(&fragment)) || !remaining.is_empty() {
+        return Err(invalid("Official candidate index coverage differs from its admitted residual"));
     }
     Ok(())
 }
 
 async fn freeze_index_candidate(original: &Manifest, original_sha256: [u8; 32], segments: &[IndexMetadata],
-    grant: &IndexBuildGrant, kind: IndexBuildKind, sdk_segments: Option<&[(u32, Uuid)]>)
-    -> Result<FrozenSnapshotCandidate> {
-    require_frozen_index_roster(original, segments, grant, kind, sdk_segments)?;
+    grant: &IndexBuildGrant, kind: IndexBuildKind, sdk_segments: Option<&[(u32, Uuid)]>,
+    residual_fragment: Option<u32>) -> Result<FrozenSnapshotCandidate> {
+    require_frozen_index_roster(original, segments, grant, kind, sdk_segments, residual_fragment)?;
     let next_version = original.version.checked_add(1).filter(|version| !is_detached_version(*version))
         .ok_or_else(|| invalid("Scalar candidate version overflow"))?;
     let operation = Operation::CreateIndex { new_indices: segments.to_vec(), removed_indices: vec![] };
@@ -744,6 +759,40 @@ async fn freeze_index_candidate(original: &Manifest, original_sha256: [u8; 32], 
 }
 
 #[cfg(test)]
+async fn reopen_sdk_fixture_candidate(source: &SnapshotReadSession, candidate: &OfficialIndexStage, grant: &IndexBuildGrant)
+    -> (Arc<SnapshotReadSession>, ExactObject) {
+    let storage: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
+    let root = source.objects.root(None).unwrap().clone();
+    let mut receipts = source.objects.receipts.clone();
+    for file in candidate.outputs() {
+        let mut stream = file.chunks().await.unwrap();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.try_next().await.unwrap() { bytes.extend_from_slice(&chunk); }
+        assert_eq!(bytes.len() as u64, file.size());
+        assert_eq!(<[u8; 32]>::from(Sha256::digest(&bytes)), file.sha256);
+        let path = Path::from_iter(root.parts().chain(Path::parse(&file.relative).unwrap().parts()));
+        storage.put(&path, bytes.into()).await.unwrap();
+        let meta = crate::control_metadata::observe(storage.as_ref(), &path, None).await.unwrap();
+        assert!(receipts.insert((None, path), ExactObject::new(storage.clone(), meta, IO_CHUNK).unwrap()).is_none());
+    }
+    let transaction_path = root.clone().join("_transactions").join(candidate.frozen.transaction_file.as_str());
+    storage.put(&transaction_path, candidate.frozen.transaction_bytes.clone().into()).await.unwrap();
+    let transaction_meta = crate::control_metadata::observe(storage.as_ref(), &transaction_path, None).await.unwrap();
+    let transaction = ExactObject::new(storage.clone(), transaction_meta, IO_CHUNK).unwrap();
+    let manifest_path = root.clone().join("_pangrova").join("prepared").join(format!("{}.manifest", grant.intent));
+    storage.put(&manifest_path, candidate.frozen.manifest_bytes.clone().into()).await.unwrap();
+    let manifest_meta = crate::control_metadata::observe(storage.as_ref(), &manifest_path, None).await.unwrap();
+    let manifest = ExactObject::new(storage, manifest_meta, IO_CHUNK).unwrap();
+    let reopened = SnapshotReadSession::open(SnapshotReadInput {
+        membership: ReadMembership::CatalogV1 { id: grant.intent.clone(),
+            schema_sha256: legacy_digest(&source.schema()).unwrap() },
+        version: candidate.frozen.version, manifest_sha256: candidate.frozen.candidate_manifest_sha256,
+        manifest, dataset_root: root, bases: HashMap::new(), objects: receipts,
+    }, source.row_budget, source.metadata_budget, source.decoded_budget).await.unwrap();
+    (reopened, transaction)
+}
+
+#[cfg(test)]
 pub(crate) async fn exercise_sdk_allocated_fragment_stages(source: &SnapshotReadSession, spill: &FsPath,
     rows: u64) {
     let mut grant = IndexBuildGrant {
@@ -790,6 +839,31 @@ pub(crate) async fn exercise_sdk_allocated_fragment_stages(source: &SnapshotRead
         if removed_indices.is_empty() && new_indices.len() == scope.len()
             && new_indices.iter().all(|segment| candidate.sdk_segments.iter().any(|(_, uuid)| *uuid == segment.uuid))));
     assert!(source.prepare_sdk_scalar_index(&grant, spill, &scope[..scope.len() - 1]).await.is_err());
+    if scope.len() == 3 {
+        let mut partial_grant = grant.clone();
+        partial_grant.intent = "e".repeat(64);
+        partial_grant.transaction_uuid = Uuid::from_u128(4);
+        let mut partial = source.prepare_sdk_scalar_candidate(&partial_grant, spill, &scope[..2], Some(scope[2]))
+            .await.unwrap();
+        assert_eq!(partial.rows, rows - scope[2].1);
+        let transaction = lance_table::transaction::Transaction::try_from(
+            pb::Transaction::decode(partial.frozen.transaction_bytes.as_slice()).unwrap()).unwrap();
+        assert!(matches!(transaction.operation, Operation::CreateIndex { new_indices, removed_indices }
+            if removed_indices.is_empty() && new_indices.len() == 2
+                && new_indices.iter().all(|index| index.fragment_bitmap.as_ref().is_some_and(|fragments|
+                    fragments.len() == 1 && !fragments.contains(scope[2].0)))));
+        assert!(source.prepare_sdk_scalar_candidate(&grant, spill, &scope[..2], Some(scope[0])).await.is_err());
+        assert!(source.prepare_sdk_scalar_candidate(&grant, spill, &scope[..2],
+            Some((scope[2].0, scope[2].1 + 1))).await.is_err());
+        let (reopened, transaction) = reopen_sdk_fixture_candidate(source, &partial, &partial_grant).await;
+        assert_eq!(observe_sdk_scalar_candidate(source, &reopened, &transaction,
+            partial.frozen.transaction_sha256, &partial_grant, &scope[..2], &partial.sdk_segments, Some(scope[2]))
+            .await.unwrap(), partial.rows);
+        assert!(observe_sdk_scalar_candidate(source, &reopened, &transaction,
+            partial.frozen.transaction_sha256, &partial_grant, &scope[..2], &partial.sdk_segments, None)
+            .await.is_err());
+        partial.retire().unwrap();
+    }
     let size: u64 = candidate.outputs().iter().map(|output| output.size()).sum();
     let count = candidate.outputs().len();
     grant.output_bytes = size - 1;
@@ -798,45 +872,18 @@ pub(crate) async fn exercise_sdk_allocated_fragment_stages(source: &SnapshotRead
     grant.output_objects = count - 1;
     assert!(source.prepare_sdk_scalar_index(&grant, spill, &scope).await.is_err());
     grant.output_objects = MAX_PARTITION_REQUIREMENTS;
-    let storage: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
-    let root = source.objects.root(None).unwrap().clone();
-    let mut receipts = source.objects.receipts.clone();
-    for file in candidate.outputs() {
-        let mut stream = file.chunks().await.unwrap();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = stream.try_next().await.unwrap() { bytes.extend_from_slice(&chunk); }
-        assert_eq!(bytes.len() as u64, file.size());
-        assert_eq!(<[u8; 32]>::from(Sha256::digest(&bytes)), file.sha256);
-        let path = Path::from_iter(root.parts().chain(Path::parse(&file.relative).unwrap().parts()));
-        storage.put(&path, bytes.into()).await.unwrap();
-        let meta = crate::control_metadata::observe(storage.as_ref(), &path, None).await.unwrap();
-        assert!(receipts.insert((None, path), ExactObject::new(storage.clone(), meta, IO_CHUNK).unwrap()).is_none());
-    }
-    let transaction_path = root.clone().join("_transactions").join(candidate.frozen.transaction_file.as_str());
-    storage.put(&transaction_path, candidate.frozen.transaction_bytes.clone().into()).await.unwrap();
-    let transaction_meta = crate::control_metadata::observe(storage.as_ref(), &transaction_path, None).await.unwrap();
-    let transaction = ExactObject::new(storage.clone(), transaction_meta, IO_CHUNK).unwrap();
-    let manifest_path = root.clone().join("_pangrova").join("prepared").join(format!("{}.manifest", grant.intent));
-    storage.put(&manifest_path, candidate.frozen.manifest_bytes.clone().into()).await.unwrap();
-    let manifest_meta = crate::control_metadata::observe(storage.as_ref(), &manifest_path, None).await.unwrap();
-    let manifest = ExactObject::new(storage, manifest_meta, IO_CHUNK).unwrap();
-    let reopened = SnapshotReadSession::open(SnapshotReadInput {
-        membership: ReadMembership::CatalogV1 { id: grant.intent.clone(),
-            schema_sha256: legacy_digest(&source.schema()).unwrap() },
-        version: candidate.frozen.version, manifest_sha256: candidate.frozen.candidate_manifest_sha256,
-        manifest, dataset_root: root, bases: HashMap::new(), objects: receipts,
-    }, source.row_budget, source.metadata_budget, source.decoded_budget).await.unwrap();
+    let (reopened, transaction) = reopen_sdk_fixture_candidate(source, &candidate, &grant).await;
     let mut reassigned = candidate.sdk_segments.clone();
     let first = reassigned[0].1;
     reassigned[0].1 = reassigned[1].1;
     reassigned[1].1 = first;
     let exact_sha = candidate.frozen.transaction_sha256;
     assert!(observe_sdk_scalar_candidate(source, &reopened, &transaction, exact_sha,
-        &grant, &scope, &reassigned).await.is_err());
+        &grant, &scope, &reassigned, None).await.is_err());
     assert!(observe_sdk_scalar_candidate(source, &reopened, &transaction, [0; 32],
-        &grant, &scope, &candidate.sdk_segments).await.is_err());
+        &grant, &scope, &candidate.sdk_segments, None).await.is_err());
     assert_eq!(observe_sdk_scalar_candidate(source, &reopened, &transaction, exact_sha,
-        &grant, &scope, &candidate.sdk_segments).await.unwrap(), rows);
+        &grant, &scope, &candidate.sdk_segments, None).await.unwrap(), rows);
     candidate.retire().unwrap();
 
 }
@@ -860,7 +907,7 @@ pub(crate) async fn exercise_frozen_scalar_roster(original: &Manifest, segments:
         metadata_bytes: MAX_METADATA_BYTES,
     };
     let kind = IndexBuildKind::ScalarI64;
-    let frozen = freeze_index_candidate(original, [0x41; 32], &ordered, &grant, kind, None).await.unwrap();
+    let frozen = freeze_index_candidate(original, [0x41; 32], &ordered, &grant, kind, None, None).await.unwrap();
     assert_eq!(frozen.version, original.version + 1);
     let transaction = lance_table::transaction::Transaction::try_from(
         pb::Transaction::decode(frozen.transaction_bytes.as_slice()).unwrap()).unwrap();
@@ -869,13 +916,13 @@ pub(crate) async fn exercise_frozen_scalar_roster(original: &Manifest, segments:
             && new_indices.iter().zip(&ordered).all(|(actual, expected)|
                 pb::IndexMetadata::from(actual) == pb::IndexMetadata::from(expected))));
 
-    assert!(require_frozen_index_roster(original, &ordered[..ordered.len() - 1], &grant, kind, None).is_err());
+    assert!(require_frozen_index_roster(original, &ordered[..ordered.len() - 1], &grant, kind, None, None).is_err());
     let mut wrong_order = ordered.clone();
     wrong_order.reverse();
-    assert!(require_frozen_index_roster(original, &wrong_order, &grant, kind, None).is_err());
+    assert!(require_frozen_index_roster(original, &wrong_order, &grant, kind, None, None).is_err());
     let mut overlap = ordered.clone();
     overlap[1].fragment_bitmap = overlap[0].fragment_bitmap.clone();
-    assert!(require_frozen_index_roster(original, &overlap, &grant, kind, None).is_err());
+    assert!(require_frozen_index_roster(original, &overlap, &grant, kind, None, None).is_err());
 }
 
 /// Independently reopen the actual candidate and its original accepted base.
@@ -886,7 +933,7 @@ pub(crate) async fn observe_scalar_candidate(
     transaction_sha256: [u8; 32], grant: &ScalarBuildGrant, second: Option<Uuid>,
 ) -> Result<u64> {
     observe_index_candidate(original, candidate, transaction, transaction_sha256,
-        grant, IndexBuildKind::ScalarI64, second, None).await
+        grant, IndexBuildKind::ScalarI64, second, None, None).await
 }
 
 pub(crate) async fn observe_official_search_candidate(
@@ -894,26 +941,26 @@ pub(crate) async fn observe_official_search_candidate(
     transaction_sha256: [u8; 32], grant: &IndexBuildGrant, kind: OfficialSearchKind,
 ) -> Result<u64> {
     observe_index_candidate(original, candidate, transaction, transaction_sha256,
-        grant, IndexBuildKind::Search(kind), None, None).await
+        grant, IndexBuildKind::Search(kind), None, None, None).await
 }
 
 pub(crate) async fn observe_sdk_scalar_candidate(
     original: &SnapshotReadSession, candidate: &SnapshotReadSession, transaction: &ExactObject,
     transaction_sha256: [u8; 32], grant: &ScalarBuildGrant, fragments: &[(u32, u64)],
-    assigned: &[(u32, Uuid)],
+    assigned: &[(u32, Uuid)], residual: Option<(u32, u64)>,
 ) -> Result<u64> {
-    require_sdk_fragment_scope(&original.manifest, fragments, grant)?;
+    require_sdk_fragment_scope(&original.manifest, fragments, residual, grant)?;
     if !assigned.iter().map(|(fragment, _)| fragment).eq(fragments.iter().map(|(fragment, _)| fragment)) {
         return Err(invalid("Observed SDK BTree roster differs from its original fragment assignment"));
     }
     observe_index_candidate(original, candidate, transaction, transaction_sha256, grant,
-        IndexBuildKind::ScalarI64, None, Some(assigned)).await
+        IndexBuildKind::ScalarI64, None, Some(assigned), residual).await
 }
 
 async fn observe_index_candidate(
     original: &SnapshotReadSession, candidate: &SnapshotReadSession, transaction: &ExactObject,
     transaction_sha256: [u8; 32], grant: &IndexBuildGrant, kind: IndexBuildKind, second: Option<Uuid>,
-    sdk_roster: Option<&[(u32, Uuid)]>,
+    sdk_roster: Option<&[(u32, Uuid)]>, residual: Option<(u32, u64)>,
 ) -> Result<u64> {
     use lance_table::transaction::Transaction;
     let fragments = original.require_index_build(grant, kind).await?;
@@ -957,7 +1004,7 @@ async fn observe_index_candidate(
         return Err(invalid("Observed candidate differs from its original exact index roster"));
     }
     let index = &page.segments[0];
-    require_frozen_index_roster(base, page.segments, grant, kind, sdk_roster)?;
+    require_frozen_index_roster(base, page.segments, grant, kind, sdk_roster, residual.map(|(id, _)| id))?;
     if second.is_some() {
         for (segment, fragment) in page.segments.iter().zip(&fragments) {
             if segment.fragment_bitmap.as_ref().is_none_or(|coverage|
@@ -992,6 +1039,8 @@ async fn observe_index_candidate(
         return Err(invalid("Observed scalar transaction differs from its exact original segment"));
     }
     let paths = match kind {
+        IndexBuildKind::ScalarI64 if residual.is_some() => candidate.plan_scalar_exact_residual(
+            candidate.manifest_sha256, grant.field).await?,
         IndexBuildKind::ScalarI64 if multi => candidate.plan_scalar_contributors(
             candidate.manifest_sha256, grant.field, expected.len()).await?,
         IndexBuildKind::ScalarI64 => candidate.plan_indexed_i64(candidate.manifest_sha256, grant.field).await?,
@@ -1012,6 +1061,9 @@ async fn observe_index_candidate(
         }
     }
     match kind {
+        IndexBuildKind::ScalarI64 if residual.is_some() => candidate.observe_scalar_i64_admitted_coverage(
+            candidate.manifest_sha256, grant.field, &expected, residual.as_slice()).await
+                .map(|(covered, _)| covered),
         IndexBuildKind::ScalarI64 if multi => candidate.observe_scalar_i64_roster(
             candidate.manifest_sha256, grant.field, &expected).await,
         IndexBuildKind::ScalarI64 => candidate.observe_scalar_i64_coverage(

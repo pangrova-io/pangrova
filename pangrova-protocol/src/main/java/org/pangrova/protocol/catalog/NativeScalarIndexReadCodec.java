@@ -64,7 +64,8 @@ public final class NativeScalarIndexReadCodec {
                 .setMetadataBudgetBytes(Math.min(limits.metadataBytes(),
                         NativeDatasetReadReceiptPort.MAX_INDEX_METADATA_BYTES))
                 .setManifestOnly(NativeDatasetReadReceiptCodec.encodeSelected(snapshot, original, List.of()));
-        if (profile == NativeScalarIndexReadProfile.EXACT_TWO) request.setMaxIndexContributors(2);
+        if (profile != NativeScalarIndexReadProfile.SINGLE) request.setMaxIndexContributors(2);
+        if (profile == NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL) request.setExactResidual(true);
         var result = request.build();
         requirePlan(result, catalog, profile);
         limits.requireCurrent();
@@ -118,6 +119,7 @@ public final class NativeScalarIndexReadCodec {
                 || !result.getAcceptedSnapshot().equals(original.getAcceptedSnapshot())
                 || !result.hasFieldId() || result.getFieldId() != original.getFieldId()
                 || !exactRoster(profile, result.getSegmentUuid(), result.getContributorUuidsList())
+                || !exactResidual(profile, result.getResidualCoverageSha256())
                 || result.getPhysicalRows() <= 0
                 || result.getPhysicalRows() > MAX_ROWS || result.getObjectsCount() <= 0
                 || result.getObjectsCount() > MAX_SELECTED_OBJECTS
@@ -174,6 +176,7 @@ public final class NativeScalarIndexReadCodec {
         var selection = LanceScalarIndexReadSelection.newBuilder().setAcceptedSnapshot(original.getAcceptedSnapshot())
                 .setFieldId(plan.getFieldId()).setFieldName(plan.getFieldName()).setSegmentUuid(plan.getSegmentUuid())
                 .addAllContributorUuids(plan.getContributorUuidsList())
+                .setResidualCoverageSha256(plan.getResidualCoverageSha256())
                 .setEqualsI64(equality).setPhysicalRows(plan.getPhysicalRows())
                 .setExactReadReceipts(wire.toBuilder().addAllPhysicalProjection(plan.getPhysicalProjectionList()))
                 .build();
@@ -195,6 +198,7 @@ public final class NativeScalarIndexReadCodec {
                 || !selection.hasExactReadReceipts() || !selection.hasFieldId() || selection.getFieldId() < 0
                 || !validField(selection.getFieldName()) || !selection.hasEqualsI64()
                 || !exactRoster(profile, selection.getSegmentUuid(), selection.getContributorUuidsList())
+                || !exactResidual(profile, selection.getResidualCoverageSha256())
                 || selection.getPhysicalRows() <= 0
                 || selection.getPhysicalRows() > MAX_ROWS || selection.getExactReadReceipts().getObjectsCount() <= 0
                 || selection.getExactReadReceipts().getObjectsCount() > MAX_SELECTED_OBJECTS
@@ -359,10 +363,15 @@ public final class NativeScalarIndexReadCodec {
     }
 
     private static void requireLimit(NativeScalarIndexReadProfile profile, LanceScalarIndexReadPlanRequest request) {
-        if (profile == NativeScalarIndexReadProfile.SINGLE ? request.hasMaxIndexContributors()
-                : !request.hasMaxIndexContributors() || request.getMaxIndexContributors() != 2) {
+        boolean multi = profile != NativeScalarIndexReadProfile.SINGLE;
+        if (request.hasMaxIndexContributors() != multi || (multi && request.getMaxIndexContributors() != 2)
+                || request.getExactResidual() != (profile == NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL)) {
             throw invalid("Scalar plan contributor count differs from its original read profile");
         }
+    }
+
+    private static boolean exactResidual(NativeScalarIndexReadProfile profile, ByteString coverage) {
+        return profile == NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL ? coverage.size() == 32 : coverage.isEmpty();
     }
 
     private static boolean exactRoster(NativeScalarIndexReadProfile profile, ByteString single,

@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag;
 
+import com.google.protobuf.ByteString;
+
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.BiPredicate;
@@ -97,13 +99,24 @@ public final class NativeReadReceiptPorts {
 
     /** Actual private host proof, not a credential or a new retained snapshot lease. */
     public record ScalarQualification(ConnectorQueryAuthority owner, SourceRetentionIdentity publication,
-            SnapshotPinOwner originalPin, int fieldId, NativeDatasetReadReceiptPort.ScalarReadTarget worker) {
+            SnapshotPinOwner originalPin, int fieldId, NativeDatasetReadReceiptPort.ScalarReadTarget worker,
+            ByteString residualSha256) {
+        public ScalarQualification(ConnectorQueryAuthority owner, SourceRetentionIdentity publication,
+                SnapshotPinOwner originalPin, int fieldId, NativeDatasetReadReceiptPort.ScalarReadTarget worker) {
+            this(owner, publication, originalPin, fieldId, worker, ByteString.EMPTY);
+        }
+
         public ScalarQualification {
             Objects.requireNonNull(owner);
             Objects.requireNonNull(publication);
             Objects.requireNonNull(originalPin);
             Objects.requireNonNull(worker);
-            if (fieldId < 0) throw new IllegalArgumentException("Missing original scalar field ID");
+            Objects.requireNonNull(residualSha256);
+            int coverageBytes = worker.profile() == org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile
+                    .EXACT_TWO_RESIDUAL ? 32 : 0;
+            if (fieldId < 0 || residualSha256.size() != coverageBytes) {
+                throw new IllegalArgumentException("Scalar read lacks its original observed field and coverage");
+            }
         }
     }
 

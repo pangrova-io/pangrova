@@ -178,7 +178,8 @@ public final class NativeScalarIndexControl implements AutoCloseable {
             var envelope = response(response);
             if (envelope.getSuccess()) {
                 var result = envelope.getPayload().unpack(LanceScalarIndexObserveResult.class);
-                if (!result.getSdkJoined() || !result.getCompleteCoverage()
+                if (!result.getSdkJoined() || result.getCompleteCoverage() == original.hasSdkResidualFragment()
+                        || result.hasResidualCoverageSha256() != original.hasSdkResidualFragment()
                         || !result.getProposalFingerprint().equals(original.getProposalFingerprint())
                         || !result.getPrepareResponseSha256().equals(request.getPrepareResponseSha256())
                         || !result.getObserveRequestSha256().equals(ProtocolChecksums.sha256(request.toByteArray()))) {

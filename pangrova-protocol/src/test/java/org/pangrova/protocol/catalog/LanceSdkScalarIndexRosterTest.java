@@ -28,6 +28,25 @@ class LanceSdkScalarIndexRosterTest {
     private static final List<Fragment> ORIGINAL = List.of(A, B, C);
 
     @Test
+    void residualCoverageMatchesTheIndependentNativeFrame() {
+        var uncovered = org.pangrova.protocol.v2.LanceScalarIndexSdkFragment.newBuilder()
+                .setFragmentId(8).setVisibleRows(5);
+        var request = LanceScalarIndexPrepareRequest.newBuilder()
+                .setKind(LanceScalarIndexKind.LANCE_SCALAR_INDEX_KIND_BTREE)
+                .setMaximumIndexMembers(5).setExpectedRows(13)
+                .addAllSdkFragments(LanceSdkScalarIndexRosterWire.encodeScope(
+                        List.of(new Fragment(2, 3), new Fragment(4, 5))))
+                .setSdkResidualFragment(uncovered).build();
+        var manifest = java.util.HexFormat.of().parseHex("ab".repeat(32));
+        assertThat(java.util.HexFormat.of().formatHex(LanceSdkScalarIndexRosterWire.residualCoverageSha256(
+                request, manifest, List.of(SECOND, FIRST))))
+                .isEqualTo("e0586ab9ee9ed9fbf75be2d5eac1861995132efd97bc9606f26e24b6641d8a58");
+        assertThatThrownBy(() -> LanceSdkScalarIndexRosterWire.requireOriginalScope(
+                request.toBuilder().setSdkResidualFragment(uncovered.setFragmentId(2)).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void joinsThreeSdkIdsIndependentlyOfArrivalOrder() {
         var a = segment(A, FIRST);
         var b = segment(B, SECOND);

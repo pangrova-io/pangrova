@@ -57,7 +57,8 @@ final class ScalarIndexSameRunnerQualification {
             OrdinaryPublicationNativeQualification.Deployment deployment, ActualNativeTaskFixture nativeWorker,
             TaskManager producerTasks,
             LanceOrdinaryFileOwnerIntegrationTest.Original original, List<ExactReceipt> priorData,
-            List<Integer> rows, StaticCredentialsProvider credentials, Path directory, int segments) throws Exception {
+            List<Integer> rows, StaticCredentialsProvider credentials, Path directory, int segments, boolean residual)
+            throws Exception {
         // These are ordinary legitimate grants on the isolated original source, not a replacement permission model.
         try (var connection = db.getConnection(); var statement = connection.createStatement()) {
             statement.execute("""
@@ -72,8 +73,17 @@ final class ScalarIndexSameRunnerQualification {
         var catalog = sourceAuthority(db, original, owner);
         var base = OrdinaryPublicationAcceptanceProbe.scalarIndexProposal(catalog, original.output(), execution,
                 0, new LanceScalarIndexProposal.Budget(8 * MIB, 8 * MIB, 16, 4 * MIB));
-        var proposal = segments == 3 ? base.withSdkFragments(originalSdkFragments(base, catalog, original,
-                priorData, credentials, directory.resolve("index-base-sdk-scope"))) : base.withSegmentCount(segments);
+        LanceScalarIndexProposal proposal;
+        if (segments == 3 || residual) {
+            var fragments = originalSdkFragments(base, catalog, original, priorData, credentials,
+                    directory.resolve("index-base-sdk-scope")).stream()
+                    .sorted(java.util.Comparator.comparingLong(Fragment::id)).toList();
+            proposal = residual ? base.withSdkFragments(fragments.subList(0, 2),
+                            java.util.Optional.of(fragments.get(2)))
+                    : base.withSdkFragments(fragments);
+        } else {
+            proposal = base.withSegmentCount(segments);
+        }
         assertThat(proposal.sourceData()).containsExactlyInAnyOrderElementsOf(priorData);
         assertThat(proposal.source().table().rows()).isEqualTo(rows.size());
         var registry = new JdbcWorkerRegistry(db);
@@ -81,7 +91,7 @@ final class ScalarIndexSameRunnerQualification {
         var registrySource = registry.getWorker(producer.id()).orElseThrow();
         String secret = UUID.randomUUID().toString();
         var observerDirectory = Files.createDirectory(directory.resolve("scalar-observer"));
-        var child = launchObserver(observerDirectory, deployment, secret, segments);
+        var child = launchObserver(observerDirectory, deployment, secret, segments, residual);
         try {
             ScalarIndexNativeWorkerFixture.await(observerDirectory.resolve("identity.properties"),
                     Duration.ofMinutes(2), child);
@@ -125,7 +135,7 @@ final class ScalarIndexSameRunnerQualification {
                 ScalarIndexNativeWorkerFixture.await(observerDirectory.resolve("running"), Duration.ofMinutes(2),
                         child);
                 producerWorker.start(producer.id(), producerTasks, deployment.catalogs(),
-                        producerControl.reporter(), secret, true, segments);
+                        producerControl.reporter(), secret, true, segments, residual);
                 var accepted = publish(catalog, proposal, owner, anchors, original, credentials, secret,
                         producerEndpoint, producerIdentity, observerEndpoint, observer, wire);
                 assertThat(accepted.reference().version()).isEqualTo(proposal.source().reference().version() + 1);
@@ -133,8 +143,9 @@ final class ScalarIndexSameRunnerQualification {
                 var reopened = catalog.reopenIssuedIndex(base).orElseThrow();
                 assertThat(reopened.firstDispatch()).isFalse();
                 var recorded = reopened.request().proposal();
-                if (segments == 3) assertThat(recorded.sdkFragments()).hasSize(3);
+                if (segments == 3 || residual) assertThat(recorded.sdkFragments()).hasSize(segments);
                 else assertThat(recorded.segmentCount()).isEqualTo(segments);
+                assertThat(recorded.sdkResidual()).isEqualTo(proposal.sdkResidual());
                 assertThat(reopened.request().proposal().fingerprint()).isEqualTo(proposal.fingerprint());
                 assertThat(reopened.joined()).isPresent();
                 var members = new ArrayList<ExactReceipt>();
@@ -157,7 +168,7 @@ final class ScalarIndexSameRunnerQualification {
                     ScalarIndexSelectedReadQualification.verify(nativeWorker, producerTasks, registry, retainedCatalog,
                             original.descriptor(), accepted, proposal.fieldId(),
                             new ScalarIndexSelectedReadQualification.ReadOwner(anchors, readOwner), secret,
-                            rows, segments);
+                            rows, segments, residual);
                 }
                 try (var provider = new S3ObjectStoreAccessorProvider(credentials)) {
                     OrdinaryAcceptedReadQualification.verifyI64(catalog, accepted.reference(), members,
@@ -245,14 +256,14 @@ final class ScalarIndexSameRunnerQualification {
     }
 
     private static Process launchObserver(Path directory, OrdinaryPublicationNativeQualification.Deployment deployment,
-            String secret, int segments) throws Exception {
+            String secret, int segments, boolean residual) throws Exception {
         return new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-Xms128m", "-Xmx768m", "-XX:MaxDirectMemorySize=256m", "-Dio.netty.maxDirectMemory=0",
                 "--add-opens=java.base/java.nio=ALL-UNNAMED", "--add-opens=java.base/java.lang=ALL-UNNAMED",
                 "--add-opens=java.base/java.util=ALL-UNNAMED", "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
                 "-cp", System.getProperty("java.class.path"), ScalarIndexNativeWorkerFixture.class.getName(),
                 directory.toString(), WORKER, deployment.origin(), deployment.token(), secret, "scalar",
-                Integer.toString(segments))
+                Integer.toString(segments), Boolean.toString(residual))
                 .redirectErrorStream(true).redirectOutput(directory.resolve("observer.log").toFile()).start();
     }
 

@@ -126,15 +126,19 @@ fn original_grant(request: &LanceScalarIndexPrepareRequest) -> Result<(ScalarBui
 fn generated_fragment_scope(request: &LanceScalarIndexPrepareRequest) -> Result<Vec<(u32, u64)>> {
     let scope = request.sdk_fragments.iter().map(|fragment| (fragment.fragment_id, fragment.visible_rows))
         .collect::<Vec<_>>();
-    if scope.is_empty() { return Ok(scope); }
+    let residual = request.sdk_residual_fragment.as_ref().map(|item| (item.fragment_id, item.visible_rows));
+    if scope.is_empty() && residual.is_none() { return Ok(scope); }
     if !request.second_segment_uuid.is_empty() || scope.len() < 2
-        || scope.len() > index_query::MAX_QUERY_FRAGMENTS || scope.len() > request.maximum_index_members as usize
+        || scope.len() + residual.is_some() as usize > index_query::MAX_QUERY_FRAGMENTS
+        || scope.len() > request.maximum_index_members as usize
         || scope.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+        || residual.is_some_and(|(id, count)| scope.len() != 2 || count == 0
+            || scope.iter().any(|(fragment, _)| *fragment == id))
     {
         return Err("SDK BTree preparation mixes profiles or has a noncanonical fragment scope".into());
     }
-    let total = scope.iter().try_fold(0u64, |rows, (_, count)| {
-        rows.checked_add(*count).filter(|_| *count > 0).ok_or("Invalid SDK BTree fragment row count")
+    let total = scope.iter().copied().chain(residual).try_fold(0u64, |rows, (_, count)| {
+        rows.checked_add(count).filter(|_| count > 0).ok_or("Invalid SDK BTree fragment row count")
     })?;
     if total != request.expected_rows {
         return Err("SDK BTree fragment scope differs from its exact original row population".into());
@@ -257,6 +261,9 @@ pub(crate) async fn prepare_scalar_stage(
         let session = open_complete_original(&source, &request, accepted, local_decoded_bytes, &task).await?;
         if sdk_fragments.is_empty() {
             session.prepare_scalar_index(&grant, spill, second).await
+        } else if let Some(residual) = &request.sdk_residual_fragment {
+            session.prepare_sdk_scalar_candidate(&grant, spill, &sdk_fragments,
+                Some((residual.fragment_id, residual.visible_rows))).await
         } else {
             session.prepare_sdk_scalar_index(&grant, spill, &sdk_fragments).await
         }.map_err(|error| error.to_string())
@@ -377,6 +384,18 @@ struct ObserveScope<'a> {
     sdk_fragments: Vec<(u32, u64)>,
     sdk_ids: Vec<(u32, Uuid)>,
     sdk_roster_sha256: Option<[u8; 32]>,
+}
+
+impl ObserveScope<'_> {
+    fn residual_fragment(&self) -> Option<(u32, u64)> {
+        self.original.sdk_residual_fragment.as_ref().map(|item| (item.fragment_id, item.visible_rows))
+    }
+
+    fn residual_coverage_sha256(&self) -> Option<[u8; 32]> {
+        self.residual_fragment().map(|uncovered| index_query::residual_coverage_commitment(
+            self.expected_manifest_sha256, self.original.expected_rows,
+            &self.sdk_ids.iter().map(|(_, uuid)| *uuid).collect::<Vec<_>>(), &[uncovered]))
+    }
 }
 
 fn require_observe_scope(request: &LanceScalarIndexObserveRequest) -> Result<ObserveScope<'_>> {
@@ -514,7 +533,7 @@ pub(crate) async fn observe_scalar_index(
                 scope.expected_transaction_sha256, &grant, second).await
         } else {
             observe_sdk_scalar_candidate(&original, &candidate, &transaction,
-                scope.expected_transaction_sha256, &grant, &scope.sdk_fragments, &scope.sdk_ids).await
+                scope.expected_transaction_sha256, &grant, &scope.sdk_fragments, &scope.sdk_ids, scope.residual_fragment()).await
         }.map_err(|error| error.to_string())?;
         Ok(LanceScalarIndexObserveResult {
             proposal_fingerprint: scope.original.proposal_fingerprint.clone(),
@@ -529,6 +548,7 @@ pub(crate) async fn observe_scalar_index(
             original_data_members: original_members.clone(), index_members: request.index_members.clone(),
             complete_membership_sha256: Some(checksum(scope.complete_membership_sha256)),
             sdk_roster_sha256: scope.sdk_roster_sha256.map(checksum),
+            residual_coverage_sha256: scope.residual_coverage_sha256().map(checksum),
             sdk_joined: true,
         })
     }.await;
@@ -718,7 +738,9 @@ impl PreparedScalarStage {
             || observed.index_uuid != self.original.index_uuid || observed.transaction_uuid != self.original.transaction_uuid
             || observed.stable_field_id != self.original.stable_field_id || observed.field_name != self.original.field_name
             || observed.index_name != self.original.index_name || observed.kind != self.original.kind
-            || observed.indexed_rows != self.response.indexed_rows || !observed.complete_coverage || !observed.sdk_joined
+            || observed.indexed_rows != self.response.indexed_rows || !observed.sdk_joined
+            || observed.complete_coverage != scope.residual_fragment().is_none()
+            || observed.residual_coverage_sha256 != scope.residual_coverage_sha256().map(checksum)
             || digest32(observed.manifest_sha256.as_ref())? != self.stage.frozen.candidate_manifest_sha256
             || digest32(observed.transaction_sha256.as_ref())? != self.stage.frozen.transaction_sha256
             || scope.expected_manifest_sha256 != self.stage.frozen.candidate_manifest_sha256
@@ -889,6 +911,14 @@ pub(crate) mod official;
 #[cfg(test)]
 mod sdk_roster_wire_tests {
     use super::*;
+
+    #[test]
+    fn residual_coverage_commitment_matches_java_canonical_frame() {
+        let sha = index_query::residual_coverage_commitment(
+            [0xab; 32], 13, &[Uuid::from_u128(13), Uuid::from_u128(12)], &[(8, 5)]);
+        assert_eq!(sha.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            "e0586ab9ee9ed9fbf75be2d5eac1861995132efd97bc9606f26e24b6641d8a58");
+    }
 
     #[test]
     fn independent_commitment_matches_java_canonical_roster() {

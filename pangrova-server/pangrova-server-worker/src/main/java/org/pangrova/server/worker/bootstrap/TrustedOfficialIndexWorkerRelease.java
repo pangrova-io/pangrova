@@ -6,6 +6,7 @@ import org.pangrova.protocol.catalog.LanceOfficialIndexQualification;
 import org.pangrova.protocol.catalog.LanceScalarIndexWorkerQualification;
 import org.pangrova.protocol.catalog.LanceScalarIndexReadQualification;
 import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
+import org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -60,8 +61,9 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
             };
             var cohort = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarPublicationCohort(proof);
             var mode = switch (cohort.mode()) {
-                case RESERVED -> org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode.RESERVED;
-                case SDK_ASSIGNED -> org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode.SDK_ASSIGNED;
+                case RESERVED -> LanceScalarIndexIdentityMode.RESERVED;
+                case SDK_ASSIGNED -> LanceScalarIndexIdentityMode.SDK_ASSIGNED;
+                case SDK_ASSIGNED_RESIDUAL -> LanceScalarIndexIdentityMode.SDK_ASSIGNED_RESIDUAL;
             };
             return new LanceScalarIndexWorkerQualification(role, acceptance.acceptanceSha256(),
                     proof.observedArtifacts().inventorySha256(), cohort.segments(), mode);
@@ -75,6 +77,7 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
             var profile = switch (cohort.kind()) {
                 case SINGLE -> NativeScalarIndexReadProfile.SINGLE;
                 case EXACT_TWO -> NativeScalarIndexReadProfile.EXACT_TWO;
+                case EXACT_TWO_RESIDUAL -> NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL;
             };
             return new LanceScalarIndexReadQualification(acceptance.acceptanceSha256(),
                     proof.observedArtifacts().inventorySha256(), profile);

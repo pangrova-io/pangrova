@@ -52,6 +52,11 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         run(directory, "s3-index-sdk-three");
     }
 
+    @Test void actualIndependentNativeWorkersReadPartialScalarCoverageWithoutMissingOriginalRows(
+            @TempDir Path directory) throws Exception {
+        run(directory, "s3-index-sdk-residual");
+    }
+
     @Test void actualIndependentNativeWorkersBuildAndReadOriginalOfficialVectorIndex(@TempDir Path directory)
             throws Exception {
         run(directory, "s3-official-vector");

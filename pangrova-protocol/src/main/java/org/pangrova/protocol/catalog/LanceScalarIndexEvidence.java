@@ -137,6 +137,9 @@ public final class LanceScalarIndexEvidence {
                 .setExpectedRows(proposal.target().rows());
         if (!proposal.sdkFragments().isEmpty()) {
             wire.addAllSdkFragments(LanceSdkScalarIndexRosterWire.encodeScope(proposal.sdkFragments()));
+            proposal.sdkResidual().ifPresent(fragment -> wire.setSdkResidualFragment(
+                    org.pangrova.protocol.v2.LanceScalarIndexSdkFragment.newBuilder()
+                            .setFragmentId((int) fragment.id()).setVisibleRows(fragment.rows())));
         } else if (proposal.segmentCount() == 2) {
             wire.setSecondSegmentUuid(proposal.segmentIds().stream().filter(id -> !id.equals(proposal.indexId()))
                     .findFirst().orElseThrow().toString());
@@ -167,7 +170,8 @@ public final class LanceScalarIndexEvidence {
             var original = LanceScalarIndexPrepareRequest.parseFrom(originalBytes);
             var exact = original.getSdkFragmentsCount() == 0 ? base.forRecordedFingerprint(fingerprint)
                     : base.sdkFragments().isEmpty()
-                            ? base.withSdkFragments(LanceSdkScalarIndexRosterWire.requireOriginalScope(original))
+                            ? base.withSdkFragments(LanceSdkScalarIndexRosterWire.requireOriginalScope(original),
+                                    LanceSdkScalarIndexRosterWire.residualFragment(original))
                             : base;
             if (!Sha256Digests.equalSha256(exact.fingerprint(), fingerprint)) {
                 throw new IllegalArgumentException("Stored scalar index layout differs from the issued fingerprint");
@@ -239,7 +243,7 @@ public final class LanceScalarIndexEvidence {
         var expected = LanceScalarIndexPrepareResult.newBuilder().setProposalFingerprint(proposal.fingerprint())
                 .setPrepareRequestSha256(checksum(request.digest()))
                 .setIndexUuid(proposal.indexId().toString()).setTransactionUuid(proposal.transactionId().toString())
-                .setStableFieldId(proposal.fieldId()).setIndexedRows(proposal.target().rows())
+                .setStableFieldId(proposal.fieldId()).setIndexedRows(proposal.indexedRows())
                 .setManifestBytes(candidate.manifest())
                 .setManifestSha256(ProtocolChecksums.sha256(candidate.manifest()))
                 .setTransactionBytes(candidate.transaction())
@@ -459,12 +463,20 @@ public final class LanceScalarIndexEvidence {
                 .setIndexUuid(proposal.indexId().toString()).setTransactionUuid(proposal.transactionId().toString())
                 .setStableFieldId(proposal.fieldId()).setFieldName(proposal.fieldName())
                 .setIndexName(proposal.indexName())
-                .setKind(wireKind(proposal.kind())).setIndexedRows(proposal.target().rows())
-                .setCompleteCoverage(true).setManifestSha256(checksum(verified.manifest().sha256()))
+                .setKind(wireKind(proposal.kind())).setIndexedRows(proposal.indexedRows())
+                .setCompleteCoverage(proposal.sdkResidual().isEmpty())
+                .setManifestSha256(checksum(verified.manifest().sha256()))
                 .setTransactionSha256(checksum(verified.transaction().sha256()))
                 .setCompleteMembershipSha256(checksum(membership)).setSdkJoined(true);
-        original.prepared().candidate().sdkRoster().ifPresent(roster ->
-                expected.setSdkRosterSha256(checksum(roster.sha256())));
+        original.prepared().candidate().sdkRoster().ifPresent(roster -> {
+            expected.setSdkRosterSha256(checksum(roster.sha256()));
+            if (proposal.sdkResidual().isPresent()) {
+                var ids = roster.segments().stream().map(LanceSdkScalarIndexRoster.Segment::sdkId).toList();
+                expected.setResidualCoverageSha256(checksum(LanceSdkScalarIndexRosterWire.residualCoverageSha256(
+                        original.prepared().request().wire(),
+                        expected.getManifestSha256().getDigest().toByteArray(), ids)));
+            }
+        });
         proposal.sourceData().forEach(receipt ->
                 expected.addOriginalDataMembers(NativeDatasetReadReceiptCodec.encodeObject(root, receipt)));
         verified.indexMembers().forEach(receipt ->
@@ -516,6 +528,34 @@ public final class LanceScalarIndexEvidence {
      */
     public static List<UUID> acceptedSegments(AcceptedSourceSnapshot accepted, int fieldId, String field,
             byte[] observationBytes, byte[] resultBytes) {
+        return acceptedCoverage(accepted, fieldId, field, observationBytes, resultBytes, false).segments();
+    }
+
+    /** Inspect the persisted typed outcome; admission also verifies the full observation below. */
+    public static boolean isResidualObservation(byte[] stored) {
+        if (stored == null || stored.length > LanceScalarIndexCommandProof.MAX_BODY_BYTES) {
+            throw new IllegalArgumentException("Scalar publication lacks its bounded original observation");
+        }
+        try {
+            return LanceScalarIndexObserveResult.parseFrom(stored).hasResidualCoverageSha256();
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Stored accepted scalar observation is malformed", malformed);
+        }
+    }
+
+    public static AcceptedCoverage acceptedResidualCoverage(AcceptedSourceSnapshot accepted, int fieldId, String field,
+            byte[] observationBytes, byte[] resultBytes) {
+        return acceptedCoverage(accepted, fieldId, field, observationBytes, resultBytes, true);
+    }
+
+    public record AcceptedCoverage(List<UUID> segments, ByteString residualSha256) {
+        public AcceptedCoverage {
+            segments = List.copyOf(segments);
+        }
+    }
+
+    private static AcceptedCoverage acceptedCoverage(AcceptedSourceSnapshot accepted, int fieldId, String field,
+            byte[] observationBytes, byte[] resultBytes, boolean residual) {
         if (observationBytes == null || resultBytes == null
                 || observationBytes.length > LanceScalarIndexCommandProof.MAX_BODY_BYTES
                 || resultBytes.length > LanceScalarIndexCommandProof.MAX_BODY_BYTES) {
@@ -554,8 +594,14 @@ public final class LanceScalarIndexEvidence {
                     || !result.getIndexName().equals(original.getIndexName())
                     || original.getKind() != LanceScalarIndexKind.LANCE_SCALAR_INDEX_KIND_BTREE
                     || result.getKind() != original.getKind()
-                    || original.getExpectedRows() <= 0 || original.getExpectedRows() != result.getIndexedRows()
-                    || !result.getSdkJoined() || !result.getCompleteCoverage()
+                    || original.getExpectedRows() <= 0
+                    || result.getIndexedRows() <= 0
+                    || original.hasSdkResidualFragment() != residual || result.hasResidualCoverageSha256() != residual
+                    || original.getSdkResidualFragment().getVisibleRows() < 0
+                    || original.getSdkResidualFragment().getVisibleRows() >= original.getExpectedRows()
+                    || original.getExpectedRows() - original.getSdkResidualFragment().getVisibleRows()
+                            != result.getIndexedRows()
+                    || !result.getSdkJoined() || result.getCompleteCoverage() == residual
                     || !original.getExactReceipts().getObjectsList().equals(result.getOriginalDataMembersList())
                     || !request.getIndexMembersList().equals(result.getIndexMembersList())) {
                 throw new IllegalArgumentException("Scalar observation differs from the exact accepted publication");
@@ -570,10 +616,19 @@ public final class LanceScalarIndexEvidence {
                 if (!result.getSdkRosterSha256().equals(checksum(joined.sha256()))) {
                     throw new IllegalArgumentException("Accepted scalar observation lost its exact SDK roster");
                 }
-                return joined.segments().stream().map(LanceSdkScalarIndexRoster.Segment::sdkId)
+                var ids = joined.segments().stream().map(LanceSdkScalarIndexRoster.Segment::sdkId)
                         .sorted(Comparator.comparing(UUID::toString)).toList();
+                if (!residual) {
+                    return new AcceptedCoverage(ids, ByteString.EMPTY);
+                }
+                var expected = LanceSdkScalarIndexRosterWire.residualCoverageSha256(
+                        original, accepted.manifestSha256(), ids);
+                if (!result.getResidualCoverageSha256().equals(checksum(expected))) {
+                    throw new IllegalArgumentException("Scalar publication lost independent residual coverage");
+                }
+                return new AcceptedCoverage(ids, ByteString.copyFrom(expected));
             }
-            if (request.getSdkSegmentsCount() != 0 || result.hasSdkRosterSha256()) {
+            if (residual || request.getSdkSegmentsCount() != 0 || result.hasSdkRosterSha256()) {
                 throw new IllegalArgumentException("Legacy scalar observation unexpectedly contains an SDK roster");
             }
             var ids = new ArrayList<UUID>();
@@ -596,7 +651,8 @@ public final class LanceScalarIndexEvidence {
             if (members.size() != ids.size()) {
                 throw new IllegalArgumentException("Accepted scalar publication has incomplete segment evidence");
             }
-            return ids.stream().sorted(Comparator.comparing(UUID::toString)).toList();
+            var ordered = ids.stream().sorted(Comparator.comparing(UUID::toString)).toList();
+            return new AcceptedCoverage(ordered, ByteString.EMPTY);
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Stored accepted scalar observation is malformed", malformed);
         }

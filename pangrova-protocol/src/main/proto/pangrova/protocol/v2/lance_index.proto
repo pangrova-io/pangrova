@@ -57,6 +57,8 @@ message LanceScalarIndexPrepareRequest {
   // Nonempty only for SDK-assigned BTree builds; sorted exact original fragments.
   // Mutually exclusive with the historical deterministic two-segment contract.
   repeated LanceScalarIndexSdkFragment sdk_fragments = 25;
+  // Only the separately qualified partial BTree profile leaves this original fragment unindexed.
+  LanceScalarIndexSdkFragment sdk_residual_fragment = 26;
 }
 
 // Actual closed official stage member. This value does not authorize a provider write or carry index bytes.
@@ -149,6 +151,8 @@ message LanceScalarIndexObserveResult {
   bool sdk_joined = 17;
   // Optional commitment to the original joined physical roster, only for SDK-assigned builds.
   Checksum sdk_roster_sha256 = 18;
+  // Independent exact coverage commitment, absent for complete index coverage.
+  Checksum residual_coverage_sha256 = 19;
 }
 
 // Retire only the original local closed SDK stage after the host retained the actual

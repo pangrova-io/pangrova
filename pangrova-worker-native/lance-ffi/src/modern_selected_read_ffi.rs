@@ -47,6 +47,30 @@ const MAX_INDEX_ROWS: u64 = 4096;
 // still admits the signed singleton cohort until its independent successor.
 const MAX_SCALAR_CONTRIBUTORS: usize = 64;
 
+// This profile is chosen by a dedicated Native entrypoint and never inferred
+// from bytes supplied by a SQL caller. The host still owns signed admission.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalarReadLane {
+    Single,
+    ExactTwo,
+    ExactResidual,
+}
+
+impl ScalarReadLane {
+    fn contributor_limit(self) -> Option<usize> {
+        if self == Self::Single { None } else { Some(2) }
+    }
+
+    async fn plan(self, session: &SnapshotReadSession, manifest: [u8; 32], field: i32)
+        -> std::result::Result<crate::modern_read::index_query::ScalarIndexPlan, lance_core::Error> {
+        match self {
+            Self::Single => session.plan_indexed_i64(manifest, field).await,
+            Self::ExactTwo => session.plan_scalar_contributors(manifest, field, 2).await,
+            Self::ExactResidual => session.plan_scalar_exact_residual(manifest, field).await,
+        }
+    }
+}
+
 fn scalar_roster_limit(single: &[u8], roster: &[Vec<u8>], qualification: bool) -> Result<Option<usize>> {
     if roster.is_empty() && single.len() == 16 {
         return Ok(None);
@@ -484,7 +508,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_scalar_open(
     task: *mut LanceCSelectedReadTask, bytes: *const u8, len: usize,
     owners: *mut LanceCJoinedReadOwner, owner_count: usize,
 ) -> *mut LanceCSelectedPartition {
-    selected_scalar_open(task, bytes, len, owners, owner_count, false)
+    selected_scalar_open(task, bytes, len, owners, owner_count, ScalarReadLane::Single)
 }
 
 // Called only from Native after validating the exact Worker-local selected task.
@@ -493,11 +517,19 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_exact_two_scalar_open(
     task: *mut LanceCSelectedReadTask, bytes: *const u8, len: usize,
     owners: *mut LanceCJoinedReadOwner, owner_count: usize,
 ) -> *mut LanceCSelectedPartition {
-    selected_scalar_open(task, bytes, len, owners, owner_count, true)
+    selected_scalar_open(task, bytes, len, owners, owner_count, ScalarReadLane::ExactTwo)
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_selected_exact_residual_scalar_open(
+    task: *mut LanceCSelectedReadTask, bytes: *const u8, len: usize,
+    owners: *mut LanceCJoinedReadOwner, owner_count: usize,
+) -> *mut LanceCSelectedPartition {
+    selected_scalar_open(task, bytes, len, owners, owner_count, ScalarReadLane::ExactResidual)
 }
 
 fn selected_scalar_open(task: *mut LanceCSelectedReadTask, bytes: *const u8, len: usize,
-    owners: *mut LanceCJoinedReadOwner, owner_count: usize, exact_two: bool,
+    owners: *mut LanceCJoinedReadOwner, owner_count: usize, lane: ScalarReadLane,
 ) -> *mut LanceCSelectedPartition {
     ffi(ptr::null_mut(), || {
         let task = unsafe { task.as_ref() }.ok_or("Missing original scalar SDK task")?;
@@ -512,8 +544,10 @@ fn selected_scalar_open(task: *mut LanceCSelectedReadTask, bytes: *const u8, len
         if request.encode_to_vec().as_slice() != bytes || request.physical_rows == 0
             || request.physical_rows > task.row_bound.min(MAX_INDEX_ROWS)
         { return Err("Invalid original scalar selection identity or row bound".into()); }
-        let contributor_limit = scalar_roster_limit(&request.segment_uuid, &request.contributor_uuids, exact_two)?;
-        if contributor_limit != exact_two.then_some(2) {
+        let contributor_limit = scalar_roster_limit(&request.segment_uuid, &request.contributor_uuids,
+            lane != ScalarReadLane::Single)?;
+        let residual_len = if lane == ScalarReadLane::ExactResidual { 32 } else { 0 };
+        if contributor_limit != lane.contributor_limit() || request.residual_coverage_sha256.len() != residual_len {
             return Err("Scalar selection differs from the original locally qualified read profile".into());
         }
         let value = request.equals_i64.ok_or("Scalar query lacks its typed equality value")?;
@@ -529,16 +563,16 @@ fn selected_scalar_open(task: *mut LanceCSelectedReadTask, bytes: *const u8, len
             let session = open_index_manifest(task, &selection, &mut owners[0], HashMap::new()).await?;
             let columns = selection.projection.iter().map(String::as_str).collect::<Vec<_>>();
             session.require_scalar_projection(&columns).map_err(|error| error.to_string())?;
-            let plan = match contributor_limit {
-                None => session.plan_indexed_i64(selection.manifest.sha256, selection.field).await,
-                Some(limit) => session.plan_scalar_contributors(selection.manifest.sha256, selection.field, limit).await,
-            }.map_err(|error| error.to_string())?;
+            let plan = lane.plan(&session, selection.manifest.sha256, selection.field).await
+                .map_err(|error| error.to_string())?;
             let same_contributors = match contributor_limit {
                 None => plan.segment_uuid.as_bytes().as_slice() == request.segment_uuid.as_slice(),
                 Some(_) => plan.scalar_contributor_uuids().map(|uuid| uuid.as_slice())
                     .eq(request.contributor_uuids.iter().map(Vec::as_slice)),
             };
             if plan.rows != request.physical_rows || plan.field_name != request.field_name
+                || plan.residual_coverage_sha256().as_ref().map(|sha| sha.as_slice()).unwrap_or(&[])
+                    != request.residual_coverage_sha256.as_slice()
                 || !same_contributors || plan.objects.len() != selection.objects.len()
                 || plan.objects.iter().zip(&selection.objects).any(|(need, original)| need.base.is_some()
                     || need.path != original.path || need.expected_bytes.is_some_and(|size| size != original.bytes))
@@ -639,7 +673,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_official_index_open(
 pub(crate) unsafe extern "C" fn lance_ffi_plan_scalar_index_read(
     bytes: *const u8, len: usize, owner: *mut LanceCJoinedReadOwner, out: *mut LanceCBuffer,
 ) -> i32 {
-    plan_scalar_index_read(bytes, len, owner, out, false)
+    plan_scalar_index_read(bytes, len, owner, out, ScalarReadLane::Single)
 }
 
 // Called only by the Native host after validating the Worker-local planning evidence.
@@ -647,11 +681,18 @@ pub(crate) unsafe extern "C" fn lance_ffi_plan_scalar_index_read(
 pub(crate) unsafe extern "C" fn lance_ffi_plan_exact_two_scalar_index_read(
     bytes: *const u8, len: usize, owner: *mut LanceCJoinedReadOwner, out: *mut LanceCBuffer,
 ) -> i32 {
-    plan_scalar_index_read(bytes, len, owner, out, true)
+    plan_scalar_index_read(bytes, len, owner, out, ScalarReadLane::ExactTwo)
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_plan_exact_residual_scalar_index_read(
+    bytes: *const u8, len: usize, owner: *mut LanceCJoinedReadOwner, out: *mut LanceCBuffer,
+) -> i32 {
+    plan_scalar_index_read(bytes, len, owner, out, ScalarReadLane::ExactResidual)
 }
 
 fn plan_scalar_index_read(bytes: *const u8, len: usize, owner: *mut LanceCJoinedReadOwner,
-    out: *mut LanceCBuffer, exact_two: bool,
+    out: *mut LanceCBuffer, lane: ScalarReadLane,
 ) -> i32 {
     ffi(-1, || {
         if bytes.is_null() || len == 0 || len > MAX_PARTITION_WIRE_BYTES || owner.is_null() || out.is_null() {
@@ -662,8 +703,10 @@ fn plan_scalar_index_read(bytes: *const u8, len: usize, owner: *mut LanceCJoined
         if request.encode_to_vec().as_slice() != bytes || request.metadata_budget_bytes == 0
             || request.metadata_budget_bytes > METADATA_BUDGET
         { return Err("Invalid original scalar metadata plan bound".into()); }
-        let contributor_limit = requested_scalar_limit(request.max_index_contributors, exact_two)?;
-        if contributor_limit != exact_two.then_some(2) {
+        let contributor_limit = requested_scalar_limit(request.max_index_contributors, lane != ScalarReadLane::Single)?;
+        if contributor_limit != lane.contributor_limit()
+            || request.exact_residual != (lane == ScalarReadLane::ExactResidual)
+        {
             return Err("Scalar plan differs from the original locally qualified read profile".into());
         }
         remaining_commit_time(request.deadline_epoch_ms)?;
@@ -680,14 +723,14 @@ fn plan_scalar_index_read(bytes: *const u8, len: usize, owner: *mut LanceCJoined
             let session = open_index_manifest(&task, &selection, owner, HashMap::new()).await?;
             let projection = selection.projection.iter().map(String::as_str).collect::<Vec<_>>();
             session.require_scalar_projection(&projection).map_err(|error| error.to_string())?;
-            let plan = match contributor_limit {
-                None => session.plan_indexed_i64(selection.manifest.sha256, selection.field).await,
-                Some(limit) => session.plan_scalar_contributors(selection.manifest.sha256, selection.field, limit).await,
-            }.map_err(|error| error.to_string())?;
+            let plan = lane.plan(&session, selection.manifest.sha256, selection.field).await
+                .map_err(|error| error.to_string())?;
             let (segment_uuid, contributor_uuids) = match contributor_limit {
                 None => (plan.segment_uuid.as_bytes().to_vec(), Vec::new()),
                 Some(_) => (Vec::new(), plan.scalar_contributor_uuids().map(|uuid| uuid.to_vec()).collect()),
             };
+            let residual_coverage_sha256 = plan.residual_coverage_sha256()
+                .map(|sha| sha.to_vec()).unwrap_or_default();
             let mut objects = Vec::with_capacity(plan.objects.len());
             for need in plan.objects {
                 let path = need.path.as_ref().strip_prefix(selection.root.as_ref())
@@ -702,7 +745,7 @@ fn plan_scalar_index_read(bytes: *const u8, len: usize, owner: *mut LanceCJoined
             Ok::<_, String>(LanceScalarIndexReadPlanResult { accepted_snapshot: Some(selection.accepted),
                 field_id: Some(selection.field), segment_uuid, contributor_uuids,
                 physical_rows: plan.rows, physical_projection: selection.projection, objects, sdk_joined: false,
-                field_name: plan.field_name })
+                field_name: plan.field_name, residual_coverage_sha256 })
         });
         let joined = task.runtime.block_on(task.task.close()).map_err(|error| error.to_string());
         joined?;

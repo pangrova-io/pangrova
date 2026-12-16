@@ -137,6 +137,7 @@ public final class VerifiedDatasetDeployment {
         String single = "LANCE15:S3:STABLE_ID:BTREE:";
         String dual = "LANCE15:S3:STABLE_ID:BTREE_TWO:";
         String sdkThree = "LANCE15:S3:STABLE_ID:BTREE_SDK_EXACT_THREE:";
+        String residual = "LANCE15:S3:STABLE_ID:BTREE_SDK_TWO_WITH_EXACT_RESIDUAL:";
         if (cohort.startsWith(single) && cohort.length() > single.length()) {
             return new ScalarPublicationCohort(cohort.substring(single.length()), 1,
                     ScalarPublicationIdentityKind.RESERVED);
@@ -148,6 +149,10 @@ public final class VerifiedDatasetDeployment {
         if (cohort.startsWith(sdkThree) && cohort.length() > sdkThree.length()) {
             return new ScalarPublicationCohort(cohort.substring(sdkThree.length()), 3,
                     ScalarPublicationIdentityKind.SDK_ASSIGNED);
+        }
+        if (cohort.startsWith(residual) && cohort.length() > residual.length()) {
+            return new ScalarPublicationCohort(cohort.substring(residual.length()), 2,
+                    ScalarPublicationIdentityKind.SDK_ASSIGNED_RESIDUAL);
         }
         throw new IllegalArgumentException("Expected an independent exact S3 B-tree Worker cohort");
     }
@@ -169,11 +174,15 @@ public final class VerifiedDatasetDeployment {
         String cohort = acceptance.cohorts().iterator().next();
         String single = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY:";
         String dual = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY_TWO:";
+        String residual = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY_TWO_RESIDUAL:";
         if (cohort.startsWith(single) && cohort.length() > single.length()) {
             return new ScalarReadCohort(cohort.substring(single.length()), ScalarReadKind.SINGLE);
         }
         if (cohort.startsWith(dual) && cohort.length() > dual.length()) {
             return new ScalarReadCohort(cohort.substring(dual.length()), ScalarReadKind.EXACT_TWO);
+        }
+        if (cohort.startsWith(residual) && cohort.length() > residual.length()) {
+            return new ScalarReadCohort(cohort.substring(residual.length()), ScalarReadKind.EXACT_TWO_RESIDUAL);
         }
         throw new IllegalArgumentException("Unknown exact S3 B-tree selected-read cohort");
     }

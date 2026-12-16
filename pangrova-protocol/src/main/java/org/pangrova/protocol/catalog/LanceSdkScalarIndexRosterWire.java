@@ -1,6 +1,7 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.catalog.LanceScalarIndexCandidate.IndexMember;
 import org.pangrova.protocol.catalog.LanceSdkScalarIndexRoster.Fragment;
 import org.pangrova.protocol.catalog.LanceSdkScalarIndexRoster.Joined;
@@ -10,10 +11,13 @@ import org.pangrova.protocol.v2.LanceScalarIndexPrepareRequest;
 import org.pangrova.protocol.v2.LanceScalarIndexSdkFragment;
 import org.pangrova.protocol.v2.LanceScalarIndexSdkSegment;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 /** Canonical fragment and physical identity wire for the original BTree preparation and independent observation. */
@@ -57,10 +61,27 @@ public final class LanceSdkScalarIndexRosterWire {
         }
         long rows = 0;
         for (var fragment : source) rows = Math.addExact(rows, fragment.rows());
-        if (rows != request.getExpectedRows()) {
+        long originalRows = rows;
+        if (request.hasSdkResidualFragment()) {
+            var uncovered = request.getSdkResidualFragment();
+            long id = Integer.toUnsignedLong(uncovered.getFragmentId());
+            if (source.size() != 2 || uncovered.getVisibleRows() <= 0
+                    || !uncovered.getUnknownFields().asMap().isEmpty()
+                    || source.stream().anyMatch(fragment -> fragment.id() == id)) {
+                throw new IllegalArgumentException("SDK BTree residual scope overlaps its bounded cohort");
+            }
+            originalRows = Math.addExact(originalRows, uncovered.getVisibleRows());
+        }
+        if (originalRows != request.getExpectedRows()) {
             throw new IllegalArgumentException("SDK BTree scope lost original source rows");
         }
         return source;
+    }
+
+    static Optional<Fragment> residualFragment(LanceScalarIndexPrepareRequest request) {
+        if (!request.hasSdkResidualFragment()) return Optional.empty();
+        var fragment = request.getSdkResidualFragment();
+        return Optional.of(new Fragment(Integer.toUnsignedLong(fragment.getFragmentId()), fragment.getVisibleRows()));
     }
 
     /** Bind all actual durable member facts to the original fragment and SDK identity exactly once. */
@@ -101,8 +122,33 @@ public final class LanceSdkScalarIndexRosterWire {
         }
         var grant = new LanceScalarIndexProposal.Budget(request.getSourceReadBudgetBytes(),
                 request.getIndexWriteBudgetBytes(), request.getMaximumIndexMembers(), request.getMetadataBudgetBytes());
+        long indexedRows = Math.subtractExact(request.getExpectedRows(),
+                request.getSdkResidualFragment().getVisibleRows());
         return LanceSdkScalarIndexRoster.join(request.getProposalFingerprint(), canonicalId(request.getIndexUuid()),
-                canonicalId(request.getTransactionUuid()), request.getExpectedRows(), original, actual, grant);
+                canonicalId(request.getTransactionUuid()), indexedRows, original, actual, grant);
+    }
+
+    /** Derive the Native coverage commitment from the canonical prepared scope and actual joined IDs. */
+    public static byte[] residualCoverageSha256(LanceScalarIndexPrepareRequest original, byte[] manifestSha256,
+            List<UUID> joinedIds) {
+        requireOriginalScope(original);
+        if (!original.hasSdkResidualFragment() || manifestSha256.length != 32 || joinedIds.size() != 2
+                || joinedIds.get(0).equals(joinedIds.get(1))
+                || joinedIds.stream()
+                        .anyMatch(id -> id.getMostSignificantBits() == 0 && id.getLeastSignificantBits() == 0)) {
+            throw new IllegalArgumentException("Residual coverage requires the exact manifest and two joined IDs");
+        }
+        var digest = Sha256Digests.sha256();
+        digest.update("pangrova-lance-scalar-exact-residual-v1".getBytes(StandardCharsets.UTF_8));
+        digest.update(manifestSha256);
+        digest.update(ByteBuffer.allocate(16).putLong(original.getExpectedRows()).putLong(joinedIds.size()).array());
+        joinedIds.stream().sorted(Comparator.comparing(UUID::toString)).forEach(id ->
+                digest.update(ByteBuffer.allocate(16).putLong(id.getMostSignificantBits())
+                        .putLong(id.getLeastSignificantBits()).array()));
+        var residual = original.getSdkResidualFragment();
+        digest.update(ByteBuffer.allocate(2 * Long.BYTES + Integer.BYTES).putLong(1).putInt(residual.getFragmentId())
+                .putLong(residual.getVisibleRows()).array());
+        return digest.digest();
     }
 
     private static UUID canonicalId(String value) {

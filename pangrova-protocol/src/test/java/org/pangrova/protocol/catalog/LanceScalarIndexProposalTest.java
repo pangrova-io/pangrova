@@ -135,6 +135,21 @@ class LanceScalarIndexProposalTest {
         assertThatIllegalArgumentException().isThrownBy(() ->
                 LanceScalarIndexEvidence.reopenRequest(proposal, dualRequest.bytes()));
         verifySdkPreparedRoundTrip(proposal, catalog, security, lease, worker);
+        var covered = List.of(new LanceSdkScalarIndexRoster.Fragment(2, 10),
+                new LanceSdkScalarIndexRoster.Fragment(4, 10));
+        var partial = proposal.withSdkFragments(covered,
+                java.util.Optional.of(new LanceSdkScalarIndexRoster.Fragment(8, 12)));
+        var partialRequest = LanceScalarIndexEvidence.request(partial, catalog, security, lease, worker, 1);
+        assertThat(partial.indexedRows()).isEqualTo(20);
+        assertThat(partialRequest.wire().getExpectedRows()).isEqualTo(32);
+        assertThat(partialRequest.wire().getSdkResidualFragment().getVisibleRows()).isEqualTo(12);
+        assertThat(LanceScalarIndexEvidence.reopenProposal(proposal, partial.fingerprint(), partialRequest.bytes()))
+                .isEqualTo(partial);
+        assertThatIllegalArgumentException().isThrownBy(() -> LanceScalarIndexEvidence.reopenProposal(
+                proposal, partial.fingerprint(), partialRequest.wire().toBuilder().clearSdkResidualFragment()
+                        .build().toByteArray()));
+        assertThatIllegalArgumentException().isThrownBy(() -> proposal.withSdkFragments(covered,
+                java.util.Optional.of(new LanceSdkScalarIndexRoster.Fragment(4, 12))));
         var left = new LanceScalarIndexCandidate.IndexMember(
                 dual.segmentDirectories().get(0) + "/pages.lance", 300, "c".repeat(64));
         var right = new LanceScalarIndexCandidate.IndexMember(

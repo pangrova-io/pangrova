@@ -73,7 +73,7 @@ public record LanceScalarIndexCandidate(LanceScalarIndexProposal proposal, UUID 
             throw new IllegalArgumentException("SDK BTree stage lacks its original physical roster profile");
         }
         if (!proposal.indexId().equals(indexId) || !proposal.transactionId().equals(transactionId)
-                || proposal.fieldId() != fieldId || indexedRows != proposal.source().table().rows()
+                || proposal.fieldId() != fieldId || indexedRows != proposal.indexedRows()
                 || manifest.isEmpty() || transaction.isEmpty()
                 || Math.addExact((long) manifest.size(), transaction.size()) > proposal.budget().metadataBytes()) {
             throw new IllegalArgumentException("SDK candidate differs from its immutable scalar index proposal");

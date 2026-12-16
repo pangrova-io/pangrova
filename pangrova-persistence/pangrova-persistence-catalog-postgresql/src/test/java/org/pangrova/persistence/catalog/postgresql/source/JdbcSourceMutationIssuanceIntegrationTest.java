@@ -421,9 +421,18 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         verifySdkIndexIssuance(MigratedPostgres.create());
     }
 
+    @Test
+    void sdkResidualIndexRosterSurvivesOriginalOwnerRestart() throws Exception {
+        verifySdkIndexIssuance(MigratedPostgres.create(), true);
+    }
+
     /** Uses real PostgreSQL owner/race checks and typed SDK receipt fixtures, not real Native/S3 publication. */
     static void verifySdkIndexIssuance(DataSource source) throws Exception {
-        var fixture = fixture("scalar-sdk-index", source, 3);
+        verifySdkIndexIssuance(source, false);
+    }
+
+    static void verifySdkIndexIssuance(DataSource source, boolean residual) throws Exception {
+        var fixture = fixture(residual ? "scalar-sdk-residual" : "scalar-sdk-index", source, 3);
         var catalog = fixture.catalog();
         var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
         var table = base.table();
@@ -433,7 +442,9 @@ class JdbcSourceMutationIssuanceIntegrationTest {
                 catalog.acceptedExactClosure(base.reference()).orElseThrow(), members(catalog, base.reference()),
                 7, "label", "by_label", SourceScalarIndexKind.BTREE,
                 new LanceScalarIndexProposal.Budget(1024, 1024 * 1024, 8, 1024 * 1024));
-        var proposal = plain.withSdkFragments(List.of(new Fragment(2, 1), new Fragment(3, 1), new Fragment(5, 1)));
+        var fragments = List.of(new Fragment(2, 1), new Fragment(3, 1), new Fragment(5, 1));
+        var proposal = residual ? plain.withSdkFragments(fragments.subList(0, 2), Optional.of(fragments.get(2)))
+                : plain.withSdkFragments(fragments);
         var owner = fixture.owner().get();
         var lease = new LanceScalarIndexEvidence.Lease(owner.ownerId(), owner.ownerIncarnation(),
                 owner.fencingToken(), 1, owner.expiresAt().toEpochMilli());
@@ -457,6 +468,7 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         var recovered = restarted.reopenIssuedIndex(plain).orElseThrow();
         assertThat(recovered.invocation().invocationId()).isEqualTo(issued.invocation().invocationId());
         assertThat(recovered.request().bytes()).containsExactly(request.bytes());
+        assertThat(recovered.request().proposal().sdkResidual()).isEqualTo(proposal.sdkResidual());
         assertThat(recovered.joined().orElseThrow().wire()).isEqualTo(output);
         assertThat(recovered.firstDispatch()).isFalse();
         var different = LanceScalarIndexEvidence.prepared(request, sdkResult(request, 90));
@@ -471,7 +483,7 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         var result = LanceScalarIndexPrepareResult.newBuilder().setProposalFingerprint(proposal.fingerprint())
                 .setPrepareRequestSha256(ProtocolChecksums.sha256(ByteString.copyFrom(request.bytes())))
                 .setIndexUuid(proposal.indexId().toString()).setTransactionUuid(proposal.transactionId().toString())
-                .setStableFieldId(proposal.fieldId()).setIndexedRows(proposal.target().rows()).setSdkJoined(true)
+                .setStableFieldId(proposal.fieldId()).setIndexedRows(proposal.indexedRows()).setSdkJoined(true)
                 .setManifestBytes(MANIFEST).setManifestSha256(ProtocolChecksums.sha256(MANIFEST))
                 .setTransactionBytes(TRANSACTION).setTransactionSha256(ProtocolChecksums.sha256(TRANSACTION));
         for (var fragment : proposal.sdkFragments()) {

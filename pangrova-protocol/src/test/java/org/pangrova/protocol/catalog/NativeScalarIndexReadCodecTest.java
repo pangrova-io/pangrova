@@ -134,6 +134,26 @@ class NativeScalarIndexReadCodecTest {
                     .isInstanceOf(IllegalArgumentException.class);
         }
 
+        var residualProfile = NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL;
+        var residualRequest = NativeScalarIndexReadCodec.plan(snapshot, catalog, 7, List.of("key", "payload"),
+                NativeDatasetReadReceiptPort.ReadPlanningLimits.standard(), authority, residualProfile);
+        assertThat(residualRequest.getExactResidual()).isTrue();
+        var coverage = ByteString.copyFrom(new byte[32]);
+        var residualPlan = joined.toBuilder().setResidualCoverageSha256(coverage).build();
+        var residual = NativeScalarIndexReadCodec.bind(residualRequest, residualPlan, -42, authority, residualProfile);
+        assertThat(residual.getResidualCoverageSha256()).isEqualTo(coverage);
+        assertThat(NativeScalarIndexReadCodec.split("lake.data.table", residual, query, residualProfile)
+                .getDataObjectId()).isNotEqualTo(multiSplit.getDataObjectId());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                NativeScalarIndexReadCodec.requireSelection(residual, catalog, profile))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                NativeScalarIndexReadCodec.bind(residualRequest, joined, -42, authority, residualProfile))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                NativeScalarIndexReadCodec.bind(multiRequest, residualPlan, -42, authority, profile))
+                .isInstanceOf(IllegalArgumentException.class);
+
         // Zero and negative typed signed values may be selected legitimately.
         var zero = NativeScalarIndexReadCodec.bind(request, plan, 0, authority);
         assertThat(NativeScalarIndexReadCodec.split("lake.data.table", zero, query(0))

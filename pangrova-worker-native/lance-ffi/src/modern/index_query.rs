@@ -83,6 +83,22 @@ fn collect_exact_scalar_matches<F: Fn(u64) -> bool>(
     row_ids: Vec<u64>,
     segments: &[ScalarSegmentSelection<'_, F>],
 ) -> Result<(Vec<u64>, Vec<u64>)> {
+    collect_scalar_matches_with_residual(population, row_ids, segments, None)
+}
+
+/// Exact residual evidence comes from a filtered read of only these original uncovered fragments.
+/// Physical addresses cannot be borrowed from an indexed contributor or a different snapshot.
+struct ScalarResidualSelection<'a> {
+    fragments: &'a roaring::RoaringBitmap,
+    addresses: HashSet<u64>,
+}
+
+fn collect_scalar_matches_with_residual<F: Fn(u64) -> bool>(
+    population: Vec<u64>,
+    row_ids: Vec<u64>,
+    segments: &[ScalarSegmentSelection<'_, F>],
+    mut residual: Option<ScalarResidualSelection<'_>>,
+) -> Result<(Vec<u64>, Vec<u64>)> {
     if population.len() != row_ids.len() || population.len() > MAX_QUERY_ROWS as usize
         || segments.is_empty() || segments.len() > MAX_QUERY_FRAGMENTS
     {
@@ -105,22 +121,44 @@ fn collect_exact_scalar_matches<F: Fn(u64) -> bool>(
             .ok_or_else(|| invalid("Selected scalar cardinality exceeds its bounded population"))?;
     }
 
+    if let Some(scan) = &residual {
+        if scan.fragments.is_empty()
+            || scan.fragments.iter().any(|id| by_fragment.contains_key(&id))
+            || by_fragment.len() as u64 + scan.fragments.len() > MAX_QUERY_FRAGMENTS as u64
+        {
+            return Err(invalid("Selected scalar residual overlaps its original indexed coverage"));
+        }
+        expected = expected.checked_add(scan.addresses.len()).filter(|count| *count <= population.len())
+            .ok_or_else(|| invalid("Selected scalar residual exceeds its bounded population"))?;
+    }
     let mut remaining = segments.iter().map(|segment| segment.matches).collect::<Vec<_>>();
     let mut addresses = Vec::with_capacity(expected);
     let mut selected_ids = Vec::with_capacity(expected);
     for (address, id) in population.into_iter().zip(row_ids) {
-        let ordinal = *by_fragment.get(&((address >> 32) as u32))
-            .ok_or_else(|| invalid("Selected scalar population lacks its exact contributor"))?;
-        let segment = &segments[ordinal];
-        let query_id = if segment.address_domain { address } else { id };
-        if (segment.selected)(query_id) {
-            remaining[ordinal] = remaining[ordinal].checked_sub(1)
-                .ok_or_else(|| invalid("Selected scalar contributor exceeds its exact cardinality"))?;
+        let fragment = (address >> 32) as u32;
+        let matched = if let Some(ordinal) = by_fragment.get(&fragment).copied() {
+            let segment = &segments[ordinal];
+            let query_id = if segment.address_domain { address } else { id };
+            if segment.selected(query_id) {
+                remaining[ordinal] = remaining[ordinal].checked_sub(1)
+                    .ok_or_else(|| invalid("Selected scalar contributor exceeds its exact cardinality"))?;
+                true
+            } else {
+                false
+            }
+        } else if let Some(scan) = residual.as_mut().filter(|scan| scan.fragments.contains(fragment)) {
+            scan.addresses.remove(&address)
+        } else {
+            return Err(invalid("Selected scalar population lacks its exact contributor"));
+        };
+        if matched {
             addresses.push(address);
             selected_ids.push(id);
         }
     }
-    if remaining.iter().any(|count| *count != 0) {
+    if remaining.iter().any(|count| *count != 0)
+        || residual.is_some_and(|scan| !scan.addresses.is_empty())
+    {
         return Err(invalid("Selected scalar result differs from its accepted contributor population"));
     }
     Ok((addresses, selected_ids))
@@ -167,6 +205,37 @@ mod coverage_tests {
         ]).unwrap();
         assert_eq!(addresses, vec![b, a]);
         assert_eq!(ids, vec![140, 240]);
+    }
+
+    #[test]
+    fn residual_requires_population_budget_and_one_complete_page_row() {
+        let reserve = 2 * RESIDUAL_ROW_RESERVATION;
+        assert!(residual_page_budget(2, reserve).is_err());
+        assert!(residual_page_budget(2, reserve + SCALAR_PAGE_ROW_BYTES - 1).is_err());
+        assert_eq!(residual_page_budget(2, reserve + SCALAR_PAGE_ROW_BYTES).unwrap(), SCALAR_PAGE_ROW_BYTES);
+        assert!(residual_page_budget(usize::MAX, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn merges_exact_residual_rows_without_accepting_indexed_or_foreign_addresses() {
+        let indexed = RoaringBitmap::from_iter([4]);
+        let uncovered = RoaringBitmap::from_iter([19]);
+        let a = 4u64 << 32;
+        let b = 19u64 << 32;
+        let indexed_match = |id| id == a;
+        let contributors = [ScalarSegmentSelection { fragments: &indexed, address_domain: true,
+            matches: 1, selected: indexed_match }];
+        let selected = ScalarResidualSelection { fragments: &uncovered, addresses: HashSet::from([b]) };
+        assert_eq!(collect_scalar_matches_with_residual(vec![b, a, b + 1], vec![140, 240, 300],
+            &contributors, Some(selected)).unwrap(), (vec![b, a], vec![140, 240]));
+        for bad in [a, b + 2, 50u64 << 32] {
+            let selected = ScalarResidualSelection { fragments: &uncovered, addresses: HashSet::from([bad]) };
+            assert!(collect_scalar_matches_with_residual(vec![b, a], vec![140, 240], &contributors,
+                Some(selected)).is_err());
+        }
+        let overlapping = ScalarResidualSelection { fragments: &indexed, addresses: HashSet::new() };
+        assert!(collect_scalar_matches_with_residual(vec![a], vec![240], &contributors,
+            Some(overlapping)).is_err());
     }
 
     #[test]
@@ -345,6 +414,31 @@ pub(crate) enum OfficialSearchKind {
 enum IndexCohort {
     ScalarI64,
     Search(OfficialSearchKind),
+}
+
+#[derive(Clone, Copy)]
+enum ScalarCoverage {
+    Complete,
+    ExactResidual,
+}
+
+impl ScalarCoverage {
+    fn allows_residual(self) -> bool {
+        match self {
+            Self::Complete => false,
+            Self::ExactResidual => true,
+        }
+    }
+}
+
+const RESIDUAL_ROW_RESERVATION: usize = 64;
+const SCALAR_PAGE_ROW_BYTES: usize = 2 * std::mem::size_of::<i64>() + 2;
+
+fn residual_page_budget(expected: usize, decoded_budget: usize) -> Result<usize> {
+    expected.checked_mul(RESIDUAL_ROW_RESERVATION)
+        .and_then(|bytes| decoded_budget.checked_sub(bytes))
+        .filter(|page_budget| *page_budget >= SCALAR_PAGE_ROW_BYTES)
+        .ok_or_else(|| invalid("Uncovered scalar population exceeds its decoded budget"))
 }
 
 struct ExactIndexContributor {
@@ -540,6 +634,7 @@ pub(crate) struct ExactIndexPlan {
     stable: bool,
     fragments: Vec<(u32, u64)>,
     index_paths: Vec<Path>,
+    uncovered_fragments: Vec<(u32, u64)>,
 }
 
 pub(crate) type ScalarIndexPlan = ExactIndexPlan;
@@ -548,6 +643,36 @@ impl ExactIndexPlan {
     pub(crate) fn scalar_contributor_uuids(&self) -> impl ExactSizeIterator<Item = &[u8; 16]> {
         self.contributors.iter().map(|contributor| contributor.uuid.as_bytes())
     }
+
+    pub(crate) fn residual_coverage_sha256(&self) -> Option<[u8; 32]> {
+        if self.uncovered_fragments.is_empty() {
+            return None;
+        }
+        Some(residual_coverage_commitment(self.scope.manifest_sha256, self.rows,
+            &self.contributors.iter().map(|contributor| contributor.uuid).collect::<Vec<_>>(),
+            &self.uncovered_fragments))
+    }
+}
+
+/// Canonical frame shared by selected-read planning and independent publication readback.
+pub(crate) fn residual_coverage_commitment(manifest: [u8; 32], rows: u64, indexed: &[uuid::Uuid],
+    uncovered: &[(u32, u64)]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"pangrova-lance-scalar-exact-residual-v1");
+    hash.update(manifest);
+    hash.update(rows.to_be_bytes());
+    let mut ordered = indexed.to_vec();
+    ordered.sort_unstable();
+    hash.update((ordered.len() as u64).to_be_bytes());
+    for uuid in ordered {
+        hash.update(uuid.as_bytes());
+    }
+    hash.update((uncovered.len() as u64).to_be_bytes());
+    for (fragment, count) in uncovered {
+        hash.update(fragment.to_be_bytes());
+        hash.update(count.to_be_bytes());
+    }
+    hash.finalize().into()
 }
 
 /// Carries the exact manifest-derived scalar proposal through the physical
@@ -578,6 +703,7 @@ struct AcceptedIndexQuery {
     stable: bool,
     segment_address_domain: bool,
     contributors: Vec<ExactIndexContributor>,
+    uncovered_fragments: Vec<(u32, u64)>,
 }
 
 impl AcceptedIndexQuery {
@@ -738,11 +864,13 @@ pub(super) mod exact_multi_scalar_sdk_tests {
     }
 
     pub(crate) fn exact_scalar_plan_and_sdk_consume_two_and_three_original_contributors() {
-        exercise_official_contributors(3);
-        exercise_official_contributors(2);
+        exercise_official_contributors(3, false);
+        exercise_official_contributors(2, false);
+        exercise_official_contributors(3, true);
     }
 
-    fn exercise_official_contributors(segment_count: usize) {
+    fn exercise_official_contributors(fragment_count: usize, exact_residual: bool) {
+        let segment_count = fragment_count - exact_residual as usize;
         let directory = OwnedFixture(std::env::temp_dir().join(format!("pangrova-scalar-{}", uuid::Uuid::new_v4())));
         std::fs::create_dir(&directory.0).unwrap();
         let (version, field_id, schema_sha, manifest_bytes, files, roster) =
@@ -758,7 +886,7 @@ pub(super) mod exact_multi_scalar_sdk_tests {
                 Arc::new(Int64Array::from(vec![7, 2])), Arc::new(Int64Array::from(vec![20, 21])),
             ]).unwrap();
             let mut batches = vec![Ok(first), Ok(second)];
-            if segment_count == 3 {
+            if fragment_count == 3 {
                 let third = RecordBatch::try_new(schema.clone(), vec![
                     Arc::new(Int64Array::from(vec![Some(7), None])),
                     Arc::new(Int64Array::from(vec![30, 31])),
@@ -771,7 +899,7 @@ pub(super) mod exact_multi_scalar_sdk_tests {
             })).await.unwrap();
             let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
             let fragments = dataset.get_fragments();
-            assert_eq!(fragments.len(), segment_count);
+            assert_eq!(fragments.len(), fragment_count);
             #[cfg(feature = "official-candidate")]
             {
                 use object_store::ObjectStoreExt;
@@ -806,10 +934,10 @@ pub(super) mod exact_multi_scalar_sdk_tests {
                     bases: HashMap::new(), objects,
                 }, MAX_QUERY_ROWS, METADATA_BUDGET, MAX_DECODED_BYTES).await.unwrap();
                 super::super::scalar_index_build::exercise_sdk_allocated_fragment_stages(
-                    &source, &directory.0, (segment_count * 2) as u64).await;
+                    &source, &directory.0, (fragment_count * 2) as u64).await;
 
             }
-            if segment_count == 3 {
+            if fragment_count == 3 {
                 // The pinned SDK owns physical UUIDs for real fragment-scoped BTree builds.
                 // A future publisher must bind actual returned metadata, not invent those IDs.
                 let supplied = uuid::Uuid::new_v4();
@@ -819,14 +947,16 @@ pub(super) mod exact_multi_scalar_sdk_tests {
                 assert!(error.to_string().contains("index_uuid"));
             }
             let mut segments = Vec::new();
-            for fragment in &fragments {
+            for fragment in fragments.iter().take(segment_count) {
                 segments.push(dataset.create_index_builder(&["key"], IndexType::BTree, &params)
                     .name("key_index".into()).fragments(vec![fragment.id() as u32])
                     .execute_uncommitted().await.unwrap());
             }
             #[cfg(feature = "official-candidate")]
-            super::super::scalar_index_build::exercise_frozen_scalar_roster(
-                dataset.manifest(), &segments, (segment_count * 2) as u64).await;
+            if !exact_residual {
+                super::super::scalar_index_build::exercise_frozen_scalar_roster(
+                    dataset.manifest(), &segments, (segment_count * 2) as u64).await;
+            }
             dataset.commit_existing_index_segments("key_index", "key", segments).await.unwrap();
             let segments = dataset.load_indices_by_name("key_index").await.unwrap();
             assert_eq!(segments.len(), segment_count);
@@ -855,11 +985,17 @@ pub(super) mod exact_multi_scalar_sdk_tests {
                 bases: HashMap::new(), objects: HashMap::new(),
             }, MAX_QUERY_ROWS, METADATA_BUDGET, MAX_DECODED_BYTES).await.unwrap();
             assert!(session.plan_indexed_i64(digest, field_id).await.is_err());
-            if segment_count == 3 {
+            if fragment_count == 3 {
                 assert!(session.plan_scalar_contributors(digest, field_id, 2).await.is_err());
             }
-            let plan = session.plan_scalar_contributors(digest, field_id, segment_count).await.unwrap();
-            assert_eq!(plan.rows, (segment_count * 2) as u64);
+            let plan = if exact_residual {
+                assert!(session.plan_scalar_contributors(digest, field_id, segment_count).await.is_err());
+                session.plan_scalar_exact_residual(digest, field_id).await.unwrap()
+            } else {
+                session.plan_scalar_contributors(digest, field_id, segment_count).await.unwrap()
+            };
+            assert_eq!(plan.uncovered_fragments.len(), exact_residual as usize);
+            assert_eq!(plan.rows, (fragment_count * 2) as u64);
             assert_eq!(plan.contributors.iter().map(|item| item.rows).collect::<Vec<_>>(), vec![2; segment_count]);
             let mut objects = HashMap::new();
             let files = plan.objects.iter().map(|required| {
@@ -872,30 +1008,69 @@ pub(super) mod exact_multi_scalar_sdk_tests {
                 let exact = ExactObject::new(store.clone(), observed, METADATA_BUDGET as usize).unwrap();
                 assert!(objects.insert((required.base, required.path.clone()), exact).is_none());
             }
-            // Test-only local fixture owners. The live FFI installs only the already qualified singleton.
+            // Local SDK fixture receipts. The live ABI still uses only its already-qualified profiles.
+            if exact_residual {
+                let &(fragment_id, _) = plan.uncovered_fragments.first().unwrap();
+                let fragment = session.manifest.fragments.iter()
+                    .find(|fragment| u32::try_from(fragment.id).ok() == Some(fragment_id)).unwrap();
+                let path = session.objects.file_path(&session.manifest, &fragment.files[0]).unwrap();
+                let key = (None, path);
+                let missing = objects.remove(&key).unwrap();
+                Arc::get_mut(&mut session).unwrap().objects.receipts = std::mem::take(&mut objects);
+                let incomplete = session.plan_scalar_exact_residual(digest, field_id).await.unwrap();
+                let error = session.open_planned_index(incomplete).await.err().unwrap();
+                assert!(error.to_string().contains("absent from the accepted exact receipt inventory"));
+                objects = std::mem::take(&mut Arc::get_mut(&mut session).unwrap().objects.receipts);
+                assert!(objects.insert(key, missing).is_none());
+            }
             Arc::get_mut(&mut session).unwrap().objects.receipts = objects;
             #[cfg(feature = "official-candidate")]
             {
                 let ids = roster.iter().map(|bytes| uuid::Uuid::from_slice(bytes).unwrap()).collect::<Vec<_>>();
-                assert_eq!(session.observe_scalar_i64_roster(digest, field_id, &ids).await.unwrap(),
-                    (segment_count * 2) as u64);
-                assert!(session.observe_scalar_i64_roster(digest, field_id, &ids[..segment_count - 1])
-                    .await.is_err());
+                if exact_residual {
+                    let (covered, coverage) = session.observe_scalar_i64_admitted_coverage(
+                        digest, field_id, &ids, &plan.uncovered_fragments).await.unwrap();
+                    assert_eq!(covered, (segment_count * 2) as u64);
+                    assert_eq!(coverage, plan.residual_coverage_sha256());
+                    assert!(session.observe_scalar_i64_roster(digest, field_id, &ids).await.is_err());
+                    let (id, rows) = plan.uncovered_fragments[0];
+                    assert!(session.observe_scalar_i64_admitted_coverage(
+                        digest, field_id, &ids, &[(id, rows + 1)]).await.is_err());
+                } else {
+                    assert_eq!(session.observe_scalar_i64_roster(digest, field_id, &ids).await.unwrap(),
+                        (segment_count * 2) as u64);
+                    assert!(session.observe_scalar_i64_roster(digest, field_id, &ids[..segment_count - 1])
+                        .await.is_err());
+                }
+            }
+            if exact_residual {
+                let absent = session.plan_scalar_exact_residual(digest, field_id).await.unwrap();
+                let scope = session.open_planned_index(absent).await.unwrap();
+                let result = session.collect_indexed_i64_addresses(digest, scope, -1).await.unwrap();
+                assert!(result.addresses.is_empty());
+                // Key 2 occurs only in the indexed population. The residual input
+                // contains one matching 7 and one NULL, neither belongs here.
+                let only_indexed = session.plan_scalar_exact_residual(digest, field_id).await.unwrap();
+                let scope = session.open_planned_index(only_indexed).await.unwrap();
+                let result = session.collect_indexed_i64_addresses(digest, scope, 2).await.unwrap();
+                let page = result.read_page(digest, 0, 8, &["payload"]).await.unwrap();
+                let payload = page.batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                assert_eq!(payload.values().as_ref(), &[21]);
             }
             let active = session.open_planned_index(plan).await.unwrap();
             let result = session.collect_indexed_i64_addresses(digest, active, 7).await.unwrap();
             let page = result.read_page(digest, 0, 8, &["key", "payload"]).await.unwrap();
             let keys = page.batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
             let payloads = page.batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
-            assert_eq!(keys.values().as_ref(), &[7, 7, 7][..segment_count]);
-            assert_eq!(payloads.values().as_ref(), &[10, 20, 30][..segment_count]);
-            assert_eq!(page.total_matches, segment_count);
+            assert_eq!(keys.values().as_ref(), &[7, 7, 7][..fragment_count]);
+            assert_eq!(payloads.values().as_ref(), &[10, 20, 30][..fragment_count]);
+            assert_eq!(page.total_matches, fragment_count);
             (manifest.version, field_id, schema_sha, manifest_bytes, files, roster)
         });
         #[cfg(not(feature = "native-owner-fixtures"))]
-        if segment_count == 2 {
+        if fragment_count == 2 || exact_residual {
             crate::modern_selected_read_ffi::tests::exercise_exact_multi_scalar_abi(
-                version, field_id, schema_sha, manifest_bytes, files, roster,
+                version, field_id, schema_sha, manifest_bytes, files, roster, exact_residual,
             );
         }
         #[cfg(feature = "native-owner-fixtures")]
@@ -1002,9 +1177,20 @@ impl SnapshotReadSession {
         if !(2..=MAX_QUERY_FRAGMENTS).contains(&limit) {
             return Err(invalid("Multi-contributor scalar plans need a bounded original contributor count"));
         }
-        let plan = self.plan_index_contributors(manifest_sha256, field_id, IndexCohort::ScalarI64, limit).await?;
+        let plan = self.plan_index_contributors(manifest_sha256, field_id, IndexCohort::ScalarI64, limit, ScalarCoverage::Complete).await?;
         if plan.contributors.len() < 2 {
             return Err(invalid("Multi-contributor scalar plan cannot substitute a single segment"));
+        }
+        Ok(plan)
+    }
+
+    pub(crate) async fn plan_scalar_exact_residual(
+        &self, manifest_sha256: [u8; 32], field_id: i32,
+    ) -> Result<ScalarIndexPlan> {
+        let plan = self.plan_index_contributors(manifest_sha256, field_id,
+            IndexCohort::ScalarI64, 2, ScalarCoverage::ExactResidual).await?;
+        if plan.contributors.len() != 2 {
+            return Err(invalid("Residual scalar plan must name two original BTree contributors"));
         }
         Ok(plan)
     }
@@ -1018,11 +1204,12 @@ impl SnapshotReadSession {
     async fn plan_exact_index(
         &self, manifest_sha256: [u8; 32], field_id: i32, cohort: IndexCohort,
     ) -> Result<ExactIndexPlan> {
-        self.plan_index_contributors(manifest_sha256, field_id, cohort, 1).await
+        self.plan_index_contributors(manifest_sha256, field_id, cohort, 1, ScalarCoverage::Complete).await
     }
 
     async fn plan_index_contributors(
         &self, manifest_sha256: [u8; 32], field_id: i32, cohort: IndexCohort, limit: usize,
+        coverage_policy: ScalarCoverage,
     ) -> Result<ExactIndexPlan> {
         if limit != 1 && !matches!(cohort, IndexCohort::ScalarI64) {
             return Err(invalid("Only exact scalar queries can plan multiple index contributors"));
@@ -1110,7 +1297,15 @@ impl SnapshotReadSession {
                 .ok_or_else(|| invalid("Selected index contributor has unknown coverage"))
         }).collect::<Result<Vec<_>>>()?;
         let facts = exact_index_coverage(&fragments, declared_coverage.iter().copied())?;
-        if facts.covered_rows != rows || !facts.uncovered_fragments.is_empty() {
+        if coverage_policy.allows_residual() {
+            if !stable || !matches!(cohort, IndexCohort::ScalarI64) || facts.covered_rows == 0
+                || facts.covered_rows == rows || facts.uncovered_fragments.is_empty()
+            {
+                return Err(invalid("Residual scalar query requires a partially indexed stable snapshot"));
+            }
+            let identity_bytes = rows as usize * STABLE_IDENTITY_ROW_BYTES;
+            residual_page_budget((rows - facts.covered_rows) as usize, self.decoded_budget - identity_bytes)?;
+        } else if facts.covered_rows != rows || !facts.uncovered_fragments.is_empty() {
             return Err(invalid("Selected index contributors do not cover the whole snapshot"));
         }
 
@@ -1164,7 +1359,7 @@ impl SnapshotReadSession {
                 IndexCohort::Search(_) => Some(official_index_details_sha256(&segment)?),
             },
             segment_address_domain: segment.results_are_row_addrs(), contributors,
-            stable, fragments, rows, objects, index_paths,
+            stable, fragments, rows, objects, index_paths, uncovered_fragments: facts.uncovered_fragments,
         })
     }
 
@@ -1219,12 +1414,14 @@ impl SnapshotReadSession {
             if requirement.expected_bytes.is_some_and(|size| size != receipt.size()) {
                 return Err(invalid("Selected scalar declaration differs from its original exact receipt"));
             }
-            if plan.index_paths.contains(&requirement.path) {
-                // Index metadata is not an authority for a new observation.
-                // Check the exact original version supplied by its owner.
-                receipt.verify().await?;
-            }
             objects.insert(requirement.path.clone(), receipt.clone());
+        }
+        // The entire manifest-derived receipt inventory must be present before
+        // contacting any index object. This includes uncovered DATA dependencies.
+        for path in &plan.index_paths {
+            let receipt = objects.get(path)
+                .ok_or_else(|| invalid("Selected index has no original admitted receipt"))?;
+            receipt.verify().await?;
         }
         self.manifest_object.verify().await?;
         let base = self.objects.root(None)?.clone();
@@ -1282,7 +1479,7 @@ impl SnapshotReadSession {
             segment_uuid: plan.segment_uuid,
             fragments: plan.fragments,
             rows: plan.rows, stable: plan.stable, segment_address_domain: plan.segment_address_domain,
-            contributors: plan.contributors,
+            contributors: plan.contributors, uncovered_fragments: plan.uncovered_fragments,
         })
     }
 
@@ -1625,17 +1822,32 @@ impl SnapshotReadSession {
     pub(crate) async fn observe_scalar_i64_roster(
         &self, manifest_sha256: [u8; 32], field_id: i32, expected_segments: &[uuid::Uuid],
     ) -> Result<u64> {
+        self.observe_scalar_i64_admitted_coverage(manifest_sha256, field_id, expected_segments, &[])
+            .await.map(|(covered, _)| covered)
+    }
+
+    /// Observe only explicitly admitted coverage; an empty residual means full coverage.
+    /// The independently reopened manifest must reproduce both exact populations.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) async fn observe_scalar_i64_admitted_coverage(
+        &self, manifest_sha256: [u8; 32], field_id: i32, expected_segments: &[uuid::Uuid],
+        expected_uncovered: &[(u32, u64)],
+    ) -> Result<(u64, Option<[u8; 32]>)> {
         let count = require_scalar_observation_roster(expected_segments)?;
-        let plan = if count == 1 {
+        let plan = if !expected_uncovered.is_empty() {
+            self.plan_scalar_exact_residual(manifest_sha256, field_id).await?
+        } else if count == 1 {
             self.plan_indexed_i64(manifest_sha256, field_id).await?
         } else {
             self.plan_scalar_contributors(manifest_sha256, field_id, count).await?
         };
         if !plan.stable || plan.contributors.iter().any(|contributor| !contributor.address_domain)
             || !plan.scalar_contributor_uuids().eq(expected_segments.iter().map(uuid::Uuid::as_bytes))
+            || plan.uncovered_fragments.as_slice() != expected_uncovered
         {
-            return Err(invalid("Scalar observation requires its original stable full BTree contributors"));
+            return Err(invalid("Scalar observation differs from its admitted stable BTree coverage"));
         }
+        let residual_digest = plan.residual_coverage_sha256();
         let scope = self.open_planned_index(plan).await?;
         let (population, row_ids) = self.original_index_population(&scope).await?;
         let projection = select_schema(scope.dataset.manifest(), &[scope.field_name.as_str()])?;
@@ -1662,11 +1874,21 @@ impl SnapshotReadSession {
                 }
             }
         }
+        let mut residual = expected_uncovered.iter().copied().collect::<BTreeMap<_, _>>();
         for (offset, address) in population.iter().enumerate() {
-            let ordinal = *contributor_by_fragment.get(&((*address >> 32) as u32))
-                .ok_or_else(|| invalid("Scalar observation lacks the row's original contributor"))?;
-            let value = (!values.is_null(offset)).then(|| values.value(offset));
-            expected[ordinal].entry(value).or_default().push(*address);
+            let fragment = (*address >> 32) as u32;
+            if let Some(&ordinal) = contributor_by_fragment.get(&fragment) {
+                let value = (!values.is_null(offset)).then(|| values.value(offset));
+                expected[ordinal].entry(value).or_default().push(*address);
+            } else {
+                let remaining = residual.get_mut(&fragment)
+                    .ok_or_else(|| invalid("Scalar observation lacks original coverage for a physical row"))?;
+                *remaining = remaining.checked_sub(1)
+                    .ok_or_else(|| invalid("Scalar observation exceeds the original residual row population"))?;
+            }
+        }
+        if residual.values().any(|rows| *rows != 0) {
+            return Err(invalid("Scalar observation did not consume its complete original residual population"));
         }
 
         let mut covered = 0u64;
@@ -1699,10 +1921,11 @@ impl SnapshotReadSession {
             covered = covered.checked_add(observed_rows)
                 .ok_or_else(|| invalid("Scalar coverage count overflow"))?;
         }
-        if covered != scope.rows {
+        let uncovered = expected_uncovered.iter().map(|(_, count)| count).sum::<u64>();
+        if covered.checked_add(uncovered) != Some(scope.rows) {
             return Err(invalid("Scalar candidate coverage differs from the original accepted population"));
         }
-        Ok(covered)
+        Ok((covered, residual_digest))
     }
 
     /// Official exact named/UUID-scoped integer scalar count.
@@ -1746,6 +1969,55 @@ impl SnapshotReadSession {
         self.collect_indexed_i64_addresses(manifest_sha256, scope, value).await
     }
 
+    // Read only the immutable uncovered population; this is not a generic scanner fallback.
+    async fn read_uncovered_scalar_matches(&self, scope: &AcceptedIndexQuery,
+        population: &[u64], row_ids: &[u64], fragments: &roaring::RoaringBitmap,
+        key: i64, decoded_budget: usize,
+    ) -> Result<HashSet<u64>> {
+        let expected = scope.uncovered_fragments.iter().try_fold(0usize, |total, (_, rows)| {
+            usize::try_from(*rows).ok().and_then(|count| total.checked_add(count))
+                .ok_or_else(|| invalid("Uncovered scalar population exceeds its row budget"))
+        })?;
+        let page_budget = residual_page_budget(expected, decoded_budget)?;
+        let page_rows = MAX_INDEX_PAGE_SEGMENTS.min(page_budget / SCALAR_PAGE_ROW_BYTES);
+        if page_rows == 0 || expected > population.len() || population.len() != row_ids.len() {
+            return Err(invalid("Uncovered scalar scope lacks an exact bounded population"));
+        }
+        let projection = select_schema(&self.manifest, &[scope.field_name.as_str()])?;
+        let mut matched = HashSet::new();
+        let mut visited = 0usize;
+        for (physical, stable) in population.chunks(page_rows).zip(row_ids.chunks(page_rows)) {
+            let (addresses, ids): (Vec<_>, Vec<_>) = physical.iter().copied().zip(stable.iter().copied())
+                .filter(|(address, _)| fragments.contains((*address >> 32) as u32)).unzip();
+            if addresses.is_empty() {
+                continue;
+            }
+            let batch = TakeBuilder::try_new_from_ids(Arc::new(scope.dataset.clone()),
+                ids, projection.clone().into())?.with_row_address(true).execute().await?;
+            let actual = batch.column_by_name(lance_core::ROW_ADDR)
+                .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+                .ok_or_else(|| invalid("Uncovered scalar batch lacks its original physical addresses"))?;
+            let values = batch.column_by_name(&scope.field_name)
+                .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
+                .ok_or_else(|| invalid("Uncovered scalar batch lacks its original typed values"))?;
+            if batch.num_rows() != addresses.len() || actual.null_count() != 0
+                || actual.values().as_ref() != addresses.as_slice() || batch.get_array_memory_size() > page_budget
+            {
+                return Err(invalid("Uncovered scalar batch differs from its exact bounded addresses"));
+            }
+            visited += addresses.len();
+            for (row, address) in addresses.into_iter().enumerate() {
+                if !values.is_null(row) && values.value(row) == key && !matched.insert(address) {
+                    return Err(invalid("Uncovered scalar batch repeated an original address"));
+                }
+            }
+        }
+        if visited != expected {
+            return Err(invalid("Uncovered scalar scan did not consume its original population"));
+        }
+        Ok(matched)
+    }
+
     async fn collect_indexed_i64_addresses(&self, manifest_sha256: [u8; 32],
         scope: AcceptedIndexQuery, value: i64) -> Result<IndexedRowAddresses> {
         let query = SargableQuery::Equals(ScalarValue::Int64(Some(value)));
@@ -1754,6 +2026,9 @@ impl SnapshotReadSession {
             let index = scope.dataset.open_scalar_index(
                 &scope.field_name, &contributor.uuid, &NoOpMetricsCollector,
             ).await?;
+            if !scope.uncovered_fragments.is_empty() && index.index_type() != IndexType::BTree {
+                return Err(invalid("Uncovered scalar reads require their original official BTree cohort"));
+            }
             if scope.stable && (!matches!(index.index_type(), IndexType::BTree | IndexType::Bitmap)
                 || index.results_are_row_addresses() != contributor.address_domain)
             {
@@ -1775,17 +2050,27 @@ impl SnapshotReadSession {
             matches: *matches,
             selected: |id| selection.selected(id),
         }).collect::<Vec<_>>();
-        let (addresses, selected_ids) = collect_exact_scalar_matches(population, row_ids, &selections)?;
         let decoded_budget = if scope.stable {
             self.decoded_budget - scope.rows as usize * STABLE_IDENTITY_ROW_BYTES
         } else { self.decoded_budget };
+        let (addresses, selected_ids) = if scope.uncovered_fragments.is_empty() {
+            collect_exact_scalar_matches(population, row_ids, &selections)?
+        } else {
+            let fragments = scope.uncovered_fragments.iter().map(|(id, _)| *id)
+                .collect::<roaring::RoaringBitmap>();
+            let addresses = self.read_uncovered_scalar_matches(
+                &scope, &population, &row_ids, &fragments, value, decoded_budget,
+            ).await?;
+            collect_scalar_matches_with_residual(population, row_ids, &selections,
+                Some(ScalarResidualSelection { fragments: &fragments, addresses }))?
+        };
 
         // Re-read the selected key values using the same exact SDK scope
         // before returning row addresses. The index is not an independent
         // data authority, even when its declared result is exact.
         if !addresses.is_empty() {
             let projection = select_schema(&self.manifest, &[scope.field_name.as_str()])?;
-            let read_rows = MAX_INDEX_PAGE_SEGMENTS.min(decoded_budget / (2 * std::mem::size_of::<i64>() + 2));
+            let read_rows = MAX_INDEX_PAGE_SEGMENTS.min(decoded_budget / SCALAR_PAGE_ROW_BYTES);
             if read_rows == 0 {
                 return Err(invalid("Selected scalar projection lacks a decoded byte budget"));
             }

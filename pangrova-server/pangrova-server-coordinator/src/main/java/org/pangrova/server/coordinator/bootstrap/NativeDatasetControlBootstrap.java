@@ -502,7 +502,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         var profile = TrustedScalarIndexCoordinatorRelease.readProfile(cohort.kind());
         int segments = switch (profile) {
             case SINGLE -> 1;
-            case EXACT_TWO -> 2;
+            case EXACT_TWO, EXACT_TWO_RESIDUAL -> 2;
         };
         var id = cohort.workerId();
         var enrolled = new EnrolledWorker(proof, roster.requirePeer(id));
@@ -516,6 +516,15 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             var target = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget(
                     id, role.worker().workerExecutionIdentity().toProto(),
                     role.worker().capabilityInventory(), profile);
+            if (profile == org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL) {
+                return dependencies.indexReads().acquireQualified(owner, key, source, catalog,
+                        pin -> catalog.pinObservedResidualScalarIndex(
+                                key, source, predicate.fieldName(), owner.queryId(), pin))
+                        .map(held -> new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts
+                                .ScalarQualification(owner, held.publication(), held.pin(),
+                                        held.proof().fieldId(), target,
+                                        held.proof().residualSha256()));
+            }
             return dependencies.indexReads().acquire(owner, key, source, catalog,
                     pin -> catalog.pinObservedScalarIndex(key, source, predicate.fieldName(), owner.queryId(),
                             pin, segments))

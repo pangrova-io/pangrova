@@ -91,16 +91,19 @@ public final class S3OrdinaryPublicationNativeQualification {
                     int scalarSegments = switch (args[2]) {
                         case "s3-index" -> 1;
                         case "s3-index-sdk-three" -> 3;
+                        case "s3-index-sdk-residual" -> 2;
                         default -> 0;
                     };
-                    verifyGenerations(db, wire, nativeWorker, directory, scalarSegments);
+                    verifyGenerations(db, wire, nativeWorker, directory, scalarSegments,
+                            args[2].equals("s3-index-sdk-residual"));
                 }
             }
         }
     }
 
     private static void verifyGenerations(DataSource db, S3VersionedMultipartFixture wire,
-            ActualNativeTaskFixture nativeWorker, Path directory, int scalarSegments) throws Exception {
+            ActualNativeTaskFixture nativeWorker, Path directory, int scalarSegments, boolean residual)
+            throws Exception {
         boolean scalar = scalarSegments != 0;
         var process = nativeWorker.admissionIncarnation().identity();
         var worker = new LanceOrdinaryFileOwnerIntegrationTest.Worker("ordinary-s3-worker",
@@ -148,8 +151,8 @@ public final class S3OrdinaryPublicationNativeQualification {
                     assertThat(second.members()).containsAll(first.members()).hasSize(2);
                     verifyRead(cohort, append, second, credentials, directory.resolve("second"));
                     verifyRead(cohort, append, first, credentials, directory.resolve("history"));
-                    if (scalarSegments == 3) {
-                        var thirdInput = List.of(100, 101, 102);
+                    if (scalarSegments == 3 || residual) {
+                        var thirdInput = residual ? List.of(17, 100, 102) : List.of(100, 101, 102);
                         var thirdAppend = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(db, append,
                                 second.snapshot(), worker, inputPlan(thirdInput, true), NATIVE_MEMORY, storage);
                         try (var thirdCa = new TestTlsAuthority(directory);
@@ -159,11 +162,12 @@ public final class S3OrdinaryPublicationNativeQualification {
                             assertThat(third.snapshot().version()).isEqualTo(3);
                             assertThat(third.members()).containsAll(second.members()).hasSize(3);
                             ScalarIndexSameRunnerQualification.verify(db, wire, deployment, nativeWorker, manager,
-                                    thirdAppend, third.members(), third.rows(), credentials, directory, scalarSegments);
+                                    thirdAppend, third.members(), third.rows(), credentials, directory,
+                                    scalarSegments, residual);
                         }
                     } else if (scalar) {
                         ScalarIndexSameRunnerQualification.verify(db, wire, deployment, nativeWorker, manager, append,
-                                second.members(), second.rows(), credentials, directory, scalarSegments);
+                                second.members(), second.rows(), credentials, directory, scalarSegments, false);
                     }
                 }
             }

@@ -173,11 +173,12 @@ final class NativePartitionReadPlanner {
         if (!split.hasCatalog() || !split.getCatalog().equals(first.getCatalog())
                 || !first.getSourceId().equals(split.getSourceId()) || !split.getFileDetail().hasLanceScalarIndex()
                 || !selection.getAcceptedSnapshot().equals(source.snapshot())
-                || selection.getFieldId() != proof.fieldId()) {
+                || selection.getFieldId() != proof.fieldId()
+                || !selection.getResidualCoverageSha256().equals(proof.residualSha256())) {
             throw new IllegalStateException("Original scalar selection changed the retained source");
         }
         NativeScalarIndexReadCodec.requireOriginalPredicate(original, first.getSourceId(), selection);
-        NativeScalarIndexReadCodec.requireSelection(selection, first.getCatalog());
+        NativeScalarIndexReadCodec.requireSelection(selection, first.getCatalog(), proof.worker().profile());
         DataSplitProtoCodec.requireStableSplitId(split);
         return new ScalarPlan(List.of(new QuerySplit(split, List.of())), proof.worker());
     }

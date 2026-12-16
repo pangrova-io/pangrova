@@ -343,6 +343,8 @@ message QualifiedLanceScalarRead {
   // Worker-local only, for the independently qualified exact-two planning
   // request. Never supplied together with a physical task admission seal.
   bytes metadata_request_sha256 = 3;
+  // Worker-local annotation from the verified partial-coverage release, not request input.
+  bool exact_residual = 4;
 }
 
 // Projected from the immutable original Catalog revision, never a write grant.

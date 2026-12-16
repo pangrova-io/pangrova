@@ -344,6 +344,8 @@ message LanceScalarIndexReadSelection {
   // Same canonical roster selected from the original manifest, exclusive with
   // segment_uuid. The installed single-segment reader cannot accept this form.
   repeated bytes contributor_uuids = 8;
+  // Bound to the independently planned, same-snapshot residual population.
+  bytes residual_coverage_sha256 = 9;
 }
 
 // Original whole-snapshot official ranked read. The format derives the exact

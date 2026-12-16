@@ -41,10 +41,12 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
         return VerifiedDatasetDeployment.scalarPublicationCohort(producer.proof()).segments();
     }
 
+    /** Protocol identity mode shared by the independently signed producer and observer. */
     public LanceScalarIndexIdentityMode mode() {
         return switch (VerifiedDatasetDeployment.scalarPublicationCohort(producer.proof()).mode()) {
             case RESERVED -> LanceScalarIndexIdentityMode.RESERVED;
             case SDK_ASSIGNED -> LanceScalarIndexIdentityMode.SDK_ASSIGNED;
+            case SDK_ASSIGNED_RESIDUAL -> LanceScalarIndexIdentityMode.SDK_ASSIGNED_RESIDUAL;
         };
     }
 
@@ -77,6 +79,7 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
         return switch (kind) {
             case SINGLE -> NativeScalarIndexReadProfile.SINGLE;
             case EXACT_TWO -> NativeScalarIndexReadProfile.EXACT_TWO;
+            case EXACT_TWO_RESIDUAL -> NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL;
         };
     }
 

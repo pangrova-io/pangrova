@@ -61,17 +61,25 @@ public final class ScalarIndexNativeWorkerFixture implements AutoCloseable {
     /** Install only on the actual private selected-read qualification process. */
     void start(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
             RemoteTaskStatusReporter reporter, String secret, boolean qualifiedRead, int segments) {
+        start(workerId, tasks, catalogs, reporter, secret, qualifiedRead, segments, false);
+    }
+
+    void start(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
+            RemoteTaskStatusReporter reporter, String secret, boolean qualifiedRead, int segments, boolean residual) {
         var memory = NativeRuntime.activeAllocationListener();
         var actual = NativeCapabilityLoader.loadInventory().inventory();
         var role = qualifiedRead ? org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole.BUILD
                 : org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole.INDEPENDENT_OBSERVE;
         var scalarQualification = new org.pangrova.protocol.catalog.LanceScalarIndexWorkerQualification(
                 role, "a".repeat(64), org.pangrova.common.crypto.Sha256Digests.sha256Hex(actual.toByteArray()),
-                segments, segments == 3 ? org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode.SDK_ASSIGNED
+                segments, residual
+                        ? org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode.SDK_ASSIGNED_RESIDUAL
+                        : segments == 3 ? org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode.SDK_ASSIGNED
                         : org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode.RESERVED);
         var scalar = new NativeScalarIndexControl(workerId, tasks, catalogs, memory,
                 reporter.scalarIndexProof().orElseThrow(), scalarQualification, actual);
-        var profile = segments == 1 ? org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.SINGLE
+        var profile = residual ? NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL
+                : segments == 1 ? org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.SINGLE
                 : org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.EXACT_TWO;
         var readQualification = new org.pangrova.protocol.catalog.LanceScalarIndexReadQualification(
                 "b".repeat(64), org.pangrova.common.crypto.Sha256Digests.sha256Hex(actual.toByteArray()), profile);
@@ -185,9 +193,9 @@ public final class ScalarIndexNativeWorkerFixture implements AutoCloseable {
                         nativeWorker.admissionIncarnation(), TaskLifecycleMetrics.disabled())) {
                     manager.requireControlEpochHandshake();
                     manager.observeControlEpoch(1);
-                    if (args.length == 7 && "scalar".equals(args[5])) {
+                    if (args.length == 8 && "scalar".equals(args[5])) {
                         worker.start(workerId, manager, catalogs, reporter, args[4], false,
-                                Integer.parseInt(args[6]));
+                                Integer.parseInt(args[6]), Boolean.parseBoolean(args[7]));
                     } else if (args.length == 6) {
                         worker.startOfficial(workerId, manager, catalogs, reporter, args[4],
                                 OfficialIndexTestSource.spec(Boolean.parseBoolean(args[5])));

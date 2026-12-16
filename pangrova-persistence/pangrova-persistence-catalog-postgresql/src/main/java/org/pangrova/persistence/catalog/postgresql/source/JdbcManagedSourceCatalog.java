@@ -3877,17 +3877,28 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         if (segments < 1 || segments > 2) {
             throw new IllegalArgumentException("Unsupported original scalar index read profile");
         }
-        return pinObservedIndex(key, source, field, queryId, owner, "CREATE_SCALAR_INDEX", segments);
+        return pinObservedIndex(key, source, field, queryId, owner, "CREATE_SCALAR_INDEX", segments, false)
+                .map(ObservedIndexAdmission::fieldId);
     }
+
+    /** No alternate source or newly observed object can supply partial coverage. */
+    public Optional<ObservedIndexAdmission> pinObservedResidualScalarIndex(SourceTableKey key,
+            AcceptedSourceSnapshot source, String field, String queryId, SnapshotPinOwner owner) {
+        return pinObservedIndex(key, source, field, queryId, owner, "CREATE_SCALAR_INDEX", 2, true);
+    }
+
+    public record ObservedIndexAdmission(int fieldId, com.google.protobuf.ByteString residualSha256) {}
 
     /** Require an independently observed vector or text publication before an exact ranked read. */
     public Optional<Integer> pinObservedSearchIndex(SourceTableKey key, AcceptedSourceSnapshot source,
             String field, String queryId, SnapshotPinOwner owner) {
-        return pinObservedIndex(key, source, field, queryId, owner, "CREATE_OFFICIAL_INDEX", 0);
+        return pinObservedIndex(key, source, field, queryId, owner, "CREATE_OFFICIAL_INDEX", 0, false)
+                .map(ObservedIndexAdmission::fieldId);
     }
 
-    private Optional<Integer> pinObservedIndex(SourceTableKey key, AcceptedSourceSnapshot source, String field,
-            String queryId, SnapshotPinOwner owner, String operation, int scalarSegments) {
+    private Optional<ObservedIndexAdmission> pinObservedIndex(SourceTableKey key, AcceptedSourceSnapshot source,
+            String field, String queryId, SnapshotPinOwner owner, String operation, int scalarSegments,
+            boolean residual) {
         if (!source.deployment().equals(deployment) || !source.tenant().equals(key.tenant())
                 || !source.datasetUri().startsWith("s3://")) {
             throw new IllegalArgumentException("Index selection differs from source deployment");
@@ -3900,6 +3911,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireExecutionOwner(connection, expected);
             guard.requireCatalog(connection, key.tenant());
             int id;
+            var residualSha = com.google.protobuf.ByteString.EMPTY;
             try (var statement = connection.prepareStatement("""
                     SELECT i.field_id,m.index_observation_request,m.index_observation_response
                     FROM managed_source_mutation_intents i
@@ -3923,9 +3935,21 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     if (rows.wasNull() || id < 0) {
                         throw new IllegalStateException("Invalid original observed index field");
                     }
-                    if (scalarSegments != 0 && LanceScalarIndexEvidence.acceptedSegments(source, id, field,
-                            rows.getBytes(2), rows.getBytes(3)).size() != scalarSegments) {
-                        return Optional.empty();
+                    if (scalarSegments != 0) {
+                        byte[] request = rows.getBytes(2);
+                        byte[] observation = rows.getBytes(3);
+                        if (LanceScalarIndexEvidence.isResidualObservation(observation) != residual) {
+                            return Optional.empty();
+                        }
+                        if (residual) {
+                            var coverage = LanceScalarIndexEvidence.acceptedResidualCoverage(
+                                    source, id, field, request, observation);
+                            if (coverage.segments().size() != scalarSegments) return Optional.empty();
+                            residualSha = coverage.residualSha256();
+                        } else if (LanceScalarIndexEvidence.acceptedSegments(source, id, field, request, observation)
+                                .size() != scalarSegments) {
+                            return Optional.empty();
+                        }
                     }
                     if (rows.next()) {
                         throw new IllegalStateException("Ambiguous original observed index publication");
@@ -3935,7 +3959,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment,
                     new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, RetainedSourceSnapshotOperation.PIN),
                     SourceRetentionIdentity.from(source), retainedReads());
-            return Optional.of(id);
+            return Optional.of(new ObservedIndexAdmission(id, residualSha));
         });
     }
 

@@ -28,6 +28,16 @@ public final class IndexReadHolds {
     public Optional<Selection> acquire(ConnectorQueryAuthority owner, SourceTableKey key,
             AcceptedSourceSnapshot source, ManagedSourceCatalog catalog,
             Function<SnapshotPinOwner, Optional<Integer>> pinObserved) {
+        return acquireQualified(owner, key, source, catalog, pinObserved)
+                .map(held -> new Selection(held.publication(), held.pin(), held.proof()));
+    }
+
+    public record QualifiedSelection<T>(SourceRetentionIdentity publication, SnapshotPinOwner pin, T proof) {}
+
+    /** Carries evidence from the same original transaction that acquired the read hold. */
+    public <T> Optional<QualifiedSelection<T>> acquireQualified(ConnectorQueryAuthority owner, SourceTableKey key,
+            AcceptedSourceSnapshot source, ManagedSourceCatalog catalog,
+            Function<SnapshotPinOwner, Optional<T>> pinObserved) {
         try (var permit = owner.enterOperation()) {
             var identity = SourceRetentionIdentity.from(source);
             var pin = new SnapshotPinOwner("index-read:" + owner.queryId(), 0, identity.membershipId());
@@ -42,7 +52,7 @@ public final class IndexReadHolds {
             try {
                 return pinObserved.apply(pin).map(id -> {
                     held.releaseNeeded().set(true);
-                    return new Selection(identity, pin, id);
+                    return new QualifiedSelection<>(identity, pin, id);
                 });
             } catch (RuntimeException unconfirmed) {
                 // The exact acquisition may have committed before its acknowledgement was lost.

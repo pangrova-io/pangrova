@@ -13,6 +13,7 @@ public record LanceScalarIndexReadQualification(String acceptanceEvidenceSha256,
         NativeScalarIndexReadProfile profile) {
     public static final String COHORT = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY";
     public static final String TWO_CONTRIBUTOR_COHORT = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY_TWO";
+    public static final String EXACT_RESIDUAL_COHORT = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY_TWO_RESIDUAL";
 
     public LanceScalarIndexReadQualification(String acceptanceEvidenceSha256, String nativeInventorySha256) {
         this(acceptanceEvidenceSha256, nativeInventorySha256, NativeScalarIndexReadProfile.SINGLE);

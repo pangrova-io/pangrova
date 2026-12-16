@@ -1335,6 +1335,11 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
       const auto& local = pangrova::resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
           split.catalog(), request.security().tenant_id(), accepted.dataset_uri());
       const auto& marker = local.qualified_lance_scalar_read();
+      const auto residualSize = scalar.residual_coverage_sha256().size();
+      if (marker.exact_residual() ? residualSize != 32 || scalar.contributor_uuids_size() != 2
+                                  : residualSize != 0) {
+        throw std::runtime_error("Private scalar scan differs from its original residual coverage profile");
+      }
       const auto wire = scalar.SerializeAsString();
       const auto scalarDigest = sha256(wire.data(), wire.size());
       const auto expected = accepted.table_id() + ":" + std::to_string(accepted.version()) + ":scalar:" + hex(scalarDigest);

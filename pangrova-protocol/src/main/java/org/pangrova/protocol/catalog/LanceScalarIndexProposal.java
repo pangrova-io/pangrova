@@ -26,7 +26,8 @@ import java.util.UUID;
 public record LanceScalarIndexProposal(String executionId, String principal, SourceSnapshot source,
         SourceTableState target, AcceptedSourceClosure closure, List<CatalogObjectMembership.ExactReceipt> sourceData,
         int fieldId, String fieldName, String indexName, SourceScalarIndexKind kind, Budget budget, int segmentCount,
-        List<LanceSdkScalarIndexRoster.Fragment> sdkFragments) {
+        List<LanceSdkScalarIndexRoster.Fragment> sdkFragments,
+        Optional<LanceSdkScalarIndexRoster.Fragment> sdkResidual) {
     public static final int MAX_MEMBERS = SourceExactClosureAuthority.MAX_SELECTED_MEMBERS;
     public static final long MAX_METADATA_BYTES = 8L * 1024 * 1024;
     public static final long MAX_INDEX_BYTES = 64L * 1024 * 1024;
@@ -66,6 +67,15 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
                 kind, budget, segmentCount, List.of());
     }
 
+    public LanceScalarIndexProposal(String executionId, String principal, SourceSnapshot source,
+            SourceTableState target, AcceptedSourceClosure closure,
+            List<CatalogObjectMembership.ExactReceipt> sourceData,
+            int fieldId, String fieldName, String indexName, SourceScalarIndexKind kind, Budget budget,
+            int segmentCount, List<LanceSdkScalarIndexRoster.Fragment> sdkFragments) {
+        this(executionId, principal, source, target, closure, sourceData, fieldId, fieldName, indexName,
+                kind, budget, segmentCount, sdkFragments, Optional.empty());
+    }
+
     public LanceScalarIndexProposal {
         requireText(executionId);
         requireText(principal);
@@ -85,6 +95,10 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
         }
         sdkFragments = List.copyOf(sdkFragments).stream()
                 .sorted(Comparator.comparingLong(LanceSdkScalarIndexRoster.Fragment::id)).toList();
+        Objects.requireNonNull(sdkResidual);
+        if (sdkResidual.isPresent() && sdkFragments.size() != 2) {
+            throw new IllegalArgumentException("Residual SDK BTree profile requires exactly two covered fragments");
+        }
         if (!sdkFragments.isEmpty()) {
             if (segmentCount != 1 || kind != SourceScalarIndexKind.BTREE
                     || sdkFragments.size() > budget.indexMembers()) {
@@ -93,6 +107,13 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
             LanceSdkScalarIndexRosterWire.encodeScope(sdkFragments);
             long rows = 0;
             for (var fragment : sdkFragments) rows = Math.addExact(rows, fragment.rows());
+            if (sdkResidual.isPresent()) {
+                var uncovered = sdkResidual.orElseThrow();
+                if (sdkFragments.stream().anyMatch(fragment -> fragment.id() == uncovered.id())) {
+                    throw new IllegalArgumentException("SDK BTree residual repeats a covered fragment");
+                }
+                rows = Math.addExact(rows, uncovered.rows());
+            }
             if (rows != source.table().rows()) {
                 throw new IllegalArgumentException("SDK BTree profile is not the complete original row population");
             }
@@ -179,7 +200,8 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
         var digest = Sha256Digests.sha256();
         // Keep previously persisted requests byte-identifiable. A two-segment
         // proposal must never share the single-segment reservation identity.
-        String domain = !sdkFragments.isEmpty() ? "pangrova-lance-scalar-index-sdk-physical-roster-v1"
+        String domain = sdkResidual.isPresent() ? "pangrova-lance-scalar-index-sdk-exact-residual-v1"
+                : !sdkFragments.isEmpty() ? "pangrova-lance-scalar-index-sdk-physical-roster-v1"
                 : segmentCount == 1 ? "pangrova-lance-scalar-index-proposal-v1"
                 : "pangrova-lance-scalar-index-proposal-exact-two-v1";
         for (String value : new String[] {domain, executionId, principal,
@@ -204,16 +226,30 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
                 Sha256Digests.updateUtf8Frame(digest, Long.toString(fragment.rows()));
             }
         }
+        sdkResidual.ifPresent(fragment -> {
+            Sha256Digests.updateUtf8Frame(digest, Long.toString(fragment.id()));
+            Sha256Digests.updateUtf8Frame(digest, Long.toString(fragment.rows()));
+        });
         return HexFormat.of().formatHex(digest.digest());
+    }
+
+    public long indexedRows() {
+        return source.table().rows() - sdkResidual.map(LanceSdkScalarIndexRoster.Fragment::rows).orElse(0L);
     }
 
     /** Bind the exact source manifest fragment scope before reserving any Worker or publishing anything. */
     public LanceScalarIndexProposal withSdkFragments(List<LanceSdkScalarIndexRoster.Fragment> fragments) {
+        return withSdkFragments(fragments, Optional.empty());
+    }
+
+    /** Bind an explicitly signed partial-coverage layout without changing the source receipt scope. */
+    public LanceScalarIndexProposal withSdkFragments(List<LanceSdkScalarIndexRoster.Fragment> fragments,
+            Optional<LanceSdkScalarIndexRoster.Fragment> residual) {
         if (segmentCount != 1 || !sdkFragments.isEmpty() || fragments.isEmpty()) {
             throw new IllegalArgumentException("SDK BTree layout requires a previously unassigned original proposal");
         }
         return new LanceScalarIndexProposal(executionId, principal, source, target, closure, sourceData,
-                fieldId, fieldName, indexName, kind, budget, 1, fragments);
+                fieldId, fieldName, indexName, kind, budget, 1, fragments, residual);
     }
 
     /** Select a qualified profile without changing any of the original source or budget facts. */

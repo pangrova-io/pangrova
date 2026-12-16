@@ -72,9 +72,10 @@ public final class NativeScalarIndexReadControl implements AutoCloseable {
             requireCurrent(request);
             joined = false;
             var storage = lease.storageBinding().toBuilder();
-            if (profile == NativeScalarIndexReadProfile.EXACT_TWO) {
+            if (profile != NativeScalarIndexReadProfile.SINGLE) {
                 storage.setQualifiedLanceScalarRead(QualifiedLanceScalarRead.newBuilder()
-                        .setMetadataRequestSha256(ProtocolChecksums.sha256(request.toByteArray()).getDigest()));
+                        .setMetadataRequestSha256(ProtocolChecksums.sha256(request.toByteArray()).getDigest())
+                        .setExactResidual(profile == NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL));
             }
             byte[] bytes = NativeRuntime.nativeCommand(0, command.toBuilder()
                     .addWorkerLocalStorageBindings(storage).build().toByteArray());

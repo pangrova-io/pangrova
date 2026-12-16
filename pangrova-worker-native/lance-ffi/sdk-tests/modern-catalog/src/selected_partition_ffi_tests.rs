@@ -398,7 +398,7 @@ fn actual_host_scalar_index_c_abi_projects_original_stable_rows() {
         objects: Vec::new(), physical_projection: Vec::new() };
     let plan = LanceScalarIndexReadPlanRequest { accepted_snapshot: Some(accepted.clone()), manifest_only: Some(manifest_only),
         field_id: Some(field), physical_projection: receipts.physical_projection.clone(), deadline_epoch_ms: now + 60_000,
-        metadata_budget_bytes: METADATA_BUDGET, max_index_contributors: None }.encode_to_vec();
+        metadata_budget_bytes: METADATA_BUDGET, max_index_contributors: None, exact_residual: false }.encode_to_vec();
     let mut result = LanceCBuffer::empty();
     assert_eq!(unsafe { lance_ffi_plan_scalar_index_read(plan.as_ptr(), plan.len(), metadata_owner.as_mut_ptr(), &mut result) }, 0);
     assert!(metadata_owner[0].owner.is_null());
@@ -414,7 +414,7 @@ fn actual_host_scalar_index_c_abi_projects_original_stable_rows() {
     assert!(!task.is_null());
     let request = LanceScalarIndexReadSelection { accepted_snapshot: Some(accepted), field_id: Some(field), segment_uuid,
         equals_i64: Some(42), physical_rows: planned.physical_rows, exact_read_receipts: Some(receipts),
-        field_name: planned.field_name, contributor_uuids: Vec::new() }.encode_to_vec();
+        field_name: planned.field_name, contributor_uuids: Vec::new(), residual_coverage_sha256: Vec::new() }.encode_to_vec();
     let mut owners = callbacks(&data, &closed);
     let cursor = unsafe { lance_ffi_selected_scalar_open(task, request.as_ptr(), request.len(), owners.as_mut_ptr(), owners.len()) };
     assert!(!cursor.is_null());
@@ -447,6 +447,7 @@ pub(crate) fn exercise_exact_multi_scalar_abi(
     manifest_bytes: Arc<[u8]>,
     files: BTreeMap<String, Arc<[u8]>>,
     expected_roster: Vec<Vec<u8>>,
+    exact_residual: bool,
 ) {
     let membership = "a".repeat(64);
     let relative = format!("_pangrova/prepared/{membership}.manifest");
@@ -478,9 +479,11 @@ pub(crate) fn exercise_exact_multi_scalar_abi(
     let request = LanceScalarIndexReadPlanRequest { accepted_snapshot: Some(accepted.clone()),
         manifest_only: Some(manifest_only), field_id: Some(field_id), physical_projection: projection.clone(),
         deadline_epoch_ms: now + 60_000, metadata_budget_bytes: METADATA_BUDGET,
-        max_index_contributors: Some(2) }.encode_to_vec();
+        max_index_contributors: Some(2), exact_residual }.encode_to_vec();
     let mut response = LanceCBuffer::empty();
-    assert_eq!(unsafe { lance_ffi_plan_exact_two_scalar_index_read(
+    let plan_scalar = if exact_residual { lance_ffi_plan_exact_residual_scalar_index_read }
+        else { lance_ffi_plan_exact_two_scalar_index_read };
+    assert_eq!(unsafe { plan_scalar(
         request.as_ptr(), request.len(), metadata_owner.as_mut_ptr(), &mut response) }, 0);
     let plan = LanceScalarIndexReadPlanResult::decode(
         unsafe { std::slice::from_raw_parts(response.data, response.len) }).unwrap();
@@ -489,7 +492,8 @@ pub(crate) fn exercise_exact_multi_scalar_abi(
     assert!(plan.segment_uuid.is_empty());
     assert!(metadata_owner[0].owner.is_null());
     assert_eq!(plan.contributor_uuids, expected_roster);
-    assert_eq!(plan.physical_rows, 4);
+    assert_eq!(plan.physical_rows, if exact_residual { 6 } else { 4 });
+    assert_eq!(plan.residual_coverage_sha256.len(), if exact_residual { 32 } else { 0 });
     assert_eq!(plan.objects.iter().map(|item| &item.relative_path).collect::<Vec<_>>(),
         files.keys().collect::<Vec<_>>());
     let receipts = LancePartitionReadReceipts {
@@ -501,13 +505,16 @@ pub(crate) fn exercise_exact_multi_scalar_abi(
         accepted_snapshot: Some(accepted), field_id: Some(field_id), segment_uuid: Vec::new(),
         contributor_uuids: plan.contributor_uuids, equals_i64: Some(7), physical_rows: plan.physical_rows,
         exact_read_receipts: Some(receipts), field_name: plan.field_name,
+        residual_coverage_sha256: plan.residual_coverage_sha256,
     }.encode_to_vec();
     let mut bytes = vec![manifest_bytes];
     bytes.extend(files.into_values());
     let mut owners = callbacks(&bytes, &closed);
     let task = lance_ffi_selected_read_task_open(now + 60_000, 4096, METADATA_BUDGET, MAX_DECODED_BYTES as u64);
     assert!(!task.is_null());
-    let cursor = unsafe { lance_ffi_selected_exact_two_scalar_open(
+    let selected_open = if exact_residual { lance_ffi_selected_exact_residual_scalar_open }
+        else { lance_ffi_selected_exact_two_scalar_open };
+    let cursor = unsafe { selected_open(
         task, selection.as_ptr(), selection.len(), owners.as_mut_ptr(), owners.len()) };
     assert!(!cursor.is_null());
     assert!(owners.iter().all(|slot| slot.owner.is_null()));
@@ -521,7 +528,8 @@ pub(crate) fn exercise_exact_multi_scalar_abi(
     unsafe { lance_ffi_selected_partition_close(cursor) };
     assert_eq!(unsafe { lance_ffi_selected_read_task_close(task) }, 0);
     assert_eq!(closed.load(Ordering::Relaxed), bytes.len() + 1);
-    assert_eq!(payloads, [10, 20]);
+    let expected: &[i64] = if exact_residual { &[10, 20, 30] } else { &[10, 20] };
+    assert_eq!(payloads.as_slice(), expected);
 }
 
 #[cfg(not(feature = "native-owner-fixtures"))]

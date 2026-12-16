@@ -32,6 +32,7 @@ public record LanceScalarIndexWorkerQualification(LanceIndexQualificationRole ro
         boolean admitted = switch (Objects.requireNonNull(mode)) {
             case RESERVED -> segments == 1 || segments == 2;
             case SDK_ASSIGNED -> segments == 3;
+            case SDK_ASSIGNED_RESIDUAL -> segments == 2;
         };
         if ((role != LanceIndexQualificationRole.BUILD && role != LanceIndexQualificationRole.INDEPENDENT_OBSERVE)
                 || !admitted
@@ -53,7 +54,8 @@ public record LanceScalarIndexWorkerQualification(LanceIndexQualificationRole ro
     /** The mode and exact count must match the independently signed release cohort. */
     public void requireOriginalProfile(LanceScalarIndexPrepareRequest original) {
         boolean generated = original.getSdkFragmentsCount() != 0;
-        if (generated != (mode == LanceScalarIndexIdentityMode.SDK_ASSIGNED)) {
+        if (generated != (mode != LanceScalarIndexIdentityMode.RESERVED)
+                || original.hasSdkResidualFragment() != (mode == LanceScalarIndexIdentityMode.SDK_ASSIGNED_RESIDUAL)) {
             throw new IllegalStateException("Original scalar request differs from this signed Worker identity mode");
         }
         int requested = generated ? LanceSdkScalarIndexRosterWire.requireOriginalScope(original).size()

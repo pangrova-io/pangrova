@@ -2427,6 +2427,7 @@ file {
     field { name: "exact_read_receipts" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "exactReadReceipts" }
     field { name: "field_name" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldName" }
     field { name: "contributor_uuids" number: 8 label: LABEL_REPEATED type: TYPE_BYTES json_name: "contributorUuids" }
+    field { name: "residual_coverage_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "residualCoverageSha256" }
     oneof_decl { name: "_field_id" }
     oneof_decl { name: "_equals_i64" }
   }
@@ -3444,6 +3445,7 @@ file {
     field { name: "task_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
     field { name: "selection_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "selectionSha256" }
     field { name: "metadata_request_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "metadataRequestSha256" }
+    field { name: "exact_residual" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "exactResidual" }
   }
   message_type {
     name: "OrdinaryOssWritePolicy"
@@ -3756,6 +3758,7 @@ file {
     field { name: "expected_rows" number: 23 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "expectedRows" }
     field { name: "second_segment_uuid" number: 24 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "secondSegmentUuid" }
     field { name: "sdk_fragments" number: 25 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarIndexSdkFragment" json_name: "sdkFragments" }
+    field { name: "sdk_residual_fragment" number: 26 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarIndexSdkFragment" json_name: "sdkResidualFragment" }
   }
   message_type {
     name: "LanceScalarIndexMemberFact"
@@ -3836,6 +3839,7 @@ file {
     field { name: "complete_membership_sha256" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "completeMembershipSha256" }
     field { name: "sdk_joined" number: 17 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
     field { name: "sdk_roster_sha256" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "sdkRosterSha256" }
+    field { name: "residual_coverage_sha256" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "residualCoverageSha256" }
   }
   message_type {
     name: "LanceScalarIndexRetireRequest"
@@ -5252,6 +5256,7 @@ file {
     field { name: "deadline_epoch_ms" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
     field { name: "metadata_budget_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
     field { name: "max_index_contributors" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "maxIndexContributors" proto3_optional: true }
+    field { name: "exact_residual" number: 8 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "exactResidual" }
     oneof_decl { name: "_field_id" }
     oneof_decl { name: "_max_index_contributors" }
   }
@@ -5266,6 +5271,7 @@ file {
     field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
     field { name: "field_name" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldName" }
     field { name: "contributor_uuids" number: 9 label: LABEL_REPEATED type: TYPE_BYTES json_name: "contributorUuids" }
+    field { name: "residual_coverage_sha256" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "residualCoverageSha256" }
     oneof_decl { name: "_field_id" }
   }
   message_type {

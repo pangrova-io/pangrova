@@ -257,7 +257,10 @@ proto::RuntimeCommandResponse observe(const proto::RuntimeCommand& command) {
     failure("Original independent scalar observation failed");
   }
   const auto result = decode<proto::LanceScalarIndexObserveResult>(returned.bytes());
-  if (!result.sdk_joined() || !result.complete_coverage()) {
+  const bool residual = request.original().has_sdk_residual_fragment();
+  if (!result.sdk_joined() || result.complete_coverage() == residual ||
+      result.has_residual_coverage_sha256() != residual ||
+      (residual && !sha(result.residual_coverage_sha256()))) {
     throw std::runtime_error("Original scalar independent observation did not join or cover its population");
   }
   return success(result);
@@ -295,7 +298,9 @@ proto::RuntimeCommandResponse readPlan(const proto::RuntimeCommand& command) {
   }
   const bool exactTwo = plan.has_max_index_contributors();
   const auto& scalarMarker = local.qualified_lance_scalar_read();
-  if (exactTwo != local.has_qualified_lance_scalar_read() ||
+  const bool exactResidual = plan.exact_residual();
+  if ((exactResidual && !exactTwo) || exactResidual != scalarMarker.exact_residual() ||
+      exactTwo != local.has_qualified_lance_scalar_read() ||
       (exactTwo && (!scalarMarker.GetReflection()->GetUnknownFields(scalarMarker).empty() ||
           !scalarMarker.task_sha256().empty() || !scalarMarker.selection_sha256().empty() ||
           scalarMarker.metadata_request_sha256() != sha256(request.SerializeAsString())))) {
@@ -316,7 +321,8 @@ proto::RuntimeCommandResponse readPlan(const proto::RuntimeCommand& command) {
               local, request.security().tenant_id());
         });
     auto slots = owners.slots();
-    const auto planRead = exactTwo ? lance_ffi_plan_exact_two_scalar_index_read : lance_ffi_plan_scalar_index_read;
+    const auto planRead = exactResidual ? lance_ffi_plan_exact_residual_scalar_index_read
+        : exactTwo ? lance_ffi_plan_exact_two_scalar_index_read : lance_ffi_plan_scalar_index_read;
     if (planRead(reinterpret_cast<const uint8_t*>(planBytes.data()), planBytes.size(),
         slots.data(), &returned.value) != 0) {
       failure("Original scalar metadata planning did not join");
@@ -330,6 +336,7 @@ proto::RuntimeCommandResponse readPlan(const proto::RuntimeCommand& command) {
   budget->stopAndDrain();
   auto result = decode<proto::LanceScalarIndexReadPlanResult>(returned.bytes());
   if (!result.sdk_joined() || !result.has_accepted_snapshot() ||
+      result.residual_coverage_sha256().size() != (exactResidual ? 32 : 0) ||
       (exactTwo ? !result.segment_uuid().empty() || result.contributor_uuids_size() != 2
                 : result.segment_uuid().size() != 16 || result.contributor_uuids_size() != 0) ||
       result.accepted_snapshot().SerializeAsString() != accepted.SerializeAsString()) {
