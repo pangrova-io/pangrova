@@ -113,18 +113,27 @@ final class JdbcRetainedSourceSnapshotAuthority {
     /** Exact immutable publication selector; all proof/scope checks precede the owner mutation. */
     static SourceSnapshot byPublication(Connection c, SourceCatalogDeployment deployment, Hold hold,
             SourceRetentionIdentity expected, ReadAccess reads) throws SQLException {
-        return byPublication(c, deployment, hold, expected, reads, false);
+        return byPublication(c, deployment, hold, expected, reads, PublicationSelection.ORDINARY);
     }
 
     /** Private current original held-source cohort; ordinary retained selectors remain unchanged. */
     static SourceSnapshot byCurrentOriginalOssBlob(Connection c, SourceCatalogDeployment deployment, Hold hold,
             SourceRetentionIdentity expected, ReadAccess reads) throws SQLException {
         if (hold.releasing()) throw new IllegalArgumentException("Original current source acquisition only");
-        return byPublication(c, deployment, hold, expected, reads, true);
+        return byPublication(c, deployment, hold, expected, reads, PublicationSelection.CURRENT_OSS_BLOB);
     }
 
+    /** The independent OSS Blob reader can pin a sealed historical member, not a newer generation. */
+    static SourceSnapshot byHistoricalOriginalOssBlob(Connection c, SourceCatalogDeployment deployment, Hold hold,
+            SourceRetentionIdentity expected, ReadAccess reads) throws SQLException {
+        if (hold.releasing()) throw new IllegalArgumentException("Original historical source acquisition only");
+        return byPublication(c, deployment, hold, expected, reads, PublicationSelection.HISTORICAL_OSS_BLOB);
+    }
+
+    private enum PublicationSelection { ORDINARY, CURRENT_OSS_BLOB, HISTORICAL_OSS_BLOB }
+
     private static SourceSnapshot byPublication(Connection c, SourceCatalogDeployment deployment, Hold hold,
-            SourceRetentionIdentity expected, ReadAccess reads, boolean originalOss) throws SQLException {
+            SourceRetentionIdentity expected, ReadAccess reads, PublicationSelection selection) throws SQLException {
         // Same head-before-publication lock order as the physical-table acquisition. Release never selects HEAD.
         var live = hold.releasing() ? null : reads.head().read(c, hold.key());
         SourceSnapshot accepted;
@@ -141,12 +150,13 @@ final class JdbcRetainedSourceSnapshotAuthority {
         }
         var table = accepted.table();
         if (!hold.releasing()) {
-            if (originalOss) {
-                if (!table.datasetUri().startsWith("oss://") || live == null || live.version() != table.version()) {
-                    throw new IllegalArgumentException("Original OSS held media requires its actual current parent");
-                }
-            } else {
+            if (selection == PublicationSelection.ORDINARY) {
                 JdbcSourceNamespace.requireCurrent(c, deployment, table.datasetUri());
+            } else if (!table.datasetUri().startsWith("oss://")
+                    || (selection == PublicationSelection.CURRENT_OSS_BLOB
+                        && (live == null || live.version() != table.version()))) {
+                throw new IllegalArgumentException(
+                        "Original OSS held media requires its qualified history or current parent");
             }
             requireVisibleVersion(live, table);
         }

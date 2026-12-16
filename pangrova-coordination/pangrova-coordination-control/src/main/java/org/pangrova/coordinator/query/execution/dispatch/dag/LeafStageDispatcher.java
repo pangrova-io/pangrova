@@ -557,8 +557,8 @@ final class LeafStageDispatcher {
     }
 
     private Optional<java.util.function.Predicate<WorkerInfo>> originalOssReplacement(LeafDispatch input) {
-        return retainedReadPlacement.writePlacement()
-                .forTask(input.writeConfig(), input.session().tenantId(), input.boundPlan().operatorBindings())
+        return retainedReadPlacement.originalWritePlacement(input.writeConfig(), input.session().tenantId(),
+                input.boundPlan().operatorBindings())
                 .map(placement -> frozenStageWriter(input)
                         .map(frozen -> placement.and(worker -> matchesFrozenStageWriter(frozen, worker)))
                         .orElse(placement));

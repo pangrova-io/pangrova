@@ -46,6 +46,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -198,7 +199,11 @@ class JdbcSourceJoinedPreparationIntegrationTest {
     }
 
     private static void exerciseOriginalOssAppend(boolean heldMedia) throws Exception {
-        var prior = exerciseOriginalManagedBlob(true, true);
+        exerciseOriginalOssAppend(heldMedia, MigratedPostgres.create());
+    }
+
+    static void exerciseOriginalOssAppend(boolean heldMedia, DataSource source) throws Exception {
+        var prior = exerciseOriginalManagedBlob(true, true, source);
         var name = new QualifiedTableName(DEPLOYMENT.catalog(), KEY.table().schema(), KEY.table().table());
         String execution = heldMedia ? "fixture-original-oss-held-append" : "fixture-original-oss-append";
         var owner = new JdbcExecutionAnchorStore(prior.source()).tryAcquire(execution, "coordinator", "process",
@@ -311,6 +316,45 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(complete).hasSize(4).containsAll(inherited).containsAll(receipts.dataAndMedia());
         assertThat(authority.acceptedExactClosure(accepted.reference()).orElseThrow().dataObjects()).isEqualTo(4);
         if (heldMedia) assertReleasedOriginalMediaPin(prior.source(), pin);
+        verifyHistoricalBlobRead(source, name, parent, accepted);
+    }
+
+    private static void verifyHistoricalBlobRead(DataSource source, QualifiedTableName name, SourceSnapshot first,
+            SourceSnapshot second) throws Exception {
+        String read = "fixture-historical-oss-blob-read";
+        var anchor = new JdbcExecutionAnchorStore(source).tryAcquire(read, "coordinator", "reader",
+                Duration.ofMinutes(10)).orElseThrow();
+        var authority = new JdbcManagedSourceCatalog(source, DEPLOYMENT, execution -> {
+            assertThat(execution).isEqualTo(read);
+            return anchor;
+        }, new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
+            @Override public List<ModelSnapshot> observe(Connection connection, String principal, Set<String> names) {
+                throw new AssertionError("Blob read must not acquire model authority");
+            }
+            @Override public void requireCurrent(Connection connection, String principal, List<ModelSnapshot> models) {
+                assertThat(models).isEmpty();
+            }
+        }, (connection, principal, authorization) -> {
+            throw new AssertionError("Historical Blob read must not request write permission");
+        });
+        var scope = new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(read, TENANT, name);
+        var identity = org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(first.reference());
+        var window = org.pangrova.connector.api.index.SnapshotPinOwner.forBlobRead(read);
+        assertThat(authority.reopenOriginalOssBlobReadDefinition(scope, 1).reference().membershipId())
+                .isEqualTo(first.reference().membershipId());
+        assertThat(authority.reopenOriginalOssBlobReadDefinition(scope, 2).reference().membershipId())
+                .isEqualTo(second.reference().membershipId());
+        assertThatThrownBy(() -> authority.reopenOriginalOssBlobReadDefinition(scope, 3))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> authority.pinOriginalOssBlobMedia(scope, identity))
+                .hasMessageContaining("current parent");
+        var field = authority.pinOriginalOssBlobWindow(scope, identity);
+        assertThat(field.rows()).isEqualTo(first.table().rows());
+        assertThat(authority.validateOriginalOssBlobMedia(scope, identity, window).reference().membershipId())
+                .isEqualTo(first.reference().membershipId());
+        authority.unpinRetainedSnapshot(KEY, identity, window);
+        assertThatThrownBy(() -> authority.validateOriginalOssBlobMedia(scope, identity, window))
+                .hasMessageContaining("no active pin");
     }
 
     private static org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput heldOriginalOssMedia(
@@ -370,7 +414,12 @@ class JdbcSourceJoinedPreparationIntegrationTest {
     }
 
     private static Fixture exerciseOriginalManagedBlob(boolean publish, boolean oss) throws Exception {
-        var fixture = fixture(true, oss);
+        return exerciseOriginalManagedBlob(publish, oss, MigratedPostgres.create());
+    }
+
+    private static Fixture exerciseOriginalManagedBlob(boolean publish, boolean oss, DataSource source)
+            throws Exception {
+        var fixture = fixture(true, oss, source);
         var reservation = fixture.reservation();
         var authority = fixture.authority();
         var transaction = UUID.fromString("10203040-5060-7080-90a0-b0c0d0e0f001");
@@ -806,7 +855,10 @@ class JdbcSourceJoinedPreparationIntegrationTest {
     }
 
     private static Fixture fixture(boolean originalBlob, boolean oss) throws Exception {
-        var source = MigratedPostgres.create();
+        return fixture(originalBlob, oss, MigratedPostgres.create());
+    }
+
+    private static Fixture fixture(boolean originalBlob, boolean oss, DataSource source) throws Exception {
         provision(source, oss);
         String dataset = oss ? ROOT.replace("s3://", "oss://") : ROOT;
         var owner = new JdbcExecutionAnchorStore(source).tryAcquire(EXECUTION, "coordinator", "process",

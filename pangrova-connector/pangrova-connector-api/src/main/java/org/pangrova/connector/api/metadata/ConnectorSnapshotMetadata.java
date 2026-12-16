@@ -120,12 +120,18 @@ public interface ConnectorSnapshotMetadata {
         return Optional.empty();
     }
 
+    /** Select exact historical Blob metadata, independently of current-parent append admission. */
+    default Optional<OriginalRetainedMediaSelection> originalRetainedBlobReadSelection(
+            ConnectorSession session, ConnectorTableHandle table, long version) {
+        return Optional.empty();
+    }
+
     record OriginalRetainedMediaSelection(ConnectorReadSelection selection, AcceptedSourceSnapshot snapshot) {
         public OriginalRetainedMediaSelection {
             java.util.Objects.requireNonNull(selection);
             java.util.Objects.requireNonNull(snapshot);
             if (selection.snapshotId().orElseThrow() != snapshot.version()) {
-                throw new IllegalArgumentException("Retained media differs from its original accepted parent");
+                throw new IllegalArgumentException("Retained media differs from its original accepted publication");
             }
         }
     }

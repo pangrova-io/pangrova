@@ -43,7 +43,7 @@ final class ReadBlobProcedure {
                     new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(
                             query.queryId(), session.tenantId(), target));
             var handle = metadata.getTableHandle(connector, table);
-            var original = metadata.originalRetainedMediaSelection(connector, handle);
+            var original = metadata.originalRetainedBlobReadSelection(connector, handle, version);
             var selected = original.isPresent() ? original.orElseThrow().selection()
                     : metadata.bindRead(connector, handle.withTimeTravelSnapshot(Long.toString(version)));
             var snapshot = original.isPresent() ? original.orElseThrow().snapshot()
@@ -72,11 +72,7 @@ final class ReadBlobProcedure {
                 pins.unpinRetainedSnapshot(target.catalog(), target.schema(), target.table(), Long.toString(version),
                         owner, identity);
             }
-            if (page.isEmpty() ? window.offset() != 0 || window.length() != 0
-                    : window.offset() + window.length() > page.get().size()
-                            || page.get().bytes().size() != window.length()) {
-                throw new IllegalArgumentException("Requested range exceeds the selected Blob");
-            }
+            window.requireJoined(page);
             var result = TypedRow.builder().putRaw("is_null", page.isEmpty())
                     .putRaw("size_bytes", page.map(value -> value.size()).orElse(null))
                     .putString("data_base64", page.map(value -> java.util.Base64.getEncoder()

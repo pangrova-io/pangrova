@@ -1161,7 +1161,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 || !identity.formatTableUuid().equals(snapshot.tableId())
                 || !org.pangrova.common.crypto.Sha256Digests.equalSha256(identity.schemaFingerprint(),
                         java.util.HexFormat.of().formatHex(snapshot.schemaSha256()))) {
-            throw new IllegalArgumentException("Original OSS media differs from its current exact table and read hold");
+            throw new IllegalArgumentException("Original OSS media differs from its exact table and read hold");
         }
         return scope;
     }
@@ -1778,7 +1778,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         private Optional<BlobPage> window(ConnectorSession session, BlobWindow requested) {
             if (isNull()) return Optional.empty();
             long total = size();
-            if (requested.length() == 0 || requested.offset() + requested.length() > total) {
+            if (requested.length() == 0 || !requested.fits(total)) {
                 // Return the joined descriptor so the caller can release its hold
                 // before reporting an out-of-bounds selection. No payload request.
                 return Optional.of(new BlobPage(total, ByteString.EMPTY));

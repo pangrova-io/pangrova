@@ -95,9 +95,13 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                             generations.appended(), generations.referenced()));
                     verifyHeldMedia(processes.metadataDataSource(), generations, wire);
                     verifyPublicWindows(processes, workspace, generations.referenced(), wire);
+                    verifyHistoricalWindows(processes, Files.createDirectory(workspace.resolve("historical")),
+                            generations.appended(), wire);
                     processes.restartWithRetainedBlobAcceptance(receipt);
                     verifyPublicWindows(processes, Files.createDirectory(workspace.resolve("signed")),
                             generations.referenced(), wire);
+                    verifyHistoricalWindows(processes, Files.createDirectory(workspace.resolve("signed-historical")),
+                            generations.appended(), wire);
                 } else if (append) {
                     var generations = JsonMapperFactory.shared().readValue(receipt.toFile(),
                             ManagedBlobQualificationMain.OssGenerations.class);
@@ -143,7 +147,7 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
         var expected = ManagedBlobQualificationMain.mediaBytes(0);
         try (var client = processes.coordinatorClientBuilder().build()) {
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.mediaRef(CATALOG, "default",
-                    ManagedBlobQualificationMain.TABLE, "payload", 2, 0, java.util.Map.of(), Duration.ofSeconds(45)))
+                    ManagedBlobQualificationMain.TABLE, "payload", 4, 0, java.util.Map.of(), Duration.ofSeconds(45)))
                     .isInstanceOf(org.pangrova.common.client.exception.PangrovaClientException.class);
             int firstStart = wire.requests().size();
             var media = client.mediaRef(CATALOG, "default", ManagedBlobQualificationMain.TABLE,
@@ -196,6 +200,49 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                 assertThat(rows.getLong(2)).isEqualTo(rows.getLong(1));
             }
         }
+    }
+
+    private static void verifyHistoricalWindows(IndependentLocalProcesses processes, Path workspace,
+            ManagedBlobQualificationMain.InitialOss historical, OssVersionedObjectFixture wire) throws Exception {
+        String manifest;
+        String path;
+        String version;
+        try (var db = processes.metadataDataSource().getConnection();
+                var query = db.prepareStatement("""
+                        SELECT encode(p.manifest_sha256,'hex'), r.object_key, r.version_id
+                          FROM managed_source_publications p
+                          JOIN managed_source_exact_closure_receipts r
+                            ON r.fingerprint=p.fingerprint AND r.relative_path=p.manifest_relative_path
+                         WHERE p.fingerprint=? AND p.state='ACCEPTED' AND p.published_version=2 AND r.provider='OSS'
+                        """)) {
+            query.setString(1, historical.fingerprint());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                manifest = row.getString(1);
+                path = "/" + BUCKET + "/" + row.getString(2);
+                version = row.getString(3);
+                assertThat(row.next()).isFalse();
+            }
+        }
+        var expected = ManagedBlobQualificationMain.mediaBytes(0);
+        int start = wire.requests().size();
+        try (var client = processes.coordinatorClientBuilder().build()) {
+            var media = client.mediaRef(CATALOG, "default", ManagedBlobQualificationMain.TABLE,
+                    "payload", 2, 0, java.util.Map.of(), Duration.ofSeconds(45)).orElseThrow();
+            assertThat(media.manifestSha256()).isEqualTo(manifest);
+            assertThat(media.size()).isEqualTo(expected.length);
+            assertThat(media.readAt(65530, 24)).containsExactly(java.util.Arrays.copyOfRange(expected, 65530, 65554));
+        }
+        try (var jdbc = processes.openJdbc()) {
+            var ref = jdbc.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class)
+                    .mediaRef(CATALOG, "default", ManagedBlobQualificationMain.TABLE, "payload", 2, 0).orElseThrow();
+            assertThat(ref.manifestSha256()).isEqualTo(manifest);
+            assertThat(ref.readAt(5, 11)).containsExactly(java.util.Arrays.copyOfRange(expected, 5, 16));
+        }
+        ClientMediaWindows.verifyCli(processes, workspace, CATALOG, ManagedBlobQualificationMain.TABLE,
+                2, 0, manifest, expected);
+        processes.verifyInstalledMediaClient(manifest, Sha256Digests.sha256Hex(expected), "--historical-oss");
+        manifestReads(wire, start, path, version);
     }
 
     private record ManifestReads(long gets, long bytes) {}

@@ -24,6 +24,10 @@ public final class LanceSourceDefinitions {
                 SourceTableState table, NativeOriginalArrowInputAllocation original);
         Optional<SourceTableState> loadInitialOssBlobDefinition(OriginalInputDefinitionScope scope);
         Optional<SourceSnapshot> loadOriginalOssBlobAppendDefinition(OriginalInputDefinitionScope scope);
+
+        default SourceSnapshot reopenOriginalOssBlobReadDefinition(OriginalInputDefinitionScope scope, long version) {
+            throw new UnsupportedOperationException("Exact historical OSS Blob read is not installed");
+        }
     }
 
     public interface RealtimeInitialization {

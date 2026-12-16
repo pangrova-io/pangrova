@@ -17,13 +17,13 @@ def connect():
                   flight_key_file=os.environ["PANGROVA_FLIGHT_KEY"])
 
 
-def verify_current_oss():
+def verify_oss(version, row_id, expected_size):
     check = unittest.TestCase()
     with connect() as client:
         media = client.media_ref(("blob_qualification", "default"), "retained_media", "payload",
-                                 version=3, row_id=2)
+                                 version=version, row_id=row_id)
         check.assertIsInstance(media, MediaRef)
-        check.assertEqual(media.size, 128 * 1024 - 29)
+        check.assertEqual(media.size, expected_size)
         digest = hashlib.sha256()
         with media.open() as stream:
             while page := stream.read(65536):
@@ -77,6 +77,8 @@ class ManagedMedia(unittest.TestCase):
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--current-oss"]:
-        verify_current_oss()
+        verify_oss(3, 2, 128 * 1024 - 29)
+    elif sys.argv[1:] == ["--historical-oss"]:
+        verify_oss(2, 0, 128 * 1024)
     else:
         unittest.main()

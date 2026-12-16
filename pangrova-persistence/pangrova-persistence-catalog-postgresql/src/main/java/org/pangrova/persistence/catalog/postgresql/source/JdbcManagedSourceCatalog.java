@@ -593,7 +593,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     || !"lance".equals(guard.currentDeclaration(c).provider())) {
                 throw new IllegalArgumentException("Original OSS maintenance requires its positive managed Lance head");
             }
-            JdbcSourceNamespace.requireCurrent(c, deployment, requested.datasetUri());
+            // The ordinary OSS projection below checks the independently declared versioned warehouse.
             var accepted = retainedSnapshot(c, requested);
             originalCompactionScope(c, accepted);
             JdbcSourceExactClosures.accepted(c, accepted.reference()).orElseThrow(
@@ -606,8 +606,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var key = source.table().key();
         var base = head(c, key, true);
         requireBase(base, source.table());
-        JdbcSourceNamespace.requireCurrent(c, deployment, base.datasetUri());
-        var original = base.datasetUri().startsWith("oss://") ? retainedSnapshot(c, base) : exactSnapshot(c, base);
+        boolean oss = base.datasetUri().startsWith("oss://");
+        if (!oss) JdbcSourceNamespace.requireCurrent(c, deployment, base.datasetUri());
+        var original = oss ? retainedSnapshot(c, base) : exactSnapshot(c, base);
         originalCompactionScope(c, original);
         if (!sameReference(original.reference(), source.reference())) {
             throw new IllegalStateException("Lance compaction lost its exact accepted source");
@@ -1784,6 +1785,28 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override public SourceSnapshot reopenOriginalOssBlobReadDefinition(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, long version) {
+        if (version <= 0) throw new IllegalArgumentException("Historical OSS Blob requires a positive version");
+        var key = initialOssDefinitionKey(scope);
+        var expected = currentOwner.apply(scope.executionId());
+        return transaction(connection -> {
+            requireExecutionOwner(connection, expected);
+            guard.requireCatalog(connection, key.tenant());
+            var table = head(connection, key, true);
+            if (table == null || !table.datasetUri().startsWith("oss://") || version > table.version()) {
+                throw new IllegalArgumentException("Historical OSS Blob version is not part of its visible table");
+            }
+            var requested = new SourceTableState(key, table.tableId(), table.datasetUri(), table.generation(),
+                    table.revision(), version, table.rows(), table.schemaSha256(), table.payload());
+            var historical = retainedSnapshot(connection, requested);
+            requireStableIncarnation(table, historical.table());
+            requireOriginalOssBlobSeal(connection, historical.reference(), true);
+            requireExecutionOwner(connection, expected);
+            return historical;
+        });
+    }
+
     @Override public SourceSnapshot pinOriginalOssBlobMedia(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity) {
         return originalOssBlobMedia(scope, identity, SnapshotPinOwner.forOriginalRetainedMedia(scope.executionId()),
@@ -1824,8 +1847,13 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var reads = new JdbcRetainedSourceSnapshotAuthority.ReadAccess(
                     (c, selected) -> head(c, selected, false), this::mapSnapshot,
                     (c, selected) -> requireOriginalOssBlobSeal(c, selected.reference(), true));
-            var held = JdbcRetainedSourceSnapshotAuthority.byCurrentOriginalOssBlob(connection, deployment,
-                    new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, operation), identity, reads);
+            var hold = new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, operation);
+            // Historical reads and current-parent write inputs retain separate owners and policies.
+            var held = owner.equals(SnapshotPinOwner.forBlobRead(scope.executionId()))
+                    ? JdbcRetainedSourceSnapshotAuthority.byHistoricalOriginalOssBlob(
+                            connection, deployment, hold, identity, reads)
+                    : JdbcRetainedSourceSnapshotAuthority.byCurrentOriginalOssBlob(
+                            connection, deployment, hold, identity, reads);
             var result = read.read(connection, held);
             requireExecutionOwner(connection, expected);
             return result;

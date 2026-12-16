@@ -27,9 +27,15 @@ public final class NativeReadReceiptPorts {
     private volatile Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> resolver;
     private final NativeWritePlacement writePlacement = new NativeWritePlacement();
 
-    /** Sibling write placement port; read receipt grants never install write qualification. */
-    public NativeWritePlacement writePlacement() {
-        return writePlacement;
+    /** Installs a separate write route without exposing its mutable lifecycle owner. */
+    public void bindPrivateOssOverwrite(org.pangrova.protocol.catalog.LanceOssOverwriteQualification qualification) {
+        writePlacement.installOssOverwrite(qualification);
+    }
+
+    Optional<java.util.function.Predicate<WorkerInfo>> originalWritePlacement(
+            org.pangrova.protocol.rest.config.WriteConfig config, String tenant,
+            java.util.List<org.pangrova.protocol.v2.OperatorBinding> operators) {
+        return writePlacement.forTask(config, tenant, operators);
     }
 
     private volatile ScalarQualificationResolver scalarQualification;

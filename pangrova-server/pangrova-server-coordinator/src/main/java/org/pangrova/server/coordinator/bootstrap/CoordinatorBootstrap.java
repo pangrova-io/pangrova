@@ -644,7 +644,7 @@ public final class CoordinatorBootstrap {
             }
             if (lanceOssOverwrite != null) {
                 nativeDatasetControl.installOriginalOssOverwrite(lanceOssOverwrite);
-                nativeReadReceiptPorts.writePlacement().installOssOverwrite(lanceOssOverwrite);
+                nativeReadReceiptPorts.bindPrivateOssOverwrite(lanceOssOverwrite);
             }
             releasePolicies.realtimeEvents().install(nativeDatasetControl);
             releasePolicies.generatedSource().ifPresent(role -> role.install(nativeDatasetControl));

@@ -191,6 +191,19 @@ public interface NativeDatasetReadReceiptPort {
                 throw new IllegalArgumentException("Invalid bounded Blob window");
             }
         }
+        /** Test the range without performing a payload read or conflating zero-byte with NULL. */
+        public boolean fits(long size) {
+            return size >= 0 && offset <= size && length <= size - offset;
+        }
+
+        /** Validate the joined result only after the original read owner's hold can be released. */
+        public void requireJoined(Optional<BlobPage> result) {
+            boolean valid = result.map(page -> fits(page.size()) && page.bytes().size() == length)
+                    .orElse(offset == 0 && length == 0);
+            if (!valid) {
+                throw new IllegalArgumentException("Requested range exceeds the selected Blob");
+            }
+        }
     }
 
     /** Empty optional denotes SQL NULL. A present zero-byte object has size zero. */
@@ -208,7 +221,7 @@ public interface NativeDatasetReadReceiptPort {
         throw new UnsupportedOperationException("No retained Blob reader");
     }
 
-    /** Pin and read the current sealed original through its independently enrolled Worker. */
+    /** Pin and read the explicitly selected sealed publication through its independently enrolled Worker. */
     default Optional<BlobPage> readOriginalBlobWindow(ConnectorSession session, SourceTableKey key,
             AcceptedSourceSnapshot snapshot, BlobWindow window,
             org.pangrova.connector.api.metadata.table.TableIdentity identity) {

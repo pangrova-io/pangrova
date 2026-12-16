@@ -333,6 +333,17 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         return Optional.of(new OriginalRetainedMediaSelection(selected, original.reference()));
     }
 
+    @Override public Optional<OriginalRetainedMediaSelection> originalRetainedBlobReadSelection(
+            ConnectorSession session, ConnectorTableHandle handle, long version) {
+        var table = requireTable(session, handle);
+        if (!table.datasetUri().startsWith("oss://")) return Optional.empty();
+        var scope = LanceOriginalInputDefinitions.require(session, table.catalog(), table.tenantId(), table.table());
+        var original = store.get().originalOssBlobReadDefinition(scope, table, version);
+        var selected = LanceReadSelection.capture(new LanceSnapshotResolver.Selection(
+                original.table(), Optional.of(original.reference())));
+        return Optional.of(new OriginalRetainedMediaSelection(selected, original.reference()));
+    }
+
     @Override
     public Optional<org.pangrova.connector.api.metadata.table.GeneratedValueReadEvidence> generatedValueReadEvidence(
             ConnectorSession session, ConnectorReadSelection selected) {

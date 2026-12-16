@@ -273,19 +273,20 @@ if ref is not None:
 
 The packaged [Coordinator](../../configuration/coordinator.md#signed-dataset-deployment)
 and [Worker](../../configuration/worker.md#private-selected-oss-dataset-reads)
-can serve the current version of a managed OSS Blob through `read_blob`.
+can serve an explicitly selected retained version of a managed OSS Blob through `read_blob`.
 The deployment must have a sealed original publication
 and a separately verified `OSS_RETAINED_BLOB_READ` role installed for the
 registered Worker. The Worker build must include the OSS reader. The catalog
 URL alone cannot enable this path.
 
 Use the same stable row ID and explicit version arguments as for S3. The
-Coordinator verifies the current publication, its route, field and tenant,
-and pins a separate read for each window. The enrolled Worker checks the
-manifest and reads the exact object version. If the table advances or the
-enrolled Worker changes, the original request fails. Discard any incomplete
-output and explicitly resolve the desired version. This scope excludes
-historical OSS versions, public OSS writes and SQL `BLOB_SLICE` on OSS.
+Coordinator verifies the selected sealed publication, its route, field and
+tenant, and pins a separate read for each window. The enrolled Worker checks
+the manifest and reads the exact object version. A later append does not
+change the selected version. A retired publication, replaced table or changed
+enrolled Worker fails the request. Discard any incomplete output and resolve
+the desired retained version again. This read path does not enable public OSS
+writes or SQL `BLOB_SLICE` on OSS.
 
 #### Copying bytes from a managed object
 

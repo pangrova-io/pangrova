@@ -139,6 +139,23 @@ final class LanceCatalogStore {
         return new Snapshot(decode(accepted.table()), accepted.reference());
     }
 
+    Snapshot originalOssBlobReadDefinition(org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,
+            LanceTableHandle table, long version) {
+        requireCatalog(scope.table().catalog());
+        if (!(authority instanceof LanceSourceDefinitions.Blob original)) {
+            throw new IllegalStateException("Private original OSS Blob read definition owner is unavailable");
+        }
+        var accepted = original.reopenOriginalOssBlobReadDefinition(scope, version);
+        var ref = accepted.reference();
+        if (!ref.tableId().equals(table.tableId()) || !ref.datasetUri().equals(table.datasetUri())
+                || !ref.tenant().equals(table.tenantId()) || ref.version() != version) {
+            throw new IllegalArgumentException("Historical OSS Blob definition differs from its original table");
+        }
+        var decoded = decode(accepted.table());
+        LanceManagedBlobDeclaration.qualifiedWriteColumns(decoded.properties(), decoded.columns());
+        return new Snapshot(decoded, ref);
+    }
+
     void replaceUnpublishedDefinition(LanceTableHandle expected, LanceTableHandle next) {
         requireCatalog(expected.catalog());
         requireCatalog(next.catalog());
