@@ -895,15 +895,20 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     /** Boots the production Coordinator main with the existing exact FILE control fixture. */
     void bootCanonicalFrozenStageCoordinator(Path directory) throws Exception {
-        restartFrozenStageCoordinator(directory, true);
+        restartFrozenStageCoordinator(directory, true, () -> {});
     }
 
     /** Replays through the authenticated typed submission hook, with no public exact FILE endpoint. */
     void restartWithFrozenStageQualification(Path directory) throws Exception {
-        restartFrozenStageCoordinator(directory, false);
+        restartWithFrozenStageQualification(directory, () -> {});
     }
 
-    private void restartFrozenStageCoordinator(Path directory, boolean canonicalMain) throws Exception {
+    void restartWithFrozenStageQualification(Path directory, WhileCoordinatorStopped whileStopped) throws Exception {
+        restartFrozenStageCoordinator(directory, false, whileStopped);
+    }
+
+    private void restartFrozenStageCoordinator(Path directory, boolean canonicalMain, WhileCoordinatorStopped whileStopped)
+            throws Exception {
         var root = directory.toRealPath();
         var deployment = JsonMapperFactory.shared().readValue(root.resolve("deployment.json").toFile(),
                 FrozenStageCoordinatorFixtureMain.Deployment.class);
@@ -912,6 +917,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             throw new IllegalStateException("Stage fixture does not name the original registered Worker");
         }
         restartStageCoordinatorKeepingWorkers(() -> {
+            whileStopped.run();
             canonicalFrozenStageCoordinator = canonicalMain;
             coordinatorReleaseArguments = canonicalMain ? List.of(
                     "--exact-stage-coordinator-trust-key", root.resolve("trust-key").toString(),

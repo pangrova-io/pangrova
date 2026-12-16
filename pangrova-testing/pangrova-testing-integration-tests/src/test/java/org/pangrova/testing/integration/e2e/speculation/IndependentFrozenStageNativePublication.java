@@ -87,11 +87,22 @@ final class IndependentFrozenStageNativePublication {
                 StageSourceSelection.expectedExact(List.of(
                         new StageSourceSelection.Source(key, uploaded.versionId(), (long) input.length))));
         processes.restartWithFrozenStageQualification(root);
-        var pending = root.resolve("request.pending");
-        JsonMapperFactory.shared().writeValue(pending.toFile(), request);
-        Files.move(pending, root.resolve("request.json"), StandardCopyOption.ATOMIC_MOVE);
-        awaitSubmission(processes, root);
         var db = processes.metadataDataSource();
+        FrozenStageTerminalGate.Snapshot beforeTerminal;
+        OutputObjects outputBeforeTerminal;
+        try (var gate = FrozenStageTerminalGate.install(db, request.importId())) {
+            var pending = root.resolve("request.pending");
+            JsonMapperFactory.shared().writeValue(pending.toFile(), request);
+            Files.move(pending, root.resolve("request.json"), StandardCopyOption.ATOMIC_MOVE);
+            awaitSubmission(processes, root);
+            beforeTerminal = gate.awaitCommittedBeforeTerminal(TIMEOUT);
+            outputBeforeTerminal = observeOutputObjects(storage);
+            // Kill, rather than drain, the Coordinator while only its terminal UPDATE is blocked.
+            long crashedCoordinator = processes.coordinatorPid();
+            processes.restartWithFrozenStageQualification(root, gate::release);
+            assertThat(processes.coordinatorPid()).isNotEqualTo(crashedCoordinator);
+            awaitSubmission(processes, root);
+        }
         var jobs = new JdbcStageImportJobStore(db,
                 new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence());
         Awaitility.await("original private Native FILE publication").atMost(TIMEOUT).until(() ->
@@ -101,10 +112,16 @@ final class IndependentFrozenStageNativePublication {
         assertThat(job.orElseThrow().terminal()).contains(StageImportTerminal.PUBLISHED);
         var first = FrozenStagePublicationAssertions.observePublished(db, request.importId(),
                 ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER);
+        assertThat(first.version()).isEqualTo(beforeTerminal.version());
+        assertThat(first.manifestSha256()).isEqualTo(beforeTerminal.manifestSha256());
+        assertThat(first.fingerprint()).isEqualTo(beforeTerminal.fingerprint());
+        assertThat(observeOutputObjects(storage)).isEqualTo(outputBeforeTerminal);
         assertThat(first.nativeClaim().workerId()).isEqualTo(worker.workerId());
         assertThat(first.nativeClaim().workerIncarnationId().toString())
                 .isEqualTo(worker.workerExecutionIdentity().incarnationId());
         requireExactBytes(storage, scope, input, first);
+        PublishedLanceSchemaOracle.verifyStageFile(db, CATALOG, TABLE, COLUMN, storage,
+                root.resolve("initial-stage-snapshot"), first);
         var objectsBeforeRestart = observeOutputObjects(storage);
         // After discovery and publication, a normal update must not change the exact version on replay.
         byte[] updatedInput = {8, 10, 23, 90, 103};
@@ -117,6 +134,9 @@ final class IndependentFrozenStageNativePublication {
         processes.restartWithFrozenStageQualification(root);
         assertThat(processes.coordinatorPid()).isNotEqualTo(previousCoordinator);
         awaitSubmission(processes, root);
+        var registeredAfterReplay = processes.stageWorkerRegistration();
+        assertThat(registeredAfterReplay.workerId()).isEqualTo(worker.workerId());
+        assertThat(registeredAfterReplay.workerExecutionIdentity()).isEqualTo(worker.workerExecutionIdentity());
         var replay = FrozenStagePublicationAssertions.observePublished(db, request.importId(),
                 ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER);
         assertThat(replay).isEqualTo(first);

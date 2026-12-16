@@ -70,6 +70,26 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write(outcome="failure", runtime="2" * 64)
         self.assertEqual(self.row()["status"], "different-runtime")
 
+    def test_exact_stage_replay_has_its_own_evidence_row(self):
+        feature = "Exact Stage FILE publication and replay"
+        self.suite = "IndependentStageStoragePilotE2ETest"
+        self.name = capture.PACKAGE + self.suite
+        self.path = self.root / f"TEST-{self.name}.xml"
+        replay_method = "originalPrivateNativeWorkerPublishesAndReplaysTheSameFileSnapshot"
+
+        def replay_status():
+            return next(row["status"] for row in capture.matrix(self.args)["features"]
+                        if row["feature"] == feature)
+
+        self.method = "jdbcImportsAnExactWorkerVersionAndVerifiesTheManagedObject"
+        self.write()
+        self.assertEqual(replay_status(), "not-run")
+        self.method = replay_method + "(Path)"
+        self.write(outcome="skipped")
+        self.assertEqual(replay_status(), "skipped")
+        self.write()
+        self.assertEqual(replay_status(), "observed-local")
+
     def test_reports_must_be_internally_consistent(self):
         self.write(duration="NaN")
         with self.assertRaisesRegex(ValueError, "duration"):

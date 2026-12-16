@@ -394,6 +394,9 @@ final class PublishedLanceSchemaOracle {
                         file.getChild("mime_type", VarCharVector.class).getObject(0).toString(),
                         file.getChild("size", BigIntVector.class).get(0),
                         file.getChild("checksum", VarCharVector.class).getObject(0).toString());
+                assertThat(Sha256Digests.sha256Hex(reference.uri()))
+                        .as("published FILE locator matches its original frozen binding")
+                        .isEqualTo(source.locatorSha256());
                 assertThat(reference.mimeType()).isEqualTo("application/octet-stream");
                 assertThat(reference.object().size()).isEqualTo(source.bytes());
                 assertThat(reference.object().checksum()).isEqualTo(source.contentSha256());

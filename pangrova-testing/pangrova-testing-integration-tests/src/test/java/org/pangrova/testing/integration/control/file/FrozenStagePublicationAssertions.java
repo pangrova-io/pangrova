@@ -1,6 +1,7 @@
 package org.pangrova.testing.integration.control.file;
 
 import org.pangrova.common.client.stage.StageImportRequest;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.file.api.importing.StageImportAccess.FrozenReadIdentity;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -27,7 +28,7 @@ public final class FrozenStagePublicationAssertions {
     private FrozenStagePublicationAssertions() {}
 
     public record RetainedSource(String sourceSha256, String provider, String scopeSha256, String key, String version,
-            String contentSha256, long bytes) {}
+            String contentSha256, long bytes, String locatorSha256) {}
 
     public record Published(String childId, String fingerprint, long version, String manifestSha256,
             StageImportStore.FrozenNativeClaim nativeClaim, List<RetainedSource> sources) {}
@@ -210,10 +211,15 @@ public final class FrozenStagePublicationAssertions {
             Published published) throws SQLException {
         var roots = new ArrayList<RetainedSource>();
         try (var statement = connection.prepareStatement("""
-                SELECT source_sha256,provider,scope_sha256,object_key,version_id,content_sha256,content_bytes
-                FROM stage_published_exact_file_references WHERE import_id=? AND tenant_id=? AND snapshot_version=?
-                    AND fingerprint=? AND snapshot_manifest_sha256=?
-                ORDER BY source_sha256
+                SELECT r.source_sha256,r.provider,r.scope_sha256,r.object_key,r.version_id,
+                    r.content_sha256,r.content_bytes, encode(sha256(convert_to((
+                        SELECT locator->>'uri' FROM jsonb_array_elements(b.exact_row_locators) AS locators(locator)
+                        WHERE locator->>'sourceSha256'=r.source_sha256
+                    ),'UTF8')),'hex')
+                FROM stage_published_exact_file_references r JOIN stage_import_write_bindings b USING(import_id)
+                WHERE r.import_id=? AND r.tenant_id=? AND r.snapshot_version=?
+                    AND r.fingerprint=? AND r.snapshot_manifest_sha256=? AND b.publication_mode='EXACT_VERSIONED'
+                ORDER BY r.source_sha256
                 """)) {
             statement.setObject(1, original.importId());
             statement.setString(2, original.tenantId());
@@ -221,8 +227,14 @@ public final class FrozenStagePublicationAssertions {
             statement.setString(4, published.fingerprint());
             statement.setString(5, published.manifestSha256());
             try (var row = statement.executeQuery()) {
-                while (row.next()) roots.add(new RetainedSource(row.getString(1), row.getString(2),
-                        row.getString(3), row.getString(4), row.getString(5), row.getString(6), row.getLong(7)));
+                while (row.next()) {
+                    // Keep the opaque capability URI out of all diagnostic output.
+                    String locatorSha256 = row.getString(8);
+                    assertThat(Sha256Digests.isSha256Hex(locatorSha256))
+                            .as("original frozen locator exists for this retained source").isTrue();
+                    roots.add(new RetainedSource(row.getString(1), row.getString(2), row.getString(3),
+                            row.getString(4), row.getString(5), row.getString(6), row.getLong(7), locatorSha256));
+                }
             }
         }
         return roots;
