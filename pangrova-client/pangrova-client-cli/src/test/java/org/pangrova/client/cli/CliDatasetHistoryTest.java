@@ -1,13 +1,16 @@
 package org.pangrova.client.cli;
 
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint;
+import org.pangrova.common.client.dataset.DatasetVersionId;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -30,6 +33,17 @@ class CliDatasetHistoryTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> parse(request, "--dataset-output", "x", "--dataset-stop", "4"))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void historyEnrollmentDoesNotExposeNestedDefinitionState() {
+        var supplied = JsonNodeFactory.instance.arrayNode().add("lake.orders");
+        var enrollment = new DatasetHistoryCommand.Enrollment(new DatasetVersionId("lake", "raw", "frozen", 1),
+                "original", Map.of("lineage", supplied));
+        supplied.add("changed-after-construction");
+        var returned = (com.fasterxml.jackson.databind.node.ArrayNode) enrollment.definition().get("lineage");
+        returned.add("changed-after-access");
+        assertThat(enrollment.definition().get("lineage").toString()).isEqualTo("[\"lake.orders\"]");
     }
 
     @Test

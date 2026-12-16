@@ -8,6 +8,7 @@ import org.pangrova.common.client.dataset.DatasetVersionId;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -32,8 +33,22 @@ sealed interface DatasetHistoryCommand {
 
     record Enrollment(DatasetVersionId id, String execution, Map<String, JsonNode> definition)
             implements DatasetHistoryCommand {
+        public Enrollment {
+            definition = copyDefinition(definition);
+        }
+
+        @Override public Map<String, JsonNode> definition() {
+            return copyDefinition(definition);
+        }
+
         @Override public DatasetClient.RetainedHistory execute(DatasetClient client, Duration timeout) {
-            return client.enrollRetainedHistory(id, execution, definition, timeout);
+            return client.enrollRetainedHistory(id, execution, definition(), timeout);
+        }
+
+        private static Map<String, JsonNode> copyDefinition(Map<String, JsonNode> original) {
+            var snapshot = new LinkedHashMap<String, JsonNode>();
+            original.forEach((key, node) -> snapshot.put(key, node.deepCopy()));
+            return java.util.Collections.unmodifiableMap(snapshot);
         }
     }
 
@@ -90,9 +105,9 @@ sealed interface DatasetHistoryCommand {
         if (request.size() != 2 || !commit.isTextual() || commit.textValue().isBlank() || !body.isObject()) {
             throw new IllegalArgumentException("Expected originalCommitExecutionId and a Dataset definition");
         }
-        var definition = new java.util.LinkedHashMap<String, JsonNode>();
+        var definition = new LinkedHashMap<String, JsonNode>();
         body.properties().forEach(field -> definition.put(field.getKey(), field.getValue()));
-        var enrollment = new Enrollment(id, commit.textValue(), java.util.Collections.unmodifiableMap(definition));
+        var enrollment = new Enrollment(id, commit.textValue(), definition);
         if (!export) return enrollment;
         var start = Optional.ofNullable(params.get(CHECKPOINT)).map(DatasetPhysicalCheckpoint::fromToken);
         if (start.isPresent() && (start.get().exhausted() || start.get().confirmedPosition() != -1)) {
