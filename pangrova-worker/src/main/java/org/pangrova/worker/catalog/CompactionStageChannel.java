@@ -92,6 +92,15 @@ public final class CompactionStageChannel implements AutoCloseable {
         }
     }
 
+    /** Acknowledges only the stopped original claim; not a valid read result. */
+    public void recordFrozenStageReadStopped(
+            org.pangrova.protocol.stage.FrozenStageReadSourceExchange.StoppedBeforeStorage stopped) {
+        var ack = exchange(org.pangrova.protocol.stage.FrozenStageReadSourceExchange.STOPPED_PATH, stopped,
+                org.pangrova.protocol.stage.FrozenStageReadSourceExchange.StoppedBeforeStorage.class,
+                org.pangrova.protocol.stage.FrozenStageReadCommand.MAX_BYTES);
+        if (!stopped.equals(ack)) throw new IllegalStateException("Frozen FILE stop acknowledgement differs");
+    }
+
     private void frozenStageReadClaim(String path, org.pangrova.protocol.stage.FrozenStageReadCommand command) {
         exchange(path, command, org.pangrova.protocol.stage.FrozenStageReadSourceExchange.Claimed.class,
                 org.pangrova.protocol.stage.FrozenStageReadCommand.MAX_BYTES).require(command);

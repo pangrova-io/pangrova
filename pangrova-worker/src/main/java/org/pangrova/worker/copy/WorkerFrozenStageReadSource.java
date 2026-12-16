@@ -47,6 +47,9 @@ public final class WorkerFrozenStageReadSource implements WorkerFrozenStageReadO
                 observed.require(command, original.maxReadBytes());
                 control.recordFrozenStageReadJoined(observed);
             }
+            @Override public void recordStoppedBeforeStorage() {
+                control.recordFrozenStageReadStopped(new FrozenStageReadSourceExchange.StoppedBeforeStorage(command));
+            }
         };
     }
 

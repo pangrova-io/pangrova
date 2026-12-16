@@ -37,6 +37,11 @@ public final class WorkerFrozenStageReadOwner implements FrozenStageReadHandler 
         Claim claim() throws IOException;
         /** Records the verified byte count only after both the claim and its provider have joined. */
         void recordJoined(long verifiedBytes) throws IOException;
+
+        /** A claimed attempt that stopped and closed its claim before opening a storage owner. */
+        default void recordStoppedBeforeStorage() throws IOException {
+            throw new IOException("Original frozen FILE stop acknowledgement is unavailable");
+        }
     }
 
     /** Resource lifetime and current authority for the same authenticated attempt; not a write capability. */
@@ -99,22 +104,47 @@ public final class WorkerFrozenStageReadOwner implements FrozenStageReadHandler 
                 || clock.millis() >= assignment.seal().getDeadlineEpochMs()) {
             throw new IllegalStateException("Stage FILE read differs from the original admitted Worker assignment");
         }
-        StageFrozenFileReadback.Readback result;
+        RuntimeException beforeStorage = null;
+        StageFrozenFileReadback.Readback readback = null;
         try (var claim = issued.claim()) {
-            if (!assignment.equals(claim.currentAssignment())) {
-                throw new IllegalStateException("Stage FILE claim differs from the original admitted assignment");
-            }
-            var budget = new CopyTaskReadBudget(assignment.maxReadBytes());
-            try (var owner = provider.open()) {
-                if (owner.storageType() != destination.profile().type()) {
-                    throw new IllegalStateException("Stage FILE read provider differs from the admitted destination");
+            try {
+                if (!assignment.equals(claim.currentAssignment())) {
+                    throw new IllegalStateException("Stage FILE claim differs from the original admitted assignment");
                 }
-                result = StageFrozenFileReadback.verifyIssued(assignment, worker, clock, claim::currentAssignment,
-                        claim::currentRoster, claim::currentFile, keys, destination,
-                        owner.accessor(destination.profile()), budget::reserve, windowBytes);
+            } catch (RuntimeException stopped) {
+                beforeStorage = stopped;
             }
+            if (beforeStorage == null) readback = readStorage(assignment, claim);
+        } catch (IOException | RuntimeException | Error cleanupOrReadFailure) {
+            if (beforeStorage != null && beforeStorage != cleanupOrReadFailure) {
+                cleanupOrReadFailure.addSuppressed(beforeStorage);
+            }
+            throw cleanupOrReadFailure;
         }
+        if (beforeStorage != null) {
+            // Neither provider.open nor any object operation was called; Claim.close succeeded.
+            try {
+                issued.recordStoppedBeforeStorage();
+            } catch (IOException | RuntimeException acknowledgementFailure) {
+                if (beforeStorage != acknowledgementFailure) beforeStorage.addSuppressed(acknowledgementFailure);
+            }
+            throw beforeStorage;
+        }
+        var result = Objects.requireNonNull(readback);
         issued.recordJoined(result.verifiedBytes());
         return new FrozenStageReadHandler.JoinedRead(command.issuanceEventId(), result);
+    }
+
+    private StageFrozenFileReadback.Readback readStorage(FrozenStageReadAssignment assignment, Claim claim)
+            throws IOException {
+        var budget = new CopyTaskReadBudget(assignment.maxReadBytes());
+        try (var owner = provider.open()) {
+            if (owner.storageType() != destination.profile().type()) {
+                throw new IllegalStateException("Stage FILE read provider differs from the admitted destination");
+            }
+            return StageFrozenFileReadback.verifyIssued(assignment, worker, clock, claim::currentAssignment,
+                    claim::currentRoster, claim::currentFile, keys, destination,
+                    owner.accessor(destination.profile()), budget::reserve, windowBytes);
+        }
     }
 }

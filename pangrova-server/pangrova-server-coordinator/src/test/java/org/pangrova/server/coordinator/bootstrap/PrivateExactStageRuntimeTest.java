@@ -323,8 +323,8 @@ class PrivateExactStageRuntimeTest {
         };
         var observation = new FrozenStageReadCommand.Observation(command.issuanceEventId(),
                 command.admissionSha256(), 255);
-        assertThat(composition.frozenStageReadEndpoints()).hasSize(5);
-        assertThat(composition.withFrozenStageRead(java.util.List.of())).hasSize(5);
+        assertThat(composition.frozenStageReadEndpoints()).hasSize(6);
+        assertThat(composition.withFrozenStageRead(java.util.List.of())).hasSize(6);
         assertThat(new CoordinatorStageServices(Map.of()).withFrozenStageRead(java.util.List.of())).isEmpty();
         try (var scope = runs.hold(command, original, hold, claim, checkClaim, receipt)) {
             assertThat(endpoint.calls().execute(peer, command).read(FrozenStageReadSourceExchange.Opened.class)
@@ -378,10 +378,14 @@ class PrivateExactStageRuntimeTest {
         assertThatThrownBy(() -> endpoint.calls().execute(peer, command)).isInstanceOf(IllegalStateException.class);
         live.set(true);
         claimed.set(false);
-        try (var scope = runs.hold(command, original, hold, claim, checkClaim, receipt)) {
+        var stopped = new java.util.concurrent.atomic.AtomicBoolean();
+        try (var scope = runs.hold(command, original, hold, claim, checkClaim, receipt, () -> stopped.set(true))) {
             assertThat(endpoint.calls().execute(peer, command).read(FrozenStageReadSourceExchange.Opened.class)
                     .reopen(command)).isEqualTo(read);
+            var stop = new FrozenStageReadSourceExchange.StoppedBeforeStorage(command);
+            assertThatThrownBy(() -> runs.recordStopped(peer, stop)).isInstanceOf(IllegalStateException.class);
             assertFrozenReadChannel(composition, peer, command, roster);
+            assertThat(stopped.get()).isTrue();
         }
     }
 
@@ -417,7 +421,7 @@ class PrivateExactStageRuntimeTest {
                         assertThat(claim.currentFile(last)).isEqualTo(last);
                         assertThatThrownBy(issued::claim).isInstanceOf(IllegalStateException.class);
                     }
-                    issued.recordJoined(255);
+                    issued.recordStoppedBeforeStorage();
                 }
             }
         }

@@ -248,6 +248,9 @@ final class StageImportRuntime implements AutoCloseable {
                 role.acceptance().acceptanceSha256(), role.observedArtifacts().inventorySha256());
         var existing = imports.observeFrozenRead(manifest.importId(), manifest.sha256(), actor, anchor);
         if (existing instanceof StageImportStore.FrozenReadObservation.Joined joined) return joined;
+        if (existing instanceof StageImportStore.FrozenReadObservation.StoppedBeforeStorage) {
+            throw new IllegalStateException("Original frozen FILE read stopped before storage and cannot be reissued");
+        }
         if (existing instanceof StageImportStore.FrozenReadObservation.Pending) {
             throw new IllegalStateException("Original frozen FILE read remains pending; it cannot be reissued");
         }

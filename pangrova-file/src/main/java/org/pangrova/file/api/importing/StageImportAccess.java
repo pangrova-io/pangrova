@@ -25,6 +25,10 @@ public final class StageImportAccess {
         public static UUID claim(UUID issued) { return named("pangrova.stage-frozen-file-read.claim.v1:" + issued); }
         public static UUID result(UUID issued) { return named("pangrova.stage-frozen-file-read.result.v1:" + issued); }
 
+        public static UUID stoppedBeforeStorage(UUID issued) {
+            return named("pangrova.stage-frozen-file-read.stopped-before-storage.v1:" + issued);
+        }
+
         private static UUID named(String value) {
             return UUID.nameUUIDFromBytes(value.getBytes(StandardCharsets.US_ASCII));
         }

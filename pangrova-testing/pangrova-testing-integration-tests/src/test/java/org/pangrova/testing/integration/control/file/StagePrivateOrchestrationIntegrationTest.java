@@ -110,6 +110,16 @@ class StagePrivateOrchestrationIntegrationTest {
 
     static void verifyPrivateExactReadback(DataSource db, Path directory, boolean claimChild,
             boolean cancelClaimBeforeAdmission) throws Exception {
+        verifyPrivateExactReadback(db, directory, claimChild, cancelClaimBeforeAdmission, false);
+    }
+
+    @Test
+    void originalReaderCanStopBeforeOpeningStorageWithoutAReadResult() throws Exception {
+        verifyPrivateExactReadback(MigratedPostgres.create(), directory, false, false, true);
+    }
+
+    static void verifyPrivateExactReadback(DataSource db, Path directory, boolean claimChild,
+            boolean cancelClaimBeforeAdmission, boolean stopBeforeStorage) throws Exception {
         try (var http = new StageExactOssFixture(directory); var uploader = http.provider()) {
             var incoming = http.location("incoming");
             var destination = StageExactJoinedTaskIntegrationTest.exactDestination(incoming.profile().endpoint());
@@ -244,6 +254,12 @@ class StagePrivateOrchestrationIntegrationTest {
                                         assertThat(claimJoins.get()).isOne();
                                         store.recordFrozenReadback(id, digest, issue, bytes, USER, recovered);
                                     }
+                                    @Override public void recordStoppedBeforeStorage() {
+                                        assertThat(providerOpens.get()).isZero();
+                                        assertThat(claimJoins.get()).isOne();
+                                        store.recordFrozenReadStoppedBeforeStorage(id, digest, issue, USER, recovered);
+                                        store.recordFrozenReadStoppedBeforeStorage(id, digest, issue, USER, recovered);
+                                    }
                                     @Override public WorkerFrozenStageReadOwner.Claim claim() {
                                         assertThatThrownBy(() -> store.requireLiveFrozenRead(
                                                 id, digest, issue, USER, recovered))
@@ -262,6 +278,9 @@ class StagePrivateOrchestrationIntegrationTest {
                                         assertThat(http.requestCount()).isEqualTo(beforeDuplicate);
                                         return new WorkerFrozenStageReadOwner.Claim() {
                                             @Override public FrozenStageReadAssignment currentAssignment() {
+                                                if (stopBeforeStorage) {
+                                                    throw new IllegalStateException("Fixture stops before storage");
+                                                }
                                                 store.requireLiveFrozenRead(id, digest, issue, USER, recovered);
                                                 return original;
                                             }
@@ -285,6 +304,7 @@ class StagePrivateOrchestrationIntegrationTest {
                 assertThatThrownBy(() -> FrozenStageNativeInput.prepare(
                         store, opened.manifest(), USER, recovered, keys))
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("joined FILE receipt");
+                int requestsBeforeWorker = http.requestCount();
                 var acquired = readThroughPrivateListener(directory, readWorker, store, worker -> {
                     var inventory = worker.capabilityInventory();
                     var role = new FrozenStageReadQualification(destination.revisionScopeSha256(), "3".repeat(64),
@@ -313,7 +333,22 @@ class StagePrivateOrchestrationIntegrationTest {
                                 List.of(worker), 1, combinedBytes + 1)).isInstanceOf(RuntimeException.class);
                         return issued;
                     }
-                }, readOwner);
+                }, readOwner, stopBeforeStorage);
+                if (stopBeforeStorage) {
+                    var issuedId = acquired.original().event().context().eventId();
+                    assertThat(store.observeFrozenRead(id, digest, USER, recovered))
+                            .isEqualTo(new StageImportStore.FrozenReadObservation.StoppedBeforeStorage(
+                                    issuedId, "worker"));
+                    assertThat(store.frozenReadMayRelease(id, digest, USER, recovered)).isTrue();
+                    assertThatThrownBy(() -> FrozenStageNativeInput.prepare(
+                            store, opened.manifest(), USER, recovered, keys))
+                            .isInstanceOf(IllegalStateException.class).hasMessageContaining("joined FILE receipt");
+                    StageExactIntentFixture.assertNoChild(db, id, frozen);
+                    assertThat(http.requestCount()).isEqualTo(requestsBeforeWorker);
+                    opened.jobs().cancel(id, "tenant", USER);
+                    assertThat(store.abort(id, digest, USER, recovered).aborted()).isTrue();
+                    return;
+                }
                 var readback = acquired.observation();
                 var original = acquired.original().assignment();
                 var issuanceContext = acquired.original().event().context();
@@ -564,8 +599,8 @@ class StagePrivateOrchestrationIntegrationTest {
 
     private static ActualFrozenRead readThroughPrivateListener(Path directory, TaskManager manager,
             StageImportStore store, java.util.function.Function<WorkerInfo, FrozenStageReadIssuer.Issued> persist,
-            java.util.function.Function<FrozenStageReadIssuer.Issued, FrozenStageReadHandler> openReader)
-            throws Exception {
+            java.util.function.Function<FrozenStageReadIssuer.Issued, FrozenStageReadHandler> openReader,
+            boolean stopBeforeStorage) throws Exception {
         try (var tls = new TestTlsAuthority(directory)) {
             var worker = tls.issue("frozen-worker", "localhost", false);
             var coordinator = tls.issue("frozen-coordinator", "localhost", false);
@@ -624,6 +659,12 @@ class StagePrivateOrchestrationIntegrationTest {
                     dispatcher.readFrozenStage(task, assignment);
                     throw new IllegalStateException("Fixture drops the reply after Worker completion");
                 });
+                if (stopBeforeStorage) {
+                    assertThatThrownBy(() -> accepted.executeRecorded(event, original, USER))
+                            .isInstanceOf(RuntimeException.class);
+                    assertThat(entered.get()).isOne();
+                    return new ActualFrozenRead(issued, null);
+                }
                 var observed = accepted.executeRecorded(event, original, USER);
                 assertThat(entered.get()).isOne();
                 return new ActualFrozenRead(issued, observed);

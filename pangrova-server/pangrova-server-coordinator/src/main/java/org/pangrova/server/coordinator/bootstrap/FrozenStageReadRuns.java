@@ -28,7 +28,7 @@ import java.util.function.Supplier;
 final class FrozenStageReadRuns {
     private record Run(FrozenStageReadCommand command, FrozenStageReadSourceEndpoint.Original original,
             Runnable requireCurrent, Supplier<List<FrozenStageFile>> claim, Runnable checkClaim,
-            LongConsumer recordJoined, AtomicReference<List<FrozenStageFile>> claimedRoster) {}
+            LongConsumer recordJoined, Runnable recordStopped, AtomicReference<List<FrozenStageFile>> claimedRoster) {}
 
     private final ConcurrentHashMap<UUID, Run> active = new ConcurrentHashMap<>();
     private final Semaphore permits;
@@ -69,16 +69,26 @@ final class FrozenStageReadRuns {
                 () -> store.requireLiveFrozenRead(read.importId(), read.manifestSha256(), issue,
                         actor, read.parent()),
                 bytes -> store.recordFrozenReadback(read.importId(), read.manifestSha256(), issue, bytes,
+                        actor, read.parent()),
+                () -> store.recordFrozenReadStoppedBeforeStorage(read.importId(), read.manifestSha256(), issue,
                         actor, read.parent()));
     }
 
     Lease hold(FrozenStageReadCommand command, FrozenStageReadSourceEndpoint.Original original,
             Runnable current, Supplier<List<FrozenStageFile>> claim, Runnable checkClaim, LongConsumer recordJoined) {
+        return hold(command, original, current, claim, checkClaim, recordJoined,
+                () -> { throw new IllegalStateException("Original FILE stop receipt is not installed"); });
+    }
+
+    Lease hold(FrozenStageReadCommand command, FrozenStageReadSourceEndpoint.Original original,
+            Runnable current, Supplier<List<FrozenStageFile>> claim, Runnable checkClaim, LongConsumer recordJoined,
+            Runnable recordStopped) {
         if (!command.equals(FrozenStageReadCommand.from(command.issuanceEventId(), original.assignment()))) {
             throw new IllegalArgumentException("FILE read scope does not match its original issuance");
         }
         var run = new Run(command, original, Objects.requireNonNull(current), Objects.requireNonNull(claim),
-                Objects.requireNonNull(checkClaim), Objects.requireNonNull(recordJoined), new AtomicReference<>());
+                Objects.requireNonNull(checkClaim), Objects.requireNonNull(recordJoined),
+                Objects.requireNonNull(recordStopped), new AtomicReference<>());
         if (!permits.tryAcquire()) throw new IllegalStateException("Original FILE read capacity reached");
         boolean installed = false;
         try {
@@ -131,6 +141,15 @@ final class FrozenStageReadRuns {
         // Persistence fences the original and makes exact repeat acknowledgements idempotent.
         run.recordJoined().accept(observation.verifiedBytes());
         return observation;
+    }
+
+    FrozenStageReadSourceExchange.StoppedBeforeStorage recordStopped(IssuedCompactionStages.Peer peer,
+            FrozenStageReadSourceExchange.StoppedBeforeStorage stopped) {
+        var run = originalRun(peer, stopped.command());
+        if (run.claimedRoster().get() == null) throw new IllegalStateException("No original FILE claim to stop");
+        requireStillActive(run);
+        run.recordStopped().run();
+        return stopped;
     }
 
     FrozenStageFilePage page(IssuedCompactionStages.Peer peer, FrozenStageReadSourceExchange.PageRequest request) {

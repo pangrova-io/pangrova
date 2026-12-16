@@ -40,6 +40,7 @@ import java.util.UUID;
 /** Verifies original issuance, receipt, join, child publication and abort evidence on the caller's connection. */
 public final class JdbcStageImportAuthority implements StageImportTransactionAuthority {
     private static final int CLAIM_EVENT_PARAMETER = 11;
+    private static final int STOPPED_REPLAY_PARAMETER = 11;
     private final StageImportCurrentSelection current;
     private final StagePublicationMode publicationMode;
     private final ManagedFileCapabilityKeyring exactKeys;
@@ -316,6 +317,66 @@ public final class JdbcStageImportAuthority implements StageImportTransactionAut
             insert.setObject(4, original.eventId());
             insert.setLong(5, seal.getDeadlineEpochMs());
             if (insert.executeUpdate() != 1) throw denied();
+        }
+    }
+
+    @Override
+    public void recordFrozenReadStoppedBeforeStorage(Connection connection, StageImportManifest manifest,
+            StageImportStore.StageWriteIntent binding, StageImportAccess.FrozenReadIssue issue,
+            ExecutionAnchor anchor) throws SQLException {
+        var original = issue.original();
+        requireFrozenReadAssignment(manifest, binding, issue, anchor);
+        UUID stopped = StageImportAccess.FrozenReadIdentity.stoppedBeforeStorage(original.eventId());
+        // A stopped pre-storage claim cannot authorize a write. Unlike a read result, this receipt
+        // may arrive after the task deadline or cancellation while the original parent still owns it.
+        try (var sql = connection.prepareStatement("""
+                WITH original AS (
+                    SELECT o.* FROM task_state_journal o
+                    JOIN task_state_journal claimed ON claimed.event_id=? AND claimed.state='RUNNING'
+                        AND claimed.query_id=o.query_id AND claimed.task_id=o.task_id
+                        AND claimed.worker_id=o.worker_id AND claimed.coordinator_id=o.coordinator_id
+                        AND claimed.owner_incarnation=o.owner_incarnation
+                        AND claimed.owner_fencing_token=o.owner_fencing_token
+                    WHERE o.event_id=? AND o.query_id=? AND o.task_id=? AND o.worker_id=?
+                        AND o.coordinator_id=? AND o.owner_incarnation=? AND o.owner_fencing_token=?
+                        AND o.state='SCHEDULED' AND o.admission_seal=?
+                ), inserted AS (
+                    INSERT INTO task_state_journal(event_id,query_id,task_id,worker_id,state,stage_id,report_sequence,
+                        timestamp_ms,coordinator_id,owner_incarnation,owner_fencing_token)
+                    SELECT ?,o.query_id,o.task_id,o.worker_id,'CANCELLED',o.stage_id,2,
+                        floor(extract(epoch FROM clock_timestamp()) * 1000),o.coordinator_id,
+                        o.owner_incarnation,o.owner_fencing_token
+                    FROM original o WHERE NOT EXISTS (
+                        SELECT 1 FROM task_state_journal terminal WHERE terminal.query_id=o.query_id
+                            AND terminal.task_id=o.task_id AND terminal.owner_incarnation=o.owner_incarnation
+                            AND terminal.owner_fencing_token=o.owner_fencing_token
+                            AND terminal.state IN ('FINISHED','FAILED','CANCELLED'))
+                    ON CONFLICT(event_id) DO NOTHING RETURNING 1
+                )
+                SELECT 1 FROM inserted
+                UNION ALL
+                SELECT 1 FROM original o JOIN task_state_journal terminal
+                    ON terminal.event_id=? AND terminal.query_id=o.query_id AND terminal.task_id=o.task_id
+                    AND terminal.worker_id=o.worker_id AND terminal.coordinator_id=o.coordinator_id
+                    AND terminal.owner_incarnation=o.owner_incarnation
+                    AND terminal.owner_fencing_token=o.owner_fencing_token
+                    AND terminal.state='CANCELLED' AND terminal.report_sequence=2
+                    AND terminal.frozen_stage_read_bytes IS NULL
+                """)) {
+            sql.setObject(1, StageImportAccess.FrozenReadIdentity.claim(original.eventId()));
+            sql.setObject(2, original.eventId());
+            sql.setString(3, manifest.executionId());
+            sql.setString(4, issue.taskId());
+            sql.setString(5, issue.workerId());
+            sql.setString(6, anchor.ownerId());
+            sql.setString(7, anchor.ownerIncarnation());
+            sql.setLong(8, anchor.fencingToken());
+            sql.setBytes(9, original.admissionSeal());
+            sql.setObject(10, stopped);
+            sql.setObject(STOPPED_REPLAY_PARAMETER, stopped);
+            try (var rows = sql.executeQuery()) {
+                if (!rows.next() || rows.next()) throw denied();
+            }
         }
     }
 

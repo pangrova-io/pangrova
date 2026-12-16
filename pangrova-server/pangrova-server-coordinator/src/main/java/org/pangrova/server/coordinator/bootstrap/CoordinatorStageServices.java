@@ -57,6 +57,11 @@ public final class CoordinatorStageServices {
                                 CompactionStageFrames.encode(runs.recordJoined(peer, observed),
                                         FrozenStageReadCommand.MAX_BYTES),
                         FrozenStageReadCommand.MAX_BYTES),
+                new CompactionStageControlTransport.Endpoint<>(FrozenStageReadSourceExchange.STOPPED_PATH,
+                        FrozenStageReadSourceExchange.StoppedBeforeStorage.class, (peer, stopped) ->
+                                CompactionStageFrames.encode(runs.recordStopped(peer, stopped),
+                                        FrozenStageReadCommand.MAX_BYTES),
+                        FrozenStageReadCommand.MAX_BYTES),
                 frozenStageReadClaimEndpoint(FrozenStageReadSourceExchange.CLAIM_PATH,
                         runs::claim),
                 frozenStageReadClaimEndpoint(FrozenStageReadSourceExchange.CHECK_PATH,

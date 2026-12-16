@@ -16,6 +16,7 @@ public final class FrozenStageReadSourceExchange {
     public static final String PATH = "/v1/internal/frozen-stage-file-read-source";
     public static final String CLAIM_PATH = "/v1/internal/frozen-stage-file-read-claim";
     public static final String JOINED_PATH = "/v1/internal/frozen-stage-file-read-joined";
+    public static final String STOPPED_PATH = "/v1/internal/frozen-stage-file-read-stopped";
     public static final String CHECK_PATH = "/v1/internal/frozen-stage-file-read-check";
     public static final String PAGE_PATH = "/v1/internal/frozen-stage-file-read-page";
     public static final int PAGE_SIZE = 16;
@@ -43,6 +44,11 @@ public final class FrozenStageReadSourceExchange {
         public void require(FrozenStageReadCommand original) {
             if (!command.equals(original)) throw new IllegalStateException("Frozen FILE claim differs from its origin");
         }
+    }
+
+    /** The original Worker joined its claim without opening the storage owner. */
+    public record StoppedBeforeStorage(FrozenStageReadCommand command) {
+        public StoppedBeforeStorage { Objects.requireNonNull(command); }
     }
 
     /** No physical locations or provider credentials are sent when observing the exact issuance. */

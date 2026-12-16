@@ -52,6 +52,13 @@ public interface StageImportTransactionAuthority {
         throw new AccessDeniedException("Original frozen FILE readback cannot be recorded");
     }
 
+    /** This records an exit only, using the original Worker claim and immutable issuance. */
+    default void recordFrozenReadStoppedBeforeStorage(Connection connection, StageImportManifest manifest,
+            StageImportStore.StageWriteIntent binding, StageImportAccess.FrozenReadIssue issue,
+            ExecutionAnchor anchor) throws SQLException {
+        throw new AccessDeniedException("Original frozen FILE stop receipt cannot be recorded");
+    }
+
     void requireVerified(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt,
             StageImportManifest.VerifiedCopy receipt) throws SQLException;
     Optional<StageImportAccess.JoinedExactPublication> requireJoined(Connection connection,

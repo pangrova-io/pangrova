@@ -121,6 +121,12 @@ public interface StageImportStore {
     void recordFrozenReadback(UUID id, String manifestSha256, StageImportAccess.FrozenReadIssue issue,
             long verifiedBytes, UserIdentity identity, ExecutionAnchor anchor);
 
+    /** Records an authenticated original claim that stopped without opening a storage owner. */
+    default void recordFrozenReadStoppedBeforeStorage(UUID id, String manifestSha256,
+            StageImportAccess.FrozenReadIssue issue, UserIdentity identity, ExecutionAnchor anchor) {
+        throw new IllegalStateException("Original frozen FILE stop receipt is not installed");
+    }
+
     /** Inspect only the unique original read after reauthorizing the frozen Stage; this is not a write permit. */
     FrozenReadObservation observeFrozenRead(UUID id, String manifestSha256, UserIdentity identity,
             ExecutionAnchor anchor);
@@ -136,6 +142,8 @@ public interface StageImportStore {
         record Absent() implements FrozenReadObservation {}
 
         record Pending(UUID issued, String workerId) implements FrozenReadObservation {}
+
+        record StoppedBeforeStorage(UUID issued, String workerId) implements FrozenReadObservation {}
 
         record Joined(UUID issued, String workerId, long bytes, String rowManifestSha256)
                 implements FrozenReadObservation {}

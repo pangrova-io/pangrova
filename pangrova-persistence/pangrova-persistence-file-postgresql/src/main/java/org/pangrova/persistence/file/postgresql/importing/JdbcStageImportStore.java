@@ -776,12 +776,22 @@ public final class JdbcStageImportStore implements StageImportStore {
                             AND terminal.owner_incarnation=original.owner_incarnation
                             AND terminal.owner_fencing_token=original.owner_fencing_token
                             AND terminal.state='FINISHED' AND terminal.frozen_stage_read_bytes=?
-                    ) AS joined
+                    ) AS joined, EXISTS (
+                        SELECT 1 FROM task_state_journal terminal
+                        WHERE terminal.event_id=? AND terminal.query_id=original.query_id
+                            AND terminal.task_id=original.task_id AND terminal.worker_id=original.worker_id
+                            AND terminal.coordinator_id=original.coordinator_id
+                            AND terminal.owner_incarnation=original.owner_incarnation
+                            AND terminal.owner_fencing_token=original.owner_fencing_token
+                            AND terminal.state='CANCELLED' AND terminal.report_sequence=2
+                            AND terminal.frozen_stage_read_bytes IS NULL
+                    ) AS stopped
                 FROM task_state_journal original WHERE original.event_id=?
                 """)) {
             query.setObject(1, StageImportAccess.FrozenReadIdentity.result(issued));
             query.setLong(2, expectedBytes);
-            query.setObject(3, issued);
+            query.setObject(3, StageImportAccess.FrozenReadIdentity.stoppedBeforeStorage(issued));
+            query.setObject(4, issued);
             try (var found = query.executeQuery()) {
                 if (!found.next()) return new FrozenReadObservation.Absent();
                 if (!manifest.executionId().equals(found.getString("query_id"))
@@ -791,6 +801,10 @@ public final class JdbcStageImportStore implements StageImportStore {
                 }
                 String workerId = found.getString("worker_id");
                 if (workerId == null || workerId.isBlank()) throw denied();
+                if (found.getBoolean("stopped")) {
+                    if (found.getBoolean("joined")) throw denied();
+                    return new FrozenReadObservation.StoppedBeforeStorage(issued, workerId);
+                }
                 return found.getBoolean("joined")
                         ? new FrozenReadObservation.Joined(issued, workerId, expectedBytes,
                                 binding.rowManifestSha256())
@@ -883,6 +897,21 @@ public final class JdbcStageImportStore implements StageImportStore {
             }
             if (verifiedBytes != expected || verifiedBytes > issue.maxReadBytes()) throw denied();
             authority.recordFrozenReadback(connection, state.manifest(), frozen, issue, verifiedBytes, anchor);
+            return null;
+        });
+    }
+
+    @Override
+    public void recordFrozenReadStoppedBeforeStorage(UUID id, String digest, StageImportAccess.FrozenReadIssue issue,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        Objects.requireNonNull(issue);
+        transaction(anchor, connection -> {
+            lockPublicJob(connection, id);
+            var state = lockedState(connection, id, digest, identity, anchor, null, true);
+            requireOpen(state);
+            requireManifestMode(state, StagePublicationMode.EXACT_VERSIONED);
+            authority.recordFrozenReadStoppedBeforeStorage(connection, state.manifest(),
+                    state.writeBinding().orElseThrow(JdbcStageImportStore::denied), issue, anchor);
             return null;
         });
     }
@@ -1141,7 +1170,15 @@ public final class JdbcStageImportStore implements StageImportStore {
                 update.setObject(2, id);
                 if (update.executeUpdate() != 1) throw denied();
             }
-            if (state.writeBinding().isPresent()) releaseEvidence(connection, id, state.writeBinding().orElseThrow());
+            if (state.writeBinding().isPresent()) {
+                // A private exact freeze creates the binding, not the Native child's evidence hold.
+                // Only the atomic original writer claim creates that hold. Never waive its release
+                // for a started child or for the governed binding that owns a hold at bind time.
+                boolean beforeNativeClaim = state.manifest().publicationMode() == StagePublicationMode.EXACT_VERSIONED
+                        && JdbcStageExactIntent.readClaim(connection, state.manifest()).isEmpty()
+                        && !JdbcStageExactIntent.childStarted(connection, state.manifest());
+                if (!beforeNativeClaim) releaseEvidence(connection, id, state.writeBinding().orElseThrow());
+            }
             return lockedState(connection, id, digest, identity, anchor, null, exactDestination.isPresent());
         });
     }
