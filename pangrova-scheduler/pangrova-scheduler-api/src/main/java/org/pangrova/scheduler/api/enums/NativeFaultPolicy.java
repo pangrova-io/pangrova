@@ -28,7 +28,6 @@ import org.pangrova.common.api.annotation.Experimental;
  *       different executor.</li>
  * </ul>
  *
- * @see FaultTolerancePolicy
  */
 @Experimental(reason = "G-SCHED-07 native fault model; replaces siglongjmp recovery")
 public enum NativeFaultPolicy {

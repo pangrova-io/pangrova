@@ -3995,7 +3995,6 @@ artifacts:
     path: pangrova-scheduler/pangrova-scheduler-api
     mainPackages:
       - org.pangrova.scheduler.api.admission
-      - org.pangrova.scheduler.api.control
       - org.pangrova.scheduler.api.enums
       - org.pangrova.scheduler.api.exception
       - org.pangrova.scheduler.api.health
@@ -4013,7 +4012,6 @@ artifacts:
         - pangrova-common
     exportedPackages:
       - org.pangrova.scheduler.api.admission
-      - org.pangrova.scheduler.api.control
       - org.pangrova.scheduler.api.enums
       - org.pangrova.scheduler.api.exception
       - org.pangrova.scheduler.api.health

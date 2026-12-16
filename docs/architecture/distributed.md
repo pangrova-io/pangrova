@@ -890,8 +890,9 @@ budget for each original task and its replacements. The launcher looks up the
 original query and an alternative worker before requesting a slot through
 `TaskRetryAdmission`. The DAG records the replacement's route before submission
 and refunds the reservation if dispatch fails. A speculative duplicate follows a
-separate path controlled by `coordinator.speculation.enabled`. The experimental
-`SchedulerControlLoop` and `RetryBudget` contracts have isolated tests only.
+separate path controlled by `coordinator.speculation.enabled`. The former
+scheduler control-loop and retry-budget prototypes were retired because they had
+no production caller; the query stage's `TaskRetryAdmission` path owns retries.
 
 This section introduces a composite Worker Performance Score and a weighted fair CPU scheduler, replacing the current binary health model (alive/dead) with multi-dimensional performance awareness.
 
