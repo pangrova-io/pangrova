@@ -17,8 +17,8 @@ sidebar_label: "Day-2 Operations"
 | Scaling | No in-process autoscaler is shipped. Experimental scaling and suspend controller prototypes were retired because no server loop or Kubernetes client was wired. Use the deployment platform Worker controls and verify endpoint, resource and registry evidence before scaling in. |
 | Upgrade | The distribution ships `bin/pangrova-rolling-upgrade.sh` for process lifecycle, library backup and readiness checks. The experimental Java controller prototype was retired because it required a host-supplied node operations implementation. |
 | Asynchronous DDL | Not shipped. The experimental asynchronous DDL executor prototype was retired because there was no production job store or SQL dispatcher. Use synchronous DDL and reconcile the committed outcome. |
-| JVM diagnostics | `JvmDiagnostics` uses the JDK for thread dumps, heap dumps and Flight Recorder. Trusted hosts supply caller identity for heap dumps and close the diagnostic service to release active recordings and the scavenger. The distribution does not register a diagnostics HTTP endpoint. |
-| DR and config | Host integration is required for the remaining operations extension points; the running Coordinator does not wire them from the examples below. |
+| JVM diagnostics | Not shipped as an in-process API. The experimental diagnostics and hot-reload prototypes were retired because the distribution registers no diagnostics HTTP endpoint or dynamic configuration API. Use deployment-level JVM tooling and restart-based configuration changes. |
+| DR and config | Metadata replication and configuration hot-reload are deployment-owner responsibilities; the running Coordinator does not wire the retired operations prototypes. |
 
 ## Operate an existing deployment
 

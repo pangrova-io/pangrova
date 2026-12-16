@@ -2397,10 +2397,6 @@ artifacts:
   pangrova-operations:
     path: pangrova-operations
     mainPackages:
-      - org.pangrova.operations.config
-      - org.pangrova.operations.diagnostics
-      - org.pangrova.operations.enums
-      - org.pangrova.operations.exception
       - org.pangrova.operations.recovery
       - org.pangrova.operations.upgrade.enums
     pomDependencies:
