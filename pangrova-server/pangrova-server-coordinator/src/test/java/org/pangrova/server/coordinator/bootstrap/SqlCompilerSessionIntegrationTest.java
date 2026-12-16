@@ -117,7 +117,6 @@ class SqlCompilerSessionIntegrationTest {
         assertThatThrownBy(() -> alphaCompiler.forSession(beta))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("another session");
         assertThat(alphaCompiler.compileToPlannedQuery("SELECT 1")).isNotNull();
-        assertThat(alphaCompiler.subPlanReoptimizer()).isNotNull();
         var missing = SessionContextConverter.toConnectorSession(new QuerySession(
                 "missing-tenant", Map.of("tenant_id", "forged", "pangrova.tenant_id", "forged"),
                 new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH), null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),

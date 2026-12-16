@@ -100,7 +100,6 @@ class PlannerAdvancedFeatureIntegrationStatusTest {
         @DisplayName("AQE classes are loadable")
         void adaptiveQueryClassesExist() throws ClassNotFoundException {
             Class.forName("org.pangrova.planner.adaptivequery.PartitionCoalescer");
-            Class.forName("org.pangrova.planner.adaptivequery.ShuffleStageStats");
         }
 
         @Test

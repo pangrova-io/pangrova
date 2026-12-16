@@ -40,10 +40,6 @@ import org.pangrova.persistence.streaming.postgresql.JdbcCdcCommitStateStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcWatermarkPositionStore;
 import org.pangrova.persistence.workflow.api.projection.MetadataProjectionMutation;
 import org.pangrova.persistence.workflow.postgresql.projection.PostgresMetadataProjectionTransactions;
-import org.pangrova.shuffle.api.statistics.ShufflePartitionStats;
-import org.pangrova.shuffle.api.statistics.SkewDetector.SkewDetectionConfig;
-import org.pangrova.shuffle.api.statistics.SkewDetector.SkewedPartition;
-import org.pangrova.shuffle.skew.MedianSkewDetector;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.commit.CdcBatchCheckpoint;
 import org.pangrova.streaming.api.commit.OffsetRange;
@@ -217,7 +213,7 @@ class SpiReachabilityTest {
                 JdbcQueryEventListener.class.getName(), LineageQueryEventListener.class.getName(),
                 "org.pangrova.persistence.catalog.postgresql.projection.PostgresSchemaProjectionRepository",
                 InMemoryWatermarkStore.class.getName(), JdbcWatermarkPositionStore.class.getName(),
-                JdbcCdcCommitStateStore.class.getName(), MedianSkewDetector.class.getName());
+                JdbcCdcCommitStateStore.class.getName());
         assertThat(independentLibraryImplementations).allSatisfy(name -> {
             assertThat(importedClasses.contain(name)).isTrue();
             assertThat(implementsSpiInterface(importedClasses.get(name))).isTrue();
@@ -293,16 +289,6 @@ class SpiReachabilityTest {
         assertThat(state.insert(token, CdcCommitState.COMMITTED)).isTrue();
         assertThat(new JdbcCdcCommitStateStore(source).findLastCommittedOffsets(sourceId))
                 .containsExactlyEntriesOf(Map.of(new TopicPartitionOffset("orders", 0), 11L));
-    }
-
-    @Test
-    void explicitSkewLibraryClassifiesPartitionWork() {
-        var detector = new MedianSkewDetector();
-        var stats = Map.of(0, new ShufflePartitionStats(0, 1_024, 16),
-                1, new ShufflePartitionStats(1, 1_024, 16),
-                2, new ShufflePartitionStats(2, 8_192, 128));
-        var result = detector.detect(stats, new SkewDetectionConfig(3.0, 1_024, 1_024));
-        assertThat(result.skewedPartitions()).containsExactly(new SkewedPartition(2, 8_192, 128, 8));
     }
 
     private static void observeExternalSchema(DataSource source) {

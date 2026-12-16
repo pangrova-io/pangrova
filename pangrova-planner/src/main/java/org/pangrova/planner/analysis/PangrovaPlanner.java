@@ -470,34 +470,6 @@ public final class PangrovaPlanner {
         }
     }
 
-    /**
-     * Re-optimizes an existing plan fragment using the current statistics state.
-     * Called by the coordinator's AQE callback after runtime statistics have been
-     * fed into the {@link StatisticsCollector} via {@code recordRuntimeFeedback}.
-     *
-     * <p>Re-runs the full optimization pipeline on the given plan. Failures
-     * stop compilation before a new fragment is dispatched.</p>
-     *
-     * @param plan the existing plan fragment to re-optimize
-     * @return the re-optimized plan
-     */
-    public RelNode reoptimize(RelNode plan) {
-        return optimizationRunner.reoptimize(plan, null);
-    }
-
-    /**
-     * Re-optimizes a plan fragment with an optional join strategy hint (F-PLANNER-05).
-     * When {@code joinStrategyHint} is {@code BROADCAST_HASH_JOIN}, configures a low
-     * broadcast threshold so that {@code BroadcastJoinRule} wins during optimization.
-     *
-     * @param plan the existing plan fragment to re-optimize
-     * @param joinStrategyHint optional join strategy hint from AQE, or null
-     * @return the re-optimized plan
-     */
-    public RelNode reoptimize(RelNode plan, org.pangrova.planner.api.enums.JoinStrategy joinStrategyHint) {
-        return optimizationRunner.reoptimize(plan, joinStrategyHint);
-    }
-
     private SqlValidator buildValidator() {
         return PlannerComponentFactory.buildValidator(operatorTable, catalogReader, typeFactory);
     }

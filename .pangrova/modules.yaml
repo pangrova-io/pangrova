@@ -210,13 +210,9 @@ artifacts:
     path: pangrova-shuffle/pangrova-shuffle-exchange
     moduleName: org.pangrova.shuffle.exchange
     packageRoots:
-      - org.pangrova.shuffle.skew
       - org.pangrova.shuffle.exchange
-      - org.pangrova.shuffle.scheduling
     exports:
-      - org.pangrova.shuffle.skew
       - org.pangrova.shuffle.exchange
-      - org.pangrova.shuffle.scheduling
     allowedImports: [pangrova-shuffle-api, pangrova-common, pangrova-batch]
     forbiddenImports: [pangrova-coordination-control, pangrova-worker]
     providers: {}

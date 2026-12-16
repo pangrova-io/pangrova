@@ -528,13 +528,6 @@ public final class PlannedQuery {
                 compiler, columnNames, purpose);
     }
 
-    // ── AQE re-optimization ──
-
-    public PlannedQuery reoptimize(PangrovaPlanner planner) {
-        RelNode reoptimized = planner.reoptimize(plan);
-        return new PlannedQuery(reoptimized, columnNames, physicalToLogical);
-    }
-
     /** Package-private: returns a copy with the plan replaced (used by security appliers). */
     PlannedQuery withPlan(RelNode newPlan) {
         return new PlannedQuery(newPlan, columnNames, physicalToLogical);

@@ -122,21 +122,6 @@ public class SqlCompiler {
         return new SqlCompiler(queryPlanner, converter, serializer, validator, null, scope);
     }
 
-    /** AQE uses the same query planner that produced and serialized its fragments. */
-    public SubPlanReoptimizer subPlanReoptimizer() {
-        PangrovaPlanner queryPlanner = planningPlanner();
-        return new SubPlanReoptimizer() {
-            @Override public PlanFragment reoptimize(PlanFragment fragment) {
-                return fragment.reoptimize(queryPlanner);
-            }
-
-            @Override public PlanFragment reoptimize(PlanFragment fragment,
-                    org.pangrova.planner.api.enums.JoinStrategy hint) {
-                return fragment.reoptimize(queryPlanner, hint);
-            }
-        };
-    }
-
     private PangrovaPlanner planningPlanner() {
         if (sessionPlanner != null) {
             throw new IllegalStateException("Metadata-aware SQL compilation requires forSession binding");

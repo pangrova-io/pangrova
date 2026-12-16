@@ -4810,7 +4810,6 @@ artifacts:
       - org.pangrova.shuffle.api.exception
       - org.pangrova.shuffle.api.identity
       - org.pangrova.shuffle.api.spool
-      - org.pangrova.shuffle.api.statistics
       - org.pangrova.shuffle.api.worker
     pomDependencies:
       pangrova-common: compile
@@ -4828,7 +4827,6 @@ artifacts:
       - org.pangrova.shuffle.api.exception
       - org.pangrova.shuffle.api.identity
       - org.pangrova.shuffle.api.spool
-      - org.pangrova.shuffle.api.statistics
       - org.pangrova.shuffle.api.worker
     providers:
       {}
@@ -4837,8 +4835,6 @@ artifacts:
     mainPackages:
       - org.pangrova.shuffle.exchange
       - org.pangrova.shuffle.exchange.enums
-      - org.pangrova.shuffle.scheduling
-      - org.pangrova.shuffle.skew
     pomDependencies:
       pangrova-batch: compile
       pangrova-common: compile
@@ -4856,7 +4852,6 @@ artifacts:
     exportedPackages:
       - org.pangrova.shuffle.exchange
       - org.pangrova.shuffle.exchange.enums
-      - org.pangrova.shuffle.skew
     providers:
       {}
   pangrova-shuffle-local:
