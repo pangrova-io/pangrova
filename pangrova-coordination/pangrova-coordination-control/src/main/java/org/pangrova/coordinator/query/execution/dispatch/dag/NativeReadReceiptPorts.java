@@ -100,10 +100,17 @@ public final class NativeReadReceiptPorts {
     /** Actual private host proof, not a credential or a new retained snapshot lease. */
     public record ScalarQualification(ConnectorQueryAuthority owner, SourceRetentionIdentity publication,
             SnapshotPinOwner originalPin, int fieldId, NativeDatasetReadReceiptPort.ScalarReadTarget worker,
-            ByteString residualSha256) {
+            String residualSha256Hex) {
         public ScalarQualification(ConnectorQueryAuthority owner, SourceRetentionIdentity publication,
                 SnapshotPinOwner originalPin, int fieldId, NativeDatasetReadReceiptPort.ScalarReadTarget worker) {
-            this(owner, publication, originalPin, fieldId, worker, ByteString.EMPTY);
+            this(owner, publication, originalPin, fieldId, worker, "");
+        }
+
+        public ScalarQualification(ConnectorQueryAuthority owner, SourceRetentionIdentity publication,
+                SnapshotPinOwner originalPin, int fieldId, NativeDatasetReadReceiptPort.ScalarReadTarget worker,
+                ByteString residualSha256) {
+            this(owner, publication, originalPin, fieldId, worker,
+                    java.util.HexFormat.of().formatHex(Objects.requireNonNull(residualSha256).toByteArray()));
         }
 
         public ScalarQualification {
@@ -111,12 +118,17 @@ public final class NativeReadReceiptPorts {
             Objects.requireNonNull(publication);
             Objects.requireNonNull(originalPin);
             Objects.requireNonNull(worker);
-            Objects.requireNonNull(residualSha256);
+            Objects.requireNonNull(residualSha256Hex);
             int coverageBytes = worker.profile() == org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile
                     .EXACT_TWO_RESIDUAL ? 32 : 0;
-            if (fieldId < 0 || residualSha256.size() != coverageBytes) {
+            if (fieldId < 0 || residualSha256Hex.length() != 2 * coverageBytes
+                    || !residualSha256Hex.chars().allMatch(c -> c >= '0' && c <= '9' || c >= 'a' && c <= 'f')) {
                 throw new IllegalArgumentException("Scalar read lacks its original observed field and coverage");
             }
+        }
+
+        public ByteString residualSha256() {
+            return ByteString.copyFrom(java.util.HexFormat.of().parseHex(residualSha256Hex));
         }
     }
 

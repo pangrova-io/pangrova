@@ -1,8 +1,16 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.query.ConnectorQueryOperation;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
+import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.FileFormat;
@@ -13,8 +21,10 @@ import org.pangrova.protocol.v2.PartitionValue;
 import org.pangrova.protocol.v2.RequiredSubfields;
 import org.pangrova.protocol.v2.ScanPartitionDetail;
 import org.pangrova.protocol.v2.SchemaEvolution;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.requiresPartitionReceiptPlanning;
 
 class NativePartitionReadPlannerTest {
@@ -39,6 +49,35 @@ class NativePartitionReadPlannerTest {
 
     private static DataSplit withDetail(FileSplitDetail.Builder detail) {
         return ordinarySplit().setFileDetail(detail).build();
+    }
+
+    @Test
+    void scalarQualificationDetachesResidualDigestFromItsSupplier() {
+        var identity = WorkerExecutionIdentity.newBuilder()
+                .setAdmissionDomainId("domain").setIncarnationId("original-worker").build();
+        var inventory = CapabilityInventory.newBuilder().setProtocol(CanonicalProtocolIdentity.current()).build();
+        var residual = new NativeDatasetReadReceiptPort.ScalarReadTarget("worker", identity, inventory,
+                NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL);
+        var ordinary = new NativeDatasetReadReceiptPort.ScalarReadTarget("worker", identity, inventory);
+        var owner = new ConnectorQueryAuthority() {
+            @Override public String queryId() { return "original"; }
+            @Override public boolean isClosed() { return false; }
+            @Override public void requireDrained() {}
+            @Override public ConnectorQueryOperation enterOperation() { return () -> {}; }
+        };
+        var publication = new SourceRetentionIdentity(1, "a".repeat(64), "b".repeat(64), "c".repeat(64));
+        var pin = new SnapshotPinOwner("index-read:original", 0, publication.membershipId());
+        byte[] supplied = new byte[32];
+        supplied[0] = (byte) 0xDF;
+        var anchor = new NativeReadReceiptPorts.ScalarQualification(owner, publication, pin, 0, residual,
+                com.google.protobuf.UnsafeByteOperations.unsafeWrap(supplied));
+        supplied[0] = 0;
+        assertThat(anchor.residualSha256().byteAt(0)).isEqualTo((byte) 0xDF);
+        assertThat(anchor.residualSha256().size()).isEqualTo(32);
+        assertThat(new NativeReadReceiptPorts.ScalarQualification(owner, publication, pin, 0, ordinary)
+                .residualSha256().isEmpty()).isTrue();
+        assertThatIllegalArgumentException().isThrownBy(
+                () -> new NativeReadReceiptPorts.ScalarQualification(owner, publication, pin, 0, residual));
     }
 
     @Test
