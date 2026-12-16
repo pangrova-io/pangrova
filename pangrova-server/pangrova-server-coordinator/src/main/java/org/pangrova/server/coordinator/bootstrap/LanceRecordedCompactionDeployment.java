@@ -98,7 +98,7 @@ public final class LanceRecordedCompactionDeployment {
     private record JournalControls(LanceRecordedPlanningDispatch dispatch, LanceQualifiedFinalization publisher) {}
 
     @FunctionalInterface
-    private interface JournalBinding {
+    private interface RecordedCompactionDispatchFactory {
         JournalControls bind(LanceRecordedPlanningClient remote, LanceFinalizationPeerEnrollments peers,
                 PrivateTransport transport, String authorization, int maxActiveRuns);
     }
@@ -111,7 +111,7 @@ public final class LanceRecordedCompactionDeployment {
         private final LongSupplier controlEpoch;
         private final Function<CompactionPlanningRequest, ExecutionAnchor> originalOwner;
         private final LanceCompactionPlanningArtifact.GrantSource originalGrants;
-        private final JournalBinding journalBinding;
+        private final RecordedCompactionDispatchFactory recordedCompactionDispatchFactory;
 
         /**
          * Composes the planner and publisher from the existing Coordinator owners.
@@ -137,7 +137,7 @@ public final class LanceRecordedCompactionDeployment {
             Objects.requireNonNull(journal);
             Objects.requireNonNull(tasks);
             // Provide the two operations that borrow the journal; never hand its lifecycle to a caller.
-            this.journalBinding = (remote, peers, transport, authorization, maxActiveRuns) -> new JournalControls(
+            this.recordedCompactionDispatchFactory = (remote, peers, transport, authorization, maxActiveRuns) -> new JournalControls(
                     new LanceRecordedPlanningDispatch(journal, tasks, remote, transport.exitWait()),
                     new LanceQualifiedFinalization(peers, transport.mutualTlsClient(), authorization,
                             transport.clock(), journal, tasks, transport.exitWait(), maxActiveRuns));
@@ -275,7 +275,7 @@ public final class LanceRecordedCompactionDeployment {
                 runtime.originalOwner, runtime.controlEpoch);
         var authorization = transport.serviceAuthorization().get();
         var remote = new LanceRecordedPlanningClient(transport.mutualTlsClient(), authorization, transport.clock());
-        var controls = runtime.journalBinding.bind(remote, finalization.bind(runtime.liveWorkers),
+        var controls = runtime.recordedCompactionDispatchFactory.bind(remote, finalization.bind(runtime.liveWorkers),
                 transport, authorization, base.maxActiveRuns());
         var publish = controls.publisher();
         var recorded = LanceCompactionPlanningArtifact.registeredWorker(controls.dispatch(), registered);
