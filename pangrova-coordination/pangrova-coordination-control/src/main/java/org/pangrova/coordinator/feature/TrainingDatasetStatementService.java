@@ -1514,6 +1514,16 @@ public final class TrainingDatasetStatementService {
         return snapshotRead(key, caller, manifestSha256, false);
     }
 
+    TrainingDatasetSourceRetention.RetainedBlobSource retainedBlobSource(Key key, QuerySession caller,
+            String manifestSha256, String column) {
+        var read = heldPhysicalSnapshotRead(key, caller, manifestSha256);
+        var hold = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
+        var source = TrainingDatasetSourceRetention.name(hold.source());
+        DatasetBlobSourceAdmission.requireRawProjection(read.relation(), source, column);
+        read.validateOwner().accept(hold);
+        return retention.retainedBlobSource(read.version(), read.session(), hold);
+    }
+
     /** Private physical read only; ordinary SQL and public physical eligibility are unchanged. */
     SnapshotRead heldPhysicalSnapshotRead(Key key, QuerySession caller, String manifestSha256) {
         return snapshotRead(key, caller, manifestSha256, true);

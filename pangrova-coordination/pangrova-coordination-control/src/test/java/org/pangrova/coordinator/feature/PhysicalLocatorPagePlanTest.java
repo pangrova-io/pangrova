@@ -327,6 +327,25 @@ class PhysicalLocatorPagePlanTest {
         assertThat(policy.enabled()).isFalse(); // Physical SNAPSHOT serving is independent.
     }
 
+    @Test
+    void retainedBlobProjectionPermitsDirectRowsButNeverFilteredAliasedOrLimitedMembership() throws Exception {
+        for (String sql : List.of("SELECT text FROM rows", "SELECT id, text FROM rows",
+                "SELECT text FROM rows WHERE id > 1", "SELECT text FROM rows LIMIT 1",
+                "SELECT text AS renamed FROM rows", "SELECT id AS text FROM rows",
+                "SELECT UPPER(text) AS text FROM rows")) {
+            var plan = compile(sql);
+            var root = plan.getRelations(0).getRoot();
+            var names = root.getNamesList();
+            var source = sourceRead(root.getInput()).getNamedTable().getNamesList();
+            if (sql.equals("SELECT text FROM rows") || sql.equals("SELECT id, text FROM rows")) {
+                DatasetBlobSourceAdmission.requireDirectOutput(plan, source, names, "text");
+            } else {
+                assertThatThrownBy(() -> DatasetBlobSourceAdmission.requireDirectOutput(plan, source, names, "text"))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+        }
+    }
+
     private static Plan compile(String sql) throws Exception {
         return compile(sql, false);
     }

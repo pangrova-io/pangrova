@@ -152,6 +152,26 @@ final class TrainingDatasetSourceRetention {
                 new SourceContext(selector, connector, deployment, Optional.empty(), false), declared, member);
     }
 
+    /** Reopen the sealed catalog declaration under the enrolled Dataset owner, without reading any media. */
+    RetainedBlobSource retainedBlobSource(Version version, QuerySession session, DatasetSourceHold hold) {
+        if (!version.definition().key().id().tenantId().equals(session.tenantId())
+                || !hold.source().location().startsWith("oss://")) {
+            throw new IllegalArgumentException("Dataset Blob requires its original retained OSS source");
+        }
+        validateDeclaredHold(version, hold);
+        var source = hold.source();
+        var selector = new SourceSelector(name(source), source.snapshot());
+        var declared = declarePartitionContext(session, selector, hold.owner(), hold.catalogSha256());
+        if (!declared.member().equals(hold)) {
+            throw new IllegalStateException("Dataset Blob declaration differs from the original held source");
+        }
+        return new RetainedBlobSource(declared.source(), declared.declaration().publication(),
+                declared.declaration().selection());
+    }
+
+    record RetainedBlobSource(SourceContext context,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot publication, ConnectorReadSelection selection) {}
+
     /** Only used after the original Dataset lifecycle has reserved the exact immutable hold intent. */
     void pinDeclaredPartition(DeclaredPartitionContext context, DatasetSourceHold member) {
         if (!context.member().equals(member)) {

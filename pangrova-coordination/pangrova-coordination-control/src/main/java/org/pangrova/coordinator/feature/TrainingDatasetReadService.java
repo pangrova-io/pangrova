@@ -16,6 +16,9 @@ import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.lifecycle.ResourceCloser;
+import org.pangrova.connector.api.metadata.OriginalInputDefinitionScope;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.coordinator.query.execution.dispatch.dag.handler.DispatchCanceller;
 import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.StagePartitionDispatcher;
@@ -711,8 +714,49 @@ public final class TrainingDatasetReadService {
                 (session, expiry) -> discover.apply(session));
     }
 
+    /** Qualification-only bounded media read. Normal Dataset and SQL result paths remain unchanged. */
+    public CompletionStage<RetainedBlobWindow> readRetainedBlob(Key key, String manifestSha256,
+            NativeDatasetReadReceiptPort.BlobWindow window, QuerySession caller) {
+        requireSnapshotIdentity(key, manifestSha256, caller);
+        return runAdmittedDatasetOperation(caller, "DATASET RETAINED BLOB",
+                (id, label, session, operation) -> submitRead.submit(id, label, session, operation::dispatch),
+                (session, state) -> {
+                    var selected = statements.retainedBlobSource(key, session, manifestSha256, window.column());
+                    var context = selected.context();
+                    var source = context.selector().name();
+                    var target = new SourceTableKey(session.tenantId(), new SchemaTableName(source.schema(),
+                            source.table()));
+                    var binding = selected.selection();
+                    if (!binding.handle().supportsBlobWindow(window.column(), window.rowId())) {
+                        throw new IllegalArgumentException("Unsupported Dataset Blob field or stable row ID");
+                    }
+                    var identity = binding.schemaIdentity().map(field -> field.tableIdentity())
+                            .or(binding.handle()::tableIdentity).orElseThrow();
+                    var port = nativeReadReceipts.apply(context.deployment().descriptor()).orElseThrow();
+                    state.bindOriginalInputDefinition(new OriginalInputDefinitionScope(session.queryId(),
+                            session.tenantId(), source));
+                    var page = port.readOriginalBlobWindow(context.connector(), target, selected.publication(),
+                            window, identity);
+                    window.requireJoined(page);
+                    return new RetainedBlobWindow(manifestSha256,
+                            java.util.HexFormat.of().formatHex(selected.publication().manifestSha256()),
+                            page.isEmpty(), page.map(NativeDatasetReadReceiptPort.BlobPage::size).orElse(null),
+                            page.map(value -> java.util.Base64.getEncoder()
+                                    .encodeToString(value.bytes().toByteArray())).orElse(null));
+                });
+    }
+
+    public record RetainedBlobWindow(String manifestSha256, String sourceManifestSha256, boolean isNull,
+            Long sizeBytes, String dataBase64) {}
+
     private <T> CompletionStage<T> runDatasetMetadataQuery(QuerySession caller, String label,
             MetadataSubmitter submitter, BiFunction<QuerySession, Instant, T> action) {
+        return runAdmittedDatasetOperation(caller, label, submitter,
+                (session, state) -> action.apply(session, state.journalGrant().expiresAt()));
+    }
+
+    private <T> CompletionStage<T> runAdmittedDatasetOperation(QuerySession caller, String label,
+            MetadataSubmitter submitter, BiFunction<QuerySession, QueryStateMachine, T> action) {
         String queryId = UUID.randomUUID().toString();
         var resultValue = new AtomicReference<T>();
         return submitter.submit(queryId, label, caller.withQueryId(queryId), (state, session) -> {
@@ -722,7 +766,7 @@ public final class TrainingDatasetReadService {
                     throw new IllegalStateException("Dataset metadata operation requires an admitted query owner");
                 }
                 if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
-                resultValue.set(Objects.requireNonNull(action.apply(session, state.journalGrant().expiresAt())));
+                resultValue.set(Objects.requireNonNull(action.apply(session, state)));
                 state.markNoResult();
                 state.toFinisher().run();
                 return CompletableFuture.completedFuture(QueryDispatchOutcome.none());

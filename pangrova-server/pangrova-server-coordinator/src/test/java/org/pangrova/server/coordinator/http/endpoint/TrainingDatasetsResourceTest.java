@@ -42,6 +42,26 @@ class TrainingDatasetsResourceTest {
             """;
 
     @Test
+    void retainedBlobWindowAcceptsOnlyBoundedExactDatasetRequests() throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var hash = "a".repeat(64);
+        var request = """
+                {"manifestSha256":"%s","column":"media","rowId":7,"offset":0,"length":65536}
+                """.formatted(hash);
+        var scope = TrainingDatasetsResource.parseBlobWindow(mapper.readTree(request));
+        assertThat(scope.manifestSha256()).isEqualTo(hash);
+        assertThat(scope.window().rowId()).isEqualTo(7);
+        assertThat(scope.window().length()).isEqualTo(65536);
+        for (String invalid : List.of(request.replace("65536", "65537"),
+                request.replace("65536", "0.5"), request.replace(":7", ":-7"),
+                request.replace("\"offset\":0", "\"offset\":9223372036854775807"),
+                request.replace("column", "unknown"), request.replace(hash, "latest"))) {
+            assertThatThrownBy(() -> TrainingDatasetsResource.parseBlobWindow(mapper.readTree(invalid)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void pageMetadataContainsOnlyExactGlobalRangeEchoAndBoundedCounters() throws Exception {
         var mapper = JsonMapperFactory.create();
         var body = mapper.readTree(BODY);

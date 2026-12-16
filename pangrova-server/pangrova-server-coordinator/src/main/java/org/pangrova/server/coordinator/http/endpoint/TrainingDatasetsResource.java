@@ -343,6 +343,42 @@ public final class TrainingDatasetsResource {
                 });
     }
 
+    /** This route uses the original private Dataset qualification gate, not public serving admission. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/qualification/blob-window")
+    public void readBlobWindow(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requirePhysicalQualification();
+        var scope = parseBlobWindow(request);
+        var caller = session(context);
+        reads.readRetainedBlob(key(caller, catalog, schema, name, version), scope.manifestSha256(),
+                scope.window(), caller).whenComplete((result, failure) -> {
+                    if (failure == null) response.resume(noStore(Response.ok(result)).build());
+                    else response.resume(failure instanceof CompletionException && failure.getCause() != null
+                            ? failure.getCause() : failure);
+                });
+    }
+
+    record BlobWindowRequest(String manifestSha256,
+            org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobWindow window) {}
+
+    static BlobWindowRequest parseBlobWindow(JsonNode request) {
+        if (request == null || !request.isObject() || request.size() != 5
+                || !request.path("manifestSha256").isTextual()
+                || !Sha256Digests.isSha256Hex(request.path("manifestSha256").asText())
+                || !request.path("column").isTextual() || request.path("column").textValue().length() > 256
+                || !request.path("rowId").isIntegralNumber() || !request.path("rowId").canConvertToLong()
+                || !request.path("offset").isIntegralNumber() || !request.path("offset").canConvertToLong()
+                || !request.path("length").isIntegralNumber() || !request.path("length").canConvertToInt()) {
+            throw new IllegalArgumentException("Invalid retained Dataset Blob window");
+        }
+        return new BlobWindowRequest(request.path("manifestSha256").textValue(),
+                new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobWindow(
+                        request.path("column").textValue(), request.path("rowId").longValue(),
+                        request.path("offset").longValue(), request.path("length").intValue()));
+    }
+
     /** Bounded member starts for external parallel qualification; no read authority is returned. */
     @POST
     @Path("/{catalog}/{schema}/{name}/versions/{version}/qualification/physical-members")
