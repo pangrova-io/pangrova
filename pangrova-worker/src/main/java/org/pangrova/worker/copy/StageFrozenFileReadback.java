@@ -7,6 +7,7 @@ import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReader;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
+import org.pangrova.filesystem.api.object.ExactReadDrain;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
@@ -47,6 +48,15 @@ public final class StageFrozenFileReadback {
             Function<FrozenStageFile, FrozenStageFile> currentFile, ManagedFileCapabilityKeyring keys,
             ObjectLocation location, ObjectStoreAccessor accessor, LongConsumer reserveRead, int windowBytes)
             throws IOException {
+        return verifyIssued(original, local, clock, current, currentRoster, currentFile, keys, location, accessor,
+                reserveRead, windowBytes, null);
+    }
+
+    static Readback verifyIssued(FrozenStageReadAssignment original, WorkerExecutionIdentity local, Clock clock,
+            Supplier<FrozenStageReadAssignment> current, Supplier<List<FrozenStageFile>> currentRoster,
+            Function<FrozenStageFile, FrozenStageFile> currentFile, ManagedFileCapabilityKeyring keys,
+            ObjectLocation location, ObjectStoreAccessor accessor, LongConsumer reserveRead, int windowBytes,
+            ExactReadDrain drain) throws IOException {
         Objects.requireNonNull(original);
         Objects.requireNonNull(local);
         Objects.requireNonNull(clock);
@@ -71,7 +81,7 @@ public final class StageFrozenFileReadback {
             throw new IllegalStateException("Frozen Stage FILE roster does not belong to the issued read");
         }
         long verified = verifyRoster(roster, original.maxReadBytes(), currentRoster, currentFile, keys, location,
-                accessor, reserveRead, checkpoint, windowBytes);
+                accessor, reserveRead, checkpoint, windowBytes, drain);
         return new Readback(original, verified);
     }
 
@@ -83,6 +93,14 @@ public final class StageFrozenFileReadback {
             Supplier<List<FrozenStageFile>> currentRoster, Function<FrozenStageFile, FrozenStageFile> current,
             ManagedFileCapabilityKeyring keys, ObjectLocation location, ObjectStoreAccessor accessor,
             LongConsumer reserveRead, Runnable checkpoint, int windowBytes) throws IOException {
+        return verifyRoster(expected, admittedBytes, currentRoster, current, keys, location, accessor,
+                reserveRead, checkpoint, windowBytes, null);
+    }
+
+    private static long verifyRoster(List<FrozenStageFile> expected, long admittedBytes,
+            Supplier<List<FrozenStageFile>> currentRoster, Function<FrozenStageFile, FrozenStageFile> current,
+            ManagedFileCapabilityKeyring keys, ObjectLocation location, ObjectStoreAccessor accessor,
+            LongConsumer reserveRead, Runnable checkpoint, int windowBytes, ExactReadDrain drain) throws IOException {
         Objects.requireNonNull(expected);
         if (expected.isEmpty() || expected.size() > StageImportManifest.MAX_SOURCES || admittedBytes < 0) {
             throw new IllegalArgumentException("No bounded Stage FILE roster was admitted");
@@ -112,7 +130,7 @@ public final class StageFrozenFileReadback {
             for (var row : rows) {
                 checkpoint.run();
                 copied = Math.addExact(copied, verify(row, () -> current.apply(row), keys,
-                        location, accessor, reserveRead, checkpoint, windowBytes, sink));
+                        location, accessor, reserveRead, checkpoint, windowBytes, sink, drain));
             }
         }
         // A cancellation after the final range still prevents the enclosing task from reporting success.
@@ -136,6 +154,13 @@ public final class StageFrozenFileReadback {
     public static long verify(FrozenStageFile expected, Supplier<FrozenStageFile> current,
             ManagedFileCapabilityKeyring keys, ObjectLocation location, ObjectStoreAccessor accessor,
             LongConsumer reserveRead, Runnable checkpoint, int windowBytes, OutputStream sink) throws IOException {
+        return verify(expected, current, keys, location, accessor, reserveRead, checkpoint, windowBytes, sink, null);
+    }
+
+    private static long verify(FrozenStageFile expected, Supplier<FrozenStageFile> current,
+            ManagedFileCapabilityKeyring keys, ObjectLocation location, ObjectStoreAccessor accessor,
+            LongConsumer reserveRead, Runnable checkpoint, int windowBytes, OutputStream sink, ExactReadDrain drain)
+            throws IOException {
         Objects.requireNonNull(expected);
         Objects.requireNonNull(current);
         Objects.requireNonNull(sink);
@@ -143,7 +168,7 @@ public final class StageFrozenFileReadback {
             var live = current.get();
             if (!expected.equals(live)) throw new IllegalStateException("Original Stage FILE selection retired");
             return live.revision();
-        }, location, accessor, reserveRead, checkpoint);
+        }, location, accessor, reserveRead, checkpoint, drain);
         var sha256 = Sha256Digests.sha256();
         long copied = reader.copyRangeTo(0, reader.sizeBytes(), windowBytes, new DigestOutputStream(sink, sha256));
         String observed = HexFormat.of().formatHex(sha256.digest());

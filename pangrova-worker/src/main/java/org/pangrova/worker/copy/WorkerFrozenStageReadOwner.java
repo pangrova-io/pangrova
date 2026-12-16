@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.file.api.importing.FrozenStageFile;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
+import org.pangrova.filesystem.api.object.ExactReadDrain;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
@@ -41,6 +42,11 @@ public final class WorkerFrozenStageReadOwner implements FrozenStageReadHandler 
         /** A claimed attempt that stopped and closed its claim before opening a storage owner. */
         default void recordStoppedBeforeStorage() throws IOException {
             throw new IOException("Original frozen FILE stop acknowledgement is unavailable");
+        }
+
+        /** A failed read whose exact responses, provider and claim have all joined. */
+        default void recordStoppedAfterStorageJoined() throws IOException {
+            throw new IOException("Original frozen FILE storage exit acknowledgement is unavailable");
         }
     }
 
@@ -105,7 +111,7 @@ public final class WorkerFrozenStageReadOwner implements FrozenStageReadHandler 
             throw new IllegalStateException("Stage FILE read differs from the original admitted Worker assignment");
         }
         RuntimeException beforeStorage = null;
-        StageFrozenFileReadback.Readback readback = null;
+        StorageRead storage = null;
         try (var claim = issued.claim()) {
             try {
                 if (!assignment.equals(claim.currentAssignment())) {
@@ -114,7 +120,7 @@ public final class WorkerFrozenStageReadOwner implements FrozenStageReadHandler 
             } catch (RuntimeException stopped) {
                 beforeStorage = stopped;
             }
-            if (beforeStorage == null) readback = readStorage(assignment, claim);
+            if (beforeStorage == null) storage = readStorage(assignment, claim);
         } catch (IOException | RuntimeException | Error cleanupOrReadFailure) {
             if (beforeStorage != null && beforeStorage != cleanupOrReadFailure) {
                 cleanupOrReadFailure.addSuppressed(beforeStorage);
@@ -130,21 +136,47 @@ public final class WorkerFrozenStageReadOwner implements FrozenStageReadHandler 
             }
             throw beforeStorage;
         }
-        var result = Objects.requireNonNull(readback);
+        var outcome = Objects.requireNonNull(storage);
+        if (outcome.stopped() != null) {
+            var stopped = outcome.stopped();
+            // The provider and original claim both returned from close, and no request remains unproved.
+            try {
+                issued.recordStoppedAfterStorageJoined();
+            } catch (IOException | RuntimeException acknowledgementFailure) {
+                if (stopped != acknowledgementFailure) stopped.addSuppressed(acknowledgementFailure);
+            }
+            if (stopped instanceof IOException io) throw io;
+            throw (RuntimeException) stopped;
+        }
+        var result = Objects.requireNonNull(outcome.readback());
         issued.recordJoined(result.verifiedBytes());
         return new FrozenStageReadHandler.JoinedRead(command.issuanceEventId(), result);
     }
 
-    private StageFrozenFileReadback.Readback readStorage(FrozenStageReadAssignment assignment, Claim claim)
-            throws IOException {
+    private record StorageRead(StageFrozenFileReadback.Readback readback, Exception stopped) {}
+
+    private StorageRead readStorage(FrozenStageReadAssignment assignment, Claim claim) throws IOException {
         var budget = new CopyTaskReadBudget(assignment.maxReadBytes());
+        var drain = new ExactReadDrain();
+        Exception stopped = null;
         try (var owner = provider.open()) {
             if (owner.storageType() != destination.profile().type()) {
                 throw new IllegalStateException("Stage FILE read provider differs from the admitted destination");
             }
-            return StageFrozenFileReadback.verifyIssued(assignment, worker, clock, claim::currentAssignment,
-                    claim::currentRoster, claim::currentFile, keys, destination,
-                    owner.accessor(destination.profile()), budget::reserve, windowBytes);
+            var accessor = owner.accessor(destination.profile());
+            try {
+                var readback = StageFrozenFileReadback.verifyIssued(assignment, worker, clock, claim::currentAssignment,
+                        claim::currentRoster, claim::currentFile, keys, destination, accessor,
+                        budget::reserve, windowBytes, drain);
+                return new StorageRead(readback, null);
+            } catch (IOException | RuntimeException failure) {
+                if (!drain.allOperationsJoined()) throw failure;
+                stopped = failure;
+            }
+        } catch (IOException | RuntimeException | Error notJoined) {
+            if (stopped != null && stopped != notJoined) notJoined.addSuppressed(stopped);
+            throw notJoined;
         }
+        return new StorageRead(null, Objects.requireNonNull(stopped));
     }
 }

@@ -844,6 +844,13 @@ class StageOriginalLateReceiptIntegrationTest {
             issuance.recordFrozenReadStoppedBeforeStorage(connection, manifest, binding, issue, anchor);
         }
 
+        @Override public void recordFrozenReadStoppedAfterStorageJoined(Connection connection,
+                StageImportManifest manifest, StageImportStore.StageWriteIntent binding,
+                StageImportAccess.FrozenReadIssue issue, ExecutionAnchor anchor) throws java.sql.SQLException {
+            if (issuance == null) throw new AccessDeniedException("Fixture has no frozen storage exit authority");
+            issuance.recordFrozenReadStoppedAfterStorageJoined(connection, manifest, binding, issue, anchor);
+        }
+
         @Override public void requireVerified(Connection c, StageImportManifest m, StageImportAccess.Attempt a,
                 StageImportManifest.VerifiedCopy receipt) {}
         @Override public java.util.Optional<StageImportAccess.JoinedExactPublication> requireJoined(

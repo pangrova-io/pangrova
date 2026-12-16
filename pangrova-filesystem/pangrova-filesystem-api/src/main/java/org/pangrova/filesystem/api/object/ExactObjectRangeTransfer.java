@@ -250,6 +250,13 @@ public final class ExactObjectRangeTransfer {
      */
     public static int copy(ObjectStoreAccessor accessor, ObjectLocation location, ExactObjectRevision revision,
             long offset, int length, ByteBuffer destination, Runnable checkpoint) throws IOException {
+        return copy(accessor, location, revision, offset, length, destination, checkpoint, null);
+    }
+
+    /** Records the actual response close independently of a successful body or final checkpoint. */
+    public static int copy(ObjectStoreAccessor accessor, ObjectLocation location, ExactObjectRevision revision,
+            long offset, int length, ByteBuffer destination, Runnable checkpoint, ExactReadDrain drain)
+            throws IOException {
         requireRange(revision, offset, length, destination);
         Objects.requireNonNull(checkpoint);
         checkpoint.run();
@@ -257,7 +264,8 @@ public final class ExactObjectRangeTransfer {
         boolean heapBacked = target.hasArray();
         byte[] buffer = heapBacked ? target.array() : new byte[Math.min(BUFFER_BYTES, length)];
         int remaining = length;
-        try (var input = accessor.openRevisionRange(location, revision, offset, length)) {
+        try (var input = drain == null ? accessor.openRevisionRange(location, revision, offset, length)
+                : drain.body(() -> accessor.openRevisionRange(location, revision, offset, length))) {
             while (remaining > 0) {
                 checkpoint.run();
                 int start = heapBacked ? target.arrayOffset() + target.position() : 0;

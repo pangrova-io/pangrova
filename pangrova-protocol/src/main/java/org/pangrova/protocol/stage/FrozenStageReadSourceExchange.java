@@ -17,6 +17,7 @@ public final class FrozenStageReadSourceExchange {
     public static final String CLAIM_PATH = "/v1/internal/frozen-stage-file-read-claim";
     public static final String JOINED_PATH = "/v1/internal/frozen-stage-file-read-joined";
     public static final String STOPPED_PATH = "/v1/internal/frozen-stage-file-read-stopped";
+    public static final String DRAINED_PATH = "/v1/internal/frozen-stage-file-read-drained";
     public static final String CHECK_PATH = "/v1/internal/frozen-stage-file-read-check";
     public static final String PAGE_PATH = "/v1/internal/frozen-stage-file-read-page";
     public static final int PAGE_SIZE = 16;
@@ -49,6 +50,11 @@ public final class FrozenStageReadSourceExchange {
     /** The original Worker joined its claim without opening the storage owner. */
     public record StoppedBeforeStorage(FrozenStageReadCommand command) {
         public StoppedBeforeStorage { Objects.requireNonNull(command); }
+    }
+
+    /** A failed read whose dedicated storage owner and original claim actually joined. */
+    public record StoppedAfterStorageJoined(FrozenStageReadCommand command) {
+        public StoppedAfterStorageJoined { Objects.requireNonNull(command); }
     }
 
     /** No physical locations or provider credentials are sent when observing the exact issuance. */

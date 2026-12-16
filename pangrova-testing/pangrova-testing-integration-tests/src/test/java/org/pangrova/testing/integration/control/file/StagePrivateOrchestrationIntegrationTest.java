@@ -120,6 +120,16 @@ class StagePrivateOrchestrationIntegrationTest {
 
     static void verifyPrivateExactReadback(DataSource db, Path directory, boolean claimChild,
             boolean cancelClaimBeforeAdmission, boolean stopBeforeStorage) throws Exception {
+        verifyPrivateExactReadback(db, directory, claimChild, cancelClaimBeforeAdmission, stopBeforeStorage, false);
+    }
+
+    @Test
+    void failedReadWithAnOpenedRangeJoinsItsOriginalStorageBeforeCancel() throws Exception {
+        verifyPrivateExactReadback(MigratedPostgres.create(), directory, false, false, false, true);
+    }
+
+    static void verifyPrivateExactReadback(DataSource db, Path directory, boolean claimChild,
+            boolean cancelClaimBeforeAdmission, boolean stopBeforeStorage, boolean stopAfterRangeOpen) throws Exception {
         try (var http = new StageExactOssFixture(directory); var uploader = http.provider()) {
             var incoming = http.location("incoming");
             var destination = StageExactJoinedTaskIntegrationTest.exactDestination(incoming.profile().endpoint());
@@ -260,6 +270,14 @@ class StagePrivateOrchestrationIntegrationTest {
                                         store.recordFrozenReadStoppedBeforeStorage(id, digest, issue, USER, recovered);
                                         store.recordFrozenReadStoppedBeforeStorage(id, digest, issue, USER, recovered);
                                     }
+                                    @Override public void recordStoppedAfterStorageJoined() {
+                                        assertThat(providerOpens.get()).isOne();
+                                        assertThat(claimJoins.get()).isOne();
+                                        store.recordFrozenReadStoppedAfterStorageJoined(
+                                                id, digest, issue, USER, recovered);
+                                        store.recordFrozenReadStoppedAfterStorageJoined(
+                                                id, digest, issue, USER, recovered);
+                                    }
                                     @Override public WorkerFrozenStageReadOwner.Claim claim() {
                                         assertThatThrownBy(() -> store.requireLiveFrozenRead(
                                                 id, digest, issue, USER, recovered))
@@ -280,6 +298,9 @@ class StagePrivateOrchestrationIntegrationTest {
                                             @Override public FrozenStageReadAssignment currentAssignment() {
                                                 if (stopBeforeStorage) {
                                                     throw new IllegalStateException("Fixture stops before storage");
+                                                }
+                                                if (stopAfterRangeOpen && http.requestCount() >= beforeDuplicate + 2) {
+                                                    throw new IllegalStateException("Fixture stops inside the exact range");
                                                 }
                                                 store.requireLiveFrozenRead(id, digest, issue, USER, recovered);
                                                 return original;
@@ -333,18 +354,20 @@ class StagePrivateOrchestrationIntegrationTest {
                                 List.of(worker), 1, combinedBytes + 1)).isInstanceOf(RuntimeException.class);
                         return issued;
                     }
-                }, readOwner, stopBeforeStorage);
-                if (stopBeforeStorage) {
+                }, readOwner, stopBeforeStorage || stopAfterRangeOpen);
+                if (stopBeforeStorage || stopAfterRangeOpen) {
                     var issuedId = acquired.original().event().context().eventId();
-                    assertThat(store.observeFrozenRead(id, digest, USER, recovered))
-                            .isEqualTo(new StageImportStore.FrozenReadObservation.StoppedBeforeStorage(
-                                    issuedId, "worker"));
+                    var stopped = stopBeforeStorage
+                            ? new StageImportStore.FrozenReadObservation.StoppedBeforeStorage(issuedId, "worker")
+                            : new StageImportStore.FrozenReadObservation.StoppedAfterStorageJoined(issuedId, "worker");
+                    assertThat(store.observeFrozenRead(id, digest, USER, recovered)).isEqualTo(stopped);
                     assertThat(store.frozenReadMayRelease(id, digest, USER, recovered)).isTrue();
                     assertThatThrownBy(() -> FrozenStageNativeInput.prepare(
                             store, opened.manifest(), USER, recovered, keys))
                             .isInstanceOf(IllegalStateException.class).hasMessageContaining("joined FILE receipt");
                     StageExactIntentFixture.assertNoChild(db, id, frozen);
-                    assertThat(http.requestCount()).isEqualTo(requestsBeforeWorker);
+                    int expectedRequests = requestsBeforeWorker + (stopBeforeStorage ? 0 : 2);
+                    assertThat(http.requestCount()).isEqualTo(expectedRequests);
                     opened.jobs().cancel(id, "tenant", USER);
                     assertThat(store.abort(id, digest, USER, recovered).aborted()).isTrue();
                     return;

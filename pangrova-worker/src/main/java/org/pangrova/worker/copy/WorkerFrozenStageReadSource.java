@@ -50,6 +50,10 @@ public final class WorkerFrozenStageReadSource implements WorkerFrozenStageReadO
             @Override public void recordStoppedBeforeStorage() {
                 control.recordFrozenStageReadStopped(new FrozenStageReadSourceExchange.StoppedBeforeStorage(command));
             }
+            @Override public void recordStoppedAfterStorageJoined() {
+                control.recordFrozenStageReadDrained(
+                        new FrozenStageReadSourceExchange.StoppedAfterStorageJoined(command));
+            }
         };
     }
 

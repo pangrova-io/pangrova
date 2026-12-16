@@ -323,8 +323,8 @@ class PrivateExactStageRuntimeTest {
         };
         var observation = new FrozenStageReadCommand.Observation(command.issuanceEventId(),
                 command.admissionSha256(), 255);
-        assertThat(composition.frozenStageReadEndpoints()).hasSize(6);
-        assertThat(composition.withFrozenStageRead(java.util.List.of())).hasSize(6);
+        assertThat(composition.frozenStageReadEndpoints()).hasSize(7);
+        assertThat(composition.withFrozenStageRead(java.util.List.of())).hasSize(7);
         assertThat(new CoordinatorStageServices(Map.of()).withFrozenStageRead(java.util.List.of())).isEmpty();
         try (var scope = runs.hold(command, original, hold, claim, checkClaim, receipt)) {
             assertThat(endpoint.calls().execute(peer, command).read(FrozenStageReadSourceExchange.Opened.class)
@@ -384,15 +384,23 @@ class PrivateExactStageRuntimeTest {
                     .reopen(command)).isEqualTo(read);
             var stop = new FrozenStageReadSourceExchange.StoppedBeforeStorage(command);
             assertThatThrownBy(() -> runs.recordStopped(peer, stop)).isInstanceOf(IllegalStateException.class);
-            assertFrozenReadChannel(composition, peer, command, roster);
+            assertFrozenReadChannel(composition, peer, command, roster, false);
             assertThat(stopped.get()).isTrue();
+        }
+        var drained = new java.util.concurrent.atomic.AtomicBoolean();
+        claimed.set(false);
+        try (var scope = runs.hold(command, original, hold, claim, checkClaim, receipt, () -> {},
+                () -> drained.set(true))) {
+            assertFrozenReadChannel(composition, peer, command, roster, true);
+            assertThat(drained.get()).isTrue();
         }
     }
 
     private void assertFrozenReadChannel(CoordinatorStageServices composition, IssuedCompactionStages.Peer peer,
-            FrozenStageReadCommand command, java.util.List<org.pangrova.file.api.importing.FrozenStageFile> roster)
-            throws Exception {
-        try (var ca = new org.pangrova.testing.testkit.security.TestTlsAuthority(directory)) {
+            FrozenStageReadCommand command, java.util.List<org.pangrova.file.api.importing.FrozenStageFile> roster,
+            boolean afterStorageJoined) throws Exception {
+        try (var ca = new org.pangrova.testing.testkit.security.TestTlsAuthority(
+                Files.createTempDirectory(directory, "read-channel-"))) {
             var identity = ca.issue("coordinator", "localhost", false);
             var context = org.pangrova.testing.testkit.security.TestHttpsEndpoint.serverContext(ca.root(), identity);
             var settings = new CompactionStageControlTransport.Settings(new java.net.InetSocketAddress("localhost", 0),
@@ -421,7 +429,8 @@ class PrivateExactStageRuntimeTest {
                         assertThat(claim.currentFile(last)).isEqualTo(last);
                         assertThatThrownBy(issued::claim).isInstanceOf(IllegalStateException.class);
                     }
-                    issued.recordStoppedBeforeStorage();
+                    if (afterStorageJoined) issued.recordStoppedAfterStorageJoined();
+                    else issued.recordStoppedBeforeStorage();
                 }
             }
         }

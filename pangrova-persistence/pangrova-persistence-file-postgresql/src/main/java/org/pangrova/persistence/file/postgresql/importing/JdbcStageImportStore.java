@@ -776,9 +776,9 @@ public final class JdbcStageImportStore implements StageImportStore {
                             AND terminal.owner_incarnation=original.owner_incarnation
                             AND terminal.owner_fencing_token=original.owner_fencing_token
                             AND terminal.state='FINISHED' AND terminal.frozen_stage_read_bytes=?
-                    ) AS joined, EXISTS (
-                        SELECT 1 FROM task_state_journal terminal
-                        WHERE terminal.event_id=? AND terminal.query_id=original.query_id
+                    ) AS joined, (
+                        SELECT terminal.event_id FROM task_state_journal terminal
+                        WHERE terminal.event_id IN (?,?) AND terminal.query_id=original.query_id
                             AND terminal.task_id=original.task_id AND terminal.worker_id=original.worker_id
                             AND terminal.coordinator_id=original.coordinator_id
                             AND terminal.owner_incarnation=original.owner_incarnation
@@ -790,8 +790,11 @@ public final class JdbcStageImportStore implements StageImportStore {
                 """)) {
             query.setObject(1, StageImportAccess.FrozenReadIdentity.result(issued));
             query.setLong(2, expectedBytes);
-            query.setObject(3, StageImportAccess.FrozenReadIdentity.stoppedBeforeStorage(issued));
-            query.setObject(4, issued);
+            UUID beforeStorage = StageImportAccess.FrozenReadIdentity.stoppedBeforeStorage(issued);
+            UUID afterStorage = StageImportAccess.FrozenReadIdentity.stoppedAfterStorageJoined(issued);
+            query.setObject(3, beforeStorage);
+            query.setObject(4, afterStorage);
+            query.setObject(5, issued);
             try (var found = query.executeQuery()) {
                 if (!found.next()) return new FrozenReadObservation.Absent();
                 if (!manifest.executionId().equals(found.getString("query_id"))
@@ -801,9 +804,12 @@ public final class JdbcStageImportStore implements StageImportStore {
                 }
                 String workerId = found.getString("worker_id");
                 if (workerId == null || workerId.isBlank()) throw denied();
-                if (found.getBoolean("stopped")) {
+                var stopped = found.getObject("stopped", UUID.class);
+                if (stopped != null) {
                     if (found.getBoolean("joined")) throw denied();
-                    return new FrozenReadObservation.StoppedBeforeStorage(issued, workerId);
+                    return beforeStorage.equals(stopped)
+                            ? new FrozenReadObservation.StoppedBeforeStorage(issued, workerId)
+                            : new FrozenReadObservation.StoppedAfterStorageJoined(issued, workerId);
                 }
                 return found.getBoolean("joined")
                         ? new FrozenReadObservation.Joined(issued, workerId, expectedBytes,
@@ -904,14 +910,30 @@ public final class JdbcStageImportStore implements StageImportStore {
     @Override
     public void recordFrozenReadStoppedBeforeStorage(UUID id, String digest, StageImportAccess.FrozenReadIssue issue,
             UserIdentity identity, ExecutionAnchor anchor) {
+        recordFrozenReadStop(id, digest, issue, identity, anchor, false);
+    }
+
+    @Override
+    public void recordFrozenReadStoppedAfterStorageJoined(UUID id, String digest,
+            StageImportAccess.FrozenReadIssue issue, UserIdentity identity, ExecutionAnchor anchor) {
+        recordFrozenReadStop(id, digest, issue, identity, anchor, true);
+    }
+
+    private void recordFrozenReadStop(UUID id, String digest, StageImportAccess.FrozenReadIssue issue,
+            UserIdentity identity, ExecutionAnchor anchor, boolean storageJoined) {
         Objects.requireNonNull(issue);
         transaction(anchor, connection -> {
             lockPublicJob(connection, id);
             var state = lockedState(connection, id, digest, identity, anchor, null, true);
             requireOpen(state);
             requireManifestMode(state, StagePublicationMode.EXACT_VERSIONED);
-            authority.recordFrozenReadStoppedBeforeStorage(connection, state.manifest(),
-                    state.writeBinding().orElseThrow(JdbcStageImportStore::denied), issue, anchor);
+            var binding = state.writeBinding().orElseThrow(JdbcStageImportStore::denied);
+            if (storageJoined) {
+                authority.recordFrozenReadStoppedAfterStorageJoined(connection, state.manifest(),
+                        binding, issue, anchor);
+            } else {
+                authority.recordFrozenReadStoppedBeforeStorage(connection, state.manifest(), binding, issue, anchor);
+            }
             return null;
         });
     }

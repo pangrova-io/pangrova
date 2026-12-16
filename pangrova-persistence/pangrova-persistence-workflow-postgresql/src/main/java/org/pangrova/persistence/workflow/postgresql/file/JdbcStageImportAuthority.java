@@ -324,10 +324,24 @@ public final class JdbcStageImportAuthority implements StageImportTransactionAut
     public void recordFrozenReadStoppedBeforeStorage(Connection connection, StageImportManifest manifest,
             StageImportStore.StageWriteIntent binding, StageImportAccess.FrozenReadIssue issue,
             ExecutionAnchor anchor) throws SQLException {
+        recordFrozenReadStop(connection, manifest, binding, issue, anchor,
+                StageImportAccess.FrozenReadIdentity.stoppedBeforeStorage(issue.original().eventId()));
+    }
+
+    @Override
+    public void recordFrozenReadStoppedAfterStorageJoined(Connection connection, StageImportManifest manifest,
+            StageImportStore.StageWriteIntent binding, StageImportAccess.FrozenReadIssue issue,
+            ExecutionAnchor anchor) throws SQLException {
+        recordFrozenReadStop(connection, manifest, binding, issue, anchor,
+                StageImportAccess.FrozenReadIdentity.stoppedAfterStorageJoined(issue.original().eventId()));
+    }
+
+    private void recordFrozenReadStop(Connection connection, StageImportManifest manifest,
+            StageImportStore.StageWriteIntent binding, StageImportAccess.FrozenReadIssue issue,
+            ExecutionAnchor anchor, UUID stopped) throws SQLException {
         var original = issue.original();
         requireFrozenReadAssignment(manifest, binding, issue, anchor);
-        UUID stopped = StageImportAccess.FrozenReadIdentity.stoppedBeforeStorage(original.eventId());
-        // A stopped pre-storage claim cannot authorize a write. Unlike a read result, this receipt
+        // A stopped claim cannot authorize a write. Unlike a read result, this receipt
         // may arrive after the task deadline or cancellation while the original parent still owns it.
         try (var sql = connection.prepareStatement("""
                 WITH original AS (

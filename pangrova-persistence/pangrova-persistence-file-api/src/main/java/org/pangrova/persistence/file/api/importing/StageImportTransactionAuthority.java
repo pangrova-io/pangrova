@@ -59,6 +59,13 @@ public interface StageImportTransactionAuthority {
         throw new AccessDeniedException("Original frozen FILE stop receipt cannot be recorded");
     }
 
+    /** The installed read owner reports joined storage and claim, not a successful read result. */
+    default void recordFrozenReadStoppedAfterStorageJoined(Connection connection, StageImportManifest manifest,
+            StageImportStore.StageWriteIntent binding, StageImportAccess.FrozenReadIssue issue,
+            ExecutionAnchor anchor) throws SQLException {
+        throw new AccessDeniedException("Original frozen FILE storage exit receipt cannot be recorded");
+    }
+
     void requireVerified(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt,
             StageImportManifest.VerifiedCopy receipt) throws SQLException;
     Optional<StageImportAccess.JoinedExactPublication> requireJoined(Connection connection,

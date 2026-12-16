@@ -3,6 +3,7 @@ package org.pangrova.filesystem.api.blob;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
+import org.pangrova.filesystem.api.object.ExactReadDrain;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 
 import java.io.IOException;
@@ -26,10 +27,11 @@ public final class ExactManagedFileReader {
     private final ObjectStoreAccessor accessor;
     private final LongConsumer reserveRead;
     private final Runnable checkpoint;
+    private final ExactReadDrain drain;
 
     private ExactManagedFileReader(ExactManagedFileReference reference, ManagedFileRevision admitted,
             ManagedFileCapabilityKeyring keys, Supplier<ManagedFileRevision> authority, ObjectLocation location,
-            ObjectStoreAccessor accessor, LongConsumer reserveRead, Runnable checkpoint) {
+            ObjectStoreAccessor accessor, LongConsumer reserveRead, Runnable checkpoint, ExactReadDrain drain) {
         this.reference = reference;
         this.admitted = admitted;
         this.keys = keys;
@@ -38,6 +40,7 @@ public final class ExactManagedFileReader {
         this.accessor = accessor;
         this.reserveRead = reserveRead;
         this.checkpoint = checkpoint;
+        this.drain = drain;
     }
 
     /**
@@ -47,6 +50,13 @@ public final class ExactManagedFileReader {
     public static ExactManagedFileReader open(ExactManagedFileReference reference, ManagedFileCapabilityKeyring keys,
             Supplier<ManagedFileRevision> authority, ObjectLocation location, ObjectStoreAccessor accessor,
             LongConsumer reserveRead, Runnable checkpoint) {
+        return open(reference, keys, authority, location, accessor, reserveRead, checkpoint, null);
+    }
+
+    /** Tracks only the original provider's physical read operations for the owning task. */
+    public static ExactManagedFileReader open(ExactManagedFileReference reference, ManagedFileCapabilityKeyring keys,
+            Supplier<ManagedFileRevision> authority, ObjectLocation location, ObjectStoreAccessor accessor,
+            LongConsumer reserveRead, Runnable checkpoint, ExactReadDrain drain) {
         Objects.requireNonNull(reference);
         Objects.requireNonNull(keys);
         Objects.requireNonNull(authority);
@@ -58,7 +68,7 @@ public final class ExactManagedFileReader {
         var admitted = Objects.requireNonNull(authority.get(), "Current managed FILE authority");
         keys.requireExactReference(reference, admitted);
         var reader = new ExactManagedFileReader(reference, admitted, keys, authority, location,
-                accessor, reserveRead, checkpoint);
+                accessor, reserveRead, checkpoint, drain);
         reader.requireHistoricalMetadata();
         reader.requireCurrent();
         return reader;
@@ -73,7 +83,8 @@ public final class ExactManagedFileReader {
             throw new IllegalArgumentException("Managed FILE provider lacks exact historical reads");
         }
         checkpoint.run();
-        var stat = accessor.statReservedRevision(location, revision);
+        var stat = drain == null ? accessor.statReservedRevision(location, revision)
+                : drain.metadata(() -> accessor.statReservedRevision(location, revision));
         if (!path.equals(stat.path()) || !revision.versionId().equals(stat.immutableVersionId())
                 || revision.sizeBytes() != stat.size()) {
             throw new IllegalStateException(
@@ -116,7 +127,7 @@ public final class ExactManagedFileReader {
         requireCurrent();
         reserveRead.accept(length);
         int position = ExactObjectRangeTransfer.copy(accessor, location, revision, offset, length, destination,
-                checkpoint);
+                checkpoint, drain);
         requireCurrent();
         destination.position(position);
     }

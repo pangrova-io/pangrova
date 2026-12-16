@@ -28,7 +28,8 @@ import java.util.function.Supplier;
 final class FrozenStageReadRuns {
     private record Run(FrozenStageReadCommand command, FrozenStageReadSourceEndpoint.Original original,
             Runnable requireCurrent, Supplier<List<FrozenStageFile>> claim, Runnable checkClaim,
-            LongConsumer recordJoined, Runnable recordStopped, AtomicReference<List<FrozenStageFile>> claimedRoster) {}
+            LongConsumer recordJoined, Runnable recordStopped, Runnable recordDrained,
+            AtomicReference<List<FrozenStageFile>> claimedRoster) {}
 
     private final ConcurrentHashMap<UUID, Run> active = new ConcurrentHashMap<>();
     private final Semaphore permits;
@@ -71,6 +72,8 @@ final class FrozenStageReadRuns {
                 bytes -> store.recordFrozenReadback(read.importId(), read.manifestSha256(), issue, bytes,
                         actor, read.parent()),
                 () -> store.recordFrozenReadStoppedBeforeStorage(read.importId(), read.manifestSha256(), issue,
+                        actor, read.parent()),
+                () -> store.recordFrozenReadStoppedAfterStorageJoined(read.importId(), read.manifestSha256(), issue,
                         actor, read.parent()));
     }
 
@@ -83,12 +86,19 @@ final class FrozenStageReadRuns {
     Lease hold(FrozenStageReadCommand command, FrozenStageReadSourceEndpoint.Original original,
             Runnable current, Supplier<List<FrozenStageFile>> claim, Runnable checkClaim, LongConsumer recordJoined,
             Runnable recordStopped) {
+        return hold(command, original, current, claim, checkClaim, recordJoined, recordStopped,
+                () -> { throw new IllegalStateException("Original FILE drain receipt is not installed"); });
+    }
+
+    Lease hold(FrozenStageReadCommand command, FrozenStageReadSourceEndpoint.Original original,
+            Runnable current, Supplier<List<FrozenStageFile>> claim, Runnable checkClaim, LongConsumer recordJoined,
+            Runnable recordStopped, Runnable recordDrained) {
         if (!command.equals(FrozenStageReadCommand.from(command.issuanceEventId(), original.assignment()))) {
             throw new IllegalArgumentException("FILE read scope does not match its original issuance");
         }
         var run = new Run(command, original, Objects.requireNonNull(current), Objects.requireNonNull(claim),
                 Objects.requireNonNull(checkClaim), Objects.requireNonNull(recordJoined),
-                Objects.requireNonNull(recordStopped), new AtomicReference<>());
+                Objects.requireNonNull(recordStopped), Objects.requireNonNull(recordDrained), new AtomicReference<>());
         if (!permits.tryAcquire()) throw new IllegalStateException("Original FILE read capacity reached");
         boolean installed = false;
         try {
@@ -150,6 +160,15 @@ final class FrozenStageReadRuns {
         requireStillActive(run);
         run.recordStopped().run();
         return stopped;
+    }
+
+    FrozenStageReadSourceExchange.StoppedAfterStorageJoined recordDrained(IssuedCompactionStages.Peer peer,
+            FrozenStageReadSourceExchange.StoppedAfterStorageJoined drained) {
+        var run = originalRun(peer, drained.command());
+        if (run.claimedRoster().get() == null) throw new IllegalStateException("No original FILE claim to drain");
+        requireStillActive(run);
+        run.recordDrained().run();
+        return drained;
     }
 
     FrozenStageFilePage page(IssuedCompactionStages.Peer peer, FrozenStageReadSourceExchange.PageRequest request) {
