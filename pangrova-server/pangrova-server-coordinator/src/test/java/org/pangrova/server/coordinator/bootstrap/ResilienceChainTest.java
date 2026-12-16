@@ -1,19 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.coordinator.enums.CircuitBreakerPhase;
-
 import com.fasterxml.jackson.databind.ObjectMapper;
-import net.jqwik.api.Arbitraries;
-import net.jqwik.api.Arbitrary;
-import net.jqwik.api.ForAll;
-import net.jqwik.api.Label;
-import net.jqwik.api.Property;
-import net.jqwik.api.Provide;
-import net.jqwik.api.Tag;
-import net.jqwik.api.lifecycle.AfterProperty;
-import org.pangrova.coordinator.resilience.breaker.CircuitBreaker;
-import org.pangrova.coordinator.resilience.checkpoint.CheckpointManager;
-import org.pangrova.coordinator.resilience.checkpoint.CheckpointManager.CheckpointEntry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -21,21 +8,12 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
-import java.time.Clock;
 import java.util.Map;
-import java.util.Optional;
 
 import static org.pangrova.server.coordinator.testinfra.QuerySubmissionTestSupport.assertAdmissionThenWorkerFailure;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * Acceptance test: validates the resilience chain from CoordinatorBootstrap.start()
- * through to fault recovery components.
- *
- * <p>Property 30: Resilience chain from main() to fault recovery.</p>
- */
-@Tag("Feature: e2e-pipeline-integration - Property 30: Resilience chain")
+/** Verifies the production Coordinator bootstrap admission and resilience wiring. */
 class ResilienceChainTest extends org.pangrova.server.coordinator.testinfra.SignedOidcCoordinatorTestBase {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
@@ -44,73 +22,10 @@ class ResilienceChainTest extends org.pangrova.server.coordinator.testinfra.Sign
     private CoordinatorBootstrap bootstrap;
 
     @AfterEach
-    void tearDownJUnit() {
+    void tearDown() {
         shutdownBootstrap();
     }
 
-    @AfterProperty
-    void tearDownJqwik() {
-        shutdownBootstrap();
-    }
-
-    // -- Providers --
-
-    @Provide
-    Arbitrary<Integer> failureCounts() {
-        return Arbitraries.integers().between(5, 20);
-    }
-
-    // -- Property tests --
-
-    /**
-     * P30a: For any failure count >= minimumCalls with >50% failure rate,
-     * circuit breaker transitions to OPEN.
-     */
-    @Property(tries = 5)
-    @Label("CircuitBreaker opens on repeated failures exceeding threshold")
-    void circuitBreakerOpensOnRepeatedFailures(
-            @ForAll("failureCounts") int failureCount) {
-
-        CircuitBreaker breaker = new CircuitBreaker(
-                0.5, 5, 100, 3, Clock.systemUTC());
-
-        for (int i = 0; i < failureCount; i++) {
-            breaker.onFailure();
-        }
-
-        assertThat(breaker.getState()).isEqualTo(CircuitBreakerPhase.OPEN);
-        assertThat(breaker.allowRequest()).isFalse();
-    }
-
-    // -- Scenario tests --
-
-    /**
-     * CheckpointManager saves and recovers task state with byte[] fidelity.
-     */
-    @Test
-    void checkpointManagerSavesAndRecoversState() {
-        CheckpointManager checkpointManager = new CheckpointManager();
-        byte[] state = "task-state-payload".getBytes(StandardCharsets.UTF_8);
-
-        checkpointManager.checkpoint("task-42", state);
-
-        assertThat(checkpointManager.hasCheckpoint("task-42")).isTrue();
-
-        Optional<CheckpointEntry> recovered =
-                checkpointManager.getLatestCheckpoint("task-42");
-        assertThat(recovered).isPresent();
-        assertThat(recovered.get().state()).isEqualTo(state);
-        assertThat(recovered.get().taskId()).isEqualTo("task-42");
-
-        checkpointManager.clearCheckpoints("task-42");
-        assertThat(checkpointManager.hasCheckpoint("task-42")).isFalse();
-    }
-
-    /**
-     * CoordinatorBootstrap starts with resilience components accessible,
-     * and HTTP submission reaches worker admission. Without a Worker, it
-     * must report service unavailable rather than a false successful query.
-     */
     @Test
     void coordinatorBootstrapStartsWithResilienceComponents() throws Exception {
         CoordinatorBootstrapConfig config =
@@ -123,31 +38,6 @@ class ResilienceChainTest extends org.pangrova.server.coordinator.testinfra.Sign
         HttpResponse<String> resp = submitQuery(bootstrap.getHttpPort(), "SELECT 1");
         assertAdmissionThenWorkerFailure(bootstrap.getQueryManager(), resp);
     }
-
-    /**
-     * CircuitBreaker transitions from OPEN to HALF_OPEN after wait duration elapses.
-     */
-    @Test
-    void circuitBreakerTransitionsToHalfOpenAfterWait() throws Exception {
-        CircuitBreaker breaker = new CircuitBreaker(
-                0.5, 5, 50, 3, Clock.systemUTC());
-
-        // Drive to OPEN state
-        for (int i = 0; i < 5; i++) {
-            breaker.onFailure();
-        }
-        assertThat(breaker.getState()).isEqualTo(CircuitBreakerPhase.OPEN);
-
-        // Wait past the 50ms wait duration
-        Thread.sleep(60);
-
-        // allowRequest() triggers HALF_OPEN transition
-        boolean allowed = breaker.allowRequest();
-        assertThat(allowed).isTrue();
-        assertThat(breaker.getState()).isEqualTo(CircuitBreakerPhase.HALF_OPEN);
-    }
-
-    // -- Helpers --
 
     private void shutdownBootstrap() {
         if (bootstrap != null) {

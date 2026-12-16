@@ -1,14 +1,11 @@
 package org.pangrova.testing.integration.e2e.module;
 
-import org.pangrova.coordinator.enums.CircuitBreakerPhase;
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.governance.api.lineage.DatasetRef;
 import org.pangrova.governance.api.lineage.LineageBackend;
 import org.pangrova.governance.api.lineage.LineageEvent;
 import org.pangrova.governance.runtime.lineage.LineageEventEmitter;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
-import org.pangrova.coordinator.resilience.breaker.CircuitBreaker;
-import org.pangrova.common.resilience.policy.CircuitBreakerConfig;
 import org.pangrova.security.api.tenant.ResourceQuota;
 import org.pangrova.security.api.tenant.Tenant;
 import org.pangrova.security.api.enums.TenantStatus;
@@ -126,51 +123,6 @@ class ModuleIntegrationE2ETest extends SqlE2ETestBase {
             assertThat(backend.events.stream()
                     .filter(e -> e.eventType() == LineageEventType.FAIL)
                     .count()).isGreaterThanOrEqualTo(1);
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Resilience: circuit breaker trips after N failures
-    // -----------------------------------------------------------------------
-
-    @Nested
-    @DisplayName("Resilience — Circuit Breaker")
-    class ResilienceCircuitBreaker {
-
-        @Test
-        @DisplayName("Circuit breaker trips to OPEN after failure threshold")
-        void circuitBreakerTripsAfterFailures() {
-            CircuitBreakerConfig config = new CircuitBreakerConfig(
-                    0.5, 4, 60_000L, 1, java.time.Clock.systemUTC());
-            CircuitBreaker breaker = new CircuitBreaker(config);
-
-            // 4 calls: 3 failures + 1 success = 75% failure rate > 50% threshold
-            breaker.onSuccess();
-            breaker.onFailure();
-            breaker.onFailure();
-            breaker.onFailure();
-
-            assertThat(breaker.getState())
-                    .isEqualTo(CircuitBreakerPhase.OPEN);
-            assertThat(breaker.allowRequest()).isFalse();
-        }
-
-        @Test
-        @DisplayName("Circuit breaker stays CLOSED below threshold")
-        void circuitBreakerStaysClosedBelowThreshold() {
-            CircuitBreakerConfig config = new CircuitBreakerConfig(
-                    0.5, 4, 60_000L, 1, java.time.Clock.systemUTC());
-            CircuitBreaker breaker = new CircuitBreaker(config);
-
-            // 4 calls: 1 failure + 3 successes = 25% < 50%
-            breaker.onFailure();
-            breaker.onSuccess();
-            breaker.onSuccess();
-            breaker.onSuccess();
-
-            assertThat(breaker.getState())
-                    .isEqualTo(CircuitBreakerPhase.CLOSED);
-            assertThat(breaker.allowRequest()).isTrue();
         }
     }
 

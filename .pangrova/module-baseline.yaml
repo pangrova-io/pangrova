@@ -465,7 +465,6 @@ artifacts:
       - org.pangrova.common.net
       - org.pangrova.common.numeric
       - org.pangrova.common.resilience
-      - org.pangrova.common.resilience.api
       - org.pangrova.common.resilience.policy
       - org.pangrova.common.session
       - org.pangrova.common.text
@@ -506,7 +505,6 @@ artifacts:
       - org.pangrova.common.net
       - org.pangrova.common.numeric
       - org.pangrova.common.resilience
-      - org.pangrova.common.resilience.api
       - org.pangrova.common.resilience.policy
       - org.pangrova.common.session
       - org.pangrova.common.text
@@ -938,9 +936,7 @@ artifacts:
       - org.pangrova.coordinator.query.task.observation
       - org.pangrova.coordinator.query.task.report
       - org.pangrova.coordinator.query.task.write
-      - org.pangrova.coordinator.resilience.breaker
       - org.pangrova.coordinator.resilience.config
-      - org.pangrova.coordinator.resilience.lineage
       - org.pangrova.coordinator.resilience.resilience4j
       - org.pangrova.coordinator.result
       - org.pangrova.coordinator.scheduler
@@ -1238,8 +1234,6 @@ artifacts:
       - org.pangrova.coordinator.query.task
       - org.pangrova.coordinator.query.task.report
       - org.pangrova.coordinator.query.task.write
-      - org.pangrova.coordinator.resilience.breaker
-      - org.pangrova.coordinator.resilience.checkpoint
       - org.pangrova.coordinator.resilience.config
       - org.pangrova.coordinator.resilience.resilience4j
       - org.pangrova.coordinator.result

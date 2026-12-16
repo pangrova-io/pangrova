@@ -158,76 +158,18 @@ mapping, not a second error-code taxonomy.
 
 ### 4.2 Circuit Breaker Implementation
 
-```java
-/**
- * Circuit breaker
- */
-public class CircuitBreaker {
-
-    private final String name;
-    private final CircuitBreakerConfig config;
-    private final AtomicReference<State> state = new AtomicReference<>(State.CLOSED);
-    private final SlidingWindowCounter failureCounter;
-
-    public enum State { CLOSED, OPEN, HALF_OPEN }
-
-    public <T> T execute(Supplier<T> operation) {
-        if (!allowRequest()) {
-            throw new CircuitBreakerOpenException(name, getTimeUntilRetry());
-        }
-
-        try {
-            T result = operation.get();
-            onSuccess();
-            return result;
-        } catch (Exception e) {
-            onFailure(e);
-            throw e;
-        }
-    }
-
-    private void onSuccess() {
-        if (state.get() == State.HALF_OPEN) {
-            if (state.compareAndSet(State.HALF_OPEN, State.CLOSED)) {
-                failureCounter.reset();
-            }
-        }
-        failureCounter.recordSuccess();
-    }
-
-    private void onFailure(Exception e) {
-        failureCounter.recordFailure();
-
-        if (state.get() == State.HALF_OPEN) {
-            state.compareAndSet(State.HALF_OPEN, State.OPEN);
-            return;
-        }
-
-        //
-        if (state.get() == State.CLOSED) {
-            if (failureCounter.getTotalCalls() < config.getMinimumNumberOfCalls()) {
-                return; // Not enough samples to evaluate failure rate
-            }
-            double failureRate = failureCounter.getFailureRate();
-            if (failureRate >= config.getFailureRateThreshold()) {
-                state.compareAndSet(State.CLOSED, State.OPEN);
-            }
-        }
-    }
-}
-```
+The production breaker is `ResilienceRegistry`, which implements `CircuitBreakerPolicy` with
+Resilience4j state machines and publishes metrics per worker target. Query admission
+acquires one probe per local submission; the terminal owner settles that probe exactly once.
+Worker dispatch failures and timeouts record failures, while admission rejections and
+explicit cancellation release the probe without a health outcome. A separate process-local
+breaker prototype was retired because it had no production caller.
 
 ### 4.3 Circuit Breaker Configuration
 
-```java
-public class CircuitBreakerConfig {
-    private final double failureRateThreshold = 0.5;      // 50% failure rate triggers trip
-    private final int minimumNumberOfCalls = 10;
-    private final Duration waitDurationInOpenState = Duration.ofSeconds(30);
-    private final int permittedNumberOfCallsInHalfOpenState = 3;
-    private final Duration slidingWindowSize = Duration.ofMinutes(1);
-}
-```
+Service policies load through `ResilienceConfigLoader` into `ResiliencePolicyConfig`
+(thresholds, retry, bulkhead, rate limiter, time limiter). The default Coordinator policy
+uses Resilience4j defaults when no service override is configured.
 
 ---
 
@@ -275,40 +217,20 @@ outcomes.
 
 ## 6. Backpressure Control
 
-```java
-/**
- * Backpressure controller
- */
-public class BackpressureController {
+Backpressure is enforced by the owners of the bounded resources rather than a process-local
+controller:
 
-    private final AtomicInteger pendingRequests = new AtomicInteger(0);
-    private final int maxPendingRequests;
-    private final int highWaterMark;
-    private final int lowWaterMark;
+- SQL admission checks tenant concurrency, memory limits, shared slot reservations and the
+  admission breaker. Slot saturation returns HTTP 429 with `TENANT-0001`; a draining
+  Coordinator or open breaker returns HTTP 503 with `COORDINATOR-0002`.
+- Native result transport blocks the producer until the consumer drains, and task
+  cancellation releases the active result owner. The Worker reports the measured consumer
+  wait in the terminal task report.
+- Shuffle buffers are bounded by `ShuffleBufferStore`; spilling to an unlinked local file is
+  not durable cross-Worker storage, and failed producers abort their streams.
 
-    public BackpressureResult checkBackpressure() {
-        int pending = pendingRequests.get();
-
-        if (pending >= maxPendingRequests) {
-            return BackpressureResult.reject("Too many pending requests");
-        }
-
-        if (pending >= highWaterMark) {
-            return BackpressureResult.slowDown(calculateDelay(pending));
-        }
-
-        return BackpressureResult.proceed();
-    }
-
-    private Duration calculateDelay(int pending) {
-        double ratio = (double)(pending - lowWaterMark) / (highWaterMark - lowWaterMark);
-        long delayMs = (long)(ratio * 1000);
-        return Duration.ofMillis(delayMs);
-    }
-}
-```
-
----
+The former in-memory backpressure-controller prototype was retired because it had no
+production caller.
 
 ## 7. Retry Strategy
 

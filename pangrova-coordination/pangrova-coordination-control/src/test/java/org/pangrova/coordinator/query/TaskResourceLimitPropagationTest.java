@@ -11,6 +11,7 @@ import java.time.Instant;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.pangrova.coordinator.query.execution.QueryDispatcherContext;
+import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
@@ -61,7 +62,7 @@ class TaskResourceLimitPropagationTest {
         workerManager.registerWorker(worker.workerInfo());
 
         httpDispatcher = new RemoteTaskDispatcher(
-                new org.pangrova.coordinator.resilience.breaker.CircuitBreaker(), TRACING);
+                CircuitBreakerPolicy.noOp(), TRACING);
         httpDispatcher.setControlEpochSupplier(() -> 1L);
         httpDispatcher.setExecutionOwnerResolver(ignored ->
                 new org.pangrova.protocol.rest.task.ExecutionOwnerIdentity(
