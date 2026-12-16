@@ -3,6 +3,7 @@
 use super::*;
 use std::path::Path as FsPath;
 
+use lance::index::DatasetIndexExt;
 use lance_table::{
     format::{ManifestBuildConfig, is_detached_version, pb},
     transaction::{Operation, TransactionBuilder, validate_operation},
@@ -159,7 +160,7 @@ pub(super) async fn observe_private_btree_rewrite(
                 .ok_or_else(|| invalid("Indexed rewrite has no original DATA receipt for the new fragment"))?;
             let object = candidate.objects.file(&candidate.manifest, file)?;
             if advertised.bytes == 0 || advertised.bytes != object.size() || !read.insert(name)
-                || super::ordinary_compaction::exact_digest(object).await? != advertised.sha256
+                || super::ordinary_compaction::exact_digest(&object).await? != advertised.sha256
             {
                 return Err(invalid("Indexed rewrite provider DATA differs from its original retained bytes"));
             }
@@ -187,7 +188,7 @@ pub(super) async fn observe_private_btree_rewrite(
     }
     let field = page.segments.iter().find(|index| index.uuid == seal.successor)
         .and_then(|index| match index.fields.as_slice() { [field] => Some(*field), _ => None })
-        .ok_or_else(|| invalid("Indexed rewrite observer requires the original BTree field"));
+        .ok_or_else(|| invalid("Indexed rewrite observer requires the original BTree field"))?;
     let mut residual = Vec::new();
     for fragment in candidate.manifest.fragments.iter() {
         let id = u32::try_from(fragment.id).map_err(|_| invalid("Indexed rewrite observer fragment ID overflow"))?;
