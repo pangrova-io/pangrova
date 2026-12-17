@@ -45,6 +45,7 @@ public final class NativeIndexReadQualification {
                 .anyMatch(ArtifactBinding::hasOriginalIndexStorage);
     }
 
+    /** Install checked operation-local routes on the current admitted read. */
     public TaskRequest prepare(TaskRequest request, WorkerCatalogRuntime catalogs) {
         CanonicalTaskRequests.validateForAdmission(request);
         requireCurrent(request);

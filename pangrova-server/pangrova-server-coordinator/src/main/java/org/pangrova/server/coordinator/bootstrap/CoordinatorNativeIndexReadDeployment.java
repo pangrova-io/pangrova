@@ -66,7 +66,9 @@ record CoordinatorNativeIndexReadDeployment(VerifiedRole proof, NativeIndexOutpu
                 || !(org.pangrova.generation.api.constants.GenerationOutputTypeIds.TEXT_INDEX
                         .equals(artifact.getArtifactType())
                 || org.pangrova.generation.api.constants.GenerationOutputTypeIds.VECTOR_INDEX
-                        .equals(artifact.getArtifactType()))) return 0;
+                        .equals(artifact.getArtifactType()))) {
+            return 0;
+        }
         var authority = artifact.getOriginalIndexStorage();
         try {
             NativeIndexDeploymentInputs.requireOriginalJobId(geometry.root(), tenant, artifact.getArtifactId(),
@@ -81,7 +83,9 @@ record CoordinatorNativeIndexReadDeployment(VerifiedRole proof, NativeIndexOutpu
         boolean index = false;
         for (var operator : bindings) {
             if (operator.getArtifactsList().stream().noneMatch(
-                    org.pangrova.protocol.v2.ArtifactBinding::hasOriginalIndexStorage)) continue;
+                    org.pangrova.protocol.v2.ArtifactBinding::hasOriginalIndexStorage)) {
+                continue;
+            }
             if (operator.getResources().getObjectStoreReadBytes() != geometry.readBytes()
                     || operator.getResources().getObjectStoreWriteBytes() != 0
                     || admittedReadBytes(geometry.tenant(), operator) == 0) return false;

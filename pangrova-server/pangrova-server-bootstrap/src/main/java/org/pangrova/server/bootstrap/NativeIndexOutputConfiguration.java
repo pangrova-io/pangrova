@@ -31,6 +31,7 @@ public record NativeIndexOutputConfiguration(
         ArtifactStorageAuthorityContract.qualifiedVersionProvider(candidate).orElseThrow();
     }
 
+    /** Fingerprint the frozen non-secret catalog, storage route and budgets. */
     public String sha256() {
         var digest = Sha256Digests.sha256();
         for (String field : List.of("pangrova.native-index.output-configuration.v1", tenant, root,

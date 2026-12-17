@@ -107,8 +107,8 @@ public final class NativeIndexOutputStorageContract {
         if (originalPageId == null || originalPageId.isBlank() || originalFence <= 0) {
             throw invalidBinding();
         }
-        String pageRoot = target.getStagingUri() + "/attempt-" +
-                Sha256Digests.sha256Hex(originalPageId + ":" + originalFence) + "/";
+        String pageRoot = target.getStagingUri() + "/attempt-"
+                + Sha256Digests.sha256Hex(originalPageId + ":" + originalFence) + "/";
         if (!object.hasExactRevision() || !object.getUnknownFields().asMap().isEmpty()
                 || object.getSizeBytes() <= 0
                 || object.getSizeBytes() > ArtifactStorageAuthorityContract.MAX_VERSIONED_OBJECT_BYTES

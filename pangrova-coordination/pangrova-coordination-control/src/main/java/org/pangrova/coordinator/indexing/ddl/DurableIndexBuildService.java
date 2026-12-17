@@ -115,6 +115,7 @@ public final class DurableIndexBuildService implements AutoCloseable {
                 });
     }
 
+    /** Construct the original durable builder with its versioned output admission policy. */
     public DurableIndexBuildService(
             GenerationJobStore store, IndexMetadataStore indexMetadataStore,
             CatalogRegistry catalogRegistry, String baseArtifactUri,

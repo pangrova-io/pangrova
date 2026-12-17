@@ -14,7 +14,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 
-class NativeIndexReadResourceBindingTest {
+class NativeIndexReadBudgetTest {
     @Test
     void exactIndexPlanUsesOnlyItsConfiguredReadBudget() {
         var ports = new NativeReadReceiptPorts();

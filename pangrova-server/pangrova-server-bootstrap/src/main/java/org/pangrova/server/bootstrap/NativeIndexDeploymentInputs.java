@@ -94,6 +94,7 @@ public final class NativeIndexDeploymentInputs {
         return new IllegalArgumentException("Native index storage differs from the original publication attempt");
     }
 
+    /** Fingerprint the independently enrolled Worker, read route and named credential. */
     public static String readConfigurationSha256(
             String workerId, NativeIndexOutputConfiguration geometry, String credentialRef) {
         if (!workerId.matches("[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
@@ -109,6 +110,7 @@ public final class NativeIndexDeploymentInputs {
         return java.util.HexFormat.of().formatHex(digest.digest());
     }
 
+    /** Resolve one tenant-scoped secret through the original provider SPI. */
     public static Map<String, String> resolve(SecretResolver resolver, String tenant, String reference) {
         String value = resolver.resolve(SecretReference.parse(reference).withTenant(tenant));
         if (value == null || value.isEmpty() || value.length() > MAX_CREDENTIAL_CHARS) {

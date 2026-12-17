@@ -21,6 +21,7 @@ record CoordinatorNativeIndexOutputDeployment(VerifiedRole proof, NativeIndexOut
     private static final int MAX_WRITERS = 64;
 
     record Writer(String workerId, WorkerExecutionIdentity executionIdentity) {}
+
     record Settings(NativeIndexDeploymentInputs.OutputSettings output, List<Writer> writers) {}
 
     CoordinatorNativeIndexOutputDeployment {

@@ -31,6 +31,7 @@ public final class NativeIndexWriteQualification {
 
     public record OriginalOutput(String tenant, ArtifactStorageAuthority authority, long readBytes, long writeBytes) {}
 
+    /** Identify an index BUILD without changing dispatch for other artifact types. */
     public static boolean containsIndexWrite(TaskRequest request) {
         return request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_BUILD
                 && request.getOperatorBindingsList().stream().anyMatch(binding -> binding.hasOutputArtifact()
@@ -38,6 +39,7 @@ public final class NativeIndexWriteQualification {
                         || binding.getOutputArtifact().getArtifactType().equals("TEXT_INDEX")));
     }
 
+    /** Bind the original temporary storage loan to the admitted current BUILD task. */
     public TaskRequest prepare(TaskRequest request, WorkerCatalogRuntime catalogs) {
         CanonicalTaskRequests.validateForAdmission(request);
         requireCurrent(request);

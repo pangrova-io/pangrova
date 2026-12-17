@@ -15,6 +15,7 @@ import java.util.Objects;
 public final class NativeIndexWriteTaskContract {
     private NativeIndexWriteTaskContract() {}
 
+    /** Checks the original fenced BUILD and returns its immutable admission proof. */
     public static Accepted requireOriginal(TaskRequest request, String tenant,
             WorkerExecutionIdentity registeredWorker, ArtifactStorageAuthority admittedOutput,
             long admittedReadBytes, long admittedWriteBytes) {

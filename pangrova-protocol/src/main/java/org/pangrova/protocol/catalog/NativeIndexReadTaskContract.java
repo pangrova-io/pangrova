@@ -17,6 +17,7 @@ import java.util.Objects;
 public final class NativeIndexReadTaskContract {
     private NativeIndexReadTaskContract() {}
 
+    /** Checks the exact indexed read and emits only its Worker-local binding marker. */
     public static QualifiedNativeIndexRead requireOriginal(TaskRequest request, String tenant, String planNodeId,
             WorkerExecutionIdentity registeredWorker, ArtifactStorageAuthority admittedStorage, long readBytes) {
         CanonicalTaskRequests.validateForAdmission(request);

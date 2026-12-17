@@ -13,7 +13,13 @@ import java.util.HexFormat;
 public final class GenerationOutputWireCodec {
     private GenerationOutputWireCodec() {}
 
+    /** Project one immutable output and its original provider revision to the wire. */
     public static ArtifactObject encode(GenerationOutput output) {
+        var scope = switch (output.scope()) {
+            case SOURCE_OBJECT -> ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT;
+            case WORK_UNIT -> ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT;
+            case GENERATION -> ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_GENERATION;
+        };
         var builder = ArtifactObject.newBuilder()
                 .setObjectId(output.objectId())
                 .setOpaqueUri(output.opaqueUri())
@@ -27,11 +33,7 @@ public final class GenerationOutputWireCodec {
                 .setSourceObjectId(output.sourceObjectId())
                 .setRowCount(output.rowCount())
                 .setOrdinal(output.ordinal())
-                .setScope(switch (output.scope()) {
-                    case SOURCE_OBJECT -> ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT;
-                    case WORK_UNIT -> ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT;
-                    case GENERATION -> ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_GENERATION;
-                });
+                .setScope(scope);
         output.exactRevision().ifPresent(revision -> builder.setExactRevision(ObjectRevisionCodec.encode(revision)));
         return builder.build();
     }

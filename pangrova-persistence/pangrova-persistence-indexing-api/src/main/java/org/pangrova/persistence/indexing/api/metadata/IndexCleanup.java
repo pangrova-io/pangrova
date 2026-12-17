@@ -113,9 +113,11 @@ public interface IndexCleanup {
     }
 
     record NativeOutputCursor(String pageId, String objectId) {
+        private static final int MAX_COORDINATE_LENGTH = 255;
+
         public NativeOutputCursor {
             if (java.util.stream.Stream.of(pageId, objectId)
-                    .anyMatch(value -> value == null || value.isBlank() || value.length() > 255)) {
+                    .anyMatch(value -> value == null || value.isBlank() || value.length() > MAX_COORDINATE_LENGTH)) {
                 throw new IllegalArgumentException("Invalid Native index output cursor");
             }
         }

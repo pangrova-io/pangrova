@@ -32,6 +32,7 @@ public final class NativeIndexWorkerPlacement {
         }
     }
 
+    /** Install one exact roster for this tenant before durable dispatch starts. */
     public void install(String tenant, Set<Enrollment> enrolled) {
         Set<Enrollment> frozen = Set.copyOf(enrolled);
         if (tenant == null || tenant.isBlank() || frozen.isEmpty()) {
@@ -42,6 +43,7 @@ public final class NativeIndexWorkerPlacement {
         }
     }
 
+    /** Match only a current registered Writer for an exact Native index build. */
     public boolean matches(String tenant, TaskRequest task, WorkerInfo candidate) {
         if (task.getTaskKind() != TaskKind.TASK_KIND_BACKGROUND_BUILD) return true;
         var indexOutputs = task.getOperatorBindingsList().stream().filter(binding -> binding.hasOutputArtifact()
