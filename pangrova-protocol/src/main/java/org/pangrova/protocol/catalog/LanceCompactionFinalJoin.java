@@ -12,6 +12,7 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.UUID;
 
 /** Canonical response from a locally joined original Worker; not itself authentication or publication authority. */
 @Internal
@@ -56,8 +57,12 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
         }
     }
 
-    /** Producer reports only the frozen two original objects; this is not a physical write receipt. */
-    public record Frozen(Metadata manifest, Metadata transaction) implements Outcome {
+    /** Frozen outputs from the same joined producer; physical receipts do not appear until verification. */
+    public record Frozen(Metadata manifest, Metadata transaction, RemappedIndex index) implements Outcome {
+        public Frozen(Metadata manifest, Metadata transaction) {
+            this(manifest, transaction, null);
+        }
+
         public Frozen {
             if (manifest.uri().equals(transaction.uri())) {
                 throw new IllegalArgumentException("Final Lance output contains duplicate metadata objects");
@@ -71,6 +76,33 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
         @Override public void update(MessageDigest digest) {
             manifest.update(digest);
             transaction.update(digest);
+            if (index != null) index.update(digest);
+        }
+    }
+
+    /** Index files proposed by a joined SDK remap, not a second publication or a storage reservation. */
+    public record RemappedIndex(UUID successor, int fieldId, List<MaintenanceStageObjectAuthority.Output> members) {
+        public RemappedIndex {
+            Objects.requireNonNull(successor);
+            members = List.copyOf(members);
+            if (fieldId < 0 || members.isEmpty() || members.size() > LanceCompactionIndexCandidate.MAX_FILES) {
+                throw new IllegalArgumentException("Invalid bounded Lance successor index proposal");
+            }
+            String previous = "";
+            for (var output : members) {
+                if (Utf8Order.compareUnsigned(previous, output.uri()) >= 0) {
+                    throw new IllegalArgumentException("Original index proposal members are not strictly ordered");
+                }
+                previous = output.uri();
+            }
+        }
+
+        private void update(MessageDigest digest) {
+            frame(digest, "recorded-btree-output-v1", successor.toString(), Integer.toString(fieldId),
+                    Integer.toString(members.size()));
+            for (var output : members) {
+                frame(digest, output.uri(), Long.toString(output.bytes()), output.sha256());
+            }
         }
     }
 
@@ -99,6 +131,49 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
     /** Uses the caller's authenticated live peer, never the alleged peer carried in this response. */
     public byte[] verifyOriginal(SourcePrepareInvocation invocation, LanceCompactionFinalWorkerLease lease,
             LanceCompactionAuthority.FinalIdentity identity, String registeredWorker, WorkerExecutionIdentity live) {
+        requireJoinedIdentity(invocation, lease, identity, registeredWorker, live);
+        if (outcome instanceof Frozen frozen && frozen.index() != null) {
+            throw new IllegalArgumentException("Ordinary finalization cannot accept recorded BTree outputs");
+        }
+        return digest();
+    }
+
+    /** Authenticate one already-issued indexed producer before exposing its exact successor INDEX proposal. */
+    public VerifiedIndexProposal verifyIndexedProducer(LanceFinalizationPlanContext.Expected expected,
+            LanceCompactionAuthority.StageSource original, String registeredWorker, WorkerExecutionIdentity live) {
+        var lease = expected.role().assignment();
+        var invocation = expected.role().invocation();
+        var identity = expected.identity();
+        requireJoinedIdentity(invocation, lease, identity, registeredWorker, live);
+        var originalRequest = lease.digest(
+                expected.request(), expected.readPlan(), identity, original, expected.profile());
+        if (!(outcome instanceof Frozen frozen) || frozen.index() == null
+                || !MessageDigest.isEqual(invocation.requestSha256(), HexFormat.of().parseHex(originalRequest))) {
+            throw new IllegalArgumentException("Joined index proposal differs from its recorded indexed invocation");
+        }
+        var remap = frozen.index();
+        var index = LanceCompactionIndexCandidate.freeze(original, identity, remap.successor(),
+                remap.fieldId(), remap.members());
+        return new VerifiedIndexProposal(index.complete(frozen.manifest(), frozen.transaction()), digest());
+    }
+
+    /** Joined result proof, not provider acknowledgment or an accepted snapshot. */
+    public static final class VerifiedIndexProposal {
+        private final LanceCompactionIndexCandidate.CompleteInventory inventory;
+        private final byte[] responseSha256;
+
+        private VerifiedIndexProposal(LanceCompactionIndexCandidate.CompleteInventory inventory,
+                byte[] responseSha256) {
+            this.inventory = inventory;
+            this.responseSha256 = responseSha256.clone();
+        }
+
+        public LanceCompactionIndexCandidate.CompleteInventory inventory() { return inventory; }
+        public byte[] responseSha256() { return responseSha256.clone(); }
+    }
+
+    private void requireJoinedIdentity(SourcePrepareInvocation invocation, LanceCompactionFinalWorkerLease lease,
+            LanceCompactionAuthority.FinalIdentity identity, String registeredWorker, WorkerExecutionIdentity live) {
         lease.requireLocal(registeredWorker, live);
         if (!worker.equals(lease.target()) || lease.role() != outcome.role()
                 || !invocationId.equals(invocation.invocationId())
@@ -112,7 +187,6 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
                 || !identity.transactionUri().equals(frozen.transaction().uri()))) {
             throw new IllegalArgumentException("Frozen Lance output differs from its original metadata reservation");
         }
-        return digest();
     }
 
     private byte[] digest() {

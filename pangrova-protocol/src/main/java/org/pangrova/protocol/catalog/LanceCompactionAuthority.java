@@ -573,6 +573,27 @@ public interface LanceCompactionAuthority {
             return verifyMetadataPair(Optional.empty(), Optional.empty());
         }
 
+        /** Read the original verified pair and INDEX outputs under the same exact publication fence. */
+        public IndexedFinalReceipts verifyIndexedMetadata(LanceCompactionIndexCandidate.CompleteInventory proposal,
+                List<CatalogObjectMembership.ExactReceipt> observed) {
+            var identity = identity();
+            if (!identity.equals(proposal.index().finalIdentity())) {
+                throw new IllegalArgumentException("Indexed outputs belong to a different final publication");
+            }
+            objects.requireActive();
+            var verified = List.copyOf(objects.verifiedOutputs());
+            String digest = proposal.verifyJoined(verified, observed);
+            var manifest = identity.requireObject(verified, identity.manifestUri(), Optional.empty());
+            var transaction = identity.requireObject(verified, identity.transactionUri(), Optional.empty());
+            var indexes = verified.stream().filter(receipt ->
+                    !receipt.uri().equals(identity.manifestUri()) && !receipt.uri().equals(identity.transactionUri()))
+                    .toList();
+            var pair = new FinalMetadataReceipts(reservation.base().key(), reservation.base().revision(),
+                    reservation.baseSnapshot().orElseThrow(), identity, manifest, transaction);
+            objects.requireActive();
+            return new IndexedFinalReceipts(pair, indexes, digest);
+        }
+
         private FinalMetadataReceipts verifyMetadataPair(
                 Optional<CatalogObjectMembership.ExactReceipt> observedManifest,
                 Optional<CatalogObjectMembership.ExactReceipt> observedTransaction) {
@@ -580,6 +601,24 @@ public interface LanceCompactionAuthority {
                     reservation.baseSnapshot().orElseThrow(), identity(), objects::requireActive,
                     objects::verifiedOutputs, observedManifest, observedTransaction);
         }
+    }
+
+    /** Original physically verified outputs; does not itself publish or qualify an indexed snapshot. */
+    final class IndexedFinalReceipts {
+        private final FinalMetadataReceipts metadata;
+        private final List<CatalogObjectMembership.ExactReceipt> indexMembers;
+        private final String inventorySha256;
+
+        private IndexedFinalReceipts(FinalMetadataReceipts metadata,
+                List<CatalogObjectMembership.ExactReceipt> indexMembers, String inventorySha256) {
+            this.metadata = metadata;
+            this.indexMembers = List.copyOf(indexMembers);
+            this.inventorySha256 = inventorySha256;
+        }
+
+        public FinalMetadataReceipts metadata() { return metadata; }
+        public List<CatalogObjectMembership.ExactReceipt> indexMembers() { return indexMembers; }
+        public String inventorySha256() { return inventorySha256; }
     }
 
     /** Read-only Worker evidence; no publication reservation or slot mutation crosses this boundary. */

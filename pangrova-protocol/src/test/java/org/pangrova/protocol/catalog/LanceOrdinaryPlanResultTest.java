@@ -11,6 +11,7 @@ import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
@@ -352,7 +353,8 @@ class LanceOrdinaryPlanResultTest {
     }
 
     private static void assertOriginalFinalizationDigestBindsBTree(Fixture fixture, CompactionPlan plan,
-            LanceCompactionAuthority.StageSource indexed, LanceCompactionAuthority.StageSource changed) {
+            LanceCompactionAuthority.StageSource indexed, LanceCompactionAuthority.StageSource changed)
+            throws IOException {
         var request = fixture.request();
         var reference = SourceSnapshotCodec.decode(indexed.accepted(), request.catalog());
         var base = new SourceTableState(request.key(), reference.tableId(), ROOT, 1, 5, 4, 21,
@@ -370,6 +372,80 @@ class LanceOrdinaryPlanResultTest {
         var fingerprint = lease.digest(request, admission, identity, indexed, profile());
         assertThat(fingerprint).isNotEqualTo(lease.digest(request, admission, identity, changed, profile()));
         assertThat(fingerprint).isNotEqualTo(lease.digest(request, admission, identity, fixture.source(), profile()));
+        assertRewrittenIndexReceipts(indexed, identity);
+        assertIndexedProducerEvidence(indexed, admission, request, reservation, identity, lease, fingerprint);
+    }
+
+    private static void assertIndexedProducerEvidence(LanceCompactionAuthority.StageSource source,
+            LanceCompactionAuthority.Admission admission, CompactionPlanningRequest request,
+            SourcePublicationReservation reservation, LanceCompactionAuthority.FinalIdentity identity,
+            LanceCompactionFinalWorkerLease lease, String fingerprint) throws IOException {
+        var invocation = new SourcePrepareInvocation(identity.transactionId().toString(), identity.intentSha256(),
+                "b".repeat(32), 0, "", "https://producer.example.invalid:8443/internal",
+                HexFormat.of().parseHex(fingerprint));
+        var context = new LanceFinalizationPlanContext.Expected(request, profile(),
+                LanceFinalizationReadPlan.from(admission), identity, reservation.receiptProtocol(),
+                new LanceFinalizationCatalogExchange.RoleInput(lease, invocation), null);
+        var successor = UUID.randomUUID();
+        var index = new LanceCompactionFinalJoin.RemappedIndex(successor, 17, List.of(
+                new MaintenanceStageObjectAuthority.Output(ROOT + "/_indices/" + successor + "/pages.lance", 75,
+                        MANIFEST)));
+        var frozen = new LanceCompactionFinalJoin.Frozen(
+                new LanceCompactionFinalJoin.Metadata(identity.manifestUri(), 256, MANIFEST),
+                new LanceCompactionFinalJoin.Metadata(identity.transactionUri(), 64, SCHEMA), index);
+        var producer = lease.producer();
+        var joined = new LanceCompactionFinalJoin(invocation.invocationId(), fingerprint, producer,
+                new LanceCompactionFinalJoin.PhysicalReads(32, 32, 1, 0, 0), frozen);
+        var frame = LanceCompactionFinalReply.encode(joined);
+        var actual = LanceCompactionFinalReply.decode(frame, LanceFinalizationRole.PRODUCER);
+        assertThatThrownBy(() -> actual.verifyOriginal(invocation, lease, identity, producer.workerId(),
+                producer.identity())).hasMessageContaining("Ordinary finalization cannot accept");
+        var proof = actual.verifyIndexedProducer(context, source, producer.workerId(), producer.identity());
+        assertThat(proof.inventory().index().successor()).isEqualTo(successor);
+        assertThat(proof.inventory().outputs()).hasSize(3);
+        assertThat(proof.responseSha256()).hasSize(32);
+        var data = exact("_indices/" + successor + "/pages.lance", 75, MANIFEST);
+        var manifest = exact(identity.manifestUri().substring(ROOT.length() + 1), 256, MANIFEST);
+        var transaction = exact(identity.transactionUri().substring(ROOT.length() + 1), 64, SCHEMA);
+        var settled = List.of(manifest, data, transaction);
+        assertThat(proof.inventory().verifyJoined(settled, List.of(data, transaction, manifest))).hasSize(64);
+        assertThatThrownBy(() -> proof.inventory().verifyJoined(settled, List.of(data, manifest)))
+                .hasMessageContaining("ledger and observer receipts");
+        var catalogPublication = LanceCompactionFinalPublicationTest.publication(reservation,
+                Instant.ofEpochSecond(1_700_000_000), new AtomicInteger(), settled);
+        var owned = catalogPublication.verifyIndexedMetadata(proof.inventory(), List.of(data, transaction, manifest));
+        assertThat(owned.metadata().manifest()).isEqualTo(manifest);
+        assertThat(owned.indexMembers()).containsExactly(data);
+        assertThat(owned.inventorySha256()).isEqualTo(proof.inventory().verifyJoined(settled, settled));
+        assertThatThrownBy(() -> catalogPublication.reopenVerifiedMetadata())
+                .hasMessageContaining("two original verified objects");
+        assertThatThrownBy(() -> actual.verifyIndexedProducer(context, source, lease.observer().workerId(),
+                lease.observer().identity())).hasMessageContaining("incarnation");
+    }
+
+    private static void assertRewrittenIndexReceipts(LanceCompactionAuthority.StageSource source,
+            LanceCompactionAuthority.FinalIdentity identity) {
+        var successor = UUID.randomUUID();
+        var receipt = exact("_indices/" + successor + "/pages.lance", 75, MANIFEST);
+        var metadata = new MaintenanceStageObjectAuthority.Output(receipt.uri(), 75, receipt.sha256());
+        var frozen = LanceCompactionIndexCandidate.freeze(source, identity, successor, 17, List.of(metadata));
+        var scope = new CatalogObjectMembership.Scope(SCOPE, ROOT);
+        var sole = new CatalogObjectMembership.Required(receipt.uri(), 75);
+        var expected = CatalogObjectMembership.verifyExact(scope, List.of(sole).iterator(),
+                List.of(receipt).iterator()).digest(scope);
+        assertThat(frozen.verifyJoinedMembers(List.of(receipt), List.of(receipt))).isEqualTo(expected);
+        var revision = receipt.revision();
+        var newer = new CatalogObjectMembership.ExactReceipt(receipt.uri(),
+                new ExactObjectRevision(revision.provider(), revision.scopeSha256(), revision.objectKey(),
+                        "newer-version", revision.sizeBytes()), receipt.sha256());
+        assertThatThrownBy(() -> frozen.verifyJoinedMembers(List.of(receipt), List.of(newer)))
+                .hasMessageContaining("original object versions");
+        assertThatThrownBy(() -> frozen.verifyJoinedMembers(List.of(receipt), List.of()))
+                .hasMessageContaining("ledger and observer receipts");
+        assertThatThrownBy(() -> LanceCompactionIndexCandidate.freeze(source, identity, successor, 18, List.of(metadata)))
+                .hasMessageContaining("original publication and BTree field");
+        assertThatThrownBy(() -> LanceCompactionIndexCandidate.freeze(source, identity, UUID.randomUUID(), 17,
+                List.of(metadata))).hasMessageContaining("exact successor directory");
     }
 
     private static void assertOriginalPlanningJournal(Fixture original) throws IOException {
