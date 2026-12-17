@@ -90,16 +90,6 @@ public final class IndexGarbageCollector implements AutoCloseable {
     }
 
     /**
-     * Starts the periodic GC task at the configured interval.
-     */
-    public void start() {
-        int intervalMinutes = deps.config().gcIntervalMinutes();
-        scheduledTask = scheduler.scheduleAtFixedRate(
-                this::runSafe, intervalMinutes, intervalMinutes, TimeUnit.MINUTES);
-        LOG.info("action=gc_started intervalMinutes={}", intervalMinutes);
-    }
-
-    /**
      * Cancels the periodic GC task. Called when this node loses maintenance leadership.
      * The scheduler thread pool remains alive for re-election.
      * Idempotent — safe to call multiple times.

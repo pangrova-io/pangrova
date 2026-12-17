@@ -289,7 +289,7 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
         startLifecycle(config, buildServices);
         initializeSchemaEvolutionRecovery(buildServices);
         startRecovery(buildServices);
-        garbageCollector.start();
+        // The maintenance leadership callback starts GC after role installation.
         consistencyChecker.start();
         startCacheInvalidation();
         IndexDdlContext ddlDeps = new IndexDdlContext(
@@ -388,7 +388,9 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                     pollBatchSize);
         }
 
-        garbageCollector = new IndexGarbageCollector(gcDeps, lifecycleMetrics, leaderElection);
+        synchronized (this) {
+            garbageCollector = new IndexGarbageCollector(gcDeps, lifecycleMetrics, leaderElection);
+        }
 
         IndexConsistencyContext consistencyDeps = new IndexConsistencyContext(
                 metadataStore, buildServices, accessorResolver, config, leaderElection);

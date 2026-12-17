@@ -102,6 +102,28 @@ class IndexingBootstrapStartOrderingTest {
     }
 
     @Test
+    void garbageCollectionStartsOnlyAfterMaintenanceLeadership() throws Exception {
+        var leader = new MaintenanceLeaderElection(new InMemoryDistributedLease(), "index-gc-start");
+        try (var bootstrap = new IndexingBootstrap(indexDir.toString(), new NoOpLease(), null, null, leader)) {
+            bootstrap.start(new NoOpIndexMetadataStore(), new UnusedBuildClaims(),
+                    new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments()), null, null);
+            var collectorField = IndexingBootstrap.class.getDeclaredField("garbageCollector");
+            collectorField.setAccessible(true);
+            var collector = collectorField.get(bootstrap);
+            var taskField = collector.getClass().getDeclaredField("scheduledTask");
+            taskField.setAccessible(true);
+            assertThat(taskField.get(collector)).isNull();
+            assertThat(leader.tryAcquireOrRenew()).isTrue();
+            bootstrap.onLeaderElected();
+            assertThat(taskField.get(collector)).isNotNull();
+            bootstrap.onLeadershipLost();
+            assertThat(taskField.get(collector)).isNull();
+        } finally {
+            leader.release();
+        }
+    }
+
+    @Test
     @DisplayName("ModuleIntegrationBootstrap.getIndexingBootstrap() is non-null after startIndexing()")
     void indexingBootstrapNonNullAfterStart() {
         wiring = new ModuleIntegrationBootstrap();
