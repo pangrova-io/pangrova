@@ -1811,14 +1811,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
         private Optional<BlobPage> window(ConnectorSession session, BlobWindow requested) {
             if (isNull()) return Optional.empty();
-            long total = size();
-            if (requested.length() == 0 || !requested.fits(total)) {
-                // Return the joined descriptor so the caller can release its hold
-                // before reporting an out-of-bounds selection. No payload request.
-                return Optional.of(new BlobPage(total, ByteString.EMPTY));
-            }
-            return Optional.of(new BlobPage(total,
-                    read(session, requested.offset(), requested.length()).getData()));
+            return Optional.of(RetainedBlobReads.readPlannedWindow(size(), requested,
+                    (offset, length) -> read(session, offset, length)));
         }
 
         /** One exact bounded page, consumed before requesting the next. No whole Blob collection. */

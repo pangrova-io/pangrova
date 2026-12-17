@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.metadata;
 
 import org.pangrova.common.lifecycle.ResourceCloser;
+import com.google.protobuf.ByteString;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
@@ -36,6 +37,15 @@ public final class RetainedBlobReads {
         Runnable release = () -> provider.unpinRetainedSnapshot(
                 name.catalog(), name.schema(), name.table(), version, owner, identity);
         return joinedWindow(() -> port.readBlobWindow(session, target, owner, snapshot, window, worker), release);
+    }
+
+    /** Only an interior zero-length probe is descriptor-only. Exact EOF rejoins the retained SDK carrier. */
+    static BlobPage readPlannedWindow(long size, BlobWindow window, RetainedBlobTransfer.RangeReader read) {
+        if (!window.fits(size) || (window.length() == 0 && window.offset() < size)) {
+            // Return the joined descriptor so the hold can be released before reporting an invalid range.
+            return new BlobPage(size, ByteString.EMPTY);
+        }
+        return new BlobPage(size, read.read(window.offset(), window.length()).getData());
     }
 
     /** Release only the window's own hold after a join, or a row check proven before dispatch. */

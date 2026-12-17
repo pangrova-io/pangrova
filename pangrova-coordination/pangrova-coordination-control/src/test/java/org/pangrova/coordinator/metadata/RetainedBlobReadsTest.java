@@ -86,6 +86,37 @@ class RetainedBlobReadsTest {
                 .satisfies(failure -> assertThat(failure.getSuppressed()).containsExactly(releaseFailure));
     }
 
+    @Test
+    void emptyCellAndExactEofBothRejoinTheWorkerCarrier() {
+        var calls = new ArrayList<Long>();
+        RetainedBlobTransfer.RangeReader read = (offset, length) -> {
+            calls.add(offset);
+            assertThat(length).isZero();
+            return org.pangrova.protocol.v2.LanceBlobReadResult.newBuilder().setSdkJoined(true)
+                    .setBlobSize(offset).setRangeOffset(offset).setEof(true).build();
+        };
+        for (long size : List.of(0L, 5L)) {
+            var window = new BlobWindow("blob", 4, size, 0);
+            var result = RetainedBlobReads.readPlannedWindow(size, window, read);
+            assertThat(result).isEqualTo(new BlobPage(size, ByteString.EMPTY));
+            window.requireJoined(Optional.of(result));
+        }
+        assertThat(calls).containsExactly(0L, 5L);
+    }
+
+    @Test
+    void interiorZeroLengthAndInvalidRangeDoNotReadTheCarrier() {
+        RetainedBlobTransfer.RangeReader read = (offset, length) -> {
+            throw new AssertionError("Expected descriptor-only result");
+        };
+        var inside = new BlobWindow("blob", 4, 1, 0);
+        inside.requireJoined(Optional.of(RetainedBlobReads.readPlannedWindow(5, inside, read)));
+        var invalid = new BlobWindow("blob", 4, 4, 2);
+        var descriptorOnly = RetainedBlobReads.readPlannedWindow(5, invalid, read);
+        assertThatThrownBy(() -> invalid.requireJoined(Optional.of(descriptorOnly)))
+                .hasMessage("Requested range exceeds the selected Blob");
+    }
+
     private static final class Fixture {
         private final List<String> calls = new ArrayList<>();
         private final RuntimeException workerFailure;
