@@ -190,19 +190,14 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
             long timeoutMs, QueryExecutionScope queryContext,
             Optional<SynchronousInsertObservation> synchronousInsert, Consumer<DispatchResult> resultReadySink) {
         synchronousInsert.ifPresent(proof -> SynchronousInsertStage.requireTopology(proof, dag, queryContext));
-        lifecycle.registerQuery(session.queryId(), dag, queryContext);
-        var scope = lifecycle.queryContext(session.queryId());
-        var filters = scope == null || scope.writeConfig() != null ? List.<BuildFilterGate>of()
+        var live = originalLiveScope(session, queryContext);
+        var filters = queryContext == null || queryContext.writeConfig() != null ? List.<BuildFilterGate>of()
                 : BuildFilterGate.forLiveQuery(dag);
-        var live = scope != null && scope.materializationScan().isPresent()
-                ? scope.execution() : new StageExecutionContext.Live(session);
-        if (!(live instanceof StageExecutionContext.Live actual) || !actual.session().equals(session)) {
-            throw new IllegalStateException("Live DAG scope differs from its actual query session");
-        }
         DAGExecutionState state = DAGExecutionState.create(live, dag,
                 compiler, pipelineConfig.localShuffle() && !dag.stageEdges().isEmpty()
                         ? new org.pangrova.coordinator.scheduler.placement.LocalShufflePlacement(workerSelector)
                         : workerSelector, null, resultReadySink, filters, synchronousInsert);
+        lifecycle.registerQuery(session.queryId(), dag, queryContext);
         lifecycle.registerLiveExecution(state);
         try {
             scheduleRootStages(state, registerListeners(state));
@@ -223,6 +218,16 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
             }
             throw dispatchFailure;
         });
+    }
+
+    static StageExecutionContext.Live originalLiveScope(QuerySession session, QueryExecutionScope scope) {
+        if (scope == null) return new StageExecutionContext.Live(session);
+        if (!(scope.execution() instanceof StageExecutionContext.Live actual) || !actual.session().equals(session)) {
+            throw new IllegalStateException("Live DAG scope differs from its actual query session");
+        }
+        // Ordinary SDK writes carry the original table owner in this same live scope.
+        // Rebuilding it from the session alone discards admission and its writer-cohort constraint.
+        return actual;
     }
 
     /** Arms a deadline owned by the execution engine and removes it on completion. */
