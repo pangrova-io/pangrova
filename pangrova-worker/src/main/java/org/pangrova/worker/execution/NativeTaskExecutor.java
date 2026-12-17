@@ -63,13 +63,14 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         nativeIndexWrite = java.util.Objects.requireNonNull(qualification);
     }
 
-    private volatile org.pangrova.worker.catalog.NativeIndexReadQualification nativeIndexRead;
+    private volatile java.util.function.BiFunction<TaskRequest,
+            org.pangrova.worker.catalog.WorkerCatalogRuntime, TaskRequest> prepareNativeIndexRead;
 
     @org.pangrova.common.api.annotation.Internal
     public synchronized void installNativeIndexRead(
             org.pangrova.worker.catalog.NativeIndexReadQualification qualification) {
-        if (nativeIndexRead != null) throw new IllegalStateException("Native index reader already installed");
-        nativeIndexRead = java.util.Objects.requireNonNull(qualification);
+        if (prepareNativeIndexRead != null) throw new IllegalStateException("Native index reader already installed");
+        prepareNativeIndexRead = java.util.Objects.requireNonNull(qualification)::prepare;
     }
 
     private volatile org.pangrova.worker.catalog.NativeScalarReadTaskQualification scalarReadQualification;
@@ -300,9 +301,9 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
                     .prepare(request, catalogRuntime);
         }
         if (org.pangrova.worker.catalog.NativeIndexReadQualification.containsIndexRead(request)) {
-            return java.util.Optional.ofNullable(nativeIndexRead).orElseThrow(() ->
+            return java.util.Optional.ofNullable(prepareNativeIndexRead).orElseThrow(() ->
                     new IllegalStateException("No independently qualified Native index reader"))
-                    .prepare(request, catalogRuntime);
+                    .apply(request, catalogRuntime);
         }
         if (org.pangrova.worker.catalog.NativeIndexWriteQualification.containsIndexWrite(request)) {
             return java.util.Optional.ofNullable(nativeIndexWrite).orElseThrow(() ->

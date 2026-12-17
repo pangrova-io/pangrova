@@ -23,12 +23,17 @@ public record NativeIndexOutputConfiguration(
                 || readBytes <= 0 || writeBytes <= 0) {
             throw new IllegalArgumentException("Native index requires explicit tenant, root and transfer budget");
         }
-        Objects.requireNonNull(catalog);
+        catalog = Objects.requireNonNull(catalog).toBuilder().build();
         routingOptions = Map.copyOf(routingOptions);
         var location = ObjectLocation.forRoot(ArtifactStorageAuthorityContract.REVISION_PROFILE, provider,
                 root, endpoint, region, Map.of(), routingOptions);
         var candidate = buildAuthority(provider, catalog, root, location.revisionScopeSha256());
         ArtifactStorageAuthorityContract.qualifiedVersionProvider(candidate).orElseThrow();
+    }
+
+    @Override
+    public CatalogExecutionBinding catalog() {
+        return catalog.toBuilder().build();
     }
 
     /** Fingerprint the frozen non-secret catalog, storage route and budgets. */

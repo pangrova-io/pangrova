@@ -97,10 +97,15 @@ public final class DurableIndexBuildService implements AutoCloseable {
     public record AdmittedIndexOutput(org.pangrova.protocol.v2.ArtifactStorageAuthority authority,
             long readBytes, long writeBytes) {
         public AdmittedIndexOutput {
-            Objects.requireNonNull(authority, "authority");
+            authority = Objects.requireNonNull(authority, "authority").toBuilder().build();
             if (readBytes <= 0 || writeBytes <= 0) {
                 throw new IllegalArgumentException("Versioned Native index requires dedicated transfer limits");
             }
+        }
+
+        @Override
+        public org.pangrova.protocol.v2.ArtifactStorageAuthority authority() {
+            return authority.toBuilder().build();
         }
     }
 

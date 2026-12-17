@@ -38,7 +38,16 @@ public final class NativeIndexReadQualification {
     }
 
     public record OriginalRead(String tenant, ArtifactStorageAuthority authority,
-            long readBytes, Supplier<ObjectStoreExecutionBinding> readOnlyStorage) {}
+            long readBytes, Supplier<ObjectStoreExecutionBinding> readOnlyStorage) {
+        public OriginalRead {
+            authority = authority.toBuilder().build();
+        }
+
+        @Override
+        public ArtifactStorageAuthority authority() {
+            return authority.toBuilder().build();
+        }
+    }
 
     public static boolean containsIndexRead(TaskRequest request) {
         return request.getOperatorBindingsList().stream().flatMap(binding -> binding.getArtifactsList().stream())
@@ -67,11 +76,12 @@ public final class NativeIndexReadQualification {
             LinkedHashMap<CatalogExecutionBinding, ObjectStoreExecutionBinding> bindings) {
         String node = operator.getPlanNodeId();
         var original = Objects.requireNonNull(resolver.requireOriginal(request, node), "No verified Native index read");
+        var authority = original.authority();
         var accepted = NativeIndexReadTaskContract.requireOriginal(request, original.tenant(),
-                node, owner.workerExecutionIdentity(), original.authority(), original.readBytes());
+                node, owner.workerExecutionIdentity(), authority, original.readBytes());
         requireCurrent(request);
         var storage = Objects.requireNonNull(original.readOnlyStorage().get());
-        WorkerStorageRevisionScope.requireNativeIndexStorage(original.tenant(), original.authority(), storage);
+        WorkerStorageRevisionScope.requireNativeIndexStorage(original.tenant(), authority, storage);
         var previous = bindings.get(storage.getCatalog());
         if (previous != null && !previous.toBuilder().clearQualifiedNativeIndexReads().build().equals(storage)) {
             throw new SecurityException("Index reads disagree on the Worker-local catalog route");

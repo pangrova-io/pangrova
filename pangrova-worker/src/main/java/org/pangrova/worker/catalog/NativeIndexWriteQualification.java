@@ -29,7 +29,16 @@ public final class NativeIndexWriteQualification {
         OriginalOutput requireOriginal(TaskRequest authenticatedTask);
     }
 
-    public record OriginalOutput(String tenant, ArtifactStorageAuthority authority, long readBytes, long writeBytes) {}
+    public record OriginalOutput(String tenant, ArtifactStorageAuthority authority, long readBytes, long writeBytes) {
+        public OriginalOutput {
+            authority = authority.toBuilder().build();
+        }
+
+        @Override
+        public ArtifactStorageAuthority authority() {
+            return authority.toBuilder().build();
+        }
+    }
 
     /** Identify an index BUILD without changing dispatch for other artifact types. */
     public static boolean containsIndexWrite(TaskRequest request) {
@@ -45,12 +54,13 @@ public final class NativeIndexWriteQualification {
         requireCurrent(request);
         Objects.requireNonNull(catalogs, "Native index requires its original Worker catalog");
         var original = Objects.requireNonNull(resolver.requireOriginal(request), "No verified Native index output");
+        var authority = original.authority();
         var accepted = NativeIndexWriteTaskContract.requireOriginal(request, original.tenant(),
-                owner.workerExecutionIdentity(), original.authority(), original.readBytes(), original.writeBytes());
-        try (var lease = catalogs.leaseNativeIndexOutput(original.authority(), request.getSecurity())) {
+                owner.workerExecutionIdentity(), authority, original.readBytes(), original.writeBytes());
+        try (var lease = catalogs.leaseNativeIndexOutput(authority, request.getSecurity())) {
             var storage = lease.storageBinding().toBuilder().setQualifiedNativeIndexOutput(
                     QualifiedNativeIndexOutput.newBuilder().setTaskSha256(accepted.originalTaskSha256())
-                            .setScopeSha256(original.authority().getExactRevisionScopeSha256())
+                            .setScopeSha256(authority.getExactRevisionScopeSha256())
                             .setObjectStoreReadBytes(original.readBytes())
                             .setObjectStoreWriteBytes(original.writeBytes()))
                     .build();
