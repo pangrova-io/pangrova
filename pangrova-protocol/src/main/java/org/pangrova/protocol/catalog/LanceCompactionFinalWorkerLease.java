@@ -93,6 +93,12 @@ public record LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long contro
                 Long.toString(readPlan.tableRevision()), profile.reference()}) {
             Sha256Digests.updateUtf8Frame(digest, part);
         }
+        original.btreeContributor().ifPresent(index -> {
+            Sha256Digests.updateUtf8Frame(digest, "btree-finalization-v1");
+            Sha256Digests.updateUtf8Frame(digest, index.segment().toString());
+            Sha256Digests.updateUtf8Frame(digest, Integer.toString(index.fieldId()));
+            Sha256Digests.updateUtf8Frame(digest, index.membershipSha256());
+        });
         return HexFormat.of().formatHex(digest.digest());
     }
 }

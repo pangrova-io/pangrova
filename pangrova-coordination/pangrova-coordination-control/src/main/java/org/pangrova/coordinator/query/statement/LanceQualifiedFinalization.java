@@ -280,20 +280,31 @@ public final class LanceQualifiedFinalization {
         return new LanceCompactionAuthority.Admission(request.principal(), plan, original);
     }
 
-    private static long[] originalCounts(LanceCompactionAuthority authority,
+    static long[] originalCounts(LanceCompactionAuthority authority,
             LanceCompactionAuthority.Admission admission,
             CompactionMaintenance.SettlementSource settled, Runnable current) {
         long[] counts = {0, 0};
         settled.visit(settlement -> {
             current.run();
             var page = settlement.page();
-            if (page.groups().size() != settlement.receipts().size()) {
+            if (!page.cursor().plan().equals(admission.plan())
+                    || page.groups().size() != settlement.receipts().size()) {
                 throw new IllegalArgumentException("Incomplete original Lance settlement");
             }
             for (int index = 0; index < page.groups().size(); index++) {
-                var exact = authority.reopenSettledStageObjects(admission, page.cursor().ordinal(),
-                        settlement.receipts().get(index));
-                counts[0] = Math.addExact(counts[0], page.groups().get(index).inputFiles());
+                var group = page.groups().get(index);
+                var receipt = settlement.receipts().get(index);
+                var original = new org.pangrova.connector.api.compaction.CompactionStage.Attempt(
+                        admission.plan(), group, receipt.identity().attemptId());
+                requireOrdinaryFinalization(original);
+                if (!receipt.identity().equals(original.identity())) {
+                    throw new IllegalArgumentException("Lance settlement changed its original stage identity");
+                }
+                var exact = authority.reopenSettledStageObjects(admission, page.cursor().ordinal(), receipt);
+                if (!exact.receipt().equals(receipt)) {
+                    throw new IllegalStateException("Lance finalization changed its original settled receipt");
+                }
+                counts[0] = Math.addExact(counts[0], group.inputFiles());
                 counts[1] = Math.addExact(counts[1], exact.data().size());
             }
         });
@@ -301,5 +312,12 @@ public final class LanceQualifiedFinalization {
             throw new IllegalStateException("Empty Lance compaction must settle through its original no-rewrite owner");
         }
         return counts;
+    }
+
+    /** This deployed pair owns DATA-only finalization and must not reserve a publication for an indexed run. */
+    static void requireOrdinaryFinalization(org.pangrova.connector.api.compaction.CompactionStage.Attempt attempt) {
+        if (LanceOrdinaryRewriteGroup.isRecordedBTree(attempt)) {
+            throw new IllegalStateException("Recorded BTree rewrite requires an independently qualified finalizer");
+        }
     }
 }

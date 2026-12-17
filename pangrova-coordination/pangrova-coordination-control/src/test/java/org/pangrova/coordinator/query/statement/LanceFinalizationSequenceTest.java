@@ -10,6 +10,7 @@ import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -85,6 +86,31 @@ class LanceFinalizationSequenceTest {
     private static final String REQUEST = "e".repeat(64);
     private static final long MIB = 1024 * 1024;
     private static final UUID RUN = new UUID(0, 21);
+
+    @Test
+    void recordedBTreeCannotEnterTheOrdinaryFinalizationReservationPath() {
+        var fixture = new Fixture(false, false);
+        var original = fixture.producer;
+        var plan = original.admission().plan();
+        var contributor = new LanceCompactionAuthority.StageSource.BTreeContributor(
+                UUID.randomUUID(), 17, "a".repeat(64));
+        var typed = new LanceOrdinaryRewriteGroup("a".repeat(64), plan.fingerprint(), 0, "b".repeat(64),
+                "c".repeat(64), 1, 4096, 1, original.profile(), contributor);
+        var scope = new CompactionPlan.Scope(original.request().tableSha256(), "d".repeat(64),
+                java.util.OptionalInt.empty());
+        var group = new CompactionPlan.Group(0, scope, typed.inventorySha256(), typed.inputReference(),
+                1, 4096, original.profile().nativeBytes());
+        var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan), List.of(group), Optional.empty());
+        var attempt = new CompactionStage.Attempt(plan, group, UUID.randomUUID());
+        var receipt = new CompactionStage.Receipt(attempt.identity(), "e".repeat(64), "original-result", 2, 4096);
+        var authority = port(LanceCompactionAuthority.class, (ignored, method, args) -> {
+            throw new AssertionError("Unqualified finalization must not reopen or reserve objects: " + method);
+        });
+        var settlement = new CompactionMaintenance.Settlement(page, List.of(receipt));
+        assertThatThrownBy(() -> LanceQualifiedFinalization.originalCounts(
+                authority, original.admission(), accept -> accept.accept(settlement), () -> {}))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("independently qualified finalizer");
+    }
 
     @Test
     void originalFinalMetadataObjectsAllowOnlyTheProducerToReserveTheExactPair() throws Exception {

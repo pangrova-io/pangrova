@@ -348,6 +348,28 @@ class LanceOrdinaryPlanResultTest {
         assertThatThrownBy(() -> result.prepare(fixture.request(), changedField, profile()))
                 .hasMessageContaining("original BTree source");
         assertOriginalPlanningJournal(new Fixture(fixture.request(), indexed));
+        assertOriginalFinalizationDigestBindsBTree(fixture, prepared.plan(), indexed, changedField);
+    }
+
+    private static void assertOriginalFinalizationDigestBindsBTree(Fixture fixture, CompactionPlan plan,
+            LanceCompactionAuthority.StageSource indexed, LanceCompactionAuthority.StageSource changed) {
+        var request = fixture.request();
+        var reference = SourceSnapshotCodec.decode(indexed.accepted(), request.catalog());
+        var base = new SourceTableState(request.key(), reference.tableId(), ROOT, 1, 5, 4, 21,
+                reference.schemaSha256(), new byte[]{1});
+        var source = new SourceSnapshot(base, reference);
+        var admission = new LanceCompactionAuthority.Admission(request.principal(), plan, source);
+        var intent = "7".repeat(64);
+        var reservation = new SourcePublicationReservation(base, request.run().runId().toString(), intent,
+                "_pangrova/prepared/" + intent + ".manifest", Optional.of(reference), SCOPE);
+        var identity = LanceCompactionAuthority.FinalIdentity.from(reservation, Instant.ofEpochSecond(1_700_000_000));
+        var owner = new ExecutionAnchor(identity.transactionId().toString(), "coordinator", "incarnation", 5,
+                Instant.EPOCH, Instant.ofEpochMilli(10));
+        var lease = new LanceCompactionFinalWorkerLease(owner, 3, 1, finalWorker("builder"), finalWorker("observer"),
+                LanceFinalizationRole.PRODUCER, 16 * MIB, 32 * MIB);
+        var fingerprint = lease.digest(request, admission, identity, indexed, profile());
+        assertThat(fingerprint).isNotEqualTo(lease.digest(request, admission, identity, changed, profile()));
+        assertThat(fingerprint).isNotEqualTo(lease.digest(request, admission, identity, fixture.source(), profile()));
     }
 
     private static void assertOriginalPlanningJournal(Fixture original) throws IOException {
