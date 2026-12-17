@@ -290,6 +290,9 @@ final class RetainedBlobTransfer {
             int count = page.size() - pageOffset;
             try {
                 page.substring(pageOffset).writeTo(sink);
+                // A blocked sink can outlive the admitted operation. Do not count its last page
+                // as a successful transfer if the original owner changed during delivery.
+                if (position + count == length) checkpoint.run();
             } catch (IOException | RuntimeException | Error failure) {
                 // A partially delivered page cannot be replayed automatically.
                 try {

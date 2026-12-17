@@ -28,11 +28,34 @@ class RetainedBlobTransferTest {
                 checkpoints::incrementAndGet, releases::incrementAndGet)) {
             long delivered = stream.transferTo(sink);
             long pages = Math.max(1, (length + window - 1) / window);
-            assertThat(checkpoints.get()).isEqualTo(pages * 2);
+            assertThat(checkpoints.get()).isEqualTo(pages * 2 + (length == 0 ? 0 : 1));
             return delivered;
         } finally {
             assertThat(releases).hasValue(1);
         }
+    }
+
+    @Test
+    void finalSinkWriteCannotCompleteAfterTheRetainedOwnerCloses() throws Exception {
+        var current = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var releases = new AtomicInteger();
+        var payload = ByteString.copyFromUtf8("abcd");
+        try (var stream = RetainedBlobTransfer.open(payload.size(), 0, payload.size(), payload.size(),
+                (offset, count) -> LanceBlobReadResult.newBuilder().setSdkJoined(true).setBlobSize(payload.size())
+                        .setRangeOffset(offset).setData(payload.substring(0, count)).setEof(true).build(),
+                () -> {
+                    if (!current.get()) throw new IllegalStateException("Original retained owner is closed");
+                }, releases::incrementAndGet)) {
+            var sink = new java.io.OutputStream() {
+                @Override public void write(int data) {
+                    current.set(false);
+                }
+            };
+            assertThatThrownBy(() -> stream.transferTo(sink))
+                    .hasMessage("Original retained owner is closed");
+            assertThat(releases).hasValue(1);
+        }
+        assertThat(releases).hasValue(1);
     }
 
     @Test
