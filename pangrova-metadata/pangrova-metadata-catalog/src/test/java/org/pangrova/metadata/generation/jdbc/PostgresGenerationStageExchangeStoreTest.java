@@ -547,7 +547,7 @@ class PostgresGenerationStageExchangeStoreTest {
     }
 
     @Test
-    void freezesInputRangesBeforePhysicalProducerRegistrationAndRestoresThemOnTakeover() {
+    void freezesInputRangesBeforePhysicalProducerRegistrationAndRestoresThemOnTakeover() throws SQLException {
         var key = new GenerationJobKey(KEY.tenantId(), "coalesced-export");
         var graph = coalescedGraph();
         var dispatch = GenerationDispatchSpecFactory.create(key.jobId(), graph, key.tenantId(), spec.principal(),
@@ -615,6 +615,24 @@ class PostgresGenerationStageExchangeStoreTest {
             assertThat(job.expectedPages()).isEqualTo(6);
             assertThat(job.completedPages()).isEqualTo(5);
         });
+        // Inject restored-storage corruption only in this test's isolated database.
+        try (var connection = dataSource.getConnection(); var admin = connection.createStatement();
+             var mutation = connection.prepareStatement("""
+                     UPDATE artifact_exchange_finalizations SET finalization_sha256=repeat('0',64)
+                     WHERE tenant_id=? AND job_id=? AND exchange_id='input'
+                     """)) {
+            connection.setAutoCommit(false);
+            admin.execute("ALTER TABLE artifact_exchange_finalizations DISABLE TRIGGER "
+                    + "artifact_exchange_finalization_immutable");
+            mutation.setString(1, key.tenantId());
+            mutation.setString(2, key.jobId());
+            assertThat(mutation.executeUpdate()).isEqualTo(1);
+            admin.execute("ALTER TABLE artifact_exchange_finalizations ENABLE TRIGGER "
+                    + "artifact_exchange_finalization_immutable");
+            connection.commit();
+        }
+        assertThatThrownBy(() -> stages.freezeInputRanges(key, replacement, 1, List.of()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("checksum");
     }
 
     @ParameterizedTest

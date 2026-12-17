@@ -7,9 +7,9 @@ import org.pangrova.generation.api.exchange.GenerationExchangeFinalization.Batch
 import org.pangrova.generation.api.graph.GenerationStageGraph.Exchange;
 import org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan;
 import org.pangrova.generation.api.identity.GenerationJobKey;
-import org.pangrova.generation.codec.execution.GenerationExchangeEvidenceCodec;
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.InputRange;
 import org.pangrova.persistence.generation.postgresql.execution.PostgresCurrentGenerationAuthority;
+import org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -57,7 +57,7 @@ final class PostgresGenerationInputRanges {
                     requireCoverage(ranges, stage);
                     // A replacement Coordinator does not elect a new plan, but still reopens the
                     // same immutable finalized inputs before any Worker consumes the held layout.
-                    requireFinalizedLayout(connection, job, stage, inputs, ranges);
+                    requireFinalizedLayout(connection, authority, stage, inputs, ranges);
                     return ranges;
                 }
                 if (row.getBoolean("registered") || proposed.isEmpty()) return List.of();
@@ -68,7 +68,7 @@ final class PostgresGenerationInputRanges {
         if (terminal(current.state())) {
             throw new IllegalStateException("Durable layout requires finalized inputs and a runnable job");
         }
-        requireFinalizedLayout(connection, job, stage, inputs, proposed);
+        requireFinalizedLayout(connection, authority, stage, inputs, proposed);
         if (!setPhysicalCount(connection, job, exchange, proposed.size())) return List.of();
         freezePages(connection, job, stageId, stage.parallelism(), proposed);
         try (var statement = connection.prepareStatement("""
@@ -90,13 +90,22 @@ final class PostgresGenerationInputRanges {
         return proposed;
     }
 
-    private static void requireFinalizedLayout(Connection connection, GenerationJobKey job,
+    private static void requireFinalizedLayout(Connection connection, PostgresCurrentGenerationAuthority authority,
             StagePlan stage, List<Exchange> inputs, List<InputRange> ranges) throws SQLException {
-        int stageId = stage.stageId();
+        var finalized = new HashMap<String, GenerationExchangeFinalization>();
+        for (var evidence : PostgresGenerationStageExchangeStore.lockAndLoadStageEvidence(
+                connection, authority, stage.stageId())) {
+            if (inputs.stream().anyMatch(edge -> edge.exchangeId().equals(evidence.registration().exchangeId()))) {
+                evidence.finalization().ifPresent(receipt -> finalized.put(receipt.exchangeId(), receipt));
+            }
+        }
+        if (finalized.size() != inputs.size() || inputs.stream().anyMatch(edge ->
+                !finalized.containsKey(edge.exchangeId())
+                        || finalized.get(edge.exchangeId()).partitions().size() != edge.partitionCount())) {
+            throw new IllegalArgumentException("Durable layout requires every exact finalized input");
+        }
         if (ranges.stream().anyMatch(InputRange::split)) {
-            requireCertificates(ranges, stage, inputs, finalizedInputs(connection, job, stageId));
-        } else if (!hasFinalizedInputs(connection, job, stageId, inputs.size())) {
-            throw new IllegalStateException("Durable layout requires finalized inputs and a runnable job");
+            requireCertificates(ranges, stage, inputs, finalized);
         }
     }
 
@@ -107,46 +116,6 @@ final class PostgresGenerationInputRanges {
                 || inputs.stream().anyMatch(edge -> edge.distribution() != GenerationExchangeDistribution.HASH
                         || edge.partitionCount() != stage.parallelism())) {
             throw new IllegalArgumentException("Stage cannot coalesce the requested durable Shuffle inputs");
-        }
-    }
-
-    private static Map<String, GenerationExchangeFinalization> finalizedInputs(
-            Connection connection, GenerationJobKey job, int stage) throws SQLException {
-        var finalized = new HashMap<String, GenerationExchangeFinalization>();
-        try (var statement = connection.prepareStatement("""
-                SELECT e.exchange_id, f.finalization_bytes, f.finalization_sha256
-                FROM artifact_stage_exchanges e
-                JOIN artifact_exchange_finalizations f USING (tenant_id,job_id,exchange_id)
-                WHERE e.tenant_id=? AND e.job_id=? AND e.consumer_stage_id=?
-                """)) {
-            bindJob(statement, 1, job);
-            statement.setInt(3, stage);
-            try (var rows = statement.executeQuery()) {
-                while (rows.next()) {
-                    String edge = rows.getString(1);
-                    var receipt = GenerationExchangeEvidenceCodec.decodeFinalization(
-                            rows.getBytes(2), rows.getString(3));
-                    if (!receipt.exchangeId().equals(edge) || finalized.putIfAbsent(edge, receipt) != null) {
-                        throw new IllegalStateException("Durable layout found a different finalized input");
-                    }
-                }
-            }
-        }
-        return finalized;
-    }
-
-    private static boolean hasFinalizedInputs(Connection connection, GenerationJobKey job, int stage, int count)
-            throws SQLException {
-        try (var statement = connection.prepareStatement("""
-                SELECT count(*) FROM artifact_stage_exchanges e
-                JOIN artifact_exchange_finalizations f USING (tenant_id,job_id,exchange_id)
-                WHERE e.tenant_id=? AND e.job_id=? AND e.consumer_stage_id=?
-                """)) {
-            bindJob(statement, 1, job);
-            statement.setInt(3, stage);
-            try (var row = statement.executeQuery()) {
-                return row.next() && row.getLong(1) == count;
-            }
         }
     }
 
@@ -272,9 +241,7 @@ final class PostgresGenerationInputRanges {
 
     private static void requireCertificates(List<InputRange> ranges, StagePlan stage, List<Exchange> inputs,
             Map<String, GenerationExchangeFinalization> finalized) {
-        if (inputs.size() != 2 || finalized.size() != inputs.size() || inputs.stream().anyMatch(edge ->
-                !finalized.containsKey(edge.exchangeId())
-                        || finalized.get(edge.exchangeId()).partitions().size() != edge.partitionCount())) {
+        if (inputs.size() != 2) {
             throw new IllegalArgumentException("Durable skew layout requires both finalized inputs");
         }
         for (int first = 0; first < ranges.size();) {
