@@ -477,11 +477,11 @@ class IndexStatusSqlIntegrationTest {
         GenerationJob job;
         GenerationDispatchSpec dispatch;
         if (dependencies.nativeSourceIdentity(source, snapshot).isPresent()) {
-            var submission = DurableIndexBuildSubmission.create(new DurableIndexBuildSubmission.Definition(
+            var submission = NativeIndexSubmissionFixture.create(new DurableIndexBuildSubmission.Definition(
                     TENANT, "builder", jobId, descriptor, TABLE,
                     dependencies.nativeSourceIdentity(source, snapshot).orElseThrow(), plan,
                     GenerationOutputTypeIds.TEXT_INDEX, List.of(), List.of(), "0",
-                    fixture.directory.resolve(jobId).toUri().toString(), jobId, grant, now));
+                    "s3://index-fixture/staging/" + jobId, jobId, grant, now));
             job = submission.job();
             dispatch = submission.dispatch();
             var output = OperatorBindingSet.parseFrom(dispatch.stageGraph().requireStage(0).bindingSetBytes())

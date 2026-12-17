@@ -335,10 +335,9 @@ class NativeIndexSourceRevalidationIntegrationTest {
         var pages = DurableIndexBuildService.buildPages(jobId, splits, GenerationOutputTypeIds.TEXT_INDEX, 5);
         var plan = Bm25GenerationPlanBuilder.build(List.of("cat", "db", "items"), "id");
         var grant = new GenerationDispatchSpec.ResourceGrant(64L * 1024 * 1024, 1, 64L * 1024 * 1024, 60_000);
-        var submission = DurableIndexBuildSubmission.create(new DurableIndexBuildSubmission.Definition(
+        var submission = NativeIndexSubmissionFixture.create(new DurableIndexBuildSubmission.Definition(
                 TENANT, "builder", jobId, descriptor, TABLE, new NativeSourceIdentity(selected.sourceIdentity(), selected.physicalOwner().orElseThrow().identity()), plan,
-                GenerationOutputTypeIds.TEXT_INDEX, List.of(), pages, "0", fixture.directory.resolve(indexId)
-                        .toUri().toString(), jobId, grant, now));
+                GenerationOutputTypeIds.TEXT_INDEX, List.of(), pages, "0", "s3://index-fixture/staging/" + jobId, jobId, grant, now));
         // Construct the prior selected-only canonical dependency set, not an inconsistent
         // job/dispatch pair. No page is executed or Worker receipt fabricated.
         var oldDependencies = GenerationDependencySet.of(List.of(
