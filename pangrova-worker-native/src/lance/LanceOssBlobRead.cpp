@@ -7,6 +7,7 @@
 #include <memory>
 #include <openssl/crypto.h>
 
+#include "engine/resource/BoundedCallVersionReader.h"
 #include "engine/resource/oss/OssProviderSession.h"
 #include "lance/LanceOriginalReadOwners.h"
 #endif
@@ -23,39 +24,6 @@ constexpr size_t kMaxResponseBytes = 16ULL * 1024 * 1024;
 void require(bool present) {
   if (!present) throw std::invalid_argument("Original OSS Blob differs from its qualified read-only scope");
 }
-
-// Both the metadata and payload readers use this same actual backend call
-// ceiling, in addition to the existing TaskObjectReadBudget byte accounting.
-class BoundedOriginalOssReader final : public ScopedObjectVersionReader {
- public:
-  BoundedOriginalOssReader(std::unique_ptr<ScopedObjectVersionReader> reader,
-      std::shared_ptr<std::atomic_uint32_t> calls)
-      : reader_(std::move(reader)), calls_(std::move(calls)) {}
-
-  void readRange(uint64_t offset, uint64_t count, char* destination,
-      const ScopedRangeReadContext& context) const override {
-    reader_->readRange(offset, count, destination, bound(context));
-  }
-
-  ObservedObjectStat statExact(const ScopedRangeReadContext& context) const override {
-    return reader_->statExact(bound(context));
-  }
-
- private:
-  ScopedRangeReadContext bound(const ScopedRangeReadContext& original) const {
-    auto result = original;
-    result.beforeCall = [calls = calls_, before = original.beforeCall] {
-      auto left = calls->load();
-      while (left != 0 && !calls->compare_exchange_weak(left, left - 1)) {}
-      if (left == 0) throw ScopedRangeReadError(RangeStatus::BUDGET_EXHAUSTED);
-      if (before) before();
-    };
-    return result;
-  }
-
-  const std::unique_ptr<ScopedObjectVersionReader> reader_;
-  const std::shared_ptr<std::atomic_uint32_t> calls_;
-};
 
 struct ResponseBuffer {
   LanceCBuffer value{};
@@ -121,7 +89,7 @@ static std::string runOriginalJoinedOssRead(
       const auto& revision = receipt.revision();
       auto reader = session->openVersion(root + "/" + receipt.relative_path(), revision.version_id(),
           revision.size_bytes(), encryption);
-      return std::make_unique<BoundedOriginalOssReader>(std::move(reader), calls);
+      return std::make_unique<BoundedCallVersionReader>(std::move(reader), calls);
     };
     auto owners = selected
         ? std::make_unique<LanceOriginalReadOwners>(LanceOriginalReadOwners::OssSelectedReadTag{}, accepted,
@@ -210,7 +178,7 @@ std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateO
           const auto& revision = receipt.revision();
           auto reader = session->openVersion(root + "/" + receipt.relative_path(), revision.version_id(),
               revision.size_bytes(), encryption);
-          return std::make_unique<BoundedOriginalOssReader>(std::move(reader), calls);
+          return std::make_unique<BoundedCallVersionReader>(std::move(reader), calls);
         });
     auto slots = owners.slots();
     const auto status = lance_ffi_oss_blob_observe_candidate_from_joined(
@@ -268,7 +236,7 @@ void withQualifiedOssBlobAppendParent(const protocol::v2::LanceBlobAppendBase& b
           const auto& revision = receipt.revision();
           auto reader = session->openVersion(datasetUri + "/" + receipt.relative_path(), revision.version_id(),
               revision.size_bytes(), encryption);
-          return std::make_unique<BoundedOriginalOssReader>(std::move(reader), calls);
+          return std::make_unique<BoundedCallVersionReader>(std::move(reader), calls);
         });
     call(owners.slots());
   } catch (...) {
@@ -330,7 +298,7 @@ std::string runQualifiedOssBlobAppendCandidate(const protocol::v2::LanceBlobCand
     const auto& revision = receipt.revision();
     auto reader = session->openVersion(root + "/" + receipt.relative_path(), revision.version_id(),
         revision.size_bytes(), encryption);
-    return std::make_unique<BoundedOriginalOssReader>(std::move(reader), calls);
+    return std::make_unique<BoundedCallVersionReader>(std::move(reader), calls);
   };
   ResponseBuffer buffer;
   try {
