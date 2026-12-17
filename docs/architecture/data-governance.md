@@ -271,7 +271,7 @@ SELECT * FROM system.lineage.path(
 > absent until the parser and dispatch nodes exist; the write gate and cron
 > scheduler use the installed runner.
 >
-> `CronScheduler` invokes the governance handler from a leader-gated callback. The handler reloads the rule by ID before evaluating it. Scheduled checks use the same configured executor as the write gate.
+> `CronScheduler` invokes the governance handler from a leader-gated callback. The handler reloads the rule by ID before evaluating it. Persisted rule schedules are armed only after the query-owned runner is installed, so a restart never dispatches a scheduled check through the fail-closed placeholder; scheduled checks use the same configured executor as the write gate.
 
 ```sql
 -- Create a quality rule

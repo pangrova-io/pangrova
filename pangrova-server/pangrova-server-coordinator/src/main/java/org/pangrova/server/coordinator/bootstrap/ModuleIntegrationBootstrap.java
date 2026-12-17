@@ -274,7 +274,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         governanceModule = new GovernanceContext(new GovernanceDeps(
                 lineageEmitter, handler, null, cronScheduler, ruleStore, columnTagService));
         try {
-            governanceModule.initialize();
+            // Quality rule schedules start only after the query-owned executor is installed.
+            governanceModule.initialize(false);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeAll(failure, this::closeGovernance);
             throw failure;
@@ -315,6 +316,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             qualityExecutor.install(
                     new org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor(runner));
             qualityResultFetcher = fetcher;
+            governanceModule.schedulePersistedRules();
             LOG.info("event=quality_runner_installed");
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeAll(failure, fetcher::close);

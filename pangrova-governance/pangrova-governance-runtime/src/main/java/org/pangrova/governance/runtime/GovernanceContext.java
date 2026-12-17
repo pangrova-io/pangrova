@@ -51,10 +51,19 @@ public class GovernanceContext implements AutoCloseable {
             columnTagService.addListener(securityPolicy);
             LOG.info("action=tag_listener_registered listener=TagBasedSecurityPolicy");
         }
-        var rules = scheduleQualityRules ? ruleStore.getAllEnabledRules() : java.util.List.<
-                org.pangrova.governance.api.quality.DataQualityRule>of();
+        if (scheduleQualityRules) {
+            schedulePersistedRules();
+        } else {
+            LOG.info("action=governance_initialized rulesScheduled=0");
+        }
+    }
+
+    /** Schedules persisted rules after the query-owned quality executor is installed. */
+    public int schedulePersistedRules() {
+        var rules = ruleStore.getAllEnabledRules();
         rules.forEach(cronScheduler::scheduleRule);
-        LOG.info("action=governance_initialized rulesScheduled={}", rules.size());
+        LOG.info("action=quality_rules_scheduled count={}", rules.size());
+        return rules.size();
     }
 
     public LineageEventEmitter lineageEmitter() { return lineageEmitter; }
