@@ -599,6 +599,16 @@ final class QueryBootstrap {
         selfIntelligence.initialize(queryExecutionBootstrap);
         selfIntelligence.wireIntoQueryDispatcher(queryDispatcher);
         runtimeFactory.configureTenantAdmission(queryManager, workerManager);
+        if (moduleBootstrap != null) {
+            var tls = config.shuffleTlsConfig();
+            var resultSecurity = tls == null
+                    ? org.pangrova.transport.client.security.ResultTransportSecurity.systemTrust(false)
+                    : new org.pangrova.transport.client.security.ResultTransportSecurity(
+                            true, tls.rootCa(), tls.certificateChain(), tls.privateKey());
+            moduleBootstrap.installQualityQueryRunner(queryManager, moduleBootstrap.getTenantResolver(),
+                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(),
+                    resultSecurity, java.time.Duration.ofSeconds(config.queryTimeoutSeconds()));
+        }
         durableRecovery.startObservedStaging(catalog);
         LOG.info("event=query_bootstrap_complete speculation={} embedding={}",
                 config.speculationEnabled(),

@@ -1,0 +1,231 @@
+package org.pangrova.server.coordinator.governance;
+
+import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.common.client.result.ResultEndpoint;
+import org.pangrova.common.enums.ResultDisposition;
+import org.pangrova.governance.api.enums.QualityQueryType;
+import org.pangrova.governance.api.enums.Severity;
+import org.pangrova.governance.api.exception.GovernanceQueryException;
+import org.pangrova.governance.api.quality.DataQualityRule;
+import org.pangrova.governance.api.quality.QualityCheckResult;
+import org.pangrova.governance.api.quality.QualityExecutionIdentity;
+import org.pangrova.governance.api.quality.QualityQueryResult;
+import org.pangrova.governance.api.quality.QualityReadRequest;
+import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
+import org.pangrova.persistence.security.memory.tenant.InMemoryTenantStore;
+import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.error.QueryFailure;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.submission.QuerySubmissionResult;
+import org.pangrova.security.api.enums.TenantRole;
+import org.pangrova.security.api.enums.TenantStatus;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.api.tenant.ResourceQuota;
+import org.pangrova.security.api.tenant.Tenant;
+import org.pangrova.security.tenant.TenantResolver;
+import org.pangrova.transport.client.ResultCursor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.sql.Types;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class CoordinatorQualityQueryRunnerTest {
+
+    private static final UUID TABLE_ID = UUID.fromString("00000000-0000-0000-0000-000000000001");
+    private static final String TENANT = "tenant-a";
+    private static final ResultEndpoint ENDPOINT = new ResultEndpoint("worker", 9091, "ticket", "grpc");
+
+    private InMemoryTenantStore store;
+    private TenantResolver tenants;
+    private FakeGateway gateway;
+    private FakeCursor cursor;
+    private CoordinatorQualityQueryRunner runner;
+
+    @BeforeEach
+    void setUp() {
+        store = new InMemoryTenantStore();
+        var quota = new ResourceQuota(1L << 30, 16, 100, 60_000, 1L << 30, 100, 1L << 40, 1L << 40);
+        store.createTenant(new Tenant(TENANT, "Tenant A", TenantStatus.ACTIVE, quota,
+                List.of(), List.of(), null, Map.of(), Instant.EPOCH, "test"));
+        store.addUserToTenant(TENANT, "quality-user", TenantRole.MEMBER);
+        tenants = new TenantResolver(store);
+        gateway = new FakeGateway();
+        cursor = new FakeCursor(List.of(countColumn("total_rows"), countColumn("failed_rows")),
+                List.of(List.of(5L, 2L)));
+        runner = new CoordinatorQualityQueryRunner(gateway, tenants,
+                new OtelExecutionTraceContextFactory(), (endpoint, deadline) -> cursor,
+                Duration.ofSeconds(5), Clock.fixed(Instant.parse("2026-12-17T00:00:00Z"), ZoneOffset.UTC),
+                System::nanoTime);
+    }
+
+    @Test
+    void countsQueryRunsThroughOrdinaryQueryPipelineAndReadsWorkerResult() {
+        QualityQueryResult result = runner.execute(request("amount > 0", QualityQueryType.COUNTS),
+                new QualityExecutionIdentity("quality-user", TENANT));
+
+        assertThat(result.totalRows()).isEqualTo(5);
+        assertThat(result.failedRows()).isEqualTo(2);
+        assertThat(gateway.sql).contains("COUNT(*) AS \"total_rows\"", "IS NOT TRUE",
+                "\"catalog\".\"schema\".\"orders\"");
+        assertThat(gateway.session.userIdentity().principal()).isEqualTo("quality-user");
+        assertThat(gateway.session.tenantId()).isEqualTo(TENANT);
+        assertThat(cursor.closed).isTrue();
+    }
+
+    @Test
+    void samplesQueryReturnsBoundedRowsAsStringsAndNulls() {
+        cursor = new FakeCursor(List.of(column("id"), column("label")),
+                List.of(List.of(1L, "bad"), java.util.Arrays.asList(2L, null)));
+        runner = new CoordinatorQualityQueryRunner(gateway, tenants,
+                new OtelExecutionTraceContextFactory(), (endpoint, deadline) -> cursor,
+                Duration.ofSeconds(5), Clock.fixed(Instant.parse("2026-12-17T00:00:00Z"), ZoneOffset.UTC),
+                System::nanoTime);
+
+        QualityQueryResult result = runner.execute(request("label = 'ok'", QualityQueryType.SAMPLES),
+                new QualityExecutionIdentity("quality-user", TENANT));
+
+        assertThat(result.failingSamples()).containsExactly(
+                List.of("1", "bad"), java.util.Arrays.asList("2", null));
+        assertThat(result.totalRows()).isEqualTo(2);
+        assertThat(result.failedRows()).isEqualTo(2);
+    }
+
+    @Test
+    void tenantMismatchIsRejectedBeforeAnyQueryIsSubmitted() {
+        assertThatThrownBy(() -> runner.execute(request("amount > 0", QualityQueryType.COUNTS),
+                new QualityExecutionIdentity("quality-user", "tenant-b")))
+                .isInstanceOf(GovernanceQueryException.class)
+                .hasMessageContaining("tenant");
+        assertThat(gateway.sql).isNull();
+    }
+
+    @Test
+    void failedQueryReportsItsTerminalFailure() {
+        gateway.state = QueryState.FAILED;
+        gateway.failure = Optional.of(new QueryFailure("QUERY-0001", "USER_ERROR", "column missing", null));
+
+        assertThatThrownBy(() -> runner.execute(request("amount > 0", QualityQueryType.COUNTS),
+                new QualityExecutionIdentity("quality-user", TENANT)))
+                .isInstanceOf(GovernanceQueryException.class)
+                .hasMessageContaining("column missing");
+    }
+
+    @Test
+    void runningQueryTimesOutAndCancelsItsExactQuery() {
+        gateway.state = QueryState.RUNNING;
+        var ticks = new java.util.concurrent.atomic.AtomicLong();
+        runner = new CoordinatorQualityQueryRunner(gateway, tenants,
+                new OtelExecutionTraceContextFactory(), (endpoint, deadline) -> cursor,
+                Duration.ofNanos(1L), Clock.systemUTC(), ticks::incrementAndGet);
+
+        assertThatThrownBy(() -> runner.execute(request("amount > 0", QualityQueryType.COUNTS),
+                new QualityExecutionIdentity("quality-user", TENANT)))
+                .isInstanceOf(GovernanceQueryException.class)
+                .hasMessageContaining("timed out");
+        assertThat(gateway.cancelled).isEqualTo(gateway.queryId);
+    }
+
+    @Test
+    void installableExecutorFailsClosedUntilInstalledAndDelegatesAfterwards() {
+        var executor = new CoordinatorQualityRuleExecutor();
+        var rule = new DataQualityRule(7L, "positive", "catalog", "schema", "orders", "amount > 0",
+                Severity.ERROR, "msg", true, null, Instant.EPOCH, Instant.EPOCH,
+                new QualityExecutionIdentity("quality-user", TENANT), TABLE_ID);
+
+        assertThatThrownBy(() -> executor.execute(rule))
+                .isInstanceOf(GovernanceQueryException.class)
+                .hasMessageContaining("no authorized data-plane quality query runner");
+
+        executor.install(captured -> new QualityCheckResult(1L, captured.ruleId(), captured.ruleName(),
+                captured.tableName(), captured.severity(), Instant.now(), true, 5L, 0L, 1L, null,
+                captured.tableId()));
+
+        assertThat(executor.isInstalled()).isTrue();
+        assertThat(executor.execute(rule).passed()).isTrue();
+        assertThatThrownBy(() -> executor.install(captured -> null))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    private static QualityReadRequest request(String expression, QualityQueryType type) {
+        return new QualityReadRequest("catalog", "schema", "orders", TABLE_ID, expression, type);
+    }
+
+    private static ColumnDescriptor countColumn(String name) {
+        return new ColumnDescriptor(name, Types.BIGINT, "BIGINT", 0, 0, true,
+                Optional.empty(), Optional.empty());
+    }
+
+    private static ColumnDescriptor column(String name) {
+        return new ColumnDescriptor(name, Types.OTHER, "VARCHAR", 0, 0, true,
+                Optional.empty(), Optional.empty());
+    }
+
+    private static final class FakeGateway implements CoordinatorQualityQueryRunner.QueryGateway {
+        QueryState state = QueryState.FINISHED;
+        Optional<QueryFailure> failure = Optional.empty();
+        String sql;
+        String queryId;
+        QuerySession session;
+        String cancelled;
+
+        @Override
+        public QuerySubmissionResult submit(String queryId, String sql, QuerySession session) {
+            this.queryId = queryId;
+            this.sql = sql;
+            this.session = session;
+            return new QuerySubmissionResult(queryId, QueryState.RUNNING, ResultDisposition.PENDING,
+                    null, List.of(), null, null);
+        }
+
+        @Override public Optional<QueryState> state(String queryId) { return Optional.of(state); }
+        @Override public Optional<ResultEndpoint> endpoint(String queryId) {
+            return state == QueryState.FINISHED ? Optional.of(ENDPOINT) : Optional.empty();
+        }
+        @Override public Optional<QueryFailure> failure(String queryId) { return failure; }
+        @Override public boolean cancel(String queryId) {
+            cancelled = queryId;
+            return true;
+        }
+    }
+
+    private static final class FakeCursor implements ResultCursor {
+        private final List<ColumnDescriptor> columns;
+        private final List<List<Object>> rows;
+        private int index = -1;
+        private boolean closed;
+
+        FakeCursor(List<ColumnDescriptor> columns, List<List<Object>> rows) {
+            this.columns = columns;
+            this.rows = new ArrayList<>(rows);
+        }
+
+        @Override public List<ColumnDescriptor> columns() { return columns; }
+
+        @Override
+        public boolean next() {
+            if (index + 1 >= rows.size()) {
+                index = rows.size();
+                return false;
+            }
+            index++;
+            return true;
+        }
+
+        @Override public Object value(int column) { return rows.get(index).get(column); }
+        @Override public void close() { closed = true; }
+    }
+}

@@ -260,7 +260,15 @@ SELECT * FROM system.lineage.path(
 > present in the parser and are not wired into SQL statement dispatch. The syntax
 > below is therefore target design rather than an available SQL surface.
 >
-> The production coordinator uses `UnconfiguredQualityRuleExecutor`. An attempted evaluation fails and records its captured table UUID. Connecting the SQL executor requires a data-plane runner that authenticates the persisted principal and tenant and checks current access to every relation in the expression. The PostgreSQL oracle exercises SQL generation in tests.
+> The production coordinator installs `CoordinatorQualityQueryRunner` behind
+> `SqlQualityRuleExecutor` once the ordinary query runtime and tenant authority
+> exist. Each rule runs through normal query admission with the persisted
+> principal and tenant, the active tenant membership check, current access
+> controls and Worker execution; counts and samples arrive from the result
+> stream. Before installation the fail-closed executor rejects evaluation and
+> records the captured table UUID. The SQL statement surface above remains
+> absent until the parser and dispatch nodes exist; the write gate and cron
+> scheduler use the installed runner.
 >
 > `CronScheduler` invokes the governance handler from a leader-gated callback. The handler reloads the rule by ID before evaluating it. Scheduled checks use the same configured executor as the write gate.
 
@@ -376,8 +384,10 @@ evaluates every enabled rule for the target table:
 - Every rule result is appended to `quality_check_results`, giving a durable
   record of the decision.
 
-The gate uses the coordinator's configured `QualityRuleExecutor`. Bootstrap
-currently wires `UnconfiguredQualityRuleExecutor`, which rejects every attempted
+The gate uses the coordinator's configured `QualityRuleExecutor`. After query
+bootstrap installs `CoordinatorQualityQueryRunner`, the executor evaluates the
+rule through ordinary query admission with the persisted principal and tenant
+and the current tenant membership; before that installation point it rejects
 evaluation with an explicit missing-runner error. A nonblank expression is never
 evidence that table data passed a rule. The handler and write gate append the
 failed result with its captured table UUID; an enabled `ERROR` rule blocks the
@@ -386,18 +396,17 @@ enabled rules continue through the gate, and `WARNING`/`INFO` keep their documen
 nonblocking severity while recording failure.
 
 The pre-commit callback currently receives only catalog, schema and table name.
-The connector has yet to publish the attempt's files. A second SELECT through
-ordinary query admission sees committed rows and competes with its waiting parent
-write for capacity. Evaluating a candidate requires its exact attempt, pinned inputs
-and readable post-image. Neither SQL-text construction nor an administrative JDBC
-connection supplies them.
+The connector has yet to publish the attempt's files. The installed runner
+executes a SELECT against the target table through ordinary query admission;
+that read observes committed rows and competes with its waiting parent write for
+capacity. Evaluating an uncommitted write candidate requires its exact attempt,
+pinned inputs and readable post-image, which the current pre-commit callback does
+not supply.
 
-Scheduled checks have a separate requirement. A persisted principal and tenant must
-be resolved against current access at evaluation time. A runner must bind the rule's
-table UUID, authorize all subqueries and return counts and samples from the same
-authorized snapshot. The production SQL resource admits authenticated user requests.
-It exposes no scheduler grant for reconstructing the stored subject. Both triggers
-therefore record unavailable evaluations through the same explicit rejection today.
+Scheduled checks use the same installed runner and reload the rule by ID before
+evaluating it. The runner reauthorizes the persisted principal's tenant mapping
+and relies on ordinary query admission and execution for relation access control
+and the Worker result snapshot.
 
 The governance evaluator checks each returned rule ID, table UUID, table name,
 rule name, severity and row counts against the captured rule. A provider cannot

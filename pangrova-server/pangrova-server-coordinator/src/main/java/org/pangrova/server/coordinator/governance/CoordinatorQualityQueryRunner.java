@@ -1,0 +1,283 @@
+package org.pangrova.server.coordinator.governance;
+
+import org.pangrova.common.client.result.ResultEndpoint;
+import org.pangrova.common.concurrency.ThreadSleeper;
+import org.pangrova.governance.api.exception.GovernanceQueryException;
+import org.pangrova.governance.api.quality.GovernanceQueryRunner;
+import org.pangrova.governance.api.quality.QualityExecutionIdentity;
+import org.pangrova.governance.api.quality.QualityQueryResult;
+import org.pangrova.governance.api.quality.QualityReadRequest;
+import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
+import org.pangrova.query.api.error.QueryFailure;
+import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.submission.QuerySubmissionResult;
+import org.pangrova.query.runtime.QueryManager;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.api.tenant.ResolvedTenantContext;
+import org.pangrova.security.tenant.TenantResolver;
+import org.pangrova.transport.client.FlightResultFetcher;
+import org.pangrova.transport.client.ResultCursor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
+
+import java.math.BigDecimal;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
+
+/**
+ * Executes a quality read through the Coordinator's ordinary admitted query pipeline and reads
+ * the resulting Arrow stream from the Worker result endpoint.
+ */
+public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunner {
+
+    private static final long POLL_INTERVAL_MILLIS = 10L;
+    private static final long MIN_RESULT_WINDOW_MILLIS = 1_000L;
+
+    private final QueryGateway queries;
+    private final TenantResolver tenants;
+    private final ExecutionTraceContextFactory traces;
+    private final CursorOpener results;
+    private final Duration timeout;
+    private final Clock clock;
+    private final LongSupplier monotonicNanos;
+
+    public CoordinatorQualityQueryRunner(QueryManager queries, TenantResolver tenants,
+            ExecutionTraceContextFactory traces, FlightResultFetcher results, Duration timeout) {
+        this(new QueryManagerGateway(Objects.requireNonNull(queries, "queries")), tenants, traces,
+                Objects.requireNonNull(results, "results")::open, timeout, Clock.systemUTC(), System::nanoTime);
+    }
+
+    CoordinatorQualityQueryRunner(QueryGateway queries, TenantResolver tenants,
+            ExecutionTraceContextFactory traces, CursorOpener results, Duration timeout,
+            Clock clock, LongSupplier monotonicNanos) {
+        this.queries = Objects.requireNonNull(queries, "queries");
+        this.tenants = Objects.requireNonNull(tenants, "tenants");
+        this.traces = Objects.requireNonNull(traces, "traces");
+        this.results = Objects.requireNonNull(results, "results");
+        this.timeout = Objects.requireNonNull(timeout, "timeout");
+        if (timeout.isZero() || timeout.isNegative()) {
+            throw new IllegalArgumentException("Quality query timeout must be positive");
+        }
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.monotonicNanos = Objects.requireNonNull(monotonicNanos, "monotonicNanos");
+    }
+
+    @Override
+    public QualityQueryResult execute(QualityReadRequest request, QualityExecutionIdentity identity) {
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(identity, "identity");
+        String sql = QualityReadSql.render(request);
+        UserIdentity user = new UserIdentity(identity.principal(), Set.of(), Map.of(), clock.instant());
+        ResolvedTenantContext resolved = tenants.resolve(user)
+                .filter(ResolvedTenantContext::isActive)
+                .orElseThrow(() -> new GovernanceQueryException(sql,
+                        "Quality execution principal has no active tenant mapping"));
+        if (!resolved.tenantId().equals(identity.tenantId())) {
+            throw new GovernanceQueryException(sql,
+                    "Quality execution tenant does not match the current tenant membership");
+        }
+
+        String queryId = UUID.randomUUID().toString();
+        QuerySession session = new QuerySession(queryId, Map.of(), user, resolved.tenantId(),
+                Optional.empty(), traces.capture(),
+                new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(),
+                false, OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+        long started = monotonicNanos.getAsLong();
+        try {
+            QuerySubmissionResult submission = queries.submit(queryId, sql, session);
+            ResultEndpoint endpoint = awaitResult(queryId, sql, submission, started);
+            long elapsedNanos = Math.max(0L, monotonicNanos.getAsLong() - started);
+            long remainingMillis = TimeUnit.NANOSECONDS.toMillis(
+                    Math.max(0L, timeout.toNanos() - elapsedNanos));
+            long deadlineEpochMs = clock.millis() + Math.max(MIN_RESULT_WINDOW_MILLIS, remainingMillis);
+            return read(request, sql, endpoint, deadlineEpochMs);
+        } catch (GovernanceQueryException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            cancelQuietly(queryId);
+            throw new GovernanceQueryException(sql, "Quality query failed: " + failure.getMessage(), failure);
+        }
+    }
+
+    private ResultEndpoint awaitResult(String queryId, String sql, QuerySubmissionResult submission, long started) {
+        long budget = timeout.toNanos();
+        while (true) {
+            QueryState state = queries.state(queryId).orElse(null);
+            if (state == null) {
+                if (submission.state() == QueryState.FINISHED && submission.resultEndpoint() != null) {
+                    return submission.resultEndpoint();
+                }
+                if (submission.state() == QueryState.FAILED) {
+                    throw failed(sql, queryId, "unknown failure");
+                }
+                if (submission.state() == QueryState.CANCELLED) {
+                    throw new GovernanceQueryException(sql, "Quality query was cancelled");
+                }
+                cancelQuietly(queryId);
+                throw new GovernanceQueryException(sql, "Quality query observer lost the issued query");
+            }
+            if (state == QueryState.FINISHED) {
+                ResultEndpoint endpoint = queries.endpoint(queryId).orElse(submission.resultEndpoint());
+                if (endpoint == null) {
+                    throw new GovernanceQueryException(sql, "Quality query finished without a result endpoint");
+                }
+                return endpoint;
+            }
+            if (state == QueryState.FAILED) {
+                String detail = queries.failure(queryId)
+                        .map(f -> f.errorCode() + ": " + f.message())
+                        .orElse("unknown failure");
+                throw failed(sql, queryId, detail);
+            }
+            if (state == QueryState.CANCELLED) {
+                throw new GovernanceQueryException(sql, "Quality query was cancelled");
+            }
+            if (monotonicNanos.getAsLong() - started >= budget) {
+                cancelQuietly(queryId);
+                throw new GovernanceQueryException(sql,
+                        "Quality query timed out after " + timeout.toMillis() + "ms");
+            }
+            ThreadSleeper.sleepQuietly(POLL_INTERVAL_MILLIS);
+            if (Thread.currentThread().isInterrupted()) {
+                cancelQuietly(queryId);
+                throw new GovernanceQueryException(sql, "Quality query wait was interrupted");
+            }
+        }
+    }
+
+    private static GovernanceQueryException failed(String sql, String queryId, String detail) {
+        return new GovernanceQueryException(sql, "Quality query failed: " + detail);
+    }
+
+    private void cancelQuietly(String queryId) {
+        try {
+            queries.cancel(queryId);
+        } catch (RuntimeException ignored) {
+            // The original execution failure is the actionable error.
+        }
+    }
+
+    private QualityQueryResult read(QualityReadRequest request, String sql,
+            ResultEndpoint endpoint, long deadlineEpochMs) {
+        try (ResultCursor cursor = results.open(endpoint, deadlineEpochMs)) {
+            return request.type() == org.pangrova.governance.api.enums.QualityQueryType.COUNTS
+                    ? readCounts(cursor, sql) : readSamples(cursor, sql);
+        } catch (GovernanceQueryException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            throw new GovernanceQueryException(sql,
+                    "Quality query result fetch failed: " + failure.getMessage(), failure);
+        }
+    }
+
+    private static QualityQueryResult readCounts(ResultCursor cursor, String sql) {
+        List<ColumnDescriptor> columns = cursor.columns();
+        int totalIndex = columnIndex(columns, "total_rows", sql);
+        int failedIndex = columnIndex(columns, "failed_rows", sql);
+        if (!cursor.next()) {
+            throw new GovernanceQueryException(sql, "Quality count query returned no rows");
+        }
+        long totalRows = requireCount(cursor.value(totalIndex), "total_rows", sql);
+        long failedRows = requireCount(cursor.value(failedIndex), "failed_rows", sql);
+        if (cursor.next()) {
+            throw new GovernanceQueryException(sql, "Quality count query returned more than one row");
+        }
+        if (failedRows > totalRows) {
+            throw new GovernanceQueryException(sql,
+                    "Quality count query returned failed_rows greater than total_rows");
+        }
+        return new QualityQueryResult(totalRows, failedRows, List.of());
+    }
+
+    private static QualityQueryResult readSamples(ResultCursor cursor, String sql) {
+        int width = cursor.columns().size();
+        List<List<String>> samples = new ArrayList<>();
+        while (cursor.next()) {
+            if (samples.size() >= QualityQueryResult.MAX_SAMPLES) {
+                throw new GovernanceQueryException(sql, "Quality sample query exceeded its row bound");
+            }
+            List<String> row = new ArrayList<>(width);
+            for (int column = 0; column < width; column++) {
+                Object value = cursor.value(column);
+                row.add(value == null ? null : value.toString());
+            }
+            samples.add(row);
+        }
+        return new QualityQueryResult(samples.size(), samples.size(), samples);
+    }
+
+    private static int columnIndex(List<ColumnDescriptor> columns, String expected, String sql) {
+        int found = -1;
+        for (int index = 0; index < columns.size(); index++) {
+            String name = columns.get(index).name();
+            if (name != null && name.toLowerCase(Locale.ROOT).equals(expected)) {
+                if (found >= 0) {
+                    throw new GovernanceQueryException(sql, "Quality count query has duplicate " + expected);
+                }
+                found = index;
+            }
+        }
+        if (found < 0) {
+            throw new GovernanceQueryException(sql, "Quality count query is missing " + expected);
+        }
+        return found;
+    }
+
+    private static long requireCount(Object value, String column, String sql) {
+        Long parsed = null;
+        if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
+            parsed = ((Number) value).longValue();
+        } else if (value instanceof BigDecimal decimal) {
+            try {
+                parsed = decimal.longValueExact();
+            } catch (ArithmeticException overflow) {
+                throw new GovernanceQueryException(sql, "Quality count column " + column + " is out of range");
+            }
+        } else if (value instanceof String text) {
+            try {
+                parsed = Long.parseLong(text);
+            } catch (NumberFormatException malformed) {
+                throw new GovernanceQueryException(sql, "Quality count column " + column + " is not an integer");
+            }
+        }
+        if (parsed == null || parsed < 0L) {
+            throw new GovernanceQueryException(sql, "Quality count column " + column
+                    + " is missing or negative");
+        }
+        return parsed;
+    }
+
+    @FunctionalInterface
+    interface CursorOpener {
+        ResultCursor open(ResultEndpoint endpoint, long deadlineEpochMs);
+    }
+
+    interface QueryGateway {
+        QuerySubmissionResult submit(String queryId, String sql, QuerySession session);
+        Optional<QueryState> state(String queryId);
+        Optional<ResultEndpoint> endpoint(String queryId);
+        Optional<QueryFailure> failure(String queryId);
+        boolean cancel(String queryId);
+    }
+
+    private record QueryManagerGateway(QueryManager manager) implements QueryGateway {
+        @Override public QuerySubmissionResult submit(String queryId, String sql, QuerySession session) {
+            return manager.submitQuery(queryId, sql, session);
+        }
+        @Override public Optional<QueryState> state(String queryId) { return manager.getQueryState(queryId); }
+        @Override public Optional<ResultEndpoint> endpoint(String queryId) { return manager.getResultEndpoint(queryId); }
+        @Override public Optional<QueryFailure> failure(String queryId) { return manager.getQueryError(queryId); }
+        @Override public boolean cancel(String queryId) { return manager.cancelQuery(queryId); }
+    }
+}

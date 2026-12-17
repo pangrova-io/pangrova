@@ -4393,6 +4393,7 @@ artifacts:
       - org.pangrova.server.coordinator.bootstrap.query.state
       - org.pangrova.server.coordinator.embedding
       - org.pangrova.server.coordinator.enums
+      - org.pangrova.server.coordinator.governance
       - org.pangrova.server.coordinator.http
       - org.pangrova.server.coordinator.http.endpoint
       - org.pangrova.server.coordinator.http.endpoint.catalog
@@ -4436,6 +4437,7 @@ artifacts:
       pangrova-governance-api: compile
       pangrova-governance-lineage-log: runtime
       pangrova-governance-lineage-openlineage: runtime
+      pangrova-governance-quality-sql: compile
       pangrova-governance-runtime: compile
       pangrova-indexing-api: compile
       pangrova-indexing-codec: compile
@@ -4511,7 +4513,7 @@ artifacts:
       pangrova-streaming-worker: test
       pangrova-table: compile
       pangrova-testing-kit: test
-      pangrova-transport-client: test
+      pangrova-transport-client: compile
       pangrova-transport-flight: compile
       pangrova-transport-http: compile
       pangrova-types: compile
@@ -4533,6 +4535,7 @@ artifacts:
         - pangrova-generation-api
         - pangrova-generation-workflow
         - pangrova-governance-api
+        - pangrova-governance-quality-sql
         - pangrova-governance-runtime
         - pangrova-indexing-api
         - pangrova-indexing-codec
@@ -4590,6 +4593,7 @@ artifacts:
         - pangrova-streaming-api
         - pangrova-streaming-pipeline
         - pangrova-table
+        - pangrova-transport-client
         - pangrova-transport-flight
         - pangrova-transport-http
         - pangrova-types
