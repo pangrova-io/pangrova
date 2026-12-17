@@ -73,6 +73,25 @@ public final class LanceCompactionVerifiedClosure {
             LanceCompactionAuthority.FinalMetadataReceipts metadata,
             LanceCompactionAuthority.StageSource original, List<MaintenanceStageObjectAuthority.Settled> settlements,
             Observed observed) {
+        return reconcile(admission, metadata, original, settlements, observed, null);
+    }
+
+    /** Reconcile the one observed BTree successor into the same catalog closure as the settled DATA files. */
+    public static Result reconcileIndexed(LanceCompactionAuthority.Admission admission,
+            LanceCompactionAuthority.IndexedFinalReceipts indexed, LanceCompactionAuthority.StageSource original,
+            List<MaintenanceStageObjectAuthority.Settled> settlements, Observed observed) {
+        Objects.requireNonNull(indexed);
+        if (original.btreeContributor().filter(indexed.originalContributor()::equals).isEmpty()
+                || settlements.size() != 1 || observed.settledGroups() != 1) {
+            throw new IllegalArgumentException("Indexed closure differs from the original BTree rewrite group");
+        }
+        return reconcile(admission, indexed.metadata(), original, settlements, observed, indexed);
+    }
+
+    private static Result reconcile(LanceCompactionAuthority.Admission admission,
+            LanceCompactionAuthority.FinalMetadataReceipts metadata,
+            LanceCompactionAuthority.StageSource original, List<MaintenanceStageObjectAuthority.Settled> settlements,
+            Observed observed, LanceCompactionAuthority.IndexedFinalReceipts index) {
         Objects.requireNonNull(admission);
         Objects.requireNonNull(metadata);
         Objects.requireNonNull(original);
@@ -84,12 +103,9 @@ public final class LanceCompactionVerifiedClosure {
         if (settlements.size() != observed.settledGroups()) {
             throw new IllegalArgumentException("Final SDK observation requires all original settled groups");
         }
-        var retained = new HashMap<String, ExactReceipt>();
         metadata.requireOriginal(admission, original.accepted());
         var scope = new CatalogObjectMembership.Scope(identity.scopeSha256(), identity.root());
-        for (var wire : original.orderedReceipts().subList(1, original.orderedReceipts().size())) {
-            put(retained, NativeDatasetReadReceiptCodec.decodeObject(base.datasetUri(), wire), scope);
-        }
+        var retained = retainedData(original, scope, index);
         var generated = new HashMap<String, ExactReceipt>();
         var attempts = new HashSet<java.util.UUID>();
         long ordinal = 0;
@@ -114,11 +130,25 @@ public final class LanceCompactionVerifiedClosure {
         if (!generated.isEmpty()) {
             throw new IllegalArgumentException("Final SDK closure omitted original settled data files");
         }
+        if (index != null) {
+            result.addAll(index.indexMembers());
+        }
         result.sort((left, right) -> Utf8Order.compareUnsigned(left.uri(), right.uri()));
         var expected = result.stream().map(r -> new Required(r.uri(), r.revision().sizeBytes()));
         var membership = CatalogObjectMembership.verifyExact(scope, expected.iterator(), result.iterator());
         var metrics = new CompactionPublicationMetrics(retained.size(), observed.generated().size());
         return new Result(observed, metadata, result, membership.digest(scope), metrics);
+    }
+
+    private static Map<String, ExactReceipt> retainedData(LanceCompactionAuthority.StageSource original,
+            CatalogObjectMembership.Scope scope, LanceCompactionAuthority.IndexedFinalReceipts index) {
+        var data = new HashMap<String, ExactReceipt>();
+        var oldIndex = index == null ? null : "_indices/" + index.originalContributor().segment() + "/";
+        for (var wire : original.orderedReceipts().subList(1, original.orderedReceipts().size())) {
+            if (oldIndex != null && wire.getRelativePath().startsWith(oldIndex)) continue;
+            put(data, NativeDatasetReadReceiptCodec.decodeObject(scope.tableRoot(), wire), scope);
+        }
+        return data;
     }
 
     private static void requireFinalIdentity(LanceCompactionAuthority.Admission admission,

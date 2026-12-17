@@ -349,10 +349,10 @@ class LanceOrdinaryPlanResultTest {
         assertThatThrownBy(() -> result.prepare(fixture.request(), changedField, profile()))
                 .hasMessageContaining("original BTree source");
         assertOriginalPlanningJournal(new Fixture(fixture.request(), indexed));
-        assertOriginalFinalizationDigestBindsBTree(fixture, prepared.plan(), indexed, changedField);
+        assertOriginalFinalizationDigestBindsBTree(fixture, attempt, indexed, changedField);
     }
 
-    private static void assertOriginalFinalizationDigestBindsBTree(Fixture fixture, CompactionPlan plan,
+    private static void assertOriginalFinalizationDigestBindsBTree(Fixture fixture, CompactionStage.Attempt attempt,
             LanceCompactionAuthority.StageSource indexed, LanceCompactionAuthority.StageSource changed)
             throws IOException {
         var request = fixture.request();
@@ -360,7 +360,7 @@ class LanceOrdinaryPlanResultTest {
         var base = new SourceTableState(request.key(), reference.tableId(), ROOT, 1, 5, 4, 21,
                 reference.schemaSha256(), new byte[]{1});
         var source = new SourceSnapshot(base, reference);
-        var admission = new LanceCompactionAuthority.Admission(request.principal(), plan, source);
+        var admission = new LanceCompactionAuthority.Admission(request.principal(), attempt.plan(), source);
         var intent = "7".repeat(64);
         var reservation = new SourcePublicationReservation(base, request.run().runId().toString(), intent,
                 "_pangrova/prepared/" + intent + ".manifest", Optional.of(reference), SCOPE);
@@ -373,13 +373,13 @@ class LanceOrdinaryPlanResultTest {
         assertThat(fingerprint).isNotEqualTo(lease.digest(request, admission, identity, changed, profile()));
         assertThat(fingerprint).isNotEqualTo(lease.digest(request, admission, identity, fixture.source(), profile()));
         assertRewrittenIndexReceipts(indexed, identity);
-        assertIndexedProducerEvidence(indexed, admission, request, reservation, identity, lease, fingerprint);
+        assertIndexedProducerEvidence(indexed, admission, request, reservation, identity, lease, fingerprint, attempt);
     }
 
     private static void assertIndexedProducerEvidence(LanceCompactionAuthority.StageSource source,
             LanceCompactionAuthority.Admission admission, CompactionPlanningRequest request,
             SourcePublicationReservation reservation, LanceCompactionAuthority.FinalIdentity identity,
-            LanceCompactionFinalWorkerLease lease, String fingerprint) throws IOException {
+            LanceCompactionFinalWorkerLease lease, String fingerprint, CompactionStage.Attempt attempt) throws IOException {
         var invocation = new SourcePrepareInvocation(identity.transactionId().toString(), identity.intentSha256(),
                 "b".repeat(32), 0, "", "https://producer.example.invalid:8443/internal",
                 HexFormat.of().parseHex(fingerprint));
@@ -463,10 +463,30 @@ class LanceOrdinaryPlanResultTest {
         assertThat(owned.indexMembers()).containsExactly(data);
         assertThat(owned.inventorySha256()).isEqualTo(proof.inventory().verifyJoined(settled, settled));
         assertIndexedObserverEvidence(context, source, catalogPublication, recovered, settled);
+        assertIndexedCatalogClosure(admission, source, recovered, data, attempt);
         assertThatThrownBy(() -> catalogPublication.reopenVerifiedMetadata())
                 .hasMessageContaining("two original verified objects");
         assertThatThrownBy(() -> actual.verifyIndexedProducer(context, source, lease.observer().workerId(),
                 lease.observer().identity())).hasMessageContaining("incarnation");
+    }
+
+    private static void assertIndexedCatalogClosure(LanceCompactionAuthority.Admission admission,
+            LanceCompactionAuthority.StageSource source, LanceCompactionAuthority.IndexedFinalReceipts recovered,
+            CatalogObjectMembership.ExactReceipt data, CompactionStage.Attempt attempt) {
+        var stagedResult = exact("_pangrova/maintenance/" + attempt.attemptId() + ".rewrite", 64, MANIFEST);
+        var generated = exact("data/new-indexed.lance", 64, SCHEMA);
+        var stagedReceipt = new CompactionStage.Receipt(attempt.identity(), MEMBERSHIP,
+                MaintenanceStageObjectAuthority.resultReference(stagedResult), 2, 128);
+        var originalStage = new MaintenanceStageObjectAuthority.Settled(stagedReceipt, stagedResult, List.of(generated));
+        var observed = new LanceCompactionVerifiedClosure.Observed(5, 21, 1, MANIFEST, SCHEMA, MANIFEST, SCHEMA,
+                List.of(), List.of(new CatalogObjectMembership.Required(generated.uri(), 64)));
+        var indexed = LanceCompactionVerifiedClosure.reconcileIndexed(
+                admission, recovered, source, List.of(originalStage), observed);
+        assertThat(indexed.members()).containsExactly(data, generated);
+        assertThat(indexed.publicationMetrics().outputFilesPublished()).isEqualTo(1);
+        assertThatThrownBy(() -> LanceCompactionVerifiedClosure.reconcile(
+                admission, recovered.metadata(), source, List.of(originalStage), observed))
+                .hasMessageContaining("invalid original rewrite data receipt");
     }
 
     private static void assertIndexedObserverEvidence(LanceFinalizationPlanContext.Expected producer,

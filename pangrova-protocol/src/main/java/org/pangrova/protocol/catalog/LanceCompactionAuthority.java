@@ -639,6 +639,7 @@ public interface LanceCompactionAuthority {
         }
 
         public UUID successor() { return index.successor(); }
+        StageSource.BTreeContributor originalContributor() { return index.original(); }
         public int fieldId() { return index.original().fieldId(); }
         public FinalMetadataReceipts metadata() { return metadata; }
         public List<CatalogObjectMembership.ExactReceipt> indexMembers() { return indexMembers; }
