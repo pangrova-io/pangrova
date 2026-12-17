@@ -1,6 +1,8 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.coordinator.query.statement.LanceCompactionPeerIdentity;
@@ -279,9 +281,10 @@ class TrustedDatasetReleaseBootstrapTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("authenticated durable query");
     }
 
-    @Test
-    void lanceCoordinatorPreflightRequiresAllSeparateProofsBeforeBindingLiveRoles(@TempDir Path root)
-            throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void lanceCoordinatorPreflightRequiresAllSeparateProofsBeforeBindingLiveRoles(
+            boolean indexed, @TempDir Path root) throws Exception {
         var release = new TrustedReleaseEvidence.Release("f".repeat(40), "lance-fixture",
                 "linux-x86_64", "9", "1");
         var fixture = new EvidenceFixture(root, release, packageCoordinator(root));
@@ -291,7 +294,8 @@ class TrustedDatasetReleaseBootstrapTest {
         for (var role : List.of(TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER,
                 TrustedReleaseRole.LANCE_COMPACT_FINAL_PRODUCER, TrustedReleaseRole.LANCE_COMPACT_FINAL_OBSERVER)) {
             var cohort = role == TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER
-                    ? LanceRecordedPlanningQualification.COHORT : LanceFinalizationQualification.COHORT;
+                    ? LanceRecordedPlanningQualification.COHORT
+                    : (indexed ? LanceFinalizationQualification.BTREE_S3_COHORT : LanceFinalizationQualification.COHORT);
             var verified = fixture.verify(role, Set.of(cohort));
             var signer = Signature.getInstance("Ed25519");
             signer.initSign(fixture.keys.getPrivate());
@@ -314,6 +318,11 @@ class TrustedDatasetReleaseBootstrapTest {
         var preflight = LanceCoordinatorRoleEvidence.load(key, manifest, fixture.coordinator, peers);
         assertThat(preflight.planning().workers()).hasSize(1);
         assertThat(preflight.finalization().workers()).hasSize(2);
+        assertThat(preflight.finalization().workers()).allSatisfy(worker ->
+                assertThat(TrustedLanceFinalizationCoordinatorRelease.project(worker.verified()).indexed())
+                        .isEqualTo(indexed));
+        assertThat(LanceCoordinatorRoleEvidence.provider(preflight.planning(), preflight.finalization()))
+                .isEqualTo(org.pangrova.common.enums.StorageType.S3);
         var enrollment = root.resolve("lance-enrollment.json");
         Files.write(enrollment, mapper.writeValueAsBytes(Map.of("version", 1, "peers", peers)));
         assertThat(runLancePackage(root, fixture.coordinator, key, manifest, enrollment, 0))
@@ -323,6 +332,7 @@ class TrustedDatasetReleaseBootstrapTest {
                 .contains("BUILTIN_LANCE_PREPARED");
         assertThatThrownBy(() -> LanceCoordinatorRoleEvidence.load(key, manifest, fixture.worker, peers))
                 .isInstanceOf(java.security.GeneralSecurityException.class);
+        requireMixedFinalizersRejected(root, fixture, key, manifest, peers, proofs, values, indexed);
         proofs.remove(2);
         Files.write(manifest, mapper.writeValueAsBytes(values));
         assertThatThrownBy(() -> LanceCoordinatorRoleEvidence.load(key, manifest, fixture.coordinator, peers))
@@ -330,6 +340,23 @@ class TrustedDatasetReleaseBootstrapTest {
         assertThat(runLancePackage(root, fixture.coordinator, key, manifest, enrollment, 1))
                 .contains("Missing independent Lance planning, producer or observer evidence")
                 .doesNotContain("VERIFIED_LANCE_DEPLOYMENT");
+    }
+
+    private static void requireMixedFinalizersRejected(Path root, EvidenceFixture fixture, Path key,
+            Path manifest, List<LanceCoordinatorRoleEvidence.Peer> peers, ArrayList<Map<String, Object>> proofs,
+            Map<String, Object> values, boolean indexed) throws Exception {
+        var observer = TrustedReleaseRole.LANCE_COMPACT_FINAL_OBSERVER;
+        var mismatched = fixture.verify(observer, Set.of(indexed ? LanceFinalizationQualification.COHORT
+                : LanceFinalizationQualification.BTREE_S3_COHORT));
+        var signer = Signature.getInstance("Ed25519");
+        signer.initSign(fixture.keys.getPrivate());
+        signer.update(mismatched.acceptance().canonicalPayload());
+        proofs.set(2, Map.of("acceptance", mismatched.acceptance(),
+                "signature", java.util.Base64.getEncoder().encodeToString(signer.sign()),
+                "report", root.resolve(observer.name()).toString()));
+        Files.write(manifest, org.pangrova.common.json.JsonMapperFactory.create().writeValueAsBytes(values));
+        assertThatThrownBy(() -> LanceCoordinatorRoleEvidence.load(key, manifest, fixture.coordinator, peers))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("same finalization cohort");
     }
 
     private static Path packageCoordinator(Path root) throws Exception {

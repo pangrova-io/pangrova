@@ -57,7 +57,7 @@ public record TrustedLanceFinalizationCoordinatorRelease(List<WorkerRelease> wor
                         worker.independentlyObservedLeafSha256())).toList(), current);
     }
 
-    private static LanceFinalizationQualification project(TrustedReleaseEvidence.VerifiedRole proof) {
+    static LanceFinalizationQualification project(TrustedReleaseEvidence.VerifiedRole proof) {
         var acceptance = proof.acceptance();
         var role = switch (acceptance.role()) {
             case LANCE_COMPACT_FINAL_PRODUCER -> LanceFinalizationRole.PRODUCER;

@@ -5,6 +5,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.protocol.catalog.LanceFinalizationQualification;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningQualification;
 import org.pangrova.coordinator.query.statement.LanceCompactionPeerIdentity;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole;
 import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -68,16 +69,15 @@ record LanceCoordinatorRoleEvidence(TrustedLanceRecordedPlanningCoordinatorRelea
         var first = planning.workers().get(0).verified().acceptance();
         var provider = LanceRecordedPlanningQualification.verifiedProvider(first.cohorts());
         if (planning.workers().stream().anyMatch(worker -> provider
-                != LanceRecordedPlanningQualification.verifiedProvider(worker.verified().acceptance().cohorts()))
-                || finalization.workers().stream().anyMatch(worker -> provider
-                != LanceFinalizationQualification.verifiedProvider(worker.verified().acceptance().cohorts()))) {
+                != LanceRecordedPlanningQualification.verifiedProvider(worker.verified().acceptance().cohorts()))) {
             throw new IllegalArgumentException("Lance maintenance roles must qualify the same storage provider");
         }
+        requireFinalizerCohort(provider, finalization.workers().stream()
+                .map(TrustedLanceFinalizationCoordinatorRelease.WorkerRelease::verified).toList());
         return provider;
     }
 
-    private static void requireOneProvider(java.util.Map<TrustedReleaseRole,
-            org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole> proofs) {
+    private static void requireOneProvider(java.util.Map<TrustedReleaseRole, VerifiedRole> proofs) {
         var planner = proofs.get(TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER);
         var producer = proofs.get(TrustedReleaseRole.LANCE_COMPACT_FINAL_PRODUCER);
         var observer = proofs.get(TrustedReleaseRole.LANCE_COMPACT_FINAL_OBSERVER);
@@ -85,9 +85,18 @@ record LanceCoordinatorRoleEvidence(TrustedLanceRecordedPlanningCoordinatorRelea
             throw new IllegalArgumentException("Lance maintenance requires independent planner, producer and observer");
         }
         StorageType provider = LanceRecordedPlanningQualification.verifiedProvider(planner.acceptance().cohorts());
-        if (provider != LanceFinalizationQualification.verifiedProvider(producer.acceptance().cohorts())
-                || provider != LanceFinalizationQualification.verifiedProvider(observer.acceptance().cohorts())) {
+        requireFinalizerCohort(provider, List.of(producer, observer));
+    }
+
+    private static void requireFinalizerCohort(StorageType provider, List<VerifiedRole> proofs) {
+        List<LanceFinalizationQualification> finalizers = proofs.stream()
+                .map(TrustedLanceFinalizationCoordinatorRelease::project).toList();
+        if (finalizers.stream().anyMatch(role -> role.provider() != provider)) {
             throw new IllegalArgumentException("Lance maintenance roles must qualify the same storage provider");
+        }
+        boolean indexed = finalizers.get(0).indexed();
+        if (finalizers.stream().anyMatch(role -> role.indexed() != indexed)) {
+            throw new IllegalArgumentException("Lance producer and observer must qualify the same finalization cohort");
         }
     }
 }
