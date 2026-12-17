@@ -3945,14 +3945,17 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                         if (LanceScalarIndexEvidence.isResidualObservation(observation) != residual) {
                             return Optional.empty();
                         }
+                        var coverage = residual
+                                ? LanceScalarIndexEvidence.acceptedResidualCoverage(
+                                        source, id, field, request, observation)
+                                : LanceScalarIndexEvidence.acceptedCompleteCoverage(
+                                        source, id, field, request, observation);
+                        if (coverage.segments().size() != scalarSegments) return Optional.empty();
+                        var retained = JdbcSourceExactClosures.selectAcceptedMembers(
+                                connection, source, coverage.requiredMembers());
+                        coverage.requireOriginalMembers(retained.receipts());
                         if (residual) {
-                            var coverage = LanceScalarIndexEvidence.acceptedResidualCoverage(
-                                    source, id, field, request, observation);
-                            if (coverage.segments().size() != scalarSegments) return Optional.empty();
                             residualSha = java.util.HexFormat.of().formatHex(coverage.residualSha256().toByteArray());
-                        } else if (LanceScalarIndexEvidence.acceptedSegments(source, id, field, request, observation)
-                                .size() != scalarSegments) {
-                            return Optional.empty();
                         }
                     }
                     if (rows.next()) {

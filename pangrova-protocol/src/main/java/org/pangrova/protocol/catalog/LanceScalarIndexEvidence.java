@@ -9,6 +9,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.LanceScalarIndexCandidate.IndexMember;
 import org.pangrova.protocol.catalog.LanceScalarIndexCandidate.Output;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -303,8 +304,12 @@ public final class LanceScalarIndexEvidence {
             }
             switch (selected.role()) {
                 case INDEX -> index.add(receipt);
-                case MANIFEST -> manifest = receipt;
-                case TRANSACTION -> transaction = receipt;
+                case MANIFEST -> {
+                    manifest = receipt;
+                }
+                case TRANSACTION -> {
+                    transaction = receipt;
+                }
                 default -> throw new IllegalStateException("Unknown original index output role");
             }
         }
@@ -528,7 +533,13 @@ public final class LanceScalarIndexEvidence {
      */
     public static List<UUID> acceptedSegments(AcceptedSourceSnapshot accepted, int fieldId, String field,
             byte[] observationBytes, byte[] resultBytes) {
-        return acceptedCoverage(accepted, fieldId, field, observationBytes, resultBytes, false).segments();
+        return acceptedCompleteCoverage(accepted, fieldId, field, observationBytes, resultBytes).segments();
+    }
+
+    /** Recover the original complete contributor and its versioned index members together. */
+    public static AcceptedCoverage acceptedCompleteCoverage(AcceptedSourceSnapshot accepted, int fieldId, String field,
+            byte[] observationBytes, byte[] resultBytes) {
+        return acceptedCoverage(accepted, fieldId, field, observationBytes, resultBytes, false);
     }
 
     /** Inspect the persisted typed outcome; admission also verifies the full observation below. */
@@ -548,10 +559,47 @@ public final class LanceScalarIndexEvidence {
         return acceptedCoverage(accepted, fieldId, field, observationBytes, resultBytes, true);
     }
 
-    public record AcceptedCoverage(List<UUID> segments, ByteString residualSha256) {
+    public record AcceptedCoverage(List<UUID> segments, ByteString residualSha256, List<ExactReceipt> indexMembers) {
         public AcceptedCoverage {
             segments = List.copyOf(segments);
+            indexMembers = List.copyOf(indexMembers);
         }
+
+        public List<Required> requiredMembers() {
+            return indexMembers.stream()
+                    .map(member -> new Required(member.uri(), member.revision().sizeBytes())).toList();
+        }
+
+        /** Check the independently reopened accepted closure before granting any read or rewrite hold. */
+        public void requireOriginalMembers(List<ExactReceipt> retained) {
+            if (!indexMembers.equals(retained)) {
+                throw new IllegalStateException("Accepted BTree members differ from the original observed versions");
+            }
+        }
+    }
+
+    private static AcceptedCoverage acceptedCoverageResult(AcceptedSourceSnapshot accepted, List<UUID> segments,
+            ByteString residual, LanceScalarIndexObserveResult result) {
+        var scope = new CatalogObjectMembership.Scope(accepted.exactRevisionScopeSha256(), accepted.datasetUri());
+        int count = result.getIndexMembersCount();
+        if (count == 0 || count > LanceScalarIndexProposal.MAX_MEMBERS) {
+            throw new IllegalArgumentException("Accepted BTree lacks its bounded observed member inventory");
+        }
+        var members = result.getIndexMembersList().stream()
+                .map(wire -> NativeDatasetReadReceiptCodec.decodeObject(accepted.datasetUri(), wire))
+                .sorted(Comparator.comparing(ExactReceipt::uri)).toList();
+        long bytes = 0;
+        String prior = "";
+        for (var member : members) {
+            var receipt = member.toMembershipReceipt(scope);
+            bytes = Math.addExact(bytes, receipt.bytes());
+            if (receipt.bytes() <= 0 || bytes > LanceScalarIndexProposal.MAX_INDEX_BYTES
+                    || prior.equals(receipt.uri())) {
+                throw new IllegalArgumentException("Accepted BTree has invalid observed member extents");
+            }
+            prior = receipt.uri();
+        }
+        return new AcceptedCoverage(segments, residual, members);
     }
 
     private static AcceptedCoverage acceptedCoverage(AcceptedSourceSnapshot accepted, int fieldId, String field,
@@ -619,14 +667,14 @@ public final class LanceScalarIndexEvidence {
                 var ids = joined.segments().stream().map(LanceSdkScalarIndexRoster.Segment::sdkId)
                         .sorted(Comparator.comparing(UUID::toString)).toList();
                 if (!residual) {
-                    return new AcceptedCoverage(ids, ByteString.EMPTY);
+                    return acceptedCoverageResult(accepted, ids, ByteString.EMPTY, result);
                 }
                 var expected = LanceSdkScalarIndexRosterWire.residualCoverageSha256(
                         original, accepted.manifestSha256(), ids);
                 if (!result.getResidualCoverageSha256().equals(checksum(expected))) {
                     throw new IllegalArgumentException("Scalar publication lost independent residual coverage");
                 }
-                return new AcceptedCoverage(ids, ByteString.copyFrom(expected));
+                return acceptedCoverageResult(accepted, ids, ByteString.copyFrom(expected), result);
             }
             if (residual || request.getSdkSegmentsCount() != 0 || result.hasSdkRosterSha256()) {
                 throw new IllegalArgumentException("Legacy scalar observation unexpectedly contains an SDK roster");
@@ -652,7 +700,7 @@ public final class LanceScalarIndexEvidence {
                 throw new IllegalArgumentException("Accepted scalar publication has incomplete segment evidence");
             }
             var ordered = ids.stream().sorted(Comparator.comparing(UUID::toString)).toList();
-            return new AcceptedCoverage(ordered, ByteString.EMPTY);
+            return acceptedCoverageResult(accepted, ordered, ByteString.EMPTY, result);
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Stored accepted scalar observation is malformed", malformed);
         }

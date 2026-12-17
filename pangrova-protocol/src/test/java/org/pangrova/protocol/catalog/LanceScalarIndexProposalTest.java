@@ -192,6 +192,21 @@ class LanceScalarIndexProposalTest {
                 observedManifest.revision().sizeBytes(), "V2", dual.fingerprint(), 1, SCOPE);
         assertThat(LanceScalarIndexEvidence.acceptedSegments(accepted, 17, "id", observation.toByteArray(),
                 observed.toByteArray())).containsExactlyElementsOf(dual.segmentIds());
+        var exact = LanceScalarIndexEvidence.acceptedCompleteCoverage(accepted, 17, "id",
+                observation.toByteArray(), observed.toByteArray());
+        var originalMembers = List.of(receipt(left.relativePath(), left.bytes(), "first-output"),
+                receipt(right.relativePath(), right.bytes(), "second-output")).stream()
+                .sorted(java.util.Comparator.comparing(CatalogObjectMembership.ExactReceipt::uri)).toList();
+        assertThat(exact.indexMembers()).isEqualTo(originalMembers);
+        exact.requireOriginalMembers(originalMembers);
+        var originalMember = originalMembers.get(0);
+        var revision = originalMember.revision();
+        var anotherVersion = new CatalogObjectMembership.ExactReceipt(originalMember.uri(),
+                new ExactObjectRevision(revision.provider(), revision.scopeSha256(), revision.objectKey(),
+                        "another-version", revision.sizeBytes()), originalMember.sha256());
+        org.assertj.core.api.Assertions.assertThatIllegalStateException().isThrownBy(() ->
+                exact.requireOriginalMembers(List.of(anotherVersion, originalMembers.get(1))))
+                .withMessageContaining("original observed versions");
         assertThatIllegalArgumentException().isThrownBy(() ->
                 LanceScalarIndexEvidence.acceptedSegments(accepted, 17, "id", observation.toByteArray(),
                         observed.toBuilder().removeIndexMembers(0).build().toByteArray()));
