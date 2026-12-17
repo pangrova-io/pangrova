@@ -36,6 +36,49 @@ class RetainedBlobTransferTest {
     }
 
     @Test
+    void reentrantConsumerCloseCannotCompleteTheTransfer() throws Exception {
+        var releases = new AtomicInteger();
+        var ranges = new AtomicInteger();
+        var checks = new AtomicInteger();
+        var reader = (RetainedBlobTransfer.RangeReader) (offset, count) -> {
+            ranges.incrementAndGet();
+            return page(offset, count);
+        };
+        try (var stream = RetainedBlobTransfer.open(PAYLOAD.length, 0, PAYLOAD.length, PAYLOAD.length,
+                reader, checks::incrementAndGet, releases::incrementAndGet)) {
+            var sink = new OutputStream() {
+                @Override
+                public void write(int value) throws IOException {
+                    stream.close();
+                }
+            };
+            assertThatThrownBy(() -> stream.transferTo(sink)).isInstanceOf(IOException.class)
+                    .hasMessage("Retained Blob stream is closed");
+            assertThat(ranges).hasValue(1);
+            assertThat(checks).hasValue(2);
+            assertThat(releases).hasValue(1);
+        }
+        assertThat(releases).hasValue(1);
+    }
+
+    @Test
+    void streamAndChannelPreserveOriginalFailureWhenTheSameFailureRecursDuringClose() throws Exception {
+        var failure = new IllegalStateException("Original Blob owner no longer holds the read");
+        Runnable check = () -> { throw failure; };
+        var reader = (RetainedBlobTransfer.RangeReader) (offset, count) -> {
+            throw new AssertionError("A failed checkpoint must not read the backing object");
+        };
+        try (var stream = RetainedBlobTransfer.open(PAYLOAD.length, 0, PAYLOAD.length, 3, reader, check, check)) {
+            assertThatThrownBy(stream::read).isSameAs(failure);
+        }
+        try (var channel = RetainedBlobTransfer.openChannel(PAYLOAD.length, 0, PAYLOAD.length, 3,
+                reader, check, check)) {
+            assertThatThrownBy(() -> channel.read(ByteBuffer.allocate(1))).isSameAs(failure);
+            assertThat(channel.isOpen()).isFalse();
+        }
+    }
+
+    @Test
     void finalSinkWriteCannotCompleteAfterTheRetainedOwnerCloses() throws Exception {
         var current = new java.util.concurrent.atomic.AtomicBoolean(true);
         var releases = new AtomicInteger();

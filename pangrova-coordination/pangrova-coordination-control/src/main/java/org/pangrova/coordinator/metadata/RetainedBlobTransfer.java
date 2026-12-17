@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.metadata;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.protocol.catalog.NativeLanceBlobCodec;
 import org.pangrova.protocol.v2.LanceBlobReadResult;
 
@@ -123,11 +124,7 @@ final class RetainedBlobTransfer {
                 position += count;
                 return count;
             } catch (IOException | RuntimeException | Error failure) {
-                try {
-                    close();
-                } catch (RuntimeException | Error closing) {
-                    failure.addSuppressed(closing);
-                }
+                ResourceCloser.closeOnFailure(failure, this);
                 throw failure;
             }
         }
@@ -260,11 +257,7 @@ final class RetainedBlobTransfer {
                 // actual-SDK-EOF verification on the first real read.
                 return skipped;
             } catch (RuntimeException | Error failure) {
-                try {
-                    close();
-                } catch (RuntimeException | Error closing) {
-                    failure.addSuppressed(closing);
-                }
+                ResourceCloser.closeAll(failure, this::close);
                 throw failure;
             }
         }
@@ -290,16 +283,13 @@ final class RetainedBlobTransfer {
             int count = page.size() - pageOffset;
             try {
                 page.substring(pageOffset).writeTo(sink);
+                requireOpen();
                 // A blocked sink can outlive the admitted operation. Do not count its last page
                 // as a successful transfer if the original owner changed during delivery.
                 if (position + count == length) checkpoint.run();
             } catch (IOException | RuntimeException | Error failure) {
                 // A partially delivered page cannot be replayed automatically.
-                try {
-                    close();
-                } catch (RuntimeException | Error closing) {
-                    failure.addSuppressed(closing);
-                }
+                ResourceCloser.closeAll(failure, this::close);
                 throw failure;
             }
             consumed(count);
@@ -323,11 +313,7 @@ final class RetainedBlobTransfer {
                 }
                 return true;
             } catch (RuntimeException | Error failure) {
-                try {
-                    close();
-                } catch (RuntimeException | Error closing) {
-                    failure.addSuppressed(closing);
-                }
+                ResourceCloser.closeAll(failure, this::close);
                 throw failure;
             }
         }
