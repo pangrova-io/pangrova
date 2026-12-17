@@ -123,7 +123,10 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
         });
     }
 
-    @Override public PaimonStagedObject reserveLookupOutput(PaimonStageExchange.LookupReserve output) {
+    @Override public PaimonStagedObject reserveLookupOutput(PaimonStagedObject.Plan outputPlan, String uri, long bytes,
+            String sha256, PaimonLookupOutputRole role) {
+        var output = new PaimonStageExchange.LookupReserve(
+                new PaimonStageExchange.Reserve(outputPlan, uri, bytes, sha256), role);
         var object = output.object();
         var group = PaimonLookupMorCompactionReference.fromOriginalGroup(attempt().group()).orElseThrow(
                 () -> new IllegalArgumentException("Original task is not the separately planned LOOKUP group"));

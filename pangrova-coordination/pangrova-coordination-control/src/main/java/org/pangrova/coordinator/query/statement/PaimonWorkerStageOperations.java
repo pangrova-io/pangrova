@@ -136,7 +136,9 @@ public final class PaimonWorkerStageOperations implements AutoCloseable {
                         .isEmpty()) {
                     throw new IllegalArgumentException("LOOKUP output differs from its original typed group");
                 }
-                yield stage.reserveLookupOutput(output);
+                var object = output.object();
+                yield stage.reserveLookupOutput(
+                        object.plan(), object.uri(), object.bytes(), object.sha256(), output.role());
             }
             case START -> {
                 stage.start(CompactionStageFrames.read(data, PaimonStagedObject.class));

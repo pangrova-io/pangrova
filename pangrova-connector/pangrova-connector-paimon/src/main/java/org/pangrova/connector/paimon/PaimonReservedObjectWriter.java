@@ -11,7 +11,6 @@ import org.pangrova.protocol.catalog.PaimonObjectReservationAuthority;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference;
 import org.pangrova.protocol.catalog.PaimonMowCompactionReference;
-import org.pangrova.protocol.catalog.PaimonStageExchange;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 
 import java.io.IOException;
@@ -62,8 +61,7 @@ final class PaimonReservedObjectWriter {
             case ORDINARY -> ledger.reserve(plan, uri, bytes, sha256);
             case MOW_DELETION_VECTOR -> ledger.reserveMowIndex(plan, uri, bytes, sha256);
             case LOOKUP_DATA, LOOKUP_CHANGELOG, LOOKUP_DELETION_VECTOR ->
-                ledger.reserveLookupOutput(new PaimonStageExchange.LookupReserve(
-                        new PaimonStageExchange.Reserve(plan, uri, bytes, sha256), role.orElseThrow()));
+                ledger.reserveLookupOutput(plan, uri, bytes, sha256, role.orElseThrow());
         };
         if (reserved.kind() != candidate.kind() || !reserved.uri().equals(uri) || reserved.bytes() != bytes
                 || !Sha256Digests.equalSha256(reserved.sha256(), sha256)) {

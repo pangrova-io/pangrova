@@ -2,6 +2,7 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.protocol.catalog.enums.PaimonLookupOutputRole;
 
 /**
  * Immutable SDK object lifecycle for an original fenced catalog operation.
@@ -18,7 +19,8 @@ public interface PaimonObjectReservationAuthority {
     }
 
     /** The ordinary and no-changelog MOW owners must not accept LOOKUP stages implicitly. */
-    default PaimonStagedObject reserveLookupOutput(PaimonStageExchange.LookupReserve output) {
+    default PaimonStagedObject reserveLookupOutput(PaimonStagedObject.Plan plan, String uri, long bytes,
+            String sha256, PaimonLookupOutputRole role) {
         throw new UnsupportedOperationException("Original LOOKUP compaction stage is not installed");
     }
 

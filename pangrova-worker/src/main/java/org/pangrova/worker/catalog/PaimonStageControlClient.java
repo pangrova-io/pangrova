@@ -9,6 +9,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.CompactionStageLocator;
 import org.pangrova.protocol.catalog.PaimonStageExchange;
+import org.pangrova.protocol.catalog.enums.PaimonLookupOutputRole;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.PaimonStageMessages;
 import org.pangrova.protocol.catalog.PaimonStageOutputCommitment;
@@ -96,7 +97,10 @@ public final class PaimonStageControlClient implements AutoCloseable {
             return exchange(PaimonStageOperation.RESERVE_MOW_INDEX, new PaimonStageExchange.Reserve(plan, uri, bytes,
                     hash), PaimonStagedObject.class);
         }
-        @Override public PaimonStagedObject reserveLookupOutput(PaimonStageExchange.LookupReserve output) {
+        @Override public PaimonStagedObject reserveLookupOutput(PaimonStagedObject.Plan plan, String uri, long bytes,
+                String sha256, PaimonLookupOutputRole role) {
+            var output = new PaimonStageExchange.LookupReserve(
+                    new PaimonStageExchange.Reserve(plan, uri, bytes, sha256), role);
             return exchange(PaimonStageOperation.RESERVE_LOOKUP_OUTPUT, output, PaimonStagedObject.class);
         }
         @Override public void start(PaimonStagedObject slot) { action(PaimonStageOperation.START, slot); }

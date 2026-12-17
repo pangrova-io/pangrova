@@ -241,7 +241,7 @@ class JdbcSourceExactClosuresIntegrationTest {
         Map<String, String> originalSeals;
         try (var connection = source.getConnection()) {
             connection.setAutoCommit(false);
-            chain = createAppend(connection);
+            chain = createAppend(connection, SCOPE, JdbcSourceExactClosuresIntegrationTest::acknowledgeV233);
             originalSeals = originalSealWitnesses(connection);
             connection.commit();
         }
@@ -256,7 +256,7 @@ class JdbcSourceExactClosuresIntegrationTest {
                     .isEqualTo(chain.firstSeal());
             assertThat(verifyAccepted(connection, chain.appended(), List.of(chain.firstData(), chain.addedData())))
                     .isEqualTo(chain.appendSeal());
-            overwrite(connection, chain);
+            overwrite(connection, chain, JdbcSourceExactClosuresIntegrationTest::acknowledgeV233);
             connection.commit();
         }
     }
@@ -550,13 +550,18 @@ class JdbcSourceExactClosuresIntegrationTest {
     }
 
     private static Chain createAppend(Connection connection, String scope) throws Exception {
+        return createAppend(connection, scope, JdbcSourcePreparationInvocations::acknowledge);
+    }
+
+    private static Chain createAppend(Connection connection, String scope, FixtureAcknowledger receipts)
+            throws Exception {
         var firstData = receipt("data/a-initial.lance", "fixture-data-initial", 13, scope);
         var addedData = receipt("data/b-appended.lance", "fixture-data-appended", 17, scope);
         var initial = physicalCandidate(0, Optional.empty(), "1", false, firstData, 0, 2);
-        sealFixture(connection, initial, List.of(firstData));
+        sealFixture(connection, initial, List.of(firstData), receipts);
         var firstSeal = verifyAccepted(connection, initial.header().candidate(), List.of(firstData));
         var appended = physicalCandidate(1, Optional.of(initial.header().candidate()), "2", true, addedData, 2, 4);
-        sealFixture(connection, appended, List.of(firstData, addedData));
+        sealFixture(connection, appended, List.of(firstData, addedData), receipts);
         var appendSeal = verifyAccepted(connection, appended.header().candidate(), List.of(firstData, addedData));
         assertThat(count(connection, "managed_source_exact_closure_receipts")).isEqualTo(4);
         assertThat(count(connection, "managed_source_exact_closure_members")).isEqualTo(3);
@@ -565,6 +570,11 @@ class JdbcSourceExactClosuresIntegrationTest {
     }
 
     private static void overwrite(Connection connection, Chain chain) throws Exception {
+        overwrite(connection, chain, JdbcSourcePreparationInvocations::acknowledge);
+    }
+
+    private static void overwrite(Connection connection, Chain chain, FixtureAcknowledger receipts)
+            throws Exception {
         var replacement = receipt("data/c-replaced.lance", "fixture-data-replaced", 19);
         var base = Optional.of(chain.appended());
         // A stale ordinary manifest would still select the prior physical
@@ -576,14 +586,14 @@ class JdbcSourceExactClosuresIntegrationTest {
         var issued = prepare(connection, stale, true);
         var staleMembers = List.of(chain.firstData(), replacement);
         var staleDigest = membership(staleMembers);
-        acknowledge(connection, stale, issued, manifest(stale), staleMembers, staleDigest);
+        acknowledge(connection, stale, issued, manifest(stale), staleMembers, staleDigest, receipts);
         assertThatThrownBy(() -> admit(connection, stale, issued, manifest(stale), staleMembers, staleDigest))
                 .hasMessageContaining("Exact source receipt admission failed")
                 .hasStackTraceContaining("Exact receipt requires its originally registered physical SOURCE object");
         connection.rollback(checkpoint);
 
         var overwrite = physicalCandidate(2, base, "3", false, replacement, 4, 1);
-        sealFixture(connection, overwrite, List.of(replacement));
+        sealFixture(connection, overwrite, List.of(replacement), receipts);
         assertThat(verifyAccepted(connection, overwrite.header().candidate(), List.of(replacement))
                 .dataObjects()).isOne();
         // The accepted read/CAS base remains exactly the preceding snapshot,
@@ -609,14 +619,14 @@ class JdbcSourceExactClosuresIntegrationTest {
         assertThat(count(connection, "managed_source_exact_closure_members")).isEqualTo(4);
     }
 
-    private static void sealFixture(Connection connection, Candidate candidate, List<ExactReceipt> data)
-            throws Exception {
+    private static void sealFixture(Connection connection, Candidate candidate, List<ExactReceipt> data,
+            FixtureAcknowledger receipts) throws Exception {
         insertReservation(connection, candidate.reservation(), candidate.header().inheritedMembership());
         JdbcSourceExactClosures.enroll(connection, DEPLOYMENT, candidate.reservation());
         var issued = prepare(connection, candidate, true);
         var originalManifest = manifest(candidate);
         String digest = membership(data);
-        acknowledge(connection, candidate, issued, originalManifest, data, digest);
+        acknowledge(connection, candidate, issued, originalManifest, data, digest, receipts);
         admit(connection, candidate, issued, originalManifest, data, digest);
         acceptFixture(connection, candidate.reservation().fingerprint());
     }
@@ -665,9 +675,39 @@ class JdbcSourceExactClosuresIntegrationTest {
 
     private static void acknowledge(Connection connection, Candidate candidate, SourcePrepareInvocation invocation,
             ExactReceipt manifest, List<ExactReceipt> data, String digest) throws Exception {
-        JdbcSourcePreparationInvocations.acknowledge(connection, candidate.reservation(), invocation,
+        acknowledge(connection, candidate, invocation, manifest, data, digest,
+                JdbcSourcePreparationInvocations::acknowledge);
+    }
+
+    private static void acknowledge(Connection connection, Candidate candidate, SourcePrepareInvocation invocation,
+            ExactReceipt manifest, List<ExactReceipt> data, String digest, FixtureAcknowledger receipts)
+            throws Exception {
+        receipts.acknowledge(connection, candidate.reservation(), invocation,
                 SourceExactClosureAck.digest(candidate.reservation(), candidate.header(), invocation,
                         manifest, data.size(), digest));
+    }
+
+    @FunctionalInterface
+    private interface FixtureAcknowledger {
+        void acknowledge(Connection connection, SourcePublicationReservation original,
+                SourcePrepareInvocation invocation, byte[] digest) throws Exception;
+    }
+
+    // Seed already-issued producer evidence using the schema under test, without weakening production SQL.
+    private static void acknowledgeV233(Connection connection, SourcePublicationReservation original,
+            SourcePrepareInvocation invocation, byte[] digest) throws Exception {
+        try (var update = connection.prepareStatement("""
+                UPDATE managed_source_prepare_invocations
+                SET state='DRAINED',response_sha256=?,drained_at=clock_timestamp()
+                WHERE invocation_id=? AND fingerprint=? AND execution_id=? AND request_sha256=? AND state='ISSUED'
+                """)) {
+            update.setBytes(1, digest);
+            update.setString(2, invocation.invocationId());
+            update.setString(3, original.fingerprint());
+            update.setString(4, original.executionId());
+            update.setBytes(5, invocation.requestSha256());
+            assertThat(update.executeUpdate()).isEqualTo(1);
+        }
     }
 
     private static String membership(List<ExactReceipt> data) {

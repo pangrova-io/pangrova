@@ -54,7 +54,8 @@ class CatalogSignatureIdentityTest {
                 "PaimonAcceptedRequest", "PaimonAppendAuthority", "PaimonAppendSelection", "PaimonCatalogCommit",
                 "PaimonCatalogFormat", "PaimonCatalogProposal", "PaimonCompactionAuthority",
                 "PaimonFixedIssuedOutputs", "PaimonFixedWorkerWriteReceipt", "PaimonInitialSchema",
-                "PaimonIssuedWrite", "PaimonObjectReservationAuthority", "PaimonOssLogicalReadSource",
+                "PaimonIssuedWrite", "PaimonObjectReservationAuthority", "PaimonOssLogicalReadContract",
+                "PaimonOssLogicalReadSource",
                 "PaimonRetainedFileRead",
                 "PaimonRetainedPublication", "PaimonServingCatalog", "PaimonStageOutputCommitment",
                 "PaimonStagedObject", "PaimonTaskReadAccess", "PaimonWorkerWriteReceipt",
@@ -64,6 +65,7 @@ class CatalogSignatureIdentityTest {
             for (var type : types) writeClass(output, type);
             writeClass(output, org.pangrova.protocol.catalog.CompactionStageFrames.class);
             writeClass(output, CatalogStorageRoutingContract.class);
+            writeClass(output, org.pangrova.protocol.catalog.PaimonStageExchange.class);
             writeClass(output, PaimonHostCompactionAuthority.class);
             writeClass(output, PaimonCompactionStageRequest.class);
             writeClass(output, LanceBlobCandidateCodec.class);
@@ -79,6 +81,8 @@ class CatalogSignatureIdentityTest {
             }
             for (var hostOnly : List.of(org.pangrova.protocol.catalog.CompactionStageFrames.class,
                     CatalogStorageRoutingContract.class, PaimonHostCompactionAuthority.class,
+                    org.pangrova.protocol.catalog.PaimonStageExchange.class,
+                    org.pangrova.protocol.catalog.PaimonStageExchange.LookupReserve.class,
                     PaimonHostCompactionAuthority.PublicationRecoveryGrant.class,
                     PaimonCompactionStageRequest.class, LanceBlobCandidateCodec.class, LanceBlobStageAuthority.class,
                     LanceOrdinaryFileAuthority.class, SourceRealtimeEventInitializationAuthority.class,
