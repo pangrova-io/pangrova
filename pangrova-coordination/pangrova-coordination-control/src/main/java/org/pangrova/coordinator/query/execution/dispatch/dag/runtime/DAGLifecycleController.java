@@ -16,6 +16,7 @@ import java.util.function.Consumer;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.execution.task.StageDispatchRecord;
 import org.pangrova.execution.stage.QueryExecutionScope;
@@ -286,8 +287,10 @@ public final class DAGLifecycleController {
             AtomicBoolean cancelled,
             List<StageDispatchRecord> dispatched) {
         cancelled.set(true);
-        canceller.cancelAllTasks(queryId, dispatched);
-        finishQuery(queryId, dag, false);
+        // Retiring volatile control is not a Native exit receipt. Always detach it so a fenced
+        // successor can reopen the original durable state even if a Worker cancel request failed.
+        ResourceCloser.closeAll(null, () -> canceller.cancelAllTasks(queryId, dispatched),
+                () -> finishQuery(queryId, dag, false));
     }
 
     /** Clears a failed query and notifies lifecycle handlers. */

@@ -5,10 +5,12 @@ import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStag
 import org.pangrova.shuffle.api.coordinator.RecoverableShuffleControl;
 import org.pangrova.shuffle.api.ShuffleExecutionOwner;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.lifecycle.ResourceCloser;
 
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /** Owns volatile durable control passes in the shared DAG, retaining external allocations on failed passes. */
@@ -35,21 +37,28 @@ public final class DurableDAGControl {
         }
         // Expose completion only after this exact control pass has detached.
         // The durable dispatcher may settle the job and its anchor afterwards.
-        var settled = state.completion().whenComplete((result, failure) -> settle(state, runtime, failure));
+        var bound = new AtomicBoolean();
+        var settled = state.completion().whenComplete((result, failure) ->
+                settle(state, runtime, failure, bound.get()));
         try {
-            shuffle.bindDurableEvidence(state.queryId(), runtime.shuffleEvidence());
-            lifecycle.registerQuery(state.queryId(), state.dag(), runtime.queryContext());
-            schedule.accept(state);
-        } catch (RuntimeException failure) {
-            lifecycle.failDispatch(state.queryId(), state.dag(), state.cancelled(), state.dispatched());
-            state.completion().completeExceptionally(failure);
+            // Cancellation and installation must not detach a pass that has not bound its own evidence.
+            synchronized (state) {
+                if (state.completion().isDone()) return settled;
+                shuffle.bindDurableEvidence(state.queryId(), runtime.shuffleEvidence());
+                bound.set(true);
+                lifecycle.registerQuery(state.queryId(), state.dag(), runtime.queryContext());
+            }
+            if (!state.cancelled().get()) schedule.accept(state);
+        } catch (RuntimeException | LinkageError failure) {
+            completeFailure(state.completion(), failure, () ->
+                    lifecycle.failDispatch(state.queryId(), state.dag(), state.cancelled(), state.dispatched()));
         }
         return settled;
     }
 
-    private void settle(DAGExecutionState state, DurableStageRuntime runtime, Throwable failure) {
+    private void settle(DAGExecutionState state, DurableStageRuntime runtime, Throwable failure, boolean bound) {
         try {
-            if (failure != null) {
+            if (failure != null && bound) {
                 var owner = runtime.control().authority().executionAnchor();
                 shuffle.detachDurableControl(state.queryId(), new ShuffleExecutionOwner(
                         owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken()));
@@ -63,9 +72,20 @@ public final class DurableDAGControl {
     public void cancel(String executionId) {
         var state = executions.get(executionId);
         if (state != null) {
-            lifecycle.failDispatch(executionId, state.dag(), state.cancelled(), state.dispatched());
-            state.completion().completeExceptionally(new CancellationException(
-                    "Durable execution control stopped; persisted allocations remain available for recovery"));
+            synchronized (state) {
+                if (state.completion().isDone()) return;
+                completeFailure(state.completion(), new CancellationException(
+                        "Durable execution control stopped; persisted allocations remain available for recovery"),
+                        () -> lifecycle.failDispatch(executionId, state.dag(), state.cancelled(), state.dispatched()));
+            }
+        }
+    }
+
+    static void completeFailure(CompletableFuture<DispatchResult> completion, Throwable failure, Runnable cleanup) {
+        try {
+            ResourceCloser.closeAll(failure, cleanup);
+        } finally {
+            completion.completeExceptionally(failure);
         }
     }
 }
