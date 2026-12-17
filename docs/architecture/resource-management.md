@@ -1073,10 +1073,10 @@ Worker and Coordinator share the same wire model.
 | Field | Description |
 |---|---|
 | `worker_id`, `worker_execution_identity` | Registered Worker and exact process incarnation. |
-| `memory_pressure` | Current Worker memory pressure tier. |
+| `memory_pressure` | Current Worker memory pressure tier; the wire model rejects blank values and the Coordinator rejects unknown tiers with HTTP 400 instead of assuming `NONE`. |
 | `available_memory_bytes` | Tighter of the Java arbitrator's available budget and the Native node pool's free bytes when configured. |
 | `in_flight_task_count` | Exact attempt reservations with physical work still outstanding, including preparation and terminal cleanup. |
-| `cpu_utilization` | CPU utilization ratio, currently zero in the standard sender. |
+| `cpu_utilization` | Sampled process CPU load as a finite fraction in `[0, 1]`; out-of-range values are rejected. |
 | `cached_file_paths` | The current cache locality sample. |
 | `tenant_usage` | One memory and active-query sample per tenant. |
 
