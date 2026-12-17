@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * JAX-RS resource exposing query lineage lookups.
@@ -46,16 +47,16 @@ public final class LineageResource {
 
     private final LineageQueryRepository repository;
     private final QueryAuditStore ownership;
-    private final TenantResolver tenants;
+    private final Supplier<TenantResolver> tenants;
     private final String namespace;
 
     /** Binds the durable lineage reads to the audit-ownership and tenant authorities. */
     public LineageResource(LineageQueryRepository repository, QueryAuditStore ownership,
-            TenantResolver tenants, String namespace) {
+            Supplier<TenantResolver> tenants, String namespace) {
         this.repository = Objects.requireNonNull(repository, "repository");
         this.ownership = Objects.requireNonNull(ownership, "ownership");
         this.namespace = Objects.requireNonNull(namespace, "namespace");
-        this.tenants = tenants;
+        this.tenants = Objects.requireNonNull(tenants, "tenants");
     }
 
     /** Looks up the lineage fact for a query. */
@@ -119,10 +120,11 @@ public final class LineageResource {
             throw new ForbiddenException(DENIAL);
         }
         String principal = security.getUserPrincipal().getName();
-        if (principal == null || principal.isBlank() || tenants == null) {
+        TenantResolver resolver = tenants.get();
+        if (principal == null || principal.isBlank() || resolver == null) {
             throw new ForbiddenException(DENIAL);
         }
-        return tenants.resolve(new UserIdentity(principal, Set.of(), Map.of(), Instant.now()))
+        return resolver.resolve(new UserIdentity(principal, Set.of(), Map.of(), Instant.now()))
                 .map(tenant -> new Caller(principal, tenant.tenantId()))
                 .orElseThrow(() -> new ForbiddenException(DENIAL));
     }

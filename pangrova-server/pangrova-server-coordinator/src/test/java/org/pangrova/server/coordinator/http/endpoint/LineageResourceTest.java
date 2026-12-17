@@ -54,7 +54,7 @@ class LineageResourceTest {
         store.addUserToTenant(TENANT, "bob", TenantRole.MEMBER);
         store.addUserToTenant(OTHER_TENANT, "carol", TenantRole.MEMBER);
         var repository = new FakeRepository(fact);
-        resource = new LineageResource(repository, audits, new TenantResolver(store), NAMESPACE);
+        resource = new LineageResource(repository, audits, () -> new TenantResolver(store), NAMESPACE);
     }
 
     @Test
@@ -64,6 +64,25 @@ class LineageResourceTest {
         assertThat(resource.findByQueryId(QUERY_ID, caller("alice")).getStatus()).isEqualTo(200);
         assertThat(resource.findBySourceDataset("ds", 20, caller("alice")).getStatus()).isEqualTo(200);
         assertThat(resource.findByTargetDataset("ds", 20, caller("alice")).getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    void tenantResolverBindingIsResolvedPerRequestNotCapturedAtConstruction() {
+        audits.record(QUERY_ID, "alice", TENANT);
+        var store = new InMemoryTenantStore();
+        var quota = new ResourceQuota(1L << 30, 16, 100, 60_000, 1L << 30, 100, 1L << 40, 1L << 40);
+        store.createTenant(new Tenant(TENANT, "Tenant A", TenantStatus.ACTIVE, quota,
+                List.of(), List.of(), null, java.util.Map.of(), Instant.EPOCH, "test"));
+        store.addUserToTenant(TENANT, "alice", TenantRole.MEMBER);
+        final TenantResolver[] installed = new TenantResolver[1];
+        var lazy = new LineageResource(new FakeRepository(fact), audits, () -> installed[0], NAMESPACE);
+
+        assertThatThrownBy(() -> lazy.findByQueryId(QUERY_ID, caller("alice")))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessage("Lineage requires an active tenant-bound identity");
+
+        installed[0] = new TenantResolver(store);
+        assertThat(lazy.findByQueryId(QUERY_ID, caller("alice")).getStatus()).isEqualTo(200);
     }
 
     @Test
