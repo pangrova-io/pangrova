@@ -212,9 +212,13 @@ class DAGLifecycleCancellationTest {
     @Test
     void failedWorkerCancellationCannotKeepTheOriginalDagInstalled() {
         try (var remote = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), TestObservability.TRACING)) {
-            var cleanup = new IllegalStateException("Worker cancel could not start");
+            var cleanup = new IllegalStateException("First Worker cancel could not start");
+            var laterFailure = new IllegalStateException("Later Worker cancel could not start");
+            var attempted = new CopyOnWriteArrayList<String>();
             var canceller = new DispatchCanceller(new CoordinatorTaskTracker(), (query, task, host, port) -> {
-                throw cleanup;
+                attempted.add(task);
+                if (task.equals("original-task")) throw cleanup;
+                if (task.equals("third-task")) throw laterFailure;
             });
             var lifecycle = new DAGLifecycleController(remote, canceller,
                     UnavailableExternalShuffleLifecycle.INSTANCE, null, List.of());
@@ -224,11 +228,17 @@ class DAGLifecycleCancellationTest {
             lifecycle.onQueryTerminal(state.queryId(), outcome::complete);
             var retained = new StageDispatchRecord(0, new DispatchResult("localhost", "original-task", null),
                     10000, 10001);
+            var surviving = new StageDispatchRecord(0, new DispatchResult("localhost", "second-task", null),
+                    10002, 10003);
+            var later = new StageDispatchRecord(0, new DispatchResult("localhost", "third-task", null),
+                    10004, 10005);
             var original = new IllegalArgumentException("Could not restore original stage");
             DurableDAGControl.completeFailure(state.completion(), original, () -> lifecycle.failDispatch(
-                    state.queryId(), state.dag(), state.cancelled(), List.of(retained)));
+                    state.queryId(), state.dag(), state.cancelled(), List.of(retained, surviving, later)));
             assertThatThrownBy(state.completion()::join).hasCause(original);
             assertThat(original.getSuppressed()).containsExactly(cleanup);
+            assertThat(cleanup.getSuppressed()).containsExactly(laterFailure);
+            assertThat(attempted).containsExactly("original-task", "second-task", "third-task");
             assertThat(outcome).isDone();
             assertThat(outcome.join()).isFalse();
             assertThat(lifecycle.owns(state.queryId(), state.dag())).isFalse();

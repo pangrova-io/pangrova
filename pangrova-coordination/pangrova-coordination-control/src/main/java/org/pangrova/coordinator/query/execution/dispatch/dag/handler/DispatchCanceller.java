@@ -46,10 +46,23 @@ public final class DispatchCanceller {
     public void cancelAllTasks(String queryId,
                         List<StageDispatchRecord> dispatched) {
         LOG.warn("event=cancel_all_tasks queryId={} taskCount={}", queryId, dispatched.size());
+        Throwable firstFailure = null;
         for (StageDispatchRecord rec : dispatched) {
-            cancelTask.cancelWithRetry(queryId, rec.result().taskId(),
-                    rec.result().workerHost(), rec.workerHttpPort());
+            try {
+                cancelTask.cancelWithRetry(queryId, rec.result().taskId(),
+                        rec.result().workerHost(), rec.workerHttpPort());
+            } catch (RuntimeException | LinkageError failure) {
+                // This is an attempt to cancel; neither success nor a transport failure proves exit.
+                // Keep each original peer eligible for cancellation even after a prior peer failed.
+                if (firstFailure == null) {
+                    firstFailure = failure;
+                } else if (firstFailure != failure) {
+                    firstFailure.addSuppressed(failure);
+                }
+            }
         }
+        if (firstFailure instanceof RuntimeException runtime) throw runtime;
+        if (firstFailure instanceof LinkageError linkage) throw linkage;
     }
 
     /** Cancels through the retained exact request, not a raw task-id network command. */
