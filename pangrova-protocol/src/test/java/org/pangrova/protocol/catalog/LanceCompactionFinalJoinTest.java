@@ -211,6 +211,31 @@ class LanceCompactionFinalJoinTest {
                 producerEndpoint)).hasMessageContaining("exact distinct original roles");
     }
 
+    @Test
+    void reopenedObserverRequiresTheSameOriginalControlOwnerDeadlineAndMemory() {
+        var producer = lease(61, LanceFinalizationRole.PRODUCER);
+        var observer = lease(42, LanceFinalizationRole.OBSERVER);
+        var original = java.util.Optional.of(producer);
+        LanceCompactionAuthority.requireOriginalWorkerPair(observer, original);
+        var owner = producer.owner();
+        var replacement = new ExecutionAnchor(owner.executionId(), owner.ownerId(), "replacement",
+                owner.fencingToken() + 1, owner.acquiredAt(), owner.expiresAt());
+        for (var changed : List.of(
+                observerLease(observer, replacement, 1, 1, 1024),
+                observerLease(observer, owner, 2, 1, 1024),
+                observerLease(observer, owner, 1, 2, 1024),
+                observerLease(observer, owner, 1, 1, 2048))) {
+            assertThatThrownBy(() -> LanceCompactionAuthority.requireOriginalWorkerPair(changed, original))
+                    .hasMessageContaining("changed the original Worker pair");
+        }
+    }
+
+    private static LanceCompactionFinalWorkerLease observerLease(LanceCompactionFinalWorkerLease original,
+            ExecutionAnchor owner, long epoch, long deadline, long memory) {
+        return new LanceCompactionFinalWorkerLease(owner, epoch, deadline, original.producer(), original.observer(),
+                LanceFinalizationRole.OBSERVER, original.readBytes(), memory);
+    }
+
     private static LanceCompactionFinalJoin joined(String manifest, long bytes) {
         return new LanceCompactionFinalJoin(INVOCATION, REQUEST, PRODUCER,
                 new LanceCompactionFinalJoin.PhysicalReads(40, 40, 1, 2, 0),

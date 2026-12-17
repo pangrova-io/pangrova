@@ -6,6 +6,7 @@ import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 
 import java.net.URI;
 import java.util.Objects;
+import java.util.Optional;
 
 /** Original immutable finalization roles, including exact endpoints and their pre-issued resource limits. */
 @Internal
@@ -16,16 +17,10 @@ public record LanceCompactionFinalAssignment(LanceCompactionFinalWorkerLease pro
         Objects.requireNonNull(observer);
         requireEndpoint(producerEndpoint);
         requireEndpoint(observerEndpoint);
-        if (producer.role() != LanceFinalizationRole.PRODUCER || observer.role() != LanceFinalizationRole.OBSERVER
-                || !producer.owner().equals(observer.owner())
-                || producer.controlEpoch() != observer.controlEpoch()
-                || producer.deadlineEpochMs() != observer.deadlineEpochMs()
-                || !producer.producer().equals(observer.producer())
-                || !producer.observer().equals(observer.observer())
-                || producer.memoryBytes() != observer.memoryBytes()
-                || producerEndpoint.equals(observerEndpoint)) {
+        if (producerEndpoint.equals(observerEndpoint)) {
             throw new IllegalArgumentException("Lance finalization must retain its exact distinct original roles");
         }
+        LanceCompactionAuthority.requireOriginalWorkerPair(observer, Optional.of(producer));
     }
 
     private static void requireEndpoint(URI endpoint) {
@@ -55,7 +50,7 @@ public record LanceCompactionFinalAssignment(LanceCompactionFinalWorkerLease pro
         if (!dispatch.lease().equals(producing ? producer : observer)
                 || !dispatch.privateEndpoint().equals(producing ? producerEndpoint : observerEndpoint)
                 || !dispatch.originalProducer().equals(producing
-                        ? java.util.Optional.empty() : java.util.Optional.of(producer))) {
+                        ? Optional.empty() : Optional.of(producer))) {
             throw new IllegalArgumentException("Lance finalization dispatch changed its original retained assignment");
         }
     }

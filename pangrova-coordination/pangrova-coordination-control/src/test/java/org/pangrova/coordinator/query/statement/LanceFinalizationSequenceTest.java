@@ -364,8 +364,11 @@ class LanceFinalizationSequenceTest {
                 Instant.ofEpochSecond(30));
         var lease = new LanceCompactionFinalWorkerLease(owner, 1, 10_000, prior.producer(), prior.observer(),
                 prior.role(), prior.readBytes(), prior.memoryBytes());
+        var producer = original.originalProducer().map(source -> new LanceCompactionFinalWorkerLease(
+                owner, lease.controlEpoch(), lease.deadlineEpochMs(), source.producer(), source.observer(),
+                LanceFinalizationRole.PRODUCER, source.readBytes(), source.memoryBytes()));
         return new FinalizationDispatch(original.admission(), original.reservation(), original.request(),
-                original.profile(), lease, endpoint, original.originalProducer());
+                original.profile(), lease, endpoint, producer);
     }
 
     private static SourcePrepareInvocation transportIssuance(LanceFinalizationRole role, URI endpoint) {

@@ -387,6 +387,10 @@ public interface LanceCompactionAuthority {
         boolean readingBack = lease.role() == LanceFinalizationRole.OBSERVER;
         if (readingBack != originalProducer.isPresent() || originalProducer.filter(producer ->
                 producer.role() != LanceFinalizationRole.PRODUCER
+                        || !producer.owner().equals(lease.owner())
+                        || producer.controlEpoch() != lease.controlEpoch()
+                        || producer.deadlineEpochMs() != lease.deadlineEpochMs()
+                        || producer.memoryBytes() != lease.memoryBytes()
                         || !producer.producer().equals(lease.producer())
                         || !producer.observer().equals(lease.observer())).isPresent()) {
             throw new IllegalArgumentException("Lance finalization changed the original Worker pair");
