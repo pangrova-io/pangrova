@@ -30,8 +30,10 @@ lineage facts directly through `LineageEventEmitter`. It does not install a seco
 `LineageQueryEventListener`. The independently tested listener adapter remains available
 for explicit integrations; the borrowed-parent behavior of `withListener` is tested but
 is not the production lineage publication path. A parent never retains a child's listener.
-The JDBC event listener and split-completion publication are not wired by production
-assembly. Their class presence must not be interpreted as an enabled audit pipeline.
+When a metadata datasource is configured, `QueryRuntimeFactory` installs the JDBC
+event listener as the durable `query_events` history sink. Split-completion
+publication is not wired by production assembly; class presence there must not be
+interpreted as an enabled split audit pipeline.
 
 Terminal inputs/outputs supplement admission metadata, as permitted by the OpenLineage
 object model. Dataset and column identifiers remain structured even when they contain
