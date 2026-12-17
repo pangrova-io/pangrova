@@ -207,11 +207,21 @@ final class TrainingDatasetSourceRetention {
     }
 
     record RetainedBlobSource(SourceContext context, org.pangrova.connector.api.metadata.AcceptedSourceSnapshot
-            publication, ConnectorReadSelection selection, java.time.Instant expiresAt) {
+            publication, ConnectorReadSelection selection, java.time.Instant expiresAt, Runnable requireOriginalHold) {
+        RetainedBlobSource(SourceContext context, org.pangrova.connector.api.metadata.AcceptedSourceSnapshot
+                publication, ConnectorReadSelection selection, java.time.Instant expiresAt) {
+            this(context, publication, selection, expiresAt, context.deployment()::verifyCurrent);
+        }
+
+        RetainedBlobSource withOriginalHold(Runnable hold) {
+            return new RetainedBlobSource(context, publication, selection, expiresAt, () -> {
+                requireOriginalHold.run();
+                hold.run();
+            });
+        }
+
         void requireReadableAt(java.time.Instant now) {
-            if (!expiresAt.isAfter(now)) {
-                throw new IllegalStateException("Retained Dataset Blob is no longer readable");
-            }
+            DatasetBlobSourceAdmission.requireReadableAt(expiresAt, now, requireOriginalHold);
         }
     }
 

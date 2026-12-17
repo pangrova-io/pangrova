@@ -226,6 +226,20 @@ class PhysicalLocatorPagePlanTest {
     }
 
     @Test
+    void retainedBlobResultRequiresItsOriginalHoldAfterTheWorkerJoins() {
+        var now = java.time.Instant.parse("2026-01-01T00:00:00Z");
+        var checks = new java.util.concurrent.atomic.AtomicInteger();
+        DatasetBlobSourceAdmission.requireReadableAt(now.plusSeconds(1), now, checks::incrementAndGet);
+        assertThat(checks.get()).isEqualTo(1);
+        assertThatThrownBy(() -> DatasetBlobSourceAdmission.requireReadableAt(now, now, checks::incrementAndGet))
+                .hasMessageContaining("no longer readable");
+        assertThat(checks.get()).isEqualTo(1);
+        assertThatThrownBy(() -> DatasetBlobSourceAdmission.requireReadableAt(now.plusSeconds(1), now, () -> {
+            throw new IllegalStateException("Original owner is not retained");
+        })).hasMessageContaining("Original owner is not retained");
+    }
+
+    @Test
     void publicBlobWindowRequiresSeparateSameArtifactAndNativeInventoryAcceptance() throws Exception {
         var inventory = org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory();
         String artifact = "a".repeat(64);

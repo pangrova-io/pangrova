@@ -15,6 +15,14 @@ import java.util.List;
 final class DatasetBlobSourceAdmission {
     private DatasetBlobSourceAdmission() {}
 
+    /** Do not expose a bounded media result whose original Dataset hold has expired or vanished. */
+    static void requireReadableAt(java.time.Instant expiresAt, java.time.Instant now, Runnable requireOriginalHold) {
+        if (!expiresAt.isAfter(now)) {
+            throw new IllegalStateException("Retained Dataset Blob is no longer readable");
+        }
+        requireOriginalHold.run();
+    }
+
     /** First serving cohort: one all-rows source and direct fields only; filtered membership stays closed. */
     static void requireRawProjection(AuthorizedRelation relation, QualifiedTableName source, String column) {
         var permissions = relation.requireReadPermissions();

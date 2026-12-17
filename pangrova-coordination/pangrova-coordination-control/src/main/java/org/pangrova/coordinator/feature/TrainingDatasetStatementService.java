@@ -1523,8 +1523,17 @@ public final class TrainingDatasetStatementService {
         var source = TrainingDatasetSourceRetention.name(hold.source());
         DatasetBlobSourceAdmission.requireRawProjection(read.relation(), source, column);
         read.validateOwner().accept(hold);
-        return publicAdmission.isPresent() ? retention.publicBlobSource(read.version(), read.session(), hold)
+        var retained = publicAdmission.isPresent() ? retention.publicBlobSource(read.version(), read.session(), hold)
                 : retention.retainedBlobSource(read.version(), read.session(), hold);
+        return retained.withOriginalHold(() -> {
+            var current = requireVersion(key);
+            if (current.state() != TrainingDatasetState.PUBLISHED
+                    || current.readManifestSha256()
+                            .filter(digest -> Sha256Digests.equalSha256(digest, manifestSha256)).isEmpty()) {
+                throw invalid("Dataset Blob publication changed before result delivery");
+            }
+            read.validateOwner().accept(hold);
+        });
     }
 
     /** Private physical read only; ordinary SQL and public physical eligibility are unchanged. */
