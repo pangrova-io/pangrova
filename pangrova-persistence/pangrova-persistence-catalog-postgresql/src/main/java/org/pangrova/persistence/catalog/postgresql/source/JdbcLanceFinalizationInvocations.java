@@ -132,6 +132,32 @@ final class JdbcLanceFinalizationInvocations {
         return new Original(issuance, Optional.of(response));
     }
 
+    /** Run only inside the transaction that adopts the observer's exact indexed closure. */
+    static Original joinIndexedObserver(Connection connection, LanceCompactionAuthority.FinalizationDispatch dispatch,
+            ExecutionAnchor owner, byte[] digest, LanceCompactionAuthority.StageSource source,
+            LanceCompactionAuthority.FinalPublication publication, LanceCompactionFinalJoin joined,
+            LanceCompactionFinalWorkerLease.Target worker) throws SQLException {
+        var reservation = dispatch.reservation();
+        var lease = dispatch.lease();
+        requireOwner(reservation, owner, lease);
+        if (lease.role() != LanceFinalizationRole.OBSERVER || lease.indexedContributor() == null
+                || !reservation.equals(publication.reservation())) {
+            throw new IllegalArgumentException("Original indexed observer requires its own fenced publication");
+        }
+        var original = reopen(connection, reservation, owner, lease.role()).orElseThrow(() ->
+                new IllegalStateException("No original Lance indexed observer invocation to acknowledge"));
+        var issuance = original.issuance();
+        requireAssigned(issuance, dispatch.privateEndpoint().toASCIIString(), digest);
+        var expected = new LanceFinalizationPlanContext.Expected(dispatch.request(), dispatch.profile(),
+                LanceFinalizationReadPlan.from(dispatch.admission()), publication.identity(),
+                reservation.receiptProtocol(), new LanceFinalizationCatalogExchange.RoleInput(lease, issuance),
+                dispatch.originalProducer().orElseThrow());
+        byte[] response = joined.verifyIndexedObserverDigest(expected, source, publication,
+                worker.workerId(), worker.identity());
+        JdbcSourcePreparationInvocations.acknowledge(connection, reservation, issuance, response);
+        return new Original(issuance, Optional.of(response));
+    }
+
     /** Observer issuance needs the same pinned original roster; this does not certify its own SDK observation. */
     static void requireIndexedProducerOutputs(LanceCompactionAuthority.StageSource source,
             LanceCompactionAuthority.FinalPublication publication, LanceCompactionFinalWorkerLease producer) {

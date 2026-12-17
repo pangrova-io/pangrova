@@ -25,6 +25,7 @@ import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceCompactionIndexCandidate;
+import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.protocol.catalog.LanceOriginalSourceInventory;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
@@ -279,6 +280,32 @@ class JdbcIndexedLanceFinalizationIntegrationTest {
                                     Optional.of(pb),
                                     verify),
                     "verified slots");
+            stored.set(full);
+            var exact = physical.verifiedOutputs().stream()
+                    .sorted(java.util.Comparator.comparing(CatalogObjectMembership.ExactReceipt::uri))
+                    .toList();
+            var observed = new LanceCompactionVerifiedClosure.Observed(
+                    5, 21, 1, SCHEMA, SCHEMA, HASH, SCHEMA, List.of(),
+                    List.of(new CatalogObjectMembership.Required(ROOT + "/data/rewrite.lance", 8)));
+            var independentlyObserved = new LanceCompactionFinalJoin(next.issuance().invocationId(),
+                    HexFormat.of().formatHex(obb), obs.target(),
+                    new LanceCompactionFinalJoin.PhysicalReads(64, 64, 3, 0, 0),
+                    new LanceCompactionFinalJoin.Observation(observed,
+                            new LanceCompactionFinalJoin.ObservedIndex(successor, 1, exact)));
+            var beforePublication = c.setSavepoint();
+            var joined = JdbcLanceFinalizationInvocations.joinIndexedObserver(
+                    c, observer, owner, obb, indexed, publication, independentlyObserved, obs.target());
+            if (joined.joined().isEmpty()) throw new AssertionError("Exact original observer did not join");
+            c.rollback(beforePublication);
+            if (JdbcLanceFinalizationInvocations.reopen(c, reservation, owner, obs.role()).orElseThrow()
+                    .joined().isPresent()) {
+                throw new AssertionError("Observer join survived rollback of its publication transaction");
+            }
+            var joinedRetry = JdbcLanceFinalizationInvocations.joinIndexedObserver(
+                    c, observer, owner, obb, indexed, publication, independentlyObserved, obs.target());
+            if (!Arrays.equals(joined.joined().orElseThrow(), joinedRetry.joined().orElseThrow())) {
+                throw new AssertionError("Recovered original observer response drifted");
+            }
             c.rollback();
         }
     }

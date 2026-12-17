@@ -997,10 +997,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     base.table().rows(), groups.size(), hex.formatHex(base.reference().manifestSha256()),
                     hex.formatHex(base.reference().schemaSha256()), metadata.manifest().sha256(),
                     metadata.transaction().sha256(), generated);
-            var indexedContext = indexed ? new LanceFinalizationPlanContext.Expected(request, dispatch.profile(),
-                    LanceFinalizationReadPlan.from(admission), metadata.identity(), reservation.receiptProtocol(),
-                    new LanceFinalizationCatalogExchange.RoleInput(lease, exact.issuance()),
-                    dispatch.originalProducer().orElseThrow()) : null;
+            var indexedContext = indexed ? indexedObserverContext(dispatch, metadata.identity(), exact.issuance())
+                    : null;
             return operation.run(connection, new OriginalFinalObserver(exact.issuance(), metadata.identity(),
                     inventory.data().stream().map(JdbcManagedSourceCatalog::member).toList(), facts,
                     original, publication, indexedContext));
@@ -1035,15 +1033,12 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             JdbcCatalogMaintenanceFence.requirePlanningCurrent(connection, deployment, dispatch.request(), expected);
             var exactScope = originalCompactionScope(connection, original);
             var settlements = reopenedLanceSettlements(connection, dispatch, adoption.settlements(), exactScope);
-            var inventory = completeCompactionInventory(connection, original.reference());
-            var retained = LanceCompactionAuthority.StageSource.complete(original.reference(), dispatch.request(),
-                    inventory.closure(), inventory.data());
-            var publication = lockedFinalPublication(connection, admission, reservation, exactScope);
-            var observer = joinFinalObserver(connection, adoption, expected, retained, publication.identity());
+            var retained = finalizationSource(connection, dispatch, original.reference());
+            var publication = lockedFinalPublication(connection, admission, reservation, exactScope,
+                    retained.btreeContributor().isPresent());
+            var observer = joinFinalObserver(connection, adoption, expected, retained, publication);
             byte[] reply = observer.joined().orElseThrow();
-            var proof = LanceCompactionVerifiedClosure.reconcile(admission, verifiedFinalMetadata(publication),
-                    retained, settlements,
-                    ((LanceCompactionFinalJoin.Observation) adoption.joined().outcome()).observed());
+            var proof = reconcileFinalObservation(adoption, retained, publication, settlements, observer.issuance());
             requireLanceCompactionNext(original.table(), adoption.next(), proof);
             var prepared = JdbcLanceCompactionCandidate.prepare(connection, deployment, reservation, proof);
             JdbcSourceExactClosures.adoptLanceMaintenanceClosure(connection, reservation, prepared,
@@ -1080,15 +1075,13 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             throw new IllegalStateException("Lance replay differs from the original immutable source");
         }
         var exactScope = originalCompactionScope(connection, base);
-        var inventory = completeCompactionInventory(connection, base.reference());
-        var source = LanceCompactionAuthority.StageSource.complete(base.reference(), dispatch.request(),
-                inventory.closure(), inventory.data());
-        var publication = lockedFinalPublication(connection, admission, reservation, exactScope);
-        var observer = requireJoinedFinalObserver(connection, adoption, dispatch.lease().owner(), source,
-                publication.identity());
-        var proof = LanceCompactionVerifiedClosure.reconcile(admission, verifiedFinalMetadata(publication), source,
+        var source = finalizationSource(connection, dispatch, base.reference());
+        var publication = lockedFinalPublication(connection, admission, reservation, exactScope,
+                source.btreeContributor().isPresent());
+        var observer = requireJoinedFinalObserver(connection, adoption, dispatch.lease().owner(), source, publication);
+        var proof = reconcileFinalObservation(adoption, source, publication,
                 reopenedLanceSettlements(connection, dispatch, adoption.settlements(), exactScope),
-                ((LanceCompactionFinalJoin.Observation) adoption.joined().outcome()).observed());
+                observer.issuance());
         JdbcLanceCompactionTerminal.requireReplay(connection, adoption, accepted, observer.issuance(),
                 observer.joined().orElseThrow(), proof.publicationMetrics());
         requireLanceCompactionNext(base.table(), adoption.next(), proof);
@@ -1183,37 +1176,74 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     private static JdbcLanceFinalizationInvocations.Original joinFinalObserver(Connection connection,
             LanceCompactionAuthority.FinalizationAdoption adoption, ExecutionAnchor expected,
-            LanceCompactionAuthority.StageSource source, LanceCompactionAuthority.FinalIdentity identity)
+            LanceCompactionAuthority.StageSource source, LanceCompactionAuthority.FinalPublication publication)
             throws SQLException {
         var dispatch = adoption.dispatch();
+        var identity = publication.identity();
         var request = dispatch.lease().digest(dispatch.request(), dispatch.admission(), identity, source,
                 dispatch.profile());
-        // Do not commit a hash-only observer result separately from the accepted publication.
+        var digest = java.util.HexFormat.of().parseHex(request);
+        var worker = new LanceCompactionFinalWorkerLease.Target(adoption.workerId(), adoption.worker());
+        // A hash-only observer result must not commit separately from the accepted publication.
+        if (source.btreeContributor().isPresent()) {
+            return JdbcLanceFinalizationInvocations.joinIndexedObserver(connection, dispatch, expected, digest,
+                    source, publication, adoption.joined(), worker);
+        }
         return JdbcLanceFinalizationInvocations.join(connection, dispatch.reservation(), expected, dispatch.lease(),
-                dispatch.privateEndpoint().toASCIIString(), java.util.HexFormat.of().parseHex(request), identity,
-                adoption.joined(), new LanceCompactionFinalWorkerLease.Target(adoption.workerId(), adoption.worker()));
+                dispatch.privateEndpoint().toASCIIString(), digest, identity, adoption.joined(), worker);
     }
 
     private static JdbcLanceFinalizationInvocations.Original requireJoinedFinalObserver(Connection connection,
             LanceCompactionAuthority.FinalizationAdoption adoption, ExecutionAnchor expected,
-            LanceCompactionAuthority.StageSource source, LanceCompactionAuthority.FinalIdentity identity)
+            LanceCompactionAuthority.StageSource source, LanceCompactionAuthority.FinalPublication publication)
             throws SQLException {
         var dispatch = adoption.dispatch();
         var observer = JdbcLanceFinalizationInvocations.reopen(connection, dispatch.reservation(), expected,
                 LanceFinalizationRole.OBSERVER)
                 .filter(found -> found.joined().isPresent()).orElseThrow(() ->
                         new IllegalStateException("Lance publication requires its original joined observer"));
-        var hex = java.util.HexFormat.of();
+        var identity = publication.identity();
         var request = dispatch.lease().digest(dispatch.request(), dispatch.admission(), identity, source,
                 dispatch.profile());
         JdbcLanceFinalizationInvocations.requireAssigned(observer.issuance(),
-                dispatch.privateEndpoint().toASCIIString(), hex.parseHex(request));
-        byte[] ack = adoption.joined().verifyOriginal(observer.issuance(), dispatch.lease(), identity,
-                adoption.workerId(), adoption.worker());
+                dispatch.privateEndpoint().toASCIIString(), java.util.HexFormat.of().parseHex(request));
+        byte[] ack = source.btreeContributor().isPresent()
+                ? adoption.joined().verifyIndexedObserverDigest(
+                        indexedObserverContext(dispatch, identity, observer.issuance()), source, publication,
+                        adoption.workerId(), adoption.worker())
+                : adoption.joined().verifyOriginal(observer.issuance(), dispatch.lease(), identity,
+                        adoption.workerId(), adoption.worker());
         if (!java.security.MessageDigest.isEqual(observer.joined().orElseThrow(), ack)) {
             throw new IllegalArgumentException("Lance maintenance observer differs from the original joined response");
         }
         return observer;
+    }
+
+    private static LanceCompactionVerifiedClosure.Result reconcileFinalObservation(
+            LanceCompactionAuthority.FinalizationAdoption adoption, LanceCompactionAuthority.StageSource source,
+            LanceCompactionAuthority.FinalPublication publication, List<Settled> settlements,
+            SourcePrepareInvocation issuance) {
+        var dispatch = adoption.dispatch();
+        var observed = ((LanceCompactionFinalJoin.Observation) adoption.joined().outcome()).observed();
+        if (source.btreeContributor().isPresent()) {
+            var context = indexedObserverContext(dispatch, publication.identity(), issuance);
+            var exactIndex = adoption.joined().verifyIndexedObserver(context, source, publication,
+                    adoption.workerId(), adoption.worker());
+            return LanceCompactionVerifiedClosure.reconcileIndexed(dispatch.admission(), exactIndex, source,
+                    settlements, observed);
+        }
+        return LanceCompactionVerifiedClosure.reconcile(dispatch.admission(), verifiedFinalMetadata(publication),
+                source, settlements, observed);
+    }
+
+    private static LanceFinalizationPlanContext.Expected indexedObserverContext(
+            LanceCompactionAuthority.FinalizationDispatch dispatch, LanceCompactionAuthority.FinalIdentity identity,
+            SourcePrepareInvocation issuance) {
+        return new LanceFinalizationPlanContext.Expected(dispatch.request(), dispatch.profile(),
+                LanceFinalizationReadPlan.from(dispatch.admission()), identity,
+                dispatch.reservation().receiptProtocol(),
+                new LanceFinalizationCatalogExchange.RoleInput(dispatch.lease(), issuance),
+                dispatch.originalProducer().orElseThrow());
     }
 
     private static void requireLanceCompactionNext(SourceTableState base, SourceTableState next,
