@@ -1128,12 +1128,6 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return List.copyOf(settled);
     }
 
-    private static LanceCompactionAuthority.FinalPublication lockedFinalPublication(Connection connection,
-            LanceCompactionAuthority.Admission admission, SourcePublicationReservation reservation,
-            CatalogObjectMembership.Scope scope) throws SQLException {
-        return lockedFinalPublication(connection, admission, reservation, scope, false);
-    }
-
     private static LanceCompactionAuthority.FinalPublication lockedIndexedFinalPublication(Connection connection,
             LanceCompactionAuthority.FinalizationDispatch dispatch, FinalizationContext context) {
         try {
