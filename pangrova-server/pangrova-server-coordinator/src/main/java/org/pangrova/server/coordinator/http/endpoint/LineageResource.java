@@ -125,6 +125,7 @@ public final class LineageResource {
             throw new ForbiddenException(DENIAL);
         }
         return resolver.resolve(new UserIdentity(principal, Set.of(), Map.of(), Instant.now()))
+                .filter(tenant -> tenant.isActive())
                 .map(tenant -> new Caller(principal, tenant.tenantId()))
                 .orElseThrow(() -> new ForbiddenException(DENIAL));
     }

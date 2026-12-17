@@ -86,6 +86,24 @@ class LineageResourceTest {
     }
 
     @Test
+    void suspendedTenantIsDeniedEvenForItsOwnLineage() {
+        audits.record(QUERY_ID, "alice", TENANT);
+        var suspended = new InMemoryTenantStore();
+        var quota = new ResourceQuota(1L << 30, 16, 100, 60_000, 1L << 30, 100, 1L << 40, 1L << 40);
+        suspended.createTenant(new Tenant(TENANT, "Tenant A", TenantStatus.SUSPENDED, quota,
+                List.of(), List.of(), null, java.util.Map.of(), Instant.EPOCH, "test"));
+        suspended.addUserToTenant(TENANT, "alice", TenantRole.MEMBER);
+        var denied = new LineageResource(new FakeRepository(fact), audits,
+                () -> new TenantResolver(suspended), NAMESPACE);
+
+        assertThatThrownBy(() -> denied.findByQueryId(QUERY_ID, caller("alice")))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessage("Lineage requires an active tenant-bound identity");
+        assertThatThrownBy(() -> denied.findBySourceDataset("ds", 20, caller("alice")))
+                .isInstanceOf(ForbiddenException.class);
+    }
+
+    @Test
     void anotherPrincipalInTheSameTenantCannotReadTheLineage() {
         audits.record(QUERY_ID, "alice", TENANT);
 
