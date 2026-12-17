@@ -31,7 +31,9 @@ class LanceOrdinaryFinalOwner final : public resource::OrdinaryMaintenanceFinali
         original_->accepted_, original_->storage_, original_->lease_, original_->deadline_);
     reads->begin(original_->task_, originalPlan);
     final_reads_ = std::move(reads);
-    if (role_ == Role::Producer) provider_reads_ = std::make_unique<LanceFinalProviderReads>(original_->budget_);
+    if (role_ == Role::Producer) {
+      provider_reads_ = std::make_unique<LanceFinalProviderReads>(original_->budget_, kOrdinaryMembers);
+    }
   }
 
   void reopenSettledStage(const resource::OrdinaryMaintenancePlanner::Group& issued,
@@ -80,7 +82,9 @@ class LanceOrdinaryFinalOwner final : public resource::OrdinaryMaintenanceFinali
   void beginExternalRead(uint64_t bytes) override {
     requireRole(Role::Producer);
     if (!provider_reads_) throw std::logic_error("Original provider budget is unavailable");
-    const size_t expectedIndex = (provider_reads_->completed() == 0) ? 1 : 0;
+    const size_t completed = provider_reads_->completed();
+    if (completed >= kOrdinaryMembers) throw std::logic_error("Original provider read roster is complete");
+    const size_t expectedIndex = kOrdinaryMembers - 1 - completed;
     provider_reads_->begin(frozenOutput(expectedIndex).object.bytes, bytes);
   }
 
@@ -117,6 +121,8 @@ class LanceOrdinaryFinalOwner final : public resource::OrdinaryMaintenanceFinali
   }
 
  private:
+  static constexpr size_t kOrdinaryMembers = 2;  // transaction, then manifest
+
   static Digest digest(const uint8_t (&bytes)[32]) {
     Digest output{};
     std::copy_n(bytes, output.size(), output.begin());
