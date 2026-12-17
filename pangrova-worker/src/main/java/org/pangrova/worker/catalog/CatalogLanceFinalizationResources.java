@@ -129,15 +129,19 @@ final class CatalogLanceFinalizationResources {
 
     private static final class ProviderReadJoin implements LanceCompactionFinalTransfer.ReadAccounting {
         private final LanceFinalizationSession reader;
+        private final int expectedRanges;
         private int joined;
         private boolean active;
 
-        private ProviderReadJoin(LanceFinalizationSession reader) {
+        private ProviderReadJoin(LanceFinalizationSession reader, LanceCompactionFinalJoin.Frozen frozen) {
             this.reader = reader;
+            this.expectedRanges = LanceFinalizationRangeJoin.expectedRanges(frozen);
         }
 
         @Override public void begin(long bytes) {
-            if (active || joined >= 2) throw new IllegalStateException("The original provider range is already owned");
+            if (active || joined >= expectedRanges) {
+                throw new IllegalStateException("The original provider range is already owned");
+            }
             reader.beginProviderRead(bytes);
             active = true;
         }
@@ -155,7 +159,9 @@ final class CatalogLanceFinalizationResources {
         }
 
         private void requireComplete() {
-            if (active || joined != 2) throw new IllegalStateException("Both original metadata reads must join");
+            if (active || joined != expectedRanges) {
+                throw new IllegalStateException("Every original final object range must join");
+            }
         }
     }
 
@@ -198,7 +204,7 @@ final class CatalogLanceFinalizationResources {
                 reader.freeze();
                 var frozen = new LanceCompactionFinalJoin.Frozen(
                         metadata(reader.output(0)), metadata(reader.output(1)));
-                var accounting = new ProviderReadJoin(reader);
+                var accounting = new ProviderReadJoin(reader, frozen);
                 transfer.transfer(reader, frozen, accounting);
                 accounting.requireComplete();
                 return frozen;

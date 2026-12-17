@@ -1,6 +1,7 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
+import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 
 import java.util.Objects;
 
@@ -14,6 +15,19 @@ final class LanceFinalizationRangeJoin {
         if (bytes <= 0) throw new IllegalArgumentException("Final object readback needs a positive extent");
         this.remaining = bytes;
         this.accounting = Objects.requireNonNull(accounting);
+    }
+
+    static int expectedRanges(LanceCompactionFinalJoin.Frozen frozen) {
+        int count = Math.addExact(ranges(frozen.manifest().bytes()), ranges(frozen.transaction().bytes()));
+        if (frozen.index() != null) {
+            for (var member : frozen.index().members()) count = Math.addExact(count, ranges(member.bytes()));
+        }
+        return count;
+    }
+
+    private static int ranges(long extent) {
+        if (extent <= 0) throw new IllegalArgumentException("Final object readback needs a positive extent");
+        return Math.toIntExact(1 + (extent - 1) / ExactObjectRangeTransfer.MAX_RANGE_BYTES);
     }
 
     void reserve(long bytes) {
