@@ -584,6 +584,17 @@ class PostgresGenerationStageExchangeStoreTest {
                 .isInstanceOf(GenerationExecutionOwnerLostException.class);
         assertThat(stages.freezeInputRanges(key, replacement, 1,
                 List.of(new GenerationStageExecutionStore.InputRange(0, 4)))).isEqualTo(ranges);
+        // Restored cardinality is checked BEFORE allocating memory to read ranges or registering an output.
+        // Use a small invalid count so the negative test is always bounded.
+        int invalid = Math.toIntExact(GenerationExchangeFinalization.maximumAdaptiveTasks(
+                graph.requireStage(1).parallelism()) + 1);
+        setRestoredPhysicalCount(key, invalid);
+        try {
+            assertThatThrownBy(() -> stages.freezeInputRanges(key, replacement, 1, List.of()))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("producer count");
+        } finally {
+            setRestoredPhysicalCount(key, ranges.size());
+        }
         assertThatThrownBy(() -> exchanges.register(key, replacementOwner,
                 registration(key, graph, replacementOwner, "output", 1, 4, 1)))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("persisted stage contract");
@@ -633,6 +644,25 @@ class PostgresGenerationStageExchangeStoreTest {
         }
         assertThatThrownBy(() -> stages.freezeInputRanges(key, replacement, 1, List.of()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("checksum");
+    }
+
+    private void setRestoredPhysicalCount(GenerationJobKey key, int count) throws SQLException {
+        try (var connection = dataSource.getConnection(); var admin = connection.createStatement();
+             var update = connection.prepareStatement("""
+                     UPDATE artifact_stage_exchanges SET physical_producer_count=?
+                     WHERE tenant_id=? AND job_id=? AND exchange_id='output'
+                     """)) {
+            connection.setAutoCommit(false);
+            admin.execute("ALTER TABLE artifact_stage_exchanges DISABLE TRIGGER "
+                    + "artifact_exchange_producer_count_immutable");
+            update.setInt(1, count);
+            update.setString(2, key.tenantId());
+            update.setString(3, key.jobId());
+            assertThat(update.executeUpdate()).isEqualTo(1);
+            admin.execute("ALTER TABLE artifact_stage_exchanges ENABLE TRIGGER "
+                    + "artifact_exchange_producer_count_immutable");
+            connection.commit();
+        }
     }
 
     @ParameterizedTest

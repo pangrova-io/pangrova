@@ -52,8 +52,9 @@ final class PostgresGenerationInputRanges {
             try (var row = statement.executeQuery()) {
                 if (!row.next()) throw new IllegalStateException("Durable layout is missing its outgoing edge");
                 int frozen = row.getInt("physical_producer_count");
-                if (frozen != 0) {
-                    var ranges = readFrozen(connection, job, stageId, frozen);
+                if (!row.wasNull()) {
+                    int count = PostgresGenerationStageExchangeStore.requireFrozenProducerCount(stage, frozen);
+                    var ranges = readFrozen(connection, job, stageId, count);
                     requireCoverage(ranges, stage);
                     // A replacement Coordinator does not elect a new plan, but still reopens the
                     // same immutable finalized inputs before any Worker consumes the held layout.
