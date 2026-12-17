@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.exception.RetainedBlobAbsentException;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobPage;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobWindow;
@@ -18,15 +19,6 @@ import java.util.Optional;
 /** One bounded S3 Blob read under the caller's already-admitted query and exact source selection. */
 public final class RetainedBlobReads {
     private RetainedBlobReads() {}
-
-    /** A local check of the retained row population ended the read before any Worker request. */
-    static final class AbsentBeforeDispatch extends IllegalArgumentException {
-        private static final long serialVersionUID = 1L;
-
-        AbsentBeforeDispatch() {
-            super("Unknown stable Blob row");
-        }
-    }
 
     /** Pins only the selected S3 publication; release follows a joined response or proven non-dispatch. */
     public static Optional<BlobPage> readPinnedS3(NativeDatasetReadReceiptPort port, ConnectorMetadata metadata,
@@ -45,7 +37,7 @@ public final class RetainedBlobReads {
         Optional<BlobPage> page;
         try {
             page = port.readBlobWindow(session, target, owner, snapshot, window, worker);
-        } catch (AbsentBeforeDispatch absent) {
+        } catch (RetainedBlobAbsentException absent) {
             var failure = new IllegalArgumentException(absent.getMessage(), absent);
             ResourceCloser.closeAll(failure, release);
             throw failure;

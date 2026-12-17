@@ -129,11 +129,11 @@ public final class DurableSourceReadPreparation {
         return List.copyOf(updated);
     }
 
-    private final org.pangrova.coordinator.generation.NativeIndexWorkerPlacement nativeIndexPlacement =
-            new org.pangrova.coordinator.generation.NativeIndexWorkerPlacement();
+    private final org.pangrova.coordinator.scheduler.placement.NativeIndexWorkerPlacement nativeIndexPlacement =
+            new org.pangrova.coordinator.scheduler.placement.NativeIndexWorkerPlacement();
 
     public void installNativeIndexWorkers(String tenant, java.util.Set<
-            org.pangrova.coordinator.generation.NativeIndexWorkerPlacement.Enrollment> enrolled) {
+            org.pangrova.coordinator.scheduler.placement.NativeIndexWorkerPlacement.Enrollment> enrolled) {
         nativeIndexPlacement.install(tenant, enrolled);
     }
 

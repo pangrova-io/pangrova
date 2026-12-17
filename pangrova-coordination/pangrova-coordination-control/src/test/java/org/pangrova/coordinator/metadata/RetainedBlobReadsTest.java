@@ -3,6 +3,7 @@ package org.pangrova.coordinator.metadata;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.coordinator.exception.RetainedBlobAbsentException;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker;
@@ -46,7 +47,7 @@ class RetainedBlobReadsTest {
 
     @Test
     void rowOutsideThePinnedVersionReleasesThePinWithoutWaitingForWorkerDrain() {
-        var fixture = new Fixture(new RetainedBlobReads.AbsentBeforeDispatch(), Optional.empty());
+        var fixture = new Fixture(new RetainedBlobAbsentException(), Optional.empty());
         assertThatThrownBy(fixture::read).isExactlyInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Unknown stable Blob row");
         assertThat(fixture.calls).containsExactly("pinRetainedSnapshot", "worker", "unpinRetainedSnapshot");

@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.generation;
+package org.pangrova.coordinator.scheduler.placement;
 
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;

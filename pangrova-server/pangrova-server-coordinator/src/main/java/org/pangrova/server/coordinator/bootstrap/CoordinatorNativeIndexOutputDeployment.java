@@ -1,6 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.coordinator.generation.NativeIndexWorkerPlacement.Enrollment;
+import org.pangrova.coordinator.scheduler.placement.NativeIndexWorkerPlacement.Enrollment;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.server.bootstrap.NativeIndexDeploymentInputs;
 import org.pangrova.server.bootstrap.NativeIndexOutputConfiguration;

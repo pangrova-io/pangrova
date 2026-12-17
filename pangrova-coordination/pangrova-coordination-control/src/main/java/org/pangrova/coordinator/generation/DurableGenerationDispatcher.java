@@ -3,6 +3,7 @@ package org.pangrova.coordinator.generation;
 import org.pangrova.coordinator.scheduler.placement.TaskMemoryGrant;
 import org.pangrova.coordinator.enums.ScheduledTaskState;
 import org.pangrova.coordinator.generation.runtime.GenerationDispatchFailure;
+import org.pangrova.coordinator.scheduler.placement.NativeIndexWorkerPlacement;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 
 import org.pangrova.execution.task.DispatchResult;

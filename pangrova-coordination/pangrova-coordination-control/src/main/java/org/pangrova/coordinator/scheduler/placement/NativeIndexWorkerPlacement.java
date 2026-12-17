@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.generation;
+package org.pangrova.coordinator.scheduler.placement;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.worker.WorkerInfo;

@@ -67,6 +67,7 @@ import org.pangrova.protocol.source.SourceCleanupCodec;
 
 import org.pangrova.coordinator.exception.NativeDatasetControlRpcException;
 import org.pangrova.coordinator.exception.NativeDatasetWorkerUnavailableException;
+import org.pangrova.coordinator.exception.RetainedBlobAbsentException;
 
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
@@ -1152,7 +1153,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var worker = target.map(this::resolveRetainedReadWorker);
             var field = stages.retainedBlobField(key, pin, snapshot);
             if (window.rowId() >= field.rows()) {
-                throw new RetainedBlobReads.AbsentBeforeDispatch();
+                throw new RetainedBlobAbsentException();
             }
             var cell = locateBlob(session, key, pin, snapshot, field, window.rowId(), window.column(), worker);
             var result = cell.window(session, window);
