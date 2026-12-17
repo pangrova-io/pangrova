@@ -20,6 +20,7 @@ import java.nio.channels.SeekableByteChannel;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
@@ -107,9 +108,9 @@ public final class LanceCompactionFinalTransfer {
         preflight(accessor, location, original.root(), txn);
         preflight(accessor, location, original.root(), man);
         var transactionReceipt = transferOne(session, txn, TRANSACTION, original.root(), accessor, location,
-                metadata, checkpoint, accounting);
+                metadata::open, checkpoint, accounting);
         var manifestReceipt = transferOne(session, man, MANIFEST, original.root(), accessor, location,
-                metadata, checkpoint, accounting);
+                metadata::open, checkpoint, accounting);
         session.requireActive();
         checkpoint.run();
         return new Uploaded(manifestReceipt, transactionReceipt);
@@ -133,6 +134,48 @@ public final class LanceCompactionFinalTransfer {
         session.requireActive();
         var retained = session.reopenIndexedFinalOutputs();
         var reserved = retained.isEmpty() ? session.reserveIndexedAll(proposal) : retained;
+        return transferIndexedReserved(session, proposal, accessor, location, reserved, frozen::open,
+                checkpoint, accounting);
+    }
+
+    record ResumedIndexed(LanceCompactionIndexCandidate.CompleteInventory inventory, List<ExactReceipt> receipts) {
+        ResumedIndexed {
+            receipts = List.copyOf(receipts);
+        }
+    }
+
+    /** Recheck existing immutable versions after restart, before considering a new SDK remap. */
+    static Optional<ResumedIndexed> resumeIndexed(IndexedFinalObjects session,
+            LanceCompactionAuthority.StageSource source, LanceCompactionAuthority.FinalIdentity identity,
+            ObjectStoreAccessor accessor, ObjectLocation location, Runnable checkpoint, ReadAccounting accounting)
+            throws IOException {
+        Objects.requireNonNull(accounting, "original cumulative readback budget");
+        requireRoute(location, identity, accessor);
+        checkpoint.run();
+        session.requireActive();
+        var retained = session.reopenIndexedFinalOutputs();
+        if (retained.isEmpty()) return Optional.empty();
+        // The SDK allocates a new successor on every remap. Never replace even one recorded member.
+        var inventory = LanceCompactionIndexCandidate.reopen(source, identity,
+                retained.stream().map(row -> row.slot().output()).toList());
+        for (var row : retained) {
+            requireRetryable(row);
+            if (row.state() == CatalogWriteObjectState.RESERVED) {
+                throw new IllegalStateException("Original indexed output still requires its frozen SDK spool");
+            }
+        }
+        var receipts = transferIndexedReserved(session, inventory, accessor, location, retained, ordinal -> {
+            throw new IllegalStateException("Indexed recovery cannot open unacknowledged bytes");
+        }, checkpoint, accounting);
+        return Optional.of(new ResumedIndexed(inventory, receipts));
+    }
+
+    private static List<ExactReceipt> transferIndexedReserved(IndexedFinalObjects session,
+            LanceCompactionIndexCandidate.CompleteInventory proposal, ObjectStoreAccessor accessor,
+            ObjectLocation location, List<Recorded> reserved, FrozenOpener opener, Runnable checkpoint,
+            ReadAccounting accounting) throws IOException {
+        var identity = proposal.index().finalIdentity();
+        var outputs = proposal.outputs();
         var exact = LanceFinalizationObjectClient.requireIndexedReservations(identity, outputs, reserved);
         var ordered = orderIndexedOutputs(identity, outputs, exact, location);
         for (var item : ordered) requireRetryable(item.row());
@@ -140,7 +183,7 @@ public final class LanceCompactionFinalTransfer {
         var receipts = new ArrayList<ExactReceipt>(ordered.size());
         for (var item : ordered) {
             receipts.add(transferOne(session, item.row(), item.ordinal(), identity.root(), accessor, location,
-                    frozen, checkpoint, accounting));
+                    opener, checkpoint, accounting));
         }
         session.requireActive();
         proposal.verifyJoined(receipts, session.verifiedOutputs());
@@ -221,9 +264,14 @@ public final class LanceCompactionFinalTransfer {
         }
     }
 
+    @FunctionalInterface
+    private interface FrozenOpener {
+        SeekableByteChannel open(int ordinal) throws IOException;
+    }
+
     private static ExactReceipt transferOne(MaintenanceStageObjectAuthority.Session session,
             MaintenanceStageObjectAuthority.Recorded row, int ordinal, String root, ObjectStoreAccessor accessor,
-            ObjectLocation location, FrozenMetadata metadata, Runnable checkpoint, ReadAccounting accounting)
+            ObjectLocation location, FrozenOpener opener, Runnable checkpoint, ReadAccounting accounting)
             throws IOException {
         var slot = row.slot();
         var reservation = new OriginalSlot(session, slot, checkpoint);
@@ -232,7 +280,7 @@ public final class LanceCompactionFinalTransfer {
         session.requireActive();
         var verified = verifyRange(slot.output().bytes(), accounting, reserve -> switch (row.state()) {
             case RESERVED -> {
-                try (var bytes = metadata.open(ordinal)) {
+                try (var bytes = opener.open(ordinal)) {
                     yield ReservedObjectTransfer.submitPrepared(accessor, location, path, reservation, bytes,
                             CONTENT_TYPE, reserve);
                 }

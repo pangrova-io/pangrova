@@ -46,6 +46,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LanceIndexedFinalTransferTest {
     private static final String ROOT = "s3://bucket/warehouse/table.lance";
@@ -75,7 +76,8 @@ class LanceIndexedFinalTransferTest {
                 new LanceCompactionFinalJoin.Metadata(identity.manifestUri(), metadata.length, hash),
                 new LanceCompactionFinalJoin.Metadata(identity.transactionUri(), metadata.length, hash),
                 new LanceCompactionFinalJoin.RemappedIndex(successor, 17, List.of(output)));
-        var proposal = initial.freeze(indexedSource(location, source, key), identity);
+        var original = indexedSource(location, source, key);
+        var proposal = initial.freeze(original, identity);
         var rows = proposal.outputs().stream().map(file -> recorded(location, file)).toList();
         var receipts = rows.stream().map(row -> new CatalogObjectMembership.ExactReceipt(
                 row.slot().output().uri(), row.revision().orElseThrow(), row.slot().output().sha256())).toList();
@@ -91,6 +93,32 @@ class LanceIndexedFinalTransferTest {
         assertThat(joined).containsExactly((long) ExactObjectRangeTransfer.MAX_RANGE_BYTES, 11L, 3L, 3L);
         assertThat(physicalReads).containsExactly(index, index,
                 LanceCompactionAuthority.transactionRelativePath(reservation), prepared(INTENT));
+
+        physicalReads.clear();
+        joined.clear();
+        var accessor = provider(location, Map.of(index, bytes, prepared(INTENT), metadata,
+                LanceCompactionAuthority.transactionRelativePath(reservation), metadata), physicalReads);
+        var resumed = LanceCompactionFinalTransfer.resumeIndexed(session(rows, receipts), original, identity,
+                accessor, location, () -> {}, accounting(joined)).orElseThrow();
+        assertThat(resumed.inventory().index().successor()).isEqualTo(successor);
+        assertThat(resumed.receipts()).isEqualTo(result);
+        assertThat(joined).containsExactly((long) ExactObjectRangeTransfer.MAX_RANGE_BYTES, 11L, 3L, 3L);
+        assertThat(physicalReads).containsExactly(index, index,
+                LanceCompactionAuthority.transactionRelativePath(reservation), prepared(INTENT));
+
+        physicalReads.clear();
+        joined.clear();
+        var unfinished = new ArrayList<>(rows);
+        unfinished.set(0, new Recorded(rows.get(0).slot(), CatalogWriteObjectState.RESERVED, Optional.empty()));
+        assertThatThrownBy(() -> LanceCompactionFinalTransfer.resumeIndexed(session(unfinished, receipts), original,
+                identity, accessor, location, () -> {}, accounting(joined))).hasMessageContaining("frozen SDK spool");
+        unfinished.set(0, new Recorded(rows.get(0).slot(), CatalogWriteObjectState.STARTED, Optional.empty()));
+        assertThatThrownBy(() -> LanceCompactionFinalTransfer.resumeIndexed(session(unfinished, receipts), original,
+                identity, accessor, location, () -> {}, accounting(joined))).hasMessageContaining("unknown");
+        assertThat(LanceCompactionFinalTransfer.resumeIndexed(session(List.of(), List.of()), original,
+                identity, accessor, location, () -> {}, accounting(joined))).isEmpty();
+        assertThat(physicalReads).isEmpty();
+        assertThat(joined).isEmpty();
     }
 
     private static LanceCompactionAuthority.StageSource indexedSource(ObjectLocation location,
