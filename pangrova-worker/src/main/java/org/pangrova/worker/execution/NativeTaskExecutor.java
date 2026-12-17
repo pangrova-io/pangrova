@@ -76,6 +76,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private volatile org.pangrova.worker.catalog.NativeScalarReadTaskQualification scalarReadQualification;
     private volatile org.pangrova.worker.catalog.NativeOfficialReadTaskQualification officialReadQualification;
     private volatile org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification historyReadQualification;
+    private volatile org.pangrova.worker.catalog.NativeRetainedBlobResultQualification retainedBlobResult;
     private volatile org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification paimonOssLogicalRead;
     private volatile org.pangrova.worker.catalog.NativeIcebergEqualityReadQualification icebergEqualityRead;
     private volatile org.pangrova.worker.catalog.NativeIcebergEqualityReadQualification icebergMixedRead;
@@ -108,6 +109,16 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             throw new IllegalStateException("Original retained event read already qualified");
         }
         historyReadQualification = java.util.Objects.requireNonNull(qualification);
+    }
+
+    /** Install only the trusted, independently enrolled S3 Blob result role. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installRetainedBlobResultQualification(
+            org.pangrova.worker.catalog.NativeRetainedBlobResultQualification qualification) {
+        if (retainedBlobResult != null) {
+            throw new IllegalStateException("Original retained Blob role already installed");
+        }
+        retainedBlobResult = java.util.Objects.requireNonNull(qualification);
     }
 
     /** Installs only the independently verified original Paimon OSS logical READ role. */
@@ -283,6 +294,11 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         if (org.pangrova.protocol.catalog.PaimonOssLogicalReadContract.containsCandidate(request)) {
             return java.util.Optional.ofNullable(paimonOssLogicalRead).orElseThrow(() ->
                     new IllegalStateException("No qualified original Paimon OSS logical READ task owner"))
+                    .prepare(request, catalogRuntime);
+        }
+        if (org.pangrova.protocol.catalog.RetainedBlobReadContract.directLeaf(request).isPresent()) {
+            return java.util.Optional.ofNullable(retainedBlobResult).orElseThrow(() ->
+                    new IllegalStateException("No independently qualified original retained Blob result owner"))
                     .prepare(request, catalogRuntime);
         }
         if (org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification.containsHistory(request)) {

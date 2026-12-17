@@ -412,6 +412,12 @@ public final class CoordinatorBootstrap {
                 ha.haService(),
                 secretResolver, dataCatalog.stores(), modelAuthority, paimonSourceAuthority,
                 releasePolicies);
+        if (blobFlightRole != null) {
+            if (metadataDataSource == null || ha.haService() == null) {
+                throw new IllegalStateException("Original Blob Flight requires the durable Dataset query owner");
+            }
+            result.configureBlobFlight(blobFlightRole);
+        }
         var originalRoles = new java.util.ArrayList<
                 org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime>();
         if (originalSdkWriteDeployment != null) {
@@ -1046,6 +1052,20 @@ public final class CoordinatorBootstrap {
                 acceptance.cohorts(), verified.observedArtifacts().inventorySha256());
     }
 
+    private org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole blobFlightRole;
+
+    synchronized void configureBlobFlight(TrustedReleaseEvidence.VerifiedRole verified) {
+        if (blobFlightRole != null || !lifecycle.canConfigureStartup() || !config.role().isQuery()
+                || !config.metadataEnabled() || config.transport().fileCustodyPeerRoster().isEmpty()
+                || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+            throw new IllegalStateException("Original Blob Flight requires authenticated durable Dataset ownership");
+        }
+        config.requireAuthenticatedTenancy();
+        blobFlightRole = new org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole(
+                org.pangrova.server.bootstrap.VerifiedDatasetDeployment.blobFlightWorkerId(verified),
+                verified.acceptance().acceptanceSha256(), verified.observedArtifacts().inventorySha256());
+    }
+
     synchronized void configureRetainedStageFileRead(CoordinatorRetainedStageFileDeployment installed) {
         if (retainedStageFileRead != null || !lifecycle.canConfigureStartup()) {
             throw new IllegalStateException("Retained FILE read must be configured once before startup");
@@ -1309,7 +1329,8 @@ public final class CoordinatorBootstrap {
                         metadataDataSource)::retain, events,
                         config.realtimeEventIoBudget().enabled()
                                 ? nativeDatasetControl::requireRealtimeEventProof : null,
-                        query::proveOriginalHistoryRead);
+                        query::proveOriginalHistoryRead,
+                        blobFlightRole == null ? null : query::proveOriginalRetainedBlobResult);
     }
 
     java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange>

@@ -332,6 +332,51 @@ public final class DatasetClient {
         return cell;
     }
 
+    /**
+     * Opens a single retained Blob row directly from the qualified Worker. The first two columns are
+     * SHA-256 bytes for the Dataset and source manifests, then nullable size and raw binary. The caller
+     * must reach successful completion before relying on the result; closing early requests cleanup.
+     */
+    public DatasetReadCursor openBlobFlight(DatasetVersionStatus status,
+            org.pangrova.common.client.dataset.DatasetBlobWindow window, Duration timeout) {
+        requireSnapshot(status);
+        requireRetained(status);
+        Objects.requireNonNull(window);
+        if (status.sourceVersions().size() != 1 || !status.columns().contains(window.column())) {
+            throw new IllegalArgumentException("Blob Flight requires one retained source and a projected column");
+        }
+        var request = Map.of("manifestSha256", status.manifestSha256(), "column", window.column(),
+                "rowId", window.rowId(), "offset", window.offset(), "length", window.length());
+        return open(status, null, List.of("manifest_sha256", "source_manifest_sha256", "size_bytes", "data"),
+                versionPath(status.id()) + "/blob-flight", request, node -> DatasetReadWire.snapshot(node, status),
+                new QueryObservation(timeout));
+    }
+
+    /** Immutable binary result returned only after the exact one-row Worker stream reached committed EOF. */
+    public record RetainedBlobFlightCell(String sourceManifestSha256, Long sizeBytes, byte[] data) {
+        public RetainedBlobFlightCell {
+            data = data == null ? null : data.clone();
+        }
+
+        @Override
+        public byte[] data() { return data == null ? null : data.clone(); }
+    }
+
+    /** Reads exactly one committed bounded Blob window without transferring its bytes through REST. */
+    public RetainedBlobFlightCell readBlobWindowFlight(DatasetVersionStatus status,
+            org.pangrova.common.client.dataset.DatasetBlobWindow window, Duration timeout) {
+        try (var cursor = openBlobFlight(status, window, timeout)) {
+            DatasetBlobWire.requireFlightSchema(cursor.columns());
+            if (!cursor.next()) throw DatasetReadWire.invalid("Retained Blob Flight returned no result row");
+            var cell = DatasetBlobWire.binary(cursor.value(0), cursor.value(1), cursor.value(2), cursor.value(3),
+                    status.manifestSha256(), window);
+            if (cursor.next() || cursor.completion().isEmpty()) {
+                throw DatasetReadWire.invalid("Retained Blob Flight requires one committed result row");
+            }
+            return cell;
+        }
+    }
+
     /** The application owns an uncommitted draft; never publish rows before a successful candidate return. */
     public interface PhysicalPageDraft {
         void schema(List<ColumnDescriptor> projection, ResultSchemaIdentity identity);

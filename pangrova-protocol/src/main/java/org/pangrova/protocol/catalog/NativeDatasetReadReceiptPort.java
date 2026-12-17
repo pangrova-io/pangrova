@@ -250,6 +250,14 @@ public interface NativeDatasetReadReceiptPort {
         throw new UnsupportedOperationException("No retained Blob reader");
     }
 
+    /** Freeze the same selected S3 cell for direct Worker output without fetching its result payload. */
+    default org.pangrova.protocol.v2.RetainedBlobReadDetail planBlobResult(ConnectorSession session,
+            SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, BlobWindow window,
+            org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker target,
+            com.google.protobuf.ByteString datasetManifest) {
+        throw new UnsupportedOperationException("No retained Blob result planner");
+    }
+
     /** Pin and read the explicitly selected sealed publication through its independently enrolled Worker. */
     default Optional<BlobPage> readOriginalBlobWindow(ConnectorSession session, SourceTableKey key,
             AcceptedSourceSnapshot snapshot, BlobWindow window,

@@ -102,6 +102,15 @@ final class QueryBootstrap {
     private final org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores;
     private final CurrentModelAuthority modelAuthority;
     private final java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority;
+    private org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole blobFlightRole;
+
+    void configureBlobFlight(org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole verified) {
+        if (blobFlightRole != null || trainingDatasetReads != null) {
+            throw new IllegalStateException("Blob Flight must be bound before Dataset query startup");
+        }
+        blobFlightRole = java.util.Objects.requireNonNull(verified);
+    }
+
     private final CoordinatorQueryReleasePolicies releasePolicies;
     private final PostgresGenerationStores artifactStores;
 
@@ -567,7 +576,8 @@ final class QueryBootstrap {
                     stateJournal::appendTaskIssuancesSync,
                     java.time.Duration.ofSeconds(config.effectiveTaskTimeoutSeconds()), java.time.Clock.systemUTC(),
                     releasePolicies.retainedRealtimeHistory(), executionId -> writeCommitJournal == null
-                            ? java.util.Optional.empty() : writeCommitJournal.getReceipt(executionId));
+                            ? java.util.Optional.empty() : writeCommitJournal.getReceipt(executionId),
+                    java.util.Optional.ofNullable(blobFlightRole));
         }
         startTimeoutScheduler();
         terminalCleanupExecutor = ManagedExecutorFactory.newBoundedThreadPool(
@@ -1147,6 +1157,16 @@ final class QueryBootstrap {
 
     org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource() {
         return moduleBootstrap == null ? null : moduleBootstrap.getLineageResource();
+    }
+
+    org.pangrova.protocol.http.TaskFileCustodyReply proveOriginalRetainedBlobResult(
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
+            org.pangrova.protocol.http.TaskFileCustodyRequest proof,
+            org.pangrova.protocol.v2.TaskRequest retained) {
+        if (trainingDatasetReads == null || blobFlightRole == null) {
+            throw new IllegalStateException("Original retained Blob query owner is not installed");
+        }
+        return trainingDatasetReads.proveOriginalRetainedBlobResult(peer, proof, retained);
     }
 
     org.pangrova.protocol.http.TaskFileCustodyReply proveOriginalHistoryRead(

@@ -87,7 +87,8 @@ public final class TrustedReleaseEvidence {
                         DATASET_TERMINAL_EXPORT, DATASET_COMPUTE_EXPORT,
                         DATASET_PUBLIC_MATERIALIZED -> MAX_DATASET_COHORTS;
                 case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
-                        OSS_RETAINED_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_READ, LANCE_GENERATED_SOURCE,
+                        OSS_RETAINED_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT,
+                        LANCE_GENERATED_SOURCE,
                         LANCE_EXTERNAL_REGISTRATION,
                         LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION, FILE_FROZEN_STAGE_READ,
                         FILE_RETAINED_STAGE_QUERY_READ, FILE_STAGE_DISPLACED_RETIREMENT,
@@ -148,6 +149,11 @@ public final class TrustedReleaseEvidence {
             if (role == TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ
                     && !cohorts.equals(Set.of("LANCE"))) {
                 throw new IllegalArgumentException("Public S3 Blob read requires its exact Lance cohort");
+            }
+            if (role == TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT
+                    && (cohorts.size() != 1 || cohorts.stream().anyMatch(
+                            cohort -> !cohort.matches("LANCE:S3:RETAINED_BLOB_FLIGHT_V1:[A-Za-z0-9._-]{1,128}")))) {
+                throw new IllegalArgumentException("Public S3 Blob Flight requires its independently verified Worker");
             }
             if (role == TrustedReleaseRole.FILE_FROZEN_STAGE_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("FILE:FROZEN_READ_V1:[0-9a-f]{64}"))) {

@@ -356,7 +356,7 @@ public final class NativeLanceBlobCodec {
         return payload;
     }
 
-    private static void requirePayload(AcceptedSourceSnapshot snapshot, LanceBlobDescriptor descriptor,
+    static void requirePayload(AcceptedSourceSnapshot snapshot, LanceBlobDescriptor descriptor,
             LanceReadObjectReceipt payload) {
         var receipt = NativeDatasetReadReceiptCodec.decodeObject(snapshot.datasetUri(), payload);
         var member = receipt.toMembershipReceipt(new CatalogObjectMembership.Scope(

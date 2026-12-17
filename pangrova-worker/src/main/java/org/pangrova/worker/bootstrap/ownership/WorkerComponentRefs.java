@@ -177,6 +177,19 @@ public final class WorkerComponentRefs {
         return realtimeHistoryQualification;
     }
 
+    private org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment retainedBlobEnrollment;
+
+    public java.util.Optional<org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment>
+            retainedBlobEnrollment() {
+        return java.util.Optional.ofNullable(retainedBlobEnrollment);
+    }
+
+    public void setRetainedBlobEnrollment(
+            org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment enrolled) {
+        if (retainedBlobEnrollment != null) throw new IllegalStateException("Retained Blob Flight already enrolled");
+        retainedBlobEnrollment = java.util.Objects.requireNonNull(enrolled);
+    }
+
     /** Install the existing independently qualified history read owner. */
     public void setRealtimeHistoryQualification(
             org.pangrova.worker.dataset.NativeRealtimeHistoryControl.Qualification qualification) {

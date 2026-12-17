@@ -91,6 +91,31 @@ final class DatasetReadPageTasks {
                 .build());
     }
 
+    /** The original Dataset snapshot gets one exact direct Binary Worker result and no other I/O grant. */
+    static SubmitTaskRequest retainedBlob(QuerySession session, org.pangrova.protocol.v2.RetainedBlobReadDetail read,
+            StageResourceGrant offered, ReadRequest lease, Instant now) {
+        long required = read.getSelection().getObjectReadBudgetBytes();
+        if (!fitsPage(offered, required) || offered.getNativeMemoryBytes() <= read.getRangeLength()
+                || offered.getShuffleBufferBytes() <= read.getRangeLength()
+                || lease.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || !lease.readId().equals(session.queryId()) || !lease.key().id().tenantId().equals(session.tenantId())
+                || !lease.principal().equals(session.userIdentity().principal())) {
+            throw new IllegalArgumentException("Retained Blob result differs from the original Dataset grant");
+        }
+        var grant = offered.toBuilder().setCpuSlots(1).setObjectStoreReadBytes(required).setObjectStoreWriteBytes(0)
+                .setShuffleSendBytes(0).setShuffleReceiveBytes(0).build();
+        var plan = org.pangrova.protocol.catalog.RetainedBlobReadContract.plan(read).toByteArray();
+        var request = TaskRequestFactory.buildLeafTaskRequest(new TaskRequestFactory.LeafTask(
+                new StageExecutionContext.Live(session), new TaskRequestFactory.FrozenStagePlan(plan),
+                new TaskStage(0, TaskPurpose.OUTPUT), 0, grant, List.of(), null, List.of(),
+                new StageTaskDeadline(lease.expiresAt().toEpochMilli(), now), TaskAttemptDescriptor.of(1, 0),
+                List.of(), null, List.of()));
+        var canonical = request.taskRequest();
+        return request.withBoundTask(canonical.toBuilder().setAttempt(canonical.getAttempt().toBuilder()
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(lease.ownerId())
+                        .setOwnerIncarnation(lease.ownerIncarnation()).setFencingToken(lease.ownerFence()))).build());
+    }
+
     private static SubmitTaskRequest physicalPageTask(QuerySession session, byte[] page, DataSplit split,
             long objectBytes, StageResourceGrant grant, ReadRequest lease,
             List<ResultColumnLogicalType> originalTypes, Instant now) {

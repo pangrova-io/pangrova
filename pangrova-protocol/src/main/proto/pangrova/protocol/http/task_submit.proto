@@ -154,6 +154,7 @@ message TaskFileCustodyRequest {
     EMPTY_TRANSACTION = 3;
     EVENT_FRAGMENT = 4;
     HISTORY_READ = 5;
+    RETAINED_BLOB_RESULT = 6;
   }
   Role role = 8;
   // Event-only original source interval and content identity; never the Arrow payload.
@@ -172,6 +173,7 @@ message TaskFileCustodyRequest {
     FileReadback confirm = 7;
     FileStartRequest reserve_event = 12;
     RealtimeHistoryReadProofRequest prove_history_read = 13;
+    RetainedBlobResultProof prove_retained_blob_result = 14;
   }
 }
 
@@ -184,6 +186,14 @@ message RealtimeHistoryReadProofRequest {
 message RealtimeHistoryReadProof {
   bytes selection_sha256 = 1;
   bytes source_manifest_sha256 = 2;
+}
+
+// Exact independent read-only proof over the original published Dataset and selected carrier.
+message RetainedBlobResultProof {
+  bytes detail_sha256 = 1;
+  bytes dataset_manifest_sha256 = 2;
+  bytes source_manifest_sha256 = 3;
+  bytes exact_revision_scope_sha256 = 4;
 }
 
 message FileStartRequest {}
@@ -203,6 +213,7 @@ message TaskFileCustodyReply {
     pangrova.protocol.v2.ExactObjectRevisionRef verified = 5;
     EventFileReservation event_reservation = 6;
     RealtimeHistoryReadProof history_read = 7;
+    RetainedBlobResultProof retained_blob_result = 8;
   }
 }
 

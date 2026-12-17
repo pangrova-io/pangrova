@@ -30,6 +30,7 @@
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "engine/velox/plan/GenerateSeriesOperator.h"
 #include "capabilities/artifact/TrainingReadOperator.h"
+#include "lance/LanceRetainedBlobResultOperator.h"
 #include "engine/velox/plan/MaintenanceSortInput.h"
 #include "engine/velox/plan/LateralTableFunctionOperator.h"
 #include "engine/velox/plan/RetrievalMergeOperator.h"
@@ -396,6 +397,7 @@ void NativeEngineLifecycle::registerVeloxFunctions() {
   // Register custom table function operators with Velox's execution framework.
   registerProcessEntry([] { pangrova::velox::registerGenerateSeriesOperator(); });
   registerProcessEntry([] { pangrova::artifact::registerTrainingReadOperator(); });
+  registerProcessEntry([] { pangrova::lance::registerLanceRetainedBlobResultOperator(); });
   registerProcessEntry([] { pangrova::velox::registerMaintenanceSortInputOperator(); });
   registerProcessEntry([] { pangrova::velox::registerLateralTableFunctionOperator(); });
   registerProcessEntry([] { pangrova::velox::registerRetrievalMergeOperator(); });

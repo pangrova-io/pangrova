@@ -6,6 +6,7 @@ option java_multiple_files = true;
 
 import "pangrova/protocol/v2/capability.proto";
 import "pangrova/protocol/v2/common.proto";
+import "pangrova/protocol/v2/connector.proto";
 import "pangrova/protocol/v2/execution_binding.proto";
 import "pangrova/protocol/v2/model.proto";
 import "substrait/algebra.proto";
@@ -181,6 +182,20 @@ message TrainingReadDetail {
   ArtifactStorageAuthority storage_authority = 14;
 }
 
+// One bounded S3 cell from a retained Dataset. Only the Coordinator builds
+// this from its held physical selection. TaskRequest owns execution identity,
+// the Worker incarnation, progress/cancellation, and all resource grants.
+message RetainedBlobReadDetail {
+  string plan_node_id = 1;
+  bytes dataset_manifest_sha256 = 2;
+  LanceBlobSelection selection = 3;
+  LanceBlobPlanResult original_plan = 4;
+  LanceReadObjectReceipt payload = 5;
+  uint64 range_offset = 6;
+  uint32 range_length = 7;
+  substrait.NamedStruct output_schema = 8;
+}
+
 message RelationDetailEnvelope {
   uint32 schema_version = 1;
   oneof detail {
@@ -194,5 +209,6 @@ message RelationDetailEnvelope {
     ArtifactBuildDetail artifact_build = 17;
     EnforceSingleRowDetail enforce_single_row = 18;
     TrainingReadDetail training_read = 19;
+    RetainedBlobReadDetail retained_blob_read = 20;
   }
 }

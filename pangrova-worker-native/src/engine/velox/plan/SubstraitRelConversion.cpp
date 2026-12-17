@@ -24,6 +24,7 @@
 #include "capabilities/artifact/GeneratedValueSegment.h"
 #include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/artifact/TrainingReadOperator.h"
+#include "lance/LanceRetainedBlobResultOperator.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "engine/executor/NativeUnsupportedFeatureException.h"
 #include "engine/velox/connector/PangrovaTableHandle.h"
@@ -148,6 +149,14 @@ VeloxPlanConverter::convertExtensionLeafRel(
         detail, convertNamedStruct(detail.source_schema()),
         physicalRowType(convertNamedStruct(detail.output_schema())),
         training_read_context_);
+  }
+  if (envelope.has_retained_blob_read()) {
+    if (!retained_blob_context_ || ext_rel.has_common()) {
+      throw std::runtime_error("Retained Blob read requires its independently admitted direct result task");
+    }
+    const auto& detail = envelope.retained_blob_read();
+    return std::make_shared<lance::LanceRetainedBlobResultNode>(detail,
+        physicalRowType(convertNamedStruct(detail.output_schema())), retained_blob_context_);
   }
   if (!envelope.has_exchange_input()) {
     throw std::runtime_error(

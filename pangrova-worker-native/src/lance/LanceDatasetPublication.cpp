@@ -1,4 +1,5 @@
 #include "lance/LanceDatasetPublication.h"
+#include "lance/RetainedBlobWindowPlan.h"
 #include "lance/LanceBlobCandidateVersion.h"
 #include "lance/LanceOssBlobRead.h"
 #include "lance/LanceStorageContext.h"
@@ -23,7 +24,12 @@
 #include "google/protobuf/unknown_field_set.h"
 #include "lance_c_ffi.h"
 #include "engine/observability/PangrovaLog.h"
+#include "engine/resource/BoundedCallVersionReader.h"
+#include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/resource/s3/S3ScopedVersionReader.h"
+#include "lance/LanceOriginalReadOwners.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
+#include "pangrova/protocol/v2/plan_extension.pb.h"
 
 namespace pangrova::lance {
 namespace {
@@ -1120,11 +1126,7 @@ Result blobCommand(const Request& request, const std::string& storageBinding, Ca
   validateKnownFields(result);
   return result;
 }
-template <typename Request, typename Result>
-Result ossBlobCommand(const Request& request, const std::string& storageBinding,
-    const proto::LanceReadObjectReceipt* payload, const OssBlobJoinedCall& call) {
-  ensureRuntime();
-  const auto& selection = request.selection();
+auto blobReadRoster(const proto::LanceBlobSelection& selection, const proto::LanceReadObjectReceipt* payload) {
   std::vector<const proto::LanceReadObjectReceipt*> members{&selection.manifest()};
   for (const auto& descriptor : selection.descriptor_objects()) members.push_back(&descriptor);
   if (payload) {
@@ -1132,8 +1134,17 @@ Result ossBlobCommand(const Request& request, const std::string& storageBinding,
         [&](auto* original) { return original->relative_path() == payload->relative_path(); });
     if (carrier == members.end()) members.push_back(payload);
     else require(canonical(**carrier) == canonical(*payload),
-        "Original OSS Blob payload differs from its retained descriptor carrier");
+        "Original Blob payload differs from its retained descriptor carrier");
   }
+  return members;
+}
+
+template <typename Request, typename Result>
+Result ossBlobCommand(const Request& request, const std::string& storageBinding,
+    const proto::LanceReadObjectReceipt* payload, const OssBlobJoinedCall& call) {
+  ensureRuntime();
+  const auto& selection = request.selection();
+  const auto members = blobReadRoster(selection, payload);
   const auto bytes = canonical(request);
   const auto response = runQualifiedOssBlobRead(selection.accepted_snapshot(), members, request.security(),
       request.deadline_epoch_ms(), selection.object_read_budget_bytes(), bytes, sha256(bytes), storageBinding, call);
@@ -1141,6 +1152,63 @@ Result ossBlobCommand(const Request& request, const std::string& storageBinding,
   require(result.ParseFromString(response), "Original OSS Blob returned an invalid bounded result");
   validateKnownFields(result);
   return result;
+}
+template <typename Request, typename Result>
+Result joinedS3BlobCommand(const Request& request, const std::string& storageBinding,
+    const proto::LanceReadObjectReceipt* payload,
+    const std::shared_ptr<resource::TaskObjectReadBudget>& live, decltype(&lance_ffi_blob_plan_from_joined) call) {
+  using namespace resource;
+  ensureRuntime();
+  proto::ObjectStoreExecutionBinding storage;
+  const auto& selection = request.selection();
+  const auto& accepted = selection.accepted_snapshot();
+  require(live && !live->stopped() && live->tenantId() == accepted.tenant_id() &&
+      storage.ParseFromString(storageBinding) && storage.has_s3() && !storage.has_oss(),
+      "Retained Blob has no original Native S3 task owner");
+  const auto members = blobReadRoster(selection, payload);
+  const LanceStorageContext authority(storageBinding);
+  constexpr uint32_t kMaxBlobProviderCalls = 8192;
+  const auto calls = std::make_shared<std::atomic_uint32_t>(kMaxBlobProviderCalls);
+  const auto until = StorageReadLease::Deadline::max();
+  const auto lease = std::make_shared<StorageReadLease>(live, until, 1, kExactReadRangeBytes);
+  struct Response {
+    LanceCBuffer buffer{};
+    ~Response() { lance_ffi_buffer_free(buffer); }
+  } response;
+  try {
+    LanceOriginalReadOwners owners(accepted, members, storage, accepted.tenant_id(), lease,
+        request.deadline_epoch_ms(), until, [&](const auto& original) {
+          auto reader = openScopedS3RetainedReader(authority.get(), accepted, original, storage, accepted.tenant_id());
+          return std::make_unique<BoundedCallVersionReader>(std::move(reader), calls);
+        });
+    const auto bytes = canonical(request);
+    auto slots = owners.slots();
+    const auto result = call(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(),
+        slots.data(), slots.size(), &response.buffer);
+    require(result == 0 && response.buffer.data && response.buffer.len > 0 &&
+        response.buffer.len <= kMaxMetadataBytes, "Retained Blob exact read did not join");
+  } catch (...) {
+    lease->revokeAndDrain();
+    throw;
+  }
+  lease->revokeAndDrain();
+  Result result;
+  require(!live->stopped() && result.ParseFromArray(response.buffer.data, response.buffer.len),
+      "Retained Blob exact task has no current joined response");
+  validateKnownFields(result);
+  return result;
+}
+
+void validateBlobReadResult(const proto::LanceBlobReadRequest& request, const proto::LanceBlobReadResult& result) {
+  const auto& original = request.original_plan();
+  const auto size = original.blob_descriptor().length();
+  require(result.sdk_joined() && checksum(result.selection_sha256()) && checksum(result.plan_sha256()) &&
+      canonical(result.selection_sha256()) == canonical(original.selection_sha256()) &&
+      equal(sha256(canonical(original)), result.plan_sha256().digest()) &&
+      result.range_offset() == request.range_offset() && result.blob_size() == size &&
+      result.data().size() == request.range_length() &&
+      result.eof() == (request.range_offset() + request.range_length() == size),
+      "Blob range result differs from its exact original plan");
 }
 } // namespace
 
@@ -1174,14 +1242,69 @@ proto::LanceBlobReadResult LanceDatasetPublication::readBlob(
           request, storageBinding, &request.payload(), lance_ffi_blob_read_from_joined)
       : blobCommand<proto::LanceBlobReadRequest, proto::LanceBlobReadResult>(
           request, storageBinding, lance_ffi_blob_read);
-  require(result.sdk_joined() && checksum(result.selection_sha256()) && checksum(result.plan_sha256()) &&
-      canonical(result.selection_sha256()) == canonical(request.original_plan().selection_sha256()) &&
-      equal(sha256(canonical(request.original_plan())), result.plan_sha256().digest()) &&
-      result.range_offset() == request.range_offset() && result.blob_size() == descriptor.length() &&
-      result.data().size() == request.range_length() &&
-      result.eof() == (request.range_offset() + request.range_length() == descriptor.length()),
-      "Blob range result differs from its exact original plan");
+  validateBlobReadResult(request, result);
   return result;
+}
+
+std::optional<RetainedBlobWindowValue> LanceDatasetPublication::readRetainedBlobWindow(
+    const proto::RetainedBlobReadDetail& read, const proto::ExecutionCallbackContext& task,
+    const std::string& storageBinding, const std::shared_ptr<resource::TaskObjectReadBudget>& live) {
+  validateKnownFields(read);
+  const auto& selection = read.selection();
+  const auto& snapshot = selection.accepted_snapshot();
+  const auto& original = read.original_plan();
+  const auto& attempt = task.attempt();
+  require(read.has_selection() && read.has_original_plan() &&
+      read.dataset_manifest_sha256().size() == 32 && text(selection.field_name(), 8192) &&
+      selection.field_name() == original.field_name() && snapshot.has_catalog() &&
+      snapshot.dataset_uri().starts_with("s3://") &&
+      !storageBinding.empty() && snapshot.tenant_id() == task.security().tenant_id() &&
+      text(task.security().principal()) && text(attempt.query_or_job_id()) && text(attempt.task_id()) &&
+      attempt.has_worker_execution_identity() && attempt.has_execution_owner() &&
+      attempt.stage_id() == 0 && attempt.partition_id() == 0 &&
+      selection.object_read_budget_bytes() == task.resource_grant().object_store_read_bytes() &&
+      live && selection.object_read_budget_bytes() == live->admittedReadBytes() && !live->stopped() &&
+      task.resource_grant().object_store_write_bytes() == 0 &&
+      read.range_length() <= 64 * 1024,
+      "Retained Blob result differs from its admitted direct read task");
+  validateBlobPlan(selection, original);
+
+  const auto bind = [&](auto& request) {
+    *request.mutable_catalog() = snapshot.catalog();
+    *request.mutable_security() = task.security();
+    request.set_execution_id(attempt.query_or_job_id());
+    *request.mutable_execution_owner() = attempt.execution_owner();
+    request.set_control_epoch(attempt.control_epoch());
+    request.set_deadline_epoch_ms(task.deadline_epoch_ms());
+    *request.mutable_selection() = selection;
+  };
+  const auto size = original.is_null() ? 0 : original.blob_descriptor().length();
+  const auto plan = planRetainedBlobWindow(
+      original.is_null(), size, read.range_offset(), read.range_length(), read.has_payload());
+  require(plan.has_value(), "Retained Blob result differs from its original range or carrier");
+  if (*plan != RetainedBlobWindowMode::Carrier) {
+    // A NULL or zero-length interior window still proves its descriptor
+    // from the retained snapshot; no second result owner or range read.
+    proto::LanceBlobPlanRequest request;
+    bind(request);
+    validateBlobSelection(request);
+    const auto observed = joinedS3BlobCommand<proto::LanceBlobPlanRequest, proto::LanceBlobPlanResult>(
+        request, storageBinding, nullptr, live, lance_ffi_blob_plan_from_joined);
+    require(canonical(observed) == canonical(original), "Retained Blob descriptor changed before delivery");
+    if (*plan == RetainedBlobWindowMode::NullDescriptor) return std::nullopt;
+    return RetainedBlobWindowValue{size, {}};
+  }
+  proto::LanceBlobReadRequest request;
+  bind(request);
+  *request.mutable_original_plan() = original;
+  *request.mutable_payload() = read.payload();
+  request.set_range_offset(read.range_offset());
+  request.set_range_length(read.range_length());
+  validateBlobSelection(request);
+  auto result = joinedS3BlobCommand<proto::LanceBlobReadRequest, proto::LanceBlobReadResult>(
+      request, storageBinding, &request.payload(), live, lance_ffi_blob_read_from_joined);
+  validateBlobReadResult(request, result);
+  return RetainedBlobWindowValue{result.blob_size(), std::move(*result.mutable_data())};
 }
 
 proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandidate(

@@ -2,10 +2,14 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 struct ArrowSchema;
+
+namespace pangrova::resource { class TaskObjectReadBudget; }
 
 namespace pangrova::protocol::v2 {
 class DatasetSchemaFingerprintRequest;
@@ -29,6 +33,8 @@ class LanceBlobPlanRequest;
 class LanceBlobPlanResult;
 class LanceBlobReadRequest;
 class LanceBlobReadResult;
+class RetainedBlobReadDetail;
+class ExecutionCallbackContext;
 class LanceExternalManifestObservationRequest;
 class LanceExternalManifestObservationResult;
 class LanceBlobCandidateObserveRequest;
@@ -36,6 +42,11 @@ class LanceBlobCandidateObserveResult;
 }
 
 namespace pangrova::lance {
+
+struct RetainedBlobWindowValue {
+  uint64_t size_bytes;
+  std::string data;
+};
 
 /** Metadata-only validation and publication through the canonical Lance ABI. */
 class LanceDatasetPublication final {
@@ -68,6 +79,11 @@ class LanceDatasetPublication final {
       const protocol::v2::LanceBlobPlanRequest& request, const std::string& storageBinding);
   static protocol::v2::LanceBlobReadResult readBlob(
       const protocol::v2::LanceBlobReadRequest& request, const std::string& storageBinding);
+  /** One joined read under an existing admitted output task. Nullopt is a verified NULL cell. */
+  static std::optional<RetainedBlobWindowValue> readRetainedBlobWindow(
+      const protocol::v2::RetainedBlobReadDetail& read,
+      const protocol::v2::ExecutionCallbackContext& task, const std::string& storageBinding,
+      const std::shared_ptr<resource::TaskObjectReadBudget>& live);
   /** Metadata-only external format observation. No storage or managed membership is opened. */
   static protocol::v2::LanceExternalManifestObservationResult observeExternalManifest(
       const protocol::v2::LanceExternalManifestObservationRequest& request);

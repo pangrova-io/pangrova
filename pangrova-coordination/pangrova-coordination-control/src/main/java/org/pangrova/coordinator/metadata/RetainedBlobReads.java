@@ -26,6 +26,24 @@ public final class RetainedBlobReads {
     public static Optional<BlobPage> readPinnedS3(NativeDatasetReadReceiptPort port, ConnectorMetadata metadata,
             ConnectorSession session, QualifiedTableName name, SourceTableKey target, AcceptedSourceSnapshot snapshot,
             BlobWindow window, TableIdentity identity, Optional<RetainedReadWorker> worker) {
+        return withS3Pin(metadata, session, name, snapshot, identity,
+                owner -> port.readBlobWindow(session, target, owner, snapshot, window, worker));
+    }
+
+    /** Planning reuses the exact same query-scoped pin; the durable Dataset read lease owns later dispatch. */
+    public static org.pangrova.protocol.v2.RetainedBlobReadDetail planPinnedS3(NativeDatasetReadReceiptPort port,
+            ConnectorMetadata metadata, ConnectorSession session, QualifiedTableName name, SourceTableKey target,
+            AcceptedSourceSnapshot snapshot, BlobWindow window, TableIdentity identity, RetainedReadWorker worker,
+            ByteString datasetManifest) {
+        var result = withS3Pin(metadata, session, name, snapshot, identity,
+                owner -> port.planBlobResult(session, target, owner, snapshot, window, worker, datasetManifest));
+        org.pangrova.protocol.catalog.RetainedBlobReadContract.requireSelection(result);
+        return result;
+    }
+
+    private static <T> T withS3Pin(ConnectorMetadata metadata, ConnectorSession session, QualifiedTableName name,
+            AcceptedSourceSnapshot snapshot, TableIdentity identity,
+            java.util.function.Function<SnapshotPinOwner, T> action) {
         if (!snapshot.datasetUri().startsWith("s3://")) {
             throw new IllegalArgumentException("Pinned Blob reads require a managed S3 publication");
         }
@@ -36,7 +54,7 @@ public final class RetainedBlobReads {
         provider.pinRetainedSnapshot(name.catalog(), name.schema(), name.table(), version, owner, identity);
         Runnable release = () -> provider.unpinRetainedSnapshot(
                 name.catalog(), name.schema(), name.table(), version, owner, identity);
-        return joinedWindow(() -> port.readBlobWindow(session, target, owner, snapshot, window, worker), release);
+        return joinedPinnedActivity(() -> action.apply(owner), release);
     }
 
     /** Only an interior zero-length probe is descriptor-only. Exact EOF rejoins the retained SDK carrier. */
@@ -50,7 +68,11 @@ public final class RetainedBlobReads {
 
     /** Release only the window's own hold after a join, or a row check proven before dispatch. */
     static Optional<BlobPage> joinedWindow(Supplier<Optional<BlobPage>> read, Runnable release) {
-        Optional<BlobPage> page;
+        return joinedPinnedActivity(read, release);
+    }
+
+    private static <T> T joinedPinnedActivity(Supplier<T> read, Runnable release) {
+        T page;
         try {
             page = read.get();
         } catch (RetainedBlobAbsentException absent) {

@@ -767,6 +767,38 @@ final class IndependentLocalProcesses implements AutoCloseable {
         restartQueryCoordinator();
     }
 
+    /** Enroll the actual Worker first, then restart the query Coordinator with its exact mTLS roster. */
+    org.pangrova.protocol.v2.WorkerExecutionIdentity restartWithPublicLanceBlobFlightFixture(
+            Path pageReport, Path blobReport, Path flightEnrollmentReport) throws Exception {
+        String id = workerId(1);
+        var registration = acceptedWorkers.get(id).request();
+        var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
+        var args = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts,
+                System.getProperty("pangrova.e2e.local.source-commit"),
+                role -> role == TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT
+                        ? "LANCE:S3:RETAINED_BLOB_FLIGHT_V1:" + id : "LANCE",
+                Map.of(TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON, pageReport,
+                        TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ, blobReport,
+                        TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT, flightEnrollmentReport), inventory);
+        stopWorkers();
+        ordinaryReceiptPort = availablePort();
+        var workerArgs = new ArrayList<>(args);
+        workerArgs.add("--dataset-coordinator-artifact");
+        workerArgs.add(artifacts.roleArtifact("coordinator").toString());
+        workerReleaseArguments = List.copyOf(workerArgs);
+        startWorker(id);
+        coordinatorReleaseArguments = args;
+        coordinatorQualification = null;
+        enrollOrdinaryWorkers();
+        var replacement = acceptedWorkers.get(id).request();
+        var observed = CapabilityInventoryCodec.decode(replacement.capabilityInventory()).toByteArray();
+        if (!java.util.Arrays.equals(observed, inventory)
+                || replacement.workerExecutionIdentity().equals(registration.workerExecutionIdentity())) {
+            throw new IllegalStateException("Blob Flight fixture did not enroll the exact replacement Worker");
+        }
+        return replacement.workerExecutionIdentity().toProto();
+    }
+
     void restartWithPhysicalVectorAcceptance(String source, String cohort, String manifest, String plan,
             List<Long> verified) throws Exception {
         var registration = acceptedWorkers.get(workerId(2)).request();

@@ -3385,6 +3385,14 @@ file {
     field { name: "qualified_iceberg_equality_read" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedIcebergEqualityRead" json_name: "qualifiedIcebergEqualityRead" }
     field { name: "qualified_native_index_output" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedNativeIndexOutput" json_name: "qualifiedNativeIndexOutput" }
     field { name: "qualified_native_index_reads" number: 16 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedNativeIndexRead" json_name: "qualifiedNativeIndexReads" }
+    field { name: "qualified_lance_retained_blob_result" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceRetainedBlobResult" json_name: "qualifiedLanceRetainedBlobResult" }
+  }
+  message_type {
+    name: "QualifiedLanceRetainedBlobResult"
+    field { name: "task_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
+    field { name: "detail_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "detailSha256" }
+    field { name: "dataset_manifest_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "datasetManifestSha256" }
+    field { name: "exact_revision_scope_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "exactRevisionScopeSha256" }
   }
   message_type {
     name: "QualifiedNativeIndexRead"
@@ -4160,6 +4168,7 @@ file {
   package: "pangrova.protocol.v2"
   dependency: "pangrova/protocol/v2/capability.proto"
   dependency: "pangrova/protocol/v2/common.proto"
+  dependency: "pangrova/protocol/v2/connector.proto"
   dependency: "pangrova/protocol/v2/execution_binding.proto"
   dependency: "pangrova/protocol/v2/model.proto"
   dependency: "substrait/algebra.proto"
@@ -4294,6 +4303,17 @@ file {
     field { name: "storage_authority" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactStorageAuthority" json_name: "storageAuthority" }
   }
   message_type {
+    name: "RetainedBlobReadDetail"
+    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
+    field { name: "dataset_manifest_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "datasetManifestSha256" }
+    field { name: "selection" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobSelection" json_name: "selection" }
+    field { name: "original_plan" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobPlanResult" json_name: "originalPlan" }
+    field { name: "payload" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "payload" }
+    field { name: "range_offset" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rangeOffset" }
+    field { name: "range_length" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "rangeLength" }
+    field { name: "output_schema" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "outputSchema" }
+  }
+  message_type {
     name: "RelationDetailEnvelope"
     field { name: "schema_version" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "schemaVersion" }
     field { name: "retrieval_source" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RetrievalSourceDetail" oneof_index: 0 json_name: "retrievalSource" }
@@ -4306,6 +4326,7 @@ file {
     field { name: "artifact_build" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactBuildDetail" oneof_index: 0 json_name: "artifactBuild" }
     field { name: "enforce_single_row" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.EnforceSingleRowDetail" oneof_index: 0 json_name: "enforceSingleRow" }
     field { name: "training_read" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TrainingReadDetail" oneof_index: 0 json_name: "trainingRead" }
+    field { name: "retained_blob_read" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RetainedBlobReadDetail" oneof_index: 0 json_name: "retainedBlobRead" }
     oneof_decl { name: "detail" }
   }
   enum_type {

@@ -56,6 +56,7 @@ public final class OrdinaryFileCustodyExchange {
     private final RealtimeEventCustodyExchange eventExchange;
     private final RealtimeEventProof eventProof;
     private final RealtimeHistoryReadProof historyReadProof;
+    private final RetainedBlobReadProof retainedBlobReadProof;
 
     @FunctionalInterface
     public interface Completion {
@@ -106,8 +107,19 @@ public final class OrdinaryFileCustodyExchange {
             Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
             RealtimeEventCustodyExchange eventExchange, RealtimeEventProof eventProof,
             RealtimeHistoryReadProof historyReadProof) {
+        this(tasks, writes, authorities, completion, acknowledgementRetention, eventExchange, eventProof,
+                historyReadProof, null);
+    }
+
+    /** Install the independently enrolled Blob proof on the existing authenticated read-only path. */
+    public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
+            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
+            Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
+            RealtimeEventCustodyExchange eventExchange, RealtimeEventProof eventProof,
+            RealtimeHistoryReadProof historyReadProof, RetainedBlobReadProof retainedBlobReadProof) {
         this.eventProof = eventProof;
         this.historyReadProof = historyReadProof;
+        this.retainedBlobReadProof = retainedBlobReadProof;
         this.tasks = Objects.requireNonNull(tasks);
         this.originalFileForTask = Objects.requireNonNull(writes)::originalOrdinaryFile;
         this.authorities = Objects.requireNonNull(authorities);
@@ -120,6 +132,12 @@ public final class OrdinaryFileCustodyExchange {
     public interface RealtimeHistoryReadProof {
         TaskFileCustodyReply require(WorkerExecutionIdentity peer, TaskFileCustodyRequest proof,
                 org.pangrova.protocol.v2.TaskRequest retained);
+    }
+
+    @FunctionalInterface
+    public interface RetainedBlobReadProof {
+        TaskFileCustodyReply require(WorkerExecutionIdentity peer, TaskFileCustodyRequest proof,
+                TaskRequest retained);
     }
 
     @FunctionalInterface
@@ -167,12 +185,21 @@ public final class OrdinaryFileCustodyExchange {
             }
             return historyReadProof.require(authenticatedWorker, request, original.taskRequest());
         }
+        if (request.getRole() == TaskFileCustodyRequest.Role.RETAINED_BLOB_RESULT) {
+            org.pangrova.protocol.rest.task.RetainedBlobResultProofWire.require(request);
+            if (retainedBlobReadProof == null) {
+                throw new IllegalStateException("Original retained Blob read is not enrolled");
+            }
+            var original = tasks.apply(request.getTaskId());
+            if (original == null) throw new IllegalStateException("No original retained Blob read task");
+            return retainedBlobReadProof.require(authenticatedWorker, request, original.taskRequest());
+        }
         if (request.getRole() == TaskFileCustodyRequest.Role.EVENT_FRAGMENT) {
             return Objects.requireNonNull(eventExchange, "Original event custody is not enrolled")
                     .apply(authenticatedWorker, request);
         }
         if (request.hasRealtimeEventFragment() || !request.getEventReservationId().isEmpty()
-                || request.hasReserveEvent()) {
+                || request.hasReserveEvent() || request.hasProveRetainedBlobResult()) {
             throw new IllegalArgumentException("Ordinary file custody cannot carry event staging metadata");
         }
         if (acknowledgementRetention != null

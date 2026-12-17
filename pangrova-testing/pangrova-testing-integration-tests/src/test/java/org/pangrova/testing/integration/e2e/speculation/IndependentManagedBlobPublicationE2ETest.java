@@ -53,7 +53,8 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
             objects.start();
             var endpoint = URI.create("http://" + objects.getHost() + ":" + objects.getMappedPort(9000));
             var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("minioadmin", "minioadmin"));
-            try (var s3 = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
+            try (var gate = new VersionedS3ReadGate(endpoint);
+                    var s3 = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
                     .region(Region.US_EAST_1).credentialsProvider(credentials).build()) {
                 s3.createBucket(request -> request.bucket(BUCKET));
                 s3.putBucketVersioning(request -> request.bucket(BUCKET)
@@ -67,7 +68,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                     processes.startSecondWorker();
                     processes.command("CREATE CATALOG " + CATALOG + " WITH ('connector'='lance',"
                             + "'warehouse'='s3://" + BUCKET + "/warehouse',"
-                            + "'native.storage.s3.endpoint'='" + endpoint + "','native.storage.s3.region'='us-east-1',"
+                            + "'native.storage.s3.endpoint'='" + gate.endpoint() + "','native.storage.s3.region'='us-east-1',"
                             + "'native.storage.s3.path-style-access'='true','native.storage.s3.tls-enabled'='false',"
                             + "'native.storage.s3.access-key'='minioadmin',"
                             + "'native.storage.s3.secret-key'='minioadmin')",
@@ -100,7 +101,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                     assertThat(registered).hasSize(2);
                     verifyGenerations(processes.metadataDataSource(), generations, s3, registered);
                     assertThat(processes.reports().forwardingFailures()).isEmpty();
-                    verifyPublicDatasetWindowOfOriginalVersion(processes, generations.initial(), reports);
+                    verifyPublicDatasetWindowOfOriginalVersion(processes, generations.initial(), reports, gate);
                 } catch (Exception | Error failure) {
                     failure.addSuppressed(new IllegalStateException(
                             "Managed Blob diagnostics retained at " + processes.retainDiagnostics()));
@@ -111,7 +112,8 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
     }
 
     private static void verifyPublicDatasetWindowOfOriginalVersion(IndependentLocalProcesses processes,
-            ManagedBlobQualificationMain.Receipt initial, java.nio.file.Path reports) throws Exception {
+            ManagedBlobQualificationMain.Receipt initial, java.nio.file.Path reports, VersionedS3ReadGate gate)
+            throws Exception {
         String source = CATALOG + ".default." + TABLE;
         String dataset = "spec_catalog.default.historical_blob";
         String definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
@@ -123,6 +125,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 + definition.replace("'", "''") + "'", ResultProtocol.GRPC_TLS);
         processes.query("ALTER TRAINING DATASET " + dataset + " PUBLISH VERSION 1", ResultProtocol.GRPC_TLS);
 
+        String historicalSource = acceptedManifestSha256(processes.metadataDataSource(), initial.fingerprint(), 1);
         var id = new DatasetVersionId("spec_catalog", "default", "historical_blob", 1);
         var pageReport = reports.resolve("published-singleton-fixture.json");
         String originalManifest;
@@ -145,9 +148,236 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
             var exactWindow = new DatasetBlobWindow("payload", 0, 11, 32);
             var window = client.readBlobWindow(published, exactWindow, Duration.ofSeconds(20));
             assertThat(published.manifestSha256()).isEqualTo(originalManifest);
-            assertThat(window.sourceManifestSha256()).matches("[0-9a-f]{64}");
+            // An append preserves row zero's bytes; byte equality alone cannot prove the selected version.
+            assertThat(window.sourceManifestSha256()).isEqualTo(historicalSource);
             assertThat(window.sizeBytes()).isEqualTo((long) data.length);
-            assertThat(window.bytes().orElseThrow()).containsExactly(java.util.Arrays.copyOfRange(data, 11, 43));
+            byte[] bytes = window.bytes().orElseThrow();
+            assertThat(bytes).containsExactly(java.util.Arrays.copyOfRange(data, 11, 43));
+
+            var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+            var newerRow = JsonMapperFactory.shared().createObjectNode().put("manifestSha256", originalManifest)
+                    .put("column", "payload").put("rowId", 1).put("offset", 0).put("length", 1);
+            var rejected = api.request("POST",
+                    "/v1/training-datasets/spec_catalog/default/historical_blob/versions/1/blob-window", newerRow);
+            assertThat(rejected.statusCode()).isEqualTo(400);
+            assertThat(rejected.body()).containsAnyOf("Unknown stable Blob row",
+                    "Unsupported Dataset Blob field or stable row ID").doesNotContain("dataBase64");
+            org.slf4j.LoggerFactory.getLogger(IndependentManagedBlobPublicationE2ETest.class)
+                    .info("event=retained_dataset_blob_rest_observed sourceVersion=1 offset=11 bytes=32 "
+                                    + "datasetManifestSha256={} sourceManifestSha256={} windowSha256={}",
+                            originalManifest, window.sourceManifestSha256(), Sha256Digests.sha256Hex(bytes));
+        }
+        var report = reports.resolve("blob-flight-fixture-enrollment.json");
+        JsonMapperFactory.shared().writeValue(report.toFile(), Map.of("testOnly", true,
+                "sourceManifestSha256", historicalSource, "datasetManifestSha256", originalManifest));
+        var worker = processes.restartWithPublicLanceBlobFlightFixture(pageReport, blobReport, report);
+        verifyNativeHistoricalBlobFlight(processes, id, originalManifest, historicalSource, initial.fingerprint(),
+                worker, gate);
+    }
+
+    /** A separately named real Flight witness; JSON Blob bytes cannot satisfy these assertions. */
+    private static void verifyNativeHistoricalBlobFlight(IndependentLocalProcesses processes, DatasetVersionId id,
+            String datasetManifest, String sourceManifest, String fingerprint,
+            org.pangrova.protocol.v2.WorkerExecutionIdentity worker, VersionedS3ReadGate gate) throws Exception {
+        var data = ManagedBlobQualificationMain.mediaBytes(0);
+        try (var http = processes.coordinatorClientBuilder().build()) {
+            var client = http.trainingDatasets();
+            var version = client.versionStatus(id);
+            assertThat(version.manifestSha256()).isEqualTo(datasetManifest);
+            var requested = new DatasetBlobWindow("payload", 0, 11, 32);
+            var eof = new DatasetBlobWindow("payload", 0, data.length, 0);
+            for (var window : java.util.List.of(requested, eof)) {
+                try (var cursor = client.openBlobFlight(version, window, Duration.ofSeconds(25))) {
+                    var columns = cursor.columns();
+                    assertThat(columns).extracting(column -> column.name())
+                            .containsExactly("manifest_sha256", "source_manifest_sha256", "size_bytes", "data");
+                    assertThat(columns).extracting(column -> column.sqlType())
+                            .containsExactly(java.sql.Types.VARBINARY, java.sql.Types.VARBINARY,
+                                    java.sql.Types.BIGINT, java.sql.Types.VARBINARY);
+                    assertThat(columns).extracting(column -> column.allowsNull())
+                            .containsExactly(false, false, true, true);
+                    assertThat(cursor.next()).isTrue();
+                    assertThat((byte[]) cursor.value(0)).isEqualTo(HexFormat.of().parseHex(datasetManifest));
+                    assertThat((byte[]) cursor.value(1)).isEqualTo(HexFormat.of().parseHex(sourceManifest));
+                    assertThat(cursor.value(2)).isEqualTo(Long.valueOf(data.length));
+                    assertThat((byte[]) cursor.value(3)).containsExactly(java.util.Arrays.copyOfRange(
+                            data, (int) window.offset(), (int) window.offset() + window.length()));
+                    assertThat(cursor.next()).isFalse();
+                    assertThat(cursor.completion()).isPresent();
+                    awaitBlobFlightTerminal(processes, cursor.readId(), worker, true);
+                    assertBlobReadRoot(processes.metadataDataSource(), cursor.readId(), fingerprint);
+                }
+            }
+        }
+        var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+        String route = "/v1/training-datasets/spec_catalog/default/historical_blob/versions/1/blob-flight";
+        var intent = JsonMapperFactory.shared().createObjectNode().put("manifestSha256", datasetManifest)
+                .put("column", "payload").put("rowId", 0).put("offset", 11).put("length", 32);
+        var missing = api.request("POST", route, intent.deepCopy().put("rowId", 1));
+        assertThat(missing.statusCode()).isEqualTo(400);
+        assertThat(missing.body()).doesNotContain("resultEndpoint");
+
+        // Open a real Worker result admission but do not start a Flight reader. It cannot
+        // report transport completion; closing this exact lease must still drain the Worker.
+        var unopened = api.request("POST", route, intent);
+        assertThat(unopened.statusCode()).isEqualTo(200);
+        String readId = JsonMapperFactory.shared().readTree(unopened.body()).get("readId").asText();
+        assertThat(api.request("DELETE", "/v1/training-datasets/reads/" + readId, null).statusCode()).isEqualTo(204);
+        awaitBlobFlightTerminal(processes, readId, worker, false);
+        assertBlobReadRoot(processes.metadataDataSource(), readId, fingerprint);
+        await("abandoned Blob Flight read releases its original Dataset lease").atMost(Duration.ofSeconds(35))
+                .until(() -> drainedBlobRead(processes.metadataDataSource(), readId));
+        verifyCancellationDuringVersionedMediaRead(processes, id, fingerprint, worker, gate);
+        org.slf4j.LoggerFactory.getLogger(IndependentManagedBlobPublicationE2ETest.class)
+                .info("event=retained_dataset_blob_native_flight_observed sourceVersion=1 "
+                        + "datasetManifestSha256={} sourceManifestSha256={} bytes=32",
+                        datasetManifest, sourceManifest);
+    }
+
+    private static void verifyCancellationDuringVersionedMediaRead(IndependentLocalProcesses processes,
+            DatasetVersionId id, String fingerprint, org.pangrova.protocol.v2.WorkerExecutionIdentity worker,
+            VersionedS3ReadGate gate) throws Exception {
+        var db = processes.metadataDataSource();
+        String objectPath;
+        String versionId;
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT object_key,version_id FROM managed_lance_blob_stage_members
+                WHERE fingerprint=? AND role='MEDIA' AND state='VERIFIED'
+                """)) {
+            query.setString(1, fingerprint);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                objectPath = "/" + BUCKET + "/" + rows.getString(1);
+                versionId = rows.getString(2);
+                assertThat(rows.next()).isFalse();
+            }
+        }
+        var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+        var executor = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            String readId;
+            java.util.concurrent.Future<?> reader;
+            java.util.concurrent.Future<Integer> closing;
+            try (var held = gate.hold(objectPath, versionId)) {
+                reader = executor.submit(() -> {
+                    try (var http = processes.coordinatorClientBuilder().build()) {
+                        var datasets = http.trainingDatasets();
+                        var published = datasets.versionStatus(id);
+                        datasets.readBlobWindowFlight(published, new DatasetBlobWindow("payload", 0, 11, 32),
+                                Duration.ofSeconds(30));
+                        throw new AssertionError("A cancelled immutable range delivered a successful Blob result");
+                    } catch (org.pangrova.common.client.exception.PangrovaClientException cancelled) {
+                        return null;
+                    }
+                });
+                held.requireProviderResponse(Duration.ofSeconds(15));
+                readId = outstandingBlobRead(db, id);
+                assertBlobReadRoot(db, readId, fingerprint);
+                assertThat(reader.isDone()).isFalse();
+                closing = executor.submit(() -> api.request(
+                        "DELETE", "/v1/training-datasets/reads/" + readId, null).statusCode());
+                await("cancellation entered while the immutable provider response is withheld")
+                        .atMost(Duration.ofSeconds(10)).until(() -> blobReadState(db, readId).equals("CLOSING"));
+                assertThat(drainedBlobRead(db, readId)).isFalse();
+            }
+            assertThat(closing.get(20, java.util.concurrent.TimeUnit.SECONDS)).isEqualTo(204);
+            reader.get(25, java.util.concurrent.TimeUnit.SECONDS);
+            awaitBlobFlightTerminal(processes, readId, worker, false);
+            await("cancelled immutable range drained the original Dataset read")
+                    .atMost(Duration.ofSeconds(35)).until(() -> drainedBlobRead(db, readId));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private static String outstandingBlobRead(DataSource db, DatasetVersionId id) throws Exception {
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT read_id FROM training_dataset_read_leases
+                WHERE catalog_name=? AND schema_name=? AND dataset_name=? AND version=?
+                  AND state IN ('PREPARING','ACTIVE')
+                """)) {
+            query.setString(1, id.catalog());
+            query.setString(2, id.schema());
+            query.setString(3, id.name());
+            query.setLong(4, id.version());
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                String readId = rows.getString(1);
+                assertThat(rows.next()).isFalse();
+                return readId;
+            }
+        }
+    }
+
+    private static String blobReadState(DataSource db, String readId) throws Exception {
+        try (var connection = db.getConnection(); var query = connection.prepareStatement(
+                "SELECT state FROM training_dataset_read_leases WHERE read_id=?")) {
+            query.setString(1, readId);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                return rows.getString(1);
+            }
+        }
+    }
+
+    private static void awaitBlobFlightTerminal(IndependentLocalProcesses processes, String readId,
+            org.pangrova.protocol.v2.WorkerExecutionIdentity worker, boolean success) {
+        await("exact Blob Flight Worker terminal proof").atMost(Duration.ofSeconds(35)).until(() ->
+                processes.reports().deliveries().stream()
+                        .filter(delivery -> readId.equals(delivery.report().queryId())
+                                && delivery.response().get() != null && delivery.response().get().statusCode() == 200)
+                        .map(delivery -> delivery.report().terminalEvidence()).filter(java.util.Objects::nonNull)
+                        .map(evidence -> evidence.report())
+                        .anyMatch(report -> report.getAttempt().getWorkerExecutionIdentity().equals(worker)
+                                && report.getExecutionDrainState() == org.pangrova.protocol.v2.ExecutionDrainState
+                                        .EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED
+                                && (success ? report.hasNativeResultDelivery()
+                                                && report.getNativeResultDelivery().getPayloadBatches() == 1
+                                                && report.getNativeResultDelivery().getTransportCompleteNanos() > 0
+                                                // Descriptor verification is a real read even at exact EOF.
+                                                && report.hasUsage() && report.getUsage().getObjectStoreReadBytes() > 0
+                                        : !report.hasNativeResultDelivery())));
+    }
+
+    private static void assertBlobReadRoot(DataSource db, String readId, String fingerprint) throws Exception {
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT source_format,fingerprint FROM managed_source_task_read_roots WHERE execution_id=?
+                """)) {
+            query.setString(1, readId);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("LANCE");
+                assertThat(rows.getString(2)).isEqualTo(fingerprint);
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
+    private static boolean drainedBlobRead(DataSource db, String readId) throws Exception {
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT state,drained_at FROM training_dataset_read_leases WHERE read_id=?
+                """)) {
+            query.setString(1, readId);
+            try (var rows = query.executeQuery()) {
+                return rows.next() && "DRAINED".equals(rows.getString(1)) && rows.getTimestamp(2) != null && !rows.next();
+            }
+        }
+    }
+
+    private static String acceptedManifestSha256(DataSource db, String fingerprint, long version) throws Exception {
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT manifest_sha256 FROM managed_source_publications
+                WHERE fingerprint=? AND published_version=? AND state='ACCEPTED'
+                """)) {
+            query.setString(1, fingerprint);
+            query.setLong(2, version);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                byte[] sha = rows.getBytes(1);
+                assertThat(sha).hasSize(32);
+                assertThat(rows.next()).isFalse();
+                return HexFormat.of().formatHex(sha);
+            }
         }
     }
 

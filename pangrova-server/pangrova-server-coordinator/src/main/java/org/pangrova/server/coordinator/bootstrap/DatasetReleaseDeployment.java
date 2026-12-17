@@ -24,6 +24,31 @@ final class DatasetReleaseDeployment {
                 VerifiedDatasetDeployment.runningArtifact(PangrovaCoordinatorMain.class));
     }
 
+    static Optional<org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole> loadBlobFlight(
+            String[] args, Path coordinator, TrustedDatasetRelease admitted)
+            throws IOException, GeneralSecurityException {
+        var trust = VerifiedDatasetDeployment.argument(args, VerifiedDatasetDeployment.KEY);
+        var manifest = VerifiedDatasetDeployment.argument(args, VerifiedDatasetDeployment.MANIFEST);
+        if (trust.isEmpty() && manifest.isEmpty()) return Optional.empty();
+        if (trust.isEmpty() || manifest.isEmpty()) {
+            throw new IllegalArgumentException("Dataset Blob Flight requires the signed Dataset role manifest");
+        }
+        var roles = VerifiedDatasetDeployment.verify(trust.orElseThrow(), manifest.orElseThrow(),
+                coordinator, Optional.empty());
+        return VerifiedDatasetDeployment.blobFlight(roles).map(proof -> {
+            var rest = admitted.publicS3BlobRead().orElseThrow();
+            var singleton = admitted.physicalSingleton().orElseThrow();
+            if (!rest.acceptance().equals(roles.get(TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ).acceptance())
+                    || !singleton.acceptance().equals(
+                            roles.get(TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON).acceptance())
+                    || !rest.observedArtifacts().equals(proof.observedArtifacts())
+                    || !singleton.observedArtifacts().equals(proof.observedArtifacts())) {
+                throw new IllegalStateException("Dataset release changed while enrolling Blob Flight");
+            }
+            return proof;
+        });
+    }
+
     static TrustedDatasetRelease verify(Path key, Path manifest, Path coordinator)
             throws IOException, GeneralSecurityException {
         var roles = VerifiedDatasetDeployment.verify(key, manifest, coordinator, Optional.empty());

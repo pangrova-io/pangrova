@@ -90,6 +90,39 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write()
         self.assertEqual(replay_status(), "observed-local")
 
+    def test_blob_rest_evidence_requires_distinct_completed_window_assertion(self):
+        feature = capture.DATASET_BLOB_REST_FEATURE
+        self.suite = "IndependentManagedBlobPublicationE2ETest"
+        self.name = capture.PACKAGE + self.suite
+        self.path = self.root / f"TEST-{self.name}.xml"
+        self.method = "actualOriginalArrowProducerAndOfficialSdkPublishAndReopenRetainedMediaVersions(Path)"
+
+        def observations():
+            return {row["feature"]: row for row in capture.matrix(self.args)["features"]}
+
+        event = ("12:00:01.012 [main] INFO  o.p.t.i.e.s.IndependentManagedBlobPublicationE2ETest -- "
+                 "event=retained_dataset_blob_rest_observed sourceVersion=1 offset=11 bytes=32 "
+                 f"datasetManifestSha256={'a' * 64} sourceManifestSha256={'b' * 64} windowSha256={'c' * 64}")
+
+        def add_event(value):
+            tree = ET.parse(self.path)
+            output = tree.find("testcase/system-out")
+            output.text += "\n" + value
+            tree.write(self.path)
+
+        self.write()
+        self.assertEqual(observations()["Lance managed Blob on S3"]["status"], "observed-local")
+        self.assertEqual(observations()[feature]["status"], "unverified-assertion")
+        add_event(event)
+        self.assertEqual(observations()[feature]["status"], "observed-local")
+        self.assertEqual(observations()[feature]["datasetBlobRest"]["windowSha256"], "c" * 64)
+        self.assertNotIn("datasetBlobRest", observations()["Lance managed Blob on S3"])
+        add_event(event)
+        self.assertEqual(observations()[feature]["status"], "unverified-assertion")
+        self.write(outcome="failure")
+        add_event(event)
+        self.assertEqual(observations()[feature]["status"], "failed")
+
     def test_reports_must_be_internally_consistent(self):
         self.write(duration="NaN")
         with self.assertRaisesRegex(ValueError, "duration"):

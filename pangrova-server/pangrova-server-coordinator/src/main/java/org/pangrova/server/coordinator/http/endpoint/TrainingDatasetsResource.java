@@ -373,6 +373,29 @@ public final class TrainingDatasetsResource {
                 .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
     }
 
+    /** Opens one binary result at the original Worker, without moving bytes through this resource. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/blob-flight")
+    public void openPublicBlobFlight(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        if (!reads.publicBlobFlightEnabled()) {
+            throw new jakarta.ws.rs.NotFoundException("Public Dataset Blob Flight is unavailable");
+        }
+        var scope = parseBlobWindow(request);
+        var caller = session(context);
+        reads.openPublicBlobFlight(key(caller, catalog, schema, name, version), scope.manifestSha256(),
+                scope.window(), caller).whenComplete((result, failure) -> {
+                    if (failure != null) {
+                        resumeFailure(response, failure);
+                    } else {
+                        resumeSnapshot(response, result, clock,
+                                () -> reads.close(caller.tenantId(), result.readId(),
+                                        caller.userIdentity().principal()));
+                    }
+                });
+    }
+
     /** REST keeps its existing wire shape; the retained source returns joined binary, not JSON. */
     record BlobWindowResponse(String manifestSha256, String sourceManifestSha256, boolean isNull,
             Long sizeBytes, String dataBase64) {

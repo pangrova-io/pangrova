@@ -116,6 +116,70 @@ class DatasetReadClientFlightTest {
     }
 
     @Test
+    void retainedBlobFlightDeliversOneBinaryRowAndDistinguishesNullEmptyAndEof() throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(true)) {
+            var datasets = rest.trainingDatasets();
+            var version = datasets.versionStatus(ID);
+            var bytes = datasets.readBlobWindowFlight(version, new DatasetBlobWindow("payload", 9, 1, 2), TIMEOUT);
+            assertThat(bytes.sourceManifestSha256()).isEqualTo("b".repeat(64));
+            assertThat(bytes.sizeBytes()).isEqualTo(3);
+            assertThat(bytes.data()).containsExactly(11, 22);
+            bytes.data()[0] = 99;
+            assertThat(bytes.data()).containsExactly(11, 22);
+            var nil = datasets.readBlobWindowFlight(version, new DatasetBlobWindow("payload", 10, 0, 0), TIMEOUT);
+            assertThat(nil.sizeBytes()).isNull();
+            assertThat(nil.data()).isNull();
+            var empty = datasets.readBlobWindowFlight(version, new DatasetBlobWindow("payload", 11, 0, 0), TIMEOUT);
+            assertThat(empty.sizeBytes()).isZero();
+            assertThat(empty.data()).isEmpty();
+            var eof = datasets.readBlobWindowFlight(version, new DatasetBlobWindow("payload", 9, 3, 0), TIMEOUT);
+            assertThat(eof.sizeBytes()).isEqualTo(3);
+            assertThat(eof.data()).isEmpty();
+            assertThatThrownBy(() -> datasets.openBlobFlight(version,
+                    new DatasetBlobWindow("payload", 12, 0, 0), TIMEOUT))
+                    .isInstanceOfSatisfying(PangrovaClientException.class,
+                            failure -> assertThat(failure.errorCode()).isEqualTo("ROW_MISSING"));
+            assertThat(fixture.flightCalls).hasValue(4);
+            assertThat(fixture.closeCalls).hasValue(4);
+            assertThat(fixture.alternateDatasetOrStatus).hasValue(0);
+        }
+    }
+
+    @Test
+    void rejectsIncompleteOrMismatchedBlobFlightResultsWithoutFallingBackToRest() throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(true)) {
+            var datasets = rest.trainingDatasets();
+            var version = datasets.versionStatus(ID);
+            for (long rowId : List.of(13L, 14L, 15L)) {
+                assertThatThrownBy(() -> datasets.readBlobWindowFlight(version,
+                        new DatasetBlobWindow("payload", rowId, 1, 2), TIMEOUT))
+                        .isInstanceOf(org.pangrova.common.client.exception.PangrovaProtocolException.class);
+            }
+            assertThat(fixture.flightCalls).hasValue(3);
+            assertThat(fixture.closeCalls).hasValue(3);
+            assertThat(fixture.alternateDatasetOrStatus).hasValue(0);
+        }
+    }
+
+    @Test
+    void abortingARealBlobFlightStreamDoesNotReportSuccessfulCompletion() throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
+            fixture.holdOpen = true;
+            var datasets = rest.trainingDatasets();
+            var cursor = datasets.openBlobFlight(datasets.versionStatus(ID),
+                    new DatasetBlobWindow("payload", 9, 1, 2), TIMEOUT);
+            try (cursor) {
+                assertThat(cursor.next()).isTrue();
+                assertThat(cursor.completion()).isEmpty();
+            }
+            assertThat(fixture.cancelled.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(fixture.closeCalls).hasValue(1);
+            assertThat(fixture.statusCalls).hasValue(0);
+            assertThat(cursor.completion()).isEmpty();
+        }
+    }
+
+    @Test
     void exactRangeWithholdsFinalRowUntilEofAndLiveFinishedAtOriginalOrigin() throws Exception {
         try (var fixture = new Fixture(3); var rest = fixture.client(true)) {
             fixture.interimStatus = true;
@@ -893,10 +957,21 @@ class DatasetReadClientFlightTest {
                         "fullObjectBytes", DatasetPage.MAX_FULL_OBJECT_BYTES, "objectCount", 1));
                 return;
             }
+            DatasetBlobWindow blob = null;
+            if (path.endsWith("/blob-flight")) {
+                assertThat(path).isEqualTo("/v1/training-datasets/lake/training/samples/versions/7/blob-flight");
+                assertThat(body.path("manifestSha256").asText()).isEqualTo(DIGEST);
+                blob = new DatasetBlobWindow(body.path("column").asText(), body.path("rowId").longValue(),
+                        body.path("offset").longValue(), body.path("length").intValue());
+                if (blob.rowId() == 12) {
+                    send(exchange, 400, Map.of("error_code", "ROW_MISSING", "message", "Original row is missing"));
+                    return;
+                }
+            }
             openRequests.add(body);
             openPaths.add(path);
             var slice = path.endsWith("/physical-page") ? physicalSlice(body) : null;
-            var read = new Read(UUID.randomUUID().toString(), slice);
+            var read = new Read(UUID.randomUUID().toString(), slice, blob);
             if (!active.compareAndSet(null, read)) {
                 overlapCalls.incrementAndGet();
                 send(exchange, 503, Map.of("error_code", "CAPACITY", "message", "Fixture read slot still owned"));
@@ -932,7 +1007,7 @@ class DatasetReadClientFlightTest {
                 send(exchange, 200, physical);
                 return;
             }
-            if (path.endsWith("/open-snapshot")) {
+            if (path.endsWith("/open-snapshot") || blob != null) {
                 reply.put("manifestSha256", body.get("manifestSha256").textValue());
                 reply.put("admissionDeadlineEpochMs", expiry);
             } else {
@@ -1024,7 +1099,9 @@ class DatasetReadClientFlightTest {
                 int page = flightCalls.incrementAndGet();
                 listener.setOnCancelHandler(cancelled::countDown);
                 writer.execute(() -> {
-                    if (physicalPages) {
+                    if (read.blob != null) {
+                        produceBlob(read, listener);
+                    } else if (physicalPages) {
                         producePhysical(read, listener);
                     } else if (dictionaryPages) {
                         DatasetReadFlightTestData.produceDictionary(
@@ -1033,6 +1110,48 @@ class DatasetReadClientFlightTest {
                         produce(read, listener);
                     }
                 });
+            }
+
+            private void produceBlob(Read read, FlightProducer.ServerStreamListener listener) {
+                var bytes = new org.apache.arrow.vector.types.pojo.ArrowType.Binary();
+                var fields = List.of(ordinalField("manifest_sha256", bytes, false, "0"),
+                        ordinalField("source_manifest_sha256", bytes, false, "1"),
+                        ordinalField("size_bytes", new org.apache.arrow.vector.types.pojo.ArrowType.Int(64, true),
+                                true, "2"), ordinalField("data", bytes, true, "3"));
+                try (var root = VectorSchemaRoot.create(new org.apache.arrow.vector.types.pojo.Schema(fields),
+                        allocator)) {
+                    listener.start(root);
+                    root.allocateNew();
+                    var hex = java.util.HexFormat.of();
+                    String manifest = read.blob.rowId() == 13 ? "c".repeat(64) : DIGEST;
+                    ((VarBinaryVector) root.getVector(0)).setSafe(0, hex.parseHex(manifest));
+                    ((VarBinaryVector) root.getVector(1)).setSafe(0, hex.parseHex("b".repeat(64)));
+                    var size = (BigIntVector) root.getVector(2);
+                    var payload = (VarBinaryVector) root.getVector(3);
+                    if (read.blob.rowId() == 10) {
+                        size.setNull(0);
+                        payload.setNull(0);
+                    } else {
+                        size.setSafe(0, read.blob.rowId() == 11 ? 0 : 3);
+                        int length = read.blob.rowId() == 14 ? 1 : read.blob.length();
+                        payload.setSafe(0, java.util.Arrays.copyOf(new byte[]{11, 22}, length));
+                    }
+                    root.setRowCount(read.blob.rowId() == 15 ? 0 : 1);
+                    listener.putNext();
+                    if (holdOpen) {
+                        if (!cancelled.await(5, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException("Fixture retained Blob stream was not closed");
+                        }
+                        return;
+                    }
+                    read.sent.set(true);
+                    listener.completed();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    listener.error(interrupted);
+                } catch (RuntimeException failure) {
+                    listener.error(failure);
+                }
             }
 
             private void producePhysical(Read read, FlightProducer.ServerStreamListener listener) {
@@ -1143,12 +1262,14 @@ class DatasetReadClientFlightTest {
         private static final class Read {
             private final String id;
             private final PhysicalSlice slice;
+            private final DatasetBlobWindow blob;
             private final AtomicBoolean sent = new AtomicBoolean();
             private final AtomicInteger statusCalls = new AtomicInteger();
 
-            Read(String id, PhysicalSlice slice) {
+            Read(String id, PhysicalSlice slice, DatasetBlobWindow blob) {
                 this.id = id;
                 this.slice = slice;
+                this.blob = blob;
             }
         }
     }

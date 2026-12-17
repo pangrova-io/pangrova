@@ -1,3 +1,4 @@
+#include "lance/LanceRetainedBlobResultOperator.h"
 // Deserializes the canonical v2 TaskRequest into Native executor configuration.
 #include "command/task/TaskRequestParser.h"
 #include "engine/resource/WorkerStorageAuthority.h"
@@ -2953,10 +2954,10 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       throw std::runtime_error("Invalid Native result plan");
     }
     proto::RelationDetailEnvelope envelope;
-    if (plan.relations_size() == 1 && plan.relations(0).has_root() &&
+    const bool direct_leaf = plan.relations_size() == 1 && plan.relations(0).has_root() &&
         plan.relations(0).root().input().has_extension_leaf() &&
-        plan.relations(0).root().input().extension_leaf().detail().UnpackTo(&envelope) &&
-        envelope.has_training_read() && envelope.training_read().has_storage_authority()) {
+        plan.relations(0).root().input().extension_leaf().detail().UnpackTo(&envelope);
+    if (direct_leaf && envelope.has_training_read() && envelope.training_read().has_storage_authority()) {
       const auto& read = envelope.training_read();
       for (const auto& range : read.object_ranges()) {
         auto resolved = resource::resolveArtifactStorage(request.worker_local_storage_bindings(),
@@ -2967,6 +2968,57 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
           throw std::runtime_error("Training read spans incompatible storage authorities");
         }
         config.training_read_storage_binding = std::move(resolved);
+      }
+    } else if (direct_leaf && envelope.has_retained_blob_read()) {
+      config.training_read_admitted = false;
+      if (request.worker_local_storage_bindings_size() != 1) {
+        throw std::invalid_argument("Retained Blob task requires one Worker-local deployment");
+      }
+      const auto& root = plan.relations(0).root();
+      const auto& read = envelope.retained_blob_read();
+      const auto& selection = read.selection();
+      const auto& snapshot = selection.accepted_snapshot();
+      const auto& task_grant = request.resource_grant();
+      const auto& expected = lance::retainedBlobResultSchema();
+      if (envelope.schema_version() != 1 || root.input().extension_leaf().has_common() ||
+          root.names_size() != expected.names_size() ||
+          !std::equal(root.names().begin(), root.names().end(), expected.names().begin()) ||
+          read.output_schema().SerializeAsString() != expected.SerializeAsString() ||
+          request.result_column_types_size() != 0 || attempt.stage_id() != 0 || attempt.partition_id() != 0 ||
+          !attempt.has_worker_execution_identity() || !snapshot.has_catalog() ||
+          !snapshot.dataset_uri().starts_with("s3://") || snapshot.tenant_id() != request.security().tenant_id() ||
+          selection.object_read_budget_bytes() != task_grant.object_store_read_bytes() ||
+          task_grant.object_store_write_bytes() != 0 || task_grant.shuffle_send_bytes() != 0 ||
+          task_grant.shuffle_receive_bytes() != 0 || task_grant.native_memory_bytes() <= read.range_length() ||
+          task_grant.shuffle_buffer_bytes() <= read.range_length()) {
+        throw std::invalid_argument("Retained Blob task differs from the original direct Worker output");
+      }
+      const auto& local = resource::requireWorkerLocalStorage(
+          request.worker_local_storage_bindings(), snapshot.catalog(), snapshot.tenant_id(), snapshot.dataset_uri());
+      const auto& marker = local.qualified_lance_retained_blob_result();
+      const auto wire = read.SerializeAsString();
+      const auto detailDigest = sha256(wire.data(), wire.size());
+      if (!local.has_qualified_lance_retained_blob_result() || !local.has_s3() || local.has_oss() ||
+          local.has_ordinary_oss_write_policy() || local.has_qualified_lance_oss_blob_write() ||
+          local.has_qualified_lance_oss_blob_read() || local.has_qualified_lance_oss_selected_read() ||
+          local.has_qualified_lance_realtime_history_read() || local.has_qualified_lance_scalar_read() ||
+          local.has_qualified_lance_official_index_read() || local.has_qualified_paimon_oss_logical_read() ||
+          local.has_qualified_iceberg_equality_read() || local.has_qualified_native_index_output() ||
+          local.qualified_native_index_reads_size() != 0 ||
+          !marker.GetReflection()->GetUnknownFields(marker).empty() ||
+          originalAdmissionDigest.size() != 32 ||
+          !constantTimeEqual(marker.task_sha256(), std::string(originalAdmissionDigest)) ||
+          !constantTimeEqual(marker.detail_sha256(), detailDigest) ||
+          marker.dataset_manifest_sha256().size() != 32 ||
+          !constantTimeEqual(marker.dataset_manifest_sha256(), read.dataset_manifest_sha256()) ||
+          marker.exact_revision_scope_sha256().size() != 32 ||
+          !constantTimeEqual(marker.exact_revision_scope_sha256(), snapshot.exact_revision_scope_sha256())) {
+        throw std::invalid_argument("Retained Blob result has no original, qualified Worker-local read proof");
+      }
+      config.retained_blob_read_storage_binding = resource::workerLocalStorage(
+          request.worker_local_storage_bindings(), snapshot.catalog(), snapshot.tenant_id(), snapshot.dataset_uri());
+      if (config.retained_blob_read_storage_binding.empty()) {
+        throw std::invalid_argument("Retained Blob task has no matching local deployment");
       }
     }
   }

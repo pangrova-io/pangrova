@@ -2,9 +2,13 @@ package org.pangrova.client.http;
 
 import org.pangrova.common.client.dataset.DatasetBlobWindow;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 
 import java.io.IOException;
+import java.sql.Types;
 import java.util.Base64;
+import java.util.HexFormat;
+import java.util.List;
 import java.util.Set;
 
 /** Exact public Blob window response; no paths, leases or fallback data are valid here. */
@@ -51,6 +55,36 @@ final class DatasetBlobWire {
         } catch (IOException | IllegalArgumentException failure) {
             throw invalid();
         }
+    }
+
+    static void requireFlightSchema(List<ColumnDescriptor> columns) {
+        if (columns.size() != 4 || !columns.stream().map(ColumnDescriptor::name).toList()
+                .equals(List.of("manifest_sha256", "source_manifest_sha256", "size_bytes", "data"))
+                || !columns.stream().map(ColumnDescriptor::sqlType).toList()
+                        .equals(List.of(Types.VARBINARY, Types.VARBINARY, Types.BIGINT, Types.VARBINARY))
+                || !columns.stream().map(ColumnDescriptor::allowsNull).toList()
+                        .equals(List.of(false, false, true, true))) {
+            throw DatasetReadWire.invalid("Invalid retained Blob Flight binary schema");
+        }
+    }
+
+    static DatasetClient.RetainedBlobFlightCell binary(Object manifest, Object source, Object size, Object data,
+            String expectedManifest, DatasetBlobWindow requested) {
+        var hex = HexFormat.of();
+        if (!(manifest instanceof byte[] actual) || !(source instanceof byte[] version)
+                || actual.length != 32 || version.length != 32
+                || !Sha256Digests.equalSha256(expectedManifest, hex.formatHex(actual))) {
+            throw invalid();
+        }
+        String sourceManifest = hex.formatHex(version);
+        if (size == null && data == null && requested.offset() == 0 && requested.length() == 0) {
+            return new DatasetClient.RetainedBlobFlightCell(sourceManifest, null, null);
+        }
+        if (!(size instanceof Long length) || !(data instanceof byte[] content)
+                || !requested.fits(length) || content.length != requested.length()) {
+            throw invalid();
+        }
+        return new DatasetClient.RetainedBlobFlightCell(sourceManifest, length, content);
     }
 
     private static org.pangrova.common.client.exception.PangrovaProtocolException invalid() {

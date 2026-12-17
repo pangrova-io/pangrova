@@ -1163,6 +1163,30 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
+    @Override
+    public org.pangrova.protocol.v2.RetainedBlobReadDetail planBlobResult(ConnectorSession session,
+            SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, BlobWindow window,
+            RetainedReadWorker target, ByteString datasetManifest) {
+        var query = session.getQueryAuthority().orElseThrow();
+        if (!pin.equals(SnapshotPinOwner.forBlobRead(query.queryId()))
+                || !(sourceCatalog instanceof org.pangrova.protocol.catalog.LanceBlobStageAuthority stages)
+                || !snapshot.datasetUri().startsWith("s3://")) {
+            throw new IllegalArgumentException("Retained Blob result requires the original S3 snapshot owner");
+        }
+        try (var operation = query.enterOperation()) {
+            var owner = retainedReadOwner(session, key, pin, snapshot);
+            var worker = resolveRetainedReadWorker(target);
+            var field = stages.retainedBlobField(key, pin, snapshot);
+            if (window.rowId() >= field.rows()) throw new RetainedBlobAbsentException();
+            var cell = locateBlob(session, key, pin, snapshot, field, window.rowId(), window.column(),
+                    Optional.of(worker));
+            var read = cell.freezeResult(window, datasetManifest);
+            currentOriginalReadWorker(worker);
+            requireOwner(owner.fencer(), owner.anchor(), query.queryId());
+            return read;
+        }
+    }
+
     private org.pangrova.connector.api.metadata.OriginalInputDefinitionScope requireOriginalOssSelection(
             ConnectorSession session, SourceTableKey key, AcceptedSourceSnapshot snapshot,
             org.pangrova.connector.api.metadata.table.TableIdentity identity) {
@@ -1807,6 +1831,20 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 }
                 throw failure;
             }
+        }
+
+        private org.pangrova.protocol.v2.RetainedBlobReadDetail freezeResult(BlobWindow window,
+                ByteString datasetManifest) {
+            var result = org.pangrova.protocol.v2.RetainedBlobReadDetail.newBuilder()
+                    .setPlanNodeId("retained-blob-result").setDatasetManifestSha256(datasetManifest)
+                    .setOutputSchema(org.pangrova.protocol.catalog.RetainedBlobReadContract.outputSchema())
+                    .setSelection(selection).setOriginalPlan(plan)
+                    .setRangeOffset(window.offset()).setRangeLength(window.length());
+            if (!isNull() && window.fits(size()) && (window.length() != 0 || window.offset() == size())) {
+                result.setPayload(NativeLanceBlobCodec.hydratePayload(snapshot, selection, plan,
+                        readReceiptAuthority.orElseThrow()));
+            }
+            return result.build();
         }
 
         private Optional<BlobPage> window(ConnectorSession session, BlobWindow requested) {

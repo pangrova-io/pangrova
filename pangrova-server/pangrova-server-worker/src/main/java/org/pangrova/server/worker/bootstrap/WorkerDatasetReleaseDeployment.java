@@ -21,11 +21,12 @@ final class WorkerDatasetReleaseDeployment {
             Optional<VerifiedRole> scalarRead,
             Optional<VerifiedDatasetDeployment.SearchPublication> search, Optional<VerifiedRole> searchRead,
             Optional<VerifiedRole> paimonSnapshotHistory, Optional<VerifiedRole> icebergEqualityRead,
-            Optional<VerifiedRole> icebergMixedRead) {
+            Optional<VerifiedRole> icebergMixedRead, Optional<VerifiedRole> publicBlobFlight) {
         Roles {
             java.util.Objects.requireNonNull(paimonSnapshotHistory);
             java.util.Objects.requireNonNull(icebergEqualityRead);
             java.util.Objects.requireNonNull(icebergMixedRead);
+            java.util.Objects.requireNonNull(publicBlobFlight);
             scalarRead.ifPresent(VerifiedDatasetDeployment::scalarReadWorkerId);
         }
 
@@ -34,7 +35,7 @@ final class WorkerDatasetReleaseDeployment {
                 Optional<VerifiedRole> scalarRead, Optional<VerifiedDatasetDeployment.SearchPublication> search,
                 Optional<VerifiedRole> searchRead) {
             this(lanceSelected, paimonLogical, retainedBlob, scalar, scalarRead, search, searchRead,
-                    Optional.empty(), Optional.empty(), Optional.empty());
+                    Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
         }
 
         TrustedOfficialIndexWorkerRelease indexRoles(String workerId) {
@@ -77,6 +78,7 @@ final class WorkerDatasetReleaseDeployment {
                 Optional.ofNullable(roles.get(TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ)),
-                Optional.ofNullable(roles.get(TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ)));
+                Optional.ofNullable(roles.get(TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ)),
+                VerifiedDatasetDeployment.blobFlight(roles));
     }
 }

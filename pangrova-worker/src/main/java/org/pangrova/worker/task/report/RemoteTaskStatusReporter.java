@@ -504,6 +504,18 @@ public final class RemoteTaskStatusReporter implements TaskStatusReporter, AutoC
                 (path, body) -> postRequest(file.origin() + path, body)));
     }
 
+    /** The original retained Blob proof is available only on the enrolled private mTLS task channel. */
+    public java.util.Optional<org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.HeldReadOwner>
+            retainedBlobResultOwner() {
+        var file = fileTransport;
+        if (progressClosed || file == null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(new RetainedBlobResultProofClient(file.client().httpClient(),
+                () -> !progressClosed && fileTransport == file,
+                (path, body) -> postRequest(file.origin() + path, body)));
+    }
+
     /** Separate read-only Paimon port on the established registered private task transport. */
     public java.util.Optional<org.pangrova.protocol.catalog.PaimonTaskReadAccess> paimonOriginalReadAccess() {
         var file = fileTransport;

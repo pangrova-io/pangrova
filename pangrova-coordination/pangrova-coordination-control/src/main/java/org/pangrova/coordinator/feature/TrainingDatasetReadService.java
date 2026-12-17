@@ -89,6 +89,7 @@ public final class TrainingDatasetReadService {
     private final java.util.function.Predicate<String> queryRetired;
     private final Function<String, QueryOperation> enterReadOperation;
     private final BiFunction<String, String, CoordinatorTaskTracker.IssuedTask> enteredHistoryReadTarget;
+    private final BiFunction<String, String, CoordinatorTaskTracker.IssuedTask> enteredRetainedReadTarget;
     private final BiPredicate<SubmitTaskRequest, WorkerInfo> retainsDirectReadResult;
     private final Predicate<String> finishedRead;
     private final BiConsumer<SubmitTaskRequest, WorkerInfo> releaseDirectReadResult;
@@ -99,6 +100,7 @@ public final class TrainingDatasetReadService {
     private final Duration timeout;
     private final Clock clock;
     private final Optional<HistoryReadRole> historyRole;
+    private final Optional<BlobFlightRole> blobFlightRole;
     private final Function<String, Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>>
             originalHistoryReceipts;
     private final ConcurrentSkipListMap<String, PendingRead> localReads = new ConcurrentSkipListMap<>();
@@ -132,6 +134,7 @@ public final class TrainingDatasetReadService {
         private final ReadRequest request;
         private boolean drained;
         private volatile DirectReadResult directResult;
+        private volatile RetainedBlobFlightRead retainedBlobFlight;
 
         PendingRead(ReadRequest request) { this.request = request; }
     }
@@ -209,6 +212,18 @@ public final class TrainingDatasetReadService {
             Optional<HistoryReadRole> historyRole,
             Function<String, Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>>
                     originalHistoryReceipts) {
+        this(statements, queries, execution, tracker, journal, timeout, clock, historyRole, originalHistoryReceipts,
+                Optional.empty());
+    }
+
+    /** The trusted deployment provides a separate Blob Flight role, never inferred from REST readiness. */
+    public TrainingDatasetReadService(TrainingDatasetStatementService statements, QueryManager queries,
+            QueryDispatcher execution, CoordinatorTaskTracker tracker,
+            Consumer<List<TaskStateEvent>> journal, Duration timeout, Clock clock,
+            Optional<HistoryReadRole> historyRole,
+            Function<String, Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>>
+                    originalHistoryReceipts, Optional<BlobFlightRole> blobFlightRole) {
+        this.blobFlightRole = Objects.requireNonNull(blobFlightRole);
         this.statements = Objects.requireNonNull(statements);
         this.historyRole = Objects.requireNonNull(historyRole);
         this.originalHistoryReceipts = Objects.requireNonNull(originalHistoryReceipts);
@@ -228,6 +243,7 @@ public final class TrainingDatasetReadService {
         queryRetired = executionOwner::isQueryRetired;
         enterReadOperation = taskOwner::enterQueryOperation;
         enteredHistoryReadTarget = taskOwner::enteredHistoryReadTarget;
+        enteredRetainedReadTarget = taskOwner::enteredRetainedReadTarget;
         retainsDirectReadResult = taskOwner::retainsDirectReadResult;
         finishedRead = id -> queryOwner.getQueryState(id).filter(QueryState.FINISHED::equals).isPresent();
         releaseDirectReadResult = executionOwner::requestDirectReadRelease;
@@ -720,6 +736,88 @@ public final class TrainingDatasetReadService {
         return readRetainedBlob(key, manifestSha256, window, caller, Optional.empty());
     }
 
+    /** Separate signed cohort for the public direct binary producer. */
+    public record BlobFlightRole(String workerId, String acceptanceEvidenceSha256, String nativeInventorySha256) {
+        public BlobFlightRole {
+            if (workerId == null || !workerId.matches("[A-Za-z0-9._-]{1,128}")
+                    || !Sha256Digests.isSha256Hex(acceptanceEvidenceSha256)
+                    || !Sha256Digests.isSha256Hex(nativeInventorySha256)) {
+                throw new IllegalArgumentException("Original Blob Flight requires independent release evidence");
+            }
+        }
+
+        boolean supports(CapabilityInventory inventory) {
+            return inventory != null && org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current()
+                    .equals(inventory.getProtocol())
+                    && Sha256Digests.matchesSha256(inventory.toByteArray(), nativeInventorySha256);
+        }
+    }
+
+    /** The independent transport role cannot be inferred from the public REST window. */
+    public boolean publicBlobFlightEnabled() {
+        return blobFlightRole.isPresent() && publicBlobWindowEnabled();
+    }
+
+    /** Uses the exact original Dataset read lifetime; REST readiness does not advertise this result path. */
+    public CompletionStage<OpenedSnapshot> openPublicBlobFlight(Key key, String manifestSha256,
+            NativeDatasetReadReceiptPort.BlobWindow window, QuerySession caller) {
+        var release = blobFlightRole.orElseThrow(
+                () -> new IllegalStateException("Public Dataset Blob Flight is not independently qualified"));
+        if (!publicBlobWindowEnabled()) {
+            throw new IllegalStateException("Public Dataset Blob source is not independently qualified");
+        }
+        return openRetainedSnapshot(key, manifestSha256, caller, "DATASET RETAINED BLOB FLIGHT",
+                (state, read, lease) -> dispatchRetainedBlobFlight(state, read, lease, window, release),
+                (opened, request) -> opened);
+    }
+
+    private CompletionStage<QueryDispatchOutcome> dispatchRetainedBlobFlight(QueryStateMachine state,
+            TrainingDatasetStatementService.SnapshotRead read, ReadRequest lease,
+            NativeDatasetReadReceiptPort.BlobWindow window, BlobFlightRole release) {
+        if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
+        var selected = statements.retainedBlobSource(lease.key(), read.session(), lease.manifestSha256(),
+                window.column(), Optional.of(this::requirePublicPhysical));
+        var context = selected.context();
+        var source = context.selector().name();
+        var session = read.session();
+        var binding = selected.selection();
+        if (!binding.handle().supportsBlobWindow(window.column(), window.rowId())) {
+            throw new IllegalArgumentException("Unsupported Dataset Blob field or stable row ID");
+        }
+        var identity = binding.schemaIdentity().map(field -> field.tableIdentity())
+                .or(binding.handle()::tableIdentity).orElseThrow();
+        var policy = statements.servingPolicy();
+        var selector = workerPlacement.get();
+        long required = org.pangrova.protocol.catalog.NativeLanceBlobCodec.MAX_OBJECT_READ_BYTES;
+        var candidate = selectPageCandidate(selector, session.tenantId(), required,
+                inventory -> release.supports(inventory) && policy.supportsPublicS3BlobRead(inventory),
+                worker -> worker.workerId().equals(release.workerId()) && worker.workerExecutionIdentity() != null);
+        var placement = recheckPageWorker(selector, candidate, required);
+        var worker = placement.worker();
+        var incarnation = Objects.requireNonNull(worker.workerExecutionIdentity());
+        var target = new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
+                worker.workerId(), incarnation.admissionDomainId(), incarnation.incarnationId(),
+                release.nativeInventorySha256());
+        var port = nativeReadReceipts.apply(context.deployment().descriptor()).orElseThrow();
+        var metadata = context.deployment().queryCatalog(context.connector()).metadata();
+        state.bindOriginalInputDefinition(new OriginalInputDefinitionScope(session.queryId(),
+                session.tenantId(), source));
+        var planned = org.pangrova.coordinator.metadata.RetainedBlobReads.planPinnedS3(port, metadata,
+                context.connector(), source, new SourceTableKey(session.tenantId(),
+                        new SchemaTableName(source.schema(), source.table())),
+                selected.publication(), window, identity, target,
+                com.google.protobuf.ByteString.copyFrom(java.util.HexFormat.of().parseHex(lease.manifestSha256())));
+        selected.requireReadableAt(clock.instant());
+        var task = DatasetReadPageTasks.retainedBlob(session, planned, placement.grant(), lease, clock.instant());
+        var pending = Objects.requireNonNull(localReads.get(lease.readId()));
+        if (!pending.request.equals(lease) || pending.retainedBlobFlight != null) {
+            throw new IllegalStateException("Original retained Blob read was already prepared");
+        }
+        pending.retainedBlobFlight = new RetainedBlobFlightRead(selected, planned, release.nativeInventorySha256());
+        return issuePhysicalPage(state, lease, worker, task,
+                () -> DatasetReadLineage.bindRetainedBlob(state, selected));
+    }
+
     /** Whether this release can serve public singleton windows, independent of a caller's authorization. */
     public boolean publicBlobWindowEnabled() {
         return statements.servingPolicy().publicS3BlobReadEnabled();
@@ -902,7 +1000,7 @@ public final class TrainingDatasetReadService {
         String readId = retained.getAttempt().getQueryOrJobId();
         try (var operation = enterReadOperation.apply(readId)) {
             var task = requireEnteredHistoryTask(peer, wire.getTaskId(), readId, retained);
-            var lease = requireHistoryReadLease(task);
+            var lease = requireRetainedSnapshotLease(task);
             var selection = task.getSplits(0).getFileDetail().getLanceRealtimeHistory();
             var seal = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(task);
             if (!java.security.MessageDigest.isEqual(wire.getOriginalSealSha256().toByteArray(),
@@ -912,13 +1010,54 @@ public final class TrainingDatasetReadService {
             }
             var manifest = statements.requireOriginalHistoryManifest(lease, task);
             requireEnteredHistoryTask(peer, wire.getTaskId(), readId, retained);
-            if (!lease.equals(requireHistoryReadLease(task))) {
+            if (!lease.equals(requireRetainedSnapshotLease(task))) {
                 throw new IllegalStateException("Original retained event read lease changed during proof");
             }
             return org.pangrova.protocol.rest.task.RealtimeHistoryTaskProofWire.reply(wire,
                     org.pangrova.protocol.rest.task.RealtimeHistoryTaskProofWire.selectionSha256(selection),
                     com.google.protobuf.ByteString.copyFrom(java.util.HexFormat.of().parseHex(manifest)));
         }
+    }
+
+    /** Confirm a read-only Worker result from the existing entered task and current Dataset lease. */
+    public org.pangrova.protocol.http.TaskFileCustodyReply proveOriginalRetainedBlobResult(
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
+            org.pangrova.protocol.http.TaskFileCustodyRequest proof,
+            org.pangrova.protocol.v2.TaskRequest retained) {
+        var wire = org.pangrova.protocol.rest.task.RetainedBlobResultProofWire.require(proof);
+        String readId = retained.getAttempt().getQueryOrJobId();
+        try (var operation = enterReadOperation.apply(readId)) {
+            var binding = requireEnteredBlobFlight(readId, peer, wire.getTaskId(), retained);
+            var held = requireRetainedSnapshotLease(retained);
+            if (!java.security.MessageDigest.isEqual(wire.getOriginalSealSha256().toByteArray(),
+                    org.pangrova.protocol.rest.task.RetainedBlobResultProofWire.taskSealSha256(retained)
+                            .toByteArray())) {
+                throw new IllegalArgumentException("Blob result differs from its entered task seal");
+            }
+            var verified = binding.requireProof(retained, held, clock.instant());
+            if (binding != requireEnteredBlobFlight(readId, peer, wire.getTaskId(), retained)
+                    || !held.equals(requireRetainedSnapshotLease(retained))) {
+                throw new IllegalStateException("Original retained Blob read changed during proof");
+            }
+            return org.pangrova.protocol.rest.task.RetainedBlobResultProofWire.reply(wire, verified);
+        }
+    }
+
+    private RetainedBlobFlightRead requireEnteredBlobFlight(String readId,
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer, String taskId,
+            org.pangrova.protocol.v2.TaskRequest retained) {
+        var pending = localReads.get(readId);
+        var binding = pending == null ? null : pending.retainedBlobFlight;
+        var entered = enteredRetainedReadTarget.apply(readId, taskId);
+        if (binding == null || entered == null || !entered.request().taskRequest().equals(retained)
+                || !peer.equals(entered.worker().workerExecutionIdentity())
+                || !peer.toProto().equals(retained.getAttempt().getWorkerExecutionIdentity())
+                || blobFlightRole.filter(role -> role.workerId().equals(entered.worker().workerId())).isEmpty()
+                || !binding.supports(entered.worker().capabilityInventory())
+                || retained.getDeadlineEpochMs() <= clock.millis()) {
+            throw new IllegalStateException("Original Blob result proof has no exact entered live task");
+        }
+        return binding;
     }
 
     private org.pangrova.protocol.v2.TaskRequest requireEnteredHistoryTask(
@@ -935,7 +1074,7 @@ public final class TrainingDatasetReadService {
         return entered.request().taskRequest();
     }
 
-    private ReadRequest requireHistoryReadLease(org.pangrova.protocol.v2.TaskRequest task) {
+    private ReadRequest requireRetainedSnapshotLease(org.pangrova.protocol.v2.TaskRequest task) {
         var attempt = task.getAttempt();
         var observed = lifecycle.findReadByExecution(attempt.getQueryOrJobId()).orElseThrow();
         var lease = observed.request();
@@ -953,7 +1092,7 @@ public final class TrainingDatasetReadService {
                 || !lease.ownerIncarnation().equals(owner.getOwnerIncarnation())
                 || lease.ownerFence() != owner.getFencingToken()) {
             throw new IllegalStateException(
-                    "Original history proof differs from its current durable Dataset read lease");
+                    "Original read proof differs from its current durable Dataset snapshot lease");
         }
         return lease;
     }
@@ -1175,12 +1314,19 @@ public final class TrainingDatasetReadService {
     private CompletionStage<QueryDispatchOutcome> issuePhysicalPage(QueryStateMachine state,
             ReadRequest lease, WorkerInfo worker, SubmitTaskRequest exact,
             Optional<DatasetRealtimeHistoryManifest.Stage> historyStage) {
+        return issuePhysicalPage(state, lease, worker, exact, () -> {
+            if (historyStage.isPresent()) {
+                DatasetReadLineage.bindRetainedHistory(state, exact.taskRequest(), historyStage.orElseThrow());
+            } else {
+                DatasetReadLineage.bindPhysical(state, exact.taskRequest());
+            }
+        });
+    }
+
+    private CompletionStage<QueryDispatchOutcome> issuePhysicalPage(QueryStateMachine state,
+            ReadRequest lease, WorkerInfo worker, SubmitTaskRequest exact, Runnable bindLineage) {
         if (!state.tryTransition(QueryState.SCHEDULING)) return cancelled();
-        if (historyStage.isPresent()) {
-            DatasetReadLineage.bindRetainedHistory(state, exact.taskRequest(), historyStage.orElseThrow());
-        } else {
-            DatasetReadLineage.bindPhysical(state, exact.taskRequest());
-        }
+        bindLineage.run();
         state.markReadOnlyTaskExecution();
         state.requireDatasetFlightResultBeforeFinish();
         var dispatcher = taskDispatch.get();

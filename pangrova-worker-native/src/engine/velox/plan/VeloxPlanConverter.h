@@ -72,6 +72,7 @@ class TableFunctionDetail;
 
 namespace pangrova::capability { class FunctionCatalogPublication; }
 namespace pangrova::resource { class OwnerMemoryResource; }
+namespace pangrova::lance { struct RetainedBlobResultContext; }
 
 namespace pangrova::velox {
 
@@ -89,7 +90,8 @@ class VeloxPlanConverter {
       std::shared_ptr<const facebook::velox::exec::FunctionRegistrySnapshot> function_registry,
       std::shared_ptr<const capability::FunctionCatalogPublication> function_catalog = nullptr,
       std::shared_ptr<RetrievalCandidateGrant> candidate_grant = nullptr,
-      std::function<resource::OwnerMemoryResource&()> preparation_scratch_owner = {});
+      std::function<resource::OwnerMemoryResource&()> preparation_scratch_owner = {},
+      std::shared_ptr<const lance::RetainedBlobResultContext> retained_blob_context = nullptr);
   // Convert raw Substrait Plan protobuf bytes into a Velox PlanNode.
   // splits: connector split metadata for table scan operators.
   std::shared_ptr<const facebook::velox::core::PlanNode> convert(
@@ -221,6 +223,7 @@ class VeloxPlanConverter {
   std::unordered_set<std::string> consumed_operator_bindings_;
   std::shared_ptr<ArtifactBuildTaskContext> artifact_build_context_;
   std::shared_ptr<const TrainingReadTaskContext> training_read_context_;
+  const std::shared_ptr<const lance::RetainedBlobResultContext> retained_blob_context_;
 
   // Sorting keys associated with RowNumberNodes created from window functions
   // that had ORDER BY clauses. RowNumberNode itself doesn't store sorting keys,

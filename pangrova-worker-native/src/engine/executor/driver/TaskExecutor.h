@@ -196,6 +196,8 @@ struct TaskExecutorConfig {
   // A read route is installed only after the current query's Worker admission.
   std::unordered_map<std::string, std::string> index_read_storage_by_node;
   std::string training_read_storage_binding;
+  // Populated only for the separately admitted single retained Blob producer.
+  std::string retained_blob_read_storage_binding;
   std::string trace_id;  // Propagated from Java via JNI for tracing.
   std::string span_id;   // Parent span ID from Java for trace chain continuity.
   // Trusted coordinator identity propagated by the internally authenticated

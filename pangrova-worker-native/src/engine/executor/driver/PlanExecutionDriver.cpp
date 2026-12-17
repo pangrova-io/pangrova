@@ -26,6 +26,7 @@
 #include "engine/velox/plan/OperatorMemoryResource.h"
 #include "engine/velox/plan/RetrievalCandidateMemory.h"
 #include "engine/velox/plan/TrainingReadTaskContext.h"
+#include "lance/LanceRetainedBlobResultOperator.h"
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
 #include "engine/velox/serde/CanonicalResultNullability.h"
 
@@ -141,8 +142,17 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
       config_.index_read_storage_by_node);
   auto candidate_grant = std::make_shared<velox::RetrievalCandidateGrant>(
       static_cast<uint64_t>(std::max<int64_t>(0, config_.resource_limit.max_candidate_bytes)));
+  std::shared_ptr<lance::RetainedBlobResultContext> retained_blob_context;
+  if (!config_.retained_blob_read_storage_binding.empty()) {
+    retained_blob_context = std::make_shared<lance::RetainedBlobResultContext>();
+    if (!retained_blob_context->task.ParseFromString(config_.callback_context)) {
+      throw std::invalid_argument("Retained Blob result had no canonical current Worker task");
+    }
+    retained_blob_context->storage_binding = config_.retained_blob_read_storage_binding;
+    retained_blob_context->read_budget = execution->artifactContext->read_budget;
+  }
   velox::VeloxPlanConverter converter(config_.function_registry, config_.function_catalog,
-      std::move(candidate_grant), scratchOwner);
+      std::move(candidate_grant), scratchOwner, std::move(retained_blob_context));
   std::shared_ptr<velox::TrainingReadTaskContext> training_context;
   if (config_.training_read_admitted) {
     training_context = std::make_shared<velox::TrainingReadTaskContext>(

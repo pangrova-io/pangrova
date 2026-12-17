@@ -124,6 +124,29 @@ class TrustedDatasetReleaseBootstrapTest {
     }
 
     @Test
+    void retainedBlobFlightNeedsItsOwnSignedRoleAndExplicitWorker(@TempDir Path root) throws Exception {
+        var release = new TrustedReleaseEvidence.Release("b".repeat(40), "blob-flight-fixture",
+                "linux-x86_64", "2", "1");
+        var fixture = new EvidenceFixture(root, release);
+        var singleton = TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON;
+        var rest = TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ;
+        var flight = TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT;
+        var reads = Map.of(singleton, fixture.verify(singleton, Set.of("LANCE")),
+                rest, fixture.verify(rest, Set.of("LANCE")));
+        var verified = fixture.verify(flight, Set.of("LANCE:S3:RETAINED_BLOB_FLIGHT_V1:worker-blob"));
+        assertThat(org.pangrova.server.bootstrap.VerifiedDatasetDeployment.blobFlight(reads)).isEmpty();
+        assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment
+                .blobFlight(Map.of(flight, verified))).hasMessageContaining("within the exact Dataset release");
+        assertThatThrownBy(() -> fixture.verify(flight, Set.of("LANCE")))
+                .hasMessageContaining("independently verified Worker");
+        var grants = new java.util.HashMap<>(reads);
+        grants.put(flight, verified);
+        var accepted = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.blobFlight(grants).orElseThrow();
+        assertThat(org.pangrova.server.bootstrap.VerifiedDatasetDeployment.blobFlightWorkerId(accepted))
+                .isEqualTo("worker-blob");
+    }
+
+    @Test
     void independentlyVerifiedHistoryRoleCarriesOnlyItsOwnOriginalReadBudget(@TempDir Path location)
             throws Exception {
         var release = new TrustedReleaseEvidence.Release("c".repeat(40), "history-fixture",

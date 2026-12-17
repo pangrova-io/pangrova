@@ -62,6 +62,12 @@ public final class PangrovaWorkerMain {
                         exactStage.map(TrustedFrozenStageReadWorkerRelease.Enrollment::preparation),
                         new QualifiedLanceCatalogRoles(datasets.lanceSelected(),
                                 lancePlanner.map(deployment -> deployment.bind(bootstrap)), lanceFinalizer));
+                datasets.publicBlobFlight().filter(role -> config.workerId().equals(
+                                org.pangrova.server.bootstrap.VerifiedDatasetDeployment.blobFlightWorkerId(role)))
+                        .ifPresent(role -> bootstrap.installQualifiedRetainedBlobFlight(
+                                new org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment(
+                                        config.workerId(), role.acceptance().acceptanceSha256(),
+                                        role.observedArtifacts().inventorySha256())));
                 exactStage.ifPresent(role -> role.install(bootstrap));
                 retainedStageFile.ifPresent(bootstrap::installQualifiedRetainedStageFileRead);
                 datasets.paimonSnapshotHistory().map(PangrovaWorkerMain::paimonSnapshotHistoryQualification)

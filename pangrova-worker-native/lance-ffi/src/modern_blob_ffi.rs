@@ -101,20 +101,27 @@ impl BlobReadSource for RetainedSource<'_> {
     }
 }
 
-// The host retains the original independent OSS read lease, cumulative
+// The host retains the original exact read lease, cumulative
 // range/call budget and SSE policy. Rust receives no provider credentials
 // and cannot open a path or version outside this finite, frozen roster.
-pub(crate) struct NativeJoinedOssSource {
+pub(crate) struct NativeJoinedBlobSource {
     root: Path,
     task: Arc<JoinedReadTask>,
     members: HashMap<String, (LanceReadObjectReceipt, JoinedReadSource)>,
 }
 
-impl NativeJoinedOssSource {
+impl NativeJoinedBlobSource {
     unsafe fn take(accepted: &AcceptedSourceSnapshotRef, receipts: &[&LanceReadObjectReceipt],
             owners: &mut [LanceCJoinedReadOwner], task: Arc<JoinedReadTask>) -> Result<Self, String> {
         validate_joined_ordinary(accepted, &accepted.dataset_uri, accepted.version, Provider::Oss)?;
         unsafe { Self::take_root(&accepted.dataset_uri, &accepted.exact_revision_scope_sha256,
+            receipts, owners, task, 5) }
+    }
+
+    unsafe fn take_s3(accepted: &AcceptedSourceSnapshotRef, receipts: &[&LanceReadObjectReceipt],
+            owners: &mut [LanceCJoinedReadOwner], task: Arc<JoinedReadTask>) -> Result<Self, String> {
+        validate_joined_ordinary(accepted, &accepted.dataset_uri, accepted.version, Provider::S3)?;
+        unsafe { Self::take_root_for(Provider::S3, &accepted.dataset_uri, &accepted.exact_revision_scope_sha256,
             receipts, owners, task, 5) }
     }
 
@@ -123,17 +130,23 @@ impl NativeJoinedOssSource {
     unsafe fn take_root(dataset_uri: &str, scope: &[u8], receipts: &[&LanceReadObjectReceipt],
             owners: &mut [LanceCJoinedReadOwner], task: Arc<JoinedReadTask>, maximum: usize)
             -> Result<Self, String> {
-        if ordinary_provider(dataset_uri)? != Provider::Oss || scope.len() != 32 {
-            return Err("Original Blob requires its accepted OSS provider".into());
+        unsafe { Self::take_root_for(Provider::Oss, dataset_uri, scope, receipts, owners, task, maximum) }
+    }
+
+    unsafe fn take_root_for(provider: Provider, dataset_uri: &str, scope: &[u8],
+            receipts: &[&LanceReadObjectReceipt], owners: &mut [LanceCJoinedReadOwner],
+            task: Arc<JoinedReadTask>, maximum: usize) -> Result<Self, String> {
+        if ordinary_provider(dataset_uri)? != provider || scope.len() != 32 {
+            return Err("Original Blob requires its accepted provider".into());
         }
         if receipts.is_empty() || receipts.len() > maximum || receipts.len() != owners.len() {
-            return Err("Original OSS Blob requires its bounded exact read roster".into());
+            return Err("Original Blob requires its bounded exact read roster".into());
         }
         let uri = url::Url::parse(dataset_uri).map_err(|error| error.to_string())?;
-        if uri.scheme() != "oss" || uri.host_str().is_none() || !uri.username().is_empty()
+        if uri.host_str().is_none() || !uri.username().is_empty()
             || uri.password().is_some() || uri.query().is_some() || uri.fragment().is_some()
             || dataset_uri.contains('%') {
-            return Err("Original OSS Blob root differs from its accepted provider".into());
+            return Err("Original Blob root differs from its accepted provider".into());
         }
         let key = uri.path().strip_prefix('/').ok_or("Original OSS Blob root has no key")?;
         let root = Path::parse(key).map_err(|error| error.to_string())?;
@@ -150,7 +163,7 @@ impl NativeJoinedOssSource {
             let path = Path::from_iter(root.parts().chain(relative.parts()));
             if relative.as_ref().is_empty() || relative.as_ref() != receipt.relative_path
                 || !paths.insert(receipt.relative_path.as_str())
-                || revision.provider != Provider::Oss as i32
+                || revision.provider != provider as i32
                 || revision.scope_sha256.as_slice() != scope
                 || revision.object_key != path.as_ref()
                 || !crate::source_version_ffi::valid_version(&revision.version_id) {
@@ -169,7 +182,7 @@ impl NativeJoinedOssSource {
     }
 }
 
-impl BlobReadSource for NativeJoinedOssSource {
+impl BlobReadSource for NativeJoinedBlobSource {
     fn root(&self) -> &Path { &self.root }
     fn task(&self) -> &Arc<JoinedReadTask> { &self.task }
     fn relative(&self, path: &Path) -> Result<String, String> {
@@ -381,7 +394,7 @@ pub(crate) async fn resolve_retained_append_input(
 }
 
 pub(crate) async fn resolve_oss_retained_append_input(
-    source: &NativeJoinedOssSource, base: &LanceBlobAppendBase,
+    source: &NativeJoinedBlobSource, base: &LanceBlobAppendBase,
     media: &OriginalArrowRetainedMediaInput,
 ) -> Result<RetainedBlobAppendInput, String> {
     resolve_exact_retained_append_input(source, base, media).await
@@ -506,7 +519,7 @@ pub(crate) async fn reopen_blob_append_parent(
 pub(crate) async unsafe fn reopen_oss_blob_append_parent(
     base: &LanceBlobAppendBase, owners: &mut [LanceCJoinedReadOwner], task: Arc<JoinedReadTask>,
     metadata_budget: u64,
-) -> Result<(ManagedBlobParent, NativeJoinedOssSource), String> {
+) -> Result<(ManagedBlobParent, NativeJoinedBlobSource), String> {
     let accepted = base.snapshot.as_ref().ok_or("Missing original Blob APPEND parent")?;
     let selected = base.receipts.as_ref().ok_or("Missing original Blob APPEND complete membership")?;
     let dataset_uri = accepted.dataset_uri.as_str();
@@ -540,7 +553,7 @@ pub(crate) async unsafe fn reopen_oss_blob_append_parent(
     if owners.len() != roster.len() {
         return Err("Original OSS Blob APPEND requires its exact finite parent roster".into());
     }
-    let source = unsafe { NativeJoinedOssSource::take_root(dataset_uri, scope, &roster, owners, task, 256) }?;
+    let source = unsafe { NativeJoinedBlobSource::take_root(dataset_uri, scope, &roster, owners, task, 256) }?;
     let manifest = source.open(original_manifest).await?;
     let mut receipts = HashMap::new();
     let mut total = 0u64;
@@ -843,12 +856,12 @@ fn validate_oss_append_candidate(request: &LanceBlobCandidateObserveRequest, ret
     Ok(())
 }
 
-async fn observe_initial_oss_candidate(source: &NativeJoinedOssSource,
+async fn observe_initial_oss_candidate(source: &NativeJoinedBlobSource,
         request: &LanceBlobCandidateObserveRequest) -> Result<LanceBlobCandidateObserveResult, String> {
     observe_oss_candidate(source, request, None).await
 }
 
-async fn observe_oss_candidate(source: &NativeJoinedOssSource, request: &LanceBlobCandidateObserveRequest,
+async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceBlobCandidateObserveRequest,
         parent: Option<&ManagedBlobParent>) -> Result<LanceBlobCandidateObserveResult, String> {
     use crate::canonical::pangrova::protocol::v2::lance_blob_stage_inventory::member::Role;
     const MIB: u64 = 1024 * 1024;
@@ -1018,12 +1031,12 @@ fn require_native_oss_target(target: Option<&LanceOssBlobReadTarget>) -> Result<
     Ok(())
 }
 
-// Only the private accepted OSS Blob host can construct these slots. The
+// Only a qualified exact Blob host can construct these slots. The
 // ABI is synchronous and transfers only the finite exact retained roster.
 unsafe fn native_owner_slots<'a>(owners: *mut LanceCJoinedReadOwner, count: usize)
         -> Result<&'a mut [LanceCJoinedReadOwner], String> {
     if owners.is_null() || count == 0 || count > 5 {
-        return Err("Original OSS Blob owner roster is missing or unbounded".into());
+        return Err("Original Blob owner roster is missing or unbounded".into());
     }
     Ok(unsafe { std::slice::from_raw_parts_mut(owners, count) })
 }
@@ -1039,13 +1052,17 @@ pub unsafe extern "C" fn lance_ffi_blob_plan_from_joined(
         let task = Arc::new(JoinedReadTask::default());
         let result = complete_command(request.deadline_epoch_ms, async {
             let result = async {
-                require_native_oss_target(request.original_oss_blob_target.as_ref())?;
                 let selection = request.selection.as_ref().ok_or("Missing original Blob selection")?;
                 let accepted = require_blob_selection(selection,
                     request.catalog.as_ref().ok_or("Missing Blob catalog")?,
                     request.security.as_ref().ok_or("Missing Blob security")?)?;
                 let receipts = blob_read_roster(selection, None)?;
-                let source = unsafe { NativeJoinedOssSource::take(accepted, &receipts, slots, task.clone()) }?;
+                let source = if let Some(target) = request.original_oss_blob_target.as_ref() {
+                    require_native_oss_target(Some(target))?;
+                    unsafe { NativeJoinedBlobSource::take(accepted, &receipts, slots, task.clone()) }?
+                } else {
+                    unsafe { NativeJoinedBlobSource::take_s3(accepted, &receipts, slots, task.clone()) }?
+                };
                 Ok::<_, String>(plan(&source, selection).await?.0)
             }.await;
             task.close().await.map_err(|error| error.to_string())?;
@@ -1067,14 +1084,18 @@ pub unsafe extern "C" fn lance_ffi_blob_read_from_joined(
         let task = Arc::new(JoinedReadTask::default());
         let result = complete_command(request.deadline_epoch_ms, async {
             let result = async {
-                require_native_oss_target(request.original_oss_blob_target.as_ref())?;
                 let selection = request.selection.as_ref().ok_or("Missing original Blob selection")?;
                 let accepted = require_blob_selection(selection,
                     request.catalog.as_ref().ok_or("Missing Blob catalog")?,
                     request.security.as_ref().ok_or("Missing Blob security")?)?;
                 let payload = request.payload.as_ref().ok_or("Missing original Blob payload")?;
                 let receipts = blob_read_roster(selection, Some(payload))?;
-                let source = unsafe { NativeJoinedOssSource::take(accepted, &receipts, slots, task.clone()) }?;
+                let source = if let Some(target) = request.original_oss_blob_target.as_ref() {
+                    require_native_oss_target(Some(target))?;
+                    unsafe { NativeJoinedBlobSource::take(accepted, &receipts, slots, task.clone()) }?
+                } else {
+                    unsafe { NativeJoinedBlobSource::take_s3(accepted, &receipts, slots, task.clone()) }?
+                };
                 read_selected(&source, &request, selection).await
             }.await;
             task.close().await.map_err(|error| error.to_string())?;
@@ -1121,7 +1142,7 @@ pub unsafe extern "C" fn lance_ffi_plan_oss_blob_manifest_from_joined(
                     || manifest.revision.as_ref().and_then(|revision| revision.size_bytes) != Some(accepted.size_bytes) {
                     return Err("Original OSS Blob manifest-only selection differs from accepted source".into());
                 }
-                let source = unsafe { NativeJoinedOssSource::take(accepted, &[manifest], slot, task.clone()) }?;
+                let source = unsafe { NativeJoinedBlobSource::take(accepted, &[manifest], slot, task.clone()) }?;
                 let (schema, required) = SnapshotReadSession::observe_blob_manifest(SnapshotReadInput {
                     membership: ReadMembership::CatalogV1 {
                         id: accepted.membership_id.clone(),
@@ -1225,7 +1246,7 @@ unsafe fn scan_original_oss_manifest_from_joined(
         let task = Arc::new(JoinedReadTask::default());
         let result = complete_command(request.deadline_epoch_ms, async {
             let result = async {
-                let source = unsafe { NativeJoinedOssSource::take(accepted, &[manifest], slots, task.clone()) }?;
+                let source = unsafe { NativeJoinedBlobSource::take(accepted, &[manifest], slots, task.clone()) }?;
                 let input = SnapshotReadInput {
                     membership: ReadMembership::CatalogV1 {
                         id: accepted.membership_id.clone(), schema_sha256: digest32(accepted.physical_schema_sha256.as_ref())?,
@@ -1310,7 +1331,7 @@ pub unsafe extern "C" fn lance_ffi_plan_oss_selected_manifest_from_joined(
         let task = Arc::new(JoinedReadTask::default());
         let result = complete_command(request.deadline_epoch_ms, async {
             let result = async {
-                let source = unsafe { NativeJoinedOssSource::take(accepted, &[manifest], slots, task.clone()) }?;
+                let source = unsafe { NativeJoinedBlobSource::take(accepted, &[manifest], slots, task.clone()) }?;
                 let session = SnapshotReadSession::open(SnapshotReadInput {
                     membership: ReadMembership::CatalogV1 { id: accepted.membership_id.clone(), schema_sha256: schema },
                     version: accepted.version, manifest_sha256: manifest_hash,
@@ -1354,7 +1375,7 @@ pub unsafe extern "C" fn lance_ffi_oss_blob_observe_candidate_from_joined(
         let task = Arc::new(JoinedReadTask::default());
         let result = complete_command(stage.deadline_epoch_ms, async {
             let result = async {
-                let source = unsafe { NativeJoinedOssSource::take_root(&stage.dataset_uri,
+                let source = unsafe { NativeJoinedBlobSource::take_root(&stage.dataset_uri,
                     &stage.exact_revision_scope_sha256, &receipts, slots, task.clone(), 258) }?;
                 observe_initial_oss_candidate(&source, &request).await
             }.await;
@@ -1411,7 +1432,7 @@ unsafe fn observe_oss_append_joined(
             let result = async {
                 let (parent, _parent_source) = unsafe { reopen_oss_blob_append_parent(base, parent_slots,
                     task.clone(), selection.metadata_budget_bytes).await }?;
-                let source = unsafe { NativeJoinedOssSource::take_root(&stage.dataset_uri,
+                let source = unsafe { NativeJoinedBlobSource::take_root(&stage.dataset_uri,
                     &stage.exact_revision_scope_sha256, &receipts, candidate_slots, task.clone(), 258) }?;
                 observe_oss_candidate(&source, &request, Some(&parent)).await
             }.await;
@@ -1669,7 +1690,7 @@ mod original_append_owner_tests {
                     slots.push(owner(bytes, &closed));
                 }
                 total_callbacks += slots.len();
-                let candidate = unsafe { NativeJoinedOssSource::take_root(&root, &SCOPE,
+                let candidate = unsafe { NativeJoinedBlobSource::take_root(&root, &SCOPE,
                     &roster.iter().collect::<Vec<_>>(), &mut slots, task.clone(), 258) }.unwrap();
                 let mut objects = parent.receipts.clone();
                 for receipt in &roster[2..] {

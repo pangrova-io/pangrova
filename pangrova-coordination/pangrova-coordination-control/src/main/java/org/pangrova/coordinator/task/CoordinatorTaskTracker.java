@@ -263,6 +263,11 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
                 && original.getSplits(0).getFileDetail().hasLanceRealtimeHistory() ? issued : null;
     }
 
+    /** Returns the exact entered attempt only; Blob admission separately checks its held source and role. */
+    public IssuedTask enteredRetainedReadTarget(String queryId, String taskId) {
+        return taskIdentityStore.liveReadTarget(taskId, queryId);
+    }
+
     /** Returns the most recently started task identity, when available. */
     public String getLatestStartedTaskId(String queryId) {
         Set<String> taskIds = getTaskIds(queryId);
@@ -638,6 +643,15 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
             addManagedSourceRead(memberships, org.pangrova.protocol.source.SourceSnapshotCodec.decode(
                     split.getFileDetail().getScanPartition().getAcceptedSnapshot(), split.getCatalog()), tenant);
         }
+        // A direct Blob result has no file split. Its exact accepted version still
+        // belongs to the issued task until the physical read owner drains.
+        org.pangrova.protocol.catalog.RetainedBlobReadContract.directLeaf(request).ifPresent(read -> {
+            var catalog = read.getSelection().getAcceptedSnapshot().getCatalog();
+            var selected = org.pangrova.protocol.catalog.RetainedBlobReadContract.requireSelectedTask(
+                    request, read.getDatasetManifestSha256(), catalog);
+            addManagedSourceRead(memberships,
+                    org.pangrova.protocol.catalog.RetainedBlobReadContract.requireSelection(selected), tenant);
+        });
         // A Native APPEND/OVERWRITE writer opens its accepted base before producing its transaction.
         var write = request.getExecutionOptions().getWrite().getOutputBinding();
         if (write.hasLance() && write.getLance().hasBaseSnapshot()) {

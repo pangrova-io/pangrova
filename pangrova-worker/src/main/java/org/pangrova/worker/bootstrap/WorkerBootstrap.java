@@ -152,6 +152,23 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** The trusted signed cohort is independent of the REST window and ordinary Dataset reads. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedRetainedBlobFlight(
+            org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment enrollment) {
+        lifecycle.beginConfiguration();
+        try {
+            if (!config.workerId().equals(enrollment.workerId())
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+                throw new IllegalStateException("Retained Blob Flight requires its enrolled authenticated read owner");
+            }
+            refs.setRetainedBlobEnrollment(enrollment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Explicit independent readonly release injection; never inferred from active storage or write authority. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedOriginalOssBlobRead(String enrolledWorkerId,
@@ -405,6 +422,8 @@ public final class WorkerBootstrap {
         loadNativeCapabilities(refs, functionConfig);
         refs.realtimeHistoryQualification().ifPresent(qualification ->
                 qualification.requireInventory(refs.nativeCapabilityInventory()));
+        refs.retainedBlobEnrollment().ifPresent(role ->
+                role.requireInventory(config.workerId(), refs.nativeCapabilityInventory()));
         refs.requireOfficialIndexInventory();
         WorkerResourceBootstrap.startNativeMetrics(refs, observability);
         refs.setWorkerMetrics(WorkerResourceBootstrap.startWorkerMetrics(refs, observability));

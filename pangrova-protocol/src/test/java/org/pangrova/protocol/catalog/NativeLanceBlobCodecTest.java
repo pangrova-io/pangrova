@@ -235,6 +235,7 @@ class NativeLanceBlobCodecTest {
                         .setPlacement(LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED)
                         .setRelativePath("_blobs/media.blob").setObjectOffset(0).setLength(11)).build();
         var originalPayload = NativeLanceBlobCodec.hydratePayload(snapshot, selection, plan, exact);
+        verifyRetainedBlobResult(snapshot, selection, plan, originalPayload);
         var media = org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput.newBuilder()
                 .setSelection(selection).setOriginalPlan(plan).setPayload(originalPayload)
                 .setDestinationColumn("payload").setExecutionId("query").setRangeOffset(2).setRangeLength(7)
@@ -269,6 +270,104 @@ class NativeLanceBlobCodecTest {
         assertThat(reopened.column()).isEqualTo("payload");
         assertThat(reopened.wire().getRangeSha256()).isEqualTo(sha("picture"));
         assertThat(reopened.wire().getPayload()).isEqualTo(originalPayload);
+    }
+
+    private static void verifyRetainedBlobResult(AcceptedSourceSnapshot snapshot,
+            org.pangrova.protocol.v2.LanceBlobSelection selection, LanceBlobPlanResult plan,
+            org.pangrova.protocol.v2.LanceReadObjectReceipt originalPayload) {
+        var read = org.pangrova.protocol.v2.RetainedBlobReadDetail.newBuilder().setPlanNodeId("retained_blob")
+                .setDatasetManifestSha256(sha("dataset-manifest").getDigest())
+                .setOutputSchema(RetainedBlobReadContract.outputSchema())
+                .setSelection(selection).setOriginalPlan(plan).setPayload(originalPayload)
+                .setRangeOffset(2).setRangeLength(7).build();
+        assertThat(SourceRetentionIdentity.from(RetainedBlobReadContract.requireSelection(read)))
+                .isEqualTo(SourceRetentionIdentity.from(snapshot));
+        var direct = RetainedBlobReadContract.plan(read);
+        assertThat(RetainedBlobReadContract.requireDirectPlan(direct)).isEqualTo(read);
+        verifyRetainedBlobTask(read, direct);
+        var changedRoot = direct.getRelations(0).getRoot().toBuilder().setNames(3, "renamed");
+        assertThatThrownBy(() -> RetainedBlobReadContract.requireDirectPlan(
+                direct.toBuilder().setRelations(0, direct.getRelations(0).toBuilder().setRoot(changedRoot)).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> RetainedBlobReadContract.requireDirectPlan(
+                direct.toBuilder().addRelations(direct.getRelations(0)).build())).isInstanceOf(IllegalArgumentException.class);
+        var eof = read.toBuilder().setRangeOffset(11).setRangeLength(0).build();
+        assertThat(RetainedBlobReadContract.requireSelection(eof).version()).isEqualTo(snapshot.version());
+        assertThat(RetainedBlobReadContract.requireSelection(
+                read.toBuilder().setRangeLength(0).clearPayload().build()).version()).isEqualTo(snapshot.version());
+        var nil = read.toBuilder().clearPayload().setRangeOffset(0).setRangeLength(0)
+                .setOriginalPlan(plan.toBuilder().setIsNull(true).clearBlobDescriptor()).build();
+        assertThat(RetainedBlobReadContract.requireSelection(nil).version()).isEqualTo(snapshot.version());
+        for (var invalid : List.of(read.toBuilder().clearDatasetManifestSha256().build(),
+                read.toBuilder().clearOutputSchema().build(), eof.toBuilder().clearPayload().build(),
+                read.toBuilder().setRangeOffset(11).build(), nil.toBuilder().setPayload(originalPayload).build(),
+                nil.toBuilder().setRangeOffset(1).build(), read.toBuilder().setSelection(
+                        selection.toBuilder().setFieldName("another")).build())) {
+            assertThatThrownBy(() -> RetainedBlobReadContract.requireSelection(invalid))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    private static void verifyRetainedBlobTask(org.pangrova.protocol.v2.RetainedBlobReadDetail read,
+            io.substrait.proto.Plan direct) {
+        var attempt = org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setQueryOrJobId("query").setTaskId("task")
+                .setPlanEpoch(1).setFencingToken(1).setControlEpoch(1)
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder()
+                        .setOwnerId("coordinator").setOwnerIncarnation("process").setFencingToken(1))
+                .setWorkerExecutionIdentity(org.pangrova.protocol.v2.WorkerExecutionIdentity.newBuilder()
+                        .setAdmissionDomainId("90bbde45-e0d8-4f69-a88b-5658f136cecc")
+                        .setIncarnationId("a11dd062-4054-42a7-9779-ed12508bf42d")).build();
+        var grant = org.pangrova.protocol.v2.StageResourceGrant.newBuilder().setGrantId("grant").setCpuSlots(1)
+                .setNativeMemoryBytes(16 * 1024 * 1024).setShuffleBufferBytes(128 * 1024)
+                .setObjectStoreReadBytes(read.getSelection().getObjectReadBudgetBytes()).build();
+        var planBytes = direct.toByteString();
+        var request = org.pangrova.protocol.v2.TaskRequest.newBuilder().setAttempt(attempt).setResourceGrant(grant)
+                .setProtocol(org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current())
+                .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("reader"))
+                .setTaskKind(org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ)
+                .setExecutionOptions(org.pangrova.protocol.v2.TaskExecutionOptions.newBuilder()
+                        .setDirectResultOutput(true))
+                .setDeadlineEpochMs(1000).setSubstraitPlan(planBytes)
+                .setSubstraitPlanChecksum(ProtocolChecksums.sha256(planBytes.toByteArray())).build();
+        var catalog = read.getSelection().getAcceptedSnapshot().getCatalog();
+        var manifest = read.getDatasetManifestSha256();
+        assertThat(RetainedBlobReadContract.requireSelectedTask(request, manifest, catalog)).isEqualTo(read);
+        verifyRetainedBlobProof(request, read);
+        assertThatThrownBy(() -> RetainedBlobReadContract.requireSelectedTask(request, sha("other").getDigest(), catalog))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> RetainedBlobReadContract.requireSelectedTask(request, manifest,
+                CatalogExecutionBinding.getDefaultInstance())).isInstanceOf(IllegalArgumentException.class);
+        for (var invalid : List.of(request.toBuilder().setResourceGrant(grant.toBuilder()
+                        .setObjectStoreReadBytes(grant.getObjectStoreReadBytes() - 1)).build(),
+                request.toBuilder().setResourceGrant(grant.toBuilder().setObjectStoreWriteBytes(1)).build(),
+                request.toBuilder().setResourceGrant(grant.toBuilder().setShuffleBufferBytes(4)).build(),
+                request.toBuilder().setAttempt(attempt.toBuilder().clearWorkerExecutionIdentity()).build(),
+                request.toBuilder().setAttempt(attempt.toBuilder().setPartitionId(1)).build(),
+                request.toBuilder().clearExecutionOptions().build(),
+                request.toBuilder().setSecurity(request.getSecurity().toBuilder().setTenantId("other")).build())) {
+            assertThatThrownBy(() -> RetainedBlobReadContract.requireSelectedTask(invalid, manifest, catalog))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    private static void verifyRetainedBlobProof(org.pangrova.protocol.v2.TaskRequest task,
+            org.pangrova.protocol.v2.RetainedBlobReadDetail read) {
+        var wire = org.pangrova.protocol.rest.task.RetainedBlobResultProofWire.request(task, read);
+        var facts = org.pangrova.protocol.rest.task.RetainedBlobResultProofWire.facts(read);
+        var reply = org.pangrova.protocol.rest.task.RetainedBlobResultProofWire.reply(wire, facts);
+        assertThat(org.pangrova.protocol.rest.task.RetainedBlobResultProofWire.requireReply(wire, reply))
+                .isEqualTo(facts);
+        var changed = facts.toBuilder().setDatasetManifestSha256(sha("new-version").getDigest()).build();
+        assertThatThrownBy(() -> org.pangrova.protocol.rest.task.RetainedBlobResultProofWire.reply(wire, changed))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> org.pangrova.protocol.rest.task.RetainedBlobResultProofWire.requireReply(
+                wire, reply.toBuilder().setRequestSha256(sha("different-request").getDigest()).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> org.pangrova.protocol.rest.task.RetainedBlobResultProofWire.require(
+                wire.toBuilder().setFileBytes(1).build())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> org.pangrova.protocol.rest.task.RetainedBlobResultProofWire.require(
+                wire.toBuilder().setRole(org.pangrova.protocol.http.TaskFileCustodyRequest.Role.HISTORY_READ)
+                        .build())).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

@@ -31,6 +31,13 @@ final class DatasetReadLineage {
                 "realtime-history-stage-v1:" + stage.locator().revisionSha256()));
     }
 
+    /** Keeps original table name and accepted source snapshot; no payload or object URI enters lineage. */
+    static void bindRetainedBlob(QueryStateMachine state, TrainingDatasetSourceRetention.RetainedBlobSource blob) {
+        bind(state, blob.context().selector().name().toString(),
+                new SourceSnapshot(blob.context().deployment().descriptor().provider(),
+                        Long.toString(blob.publication().version())));
+    }
+
     private static DataSplit singleSplit(TaskRequest exactRequest) {
         if (exactRequest.getSplitsCount() != 1) {
             throw new IllegalArgumentException("Physical Dataset page requires its single original selected split");

@@ -73,6 +73,9 @@ public final class PangrovaCoordinatorMain {
             var release = loadRelease(args, VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class));
             CoordinatorBootstrap bootstrap = configuredBootstrap(pangrovaConfig, config, java.util.Optional.empty(),
                     java.util.Optional.empty(), release);
+            DatasetReleaseDeployment.loadBlobFlight(args,
+                    VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class), release.datasets())
+                    .ifPresent(bootstrap::configureBlobFlight);
             CoordinatorRetainedStageFileDeployment.load(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
                     .ifPresent(bootstrap::configureRetainedStageFileRead);

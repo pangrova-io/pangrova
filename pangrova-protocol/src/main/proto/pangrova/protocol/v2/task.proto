@@ -282,6 +282,15 @@ message ObjectStoreExecutionBinding {
   QualifiedNativeIndexOutput qualified_native_index_output = 15;
   // Local to the current Worker; never issued by a Coordinator or a write owner.
   repeated QualifiedNativeIndexRead qualified_native_index_reads = 16;
+  // Worker-local proof of the independently enrolled public S3 Blob result task.
+  QualifiedLanceRetainedBlobResult qualified_lance_retained_blob_result = 17;
+}
+
+message QualifiedLanceRetainedBlobResult {
+  bytes task_sha256 = 1;
+  bytes detail_sha256 = 2;
+  bytes dataset_manifest_sha256 = 3;
+  bytes exact_revision_scope_sha256 = 4;
 }
 
 message QualifiedNativeIndexRead {

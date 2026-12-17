@@ -24,6 +24,7 @@ public final class VerifiedDatasetDeployment {
             TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ, TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY,
             TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ, TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ,
             TrustedReleaseRole.OSS_RETAINED_BLOB_READ, TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ,
+            TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT,
             TrustedReleaseRole.OFFICIAL_INDEX_BUILD, TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE,
             TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ,
             TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
@@ -51,6 +52,35 @@ public final class VerifiedDatasetDeployment {
             throw new IllegalArgumentException("Expected independent retained OSS Blob read Worker cohort");
         }
         return cohort.substring(prefix.length());
+    }
+
+    /** Retained Blob Flight may not borrow the already accepted REST window. */
+    public static Optional<VerifiedRole> blobFlight(Map<TrustedReleaseRole, VerifiedRole> roles) {
+        var proved = roles.get(TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT);
+        if (proved == null) return Optional.empty();
+        var rest = roles.get(TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ);
+        var singleton = roles.get(TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON);
+        if (rest == null || singleton == null
+                || !singleton.acceptance().cohorts().contains("LANCE")
+                || !rest.acceptance().release().equals(proved.acceptance().release())
+                || !singleton.acceptance().release().equals(proved.acceptance().release())
+                || !rest.observedArtifacts().equals(proved.observedArtifacts())
+                || !singleton.observedArtifacts().equals(proved.observedArtifacts())
+                || rest.acceptance().acceptanceSha256().equals(proved.acceptance().acceptanceSha256())
+                || singleton.acceptance().acceptanceSha256().equals(proved.acceptance().acceptanceSha256())) {
+            throw new IllegalArgumentException(
+                    "Blob Flight requires its own evidence within the exact Dataset release");
+        }
+        return Optional.of(proved);
+    }
+
+    /** The same signed Fleet cohort selects only this logical Worker on both deployment processes. */
+    public static String blobFlightWorkerId(VerifiedRole proof) {
+        if (proof.acceptance().role() != TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT) {
+            throw new IllegalArgumentException("Expected independently accepted Blob Flight role");
+        }
+        String cohort = proof.acceptance().cohorts().iterator().next();
+        return cohort.substring("LANCE:S3:RETAINED_BLOB_FLIGHT_V1:".length());
     }
 
     /** Every profile in one signed search role must name the same Worker. */

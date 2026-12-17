@@ -1,3 +1,4 @@
+#include "lance/LanceRetainedBlobResultOperator.h"
 #include "engine/velox/plan/CanonicalPlanSchema.h"
 
 #include <algorithm>
@@ -133,6 +134,14 @@ NamedStruct extension(const substrait::Rel& relation, const std::vector<NamedStr
         throw std::invalid_argument("Training read requires a direct leaf");
       }
       result = envelope.training_read().output_schema();
+      break;
+    case protocol::v2::RelationDetailEnvelope::kRetainedBlobRead:
+      if (!relation.has_extension_leaf() || !inputs.empty() || relation.extension_leaf().has_common() ||
+          envelope.retained_blob_read().output_schema().SerializeAsString() !=
+              lance::retainedBlobResultSchema().SerializeAsString()) {
+        throw std::invalid_argument("Retained Blob read requires its fixed direct binary output");
+      }
+      result = lance::retainedBlobResultSchema();
       break;
     case protocol::v2::RelationDetailEnvelope::kEnforceSingleRow: {
       if (!relation.has_extension_single() || inputs.size() != 1) {
