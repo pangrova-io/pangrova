@@ -60,8 +60,8 @@ public record DatasetVersionStatus(
         requireColumns(columns);
         requireSources(sourceVersions);
         if (physicalRead != null && (state != DatasetVersionState.PUBLISHED
-                || readStrategy != DatasetReadStrategy.SNAPSHOT || sourceVersions.size() < 2)) {
-            throw new IllegalArgumentException("Physical read requires its qualified published source vector");
+                || readStrategy != DatasetReadStrategy.SNAPSHOT)) {
+            throw new IllegalArgumentException("Physical read requires its qualified published snapshot");
         }
         requireReadShape(state, readStrategy, readCapability, rowCount, orderVersion, epoch, generation, jobId);
     }

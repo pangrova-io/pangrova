@@ -453,6 +453,23 @@ class DatasetMetadataClientTest {
         assertThat(sealed.physicalRead().planSha256()).isEqualTo(DIGEST);
     }
 
+    @Test
+    void publishedSingletonRetainsItsPhysicalReadDescriptor() throws Exception {
+        var body = snapshot("PUBLISHED");
+        body.put("sourceVersions", List.of(Map.of("sourceId", "media.raw.b", "format", "LANCE", "snapshot", "7")));
+        body.put("physicalRead", Map.of("contractVersion", "source-occurrence-locator-v1",
+                "planSha256", DIGEST, "maxPageRows", 64));
+        var server = server(exchange -> send(exchange, 200, body));
+        try (var rest = rest(server)) {
+            var version = rest.trainingDatasets().versionStatus(ID);
+            assertThat(version.sourceVersions()).containsExactly(new SourceVersion("media.raw.b", "LANCE", "7"));
+            assertThat(version.physicalRead().planSha256()).isEqualTo(DIGEST);
+            assertThat(version.readCapability()).isEqualTo(DatasetReadCapability.SNAPSHOT_SQL);
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private static Map<String, Object> snapshot(String state) {
         var body = common(state);
         body.put("readStrategy", "SNAPSHOT");

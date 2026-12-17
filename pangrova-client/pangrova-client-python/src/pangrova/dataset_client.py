@@ -143,7 +143,7 @@ def _version_status(catalog: str, schema: str, name: str, version: int, response
     if physical is not None:
         try:
             if (type(physical) is not dict or set(physical) != {"contractVersion", "planSha256", "maxPageRows"}
-                    or state != "PUBLISHED" or strategy != "SNAPSHOT" or len(sources) < 2):
+                    or state != "PUBLISHED" or strategy != "SNAPSHOT"):
                 raise ValueError("Unexpected physical Dataset metadata")
             descriptor = DatasetPhysicalRead(
                 physical["contractVersion"], physical["planSha256"], physical["maxPageRows"])

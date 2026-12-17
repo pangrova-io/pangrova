@@ -138,9 +138,9 @@ class DatasetVersionStatus:
         object.__setattr__(self, "source_versions", _canonical_source_versions(self.source_versions))
         if self.physical_read is not None and (
             not isinstance(self.physical_read, DatasetPhysicalRead) or self.state != "PUBLISHED"
-            or self.read_strategy != "SNAPSHOT" or len(self.source_versions) < 2
+            or self.read_strategy != "SNAPSHOT"
         ):
-            raise ValueError("Physical read is confined to a published qualified source vector")
+            raise ValueError("Physical read is confined to a published qualified snapshot")
 
     @property
     def retention_until(self) -> datetime:
@@ -172,10 +172,8 @@ class SnapshotDatasetManifest:
                 raise ValueError(f"{label} must be a lowercase SHA-256 digest")
         object.__setattr__(self, "columns", _projection(self.columns))
         object.__setattr__(self, "source_versions", _canonical_source_versions(self.source_versions))
-        if self.physical_read is not None and (
-            not isinstance(self.physical_read, DatasetPhysicalRead) or len(self.source_versions) < 2
-        ):
-            raise ValueError("Physical read requires a qualified source vector")
+        if self.physical_read is not None and not isinstance(self.physical_read, DatasetPhysicalRead):
+            raise ValueError("Physical read requires a qualified snapshot descriptor")
         _epoch_ms(self.retention_until_epoch_ms, "retention_until_epoch_ms")
 
     @property

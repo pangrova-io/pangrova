@@ -81,6 +81,20 @@ class DatasetVersionMetadataTest(unittest.TestCase):
         self.assertTrue(all(request[2]["Authorization"] == "Bearer metadata-fixture-token"
                             for request in fixture.requests))
 
+    def test_published_singleton_exposes_existing_physical_read_descriptor(self):
+        payload = _version()
+        payload.update(
+            state="PUBLISHED", manifestSha256="b" * 64, sourceVersions=payload["sourceVersions"][1:],
+            physicalRead={"contractVersion": "source-occurrence-locator-v1",
+                          "planSha256": "c" * 64, "maxPageRows": 64},
+        )
+        with coordinator(self._fixture(payload), (self.cert, self.key)) as url:
+            with Client(url, token="metadata-fixture-token", ca_file=self.cert) as client:
+                manifest = get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
+                self.assertEqual(manifest.source_versions, (
+                    DatasetSourceVersion("lance_schema.db.records", "LANCE", "1"),))
+                self.assertEqual(manifest.physical_read.plan_sha256, "c" * 64)
+
     def test_missing_lineage_cannot_be_treated_as_successful_current_metadata(self):
         payload = _version()
         payload.pop("sourceVersions")
