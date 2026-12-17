@@ -135,9 +135,12 @@ public final class CatalogLancePlanningResources {
         private boolean retirementRequested;
         private boolean retiring;
 
-        Lifetime(Runnable cancelNative, Runnable joinNative, Runnable closeService, Runnable closeDeclaration) {
+        Lifetime(Runnable cancelNative, Runnable joinNative, Runnable closeService, Runnable closeDeclaration,
+                Runnable... afterRelease) {
             this.cancelNative = Objects.requireNonNull(cancelNative);
-            release = List.of(joinNative, closeService, closeDeclaration);
+            var ordered = new java.util.ArrayList<>(List.of(joinNative, closeService, closeDeclaration));
+            ordered.addAll(List.of(afterRelease));
+            release = List.copyOf(ordered);
         }
 
         <T> T run(Supplier<T> operation) {

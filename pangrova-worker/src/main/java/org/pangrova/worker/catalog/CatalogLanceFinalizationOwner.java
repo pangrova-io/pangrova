@@ -178,7 +178,7 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationHan
         };
         LanceCompactionFinalJoin observed;
         try (var scope = catalog.open(original, memory, arbitrator, workerId, tasks.currentOwner(),
-                issued.originalSource(), current, issued.requireDurable())) {
+                issued.originalSource(), current, issued.requireDurable(), admission::joined)) {
             admission.onCancel(scope::cancel);
             current.run();
             if (issued.completion() instanceof Produce writer) {
@@ -190,8 +190,6 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationHan
             current.run();
         } catch (UncheckedIOException failure) {
             throw failure.getCause();
-        } finally {
-            admission.joined();
         }
         requireCurrentRole(issued);
         observerReplies.retainClosed(locator, issued.seal(), observed);

@@ -67,7 +67,7 @@ final class CatalogLanceFinalizationResources {
     Scope open(Original original, NodeMemoryPool node, MemoryArbitrator arbitrator, String registeredWorker,
             WorkerAdmissionFences.CurrentOwner currentOwner,
             Supplier<LanceCompactionAuthority.StageSource> originalSource, Runnable requireLiveRegistration,
-            Runnable requireOriginalDurableSeal) {
+            Runnable requireOriginalDurableSeal, Runnable confirmLocalRetirement) {
         Runnable requireOwned = () -> {
             requireLiveRegistration.run();
             original.lease().requireLocal(registeredWorker, currentOwner.workerExecutionIdentity());
@@ -116,7 +116,7 @@ final class CatalogLanceFinalizationResources {
                         lease.role() == LanceFinalizationRole.OBSERVER
                                 ? LanceFinalizationRole.OBSERVER : LanceFinalizationRole.PRODUCER);
                 return new Scope(LanceFinalizationSession.open(run, requireOwned, node, arbitrator),
-                        service, declaration, original, requireOwned, requireDurable);
+                        service, declaration, original, requireOwned, requireDurable, confirmLocalRetirement);
             } catch (RuntimeException | Error failure) {
                 suppress(failure, declaration::close);
                 throw failure;
@@ -189,13 +189,14 @@ final class CatalogLanceFinalizationResources {
 
         private Scope(LanceFinalizationSession nativeScope, ConnectorServiceLease<?> service,
                 WorkerCatalogRegistry.DeclarationLease declaration, Original original, Runnable requireOwned,
-                Runnable requireDurable) {
+                Runnable requireDurable, Runnable confirmLocalRetirement) {
             this.nativeScope = nativeScope;
             this.original = original;
             this.requireOwned = requireOwned;
             this.requireDurable = requireDurable;
             this.lifetime = new CatalogLancePlanningResources.Lifetime(
-                    nativeScope::cancel, nativeScope::close, service::close, declaration::close);
+                    nativeScope::cancel, nativeScope::close, service::close, declaration::close,
+                    confirmLocalRetirement);
         }
 
         LanceCompactionFinalJoin freezeAndTransfer(CatalogLanceFinalizationOwner.StageFeed stages,
