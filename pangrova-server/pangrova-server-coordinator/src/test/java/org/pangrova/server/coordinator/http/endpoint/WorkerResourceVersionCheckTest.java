@@ -234,6 +234,20 @@ class WorkerResourceVersionCheckTest {
         assertThat(registry.getWorker(worker.workerId())).isEmpty();
     }
 
+    @Test
+    void heartbeatRejectsUnknownMemoryPressureInsteadOfReportingHealthy() throws Exception {
+        var worker = TestWorkerInfoBuilder.active("worker-pressure", "localhost", 8080, 9090);
+        workerManager.registerWorker(worker);
+        var heartbeat = new org.pangrova.protocol.rest.worker.HeartbeatRequest(
+                worker.workerId(), "BOGUS_PRESSURE", 0.1, 0, 1024L, worker.workerExecutionIdentity());
+
+        var response = requestOverHttp("POST", "/v1/worker/heartbeat", heartbeat, INTERNAL_SECRET);
+
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(workerManager.getWorker(worker.workerId()).memoryPressure())
+                .isEqualTo(org.pangrova.common.enums.MemoryPressure.NONE);
+    }
+
     private static String canonicalInventory() {
         return CapabilityInventoryCodec.encode(TestWorkerInfoBuilder.canonicalInventory());
     }

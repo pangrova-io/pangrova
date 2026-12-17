@@ -247,8 +247,7 @@ public final class WorkerResource {
         try {
             return MemoryPressure.valueOf(value);
         } catch (IllegalArgumentException e) {
-            LOG.debug("Unknown memoryPressure '{}', defaulting to NONE", value);
-            return MemoryPressure.NONE;
+            throw new BadRequestException("Unsupported memoryPressure: " + value);
         }
     }
 
