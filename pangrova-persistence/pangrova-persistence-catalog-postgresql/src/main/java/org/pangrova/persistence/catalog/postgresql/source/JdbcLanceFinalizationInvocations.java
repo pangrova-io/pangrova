@@ -8,6 +8,11 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
+import org.pangrova.protocol.catalog.LanceCompactionIndexCandidate;
+import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
+import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
+import org.pangrova.protocol.catalog.LanceFinalizationReadPlan;
+import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 
 import java.security.MessageDigest;
 import java.sql.Connection;
@@ -31,8 +36,8 @@ final class JdbcLanceFinalizationInvocations {
 
     /** Caller has locked the original maintenance publication and checked the original run and live owner. */
     static Original issue(Connection connection, SourcePublicationReservation reservation, ExecutionAnchor owner,
-            LanceCompactionFinalWorkerLease lease, String endpoint, byte[] digest, Optional<byte[]> producerDigest)
-            throws SQLException {
+            LanceCompactionFinalWorkerLease lease, String endpoint, byte[] digest, Optional<byte[]> producerDigest,
+            Runnable requireIndexedOutputs) throws SQLException {
         requireOwner(reservation, owner, lease);
         if (lease.role() == LanceFinalizationRole.OBSERVER) {
             var producer = reopen(connection, reservation, owner, LanceFinalizationRole.PRODUCER)
@@ -42,7 +47,8 @@ final class JdbcLanceFinalizationInvocations {
                     || !MessageDigest.isEqual(producer.issuance().requestSha256(), producerDigest.orElseThrow())) {
                 throw new IllegalStateException("Lance final observer requires its original Worker pair");
             }
-            verifiedFinalPair(connection, reservation);
+            if (lease.indexedContributor() == null) verifiedFinalPair(connection, reservation);
+            else requireIndexedOutputs.run();
         } else if (producerDigest.isPresent()) {
             throw new IllegalArgumentException("A Lance final producer cannot borrow another invocation");
         }
@@ -96,6 +102,46 @@ final class JdbcLanceFinalizationInvocations {
         requireJoinedMetadata(verifiedFinalPair(connection, reservation), identity, joined.outcome());
         JdbcSourcePreparationInvocations.acknowledge(connection, reservation, invocation, response);
         return new Original(invocation, Optional.of(response));
+    }
+
+    /** A recorded index producer drains only against its complete canonical VERIFIED object roster. */
+    static Original joinIndexedProducer(Connection connection, LanceCompactionAuthority.FinalizationDispatch dispatch,
+            ExecutionAnchor owner, byte[] digest, LanceCompactionAuthority.StageSource source,
+            LanceCompactionAuthority.FinalPublication publication, LanceCompactionFinalJoin joined,
+            LanceCompactionFinalWorkerLease.Target worker) throws SQLException {
+        var reservation = dispatch.reservation();
+        var lease = dispatch.lease();
+        requireOwner(reservation, owner, lease);
+        if (lease.role() != LanceFinalizationRole.PRODUCER || lease.indexedContributor() == null
+                || !reservation.equals(publication.reservation())) {
+            throw new IllegalArgumentException("Original indexed producer requires its own fenced publication");
+        }
+        var original = reopen(connection, reservation, owner, lease.role()).orElseThrow(() ->
+                new IllegalStateException("No original Lance indexed producer invocation to acknowledge"));
+        var issuance = original.issuance();
+        requireAssigned(issuance, dispatch.privateEndpoint().toASCIIString(), digest);
+        var expected = new LanceFinalizationPlanContext.Expected(dispatch.request(), dispatch.profile(),
+                LanceFinalizationReadPlan.from(dispatch.admission()), publication.identity(),
+                reservation.receiptProtocol(), new LanceFinalizationCatalogExchange.RoleInput(lease, issuance), null);
+        var proof = joined.verifyIndexedProducer(expected, source, worker.workerId(), worker.identity());
+        var inventory = proof.inventory();
+        var receipts = inventory.requireVerifiedSlots(publication.reopenOriginalOutputs());
+        inventory.verifyJoined(receipts, publication.objects().verifiedOutputs());
+        byte[] response = proof.responseSha256();
+        JdbcSourcePreparationInvocations.acknowledge(connection, reservation, issuance, response);
+        return new Original(issuance, Optional.of(response));
+    }
+
+    /** Observer issuance needs the same pinned original roster; this does not certify its own SDK observation. */
+    static void requireIndexedProducerOutputs(LanceCompactionAuthority.StageSource source,
+            LanceCompactionAuthority.FinalPublication publication, LanceCompactionFinalWorkerLease producer) {
+        var slots = publication.reopenOriginalOutputs();
+        var inventory = LanceCompactionIndexCandidate.reopen(source, publication.identity(),
+                slots.stream().map(row -> row.slot().output()).toList());
+        producer.requireIndexedSpill(inventory.index().members().stream()
+                .mapToLong(MaintenanceStageObjectAuthority.Output::bytes).sum());
+        var receipts = inventory.requireVerifiedSlots(slots);
+        inventory.verifyJoined(receipts, publication.objects().verifiedOutputs());
     }
 
     /** Never infer a previously joined response from expiry, new registration or matching object bytes. */

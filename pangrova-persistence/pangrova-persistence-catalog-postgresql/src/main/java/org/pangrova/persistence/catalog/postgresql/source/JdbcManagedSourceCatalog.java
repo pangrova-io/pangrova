@@ -768,7 +768,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             LanceCompactionAuthority.FinalizationDispatch dispatch) {
         return finalizeInvocation(dispatch, (connection, prepared) ->
                 JdbcLanceFinalizationInvocations.issue(connection, dispatch.reservation(), prepared.owner(),
-                        dispatch.lease(), prepared.endpoint(), prepared.request(), prepared.producer()));
+                        dispatch.lease(), prepared.endpoint(), prepared.request(), prepared.producer(), () -> {
+                            var publication = lockedIndexedFinalPublication(connection, dispatch, prepared);
+                            JdbcLanceFinalizationInvocations.requireIndexedProducerOutputs(
+                                    prepared.source(), publication, dispatch.originalProducer().orElseThrow());
+                        }));
     }
 
     @Override
@@ -799,14 +803,20 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         if (dispatch.lease().role() != LanceFinalizationRole.PRODUCER) {
             throw new IllegalArgumentException("Lance final observer joins only with publication");
         }
-        return finalizeInvocation(dispatch, (connection, prepared) ->
-                JdbcLanceFinalizationInvocations.join(connection, dispatch.reservation(), prepared.owner(),
-                        dispatch.lease(), prepared.endpoint(), prepared.request(), prepared.identity(),
-                        joined, worker));
+        return finalizeInvocation(dispatch, (connection, prepared) -> {
+            if (dispatch.lease().indexedContributor() != null) {
+                var publication = lockedIndexedFinalPublication(connection, dispatch, prepared);
+                return JdbcLanceFinalizationInvocations.joinIndexedProducer(connection, dispatch, prepared.owner(),
+                        prepared.request(), prepared.source(), publication, joined, worker);
+            }
+            return JdbcLanceFinalizationInvocations.join(connection, dispatch.reservation(), prepared.owner(),
+                    dispatch.lease(), prepared.endpoint(), prepared.request(), prepared.identity(), joined, worker);
+        });
     }
 
     private record FinalizationContext(ExecutionAnchor owner, String endpoint, byte[] request,
-            Optional<byte[]> producer, LanceCompactionAuthority.FinalIdentity identity) {}
+            Optional<byte[]> producer, LanceCompactionAuthority.FinalIdentity identity,
+            LanceCompactionAuthority.StageSource source) {}
 
     @FunctionalInterface
     private interface FinalizationInvocation {
@@ -834,7 +844,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     .map(value -> value.digest(request, admission, identity, source, dispatch.profile()))
                     .map(hex::parseHex);
             var context = new FinalizationContext(expected, dispatch.privateEndpoint().toASCIIString(),
-                    hex.parseHex(sha256), producer, identity);
+                    hex.parseHex(sha256), producer, identity, source);
             var result = operation.run(connection, context);
             return new LanceCompactionAuthority.FinalizationIssued(result.issuance(),
                     result.joined().map(hex::formatHex));
@@ -1102,6 +1112,23 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private static LanceCompactionAuthority.FinalPublication lockedFinalPublication(Connection connection,
             LanceCompactionAuthority.Admission admission, SourcePublicationReservation reservation,
             CatalogObjectMembership.Scope scope) throws SQLException {
+        return lockedFinalPublication(connection, admission, reservation, scope, false);
+    }
+
+    private static LanceCompactionAuthority.FinalPublication lockedIndexedFinalPublication(Connection connection,
+            LanceCompactionAuthority.FinalizationDispatch dispatch, FinalizationContext context) {
+        try {
+            var identity = context.identity();
+            return lockedFinalPublication(connection, dispatch.admission(), dispatch.reservation(),
+                    new CatalogObjectMembership.Scope(identity.scopeSha256(), identity.root()), true);
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Original Lance indexed publication could not reopen", failure);
+        }
+    }
+
+    private static LanceCompactionAuthority.FinalPublication lockedFinalPublication(Connection connection,
+            LanceCompactionAuthority.Admission admission, SourcePublicationReservation reservation,
+            CatalogObjectMembership.Scope scope, boolean indexed) throws SQLException {
         var objects = new JdbcMaintenanceObjectSlots(admission, reservation, scope,
                 new JdbcMaintenanceObjectSlots.Transactions() {
                     @Override public <T> T run(JdbcMaintenanceObjectSlots.Operation<T> operation) {
@@ -1113,7 +1140,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     }
                 });
         return new LanceCompactionAuthority.FinalPublication(reservation,
-                originalCompactionStartedAt(connection, admission), objects, objects::reopenOriginalFinalOutputs);
+                originalCompactionStartedAt(connection, admission), objects,
+                indexed ? objects::reopenIndexedFinalOutputs : objects::reopenOriginalFinalOutputs);
     }
 
     private static LanceCompactionAuthority.FinalMetadataReceipts verifiedFinalMetadata(
