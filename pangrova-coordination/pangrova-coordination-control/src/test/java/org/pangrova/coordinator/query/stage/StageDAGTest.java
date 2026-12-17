@@ -127,6 +127,46 @@ class StageDAGTest {
         assertThat(right.tryRestartFailedGeneration(0, 2, failure.errorCode())).isFalse();
     }
 
+    @Test
+    void incompleteFanInDoesNotPinAnyProducer() {
+        var dag = threeInputDag();
+        Stage first = dag.findStage(0);
+        Stage last = dag.findStage(2);
+        startProducer(first, "first-original");
+        startProducer(last, "last-original");
+
+        assertThat(dag.admitInputs(3)).isFalse();
+        var failure = upstreamConnectionLoss();
+        first.onTaskFailed("first-original", failure);
+        last.onTaskFailed("last-original", failure);
+        assertThat(first.tryRestartFailedGeneration(0, 2, failure.errorCode())).isTrue();
+        assertThat(last.tryRestartFailedGeneration(0, 2, failure.errorCode())).isTrue();
+    }
+
+    @Test
+    void successfulFanInPinsEveryProducerEvenWithRepeatedDependencies() {
+        var dag = threeInputDag();
+        var failure = upstreamConnectionLoss();
+        for (int producer = 0; producer < 3; producer++) {
+            startProducer(dag.findStage(producer), "original-" + producer);
+        }
+
+        assertThat(dag.admitInputs(3)).isTrue();
+        for (int producer = 0; producer < 3; producer++) {
+            Stage stage = dag.findStage(producer);
+            stage.onTaskFailed("original-" + producer, failure);
+            assertThat(stage.tryRestartFailedGeneration(0, 2, failure.errorCode())).isFalse();
+        }
+    }
+
+    private StageDAG threeInputDag() {
+        var nodes = List.of(new StageNode(0, dummyPlan(), 1, "COMPUTE", List.of()),
+                new StageNode(1, dummyPlan(), 1, "COMPUTE", List.of()),
+                new StageNode(2, dummyPlan(), 1, "COMPUTE", List.of()),
+                new StageNode(3, dummyPlan(), 1, "OUTPUT", List.of()));
+        return StageDAG.fromNodes(nodes, Map.of(3, List.of(2, 0, 1, 2)), List.of()).withStages("fan-in-query");
+    }
+
     private StageDAG pairedDag() {
         var nodes = List.of(new StageNode(0, dummyPlan(), 1, "COMPUTE", List.of()),
                 new StageNode(1, dummyPlan(), 1, "COMPUTE", List.of()),

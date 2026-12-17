@@ -273,15 +273,7 @@ public record StageDAG(
 
     /** Revalidates producer state at admission after an earlier ready-stage snapshot. */
     public boolean admitInputs(int stageId) {
-        var producers = upstreamDeps(stageId);
-        if (producers.size() == 2) {
-            return Stage.admitPairedDownstream(stageEntityIndex.get(producers.get(0)),
-                    stageEntityIndex.get(producers.get(1)));
-        }
-        for (int producerId : producers) {
-            if (!stageEntityIndex.get(producerId).admitDownstream()) return false;
-        }
-        return true;
+        return Stage.admitDownstream(upstreamDeps(stageId).stream().map(stageEntityIndex::get).toList());
     }
 
     /**

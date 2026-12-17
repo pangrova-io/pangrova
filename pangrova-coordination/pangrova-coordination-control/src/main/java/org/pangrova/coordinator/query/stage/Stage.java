@@ -5,12 +5,14 @@ import org.pangrova.query.api.enums.StageState;
 import org.pangrova.query.api.stage.StageRetryPolicy;
 import org.pangrova.query.stage.StageStateMachine;
 
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.query.api.error.QueryFailure;
@@ -34,6 +36,7 @@ public final class Stage {
 
     private static final Logger LOG = LoggerFactory.getLogger(Stage.class);
 
+    private final ReentrantLock lifecycleLock = new ReentrantLock();
     private final StageNode plan;
     private final StageStateMachine stateMachine;
     private final Set<String> taskIds = ConcurrentHashMap.newKeySet();
@@ -57,7 +60,7 @@ public final class Stage {
     /** Per-task retry counters for task-level retry before stage-level retry. */
     private final ConcurrentHashMap<String, AtomicInteger> taskRetryCounters =
             new ConcurrentHashMap<>();
-    /** Protected by this Stage. State listeners run after this lock is released. */
+    /** Protected by lifecycleLock. State listeners run after this lock is released. */
     private boolean terminalDecisionClaimed;
     private boolean clientResultPublished;
     private boolean replayUnsafeWrite;
@@ -67,24 +70,31 @@ public final class Stage {
     private int buildKeyReports;
 
     /** Pins this generation when a consumer begins to bind its issued producer records. */
-    public synchronized boolean admitDownstream() {
-        if (!readyForAdmission()) return false;
-        consumerAdmitted = true;
-        return true;
+    public boolean admitDownstream() {
+        return admitDownstream(List.of(this));
     }
 
-    /** A join needs both original producers, or it must leave both generations untouched. */
-    static boolean admitPairedDownstream(Stage first, Stage second) {
-        if (first == second) return first.admitDownstream();
-        // All multi-producer admission calls acquire stage monitors in the same DAG order.
-        Stage low = first.stageId() < second.stageId() ? first : second;
-        Stage high = low == first ? second : first;
-        synchronized (low) {
-            synchronized (high) {
-                if (!low.readyForAdmission() || !high.readyForAdmission()) return false;
-                low.consumerAdmitted = true;
-                high.consumerAdmitted = true;
-                return true;
+    /** Bind all producer generations or leave all untouched, even for an N-way fan-in. */
+    static boolean admitDownstream(List<Stage> producers) {
+        if (producers.isEmpty()) return true;
+        var ordered = producers.stream().distinct().sorted(Comparator.comparingInt(Stage::stageId)).toList();
+        // Only stages in this DAG participate. Use its stable stage order to serialize overlapping admissions.
+        int acquired = 0;
+        try {
+            for (Stage producer : ordered) {
+                producer.lifecycleLock.lock();
+                acquired++;
+            }
+            for (Stage producer : ordered) {
+                if (!producer.readyForAdmission()) return false;
+            }
+            for (Stage producer : ordered) {
+                producer.consumerAdmitted = true;
+            }
+            return true;
+        } finally {
+            for (int i = acquired - 1; i >= 0; i--) {
+                ordered.get(i).lifecycleLock.unlock();
             }
         }
     }
@@ -93,18 +103,23 @@ public final class Stage {
         if (terminalDecisionClaimed && !failedTaskIds.isEmpty()) return false;
         StageState state = stateMachine.getState();
         return (state == StageState.RUNNING || state == StageState.FLUSHING || state == StageState.FINISHED)
-                && exchangeReadyForConsumers();
+                && hasExchangeReadyForConsumers();
     }
 
     /** Freeze the physical cohort before allocating its shuffle output or issuing any task. */
-    public synchronized void freezeShuffleInputs(ShuffleInputLayout inputs) {
-        if (!inputs.consumers().isEmpty() && inputs.originalCount() != plan.parallelism()) {
-            throw new IllegalArgumentException("Adaptive inputs must cover the original stage partitions");
+    public void freezeShuffleInputs(ShuffleInputLayout inputs) {
+        lifecycleLock.lock();
+        try {
+            if (!inputs.consumers().isEmpty() && inputs.originalCount() != plan.parallelism()) {
+                throw new IllegalArgumentException("Adaptive inputs must cover the original stage partitions");
+            }
+            if (shuffleInputs != null && !shuffleInputs.equals(inputs)) {
+                throw new IllegalStateException("A stage retry cannot change its admitted input ranges");
+            }
+            shuffleInputs = inputs;
+        } finally {
+            lifecycleLock.unlock();
         }
-        if (shuffleInputs != null && !shuffleInputs.equals(inputs)) {
-            throw new IllegalStateException("A stage retry cannot change its admitted input ranges");
-        }
-        shuffleInputs = inputs;
     }
 
     public boolean hasFrozenShuffleInputs() {
@@ -122,13 +137,23 @@ public final class Stage {
     }
 
     /** A client can already hold this endpoint; transparent retries cannot redirect a Flight stream. */
-    public synchronized void markClientResultPublished() {
-        clientResultPublished = true;
+    public void markClientResultPublished() {
+        lifecycleLock.lock();
+        try {
+            clientResultPublished = true;
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     /** Previously collected write fragments are keyed by physical attempt. They cannot be replayed as a set. */
-    public synchronized void markWriteAttempt() {
-        replayUnsafeWrite = true;
+    public void markWriteAttempt() {
+        lifecycleLock.lock();
+        try {
+            replayUnsafeWrite = true;
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     public Stage(StageNode plan, StageStateMachine stateMachine, StageRetryPolicy retryPolicy) {
@@ -145,9 +170,14 @@ public final class Stage {
     }
 
     /** Register a task ID belonging to this Stage. */
-    public synchronized void addTaskId(String taskId) {
-        checkNotNull(taskId, "taskId must not be null");
-        taskIds.add(taskId);
+    public void addTaskId(String taskId) {
+        lifecycleLock.lock();
+        try {
+            checkNotNull(taskId, "taskId must not be null");
+            taskIds.add(taskId);
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     /**
@@ -168,8 +198,13 @@ public final class Stage {
     }
 
     /** Returns a bounded per-column union for a complete cohort, or null if any summary is absent. */
-    public synchronized Map<Integer, List<BuildKeyRange>> completeBuildKeyRanges() {
-        return completedBuildKeyRanges == null ? null : Map.copyOf(completedBuildKeyRanges);
+    public Map<Integer, List<BuildKeyRange>> completeBuildKeyRanges() {
+        lifecycleLock.lock();
+        try {
+            return completedBuildKeyRanges == null ? null : Map.copyOf(completedBuildKeyRanges);
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     private void addBuildKeyReport(Map<Integer, List<BuildKeyRange>> ranges) {
@@ -216,7 +251,8 @@ public final class Stage {
             Map<Integer, List<BuildKeyRange>> ranges) {
         checkNotNull(taskId, "taskId must not be null");
         boolean allSucceeded;
-        synchronized (this) {
+        lifecycleLock.lock();
+        try {
             if (generation != attemptGeneration.get() || !taskIds.contains(taskId) || terminalDecisionClaimed
                     || finishedTaskIds.contains(taskId) || failedTaskIds.contains(taskId)) return false;
             if (success) {
@@ -230,6 +266,8 @@ public final class Stage {
             terminalDecisionClaimed = true;
             allSucceeded = failedTaskIds.isEmpty();
             finishBuildKeyReports(allSucceeded);
+        } finally {
+            lifecycleLock.unlock();
         }
         // State listeners can retire the query, dispatch the next stage or synchronously retry.
         if (allSucceeded) {
@@ -246,25 +284,30 @@ public final class Stage {
     }
 
     /** Advances only a classified failed generation whose output has not been bound to a reader. */
-    public synchronized boolean tryRestartFailedGeneration(int generation, int maxRetries, String expectedErrorCode) {
-        if (clientResultPublished || replayUnsafeWrite || consumerAdmitted
-                || generation != attemptGeneration.get() || stateMachine.getState() != StageState.FAILED
-                || retryCount.get() >= maxRetries || !retryPolicy.canRetry(retryCount.get())
-                || lastError == null || !expectedErrorCode.equals(lastError.errorCode()) || !stateMachine.reset()) {
-            return false;
+    public boolean tryRestartFailedGeneration(int generation, int maxRetries, String expectedErrorCode) {
+        lifecycleLock.lock();
+        try {
+            if (clientResultPublished || replayUnsafeWrite || consumerAdmitted
+                    || generation != attemptGeneration.get() || stateMachine.getState() != StageState.FAILED
+                    || retryCount.get() >= maxRetries || !retryPolicy.canRetry(retryCount.get())
+                    || lastError == null || !expectedErrorCode.equals(lastError.errorCode()) || !stateMachine.reset()) {
+                return false;
+            }
+            terminalDecisionClaimed = false;
+            lastError = null;
+            retryCount.incrementAndGet();
+            attemptGeneration.incrementAndGet();
+            finishedTaskIds.clear();
+            buildKeyRanges = null;
+            completedBuildKeyRanges = null;
+            buildKeyReports = 0;
+            failedTaskIds.clear();
+            taskIds.clear();
+            taskRetryCounters.clear();
+            return true;
+        } finally {
+            lifecycleLock.unlock();
         }
-        terminalDecisionClaimed = false;
-        lastError = null;
-        retryCount.incrementAndGet();
-        attemptGeneration.incrementAndGet();
-        finishedTaskIds.clear();
-        buildKeyRanges = null;
-        completedBuildKeyRanges = null;
-        buildKeyReports = 0;
-        failedTaskIds.clear();
-        taskIds.clear();
-        taskRetryCounters.clear();
-        return true;
     }
 
     /**
@@ -280,49 +323,59 @@ public final class Stage {
      * @return true when the slot was swapped; false when the budget is exhausted
      *         or the failed id is not owned by this stage
      */
-    public synchronized boolean tryPrepareTaskRetry(
+    public boolean tryPrepareTaskRetry(
             String failedTaskId, String retryTaskId, int maxRetries) {
-        checkNotNull(failedTaskId, "failedTaskId must not be null");
-        checkNotNull(retryTaskId, "retryTaskId must not be null");
-        if (maxRetries < 0) {
-            throw new IllegalArgumentException("maxRetries must not be negative");
+        lifecycleLock.lock();
+        try {
+            checkNotNull(failedTaskId, "failedTaskId must not be null");
+            checkNotNull(retryTaskId, "retryTaskId must not be null");
+            if (maxRetries < 0) {
+                throw new IllegalArgumentException("maxRetries must not be negative");
+            }
+            if (clientResultPublished || replayUnsafeWrite || terminalDecisionClaimed || stateMachine.isTerminal()
+                    || finishedTaskIds.contains(failedTaskId)
+                    || failedTaskIds.contains(failedTaskId) || taskIds.contains(retryTaskId) || !taskIds.contains(
+                            failedTaskId)) {
+                return false;
+            }
+            AtomicInteger counter = taskRetryCounters.computeIfAbsent(failedTaskId, ignored -> new AtomicInteger());
+            if (counter.get() >= maxRetries || !taskIds.remove(failedTaskId)) {
+                return false;
+            }
+            counter.incrementAndGet();
+            taskRetryCounters.remove(failedTaskId);
+            failedTaskIds.remove(failedTaskId);
+            finishedTaskIds.remove(failedTaskId);
+            taskIds.add(retryTaskId);
+            taskRetryCounters.put(retryTaskId, counter);
+            LOG.info("event=stage_task_retry_prepared stageId={} failedTaskId={} retryTaskId={} used={} max={}",
+                    stageId(), failedTaskId, retryTaskId, counter.get(), maxRetries);
+            return true;
+        } finally {
+            lifecycleLock.unlock();
         }
-        if (clientResultPublished || replayUnsafeWrite || terminalDecisionClaimed || stateMachine.isTerminal()
-                || finishedTaskIds.contains(failedTaskId)
-                || failedTaskIds.contains(failedTaskId) || taskIds.contains(retryTaskId) || !taskIds.contains(
-                        failedTaskId)) {
-            return false;
-        }
-        AtomicInteger counter = taskRetryCounters.computeIfAbsent(failedTaskId, ignored -> new AtomicInteger());
-        if (counter.get() >= maxRetries || !taskIds.remove(failedTaskId)) {
-            return false;
-        }
-        counter.incrementAndGet();
-        taskRetryCounters.remove(failedTaskId);
-        failedTaskIds.remove(failedTaskId);
-        finishedTaskIds.remove(failedTaskId);
-        taskIds.add(retryTaskId);
-        taskRetryCounters.put(retryTaskId, counter);
-        LOG.info("event=stage_task_retry_prepared stageId={} failedTaskId={} retryTaskId={} used={} max={}",
-                stageId(), failedTaskId, retryTaskId, counter.get(), maxRetries);
-        return true;
     }
 
     /** Reverts an uncommitted {@link #tryPrepareTaskRetry} after dispatch failed. */
-    public synchronized boolean rollbackTaskRetry(String failedTaskId, String retryTaskId) {
-        if (terminalDecisionClaimed || finishedTaskIds.contains(retryTaskId) || failedTaskIds.contains(retryTaskId)
-                || !taskIds.remove(retryTaskId)) {
-            return false;
+    public boolean rollbackTaskRetry(String failedTaskId, String retryTaskId) {
+        lifecycleLock.lock();
+        try {
+            if (terminalDecisionClaimed || finishedTaskIds.contains(retryTaskId) || failedTaskIds.contains(retryTaskId)
+                    || !taskIds.remove(retryTaskId)) {
+                return false;
+            }
+            AtomicInteger counter = taskRetryCounters.remove(retryTaskId);
+            if (counter != null) {
+                counter.decrementAndGet();
+                taskRetryCounters.put(failedTaskId, counter);
+            }
+            taskIds.add(failedTaskId);
+            LOG.info("event=stage_task_retry_rolled_back stageId={} failedTaskId={} retryTaskId={}",
+                    stageId(), failedTaskId, retryTaskId);
+            return true;
+        } finally {
+            lifecycleLock.unlock();
         }
-        AtomicInteger counter = taskRetryCounters.remove(retryTaskId);
-        if (counter != null) {
-            counter.decrementAndGet();
-            taskRetryCounters.put(failedTaskId, counter);
-        }
-        taskIds.add(failedTaskId);
-        LOG.info("event=stage_task_retry_rolled_back stageId={} failedTaskId={} retryTaskId={}",
-                stageId(), failedTaskId, retryTaskId);
-        return true;
     }
 
     /** Returns the current attempt generation for dispatch-time capture. */
@@ -359,63 +412,93 @@ public final class Stage {
      * A newer generation replaces the failed generation's allocation; stale
      * generations and allocation changes within one generation are rejected.
      */
-    public synchronized void bindShuffleAllocation(ShuffleHandle handle, long planEpoch) {
-        checkNotNull(handle, "handle must not be null");
-        if (planEpoch <= 0) {
-            throw new IllegalArgumentException("shuffle planEpoch must be positive");
+    public void bindShuffleAllocation(ShuffleHandle handle, long planEpoch) {
+        lifecycleLock.lock();
+        try {
+            checkNotNull(handle, "handle must not be null");
+            if (planEpoch <= 0) {
+                throw new IllegalArgumentException("shuffle planEpoch must be positive");
+            }
+            if (shufflePlanEpoch > planEpoch) {
+                throw new IllegalStateException("stale shuffle allocation generation");
+            }
+            if (shufflePlanEpoch == planEpoch && shuffleHandle != null
+                    && !shuffleHandle.shuffleId().equals(handle.shuffleId())) {
+                throw new IllegalStateException(
+                        "shuffle allocation changed within one stage generation");
+            }
+            if (shufflePlanEpoch < planEpoch) {
+                shuffleExecutionOwner = null;
+                shuffleReceipt = null;
+            }
+            shuffleHandle = handle;
+            shufflePlanEpoch = planEpoch;
+        } finally {
+            lifecycleLock.unlock();
         }
-        if (shufflePlanEpoch > planEpoch) {
-            throw new IllegalStateException("stale shuffle allocation generation");
-        }
-        if (shufflePlanEpoch == planEpoch && shuffleHandle != null
-                && !shuffleHandle.shuffleId().equals(handle.shuffleId())) {
-            throw new IllegalStateException(
-                    "shuffle allocation changed within one stage generation");
-        }
-        if (shufflePlanEpoch < planEpoch) {
-            shuffleExecutionOwner = null;
-            shuffleReceipt = null;
-        }
-        shuffleHandle = handle;
-        shufflePlanEpoch = planEpoch;
     }
 
     /** Captures the allocation and epoch under the same lock used to replace them. */
-    public synchronized ShufflePublication shufflePublication(String queryId) {
-        if (shuffleHandle == null) throw new IllegalStateException("Stage has no registered shuffle allocation");
-        return new ShufflePublication(queryId, stageId(), shufflePlanEpoch, shuffleHandle.shuffleId());
+    public ShufflePublication shufflePublication(String queryId) {
+        lifecycleLock.lock();
+        try {
+            if (shuffleHandle == null) throw new IllegalStateException("Stage has no registered shuffle allocation");
+            return new ShufflePublication(queryId, stageId(), shufflePlanEpoch, shuffleHandle.shuffleId());
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     /** Binds verified publication evidence before dispatch admits downstream readers. */
-    public synchronized void bindShuffleReceipt(ShufflePublication requested, ShuffleCommitReceipt receipt) {
-        if (!receipt.publication().equals(requested) || requested.stageId() != stageId()
-                || requested.generation() != shufflePlanEpoch || shuffleHandle == null
-                || !requested.allocationId().equals(shuffleHandle.shuffleId())
-                || receipt.producerCount() != shuffleHandle.expectedProducerCount()
-                || !receipt.producerSetSha256().equals(java.util.HexFormat.of().formatHex(
-                        shuffleHandle.expectedProducerSetChecksum()))) {
-            throw new IllegalStateException("Shuffle receipt does not match registered allocation and producer set");
+    public void bindShuffleReceipt(ShufflePublication requested, ShuffleCommitReceipt receipt) {
+        lifecycleLock.lock();
+        try {
+            if (!receipt.publication().equals(requested) || requested.stageId() != stageId()
+                    || requested.generation() != shufflePlanEpoch || shuffleHandle == null
+                    || !requested.allocationId().equals(shuffleHandle.shuffleId())
+                    || receipt.producerCount() != shuffleHandle.expectedProducerCount()
+                    || !receipt.producerSetSha256().equals(java.util.HexFormat.of().formatHex(
+                            shuffleHandle.expectedProducerSetChecksum()))) {
+                throw new IllegalStateException(
+                        "Shuffle receipt does not match registered allocation and producer set");
+            }
+            shuffleHandle.validatePartitionCoverage(receipt.partitions().size());
+            if (shuffleReceipt != null && !shuffleReceipt.equals(receipt)) {
+                throw new IllegalStateException("Conflicting shuffle publication for the same allocation");
+            }
+            shuffleReceipt = receipt;
+        } finally {
+            lifecycleLock.unlock();
         }
-        shuffleHandle.validatePartitionCoverage(receipt.partitions().size());
-        if (shuffleReceipt != null && !shuffleReceipt.equals(receipt)) {
-            throw new IllegalStateException("Conflicting shuffle publication for the same allocation");
-        }
-        shuffleReceipt = receipt;
     }
 
     /** Direct outputs become available through issued tickets; a registered external output requires publication. */
-    public synchronized boolean exchangeReadyForConsumers() {
+    public boolean exchangeReadyForConsumers() {
+        lifecycleLock.lock();
+        try {
+            return hasExchangeReadyForConsumers();
+        } finally {
+            lifecycleLock.unlock();
+        }
+    }
+
+    private boolean hasExchangeReadyForConsumers() {
         return shuffleHandle == null || shuffleReceipt != null;
     }
 
     /** Captures owner, routing and publication from one generation even while another thread retries a stage. */
-    public synchronized PublishedShuffle publishedShuffle() {
-        var receipt = requireShuffleReceipt();
-        if (shuffleExecutionOwner == null) {
-            throw new IllegalStateException("External shuffle allocation is missing producer identity: stage="
-                    + stageId());
+    public PublishedShuffle publishedShuffle() {
+        lifecycleLock.lock();
+        try {
+            var receipt = requireShuffleReceipt();
+            if (shuffleExecutionOwner == null) {
+                throw new IllegalStateException("External shuffle allocation is missing producer identity: stage="
+                        + stageId());
+            }
+            return new PublishedShuffle(shuffleHandle, shuffleExecutionOwner, receipt);
+        } finally {
+            lifecycleLock.unlock();
         }
-        return new PublishedShuffle(shuffleHandle, shuffleExecutionOwner, receipt);
     }
 
     public record PublishedShuffle(ShuffleHandle handle, org.pangrova.protocol.v2.ExecutionOwnerIdentity owner,
@@ -433,24 +516,29 @@ public final class Stage {
     }
 
     /** Binds the immutable producer identity governing this stage's shuffle allocation. */
-    public synchronized void bindShuffleExecutionIdentity(
+    public void bindShuffleExecutionIdentity(
             long planEpoch,
             org.pangrova.protocol.v2.ExecutionOwnerIdentity executionOwner) {
-        checkNotNull(executionOwner, "executionOwner must not be null");
-        if (planEpoch <= 0 || executionOwner.getFencingToken() <= 0) {
-            throw new IllegalArgumentException(
-                    "shuffle execution identity must be fenced");
+        lifecycleLock.lock();
+        try {
+            checkNotNull(executionOwner, "executionOwner must not be null");
+            if (planEpoch <= 0 || executionOwner.getFencingToken() <= 0) {
+                throw new IllegalArgumentException(
+                        "shuffle execution identity must be fenced");
+            }
+            if (shufflePlanEpoch != planEpoch) {
+                throw new IllegalStateException(
+                        "task planEpoch does not own the stage shuffle allocation");
+            }
+            if (shuffleExecutionOwner != null
+                    && !shuffleExecutionOwner.equals(executionOwner)) {
+                throw new IllegalStateException(
+                        "stage shuffle execution owner changed after binding");
+            }
+            shuffleExecutionOwner = executionOwner;
+        } finally {
+            lifecycleLock.unlock();
         }
-        if (shufflePlanEpoch != planEpoch) {
-            throw new IllegalStateException(
-                    "task planEpoch does not own the stage shuffle allocation");
-        }
-        if (shuffleExecutionOwner != null
-                && !shuffleExecutionOwner.equals(executionOwner)) {
-            throw new IllegalStateException(
-                    "stage shuffle execution owner changed after binding");
-        }
-        shuffleExecutionOwner = executionOwner;
     }
 
     /** Returns the physical-plan epoch owning the shuffle allocation. */
