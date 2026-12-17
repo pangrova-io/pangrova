@@ -536,7 +536,9 @@ class LanceOrdinaryPlanResultTest {
                 withoutContributor, Optional.of(assignment))).hasMessageContaining("original Worker pair");
         var original = producer.role().invocation();
         var invocation = new SourcePrepareInvocation(original.executionId(), original.fingerprint(), "c".repeat(32),
-                0, "", "https://observer.example.invalid:8443/internal", HexFormat.of().parseHex(requestHash));
+                LanceCompactionFinalCommand.pageIndex(LanceFinalizationRole.OBSERVER),
+                LanceCompactionFinalCommand.afterPath(LanceFinalizationRole.OBSERVER),
+                "https://observer.example.invalid:8443/internal", HexFormat.of().parseHex(requestHash));
         var expected = new LanceFinalizationPlanContext.Expected(producer.request(), producer.profile(),
                 producer.readPlan(), producer.identity(), producer.receiptProtocol(),
                 new LanceFinalizationCatalogExchange.RoleInput(lease, invocation), assignment);
@@ -555,6 +557,19 @@ class LanceOrdinaryPlanResultTest {
                 observer.identity()).inventorySha256()).isEqualTo(recovered.inventorySha256());
         assertThatThrownBy(() -> reopened.verifyOriginal(invocation, lease, producer.identity(),
                 observer.workerId(), observer.identity())).hasMessageContaining("Ordinary finalization");
+        var originalMembers = List.of(new CatalogObjectMembership.Required(ROOT + "/data/previous.lance", 11));
+        var facts = new LanceCompactionObservationProof.ObservationFacts(
+                5, 21, 1, MANIFEST, SCHEMA, MANIFEST, SCHEMA, observed.generated());
+        var witness = LanceCompactionObservationProof.freezeIndexed(
+                reopened, expected, source, publication, observer.workerId(), observer.identity(), originalMembers);
+        var witnessBytes = new ByteArrayOutputStream();
+        witness.encode().writeTo(witnessBytes);
+        var saved = LanceCompactionObservationProof.decode(new ByteArrayInputStream(witnessBytes.toByteArray()));
+        assertThat(saved.reopenIndexed(expected, source, publication, originalMembers, facts)).isEqualTo(reopened);
+        var changedWitness = new LanceCompactionObservationProof(saved.retainedBitmap(), saved.reads(),
+                "f".repeat(64));
+        assertThatThrownBy(() -> changedWitness.reopenIndexed(expected, source, publication, originalMembers, facts))
+                .hasMessageContaining("originally joined response");
         var wrongIndex = new LanceCompactionFinalJoin.ObservedIndex(recovered.successor(),
                 recovered.fieldId() + 1, ordered);
         var wrong = new LanceCompactionFinalJoin(invocation.invocationId(), requestHash, observer, reads,

@@ -228,6 +228,14 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
         return proof;
     }
 
+    /** Digest for the existing durable observer witness, only after exact independent validation. */
+    public byte[] verifyIndexedObserverDigest(LanceFinalizationPlanContext.Expected expected,
+            LanceCompactionAuthority.StageSource original, LanceCompactionAuthority.FinalPublication publication,
+            String registeredWorker, WorkerExecutionIdentity live) {
+        verifyIndexedObserver(expected, original, publication, registeredWorker, live);
+        return digest();
+    }
+
     private static void requireIndexedInvocation(LanceFinalizationPlanContext.Expected expected,
             LanceCompactionAuthority.StageSource original) {
         var originalRequest = expected.role().assignment().digest(

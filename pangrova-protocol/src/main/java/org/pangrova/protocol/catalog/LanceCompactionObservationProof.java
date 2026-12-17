@@ -6,6 +6,7 @@ import org.pangrova.common.text.Utf8Order;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin.Observation;
+import org.pangrova.protocol.catalog.LanceCompactionFinalJoin.ObservedIndex;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin.PhysicalReads;
 import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure.Observed;
@@ -59,6 +60,22 @@ public record LanceCompactionObservationProof(String retainedBitmap, PhysicalRea
             WorkerExecutionIdentity authenticatedProcess, List<Required> original) {
         LanceCompactionFinalCommand.from(LanceFinalizationRole.OBSERVER, issuance);
         byte[] response = reply.verifyOriginal(issuance, lease, identity, authenticatedWorker, authenticatedProcess);
+        return freezeVerified(reply, original, response);
+    }
+
+    /** Record the original independent indexed observation without copying output receipts into the witness. */
+    public static LanceCompactionObservationProof freezeIndexed(LanceCompactionFinalJoin reply,
+            LanceFinalizationPlanContext.Expected expected, LanceCompactionAuthority.StageSource source,
+            LanceCompactionAuthority.FinalPublication publication, String authenticatedWorker,
+            WorkerExecutionIdentity authenticatedProcess, List<Required> original) {
+        LanceCompactionFinalCommand.from(LanceFinalizationRole.OBSERVER, expected.role().invocation());
+        var response = reply.verifyIndexedObserverDigest(expected, source, publication, authenticatedWorker,
+                authenticatedProcess);
+        return freezeVerified(reply, original, response);
+    }
+
+    private static LanceCompactionObservationProof freezeVerified(LanceCompactionFinalJoin reply,
+            List<Required> original, byte[] response) {
         if (!(reply.outcome() instanceof Observation actual)) {
             throw new IllegalArgumentException("Expected an independently joined Lance observer");
         }
@@ -83,6 +100,31 @@ public record LanceCompactionObservationProof(String retainedBitmap, PhysicalRea
     /** Reconstructs the same reply only when the original catalog truth and all settled receipts match its digest. */
     public LanceCompactionFinalJoin reopen(SourcePrepareInvocation issuance, LanceCompactionFinalWorkerLease lease,
             LanceCompactionAuthority.FinalIdentity identity, List<Required> original, ObservationFacts facts) {
+        var reply = rebuild(issuance, lease, original, facts, null);
+        var target = lease.target();
+        requireResponse(reply.verifyOriginal(issuance, lease, identity, target.workerId(), target.identity()));
+        return reply;
+    }
+
+    /** Rebuild indexed observation from the original slot ledger and the original compact witness only. */
+    public LanceCompactionFinalJoin reopenIndexed(LanceFinalizationPlanContext.Expected expected,
+            LanceCompactionAuthority.StageSource source, LanceCompactionAuthority.FinalPublication publication,
+            List<Required> original, ObservationFacts facts) {
+        var lease = expected.role().assignment();
+        var receipts = List.copyOf(publication.objects().verifiedOutputs());
+        var proven = publication.reopenVerifiedIndexedMetadata(source, receipts);
+        var ordered = receipts.stream()
+                .sorted((left, right) -> Utf8Order.compareUnsigned(left.uri(), right.uri())).toList();
+        var index = new ObservedIndex(proven.successor(), proven.fieldId(), ordered);
+        var reply = rebuild(expected.role().invocation(), lease, original, facts, index);
+        var target = lease.target();
+        requireResponse(reply.verifyIndexedObserverDigest(expected, source, publication,
+                target.workerId(), target.identity()));
+        return reply;
+    }
+
+    private LanceCompactionFinalJoin rebuild(SourcePrepareInvocation issuance, LanceCompactionFinalWorkerLease lease,
+            List<Required> original, ObservationFacts facts, ObservedIndex indexProof) {
         if (lease.role() != LanceFinalizationRole.OBSERVER) {
             throw new IllegalArgumentException("A Lance finalization proof reopens only its original observer");
         }
@@ -102,14 +144,15 @@ public record LanceCompactionObservationProof(String retainedBitmap, PhysicalRea
         var observed = new Observed(facts.version(), facts.rows(), facts.settledGroups(), facts.parentManifestSha256(),
                 facts.schemaSha256(), facts.manifestSha256(), facts.transactionSha256(), retained, facts.generated());
         var target = lease.target();
-        var reply = new LanceCompactionFinalJoin(issuance.invocationId(), HEX.formatHex(issuance.requestSha256()),
-                target, reads, new Observation(observed));
-        byte[] originalResponse = reply.verifyOriginal(issuance, lease, identity, target.workerId(), target.identity());
+        return new LanceCompactionFinalJoin(issuance.invocationId(), HEX.formatHex(issuance.requestSha256()),
+                target, reads, new Observation(observed, indexProof));
+    }
+
+    private void requireResponse(byte[] originalResponse) {
         if (!MessageDigest.isEqual(originalResponse, HEX.parseHex(responseSha256))) {
             throw new IllegalArgumentException(
                     "Recovered Lance observation differs from its originally joined response");
         }
-        return reply;
     }
 
     /** Facts supplied by the existing exact catalog/settlement authority, never by a recovery request. */
