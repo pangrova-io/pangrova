@@ -46,14 +46,6 @@ class DockerNativeBootstrapTest(unittest.TestCase):
             self.assertFalse(copy_source_exists(root, "missing.patch"))
             self.assertFalse(copy_source_exists(root, "velox-runtime-*.json"))
 
-    def test_ripgrep_is_installed_before_native_prerequisite_check(self):
-        first_bootstrap = next(i for i, line in enumerate(self.instructions)
-                               if line.startswith("RUN ") and "setup-native-build-env.sh" in line)
-        self.assertTrue(any(line.startswith("RUN ") and "apt-get install" in line
-                            and re.search(r"\bripgrep\b", line)
-                            for line in self.instructions[:first_bootstrap]),
-                        "the builder's first bootstrap calls check_prerequisites, which requires rg")
-
     def test_velox_atomic_patch_is_staged_before_velox_bootstrap(self):
         velox_bootstrap = next(i for i, line in enumerate(self.instructions)
                                if line.startswith("RUN ") and "PANGROVA_NATIVE_BUILD_PHASE=velox" in line)

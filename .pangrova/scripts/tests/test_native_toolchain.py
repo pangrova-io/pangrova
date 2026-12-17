@@ -37,6 +37,16 @@ class NativeToolchainTest(unittest.TestCase):
         path.write_text("#!/bin/sh\n" + body + "\n")
         path.chmod(0o755)
 
+    def without_ripgrep(self):
+        # Model a runner with no rg even when the developer machine has it.
+        shell_env = self.root / "without-ripgrep.sh"
+        shell_env.write_text("""command() {
+    if [[ "$*" == "-v rg" ]]; then return 1; fi
+    builtin command "$@"
+}
+""")
+        self.env["BASH_ENV"] = str(shell_env)
+
     def run_action(self, name, action_path=ACTION):
         github_env = self.root / "github-env"
         github_path = self.root / "github-path"
@@ -72,7 +82,7 @@ class NativeToolchainTest(unittest.TestCase):
         environment, _, trace = self.run_action("Install build tools (Linux)")
         self.assertIn("gcc-13 g++-13", trace)
         self.assertIn("libgflags-dev", trace)
-        self.assertIn("ripgrep", trace)
+        self.assertNotIn("ripgrep", trace)
         self.assertEqual(environment, "CC=gcc-13\nCXX=g++-13\n")
 
     def test_linux_action_checks_and_runs_a_static_gflags_consumer(self):
@@ -108,7 +118,7 @@ exit 1
 
     def macos_tooling(self, llvm_formula="llvm@17", bison_installed=True, flex_installed=True):
         for name in ("cmake", "ninja", "autoconf", "automake", "glibtoolize",
-                     "pkg-config", "flex", "rg"):
+                     "pkg-config", "flex"):
             self.executable(self.bin / name, "exit 0")
         self.executable(self.bin / "bison", 'echo "bison (GNU Bison) 2.3"')
         bison = self.root / "bison/bin/bison"
@@ -156,6 +166,7 @@ fi
         return sdk_root, prefix
 
     def test_macos_action_exports_the_selected_llvm_prefix(self):
+        self.without_ripgrep()
         sdk_root, prefix = self.macos_tooling()
         environment, path, trace = self.run_action("Install build tools (macOS)")
         self.assertIn("auto-update=1 install-upgrade=1", trace)
@@ -168,6 +179,7 @@ fi
         self.assertIn(f"{self.root / 'bison/bin'}\n", path)
         self.assertNotIn("install bison\n", trace)
         self.assertNotIn("install flex\n", trace)
+        self.assertNotIn("ripgrep", trace)
 
     def test_macos_compiler_cache_is_installed_and_exported(self):
         self.executable(self.bin / "brew", """
@@ -226,7 +238,7 @@ case "$1" in
   -m) echo {arch} ;;
 esac
 """)
-        for name in ("cmake", "ninja", "git", "cargo", "rustc", "rg", "autoconf",
+        for name in ("cmake", "ninja", "git", "cargo", "rustc", "autoconf",
                      "automake", "pkg-config", "glibtoolize", "xcode-select", "brew"):
             self.executable(self.bin / name, "exit 0")
         openssl = self.root / "OpenSSL 3"
@@ -281,6 +293,7 @@ printf '%s\\n' "$@" >> "$TRACE"
                               text=True, capture_output=True)
 
     def test_macos_intel_bootstrap_reaches_dependency_configure(self):
+        self.without_ripgrep()
         result = self.bootstrap(full=True, build_deps=True, arch="x86_64")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         trace = (self.root / "cmake-trace").read_text()

@@ -90,7 +90,7 @@ runs:
         fi
         "${apt[@]}" install -y --no-install-recommends \
           build-essential gcc-13 g++-13 cmake ninja-build autoconf automake libtool \
-          pkg-config curl ca-certificates xz-utils unzip zip patch patchelf ripgrep \
+          pkg-config curl ca-certificates xz-utils unzip zip patch patchelf \
           libssl-dev zlib1g-dev libgflags-dev ccache lld
         echo "CC=gcc-13" >> "$GITHUB_ENV"
         echo "CXX=g++-13" >> "$GITHUB_ENV"
@@ -129,7 +129,6 @@ runs:
           echo "ERROR: Homebrew Flex executable and FlexLexer.h are required at $flex_prefix" >&2
           exit 1
         }
-        ensure_tool ripgrep rg
 
         select_llvm() {
           local formula candidate version
