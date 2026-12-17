@@ -597,6 +597,11 @@ class PostgresGenerationStageExchangeStoreTest {
                 value -> value);
         assertThat(claimed).extracting(GenerationStageExecutionStore.PreparedPartition::inputRange)
                 .containsExactlyElementsOf(ranges);
+        // New statistics after physical dispatch cannot rewrite issued partition identities or job counters.
+        var beforeLateProposal = builds.findJob(key.tenantId(), key.jobId()).orElseThrow();
+        assertThat(stages.freezeInputRanges(key, replacement, 1, List.of(new InputRange(0, 4))))
+                .containsExactlyElementsOf(ranges);
+        assertThat(builds.findJob(key.tenantId(), key.jobId())).contains(beforeLateProposal);
         assertThat(stages.preparePartition(new GenerationStageExecutionStore.PartitionClaim(
                 key, replacement, 1, 2, 3, 9, Duration.ofMinutes(1), NOW), value -> value.lease())).isEmpty();
         for (var prepared : claimed) {

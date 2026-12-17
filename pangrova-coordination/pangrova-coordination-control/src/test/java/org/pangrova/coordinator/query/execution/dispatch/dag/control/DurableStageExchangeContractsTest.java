@@ -32,9 +32,11 @@ import org.pangrova.protocol.v2.ExchangeDistribution;
 import org.pangrova.protocol.v2.ExchangeInputDetail;
 import org.pangrova.protocol.v2.ExternalShuffleInput;
 import org.pangrova.protocol.v2.OperatorBinding;
+import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.InputRange;
 import org.pangrova.protocol.v2.RelationDetailEnvelope;
 import org.pangrova.protocol.v2.ShufflePartitionPublication;
 
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 
@@ -44,6 +46,32 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Persisted actual canonical bytes are schema-checked before replay; no RPC/execution claim. */
 class DurableStageExchangeContractsTest {
+    @Test
+    void successorUsesOriginalLayoutWithoutInvokingChangedAdaptivePolicy() {
+        var original = List.of(new InputRange(0, 3), new InputRange(3, 4));
+        assertThat(DurableStageRuntime.selectInputRanges(true, false, proposed -> {
+            assertThat(proposed).isEmpty();
+            return original;
+        }, () -> { throw new AssertionError("A committed layout cannot be replanned"); }))
+                .containsExactlyElementsOf(original);
+        assertThat(DurableStageRuntime.selectInputRanges(true, true, proposed -> {
+            assertThat(proposed).isEmpty();
+            return List.of();
+        }, () -> { throw new AssertionError("An already allocated identity layout cannot be replanned"); }))
+                .isEmpty();
+    }
+
+    @Test
+    void successorCanPlanAnUnallocatedStageWithNoCommittedLayout() {
+        var searched = new ArrayList<List<InputRange>>();
+        var candidate = List.of(new InputRange(0, 4));
+        assertThat(DurableStageRuntime.selectInputRanges(true, false, proposed -> {
+            searched.add(proposed);
+            return proposed;
+        }, () -> candidate)).containsExactlyElementsOf(candidate);
+        assertThat(searched).containsExactly(List.of(), candidate);
+    }
+
     @Test
     void checksDecodedImmutablePlansWithoutChangingTemplatesBindingsOrPresentation() {
         var original = graph(schema());

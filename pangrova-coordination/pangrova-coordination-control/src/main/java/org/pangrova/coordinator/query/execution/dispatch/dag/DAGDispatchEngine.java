@@ -537,9 +537,9 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
     private void freezePhysicalInputs(Stage stage, DAGExecutionState state) {
         var context = lifecycle.queryContext(state.queryId());
         if (stage.hasFrozenShuffleInputs() || (state.durable() == null && !isLiveRelationalRead(context))) return;
-        var candidate = adaptiveShuffleInputs.select(stage, state.dag());
-        var inputs = state.durable() == null ? candidate
-                : state.durable().freezeInputRanges(stage, state.dag(), candidate);
+        var inputs = state.durable() == null ? adaptiveShuffleInputs.select(stage, state.dag())
+                : state.durable().freezeInputRanges(stage, state.dag(),
+                        () -> adaptiveShuffleInputs.select(stage, state.dag()));
         stage.freezeShuffleInputs(inputs);
         if (!inputs.consumers().isEmpty()) {
             long splitConsumers = inputs.consumers().stream().filter(consumer -> !consumer.ranges().isEmpty()).count();

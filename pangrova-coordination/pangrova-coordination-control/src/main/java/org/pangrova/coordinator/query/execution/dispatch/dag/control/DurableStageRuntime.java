@@ -56,6 +56,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
 
 /** Current durable control for the shared DAG and leaf engine; replay never compiles SQL or enumerates a connector. */
@@ -143,7 +144,7 @@ public final class DurableStageRuntime {
     }
 
     /** Installs the committed layout before the stage's outgoing allocation or Worker claims. */
-    public ShuffleInputLayout freezeInputRanges(Stage stage, StageDAG dag, ShuffleInputLayout proposal) {
+    public ShuffleInputLayout freezeInputRanges(Stage stage, StageDAG dag, Supplier<ShuffleInputLayout> proposal) {
         var frozen = execution.authority().dispatchSpec().stageGraph().requireStage(stage.stageId());
         var output = dag.findDownstreamEdge(stage.stageId());
         if (!frozen.coalescibleHashInputs() || output == null || output.shuffleType() == ShuffleType.BROADCAST) {
@@ -151,16 +152,18 @@ public final class DurableStageRuntime {
         }
         var incoming = dag.incomingEdges(stage.stageId()).stream()
                 .sorted(java.util.Comparator.comparing(StageEdge::exchangeId)).toList();
-        var requested = proposal.consumers().stream().map(consumer -> new InputRange(
-                consumer.partitions().startInclusive(), consumer.partitions().endExclusive(),
-                durableRange(consumer.ranges().get(incoming.get(0).exchangeId())),
-                incoming.size() == 2 ? durableRange(consumer.ranges().get(incoming.get(1).exchangeId())) : null))
-                .toList();
-        var ranges = dependencies.stages().freezeInputRanges(job, execution.authority().executionAnchor(),
-                stage.stageId(), requested);
+        boolean registered = execution.exchanges().stream().anyMatch(evidence ->
+                evidence.registration().exchangeId().equals(output.exchangeId()));
+        var ranges = selectInputRanges(!execution.exchanges().isEmpty(), registered,
+                candidate -> dependencies.stages().freezeInputRanges(job, execution.authority().executionAnchor(),
+                        stage.stageId(), candidate),
+                () -> proposal.get().consumers().stream().map(consumer -> new InputRange(
+                        consumer.partitions().startInclusive(), consumer.partitions().endExclusive(),
+                        durableRange(consumer.ranges().get(incoming.get(0).exchangeId())),
+                        incoming.size() == 2 ? durableRange(consumer.ranges().get(incoming.get(1).exchangeId()))
+                                : null)).toList());
         if (ranges.isEmpty()) return ShuffleInputLayout.DEFAULT;
         physicalCohorts.put(stage.stageId(), ranges.size());
-        if (ranges.equals(requested)) return proposal;
         var receipts = incoming.stream()
                 .map(edge -> dag.findStage(edge.upstreamStageId()).requireShuffleReceipt()).toList();
         var consumers = new ArrayList<ShuffleInputLayout.Consumer>(ranges.size());
@@ -185,6 +188,17 @@ public final class DurableStageRuntime {
                     new PartitionGroup(range.startInclusive(), range.endExclusive(), bytes), selected));
         }
         return new ShuffleInputLayout(frozen.parallelism(), consumers);
+    }
+
+    static List<InputRange> selectInputRanges(boolean replay, boolean registered,
+            Function<List<InputRange>, List<InputRange>> freeze, Supplier<List<InputRange>> proposal) {
+        // An original committed layout was elected before any Worker tasks and survives Coordinator loss.
+        if (replay) {
+            var original = freeze.apply(List.of());
+            if (registered || !original.isEmpty()) return original;
+        }
+        var candidate = proposal.get();
+        return freeze.apply(candidate);
     }
 
     private static BatchRange durableRange(ReadRange range) {
