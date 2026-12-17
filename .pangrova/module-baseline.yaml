@@ -4364,10 +4364,16 @@ artifacts:
     pomDependencies:
       pangrova-common: compile
       pangrova-config: compile
+      pangrova-filesystem-api: compile
+      pangrova-protocol: compile
+      pangrova-security-api: compile
     imports:
       main:
         - pangrova-common
         - pangrova-config
+        - pangrova-filesystem-api
+        - pangrova-protocol
+        - pangrova-security-api
       test:
         - pangrova-common
     exportedPackages:
@@ -4711,6 +4717,7 @@ artifacts:
       pangrova-filesystem-local: runtime
       pangrova-filesystem-oss: runtime
       pangrova-filesystem-s3: runtime
+      pangrova-generation-api: compile
       pangrova-observability-sdk: compile
       pangrova-protocol: compile
       pangrova-security-access: compile
@@ -4733,6 +4740,7 @@ artifacts:
         - pangrova-config
         - pangrova-file
         - pangrova-filesystem-api
+        - pangrova-generation-api
         - pangrova-observability-sdk
         - pangrova-protocol
         - pangrova-security-access

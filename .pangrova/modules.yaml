@@ -829,9 +829,11 @@ artifacts:
     moduleName: org.pangrova.server.bootstrap
     packageRoots: [org.pangrova.server.bootstrap]
     exports: [org.pangrova.server.bootstrap]
-    allowedImports: [pangrova-config, pangrova-common]
+    allowedImports: [pangrova-config, pangrova-common, pangrova-filesystem-api, pangrova-protocol, pangrova-security-api]
     friendExports:
-      pangrova-common: [org.pangrova.common.json]
+      pangrova-common: [org.pangrova.common.json, org.pangrova.common.enums, org.pangrova.common.crypto]
+      pangrova-filesystem-api: [org.pangrova.filesystem.api.object]
+      pangrova-security-api: [org.pangrova.security.api.secret]
     forbiddenImports: [pangrova-worker, pangrova-server-worker, pangrova-server-coordinator, pangrova-planner, pangrova-coordination-control]
     providers: {}
 
@@ -840,7 +842,9 @@ artifacts:
     moduleName: org.pangrova.server.worker
     packageRoots: [org.pangrova.server.worker]
     exports: [org.pangrova.server.worker]
-    allowedImports: [pangrova-server-bootstrap, pangrova-worker, pangrova-config, pangrova-observability-sdk, pangrova-shuffle-api, pangrova-security-access, pangrova-security-secrets, pangrova-protocol, pangrova-streaming-api, pangrova-streaming-pipeline, pangrova-streaming-worker, pangrova-common, pangrova-transport-http, pangrova-file, pangrova-filesystem-api]
+    allowedImports: [pangrova-server-bootstrap, pangrova-worker, pangrova-config, pangrova-observability-sdk, pangrova-shuffle-api, pangrova-security-access, pangrova-security-secrets, pangrova-protocol, pangrova-streaming-api, pangrova-streaming-pipeline, pangrova-streaming-worker, pangrova-common, pangrova-transport-http, pangrova-file, pangrova-filesystem-api, pangrova-generation-api]
+    friendExports:
+      pangrova-generation-api: [org.pangrova.generation.api.identity]
     forbiddenImports: [pangrova-streaming-source-kafka, pangrova-streaming-formats-builtin, pangrova-operations, pangrova-coordination-control, pangrova-server-coordinator, pangrova-planner, pangrova-filesystem-s3, pangrova-filesystem-oss, pangrova-filesystem-local, pangrova-connector-iceberg, pangrova-connector-paimon, pangrova-connector-lance]
     providers: {}
 
