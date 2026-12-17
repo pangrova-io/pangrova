@@ -18,7 +18,7 @@ import java.util.UUID;
 /** The indexed members of one joined original SDK compaction candidate, not a placement or publication grant. */
 @Internal
 public final class LanceCompactionIndexCandidate {
-    static final int MAX_FILES = 64;
+    public static final int MAX_FILES = 64;
     private static final UUID NIL = new UUID(0, 0);
 
     private final CatalogObjectMembership.Scope scope;
