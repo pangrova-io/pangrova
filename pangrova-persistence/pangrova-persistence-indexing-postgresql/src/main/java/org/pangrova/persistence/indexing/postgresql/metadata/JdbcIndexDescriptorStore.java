@@ -1137,6 +1137,10 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
                         throw new IllegalStateException(
                                 "Only a dropped index with no remaining mappings may be purged: " + indexId);
                     }
+                    if (hasNativeGenerationOutputs(connection, indexId)) {
+                        throw new IllegalStateException(
+                                "Native index output retirement is not acknowledged: " + indexId);
+                    }
                     try (PreparedStatement statement = connection.prepareStatement(
                             "DELETE FROM index_descriptors WHERE index_id=? AND state='DROPPED'")) {
                         statement.setString(1, indexId);
@@ -1159,6 +1163,46 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
             statement.setString(1, indexId);
             try (ResultSet rows = statement.executeQuery()) {
                 return rows.next() ? rows.getString(1) : null;
+            }
+        }
+    }
+
+    boolean hasPendingNativeGenerationRetirement(String indexId) {
+        try (Connection connection = dataSource().getConnection()) {
+            return hasNativeGenerationOutputs(connection, indexId);
+        } catch (SQLException failure) {
+            throw new MetastoreException("Failed to inspect Native index generation retirement", failure);
+        }
+    }
+
+    private static boolean hasNativeGenerationOutputs(Connection connection, String indexId) throws SQLException {
+        // Descriptor deletion cascades to the publication manifests. Preserve the original
+        // Native generation identity rather than infer that draining scalar mappings retired it.
+        try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT 1 FROM index_descriptors d WHERE d.index_id=? AND (
+                    EXISTS (SELECT 1 FROM index_generation_manifests m
+                        WHERE m.index_id=d.index_id AND m.object_count>0
+                          AND m.artifact_type IN ('TEXT_INDEX','VECTOR_INDEX')
+                          AND (m.state<>'RETIRED' OR NOT EXISTS (
+                              SELECT 1 FROM artifact_build_jobs terminal
+                              WHERE terminal.tenant_id=d.tenant_id AND terminal.artifact_id=m.index_id
+                                AND terminal.staging_generation=m.generation::text
+                                AND terminal.source_id=m.source_id AND terminal.source_snapshot=m.source_snapshot
+                                AND terminal.artifact_type=m.artifact_type
+                                            AND terminal.manifest_sha256=m.manifest_sha256
+                                AND terminal.published_object_count=m.object_count
+                                AND terminal.published_total_bytes=m.total_bytes
+                                AND terminal.native_index_reclaimed_at IS NOT NULL)))
+                    OR EXISTS (SELECT 1 FROM artifact_build_jobs j
+                        WHERE j.tenant_id=d.tenant_id AND j.artifact_id=d.index_id
+                          AND j.native_index_reclaimed_at IS NULL
+                          AND j.state='PUBLISHED' AND j.artifact_type IN ('TEXT_INDEX','VECTOR_INDEX')
+                          AND (j.published_object_count>0 OR EXISTS (SELECT 1 FROM artifact_build_outputs o
+                              WHERE o.tenant_id=j.tenant_id AND o.job_id=j.job_id))))
+                """)) {
+            statement.setString(1, indexId);
+            try (ResultSet rows = statement.executeQuery()) {
+                return rows.next();
             }
         }
     }

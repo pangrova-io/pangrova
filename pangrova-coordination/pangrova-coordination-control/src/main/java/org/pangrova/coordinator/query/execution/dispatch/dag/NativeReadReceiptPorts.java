@@ -40,6 +40,55 @@ public final class NativeReadReceiptPorts {
         return writePlacement.forTask(config, tenant, operators);
     }
 
+    /** Exact Native index placement evaluated against this task's immutable bindings and live Worker. */
+    public interface NativeIndexPlacement {
+        long admittedReadBytes(String tenant, org.pangrova.protocol.v2.OperatorBinding binding);
+        boolean supports(String tenant, java.util.List<org.pangrova.protocol.v2.OperatorBinding> bindings,
+                WorkerInfo worker);
+    }
+
+    private volatile NativeIndexPlacement nativeIndexRead;
+
+    public synchronized void bindPrivateNativeIndexRead(NativeIndexPlacement placement) {
+        if (nativeIndexRead != null) throw new IllegalStateException("Native index read placement already installed");
+        nativeIndexRead = Objects.requireNonNull(placement);
+    }
+
+    boolean supportsNativeIndexRead(String tenant, java.util.List<org.pangrova.protocol.v2.OperatorBinding> bindings,
+            WorkerInfo worker) {
+        var installed = nativeIndexRead;
+        return installed != null && installed.supports(tenant, bindings, worker);
+    }
+
+    org.pangrova.protocol.execution.BoundExecutionPlan bindNativeIndexResources(String tenant,
+            org.pangrova.protocol.execution.BoundExecutionPlan plan) {
+        var original = plan.operatorBindings();
+        if (original.stream().flatMap(binding -> binding.getArtifactsList().stream())
+                .noneMatch(org.pangrova.protocol.v2.ArtifactBinding::hasOriginalIndexStorage)) return plan;
+        var installed = nativeIndexRead;
+        if (installed == null) throw new IllegalStateException("Exact Native index read placement is not configured");
+        var bound = new java.util.ArrayList<org.pangrova.protocol.v2.OperatorBinding>(original.size());
+        for (var operator : original) {
+            boolean index = operator.getArtifactsList().stream()
+                    .anyMatch(org.pangrova.protocol.v2.ArtifactBinding::hasOriginalIndexStorage);
+            if (!index) {
+                bound.add(operator);
+                continue;
+            }
+            long bytes = installed.admittedReadBytes(tenant, operator);
+            long supplied = operator.getResources().getObjectStoreReadBytes();
+            if (bytes <= 0 || (supplied != 0 && supplied != bytes)
+                    || operator.getResources().getObjectStoreWriteBytes() != 0) {
+                throw new IllegalArgumentException(
+                        "Exact Native index read resource differs from its qualified budget");
+            }
+            bound.add(operator.toBuilder().setResources(operator.getResources().toBuilder()
+                    .setObjectStoreReadBytes(bytes)).build());
+        }
+        return new org.pangrova.protocol.execution.BoundExecutionPlan(
+                plan.planBytes(), bound, plan.resultColumnTypes());
+    }
+
     private volatile ScalarQualificationResolver scalarQualification;
     private volatile OfficialQualificationResolver officialQualification;
     private volatile BiPredicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource,

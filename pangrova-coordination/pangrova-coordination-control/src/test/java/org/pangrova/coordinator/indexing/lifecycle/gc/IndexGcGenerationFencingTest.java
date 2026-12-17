@@ -363,6 +363,32 @@ class IndexGcGenerationFencingTest {
     }
 
     @Test
+    void droppedNativeIndexKeepsSourcePinWhileOriginalVersionReceiptsRemain() {
+        var store = new GenerationTrackingStore();
+        var droppedAt = Instant.now().minusSeconds(172800);
+        var descriptor = new IndexDescriptor(
+                "idx-native-held", "native-held", "cat", "sch", "tbl", List.of("col1"),
+                IndexType.BITMAP, Map.of(), IndexState.DROPPED, null, 0,
+                "42", "42", droppedAt, droppedAt, "default");
+        store.addDescriptor(descriptor);
+        store.nativeRetirementPending = true;
+        var pin = new RetryablePinProvider();
+        pin.fail = false;
+        gc = buildGc(store, pin);
+
+        var pending = gc.runGc();
+        assertThat(pending.purgedCount()).isZero();
+        assertThat(pending.dropped().deferredCount()).isEqualTo(1);
+        assertThat(pin.unpins).isZero();
+        assertThat(store.findIndex(descriptor.indexId())).contains(descriptor);
+
+        store.nativeRetirementPending = false;
+        assertThat(gc.runGc().purgedCount()).isEqualTo(1);
+        assertThat(pin.unpins).isEqualTo(1);
+        assertThat(store.findIndex(descriptor.indexId())).isEmpty();
+    }
+
+    @Test
     void failedSnapshotUnpinKeepsDroppedIndexForRetry() {
         var store = new GenerationTrackingStore();
         store.addDescriptor(new IndexDescriptor(
@@ -501,6 +527,7 @@ class IndexGcGenerationFencingTest {
         private final Map<UUID, MappedArtifactRetirement> pendingRetirements = new LinkedHashMap<>();
         final CopyOnWriteArrayList<String> removedMappings = new CopyOnWriteArrayList<>();
         boolean rejectMappingRemoval;
+        boolean nativeRetirementPending;
         private long sweepRevision;
         private String sweepLastIndexId;
         private String sweepUpperIndexId;
@@ -598,6 +625,9 @@ class IndexGcGenerationFencingTest {
         }
         @Override public void completeMappedArtifactReclaim(MappedArtifactRetirement retirement) {
             pendingRetirements.remove(retirement.retirementId());
+        }
+        @Override public boolean hasPendingNativeGenerationRetirement(String indexId) {
+            return nativeRetirementPending;
         }
         @Override public boolean hasPendingMappedArtifactRetirements(String indexId) {
             return pendingRetirements.values().stream().anyMatch(item -> item.indexId().equals(indexId));

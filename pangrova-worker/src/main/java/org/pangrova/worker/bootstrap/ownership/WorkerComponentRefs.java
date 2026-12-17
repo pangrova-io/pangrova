@@ -297,6 +297,72 @@ public final class WorkerComponentRefs {
         icebergMixedRead = java.util.Optional.of(role);
     }
 
+    private java.util.Optional<NativeIndexWriteEnrollment> nativeIndexWrite = java.util.Optional.empty();
+
+    public java.util.Optional<NativeIndexWriteEnrollment> nativeIndexWrite() {
+        return nativeIndexWrite;
+    }
+
+    /** Installed once, before task admission, by the trusted Worker host. */
+    public void installNativeIndexWrite(NativeIndexWriteEnrollment enrollment) {
+        if (nativeIndexWrite.isPresent()) {
+            throw new IllegalStateException("Native index writer already configured");
+        }
+        nativeIndexWrite = java.util.Optional.of(enrollment);
+    }
+
+    public record NativeIndexWriteEnrollment(String workerId, String inventorySha256,
+            org.pangrova.worker.catalog.NativeIndexWriteQualification.OriginalOutputResolver originalOutput) {
+        public NativeIndexWriteEnrollment {
+            if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Missing Worker identity");
+            org.pangrova.common.crypto.Sha256Digests.requireSha256(inventorySha256, "registered Native inventory");
+            java.util.Objects.requireNonNull(originalOutput);
+        }
+
+        public void requireRegistered(String process, String encoded) {
+            requireRegisteredNativeIndex(workerId, inventorySha256, process, encoded);
+        }
+    }
+
+    private java.util.Optional<NativeIndexReadEnrollment> nativeIndexRead = java.util.Optional.empty();
+
+    public java.util.Optional<NativeIndexReadEnrollment> nativeIndexRead() {
+        return nativeIndexRead;
+    }
+
+    /** Written once by the trusted host before the Worker publishes its task owner. */
+    public void installNativeIndexRead(NativeIndexReadEnrollment enrollment) {
+        if (nativeIndexRead.isPresent()) {
+            throw new IllegalStateException("Native index reader already configured");
+        }
+        nativeIndexRead = java.util.Optional.of(enrollment);
+    }
+
+    public record NativeIndexReadEnrollment(String workerId, String inventorySha256,
+            org.pangrova.worker.catalog.NativeIndexReadQualification.OriginalReadResolver originalRead) {
+        public NativeIndexReadEnrollment {
+            if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Missing Worker identity");
+            org.pangrova.common.crypto.Sha256Digests.requireSha256(inventorySha256, "registered Native inventory");
+            java.util.Objects.requireNonNull(originalRead);
+        }
+
+        public void requireRegistered(String process, String encoded) {
+            requireRegisteredNativeIndex(workerId, inventorySha256, process, encoded);
+        }
+    }
+
+    private static void requireRegisteredNativeIndex(String workerId, String inventorySha256,
+            String process, String encoded) {
+        var inventory = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(encoded);
+        if (!workerId.equals(process)
+                || !org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current()
+                        .equals(inventory.getProtocol())
+                || !org.pangrova.common.crypto.Sha256Digests.equalSha256(inventorySha256,
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(inventory.toByteArray()))) {
+            throw new IllegalStateException("Native index role differs from its enrolled Worker inventory");
+        }
+    }
+
     private java.util.Optional<org.pangrova.protocol.catalog.IcebergEqualityReadQualification> icebergEqualityRead =
             java.util.Optional.empty();
 

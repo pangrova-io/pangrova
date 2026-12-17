@@ -7,6 +7,7 @@
     <description>Process and embedded entry points for the execution worker</description>
     <properties><module.name>org.pangrova.server.worker</module.name></properties>
     <dependencies>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-generation-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-common</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-transport-http</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-testing-kit</artifactId><scope>test</scope></dependency>

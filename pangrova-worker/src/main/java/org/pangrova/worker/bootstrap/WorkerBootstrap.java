@@ -220,6 +220,38 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Trusted host only; no independent registration can be created by a task. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedNativeIndexWrite(WorkerComponentRefs.NativeIndexWriteEnrollment enrollment) {
+        lifecycle.beginConfiguration();
+        try {
+            requireNativeIndexHost();
+            refs.installNativeIndexWrite(enrollment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Separate trusted read enrollment; it does not accept a writer's release evidence. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedNativeIndexRead(WorkerComponentRefs.NativeIndexReadEnrollment enrollment) {
+        lifecycle.beginConfiguration();
+        try {
+            requireNativeIndexHost();
+            refs.installNativeIndexRead(enrollment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    private void requireNativeIndexHost() {
+        if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
+                || config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+            throw new IllegalStateException("Native index role requires registered catalog control and mTLS");
+        }
+    }
+
     /** Installs the independently accepted Iceberg equality profile on the original packaged Worker. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedIcebergEqualityRead(

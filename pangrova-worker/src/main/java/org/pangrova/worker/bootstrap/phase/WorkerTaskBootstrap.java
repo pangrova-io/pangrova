@@ -135,6 +135,22 @@ public final class WorkerTaskBootstrap {
         });
         installOfficialIndexReadQualification(refs, ordinaryFileOwner, tm);
         installPaimonOssLogicalReadQualification(refs, ordinaryFileOwner, tm);
+        refs.nativeIndexWrite().ifPresent(enrollment -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered Native index task owner");
+            }
+            enrollment.requireRegistered(config.workerId(), refs.nativeCapabilityInventory());
+            ordinaryFileOwner.installNativeIndexWrite(new org.pangrova.worker.catalog.NativeIndexWriteQualification(
+                    tm.currentAdmissionOwner(), enrollment.originalOutput()));
+        });
+        refs.nativeIndexRead().ifPresent(enrollment -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered Native index read owner");
+            }
+            enrollment.requireRegistered(config.workerId(), refs.nativeCapabilityInventory());
+            ordinaryFileOwner.installNativeIndexRead(new org.pangrova.worker.catalog.NativeIndexReadQualification(
+                    tm.currentAdmissionOwner(), enrollment.originalRead()));
+        });
         installIcebergEqualityReadQualification(refs, ordinaryFileOwner, tm);
         refs.icebergMixedRead().ifPresent(role -> {
             if (ordinaryFileOwner == null) {

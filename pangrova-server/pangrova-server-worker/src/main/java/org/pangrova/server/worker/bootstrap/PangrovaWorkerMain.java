@@ -52,6 +52,8 @@ public final class PangrovaWorkerMain {
             var exactStage = FrozenStageWorkerReleaseDeployment.load(args, pangrovaConfig, config.fileStorageConfig());
             var retainedStageFile = RetainedStageFileWorkerReleaseDeployment.load(
                     args, pangrovaConfig, config.fileStorageConfig());
+            var nativeIndexWrite = WorkerNativeIndexOutputDeployment.load(args, config.workerId());
+            var nativeIndexRead = WorkerNativeIndexReadDeployment.load(args, config.workerId());
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
             try {
                 installConfiguredRoles(pangrovaConfig, bootstrap, java.util.Optional.empty(),
@@ -68,6 +70,8 @@ public final class PangrovaWorkerMain {
                         .ifPresent(bootstrap::installQualifiedIcebergEqualityRead);
                 datasets.icebergMixedRead().map(PangrovaWorkerMain::icebergMixedReadQualification)
                         .ifPresent(bootstrap::installQualifiedIcebergMixedRead);
+                nativeIndexWrite.ifPresent(bootstrap::installQualifiedNativeIndexWrite);
+                nativeIndexRead.ifPresent(bootstrap::installQualifiedNativeIndexRead);
                 Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
                 bootstrap.start();
             } catch (RuntimeException | Error failure) {
@@ -85,6 +89,15 @@ public final class PangrovaWorkerMain {
             LOG.error("event=worker_startup_failed error={}", e.getMessage(), e);
             System.exit(1);
         }
+    }
+
+    /** Install from independently verified release evidence, not from a task or environment boolean. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installVerifiedNativeIndexWrite(WorkerBootstrap bootstrap, String workerId,
+            TrustedReleaseEvidence.VerifiedRole release,
+            org.pangrova.server.bootstrap.NativeIndexOutputConfiguration configuration) {
+        bootstrap.installQualifiedNativeIndexWrite(
+                WorkerNativeIndexOutputDeployment.enrollment(workerId, release, configuration));
     }
 
     /** The standard role composition also accepts an independently verified Paimon Worker role. */

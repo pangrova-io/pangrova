@@ -83,6 +83,12 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
     private final ConcurrentHashMap<String, ActiveAttempt> active =
             new ConcurrentHashMap<>();
 
+    /** Trusted bootstrap installs the Native index Worker set; generic worker registration never enables it. */
+    public void installNativeIndexWorkers(
+            String tenant, java.util.Set<NativeIndexWorkerPlacement.Enrollment> enrolled) {
+        sourceReads.installNativeIndexWorkers(tenant, enrolled);
+    }
+
     /** Runtime collaborators for durable artifact dispatch. */
     public record Dependencies(
             GenerationJobStore store,
@@ -416,6 +422,8 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
                 prepared.maxMemoryBytes(), workerManager.getActiveWorkers(), lease.tenantId()).stream()
                 .filter(candidate -> unreservedMemory(candidate) >= prepared.maxMemoryBytes())
                 .filter(candidate -> support.test(candidate.capabilityInventory()))
+                .filter(candidate -> sourceReads.nativeIndexWorkerMatches(
+                        lease.tenantId(), prepared.request().taskRequest(), candidate))
                 .toList();
         WorkerInfo worker = scheduler.selectWorkerWithBindings(
                 prepared.maxMemoryBytes(), candidates,

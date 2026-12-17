@@ -3,6 +3,7 @@ package org.pangrova.generation.execution.validation;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.substrait.proto.Plan;
+import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.generation.codec.execution.GenerationSourceAllocation;
@@ -25,6 +26,11 @@ public final class GenerationDispatchProtocolValidator {
     /** Validates the actual immutable output identity against its durable job. */
     public static void validateTemplateIdentity(
             GenerationJob job, ArtifactWriteBinding output) {
+        if ((GenerationOutputTypeIds.TEXT_INDEX.equals(job.artifactType())
+                || GenerationOutputTypeIds.VECTOR_INDEX.equals(job.artifactType()))
+                && job.executionKind() != org.pangrova.generation.api.enums.GenerationExecutionKind.BUILD) {
+            throw new IllegalArgumentException("Native index output requires the original background BUILD task");
+        }
         if (!templateIdentityMatches(job, output)) {
             throw new IllegalArgumentException(
                     "artifact binding template differs from durable job identity");

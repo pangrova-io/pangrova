@@ -30,6 +30,12 @@ public final class WorkerNativeStorageTasks {
 
     /** Authenticates every Native source/output deployment before enriching its local JNI payload. */
     public static TaskRequest prepare(TaskRequest request, WorkerCatalogRuntime catalogs) {
+        return prepare(request, catalogs, Optional.empty());
+    }
+
+    /** The authenticated index writer supplies its one already validated private output binding. */
+    static TaskRequest prepare(TaskRequest request, WorkerCatalogRuntime catalogs,
+            Optional<org.pangrova.protocol.v2.ObjectStoreExecutionBinding> originalIndexOutput) {
         requireOrdinaryReaders(request);
         if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()) {
             throw new SecurityException("Network TaskRequest must not contain Worker-local storage settings");
@@ -45,20 +51,20 @@ public final class WorkerNativeStorageTasks {
         CanonicalTaskRequests.requireTaskReadersSupported(request);
         boolean qualification = catalogs != null && catalogs.trainingArtifactQualification();
         var trainingRead = directTrainingRead(request, qualification);
-        var candidates = qualifiedArtifactBindings(request, trainingRead, qualification);
+        var candidates = qualifiedArtifactBindings(request, trainingRead, qualification, originalIndexOutput);
         var bindings = connectorBindings(request);
         var connectorCatalogs = java.util.Set.copyOf(bindings.keySet());
         var localArtifacts = new LinkedHashMap<CatalogExecutionBinding, ArtifactStorageAuthority>();
         for (var operator : request.getOperatorBindingsList()) {
             var artifact = operator.getOutputArtifact();
-            if (artifact.hasStorageAuthority()) {
+            if (artifact.hasStorageAuthority() && !isIndependentIndexOutput(artifact, originalIndexOutput)) {
                 addArtifactBinding(artifact.getStorageAuthority(), qualification, bindings, localArtifacts);
             }
         }
         trainingRead.filter(TrainingReadDetail::hasStorageAuthority).ifPresent(read ->
                 addArtifactBinding(read.getStorageAuthority(), qualification, bindings, localArtifacts));
         localArtifacts.keySet().removeAll(connectorCatalogs);
-        if (bindings.isEmpty()) return request;
+        if (bindings.isEmpty() && originalIndexOutput.isEmpty()) return request;
         if (catalogs == null) throw new IllegalStateException("Native dataset task requires Worker catalog runtime");
         var local = request.toBuilder();
         boolean retainedExport = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
@@ -85,7 +91,19 @@ public final class WorkerNativeStorageTasks {
                 local.addWorkerLocalStorageBindings(lease.storageBinding());
             }
         }
+        originalIndexOutput.ifPresent(output -> {
+            if (bindings.containsKey(output.getCatalog())) {
+                throw new IllegalArgumentException("Native index output cannot also authorize its source catalog");
+            }
+            local.addWorkerLocalStorageBindings(output);
+        });
         return local.build();
+    }
+
+    private static boolean isIndependentIndexOutput(org.pangrova.protocol.v2.ArtifactWriteBinding artifact,
+            Optional<org.pangrova.protocol.v2.ObjectStoreExecutionBinding> output) {
+        return output.filter(value -> value.hasQualifiedNativeIndexOutput()
+                && value.getCatalog().equals(artifact.getStorageAuthority().getCatalog())).isPresent();
     }
 
     private static void requireOrdinaryReaders(TaskRequest request) {
@@ -125,12 +143,13 @@ public final class WorkerNativeStorageTasks {
     }
 
     private static LinkedHashMap<CatalogExecutionBinding, ArtifactStorageAuthority> qualifiedArtifactBindings(
-            TaskRequest request, Optional<TrainingReadDetail> trainingRead, boolean qualification) {
+            TaskRequest request, Optional<TrainingReadDetail> trainingRead, boolean qualification,
+            Optional<org.pangrova.protocol.v2.ObjectStoreExecutionBinding> originalIndexOutput) {
         var qualified = new LinkedHashMap<CatalogExecutionBinding, ArtifactStorageAuthority>();
         if (!qualification) return qualified;
         for (var operator : request.getOperatorBindingsList()) {
             var artifact = operator.getOutputArtifact();
-            if (artifact.hasStorageAuthority()
+            if (artifact.hasStorageAuthority() && !isIndependentIndexOutput(artifact, originalIndexOutput)
                     && ArtifactStorageAuthorityContract.isOssCandidate(artifact.getStorageAuthority())) {
                 if (request.getTaskKind() != TaskKind.TASK_KIND_BACKGROUND_EXPORT
                         || !artifact.getArtifactType().equals("TABULAR_EXPORT")

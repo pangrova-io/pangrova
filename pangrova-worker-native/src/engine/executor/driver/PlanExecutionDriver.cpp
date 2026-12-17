@@ -82,6 +82,8 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
   context->report_state = config_.artifact_report_state;
   context->multipart_journals = config_.multipart_journals;
   context->storage_binding = config_.artifact_output_storage_binding;
+  context->index_read_storage_by_node = config_.index_read_storage_by_node;
+  context->tenant_id = config_.tenant_id;
   context->deadline_epoch_ms = config_.deadline_epoch_ms;
   context->max_threads = static_cast<uint32_t>(std::max<int32_t>(1, config_.resource_limit.max_threads));
   context->read_budget = std::make_shared<resource::TaskObjectReadBudget>(
@@ -135,7 +137,8 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
   execution->retrieval = artifact::ArtifactRetrievalPlanner::prepare(
       substrait_plan, config_.operator_bindings, config_.splits,
       static_cast<uint64_t>(std::max<int64_t>(0, config_.resource_limit.max_object_store_read_bytes)),
-      execution->artifactContext->read_budget, scratchOwner, checkpoint);
+      execution->artifactContext->read_budget, scratchOwner, checkpoint,
+      config_.index_read_storage_by_node);
   auto candidate_grant = std::make_shared<velox::RetrievalCandidateGrant>(
       static_cast<uint64_t>(std::max<int64_t>(0, config_.resource_limit.max_candidate_bytes)));
   velox::VeloxPlanConverter converter(config_.function_registry, config_.function_catalog,

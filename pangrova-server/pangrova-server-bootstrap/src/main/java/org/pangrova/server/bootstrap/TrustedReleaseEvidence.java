@@ -93,8 +93,9 @@ public final class TrustedReleaseEvidence {
                         FILE_FROZEN_NATIVE_CHILD, LANCE_COMPACT_RECORDED_PLANNER, LANCE_COMPACT_FINAL_PRODUCER,
                         LANCE_COMPACT_FINAL_OBSERVER -> 1;
                 case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
-                case OFFICIAL_SCALAR_INDEX_BUILD, OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE,
-                        OFFICIAL_SCALAR_INDEX_SELECTED_READ -> 1;
+                case NATIVE_INDEX_VERSIONED_OUTPUT, NATIVE_INDEX_VERSIONED_READ, NATIVE_INDEX_EXACT_RETIREMENT,
+                        OFFICIAL_SCALAR_INDEX_BUILD,
+                        OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_SCALAR_INDEX_SELECTED_READ -> 1;
                 case PAIMON_OSS_LOGICAL_READ, PAIMON_SNAPSHOT_HISTORY, ICEBERG_RETAINED_EQUALITY_READ,
                         ICEBERG_RETAINED_MIXED_READ -> 32;
                 case LANCE_OSS_SELECTED_PARTITION_READ, LANCE_OSS_ORDINARY_OVERWRITE -> 32;
@@ -104,6 +105,19 @@ public final class TrustedReleaseEvidence {
             if (cohorts.isEmpty() || cohorts.size() > maximum || cohorts.stream().anyMatch(
                     cohort -> !validToken(cohort))) {
                 throw new IllegalArgumentException("Expected explicit independent accepted cohort");
+            }
+            if (role == TrustedReleaseRole.NATIVE_INDEX_VERSIONED_OUTPUT && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("NATIVE_INDEX:VERSIONED_OUTPUT_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Native index output requires independent exact storage evidence");
+            }
+            if (role == TrustedReleaseRole.NATIVE_INDEX_VERSIONED_READ && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("NATIVE_INDEX:VERSIONED_READ_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Native index read requires independent exact storage evidence");
+            }
+            if (role == TrustedReleaseRole.NATIVE_INDEX_EXACT_RETIREMENT && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("NATIVE_INDEX:EXACT_RETIREMENT_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException(
+                        "Native index retirement requires independent exact storage evidence");
             }
             if (role == TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("LANCE:OSS:SELECTED_PARTITION_V1:[0-9a-f]{64}"))) {
@@ -272,6 +286,36 @@ public final class TrustedReleaseEvidence {
             String scope = acceptance.cohorts().iterator().next().substring("FILE:FROZEN_NATIVE_CHILD_V1:".length());
             requireDigest(scope);
             return scope;
+        }
+
+        /** Qualification for the Native index writer only, never a serving or format-SDK role. */
+        public void requireNativeIndexOutput(String originalConfigurationSha256) {
+            requireDigest(originalConfigurationSha256);
+            if (acceptance.role() != TrustedReleaseRole.NATIVE_INDEX_VERSIONED_OUTPUT
+                    || !acceptance.cohorts().equals(Set.of(
+                            "NATIVE_INDEX:VERSIONED_OUTPUT_V1:" + originalConfigurationSha256))) {
+                throw new IllegalArgumentException("Native index output lacks independent storage qualification");
+            }
+        }
+
+        /** Qualification for the read-only consumer, never the writer or the retirement owner. */
+        public void requireNativeIndexRead(String readConfigurationSha256) {
+            requireDigest(readConfigurationSha256);
+            if (acceptance.role() != TrustedReleaseRole.NATIVE_INDEX_VERSIONED_READ
+                    || !acceptance.cohorts().equals(Set.of(
+                            "NATIVE_INDEX:VERSIONED_READ_V1:" + readConfigurationSha256))) {
+                throw new IllegalArgumentException("Native index read lacks independent storage qualification");
+            }
+        }
+
+        /** Qualification for retirement only, never the index writer or reader. */
+        public void requireNativeIndexRetirement(String configurationSha256) {
+            requireDigest(configurationSha256);
+            if (acceptance.role() != TrustedReleaseRole.NATIVE_INDEX_EXACT_RETIREMENT
+                    || !acceptance.cohorts().equals(Set.of(
+                            "NATIVE_INDEX:EXACT_RETIREMENT_V1:" + configurationSha256))) {
+                throw new IllegalArgumentException("Native index retirement lacks independent storage qualification");
+            }
         }
 
         public Artifacts observedArtifacts() { return observed; }

@@ -109,6 +109,8 @@ public final class CoordinatorBootstrap {
     private JournaledCdcRuntime cdcRuntime;
     private QueryBootstrap query;
     private CoordinatorRetainedStageFileDeployment retainedStageFileRead;
+    private CoordinatorNativeIndexRetirementDeployment nativeIndexRetirement;
+    private CoordinatorNativeIndexOutputDeployment nativeIndexOutput;
     private HttpBootstrap http;
     private HighAvailabilityBootstrap ha;
     private org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection maintenanceLeaderElection;
@@ -309,6 +311,7 @@ public final class CoordinatorBootstrap {
                 observability.metricsProvider());
         query = buildQueryBootstrap();
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
+        if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
         query.start(processStore == null ? null : processStore.identity());
         var installedCompaction = lanceCompactionStartup == null ? compactionDeployment
                 : lanceCompactionStartup.activate(compactionDeployment, query, lanceCompactionCatalogs())
@@ -776,6 +779,14 @@ public final class CoordinatorBootstrap {
             throw new IllegalStateException("configured durable indexing/publication failed to initialize");
         }
         indexing.wireExecutionAuthority(executionAuthority);
+        if (nativeIndexOutput != null) {
+            indexing.installNativeIndexOutput(nativeIndexOutput.proof(), nativeIndexOutput.geometry());
+        }
+        if (nativeIndexRetirement != null) {
+            indexing.installNativeIndexRetirement(nativeIndexRetirement.proof(), nativeIndexRetirement.geometry(),
+                    nativeIndexRetirement.credentialRef(),
+                    reference -> nativeIndexRetirement.resolveCredential(reference, secretResolver));
+        }
     }
 
     private void bindExecutionAuthority() {
@@ -1128,6 +1139,42 @@ public final class CoordinatorBootstrap {
         }
         return new org.pangrova.protocol.catalog.LanceOssSelectedReadQualification(
                 acceptance.cohorts(), acceptance.acceptanceSha256(), verified.observedArtifacts().inventorySha256());
+    }
+
+    /** Install the exact writer beside the original producer and durable dispatch owner. */
+    synchronized void configureNativeIndexOutput(CoordinatorNativeIndexOutputDeployment installed) {
+        if (nativeIndexOutput != null || !lifecycle.canConfigureStartup()) {
+            throw new IllegalStateException("Native index output must be configured once before startup");
+        }
+        if (!config.metadataEnabled() || !config.indexingEnabled() || !config.tenantEnabled()
+                || config.shuffleTlsConfig() == null) {
+            throw new IllegalArgumentException("Native index output requires durable authenticated indexing");
+        }
+        config.requireAuthenticatedTenancy();
+        nativeIndexOutput = java.util.Objects.requireNonNull(installed);
+    }
+
+    /** Bind exact Native index serving before the scheduler can admit live work. */
+    synchronized void configureNativeIndexRead(CoordinatorNativeIndexReadDeployment installed) {
+        if (!lifecycle.canConfigureStartup() || !config.role().isQuery() || !config.metadataEnabled()
+                || !config.tenantEnabled() || config.shuffleTlsConfig() == null) {
+            throw new IllegalArgumentException("Native index read placement requires authenticated query startup");
+        }
+        config.requireAuthenticatedTenancy();
+        nativeReadReceiptPorts.bindPrivateNativeIndexRead(installed);
+    }
+
+    /** Configure the single exact index retirement path before the maintenance scheduler can start. */
+    synchronized void configureNativeIndexRetirement(CoordinatorNativeIndexRetirementDeployment installed) {
+        if (nativeIndexRetirement != null || !lifecycle.canConfigureStartup()) {
+            throw new IllegalStateException("Native index retirement must be configured once before startup");
+        }
+        if (!config.role().isMaintenance() || !config.metadataEnabled() || !config.indexingEnabled()
+                || !config.tenantEnabled() || config.shuffleTlsConfig() == null) {
+            throw new IllegalArgumentException("Native index retirement requires authenticated durable maintenance");
+        }
+        config.requireAuthenticatedTenancy();
+        nativeIndexRetirement = java.util.Objects.requireNonNull(installed);
     }
 
     /** Installs the independent signed roles using the original live registration and private query pin owner. */

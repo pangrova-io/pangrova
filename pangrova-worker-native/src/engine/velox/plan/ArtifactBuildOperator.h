@@ -9,6 +9,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "capabilities/artifact/ArtifactWorkReportState.h"
@@ -48,6 +49,8 @@ struct ArtifactBuildTaskContext {
   int64_t deadline_epoch_ms{0};
   uint32_t max_threads{1};
   std::shared_ptr<const resource::NativeMultipartJournalFactory> multipart_journals;
+  std::string tenant_id;
+  std::unordered_map<std::string, std::string> index_read_storage_by_node;
 };
 
 enum class ArtifactBuildKind : uint8_t {

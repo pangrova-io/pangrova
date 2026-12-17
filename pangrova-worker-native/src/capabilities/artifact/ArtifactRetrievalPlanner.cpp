@@ -413,17 +413,10 @@ ArtifactRetrievalPlanner::prepare(
     uint64_t max_object_store_read_bytes,
     std::shared_ptr<resource::TaskObjectReadBudget> task_budget,
     const ScratchOwner& scratchOwner,
-    const std::function<void()>& checkpoint) {
+    const std::function<void()>& checkpoint,
+    const std::unordered_map<std::string, std::string>& index_read_storage_by_node) {
   pangrova::plan::validateSubstraitVersion(plan);
   auto preparation = std::make_shared<ArtifactRetrievalPreparation>();
-  // The existing pre-execution task owner also covers actual cold/warm
-  // artifact materialization. The cache does not retain this owner or charge
-  // any scratch to a verified hit or a joined follower.
-  const auto materialize = [&](const proto::ArtifactObject& object, uint64_t remaining) {
-    auto* owner = scratchOwner ? &scratchOwner() : nullptr;
-    return resource::ImmutableArtifactCache::instance().materialize(
-        object, remaining, task_budget, {}, {}, {}, owner);
-  };
 
   std::vector<proto::RetrievalSourceDetail> details;
   for (const auto& relation : plan.relations()) {
@@ -514,6 +507,22 @@ ArtifactRetrievalPlanner::prepare(
       // and hydration. Early unfiltered pruning would change SQL semantics.
       continue;
     }
+    std::string read_storage;
+    std::string read_authority;
+    if (artifact.has_original_index_storage()) {
+      const auto route = index_read_storage_by_node.find(detail.plan_node_id());
+      if (route == index_read_storage_by_node.end() || route->second.empty() || !task_budget) {
+        throw std::runtime_error("Exact published index read lacks an independently admitted Worker route");
+      }
+      read_storage = route->second;
+      read_authority = artifact.original_index_storage().SerializeAsString();
+    }
+    // Direct and cache-backed materialization share the current task owner.
+    const auto materialize = [&](const proto::ArtifactObject& object, uint64_t remaining) {
+      auto* owner = scratchOwner ? &scratchOwner() : nullptr;
+      return resource::ImmutableArtifactCache::instance().materialize(
+          object, remaining, task_budget, read_storage, read_authority, {}, owner);
+    };
     std::vector<split::SplitConfig> node_splits;
     for (const auto& split : splits) {
       if (split.table_name == artifact.source_id() && split.source_snapshot == artifact.source_snapshot()) {
@@ -660,7 +669,8 @@ ArtifactRetrievalPlanner::prepare(
             *bundle.graph, *bundle.vectors, *bundle.locators};
         ArtifactVectorSearch owner(objects, dimension,
             max_object_store_read_bytes - std::min(max_object_store_read_bytes, preparation->downloaded_bytes),
-            scratchOwner(), checkpoint, task_budget, ArtifactVectorSearch::LocatorMode::UNFILTERED);
+            scratchOwner(), checkpoint, task_budget, ArtifactVectorSearch::LocatorMode::UNFILTERED,
+            read_storage, read_authority);
         auto positions = owner.searchUnfiltered(query, detail.candidate_limit(),
             detail.exact_rescore_limit(), search_parameter, checkpoint);
         shareCandidates(node_splits, ranges, std::vector<uint64_t>(positions.begin(), positions.end()));

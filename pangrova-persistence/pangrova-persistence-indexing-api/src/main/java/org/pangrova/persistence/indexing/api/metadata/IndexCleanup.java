@@ -5,6 +5,7 @@ import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.persistence.indexing.api.enums.MappingRetirementState;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -65,6 +66,85 @@ public interface IndexCleanup {
     /** Records confirmed deletion while retaining the permanent physical-path reuse fence. */
     default void completeMappedArtifactReclaim(MappedArtifactRetirement retirement) {
         throw new UnsupportedOperationException("Durable mapped artifact retirement is required");
+    }
+
+    /** Native generation evidence must be resolved before releasing source pins or purging metadata. */
+    default boolean hasPendingNativeGenerationRetirement(String indexId) {
+        return true; // A store without a Native retirement authority cannot admit purge.
+    }
+
+    /** Bounded read-only discovery; the original owner must claim and recheck before object I/O. */
+    default List<NativeRetiredPublication> pollNativeRetiredPublications(Instant cutoff, int limit) {
+        return List.of();
+    }
+
+    record NativeRetiredPublication(String tenantId, String indexId, int generation, String pinOwner,
+            String jobId, String sourceId, String snapshot, String manifestSha256) {
+        public NativeRetiredPublication {
+            if (java.util.stream.Stream.of(tenantId, indexId, pinOwner, jobId, sourceId, snapshot)
+                    .anyMatch(value -> value == null || value.isBlank())
+                    || generation < 0 || !org.pangrova.common.crypto.Sha256Digests.isSha256Hex(manifestSha256)) {
+                throw new IllegalArgumentException("Incomplete retired Native index publication");
+            }
+        }
+    }
+
+    /** Reserve one bounded retry window on the existing source pin, without releasing it. */
+    default boolean reserveNativeRetirementAttempt(NativeRetiredPublication publication,
+            Instant now, Runnable requireCurrent) {
+        return false;
+    }
+
+    /** Empty Optional means the original retirement is not currently eligible. */
+    default Optional<List<NativeRetiredOutput>> readPendingNativeOutputs(NativeRetiredPublication publication,
+            int limit, Runnable requireCurrent) {
+        return Optional.empty();
+    }
+
+    /** Record a complete current page; no provider access takes place in the database transaction. */
+    default boolean recordNativeOutputAbsence(NativeRetiredPublication publication, int limit,
+            List<NativeOutputAbsence> observations, Instant now, Runnable requireCurrent) {
+        return false;
+    }
+
+    /** Seal only the original finished job; snapshot release remains a distinct operation. */
+    default boolean sealNativeRetirement(NativeRetiredPublication publication, Instant now, Runnable requireCurrent) {
+        return false;
+    }
+
+    record NativeOutputCursor(String pageId, String objectId) {
+        public NativeOutputCursor {
+            if (java.util.stream.Stream.of(pageId, objectId)
+                    .anyMatch(value -> value == null || value.isBlank() || value.length() > 255)) {
+                throw new IllegalArgumentException("Invalid Native index output cursor");
+            }
+        }
+    }
+
+    record NativeRetiredOutput(NativeOutputCursor cursor, String opaqueUri, String checksumSha256,
+            org.pangrova.common.file.ExactObjectRevision revision) {
+        public NativeRetiredOutput {
+            java.util.Objects.requireNonNull(cursor);
+            java.util.Objects.requireNonNull(opaqueUri);
+            java.util.Objects.requireNonNull(revision);
+            if (!org.pangrova.common.crypto.Sha256Digests.isSha256Hex(checksumSha256)) {
+                throw new IllegalArgumentException("Original Native index output checksum is missing");
+            }
+        }
+    }
+
+    record NativeOutputAbsence(NativeRetiredPublication publication, NativeRetiredOutput output,
+            org.pangrova.common.file.ExactObjectReclaimEvidence evidence) {
+        public NativeOutputAbsence {
+            java.util.Objects.requireNonNull(publication);
+            java.util.Objects.requireNonNull(output);
+            java.util.Objects.requireNonNull(evidence);
+            if (!output.revision().equals(evidence.revision())
+                    || !org.pangrova.common.crypto.Sha256Digests.equalSha256(
+                            output.checksumSha256(), evidence.checksumSha256())) {
+                throw new IllegalArgumentException("Retirement observation differs from the original Native output");
+            }
+        }
     }
 
     default boolean hasPendingMappedArtifactRetirements(String indexId) {

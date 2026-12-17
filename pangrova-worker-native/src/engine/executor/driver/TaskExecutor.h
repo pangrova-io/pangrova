@@ -193,6 +193,8 @@ struct TaskExecutorConfig {
   bool training_read_admitted = false;
   // Only locally resolved Worker->JNI secrets, never a network task property.
   std::string artifact_output_storage_binding;
+  // A read route is installed only after the current query's Worker admission.
+  std::unordered_map<std::string, std::string> index_read_storage_by_node;
   std::string training_read_storage_binding;
   std::string trace_id;  // Propagated from Java via JNI for tracing.
   std::string span_id;   // Parent span ID from Java for trace chain continuity.

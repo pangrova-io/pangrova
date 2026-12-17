@@ -86,12 +86,41 @@ public final class DurableIndexBuildService implements AutoCloseable {
     private final Function<ConnectorSession, SnapshotPinProvider> pinProviders;
     private final ConnectorMetadataCompilation sourceCompilation;
     private final ArtifactSnapshotPinValidator snapshotValidator;
+    private final VersionedIndexOutputAdmission outputAdmission;
+
+    /** Deployment-owned writer admission, not a connector's source-read authorization. */
+    @FunctionalInterface
+    public interface VersionedIndexOutputAdmission {
+        AdmittedIndexOutput require(String tenantId, NativeIndexArtifactLayout.AttemptIdentity originalAttempt);
+    }
+
+    public record AdmittedIndexOutput(org.pangrova.protocol.v2.ArtifactStorageAuthority authority,
+            long readBytes, long writeBytes) {
+        public AdmittedIndexOutput {
+            Objects.requireNonNull(authority, "authority");
+            if (readBytes <= 0 || writeBytes <= 0) {
+                throw new IllegalArgumentException("Versioned Native index requires dedicated transfer limits");
+            }
+        }
+    }
 
     /** Creates the sole durable Native index compiler over catalog and metadata authority. */
     public DurableIndexBuildService(
             GenerationJobStore store, IndexMetadataStore indexMetadataStore,
             CatalogRegistry catalogRegistry, String baseArtifactUri,
             Function<ConnectorSession, SnapshotPinProvider> pinProviders) {
+        this(store, indexMetadataStore, catalogRegistry, baseArtifactUri, pinProviders,
+                (tenantId, attempt) -> {
+                    throw new IllegalStateException("Versioned Native index output role is not installed");
+                });
+    }
+
+    public DurableIndexBuildService(
+            GenerationJobStore store, IndexMetadataStore indexMetadataStore,
+            CatalogRegistry catalogRegistry, String baseArtifactUri,
+            Function<ConnectorSession, SnapshotPinProvider> pinProviders,
+            VersionedIndexOutputAdmission outputAdmission) {
+        this.outputAdmission = Objects.requireNonNull(outputAdmission, "versioned index output admission");
         this.store = Objects.requireNonNull(store, "store must not be null");
         this.indexMetadataStore = Objects.requireNonNull(indexMetadataStore, "indexMetadataStore must not be null");
         this.catalogRegistry = Objects.requireNonNull(
@@ -188,6 +217,12 @@ public final class DurableIndexBuildService implements AutoCloseable {
                 .requiredPreviousSource(descriptor, indexMetadataStore, explicitDdl);
         var identity = NativeIndexArtifactLayout.attempt(tenantId, descriptor, attempt);
         String jobId = identity.jobId();
+        String stagingUri = artifactLayout.stagingUri(identity);
+        var admitted = Objects.requireNonNull(outputAdmission.require(tenantId, identity),
+                "Authorized versioned Native index output");
+        if (!stagingUri.equals(admitted.authority().getRootUri())) {
+            throw new IllegalArgumentException("Native index output scope differs from its original attempt");
+        }
         String sourceId = String.join(".", table.catalog(), table.schema(), table.table());
         var authority = new GenerationSubmissionAuthority(tenantId, session.getUser(),
                 DeferredAuthorizationScope.raw(table, Set.copyOf(descriptor.columnNames()), table));
@@ -215,6 +250,11 @@ public final class DurableIndexBuildService implements AutoCloseable {
                     existing.sourceSnapshot()).orElseThrow(() -> new IllegalStateException(
                             "Bound Native submission has no physical owner proof; explicit rebuild required"));
             NativeIndexBuildSource.requireReplacementSource(existingProof, previousSource);
+            DurableIndexBuildSubmission.requireStoredOutput(
+                    store.findDispatchSpec(tenantId, existing.jobId()).orElseThrow(() ->
+                            new IllegalStateException("Bound Native index output has no stored dispatch plan")),
+                    new DurableIndexBuildSubmission.VersionedOutput(admitted.authority(),
+                            admitted.readBytes(), admitted.writeBytes()));
             return existing.jobId();
         }
         previousSource.filter(NativeIndexReplacementSource::requiresCurrentOwner).ifPresent(previous ->
@@ -228,7 +268,6 @@ public final class DurableIndexBuildService implements AutoCloseable {
         var splits = compiled.splits();
         GenerationPlan plan = build.plan();
         String generation = Integer.toString(descriptor.generation());
-        String stagingUri = artifactLayout.stagingUri(identity);
         String idempotencyKey = identity.idempotencyKey(descriptor.buildSnapshotId());
         Map<String, String> properties = descriptor.properties();
         int maxAttempts = boundedInt(properties, "max_attempts", 5, 1, 100);
@@ -247,7 +286,9 @@ public final class DurableIndexBuildService implements AutoCloseable {
                 new DurableIndexBuildSubmission.Definition(
                         tenantId, session.getUser(), jobId, descriptor, table, compiled.sourceProof(), plan,
                         build.artifactType(), build.properties(), pages, generation,
-                        stagingUri, idempotencyKey, grant, now));
+                        stagingUri, idempotencyKey, grant, now),
+                new DurableIndexBuildSubmission.VersionedOutput(admitted.authority(),
+                        admitted.readBytes(), admitted.writeBytes()));
         compiled.deployment().verifyCurrent();
         store.createSnapshotPinnedJob(
                 submission.job(), submission.dispatch(), pages, intent.pinOwner());

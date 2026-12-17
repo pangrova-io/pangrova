@@ -841,6 +841,28 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
+    /** Resolve only the original route already admitted by the independently installed index writer. */
+    CatalogControlLease leaseNativeIndexOutput(ArtifactStorageAuthority authority, SecurityContext security) {
+        var tenant = security.getTenantId();
+        var provider = ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority)
+                .orElseThrow(() -> new IllegalArgumentException("Native index needs its versioned object store"));
+        if (tenant.isBlank() || security.getPrincipal().isBlank()) {
+            throw new IllegalArgumentException("Native index output requires the original authenticated tenant");
+        }
+        var lease = catalogs.acquirePrivateDeclaration(authority.getCatalog(), tenant);
+        try {
+            var resolved = lease.declaration().resolved();
+            var storage = provider == org.pangrova.common.enums.StorageType.OSS
+                    ? NativeStorageScopeResolver.createOssCandidate(authority.getCatalog(), tenant, resolved)
+                    : NativeStorageScopeResolver.create(authority.getCatalog(), tenant, resolved);
+            WorkerStorageRevisionScope.requireNativeIndexStorage(tenant, authority, storage);
+            return new CatalogControlLease(lease::close, storage);
+        } catch (RuntimeException | Error failure) {
+            lease.close();
+            throw failure;
+        }
+    }
+
     /** Materialized local output and range reads borrow only the original catalog's artifact warehouse. */
     CatalogControlLease leaseLocalArtifact(ArtifactStorageAuthority authority, SecurityContext security) {
         ArtifactStorageAuthorityContract.validate(authority);

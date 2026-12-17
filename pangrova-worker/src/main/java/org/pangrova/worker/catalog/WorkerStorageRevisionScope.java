@@ -107,6 +107,42 @@ public final class WorkerStorageRevisionScope {
                 || storage.hasS3() || storage.getTenantId().isBlank()) {
             throw new SecurityException("Qualified artifact scope differs from its admitted OSS deployment");
         }
+        requireExactOssArtifactRoute(authority, storage);
+    }
+
+    /** Check only the route received from an independently admitted index task. */
+    static void requireNativeIndexStorage(String tenant, ArtifactStorageAuthority authority,
+            ObjectStoreExecutionBinding storage) {
+        var provider = ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority)
+                .orElseThrow(() -> new IllegalArgumentException("Native index requires a versioned provider"));
+        if (tenant == null || tenant.isBlank() || !tenant.equals(storage.getTenantId())
+                || !authority.getCatalog().equals(storage.getCatalog())
+                || storage.hasQualifiedLanceOssBlobRead() || storage.hasQualifiedLanceOssBlobWrite()
+                || storage.hasQualifiedLanceOssSelectedRead() || storage.hasOrdinaryOssWritePolicy()
+                || storage.hasQualifiedLanceScalarRead() || storage.hasQualifiedLanceOfficialIndexRead()
+                || storage.hasQualifiedLanceRealtimeHistoryRead() || storage.hasQualifiedPaimonOssLogicalRead()
+                || storage.hasQualifiedIcebergEqualityRead() || storage.hasQualifiedNativeIndexOutput()
+                || storage.getQualifiedNativeIndexReadsCount() != 0
+                || !storage.getUnknownFields().asMap().isEmpty()
+                || storage.hasS3() != (provider == StorageType.S3)
+                || storage.hasOss() != (provider == StorageType.OSS)
+                || authority.getExactRevisionScopeSha256().size() != 32) {
+            throw new SecurityException("Native index scope differs from its admitted local storage");
+        }
+        NativeStorageScopeResolver.requireLocation(storage, authority.getRootUri());
+        if (provider == StorageType.OSS) {
+            requireExactOssArtifactRoute(authority, storage);
+        } else {
+            var s3 = storage.getS3();
+            var route = sourceFileRoute(ArtifactStorageAuthorityContract.REVISION_PROFILE,
+                    authority.getRootUri(), StorageType.S3, s3.getEndpoint(), s3.getRegion(),
+                    StorageAddressingMode.legacy(s3.getPathStyleAccess()), s3.getTlsEnabled(), Map.of());
+            verify(authority.getExactRevisionScopeSha256(), route);
+        }
+    }
+
+    private static void requireExactOssArtifactRoute(ArtifactStorageAuthority authority,
+            ObjectStoreExecutionBinding storage) {
         var settings = storage.getOss();
         var route = sourceFileRoute(ArtifactStorageAuthorityContract.REVISION_PROFILE,
                 authority.getRootUri(), StorageType.OSS, settings.getEndpoint(), settings.getRegion(),

@@ -84,6 +84,10 @@ class ScratchDirectory final {
   std::filesystem::path path_;
 };
 
+bool requiresVersionedIndexOutput(const protocol::v2::ArtifactWriteBinding& binding) {
+  return binding.artifact_type() == "TEXT_INDEX" || binding.artifact_type() == "VECTOR_INDEX";
+}
+
 void populateObject(protocol::v2::ArtifactObject* output,
                     const protocol::v2::ArtifactWriteBinding& binding,
                     const artifact::ImmutableArtifactObject& stored,
@@ -117,10 +121,13 @@ void populateObject(protocol::v2::ArtifactObject* output,
   output->set_row_count(rows);
   output->set_ordinal(ordinal);
   output->set_scope(scope);
+  const bool versioned_index = requiresVersionedIndexOutput(binding);
   if (const auto* original = stored.revision()) {
     resource::projectArtifactOriginalRevision(binding.storage_authority(), *original,
+        versioned_index ||
         binding.tabular_output_cohort() == protocol::v2::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1, *output);
   } else {
+    VELOX_USER_CHECK(!versioned_index, "Native index output has no original storage version");
     output->clear_s3_version_id();
   }
 }
@@ -369,12 +376,38 @@ bool ArtifactBuildOperator::taskStopped() const {
 
 artifact::ImmutableArtifactObject ArtifactBuildOperator::writeBuildArtifact(
     const std::string& path, const std::string& role) {
-  // Version-aware admission for these index output cohorts is independent of
-  // liveness. Keep their existing storage route while supplying the task owner.
-  return artifact::ImmutableArtifactWriter::putFile(path, config_.output.staging_uri(), role,
-      {}, operatorCtx_->pool(), [this] {
-        VELOX_USER_CHECK(!taskStopped(), "Artifact build cancelled before immutable output publication");
+  VELOX_USER_CHECK(requiresVersionedIndexOutput(config_.output) && config_.output.has_storage_authority() &&
+      !config_.task.storage_binding.empty() && !config_.task.tenant_id.empty() &&
+      config_.task.read_budget && config_.task.fencing_token != 0,
+      "Native index output requires its original versioned Worker storage");
+  const auto& authority = config_.output.storage_authority();
+  VELOX_USER_CHECK(config_.output.staging_uri() == authority.root_uri() &&
+      config_.output.work_unit_id() == config_.task.page_id &&
+      config_.output.publication_fencing_token() == config_.task.fencing_token &&
+      authority.exact_revision_scope_sha256().size() == 32,
+      "Native index output scope differs from its original Worker attempt");
+  const auto provider = resource::qualifiedArtifactProvider(authority);
+  VELOX_USER_CHECK(provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_S3 ||
+      provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_OSS,
+      "Native index output requires a versioned provider");
+  protocol::v2::ObjectStoreExecutionBinding storage;
+  VELOX_USER_CHECK(storage.ParseFromString(config_.task.storage_binding) &&
+      !storage.has_qualified_lance_oss_blob_read() && !storage.has_qualified_lance_oss_blob_write() &&
+      !storage.has_qualified_lance_oss_selected_read(),
+      "Native index cannot use unrelated Worker storage authority");
+  const auto staging = authority.root_uri() + "/attempt-" +
+      toHex(sha256(config_.task.page_id + ":" + std::to_string(config_.task.fencing_token)));
+  const auto location = resource::requireExactObjectLocation(provider, staging, false);
+  const auto catalog = authority.catalog().SerializeAsString();
+  (void)resource::requireExactObjectRoute({provider, staging, location.second,
+      authority.exact_revision_scope_sha256(), catalog, authority.root_uri(),
+      resource::ExactObjectRouteProfile::ArtifactGeneration}, storage, config_.task.tenant_id);
+  const auto stored = artifact::ImmutableArtifactWriter::putFile(path, staging, role,
+      config_.task.storage_binding, operatorCtx_->pool(), [this] {
+        VELOX_USER_CHECK(!taskStopped(), "Native index build cancelled before immutable output publication");
       });
+  VELOX_USER_CHECK(stored.revision(), "Native index writer must return its original immutable version");
+  return stored;
 }
 
 void ArtifactBuildOperator::openExportWriter() {
@@ -712,8 +745,14 @@ void ArtifactBuildOperator::buildAndPublish() {
     VELOX_USER_CHECK_LE(
         local_output_bytes, config_.task.max_object_store_write_bytes,
         "Generated-value output exceeds object-store write grant");
-    const auto generated_values = writeBuildArtifact(values_path, "GENERATED_VALUES");
-    const auto row_locators = writeBuildArtifact(locators_path, "ROW_LOCATORS");
+    // The generated-value owner is separate from the Native index artifact capability.
+    const auto checkpoint = [this] {
+      VELOX_USER_CHECK(!taskStopped(), "Generated values cancelled before immutable output publication");
+    };
+    const auto generated_values = artifact::ImmutableArtifactWriter::putFile(
+        values_path, config_.output.staging_uri(), "GENERATED_VALUES", {}, operatorCtx_->pool(), checkpoint);
+    const auto row_locators = artifact::ImmutableArtifactWriter::putFile(
+        locators_path, config_.output.staging_uri(), "ROW_LOCATORS", {}, operatorCtx_->pool(), checkpoint);
 
     protocol::v2::ArtifactWorkReport report;
     report.set_job_id(config_.task.job_id);
@@ -878,17 +917,26 @@ void ArtifactBuildOperator::mergeBm25Statistics() {
   input_paths.reserve(config_.input_objects.size());
   uint64_t downloaded_bytes = 0;
   OperatorMemoryResource cacheScratch(operatorCtx_->pool());
+  const auto& authority = config_.output.storage_authority();
+  VELOX_USER_CHECK(config_.output.has_storage_authority() &&
+      config_.output.staging_uri() == authority.root_uri() &&
+      !config_.task.storage_binding.empty() && config_.task.read_budget,
+      "BM25 reduction requires the original index attempt storage authority");
+  const auto serializedAuthority = authority.SerializeAsString();
   for (const auto& input : config_.input_objects) {
     VELOX_USER_CHECK(
         input.object_role() == "BM25_STATS_SHARD" &&
-            input.scope() == protocol::v2::ARTIFACT_OBJECT_SCOPE_WORK_UNIT,
-        "BM25 reduction accepts only work-unit statistics shards");
+            input.scope() == protocol::v2::ARTIFACT_OBJECT_SCOPE_WORK_UNIT &&
+            input.has_exact_revision(),
+        "BM25 reduction accepts only exact-version work-unit statistics shards");
+    resource::requireQualifiedArtifactRevision(authority, input);
     const uint64_t remaining =
         config_.task.max_object_store_read_bytes -
         std::min(config_.task.max_object_store_read_bytes, downloaded_bytes);
     auto materialized =
         resource::ImmutableArtifactCache::instance().materialize(input,
-            remaining, config_.task.read_budget, {}, {}, [this] { return taskStopped(); }, &cacheScratch);
+            remaining, config_.task.read_budget, config_.task.storage_binding, serializedAuthority,
+            [this] { return taskStopped(); }, &cacheScratch);
     downloaded_bytes += materialized.downloaded_bytes;
     input_paths.push_back(materialized.local_path);
     leases.push_back(std::move(materialized));

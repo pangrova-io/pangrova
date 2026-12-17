@@ -220,6 +220,14 @@ facebook::velox::core::PlanNodePtr VeloxPlanConverter::convertFilteredRetrievalI
   config.max_work = detail.candidate_limit();
   config.max_read_bytes = artifact_build_context_->max_object_store_read_bytes;
   config.read_budget = artifact_build_context_->read_budget;
+  if (config.artifact.has_original_index_storage()) {
+    const auto& routes = artifact_build_context_->index_read_storage_by_node;
+    const auto route = routes.find(detail.plan_node_id());
+    if (route == routes.end() || route->second.empty()) {
+      throw std::runtime_error("Filtered exact index read lacks an independently admitted Worker route");
+    }
+    config.index_read_storage = route->second;
+  }
   if (!config.read_budget || handle->readBudget() != config.read_budget) {
     throw std::runtime_error("Filtered ANN scan and search lack the same task read owner");
   }

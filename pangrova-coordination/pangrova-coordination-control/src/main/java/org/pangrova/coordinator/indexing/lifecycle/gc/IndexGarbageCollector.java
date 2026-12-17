@@ -61,6 +61,14 @@ public final class IndexGarbageCollector implements AutoCloseable {
     private final ScheduledExecutorService scheduler;
     private final IndexGcExecutor coordinated;
     private volatile ScheduledFuture<?> scheduledTask;
+    private volatile NativeIndexRetirementSweep nativeRetirement;
+
+    /** Trusted host enrollment only; the regular collector never infers a retirement role. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installNativeRetirement(NativeIndexRetirementSweep.OriginalRetirementRoute route) {
+        if (nativeRetirement != null) throw new IllegalStateException("Native index retirement already installed");
+        nativeRetirement = new NativeIndexRetirementSweep(deps.metadataStore(), route);
+    }
 
     /** Creates a collector without a leader election gate. */
     public IndexGarbageCollector(IndexGcContext deps, IndexLifecycleMetrics lifecycleMetrics) {
@@ -156,8 +164,13 @@ public final class IndexGarbageCollector implements AutoCloseable {
         long epoch = context.leaderEpoch().getAsLong();
         context.requireCurrent().run();
         Runnable requireCurrent = () -> {
+            context.requireCurrent().run();
             if (!leaderElection.holdsEpoch(epoch)) throw new CancellationException("Original index GC epoch retired");
         };
+        var retirement = nativeRetirement;
+        if (retirement != null) {
+            retirement.run(context.cutoff(), requireCurrent);
+        }
         var result = collect(requireCurrent, () -> {
             if (!leaderElection.renewHeldEpoch(epoch)) {
                 throw new CancellationException("Original index GC epoch could not be renewed");
@@ -401,10 +414,13 @@ public final class IndexGarbageCollector implements AutoCloseable {
     private PurgeAttempt purgeIndex(IndexDescriptor descriptor, Runnable requireCurrent) {
         IndexMetadataStore store = deps.metadataStore();
         String indexId = descriptor.indexId();
-        if (store.hasScalarArtifactIntents(indexId) || store.hasPendingMappedArtifactRetirements(indexId)) {
+        if (store.hasScalarArtifactIntents(indexId) || store.hasPendingMappedArtifactRetirements(indexId)
+                || store.hasPendingNativeGenerationRetirement(indexId)) {
             return new PurgeAttempt(PurgeState.DEFERRED, 0);
         }
-        // Keep the durable descriptor for a later retry if the snapshot ref cannot be released.
+        // Native publication receipts must be discharged before the original
+        // snapshot can be unpinned. Descriptor-only fencing is too late.
+        // Keep the descriptor for a later retry if snapshot release fails.
         unpinSnapshot(descriptor, requireCurrent);
         requireCurrent.run();
         var retirement = store.retireDroppedIndexMappingPage(indexId, descriptor.updatedAt(),

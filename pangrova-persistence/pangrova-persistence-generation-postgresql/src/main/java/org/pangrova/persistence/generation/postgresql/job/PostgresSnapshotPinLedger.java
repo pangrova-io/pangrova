@@ -41,6 +41,31 @@ final class PostgresSnapshotPinLedger {
     private static final String FIND_PIN_FOR_JOB_SQL = "SELECT " + COLUMNS
             + " FROM artifact_snapshot_pins WHERE owner_kind='INDEX' AND tenant_id=? AND job_id=?";
     private static final Duration CLEANUP_RETRY_DELAY = Duration.ofMinutes(15);
+    private static final String HAS_PUBLISHED_OUTPUT_OBLIGATION = """
+            EXISTS (
+                SELECT 1 FROM artifact_build_jobs original
+                WHERE original.tenant_id=p.tenant_id AND original.job_id=p.job_id
+                  AND original.state='PUBLISHED' AND original.native_index_reclaimed_at IS NULL
+                  AND original.artifact_type IN ('TEXT_INDEX','VECTOR_INDEX')
+                  AND (original.published_object_count>0 OR EXISTS (
+                      SELECT 1 FROM artifact_build_outputs o
+                      WHERE o.tenant_id=original.tenant_id AND o.job_id=original.job_id)))
+            OR EXISTS (
+                SELECT 1 FROM index_generation_manifests m
+                JOIN index_descriptors d ON d.index_id=m.index_id AND d.tenant_id=p.tenant_id
+                WHERE m.index_id=p.index_id AND m.generation=p.generation
+                  AND m.source_id=p.source_id AND m.source_snapshot=p.source_snapshot
+                  AND m.object_count>0 AND m.artifact_type IN ('TEXT_INDEX','VECTOR_INDEX')
+                  AND (m.state<>'RETIRED' OR NOT EXISTS (
+                      SELECT 1 FROM artifact_build_jobs terminal
+                      WHERE terminal.tenant_id=p.tenant_id AND terminal.job_id=p.job_id
+                        AND terminal.artifact_id=p.index_id AND terminal.staging_generation=m.generation::text
+                        AND terminal.source_id=m.source_id AND terminal.source_snapshot=m.source_snapshot
+                        AND terminal.artifact_type=m.artifact_type AND terminal.manifest_sha256=m.manifest_sha256
+                        AND terminal.published_object_count=m.object_count
+                        AND terminal.published_total_bytes=m.total_bytes
+                        AND terminal.native_index_reclaimed_at IS NOT NULL)))
+            """;
     private static final String CLEANUP_ELIGIBILITY_SQL = """
              FROM artifact_snapshot_pins p
             LEFT JOIN artifact_build_jobs j ON j.tenant_id=p.tenant_id AND j.job_id=p.job_id
@@ -49,6 +74,7 @@ final class PostgresSnapshotPinLedger {
               AND (p.cleanup_retry_at IS NULL OR p.cleanup_retry_at<=?)
               AND NOT EXISTS (SELECT 1 FROM artifact_snapshot_pin_references r
                   WHERE r.tenant_id=p.tenant_id AND r.pin_owner=p.pin_owner)
+              AND NOT (%s)
               AND (
                 p.state='RELEASING'
                 OR (p.job_id IS NULL AND p.created_at<=? AND NOT EXISTS (
@@ -81,7 +107,7 @@ final class PostgresSnapshotPinLedger {
                                             WHERE m.index_id=d.index_id AND m.generation=p.generation
                                               AND m.state='ACTIVE')))))))
                 ))
-            """;
+            """.formatted(HAS_PUBLISHED_OUTPUT_OBLIGATION);
     private static final String CLEANUP_PINS_SQL = "SELECT " + QUALIFIED_COLUMNS
             + CLEANUP_ELIGIBILITY_SQL + " ORDER BY COALESCE(p.cleanup_retry_at,p.created_at),"
             + "p.created_at,p.tenant_id,p.pin_owner LIMIT ?";
@@ -191,7 +217,8 @@ final class PostgresSnapshotPinLedger {
             }
         }
         if (state == SnapshotPinState.RELEASED || (state == SnapshotPinState.INTENDED && bound)
-                || hasReference(connection, tenantId, pinOwner)) {
+                || hasReference(connection, tenantId, pinOwner)
+                || hasPublishedOutputObligation(connection, tenantId, pinOwner)) {
             return false;
         }
         try (PreparedStatement statement = connection.prepareStatement(
@@ -205,6 +232,19 @@ final class PostgresSnapshotPinLedger {
             statement.executeUpdate();
         }
         return true;
+    }
+
+    private static boolean hasPublishedOutputObligation(Connection connection, String tenantId, String pinOwner)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT (" + HAS_PUBLISHED_OUTPUT_OBLIGATION + ") FROM artifact_snapshot_pins p "
+                        + "WHERE p.owner_kind='INDEX' AND p.tenant_id=? AND p.pin_owner=?")) {
+            statement.setString(1, tenantId);
+            statement.setString(2, pinOwner);
+            try (ResultSet row = statement.executeQuery()) {
+                return row.next() && row.getBoolean(1);
+            }
+        }
     }
 
     static Optional<SnapshotPinIntent> claimCleanup(
@@ -428,6 +468,9 @@ final class PostgresSnapshotPinLedger {
                 }
             }
         }
+        // The previous statement locked the exact pin. Recheck publication
+        // state in a new READ COMMITTED snapshot before admitting a new holder.
+        requireRetainablePublication(connection, tenantId, pinOwner, executionId);
         try (PreparedStatement statement = connection.prepareStatement(
                 "INSERT INTO artifact_snapshot_pin_references (tenant_id,pin_owner,execution_id) "
                         + "VALUES (?,?,?) ON CONFLICT DO NOTHING")) {
@@ -435,6 +478,37 @@ final class PostgresSnapshotPinLedger {
             statement.setString(2, pinOwner);
             statement.setString(3, executionId);
             statement.executeUpdate();
+        }
+    }
+
+    private static void requireRetainablePublication(Connection connection, String tenantId,
+            String pinOwner, String executionId) throws SQLException {
+        if (connection.getAutoCommit()
+                        || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
+            throw new IllegalStateException("Native index retention requires a fresh original-owner transaction");
+        }
+        try (var statement = connection.prepareStatement("""
+                SELECT 1 FROM artifact_snapshot_pins p
+                JOIN artifact_build_jobs j ON j.tenant_id=p.tenant_id AND j.job_id=p.job_id
+                JOIN index_descriptors d ON d.index_id=p.index_id AND d.tenant_id=p.tenant_id
+                WHERE p.tenant_id=? AND p.pin_owner=? AND p.owner_kind='INDEX' AND p.state='PINNED'
+                  AND d.state<>'DROPPED' AND j.state='PUBLISHED'
+                  AND (
+                    EXISTS (SELECT 1 FROM artifact_snapshot_pin_references r
+                        WHERE r.tenant_id=p.tenant_id AND r.pin_owner=p.pin_owner AND r.execution_id=?)
+                    OR EXISTS (SELECT 1 FROM index_generation_manifests m
+                        WHERE m.index_id=p.index_id AND m.generation=p.generation AND m.state='ACTIVE'
+                          AND m.source_id=p.source_id AND m.source_snapshot=p.source_snapshot
+                          AND m.artifact_type=j.artifact_type AND m.manifest_sha256=j.manifest_sha256))
+                """)) {
+            statement.setString(1, tenantId);
+            statement.setString(2, pinOwner);
+            statement.setString(3, executionId);
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) {
+                    throw new IllegalStateException("Retired Native index cannot admit a new snapshot holder");
+                }
+            }
         }
     }
 

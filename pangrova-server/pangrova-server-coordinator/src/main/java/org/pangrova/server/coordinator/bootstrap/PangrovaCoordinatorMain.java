@@ -78,6 +78,15 @@ public final class PangrovaCoordinatorMain {
                     .ifPresent(bootstrap::configureRetainedStageFileRead);
             configureLanceOssOverwrite(args, bootstrap,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class));
+            CoordinatorNativeIndexOutputDeployment.load(args,
+                    VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
+                    .ifPresent(bootstrap::configureNativeIndexOutput);
+            CoordinatorNativeIndexReadDeployment.load(args,
+                    VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
+                    .ifPresent(bootstrap::configureNativeIndexRead);
+            CoordinatorNativeIndexRetirementDeployment.load(args,
+                    VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
+                    .ifPresent(bootstrap::configureNativeIndexRetirement);
             Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdown, "coordinator-shutdown"));
             bootstrap.start();
             LOG.info("event=coordinator_process_started coordinatorId={}", config.coordinatorId());

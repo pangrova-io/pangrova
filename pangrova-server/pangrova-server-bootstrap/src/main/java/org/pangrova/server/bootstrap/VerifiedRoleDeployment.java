@@ -114,6 +114,35 @@ public final class VerifiedRoleDeployment {
         return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
     }
 
+    /** Verify one independent Native index retirement proof against the running Coordinator artifact. */
+    public static VerifiedRole verifiedNativeIndexRetirement(Path key, Path manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.NATIVE_INDEX_EXACT_RETIREMENT;
+        return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
+    }
+
+    /** Verify the independent Native index writer against the packaged Coordinator and Worker. */
+    public static VerifiedRole verifiedNativeIndexOutput(
+            Path key, Path manifest, Path coordinator, Optional<Path> runningWorker)
+            throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.NATIVE_INDEX_VERSIONED_OUTPUT;
+        return verify(key, manifest, coordinator, runningWorker, Set.of(role)).get(role);
+    }
+
+    /** Verify the independently signed index reader against the actual running Worker artifact. */
+    public static VerifiedRole verifiedNativeIndexRead(Path key, Path manifest, Path coordinator, Path runningWorker)
+            throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.NATIVE_INDEX_VERSIONED_READ;
+        return verify(key, manifest, coordinator, Optional.of(runningWorker), Set.of(role)).get(role);
+    }
+
+    /** Verify one reader deployment at the Coordinator without borrowing the writer's role. */
+    public static VerifiedRole verifiedNativeIndexReadAtCoordinator(Path key, Path manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.NATIVE_INDEX_VERSIONED_READ;
+        return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
+    }
+
     /** One independent planner proof. Finalization and Dataset roles are not accepted by this entry. */
     public static VerifiedRole verifiedLancePlanner(Path key, Path manifest, Path coordinator, Path runningWorker)
             throws IOException, GeneralSecurityException {

@@ -5,6 +5,9 @@ import javax.sql.DataSource;
 import org.pangrova.persistence.indexing.api.metadata.CacheEvent;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.OrphanRemoval;
+import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.NativeRetiredPublication;
+import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.NativeRetiredOutput;
+import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.NativeOutputAbsence;
 import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.StaleMappingPage;
 import org.pangrova.persistence.indexing.postgresql.metadata.JdbcMappedArtifactRetirementStore.RetiredPath;
 import org.pangrova.indexing.api.enums.IndexState;
@@ -18,6 +21,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -65,6 +69,68 @@ final class JdbcIndexGcStore extends JdbcIndexMetadataStoreBase {
 
     JdbcIndexGcStore(DataSource dataSource) {
         super(dataSource);
+    }
+
+    List<NativeRetiredPublication> pollNativeRetiredPublications(Instant cutoff, int limit) {
+        try (var connection = dataSource().getConnection()) {
+            return JdbcNativeIndexRetiredOutputs.poll(connection, cutoff, limit);
+        } catch (SQLException failure) {
+            throw new MetastoreException("Failed to discover retired Native index publications", failure);
+        }
+    }
+
+    boolean reserveNativeRetirementAttempt(NativeRetiredPublication publication,
+            Instant now, Runnable requireCurrent) {
+        return nativeRetirementTransaction(requireCurrent,
+                connection -> JdbcNativeIndexRetiredOutputs.reserveAttempt(
+                        connection, publication, now, requireCurrent));
+    }
+
+    Optional<List<NativeRetiredOutput>> readPendingNativeOutputs(NativeRetiredPublication publication,
+            int limit, Runnable requireCurrent) {
+        return nativeRetirementTransaction(requireCurrent,
+                connection -> JdbcNativeIndexRetiredOutputs.readPendingPage(connection, publication, limit));
+    }
+
+    boolean recordNativeOutputAbsence(NativeRetiredPublication publication, int limit,
+            List<NativeOutputAbsence> observations, Instant now, Runnable requireCurrent) {
+        return nativeRetirementTransaction(requireCurrent,
+                connection -> JdbcNativeIndexRetiredOutputs.recordPendingPage(
+                        connection, publication, limit, observations, now, requireCurrent));
+    }
+
+    boolean sealNativeRetirement(NativeRetiredPublication publication, Instant now, Runnable requireCurrent) {
+        return nativeRetirementTransaction(requireCurrent,
+                connection -> JdbcNativeIndexRetiredOutputs.sealRetirement(
+                        connection, publication, now, requireCurrent));
+    }
+
+    @FunctionalInterface
+    private interface NativeRetirementOperation<T> {
+        T apply(Connection connection) throws SQLException;
+    }
+
+    private <T> T nativeRetirementTransaction(Runnable requireCurrent, NativeRetirementOperation<T> operation) {
+        requireCurrent.run();
+        try (var connection = dataSource().getConnection()) {
+            connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            connection.setAutoCommit(false);
+            try {
+                var result = operation.apply(connection);
+                requireCurrent.run();
+                connection.commit();
+                return result;
+            } catch (SQLException | RuntimeException | Error failure) {
+                try {
+                    connection.rollback();
+                } catch (SQLException rollbackFailure) {
+                    failure.addSuppressed(rollbackFailure);
+                }
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new MetastoreException("Native index retirement transaction failed", failure);
+        }
     }
 
     // --- Orphan marking ---

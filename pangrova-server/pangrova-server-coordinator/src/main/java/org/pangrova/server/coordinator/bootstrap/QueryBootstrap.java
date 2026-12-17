@@ -137,6 +137,15 @@ final class QueryBootstrap {
             generatedValueMaterialization;
     private org.pangrova.ai.control.embedding.EmbeddingModelRegistry
             embeddingModelRegistry;
+    private CoordinatorNativeIndexOutputDeployment nativeIndexOutput;
+
+    void configureNativeIndexOutput(CoordinatorNativeIndexOutputDeployment installed) {
+        if (nativeIndexOutput != null || artifactBuildDispatcher != null) {
+            throw new IllegalStateException("Native index output placement must be configured once before dispatch");
+        }
+        nativeIndexOutput = java.util.Objects.requireNonNull(installed);
+    }
+
     private volatile org.pangrova.coordinator.generation.DurableGenerationDispatcher
             artifactBuildDispatcher;
 
@@ -807,6 +816,10 @@ final class QueryBootstrap {
                         config.artifactDispatchLease(), config.artifactDispatchRetryDelay(),
                         config.artifactDispatchMaxInFlight()),
                 new OtelExecutionTraceContextFactory());
+        if (nativeIndexOutput != null) {
+            artifactBuildDispatcher.installNativeIndexWorkers(
+                    nativeIndexOutput.geometry().tenant(), nativeIndexOutput.enrolledWriters());
+        }
         artifactPoll = schedulerExecutor().scheduleWithFixedDelay(() -> {
             try {
                 artifactBuildDispatcher.pollOnce();

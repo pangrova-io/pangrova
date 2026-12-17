@@ -44,7 +44,8 @@ class ArtifactVectorSearch final {
       pangrova::resource::OwnerMemoryResource& resource,
       const std::function<void()>& checkpoint,
       std::shared_ptr<pangrova::resource::TaskObjectReadBudget> task_budget = nullptr,
-      LocatorMode locatorMode = LocatorMode::TRACK_ELIGIBILITY);
+      LocatorMode locatorMode = LocatorMode::TRACK_ELIGIBILITY,
+      const std::string& storage_binding = {}, const std::string& storage_authority = {});
   ~ArtifactVectorSearch();
 
   ArtifactVectorSearch(const ArtifactVectorSearch&) = delete;

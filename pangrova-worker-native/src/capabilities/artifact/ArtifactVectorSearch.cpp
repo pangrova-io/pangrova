@@ -83,11 +83,13 @@ struct ArtifactVectorSearch::State {
   }
   void materializeBundle(const Roles& roles, uint64_t remaining_read_bytes,
       const std::function<void()>& checkpoint,
-      const std::shared_ptr<pangrova::resource::TaskObjectReadBudget>& task_budget) {
+      const std::shared_ptr<pangrova::resource::TaskObjectReadBudget>& task_budget,
+      const std::string& storage_binding, const std::string& storage_authority) {
     auto materialize = [&](size_t ordinal) {
       checkpoint();
       auto lease = resource::ImmutableArtifactCache::instance().materialize(
-          *roles[ordinal], remaining_read_bytes - downloaded, task_budget, {}, {}, {}, &resource);
+          *roles[ordinal], remaining_read_bytes - downloaded, task_budget,
+          storage_binding, storage_authority, {}, &resource);
       if (lease.downloaded_bytes > remaining_read_bytes - downloaded) {
         throw std::runtime_error("ANN immutable read grant exceeded");
       }
@@ -148,13 +150,14 @@ ArtifactVectorSearch::ArtifactVectorSearch(
     uint64_t remaining_read_bytes,
     pangrova::resource::OwnerMemoryResource& resource,
     const std::function<void()>& checkpoint,
-    std::shared_ptr<pangrova::resource::TaskObjectReadBudget> task_budget, LocatorMode locatorMode)
+    std::shared_ptr<pangrova::resource::TaskObjectReadBudget> task_budget, LocatorMode locatorMode,
+    const std::string& storage_binding, const std::string& storage_authority)
     : state_(std::make_unique<State>(resource, locatorMode)) {
   if (objects.size() != 3 || dimension <= 0 || dimension > 65'536 || !checkpoint) {
     throw std::invalid_argument("ANN search requires a complete bounded source bundle");
   }
   const auto roles = state_->validateBundle(objects);
-  state_->materializeBundle(roles, remaining_read_bytes, checkpoint, task_budget);
+  state_->materializeBundle(roles, remaining_read_bytes, checkpoint, task_budget, storage_binding, storage_authority);
   state_->loadGraph(roles, dimension);
   state_->loadLocators(roles[0]->row_count(), checkpoint);
 }

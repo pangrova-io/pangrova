@@ -99,6 +99,9 @@ message ArtifactBinding {
   Checksum dependency_set_checksum = 17;
   ArtifactExecutionKind execution_kind = 18;
   ArtifactEmptyPartitionPolicy empty_partition_policy = 19;
+  // Original non-secret authority for exact index member reads. The Worker
+  // must independently authorize the current read before resolving credentials.
+  ArtifactStorageAuthority original_index_storage = 20;
 }
 
 // Non-secret scoped backend authority. Resolved only on the Worker into its

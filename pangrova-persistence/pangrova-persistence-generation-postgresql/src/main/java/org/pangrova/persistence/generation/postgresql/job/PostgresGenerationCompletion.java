@@ -80,7 +80,7 @@ final class PostgresGenerationCompletion {
         if ("SUCCEEDED".equals(page.state())) {
             boolean same = sameReport(page, completion);
             if (same && isNonTabularArtifact(page.kind())) {
-                verifyOriginalReport(job, page, completion);
+                verifyOriginalReport(connection, job, page, completion);
             }
             return same;
         }
@@ -130,11 +130,12 @@ final class PostgresGenerationCompletion {
         } else {
             PostgresGenerationJobStoreTransitions.validateOutputCoverage(
                     job, page, expectedSources, completion.outputs());
-            if (completion.outputs().stream().anyMatch(output -> output.exactRevision().isPresent())) {
+            if (!GenerationArtifactReportEvidence.requiresVersionedIndexOutput(job.artifactType())
+                    && completion.outputs().stream().anyMatch(output -> output.exactRevision().isPresent())) {
                 throw new IllegalArgumentException("Artifact revision requires an authorized durable write cohort");
             }
             if (isNonTabularArtifact(page.kind())) {
-                verifyOriginalReport(job, page, completion);
+                verifyOriginalReport(connection, job, page, completion);
             }
             admitted = completion.outputs();
         }
@@ -158,10 +159,21 @@ final class PostgresGenerationCompletion {
                 completion.ownerEpoch(), completion.executionOwner());
     }
 
-    private static void verifyOriginalReport(GenerationJob job, PostgresGenerationJobStoreMappings.PageRow page,
-            GenerationPageCompletion completion) {
-        var evidence = GenerationArtifactReportEvidence.verify(completion.reportBytes(), completion.reportSha256(),
-                reportIdentity(job, page, completion));
+    private static void verifyOriginalReport(Connection connection, GenerationJob job,
+            PostgresGenerationJobStoreMappings.PageRow page, GenerationPageCompletion completion) throws SQLException {
+        var identity = reportIdentity(job, page, completion);
+        GenerationArtifactReportEvidence.VerifiedReport evidence;
+        if (GenerationArtifactReportEvidence.requiresVersionedIndexOutput(job.artifactType())) {
+            var dispatch = INPUTS.findStoredDispatch(connection, job.tenantId(), job.jobId()).orElseThrow(() ->
+                    new IllegalStateException("Native index completion requires its original frozen dispatch"))
+                    .dispatchSpec();
+            evidence = GenerationArtifactReportEvidence.verifyStoredIndexOutput(
+                    completion.reportBytes(), completion.reportSha256(), identity, job.artifactId(), job.artifactType(),
+                    dispatch.stageGraph().requireStage(page.stageId()).bindingSetBytes());
+        } else {
+            evidence = GenerationArtifactReportEvidence.verify(
+                    completion.reportBytes(), completion.reportSha256(), identity);
+        }
         evidence.requirePageCoordinates(page.stageId(), page.partitionId(), page.attemptId());
         evidence.requireOutputProjection(completion.outputs());
     }

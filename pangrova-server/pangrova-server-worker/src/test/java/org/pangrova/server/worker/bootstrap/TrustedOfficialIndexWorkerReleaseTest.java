@@ -31,6 +31,41 @@ class TrustedOfficialIndexWorkerReleaseTest {
     private static final String TEXT = "LANCE15:S3:STABLE_ID:UTF8_BM25:SIMPLE_ENGLISH_15:worker";
 
     @Test
+    void exactNativeIndexReadRequiresItsOwnSignedConfiguration(@TempDir Path root) throws Exception {
+        String digest = "a".repeat(64);
+        var reader = signed(root, TrustedReleaseRole.NATIVE_INDEX_VERSIONED_READ,
+                Set.of("NATIVE_INDEX:VERSIONED_READ_V1:" + digest));
+        reader.requireNativeIndexRead(digest);
+        assertThatThrownBy(() -> reader.requireNativeIndexRead("b".repeat(64)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> reader.requireNativeIndexOutput(digest))
+                .isInstanceOf(IllegalArgumentException.class);
+        var writer = signed(root, TrustedReleaseRole.NATIVE_INDEX_VERSIONED_OUTPUT,
+                Set.of("NATIVE_INDEX:VERSIONED_OUTPUT_V1:" + digest));
+        writer.requireNativeIndexOutput(digest);
+        assertThatThrownBy(() -> writer.requireNativeIndexRead(digest))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void exactNativeIndexRetirementCannotBorrowReadOrWriteAcceptance(@TempDir Path root) throws Exception {
+        String digest = "a".repeat(64);
+        var retirement = signed(root, TrustedReleaseRole.NATIVE_INDEX_EXACT_RETIREMENT,
+                Set.of("NATIVE_INDEX:EXACT_RETIREMENT_V1:" + digest));
+        retirement.requireNativeIndexRetirement(digest);
+        assertThatThrownBy(() -> retirement.requireNativeIndexRetirement("b".repeat(64)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> retirement.requireNativeIndexRead(digest))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> retirement.requireNativeIndexOutput(digest))
+                .isInstanceOf(IllegalArgumentException.class);
+        var read = signed(root, TrustedReleaseRole.NATIVE_INDEX_VERSIONED_READ,
+                Set.of("NATIVE_INDEX:VERSIONED_READ_V1:" + digest));
+        assertThatThrownBy(() -> read.requireNativeIndexRetirement(digest))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void separatelyAcceptedProfilesFollowOriginalWorkerComposition(@TempDir Path root) throws Exception {
         var build = signed(root, TrustedReleaseRole.OFFICIAL_INDEX_BUILD, Set.of(VECTOR));
         var observe = signed(root, TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE, Set.of(TEXT));

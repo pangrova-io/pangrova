@@ -572,6 +572,49 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     }
 
     @Override
+    public List<NativeRetiredPublication> pollNativeRetiredPublications(Instant cutoff, int limit) {
+        return gcStore.pollNativeRetiredPublications(cutoff, limit);
+    }
+
+    @Override
+    public boolean reserveNativeRetirementAttempt(NativeRetiredPublication publication,
+            Instant now, Runnable requireCurrent) {
+        requireNativeRetirementLock(publication);
+        return gcStore.reserveNativeRetirementAttempt(publication, now, requireCurrent);
+    }
+
+    @Override
+    public Optional<List<NativeRetiredOutput>> readPendingNativeOutputs(NativeRetiredPublication publication,
+            int limit, Runnable requireCurrent) {
+        requireNativeRetirementLock(publication);
+        return gcStore.readPendingNativeOutputs(publication, limit, requireCurrent);
+    }
+
+    @Override
+    public boolean recordNativeOutputAbsence(NativeRetiredPublication publication, int limit,
+            List<NativeOutputAbsence> observations, Instant now, Runnable requireCurrent) {
+        requireNativeRetirementLock(publication);
+        return gcStore.recordNativeOutputAbsence(publication, limit, observations, now, requireCurrent);
+    }
+
+    @Override
+    public boolean sealNativeRetirement(NativeRetiredPublication publication, Instant now, Runnable requireCurrent) {
+        requireNativeRetirementLock(publication);
+        return gcStore.sealNativeRetirement(publication, now, requireCurrent);
+    }
+
+    private void requireNativeRetirementLock(NativeRetiredPublication publication) {
+        if (!heldLifecycleLocks.get().contains(publication.indexId())) {
+            throw new IllegalStateException("Native index retirement requires its original index lifecycle lock");
+        }
+    }
+
+    @Override
+    public boolean hasPendingNativeGenerationRetirement(String indexId) {
+        return descriptorStore.hasPendingNativeGenerationRetirement(indexId);
+    }
+
+    @Override
     public boolean hasPendingMappedArtifactRetirements(String indexId) {
         return mappedArtifactStore.hasPending(indexId);
     }

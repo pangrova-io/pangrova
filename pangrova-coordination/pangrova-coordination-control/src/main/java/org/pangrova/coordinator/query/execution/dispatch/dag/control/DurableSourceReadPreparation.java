@@ -129,6 +129,19 @@ public final class DurableSourceReadPreparation {
         return List.copyOf(updated);
     }
 
+    private final org.pangrova.coordinator.generation.NativeIndexWorkerPlacement nativeIndexPlacement =
+            new org.pangrova.coordinator.generation.NativeIndexWorkerPlacement();
+
+    public void installNativeIndexWorkers(String tenant, java.util.Set<
+            org.pangrova.coordinator.generation.NativeIndexWorkerPlacement.Enrollment> enrolled) {
+        nativeIndexPlacement.install(tenant, enrolled);
+    }
+
+    public boolean nativeIndexWorkerMatches(String tenant, org.pangrova.protocol.v2.TaskRequest request,
+            org.pangrova.coordinator.worker.WorkerInfo candidate) {
+        return nativeIndexPlacement.matches(tenant, request, candidate);
+    }
+
     /** Resolve the release proof after the original database claim; actual candidate filtering is purely local. */
     public java.util.function.Predicate<CapabilityInventory> workerSupport(GenerationJob job,
             SubmitTaskRequest request) {

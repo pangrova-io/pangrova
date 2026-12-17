@@ -457,6 +457,12 @@ final class LeafStageDispatcher {
     private WorkerInfo selectCohortWorker(LeafDispatch input, PreparedDispatch prepared, int partition, long work,
             List<OperatorBinding> bindings, Map<WorkerExecutionIdentity, Double> windowWork,
             Map<WorkerExecutionIdentity, Integer> assigned) {
+        var nativeIndex = nativeIndexPlacement(input, bindings);
+        if (nativeIndex.isPresent()) {
+            return prepared.placement().selectMatchingCohortWorker(input.session().tenantId(),
+                    prepared.partitionFilePaths().get(partition), bindings, work, windowWork, assigned,
+                    nativeIndex.orElseThrow());
+        }
         var replacement = prepared.writePlacement();
         if (replacement.isPresent()) {
             return prepared.placement().selectMatching(input.session().tenantId(), replacement.orElseThrow());
@@ -534,6 +540,13 @@ final class LeafStageDispatcher {
 
     private WorkerInfo selectWorker(LeafDispatch input, PreparedDispatch prepared, int partition, long work,
             Map<WorkerExecutionIdentity, Double> windowWork) {
+        var bindings = input.boundPlan().operatorBindings();
+        var nativeIndex = nativeIndexPlacement(input, bindings);
+        if (nativeIndex.isPresent()) {
+            return prepared.placement().selectMatchingScanWorker(input.session().tenantId(),
+                    prepared.partitionFilePaths().get(partition), bindings, work, windowWork,
+                    nativeIndex.orElseThrow());
+        }
         var replacement = prepared.writePlacement();
         if (replacement.isPresent()) {
             return prepared.placement().selectMatching(input.session().tenantId(), replacement.orElseThrow());
@@ -548,12 +561,25 @@ final class LeafStageDispatcher {
         }
         if (input.indexReadWorker().isPresent()) return selectIndexReadWorker(input, prepared);
         String tenantId = input.session().tenantId();
-        var bindings = input.boundPlan().operatorBindings();
         if (work > 0) {
             return prepared.placement().selectScanWorker(
                     tenantId, prepared.partitionFilePaths().get(partition), bindings, work, windowWork);
         }
         return prepared.placement().selectForBindings(tenantId, List.of(), bindings);
+    }
+
+    private Optional<java.util.function.Predicate<WorkerInfo>> nativeIndexPlacement(
+            LeafDispatch input, List<OperatorBinding> bindings) {
+        if (bindings.stream().flatMap(binding -> binding.getArtifactsList().stream())
+                .noneMatch(org.pangrova.protocol.v2.ArtifactBinding::hasOriginalIndexStorage)) {
+            return Optional.empty();
+        }
+        if (input.writeConfig() != null || input.indexReadWorker().isPresent()
+                || input.synchronousInsert().isPresent()) {
+            throw new IllegalArgumentException("Native index retrieval cannot borrow another task's placement");
+        }
+        return Optional.of(worker ->
+                retainedReadPlacement.supportsNativeIndexRead(input.session().tenantId(), bindings, worker));
     }
 
     private Optional<java.util.function.Predicate<WorkerInfo>> originalOssReplacement(LeafDispatch input) {
@@ -608,6 +634,11 @@ final class LeafStageDispatcher {
                 input.planEpoch(), 0);
         var sources = prepared.exchangeInputs().bind(partition, localShuffle ? selectedWorker : null);
         List<DataSplit> taskSplits = prepared.partitionedSplits().get(partition);
+        nativeIndexPlacement(input, taskBindings).ifPresent(placement -> {
+            if (!placement.test(selectedWorker)) {
+                throw new IllegalStateException("Selected Worker no longer qualifies for this exact Native index read");
+            }
+        });
         if (input.writeConfig() != null) {
             prepared.writePlacement().ifPresent(placement -> {
                 if (!placement.test(selectedWorker)) {

@@ -1636,6 +1636,14 @@ void validateArtifact(
           artifact.binding_checksum().digest(), actual_binding_checksum)) {
     throw std::runtime_error("ArtifactBinding SHA-256 mismatch");
   }
+  const bool published_index = !isArtifactTask(request.task_kind()) &&
+      (artifact.artifact_type() == "TEXT_INDEX" || artifact.artifact_type() == "VECTOR_INDEX");
+  if (published_index && !artifact.has_original_index_storage()) {
+    throw std::runtime_error("Published index read lacks its original exact storage; rebuild the index");
+  }
+  if (artifact.has_original_index_storage() && !published_index) {
+    throw std::runtime_error("Original index storage is only for published index reads");
+  }
   std::unordered_set<std::string> object_ids;
   std::unordered_set<std::string> source_ordinals;
   std::unordered_set<std::string> artifact_sources;
@@ -1658,6 +1666,12 @@ void validateArtifact(
             std::to_string(object.ordinal())).second) {
       throw std::runtime_error(
           "OperatorBinding contains an invalid artifact object");
+    }
+    if (artifact.has_original_index_storage()) {
+      if (!object.has_exact_revision()) {
+        throw std::runtime_error("Published index member lacks its exact version");
+      }
+      pangrova::resource::requireQualifiedArtifactRevision(artifact.original_index_storage(), object);
     }
     if (object.scope() == proto::ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT) {
       artifact_sources.emplace(object.source_object_id());
@@ -1729,11 +1743,22 @@ std::unordered_map<std::string, std::string> requireOrderedTabularSources(
   return result;
 }
 
+bool isNativeIndexOutput(const proto::ArtifactWriteBinding& output) {
+  return output.artifact_type() == "TEXT_INDEX" || output.artifact_type() == "VECTOR_INDEX";
+}
+
+bool isNativeIndexBuild(const proto::ArtifactWriteBinding& output, const proto::TaskRequest& request) {
+  return request.task_kind() == proto::TASK_KIND_BACKGROUND_BUILD && isNativeIndexOutput(output);
+}
+
 void validateArtifactWrite(
     const proto::ArtifactWriteBinding& output,
     const proto::ExecutionPolicy& policy,
     const proto::TaskAttemptId& attempt,
     const proto::TaskRequest& request) {
+  if (isNativeIndexOutput(output) && !isNativeIndexBuild(output, request)) {
+    throw std::runtime_error("Native index output requires the original background BUILD task");
+  }
   validateArtifactProvenance(output);
   if (output.artifact_id().empty() || output.artifact_type().empty() ||
       output.generation().empty() || output.source_id().empty() ||
@@ -1762,7 +1787,8 @@ void validateArtifactWrite(
   }
   if (output.has_storage_authority() &&
       resource::isQualifiedOssArtifact(output.storage_authority()) &&
-      output.tabular_output_cohort() != proto::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1) {
+      output.tabular_output_cohort() != proto::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1 &&
+      !isNativeIndexBuild(output, request)) {
     throw std::runtime_error("Qualified OSS artifact output requires an ordered tabular cohort");
   }
   if (output.has_verified_multipart()) {
@@ -1851,9 +1877,93 @@ void validateArtifactWrite(
   }
 }
 
+std::string requireNativeIndexRead(const proto::TaskRequest& request, const proto::OperatorBinding& binding,
+    const proto::ArtifactStorageAuthority& authority, std::string_view originalAdmissionDigest) {
+  const auto read_budget = binding.resources().object_store_read_bytes();
+  const auto kind = request.task_kind();
+  if ((kind != proto::TASK_KIND_READ && kind != proto::TASK_KIND_SHUFFLE_READ &&
+       kind != proto::TASK_KIND_SHUFFLE_WRITE) || request.execution_options().has_write() ||
+      binding.has_model() || binding.has_output_artifact() || binding.resources().object_store_write_bytes() != 0 ||
+      read_budget == 0 || read_budget > request.resource_grant().object_store_read_bytes() ||
+      originalAdmissionDigest.size() != 32 ||
+      std::any_of(request.splits().begin(), request.splits().end(), [&](const auto& split) {
+        return split.has_catalog() && split.catalog().SerializeAsString() == authority.catalog().SerializeAsString();
+      })) {
+    throw std::invalid_argument("Published index read requires its independent read-only task scope");
+  }
+  const auto provider = pangrova::resource::qualifiedArtifactProvider(authority);
+  const auto& local = pangrova::resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+      authority.catalog(), request.security().tenant_id(), authority.root_uri());
+  if (local.has_s3() != (provider == proto::ExactObjectRevisionRef::PROVIDER_S3) ||
+      local.has_oss() != (provider == proto::ExactObjectRevisionRef::PROVIDER_OSS) ||
+      (!local.has_s3() && !local.has_oss()) || local.has_ordinary_oss_write_policy() ||
+      local.has_qualified_native_index_output() || local.has_qualified_lance_oss_blob_read() ||
+      local.has_qualified_lance_oss_blob_write() || local.has_qualified_lance_oss_selected_read() ||
+      local.has_qualified_lance_scalar_read() || local.has_qualified_lance_official_index_read() ||
+      local.has_qualified_lance_realtime_history_read() || local.has_qualified_paimon_oss_logical_read() ||
+      local.has_qualified_iceberg_equality_read()) {
+    throw std::invalid_argument("Native index read cannot use an unrelated Worker-local role");
+  }
+  const proto::QualifiedNativeIndexRead* admitted = nullptr;
+  for (const auto& candidate : local.qualified_native_index_reads()) {
+    if (candidate.plan_node_id() != binding.plan_node_id()) continue;
+    if (admitted || !candidate.GetReflection()->GetUnknownFields(candidate).empty() ||
+        !constantTimeEqual(candidate.task_sha256(), std::string(originalAdmissionDigest)) ||
+        !constantTimeEqual(candidate.scope_sha256(), authority.exact_revision_scope_sha256()) ||
+        candidate.object_store_read_bytes() != read_budget) {
+      throw std::invalid_argument("Native index read marker differs from its original task and scope");
+    }
+    admitted = &candidate;
+  }
+  if (!admitted) {
+    throw std::invalid_argument("Published index read has no independently admitted Worker-local owner");
+  }
+  return local.SerializeAsString();
+}
+
+std::string requireNativeIndexOutput(
+    const proto::TaskRequest& request, const proto::OperatorBinding& binding,
+    std::string_view originalAdmissionDigest) {
+  const auto& output = binding.output_artifact();
+  const auto& authority = output.storage_authority();
+  const auto& grant = request.resource_grant();
+  if (!output.has_storage_authority() || !authority.has_catalog() ||
+      authority.root_uri() != output.staging_uri() || authority.exact_revision_scope_sha256().size() != 32 ||
+      !output.encryption_key_ref().empty() || output.has_verified_multipart() || output.has_tabular_output_schema() ||
+      output.tabular_output_cohort() != proto::TABULAR_OUTPUT_COHORT_UNSPECIFIED ||
+      originalAdmissionDigest.size() != 32) {
+    throw std::invalid_argument("Native index output requires its exact Worker-local versioned authority");
+  }
+  const auto& local = pangrova::resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+      authority.catalog(), request.security().tenant_id(), authority.root_uri());
+  const auto& marker = local.qualified_native_index_output();
+  const bool s3 = authority.require_s3_version() &&
+      authority.exact_revision_provider() == proto::ExactObjectRevisionRef::PROVIDER_UNSPECIFIED;
+  const bool oss = !authority.require_s3_version() &&
+      authority.exact_revision_provider() == proto::ExactObjectRevisionRef::PROVIDER_OSS;
+  if ((!s3 && !oss) || local.has_s3() != s3 || local.has_oss() != oss || !local.has_qualified_native_index_output() ||
+      !marker.GetReflection()->GetUnknownFields(marker).empty() ||
+      local.has_ordinary_oss_write_policy() || local.has_qualified_lance_oss_blob_read() ||
+      local.has_qualified_lance_oss_blob_write() || local.has_qualified_lance_oss_selected_read() ||
+      local.has_qualified_lance_scalar_read() || local.has_qualified_lance_official_index_read() ||
+      local.has_qualified_lance_realtime_history_read() || local.has_qualified_paimon_oss_logical_read() ||
+      local.has_qualified_iceberg_equality_read() || local.qualified_native_index_reads_size() != 0 ||
+      !constantTimeEqual(marker.task_sha256(), std::string(originalAdmissionDigest)) ||
+      !constantTimeEqual(marker.scope_sha256(), authority.exact_revision_scope_sha256()) ||
+      marker.object_store_read_bytes() == 0 || marker.object_store_write_bytes() == 0 ||
+      marker.object_store_read_bytes() != grant.object_store_read_bytes() ||
+      marker.object_store_write_bytes() != grant.object_store_write_bytes() ||
+      marker.object_store_read_bytes() != binding.resources().object_store_read_bytes() ||
+      marker.object_store_write_bytes() != binding.resources().object_store_write_bytes()) {
+    throw std::invalid_argument("Native index write lacks its independently admitted original Worker task");
+  }
+  return pangrova::resource::resolveArtifactStorage(request.worker_local_storage_bindings(), authority,
+      request.security().tenant_id(), authority.root_uri(), true);
+}
+
 void validateOperatorBindings(
     const proto::TaskRequest& request,
-    executor::TaskExecutorConfig& config) {
+    executor::TaskExecutorConfig& config, std::string_view originalAdmissionDigest) {
   uint64_t requested_candidate_rows = 0;
   uint64_t requested_candidate_bytes = 0;
   uint64_t requested_fill_keys = 0;
@@ -2006,6 +2116,12 @@ void validateOperatorBindings(
                 resources.object_store_write_bytes(), "object_store_write_bytes");
     for (const auto& artifact : binding.artifacts()) {
       validateArtifact(artifact, request);
+      if (artifact.has_original_index_storage() &&
+          !config.index_read_storage_by_node.emplace(binding.plan_node_id(),
+              requireNativeIndexRead(request, binding, artifact.original_index_storage(),
+                  originalAdmissionDigest)).second) {
+        throw std::invalid_argument("Published index read has duplicate Worker routes");
+      }
     }
     if (binding.has_output_artifact()) {
       ++output_artifact_count;
@@ -2015,7 +2131,9 @@ void validateOperatorBindings(
       }
       validateArtifactWrite(
           binding.output_artifact(), policy, request.attempt(), request);
-      if (binding.output_artifact().has_storage_authority()) {
+      if (isNativeIndexBuild(binding.output_artifact(), request)) {
+        config.artifact_output_storage_binding = requireNativeIndexOutput(request, binding, originalAdmissionDigest);
+      } else if (binding.output_artifact().has_storage_authority()) {
         const auto& output = binding.output_artifact();
         if (output.artifact_type() != "TABULAR_EXPORT") {
           throw std::runtime_error("Scoped storage authority is currently supported only for TABULAR_EXPORT");
@@ -2046,6 +2164,24 @@ void validateOperatorBindings(
       throw std::runtime_error(
           "TaskRequest contains duplicate OperatorBinding plan_node_id");
     }
+  }
+  const auto index_roles = std::count_if(request.worker_local_storage_bindings().begin(),
+      request.worker_local_storage_bindings().end(), [](const auto& storage) {
+        return storage.has_qualified_native_index_output();
+      });
+  const auto index_outputs = std::count_if(request.operator_bindings().begin(), request.operator_bindings().end(),
+      [&request](const auto& binding) {
+        return binding.has_output_artifact() && isNativeIndexBuild(binding.output_artifact(), request);
+      });
+  size_t read_roles = 0;
+  for (const auto& storage : request.worker_local_storage_bindings()) {
+    read_roles += static_cast<size_t>(storage.qualified_native_index_reads_size());
+  }
+  if (read_roles != config.index_read_storage_by_node.size()) {
+    throw std::invalid_argument("Native index read requires matching Worker-local qualifications");
+  }
+  if (index_roles != index_outputs || index_roles > 1) {
+    throw std::invalid_argument("Native index write requires one matching Worker-local qualification");
   }
   if (background_artifact && output_artifact_count != 1) {
     throw std::runtime_error(
@@ -2680,7 +2816,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
   }
   config.resource_limit = parseResourceGrant(request.resource_grant());
   applyWorkerCopyInput(request, config);
-  validateOperatorBindings(request, config);
+  validateOperatorBindings(request, config, originalAdmissionDigest);
   validateRuntimeFilterBindings(request, config);
   if (const auto& ordinals = request.build_key_ordinals(); !ordinals.empty()) {
     if (ordinals.size() > executor::TaskExecutorConfig::kMaximumBuildKeyColumns ||

@@ -526,6 +526,69 @@ void addValidArtifact(proto::OperatorBinding* binding) {
   signArtifact(artifact);
 }
 
+const std::string kIndexAdmissionDigest(32, 'a');
+
+void addNativeIndexRoute(proto::TaskRequest& request,
+    proto::ArtifactStorageAuthority& authority, const std::string& root) {
+  authority.set_root_uri(root);
+  authority.set_require_s3_version(true);
+  authority.set_exact_revision_scope_sha256(std::string(32, 'b'));
+  auto* catalog = authority.mutable_catalog();
+  catalog->set_catalog_name("artifact-catalog");
+  catalog->set_connector_provider("iceberg");
+  catalog->set_catalog_incarnation_id("artifact-catalog-original");
+  catalog->set_catalog_revision(1);
+  auto* fingerprint = catalog->mutable_configuration_fingerprint();
+  fingerprint->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  fingerprint->set_digest(std::string(32, 'c'));
+  auto* local = request.add_worker_local_storage_bindings();
+  *local->mutable_catalog() = *catalog;
+  local->set_tenant_id(request.security().tenant_id());
+  local->set_warehouse_uri("s3://bucket/index-1");
+  local->mutable_s3()->set_endpoint("https://object.example.com");
+  local->mutable_s3()->set_region("us-east-1");
+  local->mutable_s3()->set_tls_enabled(true);
+  local->mutable_s3()->set_access_key("fixture-only");
+  local->mutable_s3()->set_secret_key("fixture-only");
+}
+
+void addVersionedIndexWrite(proto::TaskRequest& request, proto::ArtifactWriteBinding& output) {
+  auto& authority = *output.mutable_storage_authority();
+  addNativeIndexRoute(request, authority, output.staging_uri());
+  auto* local = request.mutable_worker_local_storage_bindings(request.worker_local_storage_bindings_size() - 1);
+  auto* proof = local->mutable_qualified_native_index_output();
+  proof->set_task_sha256(kIndexAdmissionDigest);
+  proof->set_scope_sha256(authority.exact_revision_scope_sha256());
+  proof->set_object_store_read_bytes(request.resource_grant().object_store_read_bytes());
+  proof->set_object_store_write_bytes(request.resource_grant().object_store_write_bytes());
+}
+
+void addVersionedIndexRead(proto::TaskRequest& request) {
+  auto* binding = request.mutable_operator_bindings(0);
+  auto* artifact = binding->mutable_artifacts(0);
+  auto* authority = artifact->mutable_original_index_storage();
+  addNativeIndexRoute(request, *authority, "s3://bucket/index-1/7");
+  for (auto& object : *artifact->mutable_split_objects()) {
+    object.set_s3_version_id("fixture-original-version");
+    auto* revision = object.mutable_exact_revision();
+    revision->set_provider(proto::ExactObjectRevisionRef::PROVIDER_S3);
+    revision->set_version_id(object.s3_version_id());
+    revision->set_size_bytes(object.size_bytes());
+    revision->set_scope_sha256(authority->exact_revision_scope_sha256());
+    revision->set_object_key(object.opaque_uri().substr(std::string("s3://bucket/").size()));
+  }
+  signArtifact(artifact);
+  constexpr int kReadBytes = 64 * 1024;
+  binding->mutable_resources()->set_object_store_read_bytes(kReadBytes);
+  request.mutable_resource_grant()->set_object_store_read_bytes(kReadBytes);
+  auto* local = request.mutable_worker_local_storage_bindings(request.worker_local_storage_bindings_size() - 1);
+  auto* proof = local->add_qualified_native_index_reads();
+  proof->set_plan_node_id(binding->plan_node_id());
+  proof->set_task_sha256(kIndexAdmissionDigest);
+  proof->set_scope_sha256(authority->exact_revision_scope_sha256());
+  proof->set_object_store_read_bytes(kReadBytes);
+}
+
 void addGeneratedValueProperties(
     google::protobuf::RepeatedPtrField<proto::NamedValue>* properties) {
   const auto add_string = [properties](
@@ -2318,12 +2381,27 @@ TEST(ParseTaskConfigTest, ValidatesGenericArtifactFormatAndObjectIdentity) {
   *binding->mutable_capability() =
       pangrova::capability::diskAnnRetrievalDescriptor().ref();
   addValidArtifact(binding);
-  auto config = parseTaskConfig(serializeRaw(request));
+  addVersionedIndexRead(request);
+  auto legacy = request;
+  auto* legacy_artifact = legacy.mutable_operator_bindings(0)->mutable_artifacts(0);
+  legacy_artifact->clear_original_index_storage();
+  for (auto& object : *legacy_artifact->mutable_split_objects()) {
+    object.clear_exact_revision();
+    object.clear_s3_version_id();
+  }
+  signArtifact(legacy_artifact);
+  legacy.clear_worker_local_storage_bindings();
+  EXPECT_THROW(taskConfigFromRequest(legacy, kIndexAdmissionDigest), std::runtime_error);
+  auto no_local = request;
+  no_local.clear_worker_local_storage_bindings();
+  EXPECT_ANY_THROW(taskConfigFromRequest(no_local, kIndexAdmissionDigest));
+
+  auto config = taskConfigFromRequest(request, kIndexAdmissionDigest);
   ASSERT_EQ(config.operator_bindings.at("topk-1").artifacts_size(), 1);
 
   auto missing_format = request;
   missing_format.mutable_operator_bindings(0)->mutable_artifacts(0)->clear_format();
-  EXPECT_THROW(parseTaskConfig(serializeRaw(missing_format)), std::runtime_error);
+  EXPECT_THROW(taskConfigFromRequest(missing_format, kIndexAdmissionDigest), std::runtime_error);
 
   auto duplicate_ordinal = request;
   auto* artifact = duplicate_ordinal.mutable_operator_bindings(0)
@@ -2333,14 +2411,14 @@ TEST(ParseTaskConfigTest, ValidatesGenericArtifactFormatAndObjectIdentity) {
   duplicate->CopyFrom(first);
   duplicate->set_object_id("index-1:part-1");
   signArtifact(artifact);
-  EXPECT_THROW(parseTaskConfig(serializeRaw(duplicate_ordinal)), std::runtime_error);
+  EXPECT_THROW(taskConfigFromRequest(duplicate_ordinal, kIndexAdmissionDigest), std::runtime_error);
 
   auto tampered = request;
   tampered.mutable_operator_bindings(0)
       ->mutable_artifacts(0)
       ->mutable_split_objects(0)
       ->set_row_count(11);
-  EXPECT_THROW(parseTaskConfig(serializeRaw(tampered)), std::runtime_error);
+  EXPECT_THROW(taskConfigFromRequest(tampered, kIndexAdmissionDigest), std::runtime_error);
 }
 
 TEST(ParseTaskConfigTest, ValidatesSharedArtifactDependencyCanonicalVector) {
@@ -2350,6 +2428,7 @@ TEST(ParseTaskConfigTest, ValidatesSharedArtifactDependencyCanonicalVector) {
   *binding->mutable_capability() =
       pangrova::capability::diskAnnRetrievalDescriptor().ref();
   addValidArtifact(binding);
+  addVersionedIndexRead(request);
   auto* artifact = binding->mutable_artifacts(0);
   artifact->clear_dependencies();
   const std::vector<std::array<std::string, 3>> dependencies = {
@@ -2372,7 +2451,7 @@ TEST(ParseTaskConfigTest, ValidatesSharedArtifactDependencyCanonicalVector) {
   EXPECT_EQ(
       toHex(artifact->dependency_set_checksum().digest()),
       "9e4739f5cda65f336924f1d0fc609b448cb2c5080df0f6c3ab7065d48af5ab79");
-  EXPECT_NO_THROW(parseTaskConfig(serializeRaw(request)));
+  EXPECT_NO_THROW(taskConfigFromRequest(request, kIndexAdmissionDigest));
 
   auto utf16_order = request;
   auto* reordered = utf16_order.mutable_operator_bindings(0)
@@ -2381,7 +2460,7 @@ TEST(ParseTaskConfigTest, ValidatesSharedArtifactDependencyCanonicalVector) {
   signDependencySet(reordered);
   signArtifact(reordered);
   EXPECT_THROW(
-      parseTaskConfig(serializeRaw(utf16_order)), std::runtime_error);
+      taskConfigFromRequest(utf16_order, kIndexAdmissionDigest), std::runtime_error);
 }
 
 TEST(ParseTaskConfigTest, RejectsArtifactDependencyUnicodeControls) {
@@ -2391,17 +2470,18 @@ TEST(ParseTaskConfigTest, RejectsArtifactDependencyUnicodeControls) {
   *binding->mutable_capability() =
       pangrova::capability::diskAnnRetrievalDescriptor().ref();
   addValidArtifact(binding);
+  addVersionedIndexRead(request);
   auto* artifact = binding->mutable_artifacts(0);
 
   artifact->mutable_dependencies(0)->set_id(std::string("id\0bad", 6));
   signDependencySet(artifact);
   signArtifact(artifact);
-  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
+  EXPECT_THROW(taskConfigFromRequest(request, kIndexAdmissionDigest), std::runtime_error);
 
   artifact->mutable_dependencies(0)->set_id("id\xC2\x85");  // U+0085
   signDependencySet(artifact);
   signArtifact(artifact);
-  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
+  EXPECT_THROW(taskConfigFromRequest(request, kIndexAdmissionDigest), std::runtime_error);
 }
 
 TEST(ParseTaskConfigTest, RejectsArtifactWritesOutsideImplementedBackgroundCapability) {
@@ -2482,7 +2562,9 @@ TEST(ParseTaskConfigTest, AcceptsFencedBudgetedDiskAnnBackgroundBuild) {
   dimension->set_name("dimension");
   dimension->mutable_value()->set_int64_value(768);
 
-  const auto config = parseTaskConfig(serializeRaw(request));
+  EXPECT_ANY_THROW(taskConfigFromRequest(request, kIndexAdmissionDigest));
+  addVersionedIndexWrite(request, *output);
+  const auto config = taskConfigFromRequest(request, kIndexAdmissionDigest);
   EXPECT_EQ(config.task_type, proto::TASK_KIND_BACKGROUND_BUILD);
   EXPECT_EQ(config.resource_limit.max_object_store_write_bytes,
             64 * 1024 * 1024);
@@ -2495,8 +2577,9 @@ TEST(ParseTaskConfigTest, AcceptsFencedBudgetedDiskAnnBackgroundBuild) {
   export_request.mutable_operator_bindings(0)
       ->mutable_output_artifact()
       ->set_execution_kind(proto::ARTIFACT_EXECUTION_KIND_EXPORT);
-  const auto export_config = parseTaskConfig(serializeRaw(export_request));
-  EXPECT_EQ(export_config.task_type, proto::TASK_KIND_BACKGROUND_EXPORT);
+  export_request.clear_worker_local_storage_bindings();
+  export_request.mutable_operator_bindings(0)->mutable_output_artifact()->clear_storage_authority();
+  EXPECT_THROW(taskConfigFromRequest(export_request, kIndexAdmissionDigest), std::runtime_error);
 }
 
 TEST(ParseTaskConfigTest, AcceptsOnlyRelationalWorkUnitTabularExports) {
@@ -2692,7 +2775,8 @@ TEST(ParseTaskConfigTest, AcceptsGovernedEmbeddingAndOneArtifactSink) {
   dimension->set_name("dimension");
   dimension->mutable_value()->set_int64_value(768);
 
-  const auto config = parseTaskConfig(serializeRaw(request));
+  addVersionedIndexWrite(request, *output);
+  const auto config = taskConfigFromRequest(request, kIndexAdmissionDigest);
   EXPECT_EQ(config.operator_bindings.size(), 2);
   EXPECT_TRUE(config.operator_bindings.at("ai-invoke-1").has_model());
   EXPECT_TRUE(config.operator_bindings.at("artifact-build-1")
@@ -2702,7 +2786,7 @@ TEST(ParseTaskConfigTest, AcceptsGovernedEmbeddingAndOneArtifactSink) {
   *two_outputs.mutable_operator_bindings(0)->mutable_output_artifact() =
       *output;
   EXPECT_THROW(
-      parseTaskConfig(serializeRaw(two_outputs)), std::runtime_error);
+      taskConfigFromRequest(two_outputs, kIndexAdmissionDigest), std::runtime_error);
 }
 
 TEST(ParseTaskConfigTest,

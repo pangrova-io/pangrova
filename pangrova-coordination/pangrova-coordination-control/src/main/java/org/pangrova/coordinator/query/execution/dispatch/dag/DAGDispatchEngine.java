@@ -77,6 +77,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
             "dag-dispatch-deadline", 2);
     private final DAGLifecycleController lifecycle;
     private final NativePartitionReadPlanner nativeReadPlanner;
+    private final NativeReadReceiptPorts nativeReadReceiptPorts;
     private final org.pangrova.coordinator.query.audit.SourceSnapshotObserver sourceSnapshots;
     private volatile QueryOperatorStatsRegistry operatorStats;
     private final org.pangrova.coordinator.query.execution.dispatch.dag.runtime.DurableDAGControl durableControl;
@@ -111,6 +112,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
         this.stagePlanBinder = new DAGStagePlanBinder(new RetrievalGenerationResolver(artifactResolver),
                 generatedValueReads);
         this.stageSplitFetcher = new StageSplitFetcher(dependencies.catalogRegistry(), splitFetcher);
+        this.nativeReadReceiptPorts = dependencies.nativeReadReceiptPorts();
         this.nativeReadPlanner = new NativePartitionReadPlanner(
                 dependencies.catalogRegistry(), dependencies.nativeReadReceiptPorts());
         this.sourceSnapshots = dependencies.sourceSnapshotObserver();
@@ -621,9 +623,10 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                 observations, plan.stageId(), generation, DispatchPhase.VALIDATE_AND_BIND_PLAN, () -> {
                     org.pangrova.execution.split.CanonicalSplitValidator.validateAll(
                             () -> splits.stream().map(QuerySplit::data).iterator(), state.queryId(), plan.stageId());
-                    return stagePlanBinder.bind(new DAGStagePlanBinder.Input(
+                    var bound = stagePlanBinder.bind(new DAGStagePlanBinder.Input(
                             compiled, plan, fetched, queryContext, state.session(),
                             state.workerSelector(), outputStage));
+                    return nativeReadReceiptPorts.bindNativeIndexResources(state.session().tenantId(), bound);
                 }, null);
         // Only the terminal stage owns the table write. Upstream stages must
         // produce their ExchangeRel shuffle output with a shuffle task binding.

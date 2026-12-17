@@ -71,6 +71,47 @@ class JdbcDroppedIndexRetirementTest extends ContainerTestBase {
         assertThat(store.findIndex(INDEX)).isEmpty();
     }
 
+    @Test
+    void droppedNativeIndexRetainsItsPublicationUntilOutputsAreAcknowledged() throws Exception {
+        verifyNativePublicationRetention(SharedPostgresContainer.migratedDataSource("native_retirement_witness"));
+    }
+
+    static void verifyNativePublicationRetention(DataSource source) throws Exception {
+        var store = reopen(source);
+        store.registerIndex(new IndexDescriptor(INDEX, INDEX, "lake", "raw", "items", List.of("value"),
+                IndexType.VECTOR, Map.of(), IndexState.DROPPED, null, 3, null, null,
+                NOW.minusSeconds(10), NOW, "tenant"));
+        try (var connection = source.getConnection();
+                var statement = connection.prepareStatement("""
+                        INSERT INTO index_generation_manifests(index_id,generation,source_id,source_snapshot,
+                            artifact_type,format_id,format_major,format_minor,schema_sha256,writer_build_id,
+                            object_count,row_count,total_bytes,manifest_sha256,publication_epoch,state,published_at)
+                        VALUES (?,3,'data-source','v1','VECTOR_INDEX','fixture',1,0,?,'writer',1,1,1,?,1,'RETIRED',?)
+                        """)) {
+            statement.setString(1, INDEX);
+            statement.setString(2, "a".repeat(64));
+            statement.setString(3, "b".repeat(64));
+            statement.setTimestamp(4, Timestamp.from(NOW));
+            assertThat(statement.executeUpdate()).isEqualTo(1);
+        }
+
+        assertThat(reopen(source).getIndexFileMappings(INDEX)).isEmpty();
+        assertThat(reopen(source).hasPendingNativeGenerationRetirement(INDEX)).isTrue();
+        assertThatThrownBy(() -> reopen(source).purgeIndex(INDEX))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Native index output retirement is not acknowledged");
+        assertThat(reopen(source).findIndex(INDEX)).isPresent();
+        try (var connection = source.getConnection();
+                var statement = connection.prepareStatement(
+                        "SELECT manifest_sha256 FROM index_generation_manifests WHERE index_id=? AND generation=3")) {
+            statement.setString(1, INDEX);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("b".repeat(64));
+            }
+        }
+    }
+
     private static void completeRetirements(JdbcIndexMetadataStore store, String... artifacts) {
         var pending = store.pollMappedArtifactRetirements(10);
         assertThat(pending).extracting(MappedArtifactRetirement::artifactPath).containsExactlyInAnyOrder(artifacts);

@@ -100,6 +100,45 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
     private org.pangrova.coordinator.indexing.ddl.DeferredSnapshotPinProvider scalarSnapshotPins;
     private org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService nativeIndexBuildService;
 
+    private final java.util.concurrent.ConcurrentMap<String, TrustedNativeIndexOutput> nativeIndexOutputs =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    synchronized void installNativeIndexOutput(
+            org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole verified,
+            org.pangrova.server.bootstrap.NativeIndexOutputConfiguration configuration) {
+        if (nativeIndexBuildService == null
+                || !configuration.root().equals(indexingConfig.baseIndexPath())) {
+            throw new IllegalStateException("Native index qualification requires the running original storage root");
+        }
+        var installed = new TrustedNativeIndexOutput(verified, configuration);
+        if (nativeIndexOutputs.putIfAbsent(configuration.tenant(), installed) != null) {
+            throw new IllegalStateException("A Native index output is already installed for this tenant");
+        }
+    }
+
+    synchronized void installNativeIndexRetirement(
+            org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole verified,
+            org.pangrova.server.bootstrap.NativeIndexOutputConfiguration geometry,
+            String credentialRef, java.util.function.Function<String, java.util.Map<String, String>> credentials) {
+        if (garbageCollector == null || artifactBuildStore == null
+                || !geometry.root().equals(indexingConfig.baseIndexPath())) {
+            throw new IllegalStateException("Native index retirement requires the original running storage owner");
+        }
+        garbageCollector.installNativeRetirement(
+                new TrustedNativeIndexRetirement(artifactBuildStore, verified, geometry, credentialRef, credentials));
+    }
+
+    private org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService.AdmittedIndexOutput
+            requireNativeIndexOutput(String tenant,
+                    org.pangrova.indexing.storage.NativeIndexArtifactLayout.AttemptIdentity originalAttempt) {
+        var installed = nativeIndexOutputs.get(tenant);
+        if (installed == null) {
+            throw new IllegalStateException("Versioned Native index output role is not installed");
+        }
+        return new org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService.AdmittedIndexOutput(
+                installed.freeze(tenant, originalAttempt), installed.readBytes(), installed.writeBytes());
+    }
+
     // Cache invalidation polling
     private ScheduledExecutorService cacheInvalidationScheduler;
 
@@ -309,7 +348,8 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
         var aiNativeBuildService = artifactBuildStore == null ? null
                 : new org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService(
                         artifactBuildStore, metadataStore, catalogRegistry, indexingConfig.baseIndexPath(),
-                        session -> accessorResolver.forSession(session).resolveSnapshotPinProvider());
+                        session -> accessorResolver.forSession(session).resolveSnapshotPinProvider(),
+                        this::requireNativeIndexOutput);
         nativeIndexBuildService = aiNativeBuildService;
         return new org.pangrova.coordinator.indexing.ddl.IndexBuildServices(
                 buildCoordinator, aiNativeBuildService);
@@ -678,6 +718,7 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
 
     @Override
     public synchronized void close() {
+        nativeIndexOutputs.clear();
         ResourceCloser.closeAll(null,
                 this::stopSchemaEvolutionRecovery, this::stopSnapshotPinRecovery,
                 ResourceCloser.present(nativePinPressureMetrics, NativeSnapshotPinPressureMetrics::close),

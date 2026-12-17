@@ -48,7 +48,8 @@ class ArtifactRetrievalPlanner final {
       uint64_t max_object_store_read_bytes,
       std::shared_ptr<resource::TaskObjectReadBudget> task_budget = nullptr,
       const ScratchOwner& scratchOwner = {},
-      const std::function<void()>& checkpoint = {});
+      const std::function<void()>& checkpoint = {},
+      const std::unordered_map<std::string, std::string>& index_read_storage_by_node = {});
 };
 
 }  // namespace pangrova::artifact
