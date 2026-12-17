@@ -676,6 +676,13 @@ final class QueryExecutionBootstrap {
                         table, 0, 0, 0, 0, java.time.Instant.now()));
     }
 
+    org.pangrova.shuffle.api.coordinator.RecoverableShuffleControl originalResultRecoveryProvider() {
+        if (shuffleSession instanceof org.pangrova.shuffle.api.coordinator.RecoverableShuffleControl provider) {
+            return provider;
+        }
+        throw new IllegalStateException("Installed Shuffle provider cannot observe exact original partitions");
+    }
+
     void closeShuffleSession() {
         if (shuffleSession != null) {
             shuffleSession.close();

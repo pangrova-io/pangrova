@@ -191,7 +191,7 @@ class QueryManagerAsyncSubmitTest {
                     state.tryTransition(QueryState.PLANNING);
                     state.tryTransition(QueryState.SCHEDULING);
                     state.markReadOnlyTaskExecution();
-                    state.requireDatasetFlightResultBeforeFinish();
+                    state.requireStreamResultBeforeFinish();
                     entered.countDown();
                     return ack.thenApply(result -> {
                         state.tryTransition(QueryState.RUNNING);
@@ -209,6 +209,71 @@ class QueryManagerAsyncSubmitTest {
         assertThat(pending.get(2, TimeUnit.SECONDS).resultEndpoint()).isEqualTo(endpoint);
         assertThat(state.terminalStateReady().get(2, TimeUnit.SECONDS)).isEqualTo(QueryState.FINISHED);
         assertThat(state.status().endpoint()).isEqualTo(endpoint);
+    }
+
+    @Test
+    void recoveredReadPublishesOnlyAfterCommitAndDoesNotFinishBeforeTheStream() {
+        var retry = recoveredRetry("recovered-stream");
+        var claim = recoveryClaim(retry.session().queryId());
+        var endpoint = new ResultEndpoint("localhost", 9090, "retained-partition", "grpc");
+        var remoteCleanup = new java.util.concurrent.atomic.AtomicInteger();
+        queryManager.setShuffleCleanupPending(grant -> {
+            throw new AssertionError("Recovered reads must not invoke the fresh Shuffle seal");
+        });
+        var outcome = new CompletableFuture<Void>();
+        var resultReady = new AtomicReference<java.util.function.Consumer<ResultEndpoint>>();
+        var adopted = queryManager.continueRecoveredRead(claim, retry, (state, commit, ready) -> {
+            assertThat(queryManager.getStateMachine(claim.executionId())).isNull();
+            commit.run();
+            assertThat(queryManager.getStateMachine(claim.executionId())).isSameAs(state);
+            resultReady.set(ready);
+            return outcome;
+        }, grant -> {
+            assertThat(grant).isEqualTo(claim);
+            assertThat(queryManager.getStateMachine(claim.executionId()).getState()).isEqualTo(QueryState.FINISHED);
+            remoteCleanup.incrementAndGet();
+            return true;
+        });
+        assertThat(adopted.toCompletableFuture().join()).isTrue();
+        assertThat(outcome).isNotDone();
+        var state = queryManager.getStateMachine(claim.executionId());
+        queryManager.onAllTasksFinished(claim.executionId());
+        assertThat(state.getState()).isEqualTo(QueryState.SCHEDULING);
+        assertThat(state.status().disposition()).isEqualTo(ResultDisposition.PENDING);
+        resultReady.get().accept(endpoint);
+        outcome.complete(null);
+        assertThat(state.getState()).isEqualTo(QueryState.FINISHED);
+        assertThat(state.status().endpoint()).isEqualTo(endpoint);
+        assertThat(remoteCleanup.get()).isOne();
+    }
+
+    @Test
+    void rejectedRecoveredReadNeverPublishesTheOriginalInTheLocalRegistry() {
+        var retry = recoveredRetry("uncommitted-stream");
+        var claim = recoveryClaim(retry.session().queryId());
+        var attempted = queryManager.continueRecoveredRead(claim, retry, (state, commit, ready) ->
+                CompletableFuture.failedFuture(new IllegalStateException("No durable issuance")), grant -> {
+                    throw new AssertionError("Unissued read cannot clean inherited resources");
+                });
+        assertThatThrownBy(() -> attempted.toCompletableFuture().join()).hasRootCauseMessage("No durable issuance");
+        assertThat(queryManager.getStateMachine(claim.executionId())).isNull();
+        assertThat(queryManager.getActiveQueryCount()).isZero();
+    }
+
+    private static QueryManager.OrdinaryQueryRetry recoveredRetry(String id) {
+        var identity = new org.pangrova.security.api.identity.UserIdentity("user", java.util.Set.of(),
+                java.util.Map.of(), java.time.Instant.EPOCH);
+        var request = new org.pangrova.query.api.journal.QueryAcceptanceRequest(
+                "user", "0".repeat(64), "1".repeat(64));
+        var accepted = org.pangrova.query.api.journal.QueryAcceptance.pending(request, id, 1000);
+        return new QueryManager.OrdinaryQueryRetry(accepted, request, "SELECT 1",
+                testSession(id).withUserIdentity(identity).withTenantId("tenant"));
+    }
+
+    private static org.pangrova.execution.api.ownership.ExecutionAnchor recoveryClaim(String queryId) {
+        var now = java.time.Instant.now();
+        return new org.pangrova.execution.api.ownership.ExecutionAnchor(
+                queryId, "successor", "new", 2, now, now.plusSeconds(30));
     }
 
     @Test

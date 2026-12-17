@@ -1,7 +1,10 @@
 package org.pangrova.coordinator.query.execution.phase;
 
 import java.util.List;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.query.lifecycle.QueryStateMachine;
@@ -63,8 +66,12 @@ class ShowMetadataQueryExpanderTest {
                 new MetadataTableListing(MetadataTableKind.REFS, Map.of("type", "TAG")));
         var compiler = new org.pangrova.planner.analysis.SqlCompiler();
         var plan = compiler.compileToPlannedQuery("SELECT 1 AS name");
+        var observation = new PolicySnapshot(Optional.of("name IS NOT NULL"), Map.of("name", Optional.empty()));
+        var policies = new HashMap<>(Map.of("lake.db.orders", observation));
         var context = QueryExecutionContext.initial(new QueryStateMachine(), sql, session, compiler)
-                .withMetadataQuery(query).withCompilation(compiler, plan, List.of("name"), null, Map.of());
+                .withMetadataQuery(query).withCompilation(compiler, plan, List.of("name"), null, Map.of(), policies);
+        policies.clear();
+        assertThat(context.observedPolicies()).containsExactlyEntriesOf(Map.of("lake.db.orders", observation));
         assertThat(context.metadataQuery()).isSameAs(query);
         assertThat(context.sql()).isEqualTo(sql);
         assertThat(context.originalSql()).isEqualTo(sql);

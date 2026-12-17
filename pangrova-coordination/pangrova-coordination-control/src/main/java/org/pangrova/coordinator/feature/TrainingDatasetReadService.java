@@ -1328,7 +1328,7 @@ public final class TrainingDatasetReadService {
         if (!state.tryTransition(QueryState.SCHEDULING)) return cancelled();
         bindLineage.run();
         state.markReadOnlyTaskExecution();
-        state.requireDatasetFlightResultBeforeFinish();
+        state.requireStreamResultBeforeFinish();
         var dispatcher = taskDispatch.get();
         var partitions = new StagePartitionDispatcher(dispatcher, dispatchCanceller, bound -> {
             CanonicalTaskRequests.validateForAdmission(bound.taskRequest());
@@ -1447,7 +1447,7 @@ public final class TrainingDatasetReadService {
         DatasetReadLineage.bindMaterialized(state, publication.version().definition().key(),
                 publication.version().readManifestSha256().orElseThrow());
         state.markReadOnlyTaskExecution();
-        state.requireDatasetFlightResultBeforeFinish();
+        state.requireStreamResultBeforeFinish();
         var dispatcher = taskDispatch.get();
         var partitions = new StagePartitionDispatcher(dispatcher,
                 dispatchCanceller, bound -> {

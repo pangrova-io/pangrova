@@ -75,6 +75,7 @@ final class QueryPipelineExecutor {
     private final StatementDispatcher statementDispatcher;
     private final QueryTracer queryTracer;
     private final QueryLineageCapture lineageCapture;
+    private final CompilationPhase compilation;
     private final List<QueryExecutionPhase> pipelinePhases;
     private final QuerySchedulingEngine schedulingEngine;
     private final CatalogRegistry catalogRegistry;
@@ -104,6 +105,12 @@ final class QueryPipelineExecutor {
         this.schedulingEngine = schedulingEngine;
         this.catalogRegistry = catalogRegistry;
         this.viewExpander = new ViewExpander(catalogRegistry);
+        this.compilation = new CompilationPhase(
+                (plan, session) -> {
+                    var observed = securityPolicyApplier.applyPoliciesObserved(plan, session);
+                    return new CompilationPhase.ProtectedPlan(observed.plan(), observed.policies());
+                },
+                this::extractTimeTravelFromSql, lineageCapture, ignored -> securityPolicyApplier.getCompiler());
         this.pipelinePhases = buildPipeline();
     }
 
@@ -847,7 +854,8 @@ final class QueryPipelineExecutor {
     private CompletionStage<DispatchResult> executeDistributedDispatch(QueryExecutionContext ctx) {
         return schedulingEngine.startQuery(
                 ctx.stateMachine(), ctx.session(), ctx.compiledPlan(),
-                new DispatchQueryContext(ctx.snapshotOverrides(), ctx.sql(), ctx.compiler(), ctx.preOptColumnNames()),
+                new DispatchQueryContext(ctx.snapshotOverrides(), ctx.sql(), ctx.compiler(),
+                        ctx.preOptColumnNames(), ctx.observedPolicies()),
                 ctx.parsedSql() == null ? null : ctx.parsedSql().statement());
     }
 
@@ -956,19 +964,18 @@ final class QueryPipelineExecutor {
                 List.of(table.catalog(), table.schema(), table.table()), listing);
     }
 
+    QueryExecutionContext recompileRetainedQuery(
+            String originalSql, QuerySession fresh, QuerySession.SnapshotReadFence original) {
+        var context = QueryExecutionContext.initial(new QueryStateMachine(), originalSql, fresh,
+                securityPolicyApplier.getCompiler());
+        return compilation.recompileRetainedRead(context, original);
+    }
+
     private List<QueryExecutionPhase> buildPipeline() {
         var phases = new ArrayList<QueryExecutionPhase>();
         phases.add(new StatementDispatchPhase(statementDispatcher, this::resolveMetadataListing,
                 this::extractTimeTravelFromSql));
-        phases.add(new CompilationPhase(
-                (plan, sess) -> {
-                    var observed = securityPolicyApplier.applyPoliciesObserved(plan, sess);
-                    return new CompilationPhase.ProtectedPlan(observed.plan(),
-                            !observed.policies().isEmpty());
-                },
-                this::extractTimeTravelFromSql,
-                lineageCapture,
-                ignored -> securityPolicyApplier.getCompiler()));
+        phases.add(compilation);
         phases.add(new DistributedDispatchPhase(this::executeDistributedDispatch));
         return List.copyOf(phases);
     }

@@ -3,6 +3,12 @@ package org.pangrova.coordinator.query.execution.dispatch.dag;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.StageSplitPartitions;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.shuffle.api.ShuffleCommitReceipt;
+import org.pangrova.shuffle.api.ShufflePublication;
+import org.pangrova.shuffle.api.ShuffleServerEndpoint;
+import org.pangrova.shuffle.api.ShuffleServiceAddress;
+import org.pangrova.shuffle.api.coordinator.RecoveredShuffleRoutes;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -32,6 +38,37 @@ import org.junit.jupiter.api.Test;
  * Verifies exchange partition identity and alignment between scan allocations and cache-affinity paths.
  */
 class LeafStageDispatcherPartitionAlignmentTest {
+
+    @Test
+    void recoveredShuffleRequiresExplicitEmptyPartitionProof() {
+        var stageEdge = new StageEdge(1, 2, ShuffleType.HASH, List.of(0), "exchange-original",
+                2, BatchSerde.BATCH_SERDE_ARROW_BATCH, true);
+        var published = new ShufflePublication("original-query", 1, 2, "original-allocation");
+        var populated = new ShuffleCommitReceipt.Partition(0, 20, 1, "a".repeat(64));
+        var empty = new ShuffleCommitReceipt.Partition(-1, 0, 0, "b".repeat(64));
+        var complete = new ShuffleCommitReceipt(published, 1, "c".repeat(64), Map.of(0, populated, 1, empty));
+        var accessOwner = ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator")
+                .setOwnerIncarnation("replacement").setFencingToken(3).build();
+        var routes = new RecoveredShuffleRoutes(new ShuffleServiceAddress("control", 8081, "control-tls"),
+                List.of(new ShuffleServerEndpoint("data", 8082, 0, 2, "data-tls")));
+        var bound = ExchangeSourceBuilder.recoveredOriginalPartition(complete, stageEdge, accessOwner, routes, 1);
+        var external = bound.getExternal();
+        assertThat(external.hasReadCapability()).isFalse();
+        assertThat(external.getSourcePartitionStart()).isOne();
+        assertThat(external.getPublicationsCount()).isOne();
+        var proof = external.getPublications(0);
+        assertThat(proof.hasLastSequence()).isTrue();
+        assertThat(proof.getLastSequence()).isEqualTo(-1);
+        assertThat(proof.hasTotalBytes() && proof.hasTotalRows()).isTrue();
+        assertThat(proof.getTotalBytes()).isZero();
+        assertThat(proof.getTotalRows()).isZero();
+        assertThat(java.util.HexFormat.of().formatHex(proof.getManifestSha256().toByteArray()))
+                .isEqualTo(empty.manifestSha256());
+
+        var missing = new ShuffleCommitReceipt(published, 1, "c".repeat(64), Map.of(0, populated));
+        assertThatThrownBy(() -> ExchangeSourceBuilder.recoveredOriginalPartition(
+                missing, stageEdge, accessOwner, routes, 1)).hasMessageContaining("original finalized edge");
+    }
 
     @Test
     void frozenStageWriteOnlySelectsItsExactQualifiedActiveNativeProcess() {
@@ -156,7 +193,7 @@ class LeafStageDispatcherPartitionAlignmentTest {
     }
 
     @Test
-    void uniformSplits_twoPartitions() {
+    void uniformSplitsTwoPartitions() {
         List<QuerySplit> splits = List.of(
                 new QuerySplit(split("aaaa"), List.of("s3://bucket/file0.parquet")),
                 new QuerySplit(split("bbbb"), List.of("s3://bucket/file1.parquet")),
@@ -174,7 +211,7 @@ class LeafStageDispatcherPartitionAlignmentTest {
     }
 
     @Test
-    void singlePartition_getsAllPaths() {
+    void singlePartitionGetsAllPaths() {
         List<QuerySplit> splits = List.of(
                 new QuerySplit(split("aaa"), List.of("s3://f1")),
                 new QuerySplit(split("bb"), List.of("s3://f2")),
@@ -187,7 +224,7 @@ class LeafStageDispatcherPartitionAlignmentTest {
     }
 
     @Test
-    void emptyInput_producesEmptyPartitions() {
+    void emptyInputProducesEmptyPartitions() {
         List<List<String>> paths = pathsFor(List.of(), 3);
 
         assertThat(paths).hasSize(3);
@@ -197,7 +234,7 @@ class LeafStageDispatcherPartitionAlignmentTest {
     }
 
     @Test
-    void multiFileSplits_allPathsDistributed() {
+    void multiFileSplitsAllPathsDistributed() {
         List<QuerySplit> splits = List.of(
                 new QuerySplit(split("serialized-small-scan"),
                         List.of("s3://bucket/level-0/f1.parquet", "s3://bucket/level-1/f2.parquet"), 512),
@@ -294,7 +331,7 @@ class LeafStageDispatcherPartitionAlignmentTest {
     }
 
     @Test
-    void morePartitionsThanSplits_extraPartitionsEmpty() {
+    void morePartitionsThanSplitsExtraPartitionsEmpty() {
         List<QuerySplit> splits = List.of(
                 new QuerySplit(split("aaa"), List.of("s3://f1")));
 

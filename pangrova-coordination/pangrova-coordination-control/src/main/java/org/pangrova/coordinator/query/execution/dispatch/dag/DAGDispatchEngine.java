@@ -44,6 +44,7 @@ import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurablePart
 import org.pangrova.execution.authority.StageExecutionContext;
 import org.pangrova.shuffle.api.coordinator.RecoverableShuffleControl;
 import org.pangrova.shuffle.api.coordinator.ShuffleTaskAccess;
+import org.pangrova.shuffle.api.coordinator.ShuffleLifecycleEvidence;
 import org.pangrova.coordinator.query.execution.dispatch.shuffle.CoordinatorShuffleTaskGrantBinder;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.StageSplitFetcher;
 import org.pangrova.coordinator.query.stage.Stage;
@@ -144,6 +145,11 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
         return !remoteShuffle;
     }
 
+    /** True only for the existing external Shuffle owner that supplies retained allocation evidence. */
+    public boolean supportsRecoveryCheckpoint() {
+        return !pipelineConfig.localShuffle() && durableControl.supportsRecovery();
+    }
+
     /** Attaches the bounded diagnostics used by the query profile. */
     public void setOperatorStatsRegistry(QueryOperatorStatsRegistry registry) {
         operatorStats = registry;
@@ -189,6 +195,16 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
             QuerySession session, StageDAG dag, SqlCompiler compiler, WorkerSelector workerSelector,
             long timeoutMs, QueryExecutionScope queryContext,
             Optional<SynchronousInsertObservation> synchronousInsert, Consumer<DispatchResult> resultReadySink) {
+        return start(session, dag, compiler, workerSelector, timeoutMs, queryContext, synchronousInsert,
+                Optional.empty(), resultReadySink);
+    }
+
+    /** Schedules the ordinary live DAG with optional immutable, non-authorizing original query evidence. */
+    public CompletionStage<DispatchResult> start(
+            QuerySession session, StageDAG dag, SqlCompiler compiler, WorkerSelector workerSelector,
+            long timeoutMs, QueryExecutionScope queryContext,
+            Optional<SynchronousInsertObservation> synchronousInsert, Optional<ShuffleLifecycleEvidence> evidence,
+            Consumer<DispatchResult> resultReadySink) {
         synchronousInsert.ifPresent(proof -> SynchronousInsertStage.requireTopology(proof, dag, queryContext));
         var live = originalLiveScope(session, queryContext);
         var filters = queryContext == null || queryContext.writeConfig() != null ? List.<BuildFilterGate>of()
@@ -200,13 +216,20 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
         lifecycle.registerQuery(session.queryId(), dag, queryContext);
         lifecycle.registerLiveExecution(state);
         try {
-            scheduleRootStages(state, registerListeners(state));
-            armDeadline(state.completion(), timeoutMs, () -> new PangrovaException(
-                    PangrovaErrorCode.RUNTIME_QUERY_TIMEOUT,
-                    "DAG dispatch timed out [queryId=" + state.queryId() + "]"));
+            evidence.ifPresent(observer -> durableControl.observeOriginal(state, observer));
+            if (!state.completion().isDone()) {
+                scheduleRootStages(state, registerListeners(state));
+                armDeadline(state.completion(), timeoutMs, () -> new PangrovaException(
+                        PangrovaErrorCode.RUNTIME_QUERY_TIMEOUT,
+                        "DAG dispatch timed out [queryId=" + state.queryId() + "]"));
+            }
         } catch (RuntimeException | LinkageError failure) {
             state.completion().completeExceptionally(failure);
         }
+        return finishLiveDispatch(state);
+    }
+
+    private CompletionStage<DispatchResult> finishLiveDispatch(DAGExecutionState state) {
         return state.completion().handle((result, failure) -> {
             if (failure == null) return result;
             if (failure instanceof CancellationException cancelled) throw cancelled;
@@ -218,6 +241,37 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
             }
             throw dispatchFailure;
         });
+    }
+
+    /** Starts only the never-issued result on the existing Worker ACK and status-report lifecycle. */
+    public CompletionStage<DispatchResult> continueOriginalResult(
+            org.pangrova.coordinator.query.execution.dispatch.dag.control.OriginalResultIssuanceGate gate,
+            WorkerSelector selector, java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> placement,
+            long timeoutMs, Runnable onCommitted, Consumer<DispatchResult> resultReady) {
+        var execution = gate.execution();
+        var dag = gate.originalResultDag();
+        var session = execution.session();
+        var stage = dag.stageEntities().get(0);
+        var state = DAGExecutionState.create(execution, dag, null, selector, null, acknowledged -> {
+            if (acknowledged.resultEndpoint() == null) {
+                throw new IllegalStateException("Recovered SQL returned no original result endpoint");
+            }
+            resultReady.accept(acknowledged);
+        });
+        lifecycle.registerQuery(session.queryId(), dag, QueryExecutionScope.readOnly(session));
+        lifecycle.registerLiveExecution(state);
+        try {
+            var observations = registerListeners(state);
+            if (!state.completion().isDone() && stage.stateMachine().tryTransitionTo(StageState.SCHEDULING)) {
+                var partitions = leafStageDispatcher.dispatchRecoveredOutput(gate, selector, placement, onCommitted);
+                awaitStageDispatch(stage, dag.findStageNode(stage.stageId()), partitions, state, observations);
+                armDeadline(state.completion(), timeoutMs, () -> new PangrovaException(
+                        PangrovaErrorCode.RUNTIME_QUERY_TIMEOUT, "Original query result continuation timed out"));
+            }
+        } catch (RuntimeException | LinkageError failure) {
+            state.completion().completeExceptionally(failure);
+        }
+        return finishLiveDispatch(state);
     }
 
     static StageExecutionContext.Live originalLiveScope(QuerySession session, QueryExecutionScope scope) {

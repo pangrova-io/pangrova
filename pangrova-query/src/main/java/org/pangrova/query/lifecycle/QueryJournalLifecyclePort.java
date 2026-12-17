@@ -21,6 +21,13 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
     QueryAcceptanceAdmission accept(String queryId, String sql, QuerySession session,
             QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor);
 
+    /** Same durable admission, with a checkpoint permit only for the qualified original HTTP owner. */
+    default QueryAcceptanceAdmission acceptRecoverableRead(String queryId, String sql, QuerySession session,
+            QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor) {
+        return accept(queryId, sql, session, state, request, retentionMs, anchor);
+    }
+
+
     Optional<QueryAcceptance> findAcceptance(String principal, String idempotencyKeyDigest);
 
     void purgeExpiredAcceptances();

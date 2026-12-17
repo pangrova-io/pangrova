@@ -317,7 +317,7 @@ public final class Stage {
                 return false;
             }
             AtomicInteger counter = taskRetryCounters.computeIfAbsent(failedTaskId, ignored -> new AtomicInteger());
-            if (counter.get() >= maxRetries || !taskIds.remove(failedTaskId)) {
+            if (!retryPolicy.canRetry(0) || counter.get() >= maxRetries || !taskIds.remove(failedTaskId)) {
                 return false;
             }
             counter.incrementAndGet();

@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.ToIntFunction;
 import org.pangrova.planner.analysis.AuthorizedStageGraph;
+import org.pangrova.query.stage.StageStateMachine;
 import org.pangrova.planner.analysis.FragmentedPlan;
 import org.pangrova.planner.analysis.PlanStage;
 import org.pangrova.planner.analysis.StageTransfer;
@@ -111,6 +112,17 @@ public record StageDAG(
                 .toList();
         return create(List.of(), nodes, fragmentedPlan.stageDependencies(), stageEdges,
                 fragmentedPlan.runtimeFilters());
+    }
+
+    /** Represents only the already-authorized, previously unissued result; no predecessor can be scheduled. */
+    public static StageDAG singleRecoveredResult(String queryId, AuthorizedStageGraph.SerializedStage result) {
+        if (!"OUTPUT".equals(result.taskType()) || result.parallelism() != 1 || !result.sources().isEmpty()) {
+            throw new IllegalArgumentException("Recovered query requires one source-free original result endpoint");
+        }
+        var node = new StageNode(result.stageId(), result, result.parallelism(), result.taskType(), List.of());
+        var machine = new StageStateMachine(Integer.toString(result.stageId()), queryId);
+        var stage = new Stage(node, machine, org.pangrova.query.api.stage.StageRetryPolicy.NO_RETRY);
+        return create(List.of(stage), List.of(node), Map.of(), List.of());
     }
 
     /** Restores the same execution topology from immutable authorized stage bytes, without Calcite or SQL. */

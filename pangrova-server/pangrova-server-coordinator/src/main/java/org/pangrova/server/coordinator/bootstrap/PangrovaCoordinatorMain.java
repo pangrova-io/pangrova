@@ -79,6 +79,9 @@ public final class PangrovaCoordinatorMain {
             CoordinatorRetainedStageFileDeployment.load(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
                     .ifPresent(bootstrap::configureRetainedStageFileRead);
+            CoordinatorOriginalResultRelease.load(args,
+                    VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
+                    .ifPresent(bootstrap::configureOriginalResultContinuation);
             configureLanceOssOverwrite(args, bootstrap,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class));
             CoordinatorNativeIndexOutputDeployment.load(args,

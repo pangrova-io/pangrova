@@ -120,6 +120,26 @@ public final class QueryOwnershipTracker {
         }
     }
 
+    /** Reuses the exact adopted grant; never acquires an execution or a second tenant slot. */
+    Optional<ExecutionAnchor> liveLocalRecoveryClaim(ExecutionAnchor claim) {
+        var snapshot = ownershipSnapshot.get();
+        if (snapshot == null || !snapshot.coordinatorId().equals(claim.ownerId())
+                || !claim.ownerId().equals(snapshot.service().getLocalNodeId())) return Optional.empty();
+        ExecutionAnchor live;
+        try {
+            live = snapshot.service().requireExecutionAnchor(claim.executionId());
+        } catch (IllegalStateException absent) {
+            return Optional.empty();
+        }
+        if (!claim.executionId().equals(live.executionId()) || !claim.ownerId().equals(live.ownerId())
+                || !claim.ownerIncarnation().equals(live.ownerIncarnation())
+                || claim.fencingToken() != live.fencingToken()
+                || !snapshot.service().validateDurableExecutionToken(live.executionId(), live.fencingToken())) {
+            return Optional.empty();
+        }
+        return Optional.of(live);
+    }
+
     /** Releases a candidate grant without claiming or cleaning a local issued query. */
     public void releaseQueryOwnership(String queryId) {
         OwnershipSnapshot snapshot = ownershipSnapshot.get();

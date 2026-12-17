@@ -223,19 +223,19 @@ class TrainingDatasetReadServiceTest {
             query.tryTransition(QueryState.PLANNING);
             query.tryTransition(QueryState.SCHEDULING);
             query.markReadOnlyTaskExecution();
-            query.requireDatasetFlightResultBeforeFinish();
+            query.requireStreamResultBeforeFinish();
             issued = new StagePartitionDispatcher(transport, new DispatchCanceller(transport, tracker), request -> request)
                     .dispatch(task, worker);
         }
 
         private void finish() {
             assertThat(tracker.updateTaskState(READ_ID, TASK_ID, "FINISHED")).isTrue();
-            if (!query.deferDatasetFlightCompletion()) query.toFinisher().run();
+            if (!query.deferStreamCompletion()) query.toFinisher().run();
         }
 
         private void publish(ResultEndpoint acknowledged) {
             query.setResultEndpoint(acknowledged);
-            if (query.takeDeferredDatasetFlightCompletion()) query.toFinisher().run();
+            if (query.takeDeferredStreamCompletion()) query.toFinisher().run();
         }
 
         private TrainingDatasetReadService.DirectReadResult acknowledge() {

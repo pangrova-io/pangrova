@@ -24,6 +24,7 @@ import org.pangrova.protocol.v2.ResultColumnLogicalType;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.UnaryOperator;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStageRuntime;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.OriginalResultIssuanceGate;
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurablePartitionRequest;
 import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.StagePartitionDispatcher;
@@ -249,13 +250,63 @@ final class LeafStageDispatcher {
 
     private List<StagePartitionDispatcher.Candidate> completeCohort(LeafDispatch input, PreparedDispatch prepared,
             List<List<OperatorBinding>> taskBindings) {
-        List<WorkerInfo> selected = new ArrayList<>(prepared.taskCount());
+        var bindings = input.boundPlan().operatorBindings();
+        return placeCompleteCohort(prepared.placement(), prepared.taskCount(), stageParallelism(input),
+                prepared.partitionWork()::get, (partition, work, windowWork, assigned) ->
+                        selectCohortWorker(input, prepared, partition, work, bindings, windowWork, assigned),
+                (partition, worker, limit) ->
+                        buildTaskRequest(input, prepared, partition, worker, taskBindings.get(partition), limit));
+    }
+
+    List<DAGDispatchEngine.PartitionDispatch> dispatchRecoveredOutput(
+            OriginalResultIssuanceGate gate, WorkerSelector selector,
+            java.util.function.Predicate<WorkerInfo> qualification, Runnable onCommitted) {
+        if (!remoteShuffle || localShuffle || gate.partitionCount() > QueryStateJournal.MAX_TASK_ISSUANCE_BATCH) {
+            throw new IllegalStateException("Recovered original result requires one exact external Shuffle cohort");
+        }
+        var candidates = prepareRecoveredOutput(gate, selector, qualification, taskTimeoutSeconds,
+                java.time.Instant.now());
+        var issued = partitions.dispatchRecoveredResult(candidates, gate, onCommitted);
+        var results = new ArrayList<DAGDispatchEngine.PartitionDispatch>(issued.size());
+        for (int i = 0; i < issued.size(); i++) {
+            results.add(dispatchRecord(issued.get(i), candidates.get(i).worker()));
+        }
+        return List.copyOf(results);
+    }
+
+    static List<StagePartitionDispatcher.Candidate> prepareRecoveredOutput(
+            OriginalResultIssuanceGate gate, WorkerSelector selector,
+            java.util.function.Predicate<WorkerInfo> qualification, long timeoutSeconds, java.time.Instant now) {
+        var placement = selector.bindStagePlacement(gate.tenantId());
+        var deadline = org.pangrova.execution.api.deadline.StageTaskDeadline.after(
+                java.time.Duration.ofSeconds(timeoutSeconds), now);
+        int partitions = gate.partitionCount();
+        return placeCompleteCohort(placement, partitions, partitions, gate::partitionWork,
+                (partition, work, windowWork, assigned) -> placement.selectMatchingCohortWorker(
+                        gate.tenantId(), List.of(), List.of(), work, windowWork, assigned, qualification),
+                (partition, worker, grant) -> gate.preparePartition(partition, grant, deadline, now));
+    }
+
+    @FunctionalInterface
+    private interface CompleteCohortPlacement {
+        WorkerInfo select(int partition, long work,
+                Map<WorkerExecutionIdentity, Double> windowWork, Map<WorkerExecutionIdentity, Integer> assigned);
+    }
+
+    @FunctionalInterface
+    private interface CompleteCohortRequest {
+        SubmitTaskRequest prepare(int partition, WorkerInfo worker, StageResourceGrant grant);
+    }
+
+    private static List<StagePartitionDispatcher.Candidate> placeCompleteCohort(
+            WorkerSelector placement, int taskCount, int parallelism, java.util.function.IntToLongFunction workByTask,
+            CompleteCohortPlacement selection, CompleteCohortRequest requests) {
+        List<WorkerInfo> selected = new ArrayList<>(taskCount);
         Map<WorkerExecutionIdentity, Integer> assigned = new HashMap<>();
         Map<WorkerExecutionIdentity, Double> windowWork = new HashMap<>();
-        var bindings = input.boundPlan().operatorBindings();
-        for (int partition = 0; partition < prepared.taskCount(); partition++) {
-            long work = prepared.partitionWork().get(partition);
-            var worker = selectCohortWorker(input, prepared, partition, work, bindings, windowWork, assigned);
+        for (int partition = 0; partition < taskCount; partition++) {
+            long work = workByTask.applyAsLong(partition);
+            var worker = selection.select(partition, work, windowWork, assigned);
             selected.add(worker);
             assigned.merge(worker.workerExecutionIdentity(), 1, Integer::sum);
             if (work > 0) {
@@ -273,12 +324,12 @@ final class LeafStageDispatcher {
         for (int partition = 0; partition < selected.size(); partition++) {
             var worker = selected.get(partition);
             var identity = worker.workerExecutionIdentity();
-            var limit = grants.computeIfAbsent(identity, ignored -> prepared.placement()
-                    .computeCohortResourceLimit(stageParallelism(input), 1, worker, assigned.get(identity)));
-            var request = buildTaskRequest(input, prepared, partition, worker, taskBindings.get(partition), limit);
+            var limit = grants.computeIfAbsent(identity, ignored -> placement
+                    .computeCohortResourceLimit(parallelism, 1, worker, assigned.get(identity)));
+            var request = requests.prepare(partition, worker, limit);
             candidates.add(new StagePartitionDispatcher.Candidate(request, worker));
         }
-        return candidates;
+        return List.copyOf(candidates);
     }
 
     private PreparedDispatch prepareDispatch(LeafDispatch input) {

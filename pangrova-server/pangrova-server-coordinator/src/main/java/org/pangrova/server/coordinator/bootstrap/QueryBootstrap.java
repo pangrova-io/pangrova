@@ -1083,6 +1083,36 @@ final class QueryBootstrap {
                 .collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
 
+    /** Must be called only by the qualified continuation composition before the ordinary recovery owner starts. */
+    synchronized void installOrdinaryQueryContinuation(RecoveredTaskDrainPoll.OrdinaryReadContinuation runtime) {
+        if (recoveredTaskDrains == null || queryManager == null
+                || config.shuffleMode() != org.pangrova.config.enums.ShuffleMode.REMOTE) {
+            throw new IllegalStateException("Ordinary query continuation requires governed remote Shuffle recovery");
+        }
+        recoveredTaskDrains.installOrdinaryContinuation(runtime);
+        queryManager.bindOrdinaryRetryObserver(recoveredTaskDrains::offerOrdinaryRetry);
+    }
+
+    /** Explicit assembly for a deployment that qualified the governed remote result continuation. */
+    synchronized void installOrdinaryQueryContinuation(CoordinatorOriginalResultRelease release) {
+        if (!(stateJournal instanceof org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal journal)
+                || metadataBootstrap == null || queryExecutionBootstrap == null) {
+            throw new IllegalStateException("Original result continuation requires the existing durable query owner");
+        }
+        var runtime = new OriginalReadContinuationRuntime(queryManager, queryDispatcher, durableRecovery, journal,
+                metadataBootstrap.catalogRegistry(), queryExecutionBootstrap.originalResultRecoveryProvider(), release);
+        taskTracker.addExecutionDrainListener(actual -> {
+            var compact = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
+                    .compactExecutionDrainReceipt(actual);
+            var attempt = compact.getAttempt();
+            var owner = attempt.getExecutionOwner();
+            journal.retainJoinedResultExit(attempt.getQueryOrJobId(), attempt.getTaskId(), owner.getOwnerIncarnation(),
+                    owner.getFencingToken(), org.pangrova.common.crypto.Sha256Digests.sha256Hex(attempt.toByteArray()),
+                    compact.toByteArray());
+        });
+        installOrdinaryQueryContinuation(runtime);
+    }
+
     void trackRecoveredTaskDrains(java.util.List<org.pangrova.execution.api.ownership.ExecutionAnchor> claims) {
         if (recoveredTaskDrains != null) recoveredTaskDrains.track(claims);
     }

@@ -3,6 +3,7 @@ package org.pangrova.coordinator.query.execution.dispatch.dag.runtime;
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStageRuntime;
 import org.pangrova.shuffle.api.coordinator.RecoverableShuffleControl;
+import org.pangrova.shuffle.api.coordinator.ShuffleLifecycleEvidence;
 import org.pangrova.shuffle.api.ShuffleExecutionOwner;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.lifecycle.ResourceCloser;
@@ -24,6 +25,19 @@ public final class DurableDAGControl {
     public DurableDAGControl(DAGLifecycleController lifecycle, RecoverableShuffleControl shuffle) {
         this.lifecycle = java.util.Objects.requireNonNull(lifecycle, "lifecycle");
         this.shuffle = shuffle;
+    }
+
+    /** Whether this DAG has the existing externally governed Shuffle lifecycle. */
+    public boolean supportsRecovery() { return shuffle != null; }
+
+    /** Installs the original observation before scheduling, without replacing or cleaning external state. */
+    public void observeOriginal(DAGExecutionState state, ShuffleLifecycleEvidence observer) {
+        if (shuffle == null) {
+            throw new IllegalStateException("Original query evidence requires governed Shuffle");
+        }
+        if (state.completion().isDone()) return;
+        shuffle.bindDurableEvidence(state.queryId(), observer);
+        state.completion().whenComplete((result, failure) -> shuffle.releaseEvidence(state.queryId(), observer));
     }
 
     /** Registers control, then invokes the sole engine's ordinary listener and root-stage scheduling. */

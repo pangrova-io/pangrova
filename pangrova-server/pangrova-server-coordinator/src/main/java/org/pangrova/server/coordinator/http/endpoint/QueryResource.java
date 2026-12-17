@@ -113,7 +113,7 @@ public final class QueryResource {
                 java.util.Map.of(), false, java.util.OptionalLong.empty(),
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var submission = sqlSession == null
-                ? queryManager.submitQueryAsync(queryId, request.query(), session, acceptance)
+                ? queryManager.submitAuthenticatedQueryAsync(queryId, request.query(), session, acceptance)
                 : queryManager.submitSessionQueryAsync(queryId, request.query(), session, acceptance, sqlSession);
         submission.thenApply(QueryResponseMapper::submission)
                 .whenComplete((result, failure) -> {

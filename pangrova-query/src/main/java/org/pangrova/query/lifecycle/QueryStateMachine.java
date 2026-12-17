@@ -251,6 +251,41 @@ public class QueryStateMachine {
 
     public ExecutionAnchor journalGrant() { return journalGrant; }
 
+    private volatile LiveReadCheckpointPermit liveReadCheckpointPermit;
+
+    /** Installs only a confirmed original keyed admission, never a replayed receipt or a new execution. */
+    public synchronized void bindLiveReadCheckpointPermit(LiveReadCheckpointPermit permit) {
+        java.util.Objects.requireNonNull(permit);
+        var original = admissionJournalFact;
+        if (liveReadCheckpointPermit != null || journalGrant == null || !hasJournalOwnership()
+                || original == null || original.acceptance() == null
+                || !original.context().eventId().equals(permit.eventId())
+                || !journalGrant.executionId().equals(original.queryId())) {
+            throw new IllegalStateException("Live read checkpoint requires the original accepted journal fact");
+        }
+        liveReadCheckpointPermit = permit;
+    }
+
+    public java.util.Optional<LiveReadCheckpointPermit> liveReadCheckpointPermit() {
+        return java.util.Optional.ofNullable(liveReadCheckpointPermit);
+    }
+
+    /** Bound callback for an immutable non-authorizing fact on the original journal. */
+    public record LiveReadCheckpointPermit(java.util.UUID eventId, java.util.function.Predicate<byte[]> freeze,
+            OriginalShuffleRecorder shuffle) {
+        public LiveReadCheckpointPermit {
+            java.util.Objects.requireNonNull(eventId, "eventId");
+            java.util.Objects.requireNonNull(freeze, "freeze");
+            java.util.Objects.requireNonNull(shuffle, "shuffle");
+        }
+
+        /** Admits a fact only on the original query admission and execution fence. */
+        @FunctionalInterface
+        public interface OriginalShuffleRecorder {
+            boolean record(int stage, long epoch, byte[] registration, byte[] publication);
+        }
+    }
+
     private final List<QueryStateChangeListener> listeners = new CopyOnWriteArrayList<>();
     private volatile Runnable beforeTerminalTransition = () -> { };
     private volatile java.util.function.Supplier<QueryOperation> transitionOperations;
@@ -516,6 +551,21 @@ public class QueryStateMachine {
         beforeTerminalTransition = java.util.Objects.requireNonNull(recorder, "recorder");
     }
 
+    private volatile java.util.function.BooleanSupplier joinedResultCleanup;
+
+    /** A recovered read's original journal owns remote cleanup; the fresh-owner seal cannot be reused. */
+    public synchronized void bindJoinedResultCleanup(java.util.function.BooleanSupplier cleanup) {
+        if (status.state() != QueryState.QUEUED || journalGrant == null || joinedResultCleanup != null) {
+            throw new IllegalStateException("Joined result cleanup requires its one original recovery claim");
+        }
+        joinedResultCleanup = java.util.Objects.requireNonNull(cleanup);
+        beforeTerminalTransition = () -> { };
+    }
+
+    java.util.Optional<java.util.function.BooleanSupplier> joinedResultCleanup() {
+        return java.util.Optional.ofNullable(joinedResultCleanup);
+    }
+
     public QueryState getState() {
         return status.state();
     }
@@ -777,31 +827,31 @@ public class QueryStateMachine {
     }
 
     @GuardedBy("this")
-    private boolean datasetFlightResultRequired;
+    private boolean streamResultRequired;
     @GuardedBy("this")
-    private boolean datasetFlightCompletionDeferred;
+    private boolean streamCompletionDeferred;
 
-    /** This locally issued Native Dataset read cannot finish resultless while its real Flight ACK is pending. */
-    public synchronized void requireDatasetFlightResultBeforeFinish() {
+    /** A locally issued streaming read cannot finish resultless while its real endpoint is pending. */
+    public synchronized void requireStreamResultBeforeFinish() {
         if (!readOnlyTaskExecution || status.state() != QueryState.SCHEDULING
-                || status.disposition() != ResultDisposition.PENDING || datasetFlightResultRequired) {
-            throw new IllegalStateException("Dataset Flight result requires its one original read dispatch");
+                || status.disposition() != ResultDisposition.PENDING || streamResultRequired) {
+            throw new IllegalStateException("A required stream must be armed once before read dispatch");
         }
-        datasetFlightResultRequired = true;
+        streamResultRequired = true;
     }
 
     /** Keeps successful Native completion under the original owner until its pending endpoint is published. */
-    public synchronized boolean deferDatasetFlightCompletion() {
-        if (!datasetFlightResultRequired || status.disposition() != ResultDisposition.PENDING) return false;
-        datasetFlightCompletionDeferred = true;
+    public synchronized boolean deferStreamCompletion() {
+        if (!streamResultRequired || status.disposition() != ResultDisposition.PENDING) return false;
+        streamCompletionDeferred = true;
         return true;
     }
 
     /** The existing dispatch owner consumes deferred completion only after publishing the actual result. */
-    public synchronized boolean takeDeferredDatasetFlightCompletion() {
-        if (!datasetFlightCompletionDeferred || status.disposition() != ResultDisposition.STREAM
+    public synchronized boolean takeDeferredStreamCompletion() {
+        if (!streamCompletionDeferred || status.disposition() != ResultDisposition.STREAM
                 || status.state() == QueryState.FAILED || status.state() == QueryState.CANCELLED) return false;
-        datasetFlightCompletionDeferred = false;
+        streamCompletionDeferred = false;
         return true;
     }
 

@@ -93,6 +93,13 @@ public final class VerifiedRoleDeployment {
         return Map.copyOf(roles);
     }
 
+    /** Verifies only the separate original result continuation role on the running Coordinator. */
+    public static VerifiedRole verifiedOriginalResultContinuation(Path key, Path manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.REMOTE_ORIGINAL_RESULT_CONTINUATION;
+        return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
+    }
+
     /** Verify the independently signed replacement role against the actual Coordinator and Native artifacts. */
     public static VerifiedRole verifiedLanceOssOverwrite(Path key, Path manifest, Path coordinator)
             throws IOException, GeneralSecurityException {

@@ -308,6 +308,90 @@ class RecoveredTaskDrainPollTest {
         }
     }
 
+    @Test
+    void freshlyAuthenticatedOfferIsDeliveredOnlyToItsTrackedClaimAfterReceipts() {
+        var journal = new SingleAttemptJournal();
+        var now = Instant.now();
+        var claim = new ExecutionAnchor("resumed-sql", "successor", "incarnation", 2, now, now.plusSeconds(60));
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var executor = Executors.newSingleThreadExecutor();
+        var continued = new CompletableFuture<ExecutionAnchor>();
+        var receipt = TaskReport.newBuilder()
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED).build();
+        var request = new org.pangrova.query.api.journal.QueryAcceptanceRequest(
+                "reader", "a".repeat(64), "b".repeat(64));
+        var retry = new org.pangrova.query.runtime.QueryManager.OrdinaryQueryRetry(
+                org.pangrova.query.api.journal.QueryAcceptance.pending(request, claim.executionId(), 1000),
+                request, "SELECT 1", null);
+        try (var poll = new RecoveredTaskDrainPoll(journal,
+                event -> CompletableFuture.completedFuture(SchedulerCancelResult.drained(receipt)), anchor -> {
+                    throw new AssertionError("An accepted SQL continuation must not run terminal retirement");
+                }, executor, 25)) {
+            poll.installOrdinaryContinuation((current, fresh) -> {
+                assertThat(fresh).isSameAs(retry);
+                assertThat(journal.retained).containsExactly(claim);
+                continued.complete(current);
+                return RecoveredTaskDrainPoll.ContinuationOutcome.STARTED;
+            });
+            assertThat(poll.offerOrdinaryRetry(retry)).isFalse();
+            poll.track(List.of(claim));
+            assertThat(poll.offerOrdinaryRetry(retry)).isTrue();
+            poll.start(scheduler);
+            await().atMost(Duration.ofSeconds(5)).until(continued::isDone);
+            assertThat(continued.join()).isEqualTo(claim);
+        } finally {
+            executor.shutdownNow();
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
+    void eligibleOrdinaryReadWaitsForAnAuthenticatedRetryAfterItsFirstDrainSweep() {
+        var journal = new SingleAttemptJournal();
+        var now = Instant.now();
+        var claim = new ExecutionAnchor("late-http-retry", "successor", "incarnation", 2, now, now.plusSeconds(60));
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var executor = Executors.newSingleThreadExecutor();
+        var eligible = new CompletableFuture<Void>();
+        var continued = new CompletableFuture<Void>();
+        var receipt = TaskReport.newBuilder()
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED).build();
+        var request = new org.pangrova.query.api.journal.QueryAcceptanceRequest(
+                "reader", "a".repeat(64), "b".repeat(64));
+        var retry = new org.pangrova.query.runtime.QueryManager.OrdinaryQueryRetry(
+                org.pangrova.query.api.journal.QueryAcceptance.pending(request, claim.executionId(), 1000),
+                request, "SELECT 1", null);
+        try (var poll = new RecoveredTaskDrainPoll(journal,
+                event -> CompletableFuture.completedFuture(SchedulerCancelResult.drained(receipt)), anchor -> {
+                    throw new AssertionError("The prompt authenticated retry owns the terminal decision");
+                }, executor, 25)) {
+            poll.installOrdinaryContinuation(new RecoveredTaskDrainPoll.OrdinaryReadContinuation() {
+                @Override public boolean mayAwaitRetry(ExecutionAnchor current) {
+                    assertThat(current).isEqualTo(claim);
+                    assertThat(journal.retained).containsExactly(claim);
+                    eligible.complete(null);
+                    return true;
+                }
+
+                @Override public RecoveredTaskDrainPoll.ContinuationOutcome visit(ExecutionAnchor current,
+                        org.pangrova.query.runtime.QueryManager.OrdinaryQueryRetry fresh) {
+                    assertThat(current).isEqualTo(claim);
+                    assertThat(fresh).isSameAs(retry);
+                    continued.complete(null);
+                    return RecoveredTaskDrainPoll.ContinuationOutcome.STARTED;
+                }
+            });
+            poll.track(List.of(claim));
+            poll.start(scheduler);
+            await().atMost(Duration.ofSeconds(5)).until(eligible::isDone);
+            assertThat(poll.offerOrdinaryRetry(retry)).isTrue();
+            await().atMost(Duration.ofSeconds(5)).until(continued::isDone);
+        } finally {
+            executor.shutdownNow();
+            scheduler.shutdownNow();
+        }
+    }
+
     private static ExecutionAnchor claim(String executionId, long token) {
         return new ExecutionAnchor(executionId, "successor", "incarnation", token, Instant.EPOCH,
                 Instant.EPOCH.plusSeconds(60));

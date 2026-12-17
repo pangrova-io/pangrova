@@ -20,11 +20,17 @@ import java.util.function.Function;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
 import org.pangrova.coordinator.query.audit.QueryLineageCapture;
 import org.pangrova.planner.analysis.PlannedQuery;
 import org.pangrova.planner.analysis.PlanResult;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.parser.syntax.TimeTravelSqlClauses.Analysis;
+import org.pangrova.parser.api.ast.Statement;
+import org.pangrova.parser.api.ast.Query;
+import org.pangrova.parser.api.ast.CteQuery;
+import org.pangrova.parser.api.ast.SetQuery;
+import org.pangrova.query.api.session.QuerySession.SnapshotReadFence;
 
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
@@ -46,14 +52,15 @@ public final class CompilationPhase implements QueryExecutionPhase {
     }
 
     /**
-     * One protected plan and whether policy expressions were injected.
+     * One protected plan and the exact policy observations made during its authenticated compilation.
      *
      * @param plan authorized and policy-protected plan
-     * @param policiesApplied true when a row filter or column mask was applied
+     * @param policies actual compiler observations, never a current authorization lease
      */
-    public record ProtectedPlan(PlannedQuery plan, boolean policiesApplied) {
+    public record ProtectedPlan(PlannedQuery plan, Map<String, PolicySnapshot> policies) {
         public ProtectedPlan {
             checkNotNull(plan, "plan");
+            policies = Map.copyOf(policies);
         }
     }
 
@@ -95,6 +102,52 @@ public final class CompilationPhase implements QueryExecutionPhase {
 
     @Override
     public PhaseResult execute(QueryExecutionContext context) {
+        var compiled = compile(context);
+        verifySnapshotReadFence(context.session(), compiled.compiledPlan(), compiled.compiler());
+        context.stateMachine().bindLineageMetadata(lineageCapture.captureLineageInfo(
+                context.session().queryId(), compiled.compiledPlan()));
+        lineageCapture.captureColumnNames(
+                context.session().queryId(), compiled.preOptColumnNames(), compiled.compiledPlan());
+        return new PhaseResult.Continue(compiled);
+    }
+
+    /** Repeats the same protected compiler for an exact retained read, without durable effects or Worker authority. */
+    public QueryExecutionContext recompileRetainedRead(QueryExecutionContext fresh, SnapshotReadFence original) {
+        var sql = fresh.parsedSql();
+        var session = fresh.session();
+        if (sql == null || !ordinaryRead(sql.statement()) || !sql.sql().equals(sql.strippedSql())
+                || session.userIdentity() == null || session.sqlSessionAdmission().isPresent()
+                || session.internalMaterializationExecution() || !session.sourceSnapshots().isEmpty()
+                || !session.sourceSelection().discoveries().isEmpty()
+                || !session.sourceSelection().emptySources().isEmpty()
+                || !session.sourceIncrementalRanges().isEmpty() || session.snapshotReadFence().isPresent()) {
+            throw new IllegalArgumentException("Recovery requires the matching authenticated ordinary SELECT");
+        }
+        var selectors = new java.util.HashMap<String, Long>();
+        selectors.put(original.source(), original.snapshot());
+        original.additionalSources().forEach((source, member) -> selectors.put(source, member.snapshot()));
+        var bound = QueryExecutionContext.initial(fresh.stateMachine(), sql,
+                session.withSourceSnapshots(Map.copyOf(selectors)), fresh.compiler());
+        var compiled = compile(bound);
+        verifyRetainedRead(compiled, original);
+        return compiled;
+    }
+
+    private static void verifyRetainedRead(QueryExecutionContext compiled, SnapshotReadFence original) {
+        if (compiled.compiledPlan().dmlWriteTarget().isPresent()
+                || !compiled.compiledPlan().physicalToLogicalDynamicTables().isEmpty()) {
+            throw new IllegalArgumentException("Recovery cannot compile a write or a dynamic materialized read");
+        }
+        org.pangrova.coordinator.query.execution.split.RetainedScanEvidence.requirePlan(
+                original, compiled.compiledPlan(), compiled.compiler());
+    }
+
+    private static boolean ordinaryRead(Statement statement) {
+        if (statement instanceof CteQuery cte) return !cte.recursive() && ordinaryRead(cte.body());
+        return statement instanceof Query || statement instanceof SetQuery;
+    }
+
+    private QueryExecutionContext compile(QueryExecutionContext context) {
         SqlCompiler snapshot = compilerSnapshotFn.apply(context.compiler());
         var session = org.pangrova.coordinator.query.session.SessionContextConverter
                 .toConnectorSession(context.session());
@@ -120,14 +173,8 @@ public final class CompilationPhase implements QueryExecutionPhase {
                 plannedQuery, context.session());
         plannedQuery = currentCompiler.optimizeProtectedQuery(protectedPlan.plan(),
                 rewriteIsProven(protectedPlan, overrides, context.session()));
-        verifySnapshotReadFence(context.session(), plannedQuery, currentCompiler);
-
-        context.stateMachine().bindLineageMetadata(lineageCapture.captureLineageInfo(
-                context.session().queryId(), plannedQuery));
-        lineageCapture.captureColumnNames(
-                context.session().queryId(), preOptNames, plannedQuery);
-        return new PhaseResult.Continue(context.withCompilation(currentCompiler, plannedQuery, preOptNames,
-                timeTravel == null ? null : timeTravel.parsedSql(), overrides));
+        return context.withCompilation(currentCompiler, plannedQuery, preOptNames,
+                timeTravel == null ? null : timeTravel.parsedSql(), overrides, protectedPlan.policies());
     }
 
     static Map<String, Long> mergeSnapshotOverrides(Map<String, Long> trusted, Map<String, Long> sql) {
@@ -157,7 +204,7 @@ public final class CompilationPhase implements QueryExecutionPhase {
      */
     private static boolean rewriteIsProven(ProtectedPlan protectedPlan,
             Map<String, Long> overrides, QuerySession session) {
-        return !protectedPlan.policiesApplied() && overrides.isEmpty()
+        return protectedPlan.policies().isEmpty() && overrides.isEmpty()
                 && session.sourceSnapshots().isEmpty() && session.sourceIncrementalRanges().isEmpty();
     }
 }

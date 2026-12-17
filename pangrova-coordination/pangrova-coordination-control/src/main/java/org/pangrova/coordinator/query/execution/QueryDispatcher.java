@@ -19,6 +19,11 @@ import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher;
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.coordinator.query.execution.dispatch.dag.DAGDispatchContext;
 import org.pangrova.coordinator.query.execution.dispatch.dag.DAGDispatchEngine;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.RetainedQueryRecoveryPlanner;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal;
+import org.pangrova.query.runtime.QueryManager.OrdinaryQueryRetry;
+import org.pangrova.shuffle.api.coordinator.RecoverableShuffleControl;
 import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.DAGCompletionEvaluator;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.query.lifecycle.QueryDispatchOutcome;
@@ -171,6 +176,34 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
             ResourceCloser.closeAll(failure, operation::close);
             throw failure;
         }
+    }
+
+    /** Rechecks an authenticated original read without starting query execution. */
+    public Optional<RetainedQueryRecoveryPlanner.Prepared> prepareRecoveredOrdinaryOutput(
+            ExecutionAnchor claim, OrdinaryQueryRetry retry, LiveReadCheckpointJournal journal,
+            CatalogRegistry catalogs, RecoverableShuffleControl provider) throws java.io.IOException {
+        var live = ownershipTracker.liveLocalRecoveryClaim(claim);
+        if (live.isEmpty()) return Optional.empty();
+        return RetainedQueryRecoveryPlanner.prepare(live.orElseThrow(), retry, journal, catalogs, provider,
+                frozen -> pipelineExecutor.recompileRetainedQuery(retry.sql(), retry.session(), frozen),
+                compiled -> schedulingEngine.ordinaryFragments(compiled.session(), compiled.compiledPlan(),
+                        compiled.compiler(), workerSelector.activeWorkerCount()));
+    }
+
+    /** The registered original query owns this single result; the commit callback precedes all Worker sends. */
+    @org.pangrova.common.api.annotation.Internal
+    public CompletionStage<DispatchResult> continueOriginalResult(QueryStateMachine state,
+            RetainedQueryRecoveryPlanner.Prepared prepared,
+            Predicate<org.pangrova.coordinator.worker.WorkerInfo> placement, Runnable onCommitted,
+            java.util.function.Consumer<org.pangrova.common.client.result.ResultEndpoint> resultReady) {
+        var grant = state.journalGrant();
+        if (grant == null || !grant.executionId().equals(prepared.issuance().execution().executionId())
+                || !state.hasConnectorAuthority() || !prepared.issuance().ownsExecution(grant)
+                || ownershipTracker.liveLocalRecoveryClaim(grant).isEmpty()) {
+            throw new IllegalStateException("Original result requires the tracked Coordinator recovery claim");
+        }
+        return trackExecution(grant.executionId(),
+                () -> schedulingEngine.continueOriginalResult(prepared, placement, onCommitted, resultReady));
     }
 
     /** Authorizes the selected source and derives the CTAS schema before any target is created. */

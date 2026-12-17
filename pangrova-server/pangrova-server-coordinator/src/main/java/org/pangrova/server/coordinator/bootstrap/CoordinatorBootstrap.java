@@ -76,6 +76,7 @@ public final class CoordinatorBootstrap {
     private PaimonOriginalSdkWriteRuntime originalPaimonRuntime;
     private final IcebergOriginalSdkWriteDeployment originalIcebergWriteDeployment;
     private final CoordinatorQueryReleasePolicies releasePolicies;
+    private CoordinatorOriginalResultRelease originalResultRelease;
     private IcebergOriginalSdkWriteRuntime originalIcebergRuntime;
     private final CurrentModelAuthority modelAuthority = new JdbcCurrentModelAuthority();
     private final PostgresGenerationStores artifactStores = new PostgresGenerationStores(modelAuthority,
@@ -313,6 +314,7 @@ public final class CoordinatorBootstrap {
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
         query.start(processStore == null ? null : processStore.identity());
+        if (originalResultRelease != null) query.installOrdinaryQueryContinuation(originalResultRelease);
         var installedCompaction = lanceCompactionStartup == null ? compactionDeployment
                 : lanceCompactionStartup.activate(compactionDeployment, query, lanceCompactionCatalogs())
                         .withPaimonDynamicHash(compactionDeployment.paimonDynamicHash())
@@ -1064,6 +1066,24 @@ public final class CoordinatorBootstrap {
         blobFlightRole = new org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole(
                 org.pangrova.server.bootstrap.VerifiedDatasetDeployment.blobFlightWorkerId(verified),
                 verified.acceptance().acceptanceSha256(), verified.observedArtifacts().inventorySha256());
+    }
+
+    synchronized void configureOriginalResultContinuation(CoordinatorOriginalResultRelease release) {
+        if (originalResultRelease != null || !lifecycle.canConfigureStartup()) {
+            throw new IllegalStateException("Original result qualification must be installed once before startup");
+        }
+        if (!config.role().isQuery() || !config.metadataEnabled() || !config.tenantEnabled()
+                || config.shuffleMode() != org.pangrova.config.enums.ShuffleMode.REMOTE
+                || config.shuffleTlsConfig() == null
+                || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+            throw new IllegalArgumentException("Original result recovery requires authenticated Remote SQL");
+        }
+        config.requireAuthenticatedTenancy();
+        String provider = java.util.Objects.requireNonNull(release).providerId();
+        if (!provider.equals(config.featureFlags().shuffleProvider())) {
+            throw new IllegalArgumentException("Original result qualification does not match the Shuffle provider");
+        }
+        originalResultRelease = release;
     }
 
     synchronized void configureRetainedStageFileRead(CoordinatorRetainedStageFileDeployment installed) {

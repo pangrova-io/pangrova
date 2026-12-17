@@ -13,6 +13,7 @@
  */
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.RetainedQueryRecoveryPlanner;
 import org.pangrova.connector.api.enums.DeleteMutationMode;
 import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.coordinator.query.task.observation.SynchronousInsertObservation;
@@ -62,6 +63,8 @@ import org.pangrova.execution.authority.OriginalSdkWritePlan;
 import org.pangrova.coordinator.query.task.write.WriteAllocationIntent;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.LiveQueryCheckpointCapture;
+import org.pangrova.shuffle.api.coordinator.ShuffleLifecycleEvidence;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.planner.analysis.PlannedQuery;
 import org.pangrova.protocol.rest.config.WriteConfig;
@@ -687,6 +690,33 @@ final class QuerySchedulingEngine {
         return Map.copyOf(result);
     }
 
+    private Optional<ShuffleLifecycleEvidence> retainOrdinaryCheckpoint(
+            QueryStateMachine state, QuerySession session, PlannedQuery plan, DispatchQueryContext ctx,
+            org.pangrova.planner.analysis.FragmentedPlan fragments,
+            boolean materialized, boolean retrieval) {
+        if (deps.dagEngine().supportsRecoveryCheckpoint() && !materialized && !retrieval) {
+            return LiveQueryCheckpointCapture.retain(state, session, plan, fragments, ctx.compiler(),
+                    ctx.preOptColumnNames(), ctx.observedPolicies(), deps.catalogRegistry());
+        }
+        return Optional.empty();
+    }
+
+    org.pangrova.planner.analysis.FragmentedPlan ordinaryFragments(QuerySession session, PlannedQuery plan,
+            org.pangrova.planner.analysis.SqlCompiler compiler, int workerCount) {
+        boolean usesDefaultDrivers = !session.sessionProperties().containsKey("velox.max_drivers");
+        return compiler.fragmentQueryForCluster(plan, clusterParallelismLimit(workerCount),
+                parallelism -> usesDefaultDrivers
+                        ? deps.workerSelector().estimateMaximumTaskDrivers(workerCount, parallelism) : 0,
+                deps.dagEngine().supportsBroadcastExchange());
+    }
+
+    private static int clusterParallelismLimit(int workerCount) {
+        int tasksPerWorker = org.pangrova.coordinator.scheduler.placement.WorkerSelector
+                .MAX_TASKS_PER_WORKER;
+        return workerCount > Integer.MAX_VALUE / tasksPerWorker
+                ? Integer.MAX_VALUE : Math.max(1, workerCount * tasksPerWorker);
+    }
+
     private CompletionStage<DispatchResult> dispatchByTopology(
             QueryStateMachine sm,
             QuerySession session,
@@ -695,21 +725,14 @@ final class QuerySchedulingEngine {
         var artifactIntents = retrievalIntents.collectRetrievalArtifactIntents(ctx.vectorSearchNode(),
                 ctx.rerankerPlan(), session.tenantId(), plannedQuery.splitSources());
         int workerCount = deps.workerSelector().activeWorkerCount();
-        int tasksPerWorker = org.pangrova.coordinator.scheduler.placement.WorkerSelector
-                .MAX_TASKS_PER_WORKER;
-        int clusterParallelismLimit = workerCount > Integer.MAX_VALUE / tasksPerWorker
-                ? Integer.MAX_VALUE : Math.max(1, workerCount * tasksPerWorker);
+        int clusterParallelismLimit = clusterParallelismLimit(workerCount);
         var merge = retrievalIntents.collectRetrievalMergeIntent(ctx.vectorSearchNode(), ctx.rerankerPlan());
         java.util.Optional<RerankIntent> rerank =
                 retrievalIntents.collectRerankIntent(ctx.rerankerPlan(), session.userIdentity());
         boolean needsRetrievalReducer = merge.isPresent() || rerank.isPresent();
-        boolean usesDefaultDrivers = !session.sessionProperties().containsKey("velox.max_drivers");
         boolean supportsBroadcastExchange = deps.dagEngine().supportsBroadcastExchange();
         var fragments = artifactIntents.isEmpty() && !needsRetrievalReducer
-                ? ctx.compiler().fragmentQueryForCluster(plannedQuery, clusterParallelismLimit,
-                        parallelism -> usesDefaultDrivers
-                                ? deps.workerSelector().estimateMaximumTaskDrivers(workerCount, parallelism) : 0,
-                        supportsBroadcastExchange)
+                ? ordinaryFragments(session, plannedQuery, ctx.compiler(), workerCount)
                 : plannedQuery.fragmentWithPhysicalRetrievalIdentity(
                         clusterParallelismLimit, needsRetrievalReducer, supportsBroadcastExchange);
         ctx.vectorSearchNode().ifPresent(vector -> LOG.info(
@@ -730,8 +753,11 @@ final class QuerySchedulingEngine {
                         d.partitionSpec(), writeFileFormat(session.queryId()), 0,
                         connectorWriteBinding(session.queryId())))
                 .orElse(null);
+        Optional<ShuffleLifecycleEvidence> evidence = Optional.empty();
         if (writeConfig == null && dag.stages().stream().noneMatch(stage -> "WRITE".equals(stage.taskType()))) {
             sm.markReadOnlyTaskExecution();
+            evidence = retainOrdinaryCheckpoint(sm, session, plannedQuery, ctx, fragments,
+                    materialization.isPresent(), !artifactIntents.isEmpty() || needsRetrievalReducer);
         }
         var dagQueryContext = new QueryExecutionScope(
                 new org.pangrova.execution.authority.StageExecutionContext.Live(session, materialization,
@@ -752,12 +778,21 @@ final class QuerySchedulingEngine {
                             state.authorizationReceipt());
                 });
         return deps.dagEngine().start(session, dag, ctx.compiler(), deps.workerSelector(),
-                deps.dagDispatchTimeoutMs(), dagQueryContext, synchronousInsert,
+                deps.dagDispatchTimeoutMs(), dagQueryContext, synchronousInsert, evidence,
                 ready -> onTaskReady(sm, ctx, ready.resultEndpoint()))
                 .thenApply(result -> {
                     sm.tryTransition(QueryState.RUNNING);
                     return result;
                 });
+    }
+
+    /** Sends the untouched original result through the ordinary Worker endpoint and completion lifecycle. */
+    CompletionStage<DispatchResult> continueOriginalResult(RetainedQueryRecoveryPlanner.Prepared prepared,
+            java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> placement, Runnable onCommitted,
+            java.util.function.Consumer<org.pangrova.common.client.result.ResultEndpoint> resultReady) {
+        return deps.dagEngine().continueOriginalResult(prepared.issuance(), deps.workerSelector(),
+                placement, deps.dagDispatchTimeoutMs(), onCommitted,
+                ready -> resultReady.accept(ready.resultEndpoint()));
     }
 
     private Optional<OriginalSdkWritePlan> originalSdkPlan(QueryStateMachine state, QuerySession session,
