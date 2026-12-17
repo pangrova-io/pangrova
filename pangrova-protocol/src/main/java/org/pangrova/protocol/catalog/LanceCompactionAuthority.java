@@ -576,11 +576,31 @@ public interface LanceCompactionAuthority {
         /** Read the original verified pair and INDEX outputs under the same exact publication fence. */
         public IndexedFinalReceipts verifyIndexedMetadata(LanceCompactionIndexCandidate.CompleteInventory proposal,
                 List<CatalogObjectMembership.ExactReceipt> observed) {
+            return verifyIndexedMetadata(proposal, reopenOriginalOutputs(), observed);
+        }
+
+        /** After restart, rebuild the indexed proof from original slots and independent observations. */
+        public IndexedFinalReceipts reopenVerifiedIndexedMetadata(StageSource source,
+                List<CatalogObjectMembership.ExactReceipt> observed) {
+            var originalSource = source.accepted();
+            if (!originalSource.equals(SourceSnapshotCodec.encode(reservation.baseSnapshot().orElseThrow(),
+                    originalSource.getCatalog()))) {
+                throw new IllegalArgumentException("Indexed recovery requires its original accepted source");
+            }
+            var original = reopenOriginalOutputs();
+            var proposal = LanceCompactionIndexCandidate.reopen(source, identity(), original.stream()
+                    .map(row -> row.slot().output()).toList());
+            return verifyIndexedMetadata(proposal, original, observed);
+        }
+
+        private IndexedFinalReceipts verifyIndexedMetadata(LanceCompactionIndexCandidate.CompleteInventory proposal,
+                List<MaintenanceStageObjectAuthority.Recorded> original,
+                List<CatalogObjectMembership.ExactReceipt> observed) {
             var identity = identity();
             if (!identity.equals(proposal.index().finalIdentity())) {
                 throw new IllegalArgumentException("Indexed outputs belong to a different final publication");
             }
-            var verified = proposal.requireVerifiedSlots(reopenOriginalOutputs());
+            var verified = proposal.requireVerifiedSlots(original);
             String digest = proposal.verifyJoined(verified, observed);
             var manifest = identity.requireObject(verified, identity.manifestUri(), Optional.empty());
             var transaction = identity.requireObject(verified, identity.transactionUri(), Optional.empty());

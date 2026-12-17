@@ -452,6 +452,13 @@ class LanceOrdinaryPlanResultTest {
                         catalogPublication.reopenOriginalOutputs().get(2)));
         assertThatThrownBy(() -> notVerified.verifyIndexedMetadata(proof.inventory(), settled))
                 .hasMessageContaining("differs from its original verified slots");
+        var recovered = catalogPublication.reopenVerifiedIndexedMetadata(source, List.of(transaction, data, manifest));
+        assertThat(recovered.inventorySha256()).isEqualTo(owned.inventorySha256());
+        assertThat(recovered.metadata().manifest()).isEqualTo(manifest);
+        assertThatThrownBy(() -> lostSlot.reopenVerifiedIndexedMetadata(source, settled))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> notVerified.reopenVerifiedIndexedMetadata(source, settled))
+                .hasMessageContaining("differs from its original verified slots");
         assertThat(owned.metadata().manifest()).isEqualTo(manifest);
         assertThat(owned.indexMembers()).containsExactly(data);
         assertThat(owned.inventorySha256()).isEqualTo(proof.inventory().verifyJoined(settled, settled));
