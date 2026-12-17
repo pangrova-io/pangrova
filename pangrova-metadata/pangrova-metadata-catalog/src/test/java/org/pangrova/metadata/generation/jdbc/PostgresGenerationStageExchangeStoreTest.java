@@ -703,6 +703,10 @@ class PostgresGenerationStageExchangeStoreTest {
         var takeover = owners.takeOwnership(key.tenantId(), key.jobId(), "skew-takeover", 9);
         var newOwner = GenerationExecutionOwner.from(takeover);
         assertThat(stages.freezeInputRanges(key, takeover, 1, List.of())).containsExactlyElementsOf(proposed);
+        // A new Coordinator can propose a different range, but the output registration and
+        // immutable input certificates already bind the actual Worker cohort.
+        assertThat(stages.freezeInputRanges(key, takeover, 1, List.of(new InputRange(0, 4))))
+                .containsExactlyElementsOf(proposed);
         try (var connection = dataSource.getConnection(); var mutation = connection.prepareStatement("""
                 UPDATE artifact_build_pages SET exchange_batch_ranges=NULL
                 WHERE tenant_id=? AND job_id=? AND stage_id=1 AND exchange_batch_ranges IS NOT NULL
@@ -714,7 +718,9 @@ class PostgresGenerationStageExchangeStoreTest {
         }
         var window = new GenerationStageExecutionStore.PartitionWindow(
                 key, takeover, 1, 0, proposed.size(), 9, Duration.ofMinutes(1), NOW);
+
         record Prepared(InputRange range, org.pangrova.generation.api.page.GenerationLease lease) {}
+
         var replayed = stages.prepareWindow(window, (partition, stored) -> {
             assertThat(stored.originalWireBytes()).containsExactly(5, 7);
             assertThat(stored.pageId()).isEqualTo(winner.lease().pageId());
@@ -734,13 +740,13 @@ class PostgresGenerationStageExchangeStoreTest {
     }
 
     private void publishSkewInput(GenerationStageExecutionStore stages, GenerationJobKey key,
-            GenerationStageGraph graph, ExecutionAnchor anchor, String exchange, int stage, int ordinal,
+            GenerationStageGraph graph, ExecutionAnchor executionAnchor, String exchange, int stage, int ordinal,
             List<BatchRange> certificates) {
-        var owner = GenerationExecutionOwner.from(anchor);
+        var owner = GenerationExecutionOwner.from(executionAnchor);
         var registration = registration(key, graph, owner, exchange, stage, 1, 4);
         exchanges.register(key, owner, registration);
         var lease = stages.preparePartition(new GenerationStageExecutionStore.PartitionClaim(
-                key, anchor, stage, 0, ordinal, 8, Duration.ofMinutes(1), NOW), value -> value.lease()).orElseThrow();
+                key, executionAnchor, stage, 0, ordinal, 8, Duration.ofMinutes(1), NOW), value -> value.lease()).orElseThrow();
         completeRangeProducer(stages, key, owner, lease);
         long bytes = certificates.stream().mapToLong(BatchRange::totalBytes).sum();
         long rows = certificates.stream().mapToLong(BatchRange::totalRows).sum();

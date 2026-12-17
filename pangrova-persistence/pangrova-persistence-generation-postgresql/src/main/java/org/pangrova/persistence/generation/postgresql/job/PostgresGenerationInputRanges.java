@@ -55,6 +55,9 @@ final class PostgresGenerationInputRanges {
                 if (frozen != 0) {
                     var ranges = readFrozen(connection, job, stageId, frozen);
                     requireCoverage(ranges, stage);
+                    // A replacement Coordinator does not elect a new plan, but still reopens the
+                    // same immutable finalized inputs before any Worker consumes the held layout.
+                    requireFinalizedLayout(connection, job, stage, inputs, ranges);
                     return ranges;
                 }
                 if (row.getBoolean("registered") || proposed.isEmpty()) return List.of();
@@ -65,11 +68,7 @@ final class PostgresGenerationInputRanges {
         if (terminal(current.state())) {
             throw new IllegalStateException("Durable layout requires finalized inputs and a runnable job");
         }
-        if (proposed.stream().anyMatch(InputRange::split)) {
-            requireCertificates(proposed, stage, inputs, finalizedInputs(connection, job, stageId));
-        } else if (!hasFinalizedInputs(connection, job, stageId, inputs.size())) {
-            throw new IllegalStateException("Durable layout requires finalized inputs and a runnable job");
-        }
+        requireFinalizedLayout(connection, job, stage, inputs, proposed);
         if (!setPhysicalCount(connection, job, exchange, proposed.size())) return List.of();
         freezePages(connection, job, stageId, stage.parallelism(), proposed);
         try (var statement = connection.prepareStatement("""
@@ -89,6 +88,16 @@ final class PostgresGenerationInputRanges {
             }
         }
         return proposed;
+    }
+
+    private static void requireFinalizedLayout(Connection connection, GenerationJobKey job,
+            StagePlan stage, List<Exchange> inputs, List<InputRange> ranges) throws SQLException {
+        int stageId = stage.stageId();
+        if (ranges.stream().anyMatch(InputRange::split)) {
+            requireCertificates(ranges, stage, inputs, finalizedInputs(connection, job, stageId));
+        } else if (!hasFinalizedInputs(connection, job, stageId, inputs.size())) {
+            throw new IllegalStateException("Durable layout requires finalized inputs and a runnable job");
+        }
     }
 
     private static void requireEligibleStage(StagePlan stage, List<Exchange> inputs, List<Exchange> outputs) {
