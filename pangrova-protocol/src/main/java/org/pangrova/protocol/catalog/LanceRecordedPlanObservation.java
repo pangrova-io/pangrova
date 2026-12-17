@@ -63,6 +63,12 @@ public record LanceRecordedPlanObservation(int version, String scopeSha256, Lanc
                 profile.maxSourceRows(), profile.maxSourceBytes(), profile.deletionThresholdBits()}) {
             Sha256Digests.updateUtf8Frame(out, Long.toString(value));
         }
+        original.btreeContributor().ifPresent(index -> {
+            Sha256Digests.updateUtf8Frame(out, "btree-rewrite-v1");
+            Sha256Digests.updateUtf8Frame(out, index.segment().toString());
+            Sha256Digests.updateUtf8Frame(out, Integer.toString(index.fieldId()));
+            Sha256Digests.updateUtf8Frame(out, index.membershipSha256());
+        });
         return HexFormat.of().formatHex(out.digest());
     }
 }

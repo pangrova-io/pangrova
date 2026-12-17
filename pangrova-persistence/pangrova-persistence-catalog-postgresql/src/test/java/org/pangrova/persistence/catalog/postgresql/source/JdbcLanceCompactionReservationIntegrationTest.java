@@ -184,6 +184,10 @@ class JdbcLanceCompactionReservationIntegrationTest {
         var catalog = catalog(source, owner);
         var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
         var retained = catalog.openPlanningSource(new LanceCompactionAuthority.PlanningAdmission(request, base));
+        assertThat(retained.btreeContributor()).isEmpty();
+        var indexed = new LanceCompactionAuthority.PlanningAdmission(request, base, true);
+        assertThatThrownBy(() -> catalog.openPlanningSource(indexed))
+                .hasMessageContaining("no independently observed BTree");
         verifyPlanningJournal(source, catalog, request, base, retained, profile, owner);
         var prepared = result.prepare(request, retained, profile);
         var empty = prepared.pages().get(0);

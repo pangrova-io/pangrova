@@ -8,6 +8,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.LanceScalarIndexCandidate.IndexMember;
@@ -559,11 +560,27 @@ public final class LanceScalarIndexEvidence {
         return acceptedCoverage(accepted, fieldId, field, observationBytes, resultBytes, true);
     }
 
-    public record AcceptedCoverage(List<UUID> segments, ByteString residualSha256, List<ExactReceipt> indexMembers) {
-        public AcceptedCoverage {
-            segments = List.copyOf(segments);
-            indexMembers = List.copyOf(indexMembers);
+    public static final class AcceptedCoverage {
+        private final SourceRetentionIdentity publication;
+        private final int fieldId;
+        private final List<UUID> segments;
+        private final ByteString residualSha256;
+        private final List<ExactReceipt> indexMembers;
+
+        private AcceptedCoverage(SourceRetentionIdentity publication, int fieldId, List<UUID> segments,
+                ByteString residualSha256, List<ExactReceipt> indexMembers) {
+            this.publication = publication;
+            this.fieldId = fieldId;
+            this.segments = List.copyOf(segments);
+            this.residualSha256 = residualSha256;
+            this.indexMembers = List.copyOf(indexMembers);
         }
+
+        SourceRetentionIdentity publication() { return publication; }
+        int fieldId() { return fieldId; }
+        public List<UUID> segments() { return segments; }
+        public ByteString residualSha256() { return residualSha256; }
+        public List<ExactReceipt> indexMembers() { return indexMembers; }
 
         public List<Required> requiredMembers() {
             return indexMembers.stream()
@@ -599,7 +616,8 @@ public final class LanceScalarIndexEvidence {
             }
             prior = receipt.uri();
         }
-        return new AcceptedCoverage(segments, residual, members);
+        return new AcceptedCoverage(SourceRetentionIdentity.from(accepted), result.getStableFieldId(),
+                segments, residual, members);
     }
 
     private static AcceptedCoverage acceptedCoverage(AcceptedSourceSnapshot accepted, int fieldId, String field,

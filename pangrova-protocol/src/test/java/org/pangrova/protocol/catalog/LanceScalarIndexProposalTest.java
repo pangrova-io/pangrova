@@ -213,6 +213,55 @@ class LanceScalarIndexProposalTest {
         assertThatIllegalArgumentException().isThrownBy(() ->
                 LanceScalarIndexEvidence.acceptedSegments(accepted, 18, "id", observation.toByteArray(),
                         observed.toByteArray()));
+        verifyOriginalBTreeBinding(proposal, singleRequest, observation, observed);
+    }
+
+    private static void verifyOriginalBTreeBinding(LanceScalarIndexProposal proposal,
+            LanceScalarIndexEvidence.Request singleRequest, LanceScalarIndexObserveRequest dualObservation,
+            LanceScalarIndexObserveResult dualResult) {
+        var rootManifest = receipt(proposal.reservation().manifestRelativePath(), 171, "single-manifest");
+        var transaction = receipt(proposal.transactionRelativePath(), 119, "single-transaction");
+        var index = receipt(proposal.indexDirectory() + "/pages.lance", 61, "single-pages");
+        var manifestWire = NativeDatasetReadReceiptCodec.encodeObject(ROOT, rootManifest);
+        var transactionWire = NativeDatasetReadReceiptCodec.encodeObject(ROOT, transaction);
+        var indexWire = NativeDatasetReadReceiptCodec.encodeObject(ROOT, index);
+        var request = dualObservation.toBuilder().setOriginal(singleRequest.wire()).setManifest(manifestWire)
+                .setTransaction(transactionWire).clearIndexMembers().addIndexMembers(indexWire).build();
+        var reply = dualResult.toBuilder().setProposalFingerprint(proposal.fingerprint())
+                .setIndexUuid(proposal.indexId().toString()).setTransactionUuid(proposal.transactionId().toString())
+                .setObserveRequestSha256(dualResult.getObserveRequestSha256().toBuilder()
+                        .setDigest(ByteString.copyFrom(Sha256Digests.sha256().digest(request.toByteArray()))))
+                .setManifestSha256(manifestWire.getContentSha256())
+                .setTransactionSha256(transactionWire.getContentSha256()).clearIndexMembers().addIndexMembers(indexWire).build();
+        var parent = proposal.source().reference();
+        var accepted = new AcceptedSourceSnapshot(parent.deployment(), parent.tenant(), parent.tableId(),
+                parent.generation(), ROOT, parent.version() + 1, manifestWire.getRelativePath(),
+                manifestWire.getContentSha256().getDigest().toByteArray(), parent.schemaSha256(),
+                rootManifest.revision().sizeBytes(), "V2", proposal.fingerprint(), parent.acceptedOriginRevision(), SCOPE);
+        var members = new java.util.ArrayList<CatalogObjectMembership.ExactReceipt>();
+        members.add(index);
+        members.addAll(proposal.sourceData());
+        var scope = new CatalogObjectMembership.Scope(SCOPE, ROOT);
+        var required = members.stream().map(r -> new CatalogObjectMembership.Required(r.uri(), r.revision().sizeBytes()));
+        var digest = CatalogObjectMembership.verifyExact(scope, required.iterator(), members.iterator()).digest(scope);
+        var closure = new AcceptedSourceClosure(
+                SourceRetentionIdentity.from(accepted), rootManifest, members.size(), digest);
+        var catalog = singleRequest.wire().getCatalog();
+        var run = new org.pangrova.connector.api.metadata.ConnectorMaintenanceRun(
+                java.util.UUID.randomUUID(), java.util.UUID.randomUUID(), "maintenance", 1,
+                LanceCompactionAuthority.version(accepted.tableId(), accepted.version(), 6).token());
+        var table = new org.pangrova.connector.api.metadata.table.TableIdentity("LANCE", accepted.tableId(),
+                ROOT, HexFormat.of().formatHex(accepted.schemaSha256()));
+        var budget = new org.pangrova.connector.api.compaction.CompactionPlan.Budget(1, 4096, 8, 4096, 4096, 8, 4096);
+        var planning = new CompactionPlanningRequest(run, proposal.source().table().key(),
+                table, budget, catalog, singleRequest.wire().getSecurity(), 1);
+        var original = LanceCompactionAuthority.StageSource.complete(accepted, planning, closure, members);
+        var verified = LanceScalarIndexEvidence.acceptedCompleteCoverage(accepted, 17, "id",
+                request.toByteArray(), reply.toByteArray());
+        var contributor = original.withOriginalBTree(verified).btreeContributor().orElseThrow();
+        assertThat(contributor.segment()).isEqualTo(proposal.indexId());
+        assertThat(contributor.fieldId()).isEqualTo(17);
+        assertThat(contributor.membershipSha256()).isNotEqualTo(digest);
     }
 
     private static void verifySdkPreparedRoundTrip(LanceScalarIndexProposal base, CatalogExecutionBinding catalog,

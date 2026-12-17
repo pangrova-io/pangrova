@@ -512,8 +512,13 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var original = requireOriginalCompactionHead(connection, admission.source());
         originalCompactionScope(connection, original);
         var inventory = completeCompactionInventory(connection, original.reference());
-        return LanceCompactionAuthority.StageSource.complete(original.reference(), request,
+        var retained = LanceCompactionAuthority.StageSource.complete(original.reference(), request,
                 inventory.closure(), inventory.data());
+        if (!admission.coveredBTree()) return retained;
+        var index = JdbcAcceptedLanceIndex.find(connection, request.key(), original.reference(),
+                Optional.empty(), "CREATE_SCALAR_INDEX").orElseThrow(() ->
+                        new IllegalStateException("Original Lance rewrite has no independently observed BTree"));
+        return retained.withOriginalBTree(index.coverage(original.reference(), false));
     }
 
     @Override
@@ -3914,59 +3919,25 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return transaction(connection -> {
             requireExecutionOwner(connection, expected);
             guard.requireCatalog(connection, key.tenant());
-            int id;
+            var observed = JdbcAcceptedLanceIndex.find(connection, key, source, Optional.of(field), operation);
+            if (observed.isEmpty()) return Optional.empty();
+            var index = observed.orElseThrow();
             String residualSha = "";
-            try (var statement = connection.prepareStatement("""
-                    SELECT i.field_id,m.index_observation_request,m.index_observation_response
-                    FROM managed_source_mutation_intents i
-                    JOIN managed_source_mutation_preparations m USING(execution_id)
-                    JOIN managed_source_publications p ON p.fingerprint=m.fingerprint AND p.execution_id=i.execution_id
-                    WHERE p.fingerprint=? AND p.state='ACCEPTED' AND i.operation=?
-                      AND i.tenant_id=? AND i.schema_name=? AND i.table_name=? AND i.source_name=?
-                      AND i.table_id=? AND i.target_version=? AND m.index_observation_response IS NOT NULL
-                    """)) {
-                statement.setString(1, source.membershipId());
-                statement.setString(2, operation);
-                statement.setString(3, key.tenant());
-                statement.setString(4, key.table().schema());
-                statement.setString(5, key.table().table());
-                statement.setString(6, field);
-                statement.setString(7, source.tableId());
-                statement.setLong(8, source.version());
-                try (var rows = statement.executeQuery()) {
-                    if (!rows.next()) return Optional.empty();
-                    id = rows.getInt(1);
-                    if (rows.wasNull() || id < 0) {
-                        throw new IllegalStateException("Invalid original observed index field");
-                    }
-                    if (scalarSegments != 0) {
-                        byte[] request = rows.getBytes(2);
-                        byte[] observation = rows.getBytes(3);
-                        if (LanceScalarIndexEvidence.isResidualObservation(observation) != residual) {
-                            return Optional.empty();
-                        }
-                        var coverage = residual
-                                ? LanceScalarIndexEvidence.acceptedResidualCoverage(
-                                        source, id, field, request, observation)
-                                : LanceScalarIndexEvidence.acceptedCompleteCoverage(
-                                        source, id, field, request, observation);
-                        if (coverage.segments().size() != scalarSegments) return Optional.empty();
-                        var retained = JdbcSourceExactClosures.selectAcceptedMembers(
-                                connection, source, coverage.requiredMembers());
-                        coverage.requireOriginalMembers(retained.receipts());
-                        if (residual) {
-                            residualSha = java.util.HexFormat.of().formatHex(coverage.residualSha256().toByteArray());
-                        }
-                    }
-                    if (rows.next()) {
-                        throw new IllegalStateException("Ambiguous original observed index publication");
-                    }
+            if (scalarSegments != 0) {
+                if (index.isResidual() != residual) return Optional.empty();
+                var coverage = index.coverage(source, residual);
+                if (coverage.segments().size() != scalarSegments) return Optional.empty();
+                var retained = JdbcSourceExactClosures.selectAcceptedMembers(
+                        connection, source, coverage.requiredMembers());
+                coverage.requireOriginalMembers(retained.receipts());
+                if (residual) {
+                    residualSha = java.util.HexFormat.of().formatHex(coverage.residualSha256().toByteArray());
                 }
             }
             JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment,
                     new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, RetainedSourceSnapshotOperation.PIN),
                     SourceRetentionIdentity.from(source), retainedReads());
-            return Optional.of(new ObservedIndexAdmission(id, residualSha));
+            return Optional.of(new ObservedIndexAdmission(index.fieldId(), residualSha));
         });
     }
 

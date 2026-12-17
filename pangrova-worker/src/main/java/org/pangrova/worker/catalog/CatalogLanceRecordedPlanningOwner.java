@@ -99,7 +99,8 @@ public final class CatalogLanceRecordedPlanningOwner implements LanceRecordedPla
         if (!original.request().equals(reopened.request()) || !original.profile().equals(reopened.profile())
                 || !original.seal().equals(reopened.seal()) || !expected.accepted().equals(observed.accepted())
                 || !expected.orderedReceipts().equals(observed.orderedReceipts())
-                || !expected.completeMembershipSha256().equals(observed.completeMembershipSha256())) {
+                || !expected.completeMembershipSha256().equals(observed.completeMembershipSha256())
+                || !expected.btreeContributor().equals(observed.btreeContributor())) {
             throw new IllegalStateException("Coordinator reopened a different original Lance planning source");
         }
         return observed;

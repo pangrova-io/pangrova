@@ -289,17 +289,51 @@ class LanceOrdinaryPlanResultTest {
         assertThat(reopened.orderedReceipts()).isEqualTo(original.source().orderedReceipts());
         var members = response.receipts();
         var incomplete = new LanceOriginalSourceInventory(response.accepted(),
-                members.subList(0, members.size() - 1), response.membershipSha256());
+                members.subList(0, members.size() - 1), response.membershipSha256(), null);
         assertThatThrownBy(() -> incomplete.reopen(original.request()))
                 .hasMessageContaining("complete original seal");
-        var corrupted = new LanceOriginalSourceInventory(response.accepted(), members, "0".repeat(64));
+        var corrupted = new LanceOriginalSourceInventory(response.accepted(), members, "0".repeat(64), null);
         assertThatThrownBy(() -> corrupted.reopen(original.request()))
                 .hasMessageContaining("complete original seal");
     }
 
     @Test
     void planningJournalSealBindsTheExactWorkerAndOnlyTheOriginalReadCommand() throws IOException {
-        var original = sourceFixture();
+        assertOriginalPlanningJournal(sourceFixture());
+    }
+
+    @Test
+    void recordedIndexedPlanningSurvivesAuthenticatedWireReopenWithoutReusingTheOrdinaryCommand() throws IOException {
+        var contributor = UUID.randomUUID();
+        var fixture = sourceFixture(Optional.of(contributor));
+        var receipt = exact("_indices/" + contributor + "/pages.lance", 40, MANIFEST);
+        var scope = new CatalogObjectMembership.Scope(SCOPE, ROOT);
+        var member = new CatalogObjectMembership.Required(receipt.uri(), receipt.revision().sizeBytes());
+        var digest = CatalogObjectMembership.verifyExact(scope, List.of(member).iterator(),
+                List.of(receipt).iterator()).digest(scope);
+        var evidence = new LanceCompactionAuthority.StageSource.BTreeContributor(contributor, 17, digest);
+        var indexed = fixture.source().reopenOriginalBTree(evidence);
+        assertThat(indexed.btreeContributor()).contains(evidence);
+        var inventory = LanceOriginalSourceInventory.from(indexed);
+        assertThat(inventory.reopen(fixture.request()).btreeContributor()).contains(evidence);
+        var ordinary = LanceRecordedPlanningCommand.from(fixture.request(), fixture.source(), profile());
+        var command = LanceRecordedPlanningCommand.from(fixture.request(), indexed, profile());
+        assertThat(command.originalScopeSha256()).isNotEqualTo(ordinary.originalScopeSha256());
+        assertThatThrownBy(() -> ordinary.requireOriginal(fixture.request(), indexed, profile()))
+                .hasMessageContaining("original authorized run");
+        var changedField = fixture.source().reopenOriginalBTree(
+                new LanceCompactionAuthority.StageSource.BTreeContributor(contributor, 18, digest));
+        assertThatThrownBy(() -> command.requireOriginal(fixture.request(), changedField, profile()))
+                .hasMessageContaining("original authorized run");
+        assertThatThrownBy(() -> fixture.source().reopenOriginalBTree(
+                new LanceCompactionAuthority.StageSource.BTreeContributor(contributor, 17, "a".repeat(64))))
+                .hasMessageContaining("sealed original");
+        assertThatThrownBy(() -> new LanceOrdinaryPlanResult(PLAN, List.of()).prepare(
+                fixture.request(), indexed, profile())).hasMessageContaining("indexed rewrite cannot emit");
+        assertOriginalPlanningJournal(new Fixture(fixture.request(), indexed));
+    }
+
+    private static void assertOriginalPlanningJournal(Fixture original) throws IOException {
         var command = LanceRecordedPlanningCommand.from(original.request(), original.source(), profile());
         var owner = org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator")
                 .setOwnerIncarnation("original-incarnation").setFencingToken(9).build();
@@ -322,6 +356,7 @@ class LanceOrdinaryPlanResultTest {
         assertThat(resolved.request()).isEqualTo(original.request());
         assertThat(resolved.seal()).isEqualTo(seal);
         assertThat(resolved.source().orderedReceipts()).isEqualTo(original.source().orderedReceipts());
+        assertThat(resolved.source().btreeContributor()).isEqualTo(original.source().btreeContributor());
         var otherRun = new LanceRecordedPlanningCommand(1, UUID.randomUUID(), command.originalScopeSha256());
         assertThatThrownBy(() -> opened.reopen(otherRun)).hasMessageContaining("original authorized run");
         assertThatThrownBy(() -> command.requireSeal(seal, deadline + 1))
@@ -382,6 +417,10 @@ class LanceOrdinaryPlanResultTest {
     }
 
     private static Fixture sourceFixture() {
+        return sourceFixture(Optional.empty());
+    }
+
+    private static Fixture sourceFixture(Optional<UUID> index) {
         var deployment = new SourceCatalogDeployment("source", "instance", 1);
         var binding = CatalogExecutionBinding.newBuilder().setCatalogName(deployment.catalog())
                 .setCatalogIncarnationId(deployment.incarnation()).setCatalogRevision(deployment.revision())
@@ -399,9 +438,11 @@ class LanceOrdinaryPlanResultTest {
                 HexFormat.of().parseHex(SCHEMA), 256, "V2", MEMBERSHIP, 1, SCOPE);
         var scope = new CatalogObjectMembership.Scope(SCOPE, ROOT);
         var manifest = exact(source.manifestRelativePath(), 256, MANIFEST);
-        var data = List.of(exact("data/a.lance", 569, "d".repeat(64)),
+        var data = new java.util.ArrayList<CatalogObjectMembership.ExactReceipt>();
+        index.ifPresent(id -> data.add(exact("_indices/" + id + "/pages.lance", 40, MANIFEST)));
+        data.addAll(List.of(exact("data/a.lance", 569, "d".repeat(64)),
                 exact("data/b.lance", 569, "e".repeat(64)), exact("data/c.lance", 569, "f".repeat(64)),
-                exact("data/d.lance", 569, "a".repeat(64)), exact("data/e.lance", 569, "b".repeat(64)));
+                exact("data/d.lance", 569, "a".repeat(64)), exact("data/e.lance", 569, "b".repeat(64))));
         var seal = CatalogObjectMembership.verifyExact(scope, data.stream()
                 .map(v -> new CatalogObjectMembership.Required(v.uri(), v.revision().sizeBytes())).iterator(),
                 data.iterator());

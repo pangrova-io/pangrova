@@ -49,7 +49,11 @@ public interface LanceCompactionAuthority {
     }
 
     /** The original recorded run, before any plan fingerprint or V249 stage is allocated. */
-    record PlanningAdmission(CompactionPlanningRequest request, SourceSnapshot source) {
+    record PlanningAdmission(CompactionPlanningRequest request, SourceSnapshot source, boolean coveredBTree) {
+        public PlanningAdmission(CompactionPlanningRequest request, SourceSnapshot source) {
+            this(request, source, false);
+        }
+
         public PlanningAdmission {
             Objects.requireNonNull(request);
             Objects.requireNonNull(source);
@@ -130,12 +134,88 @@ public interface LanceCompactionAuthority {
         private final AcceptedSourceSnapshotRef accepted;
         private final List<LanceReadObjectReceipt> orderedReceipts;
         private final String completeMembershipSha256;
+        private final Optional<BTreeContributor> btreeContributor;
 
         private StageSource(AcceptedSourceSnapshotRef accepted, List<LanceReadObjectReceipt> orderedReceipts,
-                String completeMembershipSha256) {
+                String completeMembershipSha256, Optional<BTreeContributor> btreeContributor) {
             this.accepted = accepted;
             this.orderedReceipts = List.copyOf(orderedReceipts);
             this.completeMembershipSha256 = completeMembershipSha256;
+            this.btreeContributor = btreeContributor;
+        }
+
+        /** Original single covered BTree input, not a Worker admission or an output reservation. */
+        public record BTreeContributor(UUID segment, int fieldId, String membershipSha256) {
+            public BTreeContributor {
+                Objects.requireNonNull(segment);
+                if ((segment.getMostSignificantBits() == 0 && segment.getLeastSignificantBits() == 0) || fieldId < 0) {
+                    throw new IllegalArgumentException("Invalid original BTree identity");
+                }
+                Sha256Digests.requireSha256(membershipSha256, "original BTree object roster");
+            }
+        }
+
+        /** Freeze only a contributor from the independently reopened current original accepted publication. */
+        public StageSource withOriginalBTree(LanceScalarIndexEvidence.AcceptedCoverage coverage) {
+            Objects.requireNonNull(coverage);
+            var source = SourceSnapshotCodec.decode(accepted, accepted.getCatalog());
+            if (btreeContributor.isPresent() || !source.datasetUri().startsWith("s3://")
+                    || !SourceRetentionIdentity.from(source).equals(coverage.publication())
+                    || coverage.segments().size() != 1 || !coverage.residualSha256().isEmpty()) {
+                throw new IllegalArgumentException("BTree rewrite requires the original fully covered single segment");
+            }
+            var selected = coverage.segments().get(0);
+            var members = retainedBTreeMembers(selected);
+            coverage.requireOriginalMembers(members);
+            return withBTree(new BTreeContributor(selected, coverage.fieldId(), btreeDigest(source, members)));
+        }
+
+        /** Reopen an authenticated planning projection; the sealed locator checks its full scope separately. */
+        StageSource reopenOriginalBTree(BTreeContributor evidence) {
+            var source = SourceSnapshotCodec.decode(accepted, accepted.getCatalog());
+            if (btreeContributor.isPresent() || !source.datasetUri().startsWith("s3://")
+                    || !Sha256Digests.equalSha256(evidence.membershipSha256(),
+                            btreeDigest(source, retainedBTreeMembers(evidence.segment())))) {
+                throw new IllegalArgumentException("BTree receipt roster differs from its sealed original");
+            }
+            return withBTree(evidence);
+        }
+
+        private StageSource withBTree(BTreeContributor contributor) {
+            return new StageSource(accepted, orderedReceipts, completeMembershipSha256, Optional.of(contributor));
+        }
+
+        private List<CatalogObjectMembership.ExactReceipt> retainedBTreeMembers(UUID contributor) {
+            var prefix = "_indices/" + contributor + "/";
+            var scoped = new ArrayList<CatalogObjectMembership.ExactReceipt>();
+            for (var member : orderedReceipts.subList(1, orderedReceipts.size())) {
+                var path = member.getRelativePath();
+                if (!path.startsWith("_indices/")) continue;
+                if (!path.startsWith(prefix) || path.indexOf('/', prefix.length()) >= 0 || !path.endsWith(".lance")) {
+                    throw new IllegalArgumentException("BTree rewrite has a separate unqualified index member");
+                }
+                scoped.add(NativeDatasetReadReceiptCodec.decodeObject(accepted.getDatasetUri(), member));
+            }
+            if (scoped.isEmpty()) {
+                throw new IllegalArgumentException("BTree rewrite has no original versioned index members");
+            }
+            return List.copyOf(scoped);
+        }
+
+        private static String btreeDigest(AcceptedSourceSnapshot source,
+                List<CatalogObjectMembership.ExactReceipt> members) {
+            var scope = new CatalogObjectMembership.Scope(source.exactRevisionScopeSha256(), source.datasetUri());
+            long bytes = 0;
+            for (var member : members) {
+                long extent = member.revision().sizeBytes();
+                if (extent <= 0 || extent > LanceScalarIndexProposal.MAX_INDEX_BYTES - bytes) {
+                    throw new IllegalArgumentException("BTree rewrite exceeds its original index bound");
+                }
+                bytes += extent;
+            }
+            var required = members.stream().map(member ->
+                    new CatalogObjectMembership.Required(member.uri(), member.revision().sizeBytes()));
+            return CatalogObjectMembership.verifyExact(scope, required.iterator(), members.iterator()).digest(scope);
         }
 
         /** Original run-level metadata inventory, under the original catalog admission. */
@@ -183,7 +263,7 @@ public interface LanceCompactionAuthority {
             if (accepted.getSerializedSize() > MAX_WIRE_BYTES) {
                 throw new IllegalArgumentException("Ordinary maintenance wire source exceeds its bound");
             }
-            return new StageSource(accepted, ordered, closure.dataMembershipSha256());
+            return new StageSource(accepted, ordered, closure.dataMembershipSha256(), Optional.empty());
         }
 
         private static List<LanceReadObjectReceipt> encodeOrdered(AcceptedSourceSnapshot reference,
@@ -209,9 +289,10 @@ public interface LanceCompactionAuthority {
         }
 
         public AcceptedSourceSnapshotRef accepted() { return accepted; }
-        /** Original manifest first, then the complete original ASCII-ordered data receipts. */
+        /** Original manifest first, then all original ASCII-ordered object receipts. */
         public List<LanceReadObjectReceipt> orderedReceipts() { return orderedReceipts; }
         public String completeMembershipSha256() { return completeMembershipSha256; }
+        public Optional<BTreeContributor> btreeContributor() { return btreeContributor; }
     }
 
     record Stage(StageSource source, MaintenanceStageObjectAuthority.Session objects) {

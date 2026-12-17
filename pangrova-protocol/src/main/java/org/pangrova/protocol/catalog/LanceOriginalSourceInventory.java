@@ -14,7 +14,8 @@ import java.util.List;
 
 /** Canonical, bounded accepted manifest and original immutable source members. No provider credentials. */
 @Internal
-public record LanceOriginalSourceInventory(byte[] accepted, List<byte[]> receipts, String membershipSha256) {
+public record LanceOriginalSourceInventory(byte[] accepted, List<byte[]> receipts, String membershipSha256,
+        LanceCompactionAuthority.StageSource.BTreeContributor btreeContributor) {
     private static final int MAX_WIRE_BYTES = CompactionStageFrames.MAX_COMMAND_BYTES;
 
     public LanceOriginalSourceInventory {
@@ -30,7 +31,7 @@ public record LanceOriginalSourceInventory(byte[] accepted, List<byte[]> receipt
     public static LanceOriginalSourceInventory from(LanceCompactionAuthority.StageSource original) {
         return new LanceOriginalSourceInventory(original.accepted().toByteArray(),
                 original.orderedReceipts().stream().map(LanceReadObjectReceipt::toByteArray).toList(),
-                original.completeMembershipSha256());
+                original.completeMembershipSha256(), original.btreeContributor().orElse(null));
     }
 
     /** Revalidates the canonical provider revisions and full original membership under the admitted catalog. */
@@ -54,8 +55,9 @@ public record LanceOriginalSourceInventory(byte[] accepted, List<byte[]> receipt
         }
         var closure = new AcceptedSourceClosure(SourceRetentionIdentity.from(snapshot), exact.get(0),
                 exact.size() - 1, membershipSha256);
-        return LanceCompactionAuthority.StageSource.complete(snapshot, request, closure,
+        var original = LanceCompactionAuthority.StageSource.complete(snapshot, request, closure,
                 exact.subList(1, exact.size()));
+        return btreeContributor == null ? original : original.reopenOriginalBTree(btreeContributor);
     }
 
     private static byte[] bounded(byte[] value, int limit) {

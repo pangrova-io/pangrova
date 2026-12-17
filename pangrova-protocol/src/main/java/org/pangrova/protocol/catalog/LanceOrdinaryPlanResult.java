@@ -59,6 +59,9 @@ public record LanceOrdinaryPlanResult(String planSha256, List<GroupFact> groups)
             LanceCompactionAuthority.StageSource original, LanceOrdinaryRewriteGroup.Profile profile) {
         Objects.requireNonNull(profile);
         var source = original.accepted();
+        if (original.btreeContributor().isPresent()) {
+            throw new IllegalArgumentException("An indexed rewrite cannot emit an ordinary SDK plan");
+        }
         if (!request.table().format().equals("LANCE") || !request.table().formatTableUuid().equals(source.getTableId())
                 || !request.table().location().equals(source.getDatasetUri())
                 || !source.getCatalog().equals(request.catalog()) || !source.getTenantId().equals(request.tenant())
@@ -131,7 +134,8 @@ public record LanceOrdinaryPlanResult(String planSha256, List<GroupFact> groups)
         public void requireOriginal(CompactionPlanningRequest current, LanceCompactionAuthority.StageSource observed) {
             if (!request.equals(current) || !original.accepted().equals(observed.accepted())
                     || !original.orderedReceipts().equals(observed.orderedReceipts())
-                    || !original.completeMembershipSha256().equals(observed.completeMembershipSha256())) {
+                    || !original.completeMembershipSha256().equals(observed.completeMembershipSha256())
+                    || !original.btreeContributor().equals(observed.btreeContributor())) {
                 throw new IllegalStateException("Original planning source changed during actual SDK planning");
             }
         }
