@@ -33,6 +33,20 @@ class LanceFinalizationQualificationTest {
     }
 
     @Test
+    void indexedCohortCannotBeUsedAsOrdinaryReleaseEvidence() {
+        var signed = Set.of(LanceFinalizationQualification.BTREE_S3_COHORT);
+        var indexed = LanceFinalizationQualification.fromVerifiedCohorts(LanceFinalizationRole.PRODUCER,
+                signed, ACCEPTANCE, INVENTORY);
+        assertThat(indexed.indexed()).isTrue();
+        indexed.requireStorage("s3://bucket/warehouse/table");
+        assertThatThrownBy(() -> LanceFinalizationQualification.verifiedProvider(signed))
+                .hasMessageContaining("original Lance S3");
+        assertThatThrownBy(() -> LanceFinalizationQualification.fromVerifiedCohorts(LanceFinalizationRole.PRODUCER,
+                Set.of(LanceFinalizationQualification.COHORT, LanceFinalizationQualification.BTREE_S3_COHORT),
+                ACCEPTANCE, INVENTORY)).hasMessageContaining("original Lance S3");
+    }
+
+    @Test
     void signedS3PlanningAndFinalizationCannotOperateOnAnOssSource() {
         var planner = LanceRecordedPlanningQualification.fromVerifiedCohorts(
                 Set.of(LanceRecordedPlanningQualification.COHORT), ACCEPTANCE, INVENTORY);

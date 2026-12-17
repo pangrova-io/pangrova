@@ -61,7 +61,7 @@ public final class LanceFinalizationPeerEnrollments {
 
     boolean qualifies(WorkerInfo current, LanceFinalizationRole role) {
         var enrolled = accepted.get(new Key(current.workerId(), role));
-        return enrolled != null && enrolled.registered().matches(current);
+        return enrolled != null && !enrolled.qualification().indexed() && enrolled.registered().matches(current);
     }
 
     Optional<LanceFinalizationWorkers.Pair> select() {
@@ -72,21 +72,26 @@ public final class LanceFinalizationPeerEnrollments {
         LanceFinalizationWorkers.requireCurrent(pair, registration.get(), this::qualifies);
     }
 
-    private boolean qualifies(WorkerInfo current, LanceFinalizationRole role, StorageType provider) {
+    private boolean qualifies(WorkerInfo current, LanceFinalizationRole role, StorageType provider, boolean indexed) {
         var enrolled = accepted.get(new Key(current.workerId(), role));
         return enrolled != null && enrolled.registered().matches(current)
-                && enrolled.qualification().provider() == provider;
+                && enrolled.qualification().provider() == provider && enrolled.qualification().indexed() == indexed;
     }
 
     Optional<LanceFinalizationWorkers.Pair> selectFor(String originalLocation) {
+        return selectFor(originalLocation, false);
+    }
+
+    Optional<LanceFinalizationWorkers.Pair> selectFor(String originalLocation, boolean indexed) {
         var provider = StorageObjectScope.requireRemoteProvider(originalLocation);
-        return LanceFinalizationWorkers.select(registration.get(), (worker, role) -> qualifies(worker, role, provider));
+        return LanceFinalizationWorkers.select(registration.get(),
+                (worker, role) -> qualifies(worker, role, provider, indexed));
     }
 
     void requireCurrentFor(LanceFinalizationWorkers.Pair pair, String originalLocation) {
         var provider = StorageObjectScope.requireRemoteProvider(originalLocation);
         LanceFinalizationWorkers.requireCurrent(pair, registration.get(),
-                (worker, role) -> qualifies(worker, role, provider));
+                (worker, role) -> qualifies(worker, role, provider, false));
     }
 
     WorkerInfo requireOriginalRegistration(FinalizationDispatch dispatch) throws IOException {
@@ -95,7 +100,8 @@ public final class LanceFinalizationPeerEnrollments {
         var candidate = registration.get().stream().filter(worker -> worker.workerId().equals(expected.workerId()))
                 .toList();
         var provider = StorageObjectScope.requireRemoteProvider(dispatch.admission().source().reference().datasetUri());
-        if (candidate.size() != 1 || !qualifies(candidate.get(0), role, provider)) {
+        boolean indexed = dispatch.lease().indexedContributor() != null;
+        if (candidate.size() != 1 || !qualifies(candidate.get(0), role, provider, indexed)) {
             throw new IOException("The original Lance Worker release registration is no longer current");
         }
         var worker = candidate.get(0);

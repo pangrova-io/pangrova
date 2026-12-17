@@ -24,12 +24,16 @@ public record WorkerLanceFinalizationDeployment(LanceFinalizationQualification q
         if (!refs.nativeAvailable() || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime catalogs)) {
             throw new IllegalStateException("Lance finalization requires the actual Native catalog runtime");
         }
+        if (qualification.indexed()) {
+            throw new IllegalStateException("The independently qualified Native BTree finalizer is not installed");
+        }
         qualification.requireInventory(CapabilityInventoryCodec.decode(refs.nativeCapabilityInventory()));
         var owner = catalogs.lanceFinalizationOwner(refs.nodeMemoryPool(), refs.memoryArbitrator(), workerId,
                 refs.taskManager(), (certificate, command) -> {
                     qualification.requireRole(command.role());
                     var issued = original.requireIssued(certificate, command);
                     qualification.requireStorage(issued.context().source().datasetUri());
+                    qualification.requireOperation(issued.context().role().assignment());
                     return issued;
                 });
         return new LanceFinalizationResource(owner, maxConcurrent);

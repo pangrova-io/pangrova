@@ -92,6 +92,32 @@ class LanceFinalizationWorkersTest {
     }
 
     @Test
+    void indexedFinalizationCannotUseOrdinarySignedWorkerEnrollments() {
+        var producer = worker("producer", "worker-a", PRIVATE_PORT, 1, 1);
+        var observer = worker("observer", "worker-b", PRIVATE_PORT, 2, 2);
+        var inventory = Sha256Digests.sha256Hex(producer.capabilityInventory().toByteArray());
+        var s3 = "s3://bucket/warehouse/table";
+        var signed = java.util.Set.of(LanceFinalizationQualification.BTREE_S3_COHORT);
+        var indexedProducer = LanceFinalizationQualification.fromVerifiedCohorts(
+                LanceFinalizationRole.PRODUCER, signed, "a".repeat(64), inventory);
+        var indexedObserver = LanceFinalizationQualification.fromVerifiedCohorts(
+                LanceFinalizationRole.OBSERVER, signed, "b".repeat(64), inventory);
+        var ordinary = new LanceFinalizationQualification(LanceFinalizationRole.OBSERVER, "b".repeat(64), inventory);
+        var first = new LanceFinalizationPeerEnrollments.Enrollment(producer, indexedProducer, "c".repeat(64));
+        var mixed = new LanceFinalizationPeerEnrollments(List.of(first,
+                new LanceFinalizationPeerEnrollments.Enrollment(observer, ordinary, "d".repeat(64))),
+                () -> List.of(producer, observer));
+        assertThat(mixed.selectFor(s3)).isEmpty();
+        assertThat(mixed.selectFor(s3, true)).isEmpty();
+        var qualified = new LanceFinalizationPeerEnrollments(List.of(first,
+                new LanceFinalizationPeerEnrollments.Enrollment(observer, indexedObserver, "d".repeat(64))),
+                () -> List.of(producer, observer));
+        assertThat(qualified.selectFor(s3, true)).isPresent();
+        assertThat(qualified.selectFor(s3)).isEmpty();
+        assertThat(qualified.selectFor("oss://bucket/warehouse/table", true)).isEmpty();
+    }
+
+    @Test
     void recordedPlannerRequiresItsIndependentCohortAndOriginalAdmission() {
         var planner = worker("planner", "worker-a", PRIVATE_PORT, 1, 1);
         var alternate = worker("other", "worker-b", PRIVATE_PORT, 2, 2);
