@@ -106,6 +106,9 @@ import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
+import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
+import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
+import org.pangrova.protocol.catalog.LanceFinalizationReadPlan;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Settled;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
@@ -853,7 +856,12 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     private LanceCompactionAuthority.StageSource finalizationSource(Connection connection,
             LanceCompactionAuthority.FinalizationDispatch dispatch, AcceptedSourceSnapshot source) throws SQLException {
-        var inventory = completeCompactionInventory(connection, source);
+        return finalizationSource(connection, dispatch, source, completeCompactionInventory(connection, source));
+    }
+
+    private LanceCompactionAuthority.StageSource finalizationSource(Connection connection,
+            LanceCompactionAuthority.FinalizationDispatch dispatch, AcceptedSourceSnapshot source,
+            CompleteCompactionInventory inventory) throws SQLException {
         var retained = LanceCompactionAuthority.StageSource.complete(source, dispatch.request(),
                 inventory.closure(), inventory.data());
         var recorded = dispatch.lease().indexedContributor();
@@ -873,10 +881,12 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         dispatch.lease().requireLocal(worker.workerId(), worker.identity());
         drain.requireOriginal(issued, dispatch.lease());
         withOriginalLanceObserver(dispatch, issued, settlements, (connection, original) -> {
-            var witness = LanceCompactionObservationProof.freeze(observation, original.issuance(), dispatch.lease(),
-                    original.identity(), worker.workerId(), worker.identity(), original.originalData());
-            witness.reopen(original.issuance(), dispatch.lease(), original.identity(), original.originalData(),
-                    original.facts());
+            var witness = original.indexed() == null
+                    ? LanceCompactionObservationProof.freeze(observation, original.issuance(), dispatch.lease(),
+                            original.identity(), worker.workerId(), worker.identity(), original.originalData())
+                    : LanceCompactionObservationProof.freezeIndexed(observation, original.indexed(), original.source(),
+                            original.publication(), worker.workerId(), worker.identity(), original.originalData());
+            original.reopen(witness, dispatch.lease());
             var locator = LanceCompactionFinalCommand.from(dispatch.lease().role(), original.issuance());
             drain.requireJournal(originalLanceObserverSeal(connection, dispatch, original.issuance(), locator),
                     locator, dispatch.lease());
@@ -900,8 +910,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var drain = LanceCompactionAuthority.FinalObserverDrain.fromJournal(journal, retained.release(),
                     locator, dispatch.lease());
             drain.requireOriginal(original.issuance(), dispatch.lease());
-            return Optional.of(retained.proof().reopen(original.issuance(), dispatch.lease(), original.identity(),
-                    original.originalData(), original.facts()));
+            return Optional.of(original.reopen(retained.proof(), dispatch.lease()));
         });
     }
 
@@ -933,7 +942,15 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     private record OriginalFinalObserver(SourcePrepareInvocation issuance,
             LanceCompactionAuthority.FinalIdentity identity, List<CatalogObjectMembership.Required> originalData,
-            LanceCompactionObservationProof.ObservationFacts facts) {}
+            LanceCompactionObservationProof.ObservationFacts facts, LanceCompactionAuthority.StageSource source,
+            LanceCompactionAuthority.FinalPublication publication, LanceFinalizationPlanContext.Expected indexed) {
+        private LanceCompactionFinalJoin reopen(LanceCompactionObservationProof proof,
+                LanceCompactionFinalWorkerLease lease) {
+            return indexed == null
+                    ? proof.reopen(issuance, lease, identity, originalData, facts)
+                    : proof.reopenIndexed(indexed, source, publication, originalData, facts);
+        }
+    }
 
     @FunctionalInterface
     private interface FinalObserverOperation<T> {
@@ -959,10 +976,14 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             JdbcCatalogMaintenanceFence.requirePlanningCurrent(connection, deployment, request, expected);
             var scope = originalCompactionScope(connection, base);
             requireOriginalLanceAssignment(connection, dispatch);
-            var metadata = verifiedFinalMetadata(lockedFinalPublication(connection, admission, reservation, scope));
             var inventory = completeCompactionInventory(connection, base.reference());
-            var original = LanceCompactionAuthority.StageSource.complete(base.reference(), request,
-                    inventory.closure(), inventory.data());
+            var original = finalizationSource(connection, dispatch, base.reference(), inventory);
+            boolean indexed = original.btreeContributor().isPresent();
+            var publication = lockedFinalPublication(connection, admission, reservation, scope, indexed);
+            var metadata = indexed
+                    ? publication.reopenVerifiedIndexedMetadata(original, publication.objects().verifiedOutputs())
+                            .metadata()
+                    : verifiedFinalMetadata(publication);
             var hex = java.util.HexFormat.of();
             var fingerprint = lease.digest(request, admission, metadata.identity(), original, dispatch.profile());
             var exact = JdbcLanceFinalizationInvocations.requireIssued(connection, reservation, expected, lease,
@@ -976,8 +997,13 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     base.table().rows(), groups.size(), hex.formatHex(base.reference().manifestSha256()),
                     hex.formatHex(base.reference().schemaSha256()), metadata.manifest().sha256(),
                     metadata.transaction().sha256(), generated);
+            var indexedContext = indexed ? new LanceFinalizationPlanContext.Expected(request, dispatch.profile(),
+                    LanceFinalizationReadPlan.from(admission), metadata.identity(), reservation.receiptProtocol(),
+                    new LanceFinalizationCatalogExchange.RoleInput(lease, exact.issuance()),
+                    dispatch.originalProducer().orElseThrow()) : null;
             return operation.run(connection, new OriginalFinalObserver(exact.issuance(), metadata.identity(),
-                    inventory.data().stream().map(JdbcManagedSourceCatalog::member).toList(), facts));
+                    inventory.data().stream().map(JdbcManagedSourceCatalog::member).toList(), facts,
+                    original, publication, indexedContext));
         });
     }
 
