@@ -13,6 +13,10 @@ import xml.etree.ElementTree as ET
 
 PACKAGE = "org.pangrova.testing.integration.e2e.speculation."
 DATASET_BLOB_REST_FEATURE = "Retained Dataset Blob REST on S3"
+DATASET_BLOB_FLIGHT_FEATURE = "Retained Dataset Blob Native Flight on S3"
+DATASET_BLOB_SUITE = "IndependentManagedBlobPublicationE2ETest"
+DATASET_BLOB_CASE = "actualOriginalArrowProducerAndOfficialSdkPublishAndReopenRetainedMediaVersions"
+OBSERVED = ("passed-image", "observed-linked", "observed-local")
 # Each row describes what the named client scenario actually asserts.
 FEATURES = (
     ("Iceberg on S3", "MinIO", "IndependentPhysicalDatasetE2ETest",
@@ -37,12 +41,12 @@ FEATURES = (
     ("Lance partial-coverage scalar read", "versioned S3 wire fixture", "IndependentLanceOrdinaryPublicationE2ETest",
      "actualIndependentNativeWorkersReadPartialScalarCoverageWithoutMissingOriginalRows",
      "Bounded BTree and residual reads share the independently observed immutable snapshot"),
-    ("Lance managed Blob on S3", "MinIO", "IndependentManagedBlobPublicationE2ETest",
-     "actualOriginalArrowProducerAndOfficialSdkPublishAndReopenRetainedMediaVersions",
+    ("Lance managed Blob on S3", "MinIO", DATASET_BLOB_SUITE, DATASET_BLOB_CASE,
      "Native producer, SDK publication and retained media read"),
-    (DATASET_BLOB_REST_FEATURE, "MinIO", "IndependentManagedBlobPublicationE2ETest",
-     "actualOriginalArrowProducerAndOfficialSdkPublishAndReopenRetainedMediaVersions",
+    (DATASET_BLOB_REST_FEATURE, "MinIO", DATASET_BLOB_SUITE, DATASET_BLOB_CASE,
      "Authenticated REST reads exact bytes of the original Dataset snapshot after a newer publication"),
+    (DATASET_BLOB_FLIGHT_FEATURE, "MinIO (fixture-signed)", DATASET_BLOB_SUITE, DATASET_BLOB_CASE,
+     "Native Flight reads the frozen media bytes and EOF and drains the cancelled read lease"),
     ("Lance managed Blob on OSS", "OSS wire fixture", "IndependentOssManagedBlobPublicationE2ETest",
      "privateOriginalOssHeldMediaUsesOriginalReadOwnerAndPublishesThirdGeneration",
      "Held media preserves the original read owner through three private generations"),
@@ -62,6 +66,19 @@ DATASET_BLOB_REST_EVENT = re.compile(
     r"\.IndependentManagedBlobPublicationE2ETest -- event=retained_dataset_blob_rest_observed "
     r"sourceVersion=1 offset=11 bytes=32 datasetManifestSha256=([0-9a-f]{64}) "
     r"sourceManifestSha256=([0-9a-f]{64}) windowSha256=([0-9a-f]{64})(?:\s|$)", re.MULTILINE)
+
+DATASET_BLOB_FLIGHT_EVENT = re.compile(
+    r"^\d{2}:\d{2}:\d{2}\.\d+ \[[^\r\n]+?\] INFO\s+"
+    r"(?:org\.pangrova\.testing\.integration\.e2e\.speculation|o\.p\.t\.i\.e\.s)"
+    r"\.IndependentManagedBlobPublicationE2ETest -- event=retained_dataset_blob_native_flight_observed "
+    r"sourceVersion=1 datasetManifestSha256=([0-9a-f]{64}) sourceManifestSha256=([0-9a-f]{64}) bytes=32(?:\s|$)",
+    re.MULTILINE)
+DATASET_BLOB_ASSERTIONS = {
+    DATASET_BLOB_REST_FEATURE: ("datasetBlobRest", DATASET_BLOB_REST_EVENT,
+                               ("datasetManifestSha256", "sourceManifestSha256", "windowSha256")),
+    DATASET_BLOB_FLIGHT_FEATURE: ("datasetBlobFlight", DATASET_BLOB_FLIGHT_EVENT,
+                                 ("datasetManifestSha256", "sourceManifestSha256")),
+}
 
 
 
@@ -179,24 +196,23 @@ def matrix(args):
             if key in selected and name == key[0] and case.get("name") in (key[1], key[1] + "(Path)"):
                 if selected[key]["status"] != "not-run":
                     raise ValueError(f"Ambiguous method in {filename}")
-                observed_windows = DATASET_BLOB_REST_EVENT.findall(case.findtext("system-out", ""))
-                if len(observed_windows) == 1 and key == (
-                        PACKAGE + "IndependentManagedBlobPublicationE2ETest",
-                        "actualOriginalArrowProducerAndOfficialSdkPublishAndReopenRetainedMediaVersions"):
-                    dataset, source, window = observed_windows[0]
-                    observation = {**observation, "datasetBlobRest": {
-                        "datasetManifestSha256": dataset, "sourceManifestSha256": source, "windowSha256": window}}
+                if key == (PACKAGE + DATASET_BLOB_SUITE, DATASET_BLOB_CASE) and observation["status"] in OBSERVED:
+                    output = case.findtext("system-out", "")
+                    for field, pattern, fields in DATASET_BLOB_ASSERTIONS.values():
+                        matches = pattern.findall(output)
+                        if len(matches) == 1:
+                            observation[field] = dict(zip(fields, matches[0], strict=True))
                 selected[key] = observation
     result["methods"] = inventory
     rows = []
     for feature, storage, suite, method, assertion in FEATURES:
         observation = selected[(PACKAGE + suite, method)] if suite else {"status": "no-mapped-client-test"}
-        rest_evidence = observation.get("datasetBlobRest")
-        if feature == DATASET_BLOB_REST_FEATURE:
-            if not rest_evidence and observation["status"] in ("passed-image", "observed-linked", "observed-local"):
-                observation = {**observation, "status": "unverified-assertion"}
-        elif rest_evidence:
-            observation = {k: v for k, v in observation.items() if k != "datasetBlobRest"}
+        observation = observation.copy()
+        for blob_feature, (field, _, _) in DATASET_BLOB_ASSERTIONS.items():
+            if feature != blob_feature:
+                observation.pop(field, None)
+            elif field not in observation and observation["status"] in OBSERVED:
+                observation["status"] = "unverified-assertion"
         rows.append({"feature": feature, "storage": storage, "assertion": assertion, **observation})
     result["features"] = rows
     return result

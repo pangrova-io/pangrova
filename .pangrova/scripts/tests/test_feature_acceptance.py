@@ -123,6 +123,47 @@ class FeatureAcceptanceTest(unittest.TestCase):
         add_event(event)
         self.assertEqual(observations()[feature]["status"], "failed")
 
+    def test_blob_flight_evidence_requires_one_marker_in_the_passing_same_runtime_case(self):
+        flight_feature = "Retained Dataset Blob Native Flight on S3"
+        self.name = capture.PACKAGE + "IndependentManagedBlobPublicationE2ETest"
+        self.path = self.root / f"TEST-{self.name}.xml"
+        self.method = "actualOriginalArrowProducerAndOfficialSdkPublishAndReopenRetainedMediaVersions(Path)"
+        rest = ("12:00:01.012 [main] INFO  o.p.t.i.e.s.IndependentManagedBlobPublicationE2ETest -- "
+                "event=retained_dataset_blob_rest_observed sourceVersion=1 offset=11 bytes=32 "
+                f"datasetManifestSha256={'a' * 64} sourceManifestSha256={'b' * 64} windowSha256={'c' * 64}")
+        flight = ("12:00:02.012 [main] INFO  o.p.t.i.e.s.IndependentManagedBlobPublicationE2ETest -- "
+                  "event=retained_dataset_blob_native_flight_observed sourceVersion=1 "
+                  f"datasetManifestSha256={'a' * 64} sourceManifestSha256={'b' * 64} bytes=32")
+
+        def rows(markers, **kwargs):
+            self.write(**kwargs)
+            tree = ET.parse(self.path)
+            output = tree.find("testcase/system-out")
+            output.text += "\n" + "\n".join(markers)
+            tree.write(self.path)
+            return {row["feature"]: row for row in capture.matrix(self.args)["features"]}
+
+        rest_only = rows([rest])
+        self.assertEqual(rest_only[capture.DATASET_BLOB_REST_FEATURE]["status"], "observed-local")
+        self.assertEqual(rest_only[flight_feature]["status"], "unverified-assertion")
+        flight_only = rows([flight])
+        actual = flight_only[flight_feature]
+        self.assertEqual(actual["status"], "observed-local")
+        self.assertEqual(actual["datasetBlobFlight"]["sourceManifestSha256"], "b" * 64)
+        self.assertIn("fixture-signed", actual["storage"])
+        self.assertNotIn("datasetBlobFlight", flight_only["Lance managed Blob on S3"])
+        self.assertEqual(flight_only[capture.DATASET_BLOB_REST_FEATURE]["status"], "unverified-assertion")
+
+        duplicate = rows([rest, flight, flight])
+        self.assertEqual(duplicate[flight_feature]["status"], "unverified-assertion")
+        for options, expected in (({"outcome": "failure"}, "failed"), ({"runtime": "9" * 64}, "different-runtime"),
+                                  ({"roles": self.roles[:-1]}, "unverified-topology")):
+            invalid = rows([rest, flight], **options)
+            for feature in (capture.DATASET_BLOB_REST_FEATURE, flight_feature):
+                self.assertEqual(invalid[feature]["status"], expected)
+                self.assertNotIn("datasetBlobRest", invalid[feature])
+                self.assertNotIn("datasetBlobFlight", invalid[feature])
+
     def test_reports_must_be_internally_consistent(self):
         self.write(duration="NaN")
         with self.assertRaisesRegex(ValueError, "duration"):
