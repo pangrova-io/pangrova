@@ -610,7 +610,7 @@ public interface LanceCompactionAuthority {
             var pair = new FinalMetadataReceipts(reservation.base().key(), reservation.base().revision(),
                     reservation.baseSnapshot().orElseThrow(), identity, manifest, transaction);
             objects.requireActive();
-            return new IndexedFinalReceipts(pair, indexes, digest);
+            return new IndexedFinalReceipts(pair, indexes, digest, proposal.index());
         }
 
         private FinalMetadataReceipts verifyMetadataPair(
@@ -627,14 +627,19 @@ public interface LanceCompactionAuthority {
         private final FinalMetadataReceipts metadata;
         private final List<CatalogObjectMembership.ExactReceipt> indexMembers;
         private final String inventorySha256;
+        private final LanceCompactionIndexCandidate index;
 
         private IndexedFinalReceipts(FinalMetadataReceipts metadata,
-                List<CatalogObjectMembership.ExactReceipt> indexMembers, String inventorySha256) {
+                List<CatalogObjectMembership.ExactReceipt> indexMembers, String inventorySha256,
+                LanceCompactionIndexCandidate index) {
             this.metadata = metadata;
             this.indexMembers = List.copyOf(indexMembers);
             this.inventorySha256 = inventorySha256;
+            this.index = index;
         }
 
+        public UUID successor() { return index.successor(); }
+        public int fieldId() { return index.original().fieldId(); }
         public FinalMetadataReceipts metadata() { return metadata; }
         public List<CatalogObjectMembership.ExactReceipt> indexMembers() { return indexMembers; }
         public String inventorySha256() { return inventorySha256; }

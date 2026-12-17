@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 
@@ -11,11 +12,18 @@ import java.util.Objects;
 @Internal
 public record LanceCompactionFinalReply(int version, String invocationId, String requestSha256,
         LanceCompactionFinalWorkerLease.Target worker, LanceCompactionFinalJoin.PhysicalReads reads,
-        LanceCompactionFinalJoin.Frozen frozen, LanceCompactionVerifiedClosure.Observed observed) {
+        LanceCompactionFinalJoin.Frozen frozen, LanceCompactionVerifiedClosure.Observed observed,
+        @JsonInclude(JsonInclude.Include.NON_NULL) LanceCompactionFinalJoin.ObservedIndex index) {
     private static final int VERSION = 1;
 
+    public LanceCompactionFinalReply(int version, String invocationId, String requestSha256,
+            LanceCompactionFinalWorkerLease.Target worker, LanceCompactionFinalJoin.PhysicalReads reads,
+            LanceCompactionFinalJoin.Frozen frozen, LanceCompactionVerifiedClosure.Observed observed) {
+        this(version, invocationId, requestSha256, worker, reads, frozen, observed, null);
+    }
+
     public LanceCompactionFinalReply {
-        if (version != VERSION || (frozen == null) == (observed == null)) {
+        if (version != VERSION || (frozen == null) == (observed == null) || (index != null && observed == null)) {
             throw new IllegalArgumentException("Expected one outcome in a supported Lance finalization reply");
         }
     }
@@ -23,9 +31,10 @@ public record LanceCompactionFinalReply(int version, String invocationId, String
     /** Encodes one role-specific outcome without serializing class names. */
     public static CompactionStageFrames.Frame encode(LanceCompactionFinalJoin join) throws IOException {
         var frozen = join.outcome() instanceof LanceCompactionFinalJoin.Frozen value ? value : null;
-        var observed = join.outcome() instanceof LanceCompactionFinalJoin.Observation value ? value.observed() : null;
+        var observer = join.outcome() instanceof LanceCompactionFinalJoin.Observation value ? value : null;
         return CompactionStageFrames.encode(new LanceCompactionFinalReply(VERSION, join.invocationId(),
-                join.requestSha256(), join.worker(), join.reads(), frozen, observed),
+                join.requestSha256(), join.worker(), join.reads(), frozen,
+                observer == null ? null : observer.observed(), observer == null ? null : observer.index()),
                 CompactionStageFrames.MAX_REPLY_BYTES);
     }
 
@@ -56,7 +65,7 @@ public record LanceCompactionFinalReply(int version, String invocationId, String
         try {
             return new LanceCompactionFinalJoin(reply.invocationId(), reply.requestSha256(), reply.worker(),
                     reply.reads(), reply.frozen() != null ? reply.frozen()
-                            : new LanceCompactionFinalJoin.Observation(reply.observed()));
+                            : new LanceCompactionFinalJoin.Observation(reply.observed(), reply.index()));
         } catch (IllegalArgumentException failure) {
             throw new IOException("Invalid original Lance finalization reply", failure);
         }

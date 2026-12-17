@@ -12,6 +12,7 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 /** Canonical response from a locally joined original Worker; not itself authentication or publication authority. */
@@ -107,7 +108,12 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
     }
 
     /** Independent observer reports Native semantics. The catalog still reconciles original physical receipts. */
-    public record Observation(LanceCompactionVerifiedClosure.Observed observed) implements Outcome {
+    public record Observation(LanceCompactionVerifiedClosure.Observed observed, ObservedIndex index)
+            implements Outcome {
+        public Observation(LanceCompactionVerifiedClosure.Observed observed) {
+            this(observed, null);
+        }
+
         public Observation {
             Objects.requireNonNull(observed);
             var paths = new HashSet<String>();
@@ -125,6 +131,36 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
                     observed.schemaSha256(), observed.manifestSha256(), observed.transactionSha256());
             updateMembers(digest, observed.retained());
             updateMembers(digest, observed.generated());
+            if (index != null) index.update(digest);
+        }
+    }
+
+    /** The independent SDK observer's actual successor and exact final object versions. */
+    public record ObservedIndex(UUID successor, int fieldId, List<CatalogObjectMembership.ExactReceipt> objects) {
+        public ObservedIndex {
+            Objects.requireNonNull(successor);
+            objects = List.copyOf(objects);
+            if (fieldId < 0 || objects.size() < 3 || objects.size() > LanceCompactionIndexCandidate.MAX_FILES + 2) {
+                throw new IllegalArgumentException("Invalid bounded Lance indexed observation");
+            }
+            String previous = "";
+            for (var receipt : objects) {
+                if (Utf8Order.compareUnsigned(previous, receipt.uri()) >= 0) {
+                    throw new IllegalArgumentException("Observed Lance index roster is not strictly ordered");
+                }
+                previous = receipt.uri();
+            }
+        }
+
+        private void update(MessageDigest digest) {
+            frame(digest, "observed-btree-output-v1", successor.toString(), Integer.toString(fieldId),
+                    Integer.toString(objects.size()));
+            for (var receipt : objects) {
+                var revision = receipt.revision();
+                frame(digest, receipt.uri(), revision.provider().name(), revision.scopeSha256(),
+                        revision.objectKey(), revision.versionId(), Long.toString(revision.sizeBytes()),
+                        receipt.sha256());
+            }
         }
     }
 
@@ -132,7 +168,8 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
     public byte[] verifyOriginal(SourcePrepareInvocation invocation, LanceCompactionFinalWorkerLease lease,
             LanceCompactionAuthority.FinalIdentity identity, String registeredWorker, WorkerExecutionIdentity live) {
         requireJoinedIdentity(invocation, lease, identity, registeredWorker, live);
-        if (outcome instanceof Frozen frozen && frozen.index() != null) {
+        if ((outcome instanceof Frozen frozen && frozen.index() != null)
+                || (outcome instanceof Observation observation && observation.index() != null)) {
             throw new IllegalArgumentException("Ordinary finalization cannot accept recorded BTree outputs");
         }
         return digest();
@@ -145,16 +182,58 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
         var invocation = expected.role().invocation();
         var identity = expected.identity();
         requireJoinedIdentity(invocation, lease, identity, registeredWorker, live);
-        var originalRequest = lease.digest(
-                expected.request(), expected.readPlan(), identity, original, expected.profile());
-        if (!(outcome instanceof Frozen frozen) || frozen.index() == null
-                || !MessageDigest.isEqual(invocation.requestSha256(), HexFormat.of().parseHex(originalRequest))) {
+        requireIndexedInvocation(expected, original);
+        if (!(outcome instanceof Frozen frozen) || frozen.index() == null) {
             throw new IllegalArgumentException("Joined index proposal differs from its recorded indexed invocation");
         }
         var remap = frozen.index();
         var index = LanceCompactionIndexCandidate.freeze(original, identity, remap.successor(),
                 remap.fieldId(), remap.members());
         return new VerifiedIndexProposal(index.complete(frozen.manifest(), frozen.transaction()), digest());
+    }
+
+    /** Verify the independent assigned observer before reconciling the one original durable publication. */
+    public LanceCompactionAuthority.IndexedFinalReceipts verifyIndexedObserver(
+            LanceFinalizationPlanContext.Expected expected, LanceCompactionAuthority.StageSource original,
+            LanceCompactionAuthority.FinalPublication publication, String registeredWorker,
+            WorkerExecutionIdentity live) {
+        requireJoinedIdentity(expected.role().invocation(), expected.role().assignment(), expected.identity(),
+                registeredWorker, live);
+        requireIndexedInvocation(expected, original);
+        LanceCompactionAuthority.requireOriginalWorkerPair(expected.role().assignment(),
+                Optional.ofNullable(expected.originalProducer()));
+        if (!(outcome instanceof Observation observation) || observation.index() == null
+                || observation.observed().settledGroups() != 1 || !publication.identity().equals(expected.identity())) {
+            throw new IllegalArgumentException("Joined observer differs from its original indexed rewrite");
+        }
+        var accepted = expected.source();
+        if (observation.observed().version() != Math.addExact(accepted.version(), 1)
+                || !Sha256Digests.equalSha256(observation.observed().parentManifestSha256(),
+                        HexFormat.of().formatHex(accepted.manifestSha256()))
+                || !Sha256Digests.equalSha256(observation.observed().schemaSha256(),
+                        HexFormat.of().formatHex(accepted.schemaSha256()))) {
+            throw new IllegalArgumentException("Indexed observer differs from its original source version or schema");
+        }
+        var index = observation.index();
+        var proof = publication.reopenVerifiedIndexedMetadata(original, index.objects());
+        if (!proof.successor().equals(index.successor()) || proof.fieldId() != index.fieldId()
+                || !Sha256Digests.equalSha256(observation.observed().manifestSha256(),
+                        proof.metadata().manifest().sha256())
+                || !Sha256Digests.equalSha256(observation.observed().transactionSha256(),
+                        proof.metadata().transaction().sha256())) {
+            throw new IllegalArgumentException("Indexed observer differs from its independently reopened successor");
+        }
+        return proof;
+    }
+
+    private static void requireIndexedInvocation(LanceFinalizationPlanContext.Expected expected,
+            LanceCompactionAuthority.StageSource original) {
+        var originalRequest = expected.role().assignment().digest(
+                expected.request(), expected.readPlan(), expected.identity(), original, expected.profile());
+        if (original.btreeContributor().isEmpty() || !MessageDigest.isEqual(
+                expected.role().invocation().requestSha256(), HexFormat.of().parseHex(originalRequest))) {
+            throw new IllegalArgumentException("Joined index proof differs from its recorded indexed invocation");
+        }
     }
 
     /** Joined result proof, not provider acknowledgment or an accepted snapshot. */

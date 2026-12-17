@@ -462,10 +462,49 @@ class LanceOrdinaryPlanResultTest {
         assertThat(owned.metadata().manifest()).isEqualTo(manifest);
         assertThat(owned.indexMembers()).containsExactly(data);
         assertThat(owned.inventorySha256()).isEqualTo(proof.inventory().verifyJoined(settled, settled));
+        assertIndexedObserverEvidence(context, source, catalogPublication, recovered, settled);
         assertThatThrownBy(() -> catalogPublication.reopenVerifiedMetadata())
                 .hasMessageContaining("two original verified objects");
         assertThatThrownBy(() -> actual.verifyIndexedProducer(context, source, lease.observer().workerId(),
                 lease.observer().identity())).hasMessageContaining("incarnation");
+    }
+
+    private static void assertIndexedObserverEvidence(LanceFinalizationPlanContext.Expected producer,
+            LanceCompactionAuthority.StageSource source, LanceCompactionAuthority.FinalPublication publication,
+            LanceCompactionAuthority.IndexedFinalReceipts recovered,
+            List<CatalogObjectMembership.ExactReceipt> receipts) throws IOException {
+        var assignment = producer.role().assignment();
+        var lease = new LanceCompactionFinalWorkerLease(assignment.owner(), assignment.controlEpoch(),
+                assignment.deadlineEpochMs(), assignment.producer(), assignment.observer(),
+                LanceFinalizationRole.OBSERVER, assignment.readBytes(), assignment.memoryBytes());
+        var requestHash = lease.digest(producer.request(), producer.readPlan(), producer.identity(), source, profile());
+        var original = producer.role().invocation();
+        var invocation = new SourcePrepareInvocation(original.executionId(), original.fingerprint(), "c".repeat(32),
+                0, "", "https://observer.example.invalid:8443/internal", HexFormat.of().parseHex(requestHash));
+        var expected = new LanceFinalizationPlanContext.Expected(producer.request(), producer.profile(),
+                producer.readPlan(), producer.identity(), producer.receiptProtocol(),
+                new LanceFinalizationCatalogExchange.RoleInput(lease, invocation), assignment);
+        var observed = new LanceCompactionVerifiedClosure.Observed(5, 21, 1, MANIFEST, SCHEMA, MANIFEST, SCHEMA,
+                List.of(), List.of(new CatalogObjectMembership.Required(ROOT + "/data/next.lance", 17)));
+        var ordered = receipts.stream().sorted(java.util.Comparator.comparing(
+                CatalogObjectMembership.ExactReceipt::uri)).toList();
+        var observer = lease.target();
+        var reads = new LanceCompactionFinalJoin.PhysicalReads(32, 32, 1, 0, 0);
+        var index = new LanceCompactionFinalJoin.ObservedIndex(recovered.successor(), recovered.fieldId(), ordered);
+        var joined = new LanceCompactionFinalJoin(invocation.invocationId(), requestHash, observer, reads,
+                new LanceCompactionFinalJoin.Observation(observed, index));
+        var wire = LanceCompactionFinalReply.encode(joined);
+        var reopened = LanceCompactionFinalReply.decode(wire, LanceFinalizationRole.OBSERVER);
+        assertThat(reopened.verifyIndexedObserver(expected, source, publication, observer.workerId(),
+                observer.identity()).inventorySha256()).isEqualTo(recovered.inventorySha256());
+        assertThatThrownBy(() -> reopened.verifyOriginal(invocation, lease, producer.identity(),
+                observer.workerId(), observer.identity())).hasMessageContaining("Ordinary finalization");
+        var wrongIndex = new LanceCompactionFinalJoin.ObservedIndex(recovered.successor(),
+                recovered.fieldId() + 1, ordered);
+        var wrong = new LanceCompactionFinalJoin(invocation.invocationId(), requestHash, observer, reads,
+                new LanceCompactionFinalJoin.Observation(observed, wrongIndex));
+        assertThatThrownBy(() -> wrong.verifyIndexedObserver(expected, source, publication, observer.workerId(),
+                observer.identity())).hasMessageContaining("independently reopened successor");
     }
 
     private static void assertRewrittenIndexReceipts(LanceCompactionAuthority.StageSource source,
