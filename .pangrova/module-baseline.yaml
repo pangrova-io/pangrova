@@ -3212,6 +3212,7 @@ artifacts:
       pangrova-persistence-jdbc-api: compile
       pangrova-persistence-jdbc-support: compile
       pangrova-persistence-query-api: compile
+      pangrova-protocol: compile
       pangrova-query: compile
       pangrova-schema-migrations: test
       pangrova-security-api: test
@@ -3227,6 +3228,7 @@ artifacts:
         - pangrova-persistence-jdbc-api
         - pangrova-persistence-jdbc-support
         - pangrova-persistence-query-api
+        - pangrova-protocol
         - pangrova-query
         - pangrova-security-codec
       test:
@@ -3236,6 +3238,7 @@ artifacts:
         - pangrova-governance-api
         - pangrova-persistence-jdbc-api
         - pangrova-persistence-query-api
+        - pangrova-protocol
         - pangrova-query
         - pangrova-security-api
         - pangrova-security-codec

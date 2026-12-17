@@ -44,7 +44,9 @@ final class ShuffleReadLease implements AutoCloseable {
     }
 
     @FunctionalInterface
-    private interface Renewal { long grant(UUID pin); }
+    private interface Renewal {
+        long grant(UUID pin);
+    }
 
     void requireLive(long nowMillis) {
         if (closed) throw new SecurityException("shuffle read pin is closed or expired");
