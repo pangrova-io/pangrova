@@ -62,6 +62,38 @@ class TrainingDatasetsResourceTest {
     }
 
     @Test
+    void retainedBlobRestPreservesExactSourceAndDistinctBinaryEmptyAndNull() {
+        var request = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobWindow("media", 7, 0, 0);
+        var source = "a".repeat(64);
+        var manifest = "b".repeat(64);
+        var empty = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobPage(
+                0, com.google.protobuf.ByteString.EMPTY);
+        var bytes = com.google.protobuf.ByteString.copyFrom(new byte[] {0, (byte) 0xff});
+        var data = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobPage(2, bytes);
+        var withData = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobWindow("media", 7, 0, 2);
+        var nullCell = TrainingDatasetsResource.BlobWindowResponse.from(
+                new TrainingDatasetReadService.RetainedBlobWindow(manifest, request.response(source, Optional.empty())));
+        var emptyCell = TrainingDatasetsResource.BlobWindowResponse.from(
+                new TrainingDatasetReadService.RetainedBlobWindow(manifest, request.response(source, Optional.of(empty))));
+        var dataCell = TrainingDatasetsResource.BlobWindowResponse.from(
+                new TrainingDatasetReadService.RetainedBlobWindow(manifest, withData.response(source, Optional.of(data))));
+        var mapper = JsonMapperFactory.create();
+        com.fasterxml.jackson.databind.JsonNode json = mapper.valueToTree(dataCell);
+        assertThat(json.size()).isEqualTo(5);
+        assertThat(json.get("manifestSha256").textValue()).isEqualTo(manifest);
+        assertThat(json.get("sourceManifestSha256").textValue()).isEqualTo(source);
+        assertThat(json.get("isNull").booleanValue()).isFalse();
+        assertThat(json.get("sizeBytes").longValue()).isEqualTo(2);
+        assertThat(Base64.getDecoder().decode(json.get("dataBase64").textValue())).isEqualTo(bytes.toByteArray());
+        assertThat(nullCell.isNull()).isTrue();
+        assertThat(nullCell.sizeBytes()).isNull();
+        assertThat(nullCell.dataBase64()).isNull();
+        assertThat(emptyCell.isNull()).isFalse();
+        assertThat(emptyCell.sizeBytes()).isZero();
+        assertThat(emptyCell.dataBase64()).isEmpty();
+    }
+
+    @Test
     void pageMetadataContainsOnlyExactGlobalRangeEchoAndBoundedCounters() throws Exception {
         var mapper = JsonMapperFactory.create();
         var body = mapper.readTree(BODY);

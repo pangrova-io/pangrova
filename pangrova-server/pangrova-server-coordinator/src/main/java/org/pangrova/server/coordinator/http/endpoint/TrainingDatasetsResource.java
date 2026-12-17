@@ -353,11 +353,8 @@ public final class TrainingDatasetsResource {
         var scope = parseBlobWindow(request);
         var caller = session(context);
         reads.readRetainedBlob(key(caller, catalog, schema, name, version), scope.manifestSha256(),
-                scope.window(), caller).whenComplete((result, failure) -> {
-                    if (failure == null) response.resume(noStore(Response.ok(result)).build());
-                    else response.resume(failure instanceof CompletionException && failure.getCause() != null
-                            ? failure.getCause() : failure);
-                });
+                scope.window(), caller).thenApply(BlobWindowResponse::from)
+                .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
     }
 
     /** Opens a bounded Blob window from a public snapshot under current Dataset and source authority. */
@@ -372,7 +369,19 @@ public final class TrainingDatasetsResource {
             throw new jakarta.ws.rs.NotFoundException("Public Dataset Blob window is unavailable");
         }
         reads.readPublicRetainedBlob(key(caller, catalog, schema, name, version), scope.manifestSha256(),
-                scope.window(), caller).whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+                scope.window(), caller).thenApply(BlobWindowResponse::from)
+                .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+    }
+
+    /** REST keeps its existing wire shape; the retained source returns joined binary, not JSON. */
+    record BlobWindowResponse(String manifestSha256, String sourceManifestSha256, boolean isNull,
+            Long sizeBytes, String dataBase64) {
+        static BlobWindowResponse from(TrainingDatasetReadService.RetainedBlobWindow result) {
+            var window = result.window();
+            return new BlobWindowResponse(result.manifestSha256(), window.sourceManifestSha256(), window.isNull(),
+                    window.sizeBytes().orElse(null), window.bytes().map(bytes ->
+                            java.util.Base64.getEncoder().encodeToString(bytes.toByteArray())).orElse(null));
+        }
     }
 
     record BlobWindowRequest(String manifestSha256,

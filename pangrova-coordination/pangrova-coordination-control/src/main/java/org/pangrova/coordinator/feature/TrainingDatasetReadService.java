@@ -763,9 +763,7 @@ public final class TrainingDatasetReadService {
                     selected.requireReadableAt(clock.instant());
                     var joined = window.response(
                             java.util.HexFormat.of().formatHex(selected.publication().manifestSha256()), page);
-                    return new RetainedBlobWindow(manifestSha256, joined.sourceManifestSha256(), joined.isNull(),
-                            joined.sizeBytes().orElse(null), joined.bytes().map(bytes ->
-                                    java.util.Base64.getEncoder().encodeToString(bytes.toByteArray())).orElse(null));
+                    return new RetainedBlobWindow(manifestSha256, joined);
                 });
     }
 
@@ -789,8 +787,8 @@ public final class TrainingDatasetReadService {
                 source.name(), target, selected.publication(), window, identity, Optional.of(selectedWorker));
     }
 
-    public record RetainedBlobWindow(String manifestSha256, String sourceManifestSha256, boolean isNull,
-            Long sizeBytes, String dataBase64) {}
+    /** Exact source and binary window; serialization belongs to the consuming transport. */
+    public record RetainedBlobWindow(String manifestSha256, NativeDatasetReadReceiptPort.JoinedBlobWindow window) {}
 
     private <T> CompletionStage<T> runDatasetMetadataQuery(QuerySession caller, String label,
             MetadataSubmitter submitter, BiFunction<QuerySession, Instant, T> action) {
