@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
@@ -18,7 +19,16 @@ import java.util.Optional;
 public final class RetainedBlobReads {
     private RetainedBlobReads() {}
 
-    /** Pins only the selected S3 publication; release follows a joined Worker response. */
+    /** A local check of the retained row population ended the read before any Worker request. */
+    static final class AbsentBeforeDispatch extends IllegalArgumentException {
+        private static final long serialVersionUID = 1L;
+
+        AbsentBeforeDispatch() {
+            super("Unknown stable Blob row");
+        }
+    }
+
+    /** Pins only the selected S3 publication; release follows a joined response or proven non-dispatch. */
     public static Optional<BlobPage> readPinnedS3(NativeDatasetReadReceiptPort port, ConnectorMetadata metadata,
             ConnectorSession session, QualifiedTableName name, SourceTableKey target, AcceptedSourceSnapshot snapshot,
             BlobWindow window, TableIdentity identity, Optional<RetainedReadWorker> worker) {
@@ -30,9 +40,18 @@ public final class RetainedBlobReads {
         var provider = metadata.getRetainedSnapshotPinProvider(session).orElseThrow();
         var owner = SnapshotPinOwner.forBlobRead(query.queryId());
         provider.pinRetainedSnapshot(name.catalog(), name.schema(), name.table(), version, owner, identity);
+        Runnable release = () -> provider.unpinRetainedSnapshot(
+                name.catalog(), name.schema(), name.table(), version, owner, identity);
+        Optional<BlobPage> page;
+        try {
+            page = port.readBlobWindow(session, target, owner, snapshot, window, worker);
+        } catch (AbsentBeforeDispatch absent) {
+            var failure = new IllegalArgumentException(absent.getMessage(), absent);
+            ResourceCloser.closeAll(failure, release);
+            throw failure;
+        }
         // An uncertain Worker outcome keeps the exact query pin until recovery proves drain.
-        var page = port.readBlobWindow(session, target, owner, snapshot, window, worker);
-        provider.unpinRetainedSnapshot(name.catalog(), name.schema(), name.table(), version, owner, identity);
+        release.run();
         return page;
     }
 }

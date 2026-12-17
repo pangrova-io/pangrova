@@ -1150,7 +1150,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         try (var operation = query.enterOperation()) {
             var owner = retainedReadOwner(session, key, pin, snapshot);
             var worker = target.map(this::resolveRetainedReadWorker);
-            var cell = locateBlob(session, key, pin, snapshot, stages, window.rowId(), window.column(), worker);
+            var field = stages.retainedBlobField(key, pin, snapshot);
+            if (window.rowId() >= field.rows()) {
+                throw new RetainedBlobReads.AbsentBeforeDispatch();
+            }
+            var cell = locateBlob(session, key, pin, snapshot, field, window.rowId(), window.column(), worker);
             var result = cell.window(session, window);
             worker.ifPresent(this::currentOriginalReadWorker);
             requireOwner(owner.fencer(), owner.anchor(), query.queryId());
@@ -1212,13 +1216,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private BlobCell locateBlob(ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin,
             AcceptedSourceSnapshot snapshot, org.pangrova.protocol.catalog.LanceBlobStageAuthority stages,
             long stableRowId, String column) {
-        return locateBlob(session, key, pin, snapshot, stages, stableRowId, column, Optional.empty());
+        return locateBlob(session, key, pin, snapshot, stages.retainedBlobField(key, pin, snapshot),
+                stableRowId, column, Optional.empty());
     }
 
     private BlobCell locateBlob(ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin,
-            AcceptedSourceSnapshot snapshot, org.pangrova.protocol.catalog.LanceBlobStageAuthority stages,
+            AcceptedSourceSnapshot snapshot, LanceBlobStageEvidence.AcceptedField field,
             long stableRowId, String column, Optional<WorkerInfo> worker) {
-        var field = stages.retainedBlobField(key, pin, snapshot);
         var budget = SplitPlanningBudget.standard();
         var located = RetainedBlobPartitionLookup.locate(stableRowId, field.rows(), budget,
                 (after, limit) -> scan(session, snapshot, after, limit, budget,

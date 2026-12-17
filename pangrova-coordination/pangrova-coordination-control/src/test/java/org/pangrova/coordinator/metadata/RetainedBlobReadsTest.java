@@ -45,6 +45,21 @@ class RetainedBlobReadsTest {
     }
 
     @Test
+    void rowOutsideThePinnedVersionReleasesThePinWithoutWaitingForWorkerDrain() {
+        var fixture = new Fixture(new RetainedBlobReads.AbsentBeforeDispatch(), Optional.empty());
+        assertThatThrownBy(fixture::read).isExactlyInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Unknown stable Blob row");
+        assertThat(fixture.calls).containsExactly("pinRetainedSnapshot", "worker", "unpinRetainedSnapshot");
+    }
+
+    @Test
+    void unknownFailureDuringWorkerReadDoesNotReleaseThePinnedVersion() {
+        var fixture = new Fixture(new IllegalArgumentException("Worker rejected request"), Optional.empty());
+        assertThatThrownBy(fixture::read).hasMessage("Worker rejected request");
+        assertThat(fixture.calls).containsExactly("pinRetainedSnapshot", "worker");
+    }
+
+    @Test
     void qualifiedDatasetPassesTheAdmittedIncarnationToTheOriginalReadPort() {
         var target = new RetainedReadWorker("worker", "domain", "process", "c".repeat(64));
         var fixture = new Fixture(false, Optional.of(target));
@@ -54,7 +69,7 @@ class RetainedBlobReadsTest {
 
     private static final class Fixture {
         private final List<String> calls = new ArrayList<>();
-        private final boolean workerPending;
+        private final RuntimeException workerFailure;
         private final Optional<RetainedReadWorker> admittedWorker;
 
         private Fixture(boolean workerPending) {
@@ -62,7 +77,11 @@ class RetainedBlobReadsTest {
         }
 
         private Fixture(boolean workerPending, Optional<RetainedReadWorker> admittedWorker) {
-            this.workerPending = workerPending;
+            this(workerPending ? new IllegalStateException("Worker response pending") : null, admittedWorker);
+        }
+
+        private Fixture(RuntimeException workerFailure, Optional<RetainedReadWorker> admittedWorker) {
+            this.workerFailure = workerFailure;
             this.admittedWorker = admittedWorker;
         }
 
@@ -97,7 +116,7 @@ class RetainedBlobReadsTest {
                 assertThat(java.util.Arrays.copyOfRange(args, 1, args.length))
                         .containsExactly(target, owner, accepted, window, admittedWorker);
                 calls.add("worker");
-                if (workerPending) throw new IllegalStateException("Worker response pending");
+                if (workerFailure != null) throw workerFailure;
                 return Optional.of(new BlobPage(5, ByteString.copyFromUtf8("ab")));
             });
             return RetainedBlobReads.readPinnedS3(port, metadata, session,
