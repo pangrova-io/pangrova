@@ -238,7 +238,7 @@ pub(super) async fn observe_exact_indexed_successor(
     let original_inventory = original.index_inventory_page(
         original.manifest_sha256, 0, index_query::MAX_QUERY_FRAGMENTS,
     ).await?;
-    let [old] = original_inventory.segments.as_slice() else {
+    let [old] = original_inventory.segments else {
         return Err(invalid("Indexed observation requires one retained BTree"));
     };
     let [field] = old.fields.as_slice() else {
@@ -254,7 +254,7 @@ pub(super) async fn observe_exact_indexed_successor(
     let candidate_inventory = candidate.index_inventory_page(
         candidate.manifest_sha256, 0, index_query::MAX_QUERY_FRAGMENTS,
     ).await?;
-    let [new] = candidate_inventory.segments.as_slice() else {
+    let [new] = candidate_inventory.segments else {
         return Err(invalid("Indexed observation requires exactly one successor BTree"));
     };
     if candidate_inventory.next_offset.is_some() || new.uuid != successor || new.fields.as_slice() != [*field] {
