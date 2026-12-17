@@ -68,6 +68,24 @@ class RetainedBlobReadsTest {
         assertThat(fixture.calls).containsExactly("pinRetainedSnapshot", "worker", "unpinRetainedSnapshot");
     }
 
+    @Test
+    void joinedNullBlobIsNotAnUnconfirmedReadAndReleasesOnlyItsOwnHold() {
+        var released = new ArrayList<String>();
+        assertThat(RetainedBlobReads.joinedWindow(Optional::empty, () -> released.add("window"))).isEmpty();
+        assertThat(released).containsExactly("window");
+    }
+
+    @Test
+    void rowAbsentRemainsThePrimaryFailureIfItsProvenUnusedHoldCannotBeReleased() {
+        var releaseFailure = new IllegalStateException("hold cleanup not confirmed");
+        assertThatThrownBy(() -> RetainedBlobReads.joinedWindow(() -> {
+            throw new RetainedBlobAbsentException();
+        }, () -> {
+            throw releaseFailure;
+        })).isExactlyInstanceOf(IllegalArgumentException.class).hasMessage("Unknown stable Blob row")
+                .satisfies(failure -> assertThat(failure.getSuppressed()).containsExactly(releaseFailure));
+    }
+
     private static final class Fixture {
         private final List<String> calls = new ArrayList<>();
         private final RuntimeException workerFailure;

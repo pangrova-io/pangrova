@@ -1198,19 +1198,22 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var publication = SourceRetentionIdentity.from(snapshot);
         try (var operation = query.enterOperation()) {
             var field = authority.pinOriginalOssBlobWindow(scope, publication);
-            var owner = retainedReadOwner(session, key, pin, snapshot);
-            var budget = SplitPlanningBudget.standard();
-            var located = locateOriginalOssBlob(snapshot, window.rowId(), field.rows(), budget,
-                    query.queryId(), owner, qualified);
-            var descriptor = blobPartition(snapshot, located.page(), located.partition());
-            var cell = openRetainedBlobCell(session, key, pin, snapshot, descriptor, located.offset(),
-                    window.rowId(), field.id(), window.column(), Optional.of(qualified));
-            var result = cell.window(session, window);
-            requireOwner(owner.fencer(), owner.anchor(), query.queryId());
-            // The window owns a separate hold. Never release the parent write's media pin.
-            // An unconfirmed Native operation must keep its hold until recovery proves drain.
-            sourceCatalog.unpinRetainedSnapshot(key, publication, pin);
-            return result;
+            return RetainedBlobReads.joinedWindow(() -> {
+                if (window.rowId() >= field.rows()) {
+                    throw new RetainedBlobAbsentException();
+                }
+                var owner = retainedReadOwner(session, key, pin, snapshot);
+                var budget = SplitPlanningBudget.standard();
+                var located = locateOriginalOssBlob(snapshot, window.rowId(), field.rows(), budget,
+                        query.queryId(), owner, qualified);
+                var descriptor = blobPartition(snapshot, located.page(), located.partition());
+                var cell = openRetainedBlobCell(session, key, pin, snapshot, descriptor, located.offset(),
+                        window.rowId(), field.id(), window.column(), Optional.of(qualified));
+                var result = cell.window(session, window);
+                currentOriginalReadWorker(qualified);
+                requireOwner(owner.fencer(), owner.anchor(), query.queryId());
+                return result;
+            }, () -> sourceCatalog.unpinRetainedSnapshot(key, publication, pin));
         }
     }
 

@@ -15,6 +15,7 @@ import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobPage;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobWindow;
 
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /** One bounded S3 Blob read under the caller's already-admitted query and exact source selection. */
 public final class RetainedBlobReads {
@@ -34,9 +35,14 @@ public final class RetainedBlobReads {
         provider.pinRetainedSnapshot(name.catalog(), name.schema(), name.table(), version, owner, identity);
         Runnable release = () -> provider.unpinRetainedSnapshot(
                 name.catalog(), name.schema(), name.table(), version, owner, identity);
+        return joinedWindow(() -> port.readBlobWindow(session, target, owner, snapshot, window, worker), release);
+    }
+
+    /** Release only the window's own hold after a join, or a row check proven before dispatch. */
+    static Optional<BlobPage> joinedWindow(Supplier<Optional<BlobPage>> read, Runnable release) {
         Optional<BlobPage> page;
         try {
-            page = port.readBlobWindow(session, target, owner, snapshot, window, worker);
+            page = read.get();
         } catch (RetainedBlobAbsentException absent) {
             var failure = new IllegalArgumentException(absent.getMessage(), absent);
             ResourceCloser.closeAll(failure, release);
