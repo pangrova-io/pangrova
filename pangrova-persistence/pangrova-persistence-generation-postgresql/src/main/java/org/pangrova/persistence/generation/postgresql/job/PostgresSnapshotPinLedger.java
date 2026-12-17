@@ -74,7 +74,9 @@ final class PostgresSnapshotPinLedger {
               AND (p.cleanup_retry_at IS NULL OR p.cleanup_retry_at<=?)
               AND NOT EXISTS (SELECT 1 FROM artifact_snapshot_pin_references r
                   WHERE r.tenant_id=p.tenant_id AND r.pin_owner=p.pin_owner)
-              AND NOT (%s)
+              AND NOT (\
+            """ + HAS_PUBLISHED_OUTPUT_OBLIGATION + """
+            )
               AND (
                 p.state='RELEASING'
                 OR (p.job_id IS NULL AND p.created_at<=? AND NOT EXISTS (
@@ -107,7 +109,7 @@ final class PostgresSnapshotPinLedger {
                                             WHERE m.index_id=d.index_id AND m.generation=p.generation
                                               AND m.state='ACTIVE')))))))
                 ))
-            """.formatted(HAS_PUBLISHED_OUTPUT_OBLIGATION);
+            """;
     private static final String CLEANUP_PINS_SQL = "SELECT " + QUALIFIED_COLUMNS
             + CLEANUP_ELIGIBILITY_SQL + " ORDER BY COALESCE(p.cleanup_retry_at,p.created_at),"
             + "p.created_at,p.tenant_id,p.pin_owner LIMIT ?";
