@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.TreeMap;
 import java.util.UUID;
 
 /** The indexed members of one joined original SDK compaction candidate, not a placement or publication grant. */
@@ -70,6 +71,50 @@ public final class LanceCompactionIndexCandidate {
             prior = uri;
         }
         return members;
+    }
+
+    /** Recover only an already frozen original roster from its live publication ledger. */
+    public static CompleteInventory reopen(LanceCompactionAuthority.StageSource source,
+            LanceCompactionAuthority.FinalIdentity identity, List<Output> recorded) {
+        var original = source.btreeContributor().orElseThrow(() ->
+                new IllegalArgumentException("Indexed final inventory has no original BTree input"));
+        int metadataFiles = 2;
+        if (recorded.size() <= metadataFiles || recorded.size() > MAX_FILES + metadataFiles) {
+            throw new IllegalArgumentException("Indexed final inventory exceeds its original output count");
+        }
+        var byUri = new TreeMap<String, Output>();
+        for (var output : recorded) {
+            if (byUri.putIfAbsent(output.uri(), output) != null) {
+                throw new IllegalArgumentException("Indexed final inventory repeats an original output");
+            }
+        }
+        var manifest = metadata(byUri.remove(identity.manifestUri()));
+        var transaction = metadata(byUri.remove(identity.transactionUri()));
+        var index = List.copyOf(byUri.values());
+        var successor = successor(identity.root(), index.get(0).uri());
+        return freeze(source, identity, successor, original.fieldId(), index).complete(manifest, transaction);
+    }
+
+    private static LanceCompactionFinalJoin.Metadata metadata(Output output) {
+        if (output == null) {
+            throw new IllegalArgumentException("Indexed final inventory lacks the original metadata pair");
+        }
+        return new LanceCompactionFinalJoin.Metadata(output.uri(), output.bytes(), output.sha256());
+    }
+
+    private static UUID successor(String root, String uri) {
+        String prefix = root + "/_indices/";
+        if (!uri.startsWith(prefix)) {
+            throw new IllegalArgumentException("Expected one original successor index directory");
+        }
+        int end = uri.indexOf('/', prefix.length());
+        if (end < 0) throw new IllegalArgumentException("Expected one original successor index directory");
+        String segment = uri.substring(prefix.length(), end);
+        var successor = UUID.fromString(segment);
+        if (!successor.toString().equals(segment)) {
+            throw new IllegalArgumentException("Expected a canonical successor BTree contributor");
+        }
+        return successor;
     }
 
     public LanceCompactionAuthority.FinalIdentity finalIdentity() { return finalIdentity; }

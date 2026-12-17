@@ -403,6 +403,32 @@ class LanceOrdinaryPlanResultTest {
         var proof = actual.verifyIndexedProducer(context, source, producer.workerId(), producer.identity());
         assertThat(proof.inventory().index().successor()).isEqualTo(successor);
         assertThat(proof.inventory().outputs()).hasSize(3);
+        var initial = new LanceFinalizationObjectExchange.IndexedReserve(
+                frozen.manifest(), frozen.transaction(), index);
+        var initialWire = CompactionStageFrames.encode(initial, LanceFinalizationObjectExchange.MAX_REPLY_BYTES);
+        var initialRoster = initialWire.read(LanceFinalizationObjectExchange.IndexedReserve.class);
+        assertThat(initialRoster.freeze(source, identity).outputs())
+                .containsExactlyElementsOf(proof.inventory().outputs());
+        var originalManifest = frozen.manifest();
+        var manifestSlot = new MaintenanceStageObjectAuthority.Output(
+                originalManifest.uri(), originalManifest.bytes(), originalManifest.sha256());
+        var recorded = new java.util.ArrayList<>(proof.inventory().outputs());
+        java.util.Collections.reverse(recorded);
+        var reopen = LanceCompactionIndexCandidate.reopen(source, identity, recorded);
+        assertThat(reopen.outputs()).containsExactlyElementsOf(proof.inventory().outputs());
+        assertThatThrownBy(() -> LanceCompactionIndexCandidate.reopen(source, identity, List.of(
+                manifestSlot,
+                index.members().get(0), index.members().get(0)))).hasMessageContaining("repeats an original output");
+        assertThatThrownBy(() -> LanceCompactionIndexCandidate.reopen(source, identity, List.of(
+                manifestSlot,
+                index.members().get(0), new MaintenanceStageObjectAuthority.Output(
+                        ROOT + "/_indices/" + successor + "/aux.lance", 32, SCHEMA))))
+                .hasMessageContaining("lacks the original metadata pair");
+        var secondIndex = new MaintenanceStageObjectAuthority.Output(
+                ROOT + "/_indices/" + proof.inventory().index().original().segment() + "/other.lance", 32, SCHEMA);
+        recorded.add(secondIndex);
+        assertThatThrownBy(() -> LanceCompactionIndexCandidate.reopen(source, identity, recorded))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThat(proof.responseSha256()).hasSize(32);
         var data = exact("_indices/" + successor + "/pages.lance", 75, MANIFEST);
         var manifest = exact(identity.manifestUri().substring(ROOT.length() + 1), 256, MANIFEST);
