@@ -330,6 +330,7 @@ class LanceFinalizationSequenceTest {
                 fixture.pair.producer().origin().resolve(LanceCompactionFinalCommand.PATH), observer.lease(),
                 fixture.pair.observer().origin().resolve(LanceCompactionFinalCommand.PATH));
         var reads = new AtomicInteger();
+        var recorded = new java.util.concurrent.atomic.AtomicReference<>(original);
         var catalog = port(LanceCompactionAuthority.class, (ignored, method, args) -> {
             assertThat(method.getName()).isEqualTo("finalAssignment");
             assertThat(args[0]).isEqualTo(producer.admission());
@@ -337,7 +338,7 @@ class LanceFinalizationSequenceTest {
             assertThat(args[2]).isEqualTo(producer.request());
             assertThat(args[3]).isEqualTo(Optional.empty());
             reads.incrementAndGet();
-            return Optional.of(original);
+            return Optional.of(recorded.get());
         });
         var readOnly = new LanceQualifiedFinalization(new LanceFinalizationPeerEnrollments(List.of(), () -> {
             throw new AssertionError("Original durable roles must not select or contact a live Worker");
@@ -350,6 +351,29 @@ class LanceFinalizationSequenceTest {
         assertThat(readOnly.originalAssignment(catalog, producer.admission(), producer.reservation(),
                 producer.request(), grants, () -> {})).isEqualTo(original);
         assertThat(reads).hasValue(1);
+
+        var contributor = new LanceCompactionAuthority.StageSource.BTreeContributor(new UUID(0, 7), 1, "a".repeat(64));
+        var indexedProducer = new LanceCompactionFinalWorkerLease(grants.owner(), grants.controlEpoch(),
+                grants.deadlineEpochMs(), producer.lease().producer(), producer.lease().observer(),
+                LanceFinalizationRole.PRODUCER, MIB, 32 * MIB, contributor, 4096);
+        var indexedObserver = new LanceCompactionFinalWorkerLease(grants.owner(), grants.controlEpoch(),
+                grants.deadlineEpochMs(), observer.lease().producer(), observer.lease().observer(),
+                LanceFinalizationRole.OBSERVER, MIB, 32 * MIB, contributor);
+        var indexed = new LanceCompactionFinalAssignment(indexedProducer, original.producerEndpoint(),
+                indexedObserver, original.observerEndpoint());
+        recorded.set(indexed);
+        var indexedGrants = new LanceQualifiedFinalization.Grants(grants.owner(), grants.controlEpoch(),
+                grants.deadlineEpochMs(), MIB, MIB, 32 * MIB, 4096);
+        assertThat(readOnly.originalAssignment(catalog, producer.admission(), producer.reservation(),
+                producer.request(), indexedGrants, contributor, () -> {})).isEqualTo(indexed);
+        var changed = new LanceQualifiedFinalization.Grants(grants.owner(), grants.controlEpoch(),
+                grants.deadlineEpochMs(), MIB, MIB, 32 * MIB, 4097);
+        assertThatThrownBy(() -> readOnly.originalAssignment(catalog, producer.admission(), producer.reservation(),
+                producer.request(), changed, contributor, () -> {}))
+                .hasMessageContaining("original indexed spill grant");
+        assertThatThrownBy(() -> readOnly.originalAssignment(catalog, producer.admission(), producer.reservation(),
+                producer.request(), grants, contributor, () -> {})).hasMessageContaining("no bounded producer spill");
+
     }
 
     @Test

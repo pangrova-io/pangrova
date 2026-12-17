@@ -230,6 +230,27 @@ class LanceCompactionFinalJoinTest {
         }
     }
 
+    @Test
+    void originalTaskSealRejectsAChangedIndexedProducerSpillAmount() {
+        var original = lease(64, LanceFinalizationRole.PRODUCER);
+        var owner = original.owner();
+        var contributor = new LanceCompactionAuthority.StageSource.BTreeContributor(new UUID(0, 7), 1, INTENT);
+        var bound = new LanceCompactionFinalWorkerLease(owner, original.controlEpoch(), original.deadlineEpochMs(),
+                PRODUCER, OBSERVER, original.role(), original.readBytes(), original.memoryBytes(), contributor, 4096);
+        var changed = new LanceCompactionFinalWorkerLease(owner, original.controlEpoch(), original.deadlineEpochMs(),
+                PRODUCER, OBSERVER, original.role(), original.readBytes(), original.memoryBytes(), contributor, 4097);
+        var locator = new LanceCompactionFinalCommand(1, original.role(), RUN, INTENT, INVOCATION, REQUEST);
+        var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(owner.executionId()).setTaskId(locator.taskId())
+                .setPlanEpoch(1).setFencingToken(1).setControlEpoch(bound.controlEpoch())
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
+                        .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken()))
+                .setWorkerExecutionIdentity(PRODUCER.identity().toProto()).build();
+        var seal = locator.seal(attempt, bound);
+        locator.requireSeal(seal, bound);
+        assertThatThrownBy(() -> locator.requireSeal(seal, changed))
+                .hasMessageContaining("original task admission seal");
+    }
+
     private static LanceCompactionFinalWorkerLease observerLease(LanceCompactionFinalWorkerLease original,
             ExecutionAnchor owner, long epoch, long deadline, long memory) {
         return new LanceCompactionFinalWorkerLease(owner, epoch, deadline, original.producer(), original.observer(),

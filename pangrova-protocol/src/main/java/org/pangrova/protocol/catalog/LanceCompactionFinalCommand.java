@@ -90,6 +90,10 @@ public record LanceCompactionFinalCommand(int version, LanceFinalizationRole rol
                 Sha256Digests.sha256Hex(attempt.toByteArray()), Long.toString(assignment.deadlineEpochMs())}) {
             Sha256Digests.updateUtf8Frame(digest, field);
         }
+        if (assignment.indexedSpillBytes() != 0) {
+            Sha256Digests.updateUtf8Frame(digest, "indexed-spill-v1");
+            Sha256Digests.updateUtf8Frame(digest, Long.toString(assignment.indexedSpillBytes()));
+        }
         var seal = TaskAdmissionSealRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current())
                 .setAttempt(attempt).setDeadlineEpochMs(assignment.deadlineEpochMs())
                 .setCanonicalRequestChecksum(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)

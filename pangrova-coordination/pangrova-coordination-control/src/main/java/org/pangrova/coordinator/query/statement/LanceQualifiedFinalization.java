@@ -179,7 +179,21 @@ public final class LanceQualifiedFinalization {
 
     /** Original immutable per-role grant. It does not allocate, renew or select an execution owner. */
     public record Grants(ExecutionAnchor owner, long controlEpoch, long deadlineEpochMs,
-            long producerReadBytes, long observerReadBytes, long memoryBytes) {}
+            long producerReadBytes, long observerReadBytes, long memoryBytes, long indexedProducerSpillBytes) {
+        public Grants(ExecutionAnchor owner, long controlEpoch, long deadlineEpochMs, long producerReadBytes,
+                long observerReadBytes, long memoryBytes) {
+            this(owner, controlEpoch, deadlineEpochMs, producerReadBytes, observerReadBytes, memoryBytes, 0);
+        }
+
+        long requireIndexedSpill(CompactionPlanningRequest request) {
+            long protocolLimit = org.pangrova.protocol.catalog.LanceScalarIndexProposal.MAX_INDEX_BYTES;
+            if (indexedProducerSpillBytes <= 0 || indexedProducerSpillBytes > request.budget().maxOutputBytesPerGroup()
+                    || indexedProducerSpillBytes > protocolLimit) {
+                throw new IllegalStateException("Original indexed finalization has no bounded producer spill grant");
+            }
+            return indexedProducerSpillBytes;
+        }
+    }
 
     /** Selects the qualified pair once under the original recorded planner; retries retain that exact pair. */
     public WorkerCompactionPlanningLease.PublicationInvoker originalPublisher(
@@ -249,25 +263,41 @@ public final class LanceQualifiedFinalization {
     LanceCompactionFinalAssignment originalAssignment(LanceCompactionAuthority authority,
             LanceCompactionAuthority.Admission admission, SourcePublicationReservation reservation,
             CompactionPlanningRequest request, Grants grants, Runnable current) {
+        return originalAssignment(authority, admission, reservation, request, grants, null, current);
+    }
+
+    /** For the admitted recorded contributor only; preserve the independently enrolled pair across recovery. */
+    LanceCompactionFinalAssignment originalAssignment(LanceCompactionAuthority authority,
+            LanceCompactionAuthority.Admission admission, SourcePublicationReservation reservation,
+            CompactionPlanningRequest request, Grants grants,
+            LanceCompactionAuthority.StageSource.BTreeContributor originalBTree, Runnable current) {
         current.run();
-        return authority.finalAssignment(admission, reservation, request, Optional.empty())
+        boolean indexed = originalBTree != null;
+        long spill = indexed ? grants.requireIndexedSpill(request) : 0;
+        var originalLocation = admission.source().reference().datasetUri();
+        var assignment = authority.finalAssignment(admission, reservation, request, Optional.empty())
                 .orElseGet(() -> {
-                    var originalLocation = admission.source().reference().datasetUri();
-                    var selected = peers.selectFor(originalLocation).orElseThrow(() ->
+                    var selected = peers.selectFor(originalLocation, indexed).orElseThrow(() ->
                             new IllegalStateException(
                                     "No independently qualified Lance pair for the original provider"));
                     current.run();
-                    peers.requireCurrentFor(selected, originalLocation);
+                    peers.requireCurrentFor(selected, originalLocation, indexed);
                     return authority.finalAssignment(admission, reservation, request,
-                            Optional.of(assignment(grants, selected))).orElseThrow();
+                            Optional.of(assignment(grants, selected, originalBTree, spill))).orElseThrow();
                 });
+        if (!Objects.equals(assignment.producer().indexedContributor(), originalBTree)
+                || assignment.producer().indexedSpillBytes() != spill) {
+            throw new IllegalStateException("Recovered Lance final roles changed their original indexed spill grant");
+        }
+        return assignment;
     }
 
-    private static LanceCompactionFinalAssignment assignment(Grants grants, LanceFinalizationWorkers.Pair pair) {
+    private static LanceCompactionFinalAssignment assignment(Grants grants, LanceFinalizationWorkers.Pair pair,
+            LanceCompactionAuthority.StageSource.BTreeContributor btree, long spill) {
         return new LanceCompactionFinalAssignment(
-                lease(grants, pair, LanceFinalizationRole.PRODUCER, grants.producerReadBytes()),
+                lease(grants, pair, LanceFinalizationRole.PRODUCER, grants.producerReadBytes(), btree, spill),
                 pair.producer().origin().resolve(LanceCompactionFinalCommand.PATH),
-                lease(grants, pair, LanceFinalizationRole.OBSERVER, grants.observerReadBytes()),
+                lease(grants, pair, LanceFinalizationRole.OBSERVER, grants.observerReadBytes(), btree, 0),
                 pair.observer().origin().resolve(LanceCompactionFinalCommand.PATH));
     }
 
@@ -276,9 +306,11 @@ public final class LanceQualifiedFinalization {
     }
 
     private static LanceCompactionFinalWorkerLease lease(Grants grants, LanceFinalizationWorkers.Pair pair,
-            LanceFinalizationRole role, long readBytes) {
+            LanceFinalizationRole role, long readBytes, LanceCompactionAuthority.StageSource.BTreeContributor btree,
+            long spill) {
         return new LanceCompactionFinalWorkerLease(grants.owner(), grants.controlEpoch(), grants.deadlineEpochMs(),
-                pair.producer().worker(), pair.observer().worker(), role, readBytes, grants.memoryBytes());
+                pair.producer().worker(), pair.observer().worker(), role, readBytes, grants.memoryBytes(),
+                btree, spill);
     }
 
     private static LanceCompactionAuthority.Admission admitted(CompactionPlanningRequest request,

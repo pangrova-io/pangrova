@@ -112,7 +112,12 @@ class LanceFinalizationWorkersTest {
         var qualified = new LanceFinalizationPeerEnrollments(List.of(first,
                 new LanceFinalizationPeerEnrollments.Enrollment(observer, indexedObserver, "d".repeat(64))),
                 () -> List.of(producer, observer));
-        assertThat(qualified.selectFor(s3, true)).isPresent();
+        var pair = qualified.selectFor(s3, true).orElseThrow();
+        qualified.requireCurrentFor(pair, s3, true);
+        assertThatThrownBy(() -> qualified.requireCurrentFor(pair, s3))
+                .hasMessageContaining("no longer the uniquely registered Worker");
+        assertThatThrownBy(() -> mixed.requireCurrentFor(pair, s3, true))
+                .hasMessageContaining("no longer the uniquely registered Worker");
         assertThat(qualified.selectFor(s3)).isEmpty();
         assertThat(qualified.selectFor("oss://bucket/warehouse/table", true)).isEmpty();
     }
