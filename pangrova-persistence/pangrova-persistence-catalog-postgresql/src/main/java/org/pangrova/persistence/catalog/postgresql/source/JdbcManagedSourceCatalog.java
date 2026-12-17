@@ -824,9 +824,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var original = requireOriginalCompactionSource(connection, admission, expected);
             requireFinalCompactionReservation(connection, reservation, expected, original);
             JdbcCatalogMaintenanceFence.requirePlanningCurrent(connection, deployment, request, expected);
-            var durable = completeCompactionInventory(connection, original.reference());
-            var source = LanceCompactionAuthority.StageSource.complete(original.reference(), request,
-                    durable.closure(), durable.data());
+            requireOriginalLanceAssignment(connection, dispatch);
+            var source = finalizationSource(connection, dispatch, original.reference());
             var identity = LanceCompactionAuthority.FinalIdentity.from(reservation,
                     originalCompactionStartedAt(connection, admission));
             var hex = java.util.HexFormat.of();
@@ -834,13 +833,26 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var producer = dispatch.originalProducer()
                     .map(value -> value.digest(request, admission, identity, source, dispatch.profile()))
                     .map(hex::parseHex);
-            requireOriginalLanceAssignment(connection, dispatch);
             var context = new FinalizationContext(expected, dispatch.privateEndpoint().toASCIIString(),
                     hex.parseHex(sha256), producer, identity);
             var result = operation.run(connection, context);
             return new LanceCompactionAuthority.FinalizationIssued(result.issuance(),
                     result.joined().map(hex::formatHex));
         });
+    }
+
+    private LanceCompactionAuthority.StageSource finalizationSource(Connection connection,
+            LanceCompactionAuthority.FinalizationDispatch dispatch, AcceptedSourceSnapshot source) throws SQLException {
+        var inventory = completeCompactionInventory(connection, source);
+        var retained = LanceCompactionAuthority.StageSource.complete(source, dispatch.request(),
+                inventory.closure(), inventory.data());
+        var recorded = dispatch.lease().indexedContributor();
+        if (recorded == null) return retained;
+        var indexed = withOriginalBTree(connection, dispatch.request().key(), source, retained);
+        if (indexed.btreeContributor().filter(recorded::equals).isEmpty()) {
+            throw new IllegalStateException("Original Lance finalization admitted a different BTree contributor");
+        }
+        return indexed;
     }
 
     @Override

@@ -118,8 +118,12 @@ public final class LanceQualifiedFinalization {
             LanceCompactionFinalCommand locator) throws IOException {
         var live = originalForWorker(peer, locator).scope();
         var dispatch = live.dispatch();
+        var recorded = Optional.ofNullable(dispatch.lease().indexedContributor());
         var retained = live.authority().openPlanningSource(new LanceCompactionAuthority.PlanningAdmission(
-                dispatch.request(), dispatch.admission().source()));
+                dispatch.request(), dispatch.admission().source(), recorded.isPresent()));
+        if (!recorded.equals(retained.btreeContributor())) {
+            throw new IOException("Original Lance finalization source differs from the assigned BTree contributor");
+        }
         var answer = LanceOriginalSourceInventory.from(retained);
         scopes.requireActive(locator, live);
         return new LanceFinalizationSourceExchange.Opened(locator, answer);
