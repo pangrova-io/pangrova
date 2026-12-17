@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -9,11 +10,19 @@ import org.pangrova.protocol.source.SourceSnapshotCodec;
 
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.Optional;
 
 /** Exact assignment facts to bind a durable invocation, not proof of Worker authentication or task drain. */
 @Internal
 public record LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long controlEpoch, long deadlineEpochMs,
-        Target producer, Target observer, LanceFinalizationRole role, long readBytes, long memoryBytes) {
+        Target producer, Target observer, LanceFinalizationRole role, long readBytes, long memoryBytes,
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        LanceCompactionAuthority.StageSource.BTreeContributor indexedContributor) {
+    public LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long controlEpoch, long deadlineEpochMs,
+            Target producer, Target observer, LanceFinalizationRole role, long readBytes, long memoryBytes) {
+        this(owner, controlEpoch, deadlineEpochMs, producer, observer, role, readBytes, memoryBytes, null);
+    }
+
     public record Target(String workerId, WorkerExecutionIdentity identity) {
         public Target {
             if (workerId == null || workerId.isBlank()) {
@@ -71,13 +80,14 @@ public record LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long contro
                 || !request.run().runId().equals(publication.transactionId())
                 || !owner.executionId().equals(publication.transactionId().toString())
                 || !publication.root().equals(accepted.datasetUri())
-                || !publication.scopeSha256().equals(accepted.exactRevisionScopeSha256())
+                || !Sha256Digests.equalSha256(publication.scopeSha256(), accepted.exactRevisionScopeSha256())
                 || deadlineEpochMs > request.deadlineEpochMs()
                 || profile.nativeBytes() > memoryBytes
                 || profile.nativeBytes() > plan.budget().maxWorkingSetBytesPerGroup()
                 || !original.accepted().equals(SourceSnapshotCodec.encode(accepted, request.catalog()))) {
             throw new IllegalArgumentException("Lance finalization differs from its original invocation");
         }
+        requireContributor(original, accepted.datasetUri());
         var digest = Sha256Digests.sha256();
         for (String part : new String[] {"pangrova.lance.finalization.original.v1", owner.executionId(),
                 owner.ownerId(), owner.ownerIncarnation(), Long.toString(owner.fencingToken()),
@@ -101,4 +111,11 @@ public record LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long contro
         });
         return HexFormat.of().formatHex(digest.digest());
     }
+    private void requireContributor(LanceCompactionAuthority.StageSource original, String location) {
+        if (!original.btreeContributor().equals(Optional.ofNullable(indexedContributor))
+                || (indexedContributor != null && !location.startsWith("s3://"))) {
+            throw new IllegalArgumentException("Lance finalization contributor differs from its original invocation");
+        }
+    }
+
 }

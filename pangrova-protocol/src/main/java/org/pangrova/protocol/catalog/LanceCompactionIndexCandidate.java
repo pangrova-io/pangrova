@@ -34,7 +34,7 @@ public final class LanceCompactionIndexCandidate {
         this.finalIdentity = finalIdentity;
         this.original = original;
         this.successor = successor;
-        this.members = members;
+        this.members = List.copyOf(members);
     }
 
     /** Call only on the joined exact planner's original SDK output, before granting any upload. */
@@ -46,7 +46,7 @@ public final class LanceCompactionIndexCandidate {
         var scopeSha = HexFormat.of().formatHex(retained.getExactRevisionScopeSha256().toByteArray());
         if (successor == null || successor.equals(NIL) || successor.equals(original.segment())
                 || fieldId != original.fieldId() || !retained.getDatasetUri().equals(identity.root())
-                || !scopeSha.equals(identity.scopeSha256()) || !identity.root().startsWith("s3://")
+                || !Sha256Digests.equalSha256(scopeSha, identity.scopeSha256()) || !identity.root().startsWith("s3://")
                 || outputs.isEmpty() || outputs.size() > MAX_FILES) {
             throw new IllegalArgumentException("Indexed output differs from its original publication and BTree field");
         }
@@ -121,7 +121,7 @@ public final class LanceCompactionIndexCandidate {
     public LanceCompactionAuthority.FinalIdentity finalIdentity() { return finalIdentity; }
     public LanceCompactionAuthority.StageSource.BTreeContributor original() { return original; }
     public UUID successor() { return successor; }
-    public List<Output> members() { return members; }
+    public List<Output> members() { return List.copyOf(members); }
 
     /** Bind INDEX, MANIFEST and TRANSACTION in the one original publication inventory. */
     public CompleteInventory complete(LanceCompactionFinalJoin.Metadata manifest,
@@ -159,7 +159,7 @@ public final class LanceCompactionIndexCandidate {
             for (int i = 0; i < outputs.size(); i++) {
                 var row = ordered.get(i);
                 var output = outputs.get(i);
-                if (!row.slot().originalAttemptSha256().equals(index.finalIdentity.intentSha256())
+                if (!Sha256Digests.equalSha256(row.slot().originalAttemptSha256(), index.finalIdentity.intentSha256())
                         || !row.slot().output().equals(output)
                         || row.state() != CatalogWriteObjectState.VERIFIED) {
                     throw new IllegalArgumentException("Indexed publication differs from its original verified slots");

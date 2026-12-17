@@ -391,6 +391,7 @@ public interface LanceCompactionAuthority {
                         || producer.controlEpoch() != lease.controlEpoch()
                         || producer.deadlineEpochMs() != lease.deadlineEpochMs()
                         || producer.memoryBytes() != lease.memoryBytes()
+                        || !Objects.equals(producer.indexedContributor(), lease.indexedContributor())
                         || !producer.producer().equals(lease.producer())
                         || !producer.observer().equals(lease.observer())).isPresent()) {
             throw new IllegalArgumentException("Lance finalization changed the original Worker pair");

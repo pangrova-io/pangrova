@@ -368,10 +368,12 @@ class LanceOrdinaryPlanResultTest {
         var owner = new ExecutionAnchor(identity.transactionId().toString(), "coordinator", "incarnation", 5,
                 Instant.EPOCH, Instant.ofEpochMilli(10));
         var lease = new LanceCompactionFinalWorkerLease(owner, 3, 1, finalWorker("builder"), finalWorker("observer"),
-                LanceFinalizationRole.PRODUCER, 16 * MIB, 32 * MIB);
+                LanceFinalizationRole.PRODUCER, 16 * MIB, 32 * MIB, indexed.btreeContributor().orElseThrow());
         var fingerprint = lease.digest(request, admission, identity, indexed, profile());
-        assertThat(fingerprint).isNotEqualTo(lease.digest(request, admission, identity, changed, profile()));
-        assertThat(fingerprint).isNotEqualTo(lease.digest(request, admission, identity, fixture.source(), profile()));
+        assertThatThrownBy(() -> lease.digest(request, admission, identity, changed, profile()))
+                .hasMessageContaining("original invocation");
+        assertThatThrownBy(() -> lease.digest(request, admission, identity, fixture.source(), profile()))
+                .hasMessageContaining("original invocation");
         assertRewrittenIndexReceipts(indexed, identity);
         assertIndexedProducerEvidence(indexed, admission, request, reservation, identity, lease, fingerprint, attempt);
     }
@@ -496,8 +498,19 @@ class LanceOrdinaryPlanResultTest {
         var assignment = producer.role().assignment();
         var lease = new LanceCompactionFinalWorkerLease(assignment.owner(), assignment.controlEpoch(),
                 assignment.deadlineEpochMs(), assignment.producer(), assignment.observer(),
-                LanceFinalizationRole.OBSERVER, assignment.readBytes(), assignment.memoryBytes());
+                LanceFinalizationRole.OBSERVER, assignment.readBytes(), assignment.memoryBytes(),
+                assignment.indexedContributor());
         var requestHash = lease.digest(producer.request(), producer.readPlan(), producer.identity(), source, profile());
+        var pair = new LanceCompactionFinalAssignment(assignment,
+                java.net.URI.create("https://producer.invalid:8721" + LanceCompactionFinalCommand.PATH), lease,
+                java.net.URI.create("https://observer.invalid:8127" + LanceCompactionFinalCommand.PATH));
+        var pairWire = CompactionStageFrames.encode(pair, LanceCompactionFinalCommand.MAX_BYTES);
+        assertThat(pairWire.read(LanceCompactionFinalAssignment.class)).isEqualTo(pair);
+        var withoutContributor = new LanceCompactionFinalWorkerLease(lease.owner(), lease.controlEpoch(),
+                lease.deadlineEpochMs(), lease.producer(), lease.observer(), lease.role(),
+                lease.readBytes(), lease.memoryBytes());
+        assertThatThrownBy(() -> LanceCompactionAuthority.requireOriginalWorkerPair(
+                withoutContributor, Optional.of(assignment))).hasMessageContaining("original Worker pair");
         var original = producer.role().invocation();
         var invocation = new SourcePrepareInvocation(original.executionId(), original.fingerprint(), "c".repeat(32),
                 0, "", "https://observer.example.invalid:8443/internal", HexFormat.of().parseHex(requestHash));

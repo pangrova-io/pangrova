@@ -168,7 +168,7 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
     public byte[] verifyOriginal(SourcePrepareInvocation invocation, LanceCompactionFinalWorkerLease lease,
             LanceCompactionAuthority.FinalIdentity identity, String registeredWorker, WorkerExecutionIdentity live) {
         requireJoinedIdentity(invocation, lease, identity, registeredWorker, live);
-        if ((outcome instanceof Frozen frozen && frozen.index() != null)
+        if (lease.indexedContributor() != null || (outcome instanceof Frozen frozen && frozen.index() != null)
                 || (outcome instanceof Observation observation && observation.index() != null)) {
             throw new IllegalArgumentException("Ordinary finalization cannot accept recorded BTree outputs");
         }
