@@ -200,10 +200,6 @@ worker exit.
 | `pangrova.worker.task.duration` | Histogram | Task start to terminal instant, in seconds |
 | `pangrova.worker.memory.used` | Gauge | Current memory usage |
 | `pangrova.worker.memory.reserved` | Gauge | Reserved memory |
-| `pangrova.worker.io.bytes.read` | Counter | Total bytes read |
-| `pangrova.worker.io.bytes.written` | Counter | Total bytes written |
-| `pangrova.worker.io.rows.read` | Counter | Total rows read |
-| `pangrova.worker.io.rows.written` | Counter | Total rows written |
 
 `tasks.received` moves once per successful registration; a record retained only for
 rollback cleanup contributes nothing. `tasks.running` moves once per task record because
@@ -213,8 +209,7 @@ unpaired increment or decrement. Terminal observations follow the single termina
 transition: `task.duration` is recorded for every terminal state, including cancellation,
 while `tasks.completed` and `tasks.failed` count only their own outcome. None of these
 instruments carries dimensional attributes, because a task record exposes no tenant
-accessor. None of them is evidence of remote drain or physical worker exit; the I/O
-counters are registered but still have no production recorder.
+accessor. None of them is evidence of remote drain or physical worker exit.
 
 ## 4. Distributed Tracing
 

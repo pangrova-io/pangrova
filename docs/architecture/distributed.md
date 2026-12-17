@@ -705,8 +705,6 @@ for every terminal state, including cancellation, while `tasks.completed` and `t
 only their own outcome. None of these instruments is evidence of remote drain or physical Worker
 exit.
 
-`WorkerMetrics` also registers the `pangrova.worker.io.bytes.*` and `pangrova.worker.io.rows.*`
-counters, but no production path records them yet, so they are not emitted.
 
 ### 7.2 Tracing Spans
 

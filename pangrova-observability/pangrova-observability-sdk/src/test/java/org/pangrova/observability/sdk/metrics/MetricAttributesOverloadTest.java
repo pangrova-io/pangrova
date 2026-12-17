@@ -56,21 +56,12 @@ class MetricAttributesOverloadTest {
         assertThat(metrics.getTasksCompleted()).isSameAs(metrics.getTasksCompleted());
         assertThat(metrics.getTasksFailed()).isSameAs(metrics.getTasksFailed());
         assertThat(metrics.getTasksRunning()).isSameAs(metrics.getTasksRunning());
-        assertThat(metrics.getIoBytesRead()).isSameAs(metrics.getIoBytesRead());
-        assertThat(metrics.getIoBytesWritten()).isSameAs(metrics.getIoBytesWritten());
-        assertThat(metrics.getIoRowsRead()).isSameAs(metrics.getIoRowsRead());
-        assertThat(metrics.getIoRowsWritten()).isSameAs(metrics.getIoRowsWritten());
         metrics.getTasksReceived().add(2);
         metrics.getTasksCompleted().add(2);
         metrics.getTasksFailed().add(2);
         metrics.getTasksRunning().add(3);
         metrics.getTasksRunning().add(-1);
-        metrics.getIoBytesRead().add(2);
-        metrics.getIoBytesWritten().add(2);
-        metrics.getIoRowsRead().add(2);
-        metrics.getIoRowsWritten().add(2);
-        for (String name : List.of("tasks.received", "tasks.completed", "tasks.failed", "tasks.running",
-                "io.bytes.read", "io.bytes.written", "io.rows.read", "io.rows.written")) {
+        for (String name : List.of("tasks.received", "tasks.completed", "tasks.failed", "tasks.running")) {
             assertExportedSum("pangrova.worker." + name, 2);
         }
     }
