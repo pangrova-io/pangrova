@@ -297,20 +297,21 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             TenantResolver tenants,
             org.pangrova.observability.api.tracing.ExecutionTraceContextFactory traces,
             org.pangrova.transport.client.security.ResultTransportSecurity resultSecurity,
-            java.time.Duration timeout) {
+            java.time.Duration timeout,
+            org.pangrova.table.api.policy.TablePolicyAuthority targets) {
         if (qualityExecutor == null) return;
         if (qualityExecutor.isInstalled()) {
             throw new IllegalStateException("Quality query runner is already installed");
         }
-        if (queries == null || tenants == null) {
+        if (queries == null || tenants == null || targets == null) {
             LOG.warn("event=quality_runner_not_installed reason=missing_{}",
-                    queries == null ? "query_manager" : "tenant_resolver");
+                    queries == null ? "query_manager" : tenants == null ? "tenant_resolver" : "table_authority");
             return;
         }
         var fetcher = new org.pangrova.transport.client.FlightResultFetcher(resultSecurity);
         try {
             var runner = new org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner(
-                    queries, tenants, traces, fetcher, timeout);
+                    queries, tenants, traces, fetcher, timeout, targets);
             qualityExecutor.install(
                     new org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor(runner));
             qualityResultFetcher = fetcher;

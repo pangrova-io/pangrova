@@ -262,7 +262,8 @@ SELECT * FROM system.lineage.path(
 >
 > The production coordinator installs `CoordinatorQualityQueryRunner` behind
 > `SqlQualityRuleExecutor` once the ordinary query runtime and tenant authority
-> exist. Each rule runs through normal query admission with the persisted
+> exist. Each rule re-validates its stable table UUID against the live ACTIVE
+> control record, then runs through normal query admission with the persisted
 > principal and tenant, the active tenant membership check, current access
 > controls and Worker execution; counts and samples arrive from the result
 > stream. Before installation the fail-closed executor rejects evaluation and

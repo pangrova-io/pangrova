@@ -607,7 +607,8 @@ final class QueryBootstrap {
                             true, tls.rootCa(), tls.certificateChain(), tls.privateKey());
             moduleBootstrap.installQualityQueryRunner(queryManager, moduleBootstrap.getTenantResolver(),
                     new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(),
-                    resultSecurity, java.time.Duration.ofSeconds(config.queryTimeoutSeconds()));
+                    resultSecurity, java.time.Duration.ofSeconds(config.queryTimeoutSeconds()),
+                    catalog == null ? null : catalog.tableGovernance());
         }
         durableRecovery.startObservedStaging(catalog);
         LOG.info("event=query_bootstrap_complete speculation={} embedding={}",

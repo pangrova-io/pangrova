@@ -16,6 +16,7 @@ import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.tenant.ResolvedTenantContext;
 import org.pangrova.security.tenant.TenantResolver;
+import org.pangrova.table.api.policy.TablePolicyAuthority;
 import org.pangrova.transport.client.FlightResultFetcher;
 import org.pangrova.transport.client.ResultCursor;
 import org.pangrova.transport.client.schema.ColumnDescriptor;
@@ -48,23 +49,27 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
     private final TenantResolver tenants;
     private final ExecutionTraceContextFactory traces;
     private final CursorOpener results;
+    private final TargetVerifier targetVerifier;
     private final Duration timeout;
     private final Clock clock;
     private final LongSupplier monotonicNanos;
 
     public CoordinatorQualityQueryRunner(QueryManager queries, TenantResolver tenants,
-            ExecutionTraceContextFactory traces, FlightResultFetcher results, Duration timeout) {
+            ExecutionTraceContextFactory traces, FlightResultFetcher results, Duration timeout,
+            TablePolicyAuthority targets) {
         this(new QueryManagerGateway(Objects.requireNonNull(queries, "queries")), tenants, traces,
-                Objects.requireNonNull(results, "results")::open, timeout, Clock.systemUTC(), System::nanoTime);
+                Objects.requireNonNull(results, "results")::open, timeout, targetVerifier(targets),
+                Clock.systemUTC(), System::nanoTime);
     }
 
     CoordinatorQualityQueryRunner(QueryGateway queries, TenantResolver tenants,
             ExecutionTraceContextFactory traces, CursorOpener results, Duration timeout,
-            Clock clock, LongSupplier monotonicNanos) {
+            TargetVerifier targetVerifier, Clock clock, LongSupplier monotonicNanos) {
         this.queries = Objects.requireNonNull(queries, "queries");
         this.tenants = Objects.requireNonNull(tenants, "tenants");
         this.traces = Objects.requireNonNull(traces, "traces");
         this.results = Objects.requireNonNull(results, "results");
+        this.targetVerifier = Objects.requireNonNull(targetVerifier, "targetVerifier");
         this.timeout = Objects.requireNonNull(timeout, "timeout");
         if (timeout.isZero() || timeout.isNegative()) {
             throw new IllegalArgumentException("Quality query timeout must be positive");
@@ -86,6 +91,12 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
         if (!resolved.tenantId().equals(identity.tenantId())) {
             throw new GovernanceQueryException(sql,
                     "Quality execution tenant does not match the current tenant membership");
+        }
+        try {
+            targetVerifier.verify(request);
+        } catch (RuntimeException failure) {
+            throw new GovernanceQueryException(sql,
+                    "Quality target binding rejected: " + failure.getMessage(), failure);
         }
 
         String queryId = UUID.randomUUID().toString();
@@ -256,6 +267,23 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
                     + " is missing or negative");
         }
         return parsed;
+    }
+
+    private static TargetVerifier targetVerifier(TablePolicyAuthority targets) {
+        Objects.requireNonNull(targets, "targets");
+        return request -> {
+            var current = targets.requireAssignableTable(
+                    request.catalog(), request.schema(), request.table());
+            if (!current.tableId().equals(request.tableId())) {
+                throw new org.pangrova.security.api.exception.AccessDeniedException(
+                        "Quality rule target table identity changed before execution");
+            }
+        };
+    }
+
+    @FunctionalInterface
+    interface TargetVerifier {
+        void verify(QualityReadRequest request);
     }
 
     @FunctionalInterface

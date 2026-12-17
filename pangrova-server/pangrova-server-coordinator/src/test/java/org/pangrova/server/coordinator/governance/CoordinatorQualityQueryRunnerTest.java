@@ -68,7 +68,8 @@ class CoordinatorQualityQueryRunnerTest {
                 List.of(List.of(5L, 2L)));
         runner = new CoordinatorQualityQueryRunner(gateway, tenants,
                 new OtelExecutionTraceContextFactory(), (endpoint, deadline) -> cursor,
-                Duration.ofSeconds(5), Clock.fixed(Instant.parse("2026-12-17T00:00:00Z"), ZoneOffset.UTC),
+                Duration.ofSeconds(5), request -> {},
+                Clock.fixed(Instant.parse("2026-12-17T00:00:00Z"), ZoneOffset.UTC),
                 System::nanoTime);
     }
 
@@ -92,7 +93,8 @@ class CoordinatorQualityQueryRunnerTest {
                 List.of(List.of(1L, "bad"), java.util.Arrays.asList(2L, null)));
         runner = new CoordinatorQualityQueryRunner(gateway, tenants,
                 new OtelExecutionTraceContextFactory(), (endpoint, deadline) -> cursor,
-                Duration.ofSeconds(5), Clock.fixed(Instant.parse("2026-12-17T00:00:00Z"), ZoneOffset.UTC),
+                Duration.ofSeconds(5), request -> {},
+                Clock.fixed(Instant.parse("2026-12-17T00:00:00Z"), ZoneOffset.UTC),
                 System::nanoTime);
 
         QualityQueryResult result = runner.execute(request("label = 'ok'", QualityQueryType.SAMPLES),
@@ -102,6 +104,23 @@ class CoordinatorQualityQueryRunnerTest {
                 List.of("1", "bad"), java.util.Arrays.asList("2", null));
         assertThat(result.totalRows()).isEqualTo(2);
         assertThat(result.failedRows()).isEqualTo(2);
+    }
+
+    @Test
+    void replacedTargetTableIdentityIsRejectedBeforeAnyQueryIsSubmitted() {
+        runner = new CoordinatorQualityQueryRunner(gateway, tenants,
+                new OtelExecutionTraceContextFactory(), (endpoint, deadline) -> cursor,
+                Duration.ofSeconds(5), request -> {
+                    throw new org.pangrova.security.api.exception.AccessDeniedException(
+                            "Quality rule target table identity changed before execution");
+                },
+                Clock.systemUTC(), System::nanoTime);
+
+        assertThatThrownBy(() -> runner.execute(request("amount > 0", QualityQueryType.COUNTS),
+                new QualityExecutionIdentity("quality-user", TENANT)))
+                .isInstanceOf(GovernanceQueryException.class)
+                .hasMessageContaining("target table identity changed");
+        assertThat(gateway.sql).isNull();
     }
 
     @Test
@@ -130,7 +149,7 @@ class CoordinatorQualityQueryRunnerTest {
         var ticks = new java.util.concurrent.atomic.AtomicLong();
         runner = new CoordinatorQualityQueryRunner(gateway, tenants,
                 new OtelExecutionTraceContextFactory(), (endpoint, deadline) -> cursor,
-                Duration.ofNanos(1L), Clock.systemUTC(), ticks::incrementAndGet);
+                Duration.ofNanos(1L), request -> {}, Clock.systemUTC(), ticks::incrementAndGet);
 
         assertThatThrownBy(() -> runner.execute(request("amount > 0", QualityQueryType.COUNTS),
                 new QualityExecutionIdentity("quality-user", TENANT)))
