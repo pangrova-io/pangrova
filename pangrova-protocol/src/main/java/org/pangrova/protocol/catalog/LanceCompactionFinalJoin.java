@@ -189,6 +189,8 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
         var remap = frozen.index();
         var index = LanceCompactionIndexCandidate.freeze(original, identity, remap.successor(),
                 remap.fieldId(), remap.members());
+        lease.requireIndexedSpill(index.members().stream().mapToLong(MaintenanceStageObjectAuthority.Output::bytes)
+                .sum());
         return new VerifiedIndexProposal(index.complete(frozen.manifest(), frozen.transaction()), digest());
     }
 

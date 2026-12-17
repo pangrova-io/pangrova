@@ -367,9 +367,24 @@ class LanceOrdinaryPlanResultTest {
         var identity = LanceCompactionAuthority.FinalIdentity.from(reservation, Instant.ofEpochSecond(1_700_000_000));
         var owner = new ExecutionAnchor(identity.transactionId().toString(), "coordinator", "incarnation", 5,
                 Instant.EPOCH, Instant.ofEpochMilli(10));
-        var lease = new LanceCompactionFinalWorkerLease(owner, 3, 1, finalWorker("builder"), finalWorker("observer"),
-                LanceFinalizationRole.PRODUCER, 16 * MIB, 32 * MIB, indexed.btreeContributor().orElseThrow());
+        var contributor = indexed.btreeContributor().orElseThrow();
+        var builder = finalWorker("builder");
+        var observer = finalWorker("observer");
+        var lease = new LanceCompactionFinalWorkerLease(owner, 3, 1, builder, observer,
+                LanceFinalizationRole.PRODUCER, 16 * MIB, 32 * MIB, contributor, MIB);
         var fingerprint = lease.digest(request, admission, identity, indexed, profile());
+        var withoutSpill = new LanceCompactionFinalWorkerLease(owner, 3, 1, builder, observer,
+                LanceFinalizationRole.PRODUCER, 16 * MIB, 32 * MIB, contributor);
+        assertThat(withoutSpill.digest(request, admission, identity, indexed, profile())).isNotEqualTo(fingerprint);
+        assertThatThrownBy(() -> withoutSpill.requireIndexedSpill(1)).hasMessageContaining("spill grant");
+        assertThatThrownBy(() -> lease.requireIndexedSpill(MIB + 1)).hasMessageContaining("spill grant");
+        var overBudget = new LanceCompactionFinalWorkerLease(owner, 3, 1, builder, observer,
+                LanceFinalizationRole.PRODUCER, 16 * MIB, 32 * MIB, contributor, 9 * MIB);
+        assertThatThrownBy(() -> overBudget.digest(request, admission, identity, indexed, profile()))
+                .hasMessageContaining("original invocation");
+        assertThatThrownBy(() -> new LanceCompactionFinalWorkerLease(owner, 3, 1, builder, observer,
+                LanceFinalizationRole.OBSERVER, 16 * MIB, 32 * MIB, contributor, MIB))
+                .hasMessageContaining("assigned BTree producer");
         assertThatThrownBy(() -> lease.digest(request, admission, identity, changed, profile()))
                 .hasMessageContaining("original invocation");
         assertThatThrownBy(() -> lease.digest(request, admission, identity, fixture.source(), profile()))
@@ -403,6 +418,14 @@ class LanceOrdinaryPlanResultTest {
         assertThatThrownBy(() -> actual.verifyOriginal(invocation, lease, identity, producer.workerId(),
                 producer.identity())).hasMessageContaining("Ordinary finalization cannot accept");
         var proof = actual.verifyIndexedProducer(context, source, producer.workerId(), producer.identity());
+        var oversized = new LanceCompactionFinalJoin(invocation.invocationId(), fingerprint, producer,
+                joined.reads(), new LanceCompactionFinalJoin.Frozen(frozen.manifest(), frozen.transaction(),
+                        new LanceCompactionFinalJoin.RemappedIndex(successor, 17, List.of(
+                                new MaintenanceStageObjectAuthority.Output(
+                                        ROOT + "/_indices/" + successor + "/pages.lance", 2 * MIB, MANIFEST)))));
+        assertThatThrownBy(() -> oversized.verifyIndexedProducer(context, source, producer.workerId(),
+                producer.identity())).hasMessageContaining("original producer spill grant");
+
         assertThat(proof.inventory().index().successor()).isEqualTo(successor);
         assertThat(proof.inventory().outputs()).hasSize(3);
         var initial = new LanceFinalizationObjectExchange.IndexedReserve(

@@ -17,10 +17,18 @@ import java.util.Optional;
 public record LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long controlEpoch, long deadlineEpochMs,
         Target producer, Target observer, LanceFinalizationRole role, long readBytes, long memoryBytes,
         @JsonInclude(JsonInclude.Include.NON_NULL)
-        LanceCompactionAuthority.StageSource.BTreeContributor indexedContributor) {
+        LanceCompactionAuthority.StageSource.BTreeContributor indexedContributor,
+        @JsonInclude(JsonInclude.Include.NON_DEFAULT) long indexedSpillBytes) {
     public LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long controlEpoch, long deadlineEpochMs,
             Target producer, Target observer, LanceFinalizationRole role, long readBytes, long memoryBytes) {
-        this(owner, controlEpoch, deadlineEpochMs, producer, observer, role, readBytes, memoryBytes, null);
+        this(owner, controlEpoch, deadlineEpochMs, producer, observer, role, readBytes, memoryBytes, null, 0);
+    }
+
+    public LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long controlEpoch, long deadlineEpochMs,
+            Target producer, Target observer, LanceFinalizationRole role, long readBytes, long memoryBytes,
+            LanceCompactionAuthority.StageSource.BTreeContributor indexedContributor) {
+        this(owner, controlEpoch, deadlineEpochMs, producer, observer, role, readBytes, memoryBytes,
+                indexedContributor, 0);
     }
 
     public record Target(String workerId, WorkerExecutionIdentity identity) {
@@ -37,6 +45,7 @@ public record LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long contro
         Objects.requireNonNull(producer);
         Objects.requireNonNull(observer);
         Objects.requireNonNull(role);
+        validateIndexedSpill(indexedContributor, role, indexedSpillBytes);
         if (controlEpoch <= 0 || deadlineEpochMs <= owner.acquiredAt().toEpochMilli()
                 || deadlineEpochMs > owner.expiresAt().toEpochMilli()
                 || readBytes <= 0 || readBytes == Long.MAX_VALUE || memoryBytes <= 0 || memoryBytes == Long.MAX_VALUE
@@ -44,6 +53,16 @@ public record LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long contro
                 || producer.identity().admissionDomainId().equals(observer.identity().admissionDomainId())
                 || producer.identity().incarnationId().equals(observer.identity().incarnationId())) {
             throw new IllegalArgumentException("Lance finalization needs distinct Workers and a finite original lease");
+        }
+    }
+
+    private static void validateIndexedSpill(
+            LanceCompactionAuthority.StageSource.BTreeContributor indexedContributor,
+            LanceFinalizationRole role, long indexedSpillBytes) {
+        if (indexedSpillBytes < 0 || indexedSpillBytes > LanceScalarIndexProposal.MAX_INDEX_BYTES
+                || (indexedSpillBytes != 0
+                    && (indexedContributor == null || role != LanceFinalizationRole.PRODUCER))) {
+            throw new IllegalArgumentException("Only the assigned BTree producer can hold original remap spill");
         }
     }
 
@@ -87,7 +106,7 @@ public record LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long contro
                 || !original.accepted().equals(SourceSnapshotCodec.encode(accepted, request.catalog()))) {
             throw new IllegalArgumentException("Lance finalization differs from its original invocation");
         }
-        requireContributor(original, accepted.datasetUri());
+        requireContributor(original, accepted.datasetUri(), plan.budget().maxOutputBytesPerGroup());
         var digest = Sha256Digests.sha256();
         for (String part : new String[] {"pangrova.lance.finalization.original.v1", owner.executionId(),
                 owner.ownerId(), owner.ownerIncarnation(), Long.toString(owner.fencingToken()),
@@ -108,11 +127,23 @@ public record LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long contro
             Sha256Digests.updateUtf8Frame(digest, index.segment().toString());
             Sha256Digests.updateUtf8Frame(digest, Integer.toString(index.fieldId()));
             Sha256Digests.updateUtf8Frame(digest, index.membershipSha256());
+            if (indexedSpillBytes != 0) {
+                Sha256Digests.updateUtf8Frame(digest, "indexed-spill-v1");
+                Sha256Digests.updateUtf8Frame(digest, Long.toString(indexedSpillBytes));
+            }
         });
         return HexFormat.of().formatHex(digest.digest());
     }
-    private void requireContributor(LanceCompactionAuthority.StageSource original, String location) {
-        if (!original.btreeContributor().equals(Optional.ofNullable(indexedContributor))
+    /** The only disk grant for a new indexed proposal is the originally issued producer allowance. */
+    public void requireIndexedSpill(long bytes) {
+        if (bytes <= 0 || bytes > indexedSpillBytes) {
+            throw new IllegalArgumentException("Lance indexed output exceeds its original producer spill grant");
+        }
+    }
+
+    private void requireContributor(LanceCompactionAuthority.StageSource original, String location, long outputBytes) {
+        if (indexedSpillBytes > outputBytes
+                || !original.btreeContributor().equals(Optional.ofNullable(indexedContributor))
                 || (indexedContributor != null && !location.startsWith("s3://"))) {
             throw new IllegalArgumentException("Lance finalization contributor differs from its original invocation");
         }
