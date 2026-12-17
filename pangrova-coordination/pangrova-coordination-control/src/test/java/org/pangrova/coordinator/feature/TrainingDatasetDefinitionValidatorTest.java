@@ -4,9 +4,19 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.planner.analysis.AuthorizedRelation;
+import org.pangrova.planner.analysis.AuthorizedStageGraph;
+import org.pangrova.planner.analysis.SplitSourceDescriptor;
+import org.pangrova.planner.api.fragment.SerializedPlanFragment;
+import org.pangrova.planner.enums.StageTerminalPurpose;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -144,6 +154,59 @@ class TrainingDatasetDefinitionValidatorTest {
         String encoded = org.pangrova.common.json.CanonicalJsonMapper.writeValueAsStringUnchecked(tooMany);
         assertThatThrownBy(() -> validator.validate(DEFINITION.replace(
                 "{\"lake.raw.source\":\"42\"}", encoded))).hasMessageContaining("bounded nonempty");
+    }
+
+    @Test
+    void retainedSingletonAllowsTheExactManagedBlobRowButNotGenericNestedTypes() {
+        var blob = DEFINITION.replace("MATERIALIZED", "SNAPSHOT")
+                .replace("VARCHAR", "ROW(data VARBINARY, uri VARCHAR)");
+        assertThat(validator.validate(blob).schemaJson()).contains("ROW(data VARBINARY, uri VARCHAR)");
+        assertThatThrownBy(() -> validator.validate(blob.replace("SNAPSHOT", "MATERIALIZED")))
+                .hasMessageContaining("Unsupported phase-one Training Dataset scalar");
+        assertThatThrownBy(() -> validator.validate(blob.replace("data VARBINARY", "data BIGINT")))
+                .hasMessageContaining("Unsupported phase-one Training Dataset scalar");
+
+        var nullable = io.substrait.proto.Type.Nullability.NULLABILITY_NULLABLE;
+        var blobRow = io.substrait.proto.Type.Struct.newBuilder().setNullability(nullable)
+                .addTypes(io.substrait.proto.Type.newBuilder().setBinary(
+                        io.substrait.proto.Type.Binary.newBuilder().setNullability(nullable)))
+                .addTypes(io.substrait.proto.Type.newBuilder().setString(
+                        io.substrait.proto.Type.String.newBuilder().setNullability(nullable)));
+        var schema = io.substrait.proto.NamedStruct.newBuilder().addNames("payload").addNames("data").addNames("uri")
+                .setStruct(io.substrait.proto.Type.Struct.newBuilder()
+                        .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED)
+                        .addTypes(io.substrait.proto.Type.newBuilder().setStruct(blobRow))).build();
+        TrainingDatasetDefinitionValidator.requireManagedBlobRow(schema, 0);
+        var snapshot = validator.validate(blob.replace("SELECT id,label", "SELECT payload")
+                .replace("\"id\":\"BIGINT\",\"label\":", "\"payload\":"));
+        var compiledSchema = validator.verifyCompiled(snapshot, blobProjection(schema));
+        assertThat(compiledSchema.sha256()).isEqualTo(Sha256Digests.sha256Hex(schema.toByteArray()));
+        var wrongChildName = schema.toBuilder().setNames(1, "other").build();
+        assertThatThrownBy(() -> validator.verifyCompiled(snapshot, blobProjection(wrongChildName)))
+                .hasMessageContaining("exact data/uri ROW layout");
+        assertThatThrownBy(() -> TrainingDatasetDefinitionValidator.requireManagedBlobRow(
+                schema.toBuilder().setStruct(schema.getStruct().toBuilder().setTypes(0,
+                        io.substrait.proto.Type.newBuilder().setStruct(blobRow.clearTypes()))).build(), 0))
+                .hasMessageContaining("exact data/uri ROW layout");
+    }
+
+    private static AuthorizedRelation blobProjection(io.substrait.proto.NamedStruct schema) {
+        var table = new QualifiedTableName("lake", "raw", "source");
+        var read = io.substrait.proto.Rel.newBuilder().setRead(io.substrait.proto.ReadRel.newBuilder()
+                .setBaseSchema(schema).setNamedTable(io.substrait.proto.ReadRel.NamedTable.newBuilder()
+                        .addNames(table.catalog()).addNames(table.schema()).addNames(table.table()))).build();
+        var plan = io.substrait.proto.Plan.newBuilder().addRelations(io.substrait.proto.PlanRel.newBuilder()
+                .setRoot(io.substrait.proto.RelRoot.newBuilder().setInput(read).addAllNames(schema.getNamesList())))
+                .build();
+        var columns = List.of("payload");
+        var source = new SplitSourceDescriptor(PlanningRelationAuthority.physical(table),
+                Constraint.EMPTY, columns, Optional.empty());
+        var stage = new AuthorizedStageGraph.SerializedStage(0, 1, "OUTPUT",
+                new SerializedPlanFragment(plan.toByteArray(), List.of(), List.of()),
+                List.of(source), columns, List.of(), List.of(), 0, 0);
+        var graph = new AuthorizedStageGraph(StageTerminalPurpose.RELATIONAL_EXPORT, List.of(stage), List.of());
+        return new AuthorizedRelation(plan.toByteArray(), List.of(source), columns, List.of("ROW"), "fixture", true,
+                Map.of("lake.raw.source", schema.toByteArray()), Map.of(), graph);
     }
 
     @Test

@@ -30,6 +30,7 @@ import java.util.Set;
 
 /** Strict phase-one logical definition; no client-authored wire plans or physical object references. */
 final class TrainingDatasetDefinitionValidator {
+    private static final String MANAGED_BLOB_ROW = "ROW(data VARBINARY, uri VARCHAR)";
     private static final String DECLARED_PARTITION_FIELD = "original_retained_partition_sha256";
     private static final long MAX_RETENTION_EPOCH_MS = 253402300799999L;
     private static final int MAX_BYTES = 1024 * 1024;
@@ -198,7 +199,8 @@ final class TrainingDatasetDefinitionValidator {
                 throw invalid("Multi-source materialized Dataset is not qualified");
             }
             String query = text(root, "source_query");
-            requireSchema(root.path("schema"));
+            requireSchema(root.path("schema"), strategy == TrainingDatasetReadStrategy.SNAPSHOT
+                    && selected.size() == 1);
             requireLineage(root.path("lineage"), selected);
             Instant deadline = retentionDeadline(root.path("retention_until_epoch_ms"));
             JsonNode canonical = DatasetDefinitionJson.canonicalize(root);
@@ -254,7 +256,7 @@ final class TrainingDatasetDefinitionValidator {
         return List.copyOf(selected);
     }
 
-    private static void requireSchema(JsonNode schema) {
+    private static void requireSchema(JsonNode schema, boolean allowBlobRow) {
         if (!schema.isObject() || schema.isEmpty()) {
             throw invalid("Dataset schema must be nonempty");
         }
@@ -262,7 +264,8 @@ final class TrainingDatasetDefinitionValidator {
             if (field.getKey().isBlank() || !field.getValue().isTextual()) {
                 throw invalid("Training Dataset column declarations must have supported scalar types");
             }
-            scalarType(field.getValue().textValue());
+            String declared = field.getValue().textValue();
+            if (!allowBlobRow || !MANAGED_BLOB_ROW.equals(declared)) scalarType(declared);
         });
     }
 
@@ -305,8 +308,8 @@ final class TrainingDatasetDefinitionValidator {
                         || !relation.stageGraph().transfers().isEmpty())) {
                 throw invalid("Snapshot Dataset requires a proven deterministic single-source projection/filter");
             }
-            requireOutputSchema(definition, relation);
             var outputSchema = DurableTabularExportPlanner.trainingOutputSchema(relation);
+            requireOutputSchema(definition, relation, outputSchema);
             byte[] bytes = outputSchema.toByteArray();
             return new OutputSchema(Base64.getEncoder().encodeToString(bytes), Sha256Digests.sha256Hex(bytes));
         } catch (java.io.IOException | IllegalArgumentException invalidPlan) {
@@ -314,18 +317,36 @@ final class TrainingDatasetDefinitionValidator {
         }
     }
 
-    private static void requireOutputSchema(Definition definition, AuthorizedRelation relation)
-            throws java.io.IOException {
+    private static void requireOutputSchema(Definition definition, AuthorizedRelation relation,
+            io.substrait.proto.NamedStruct outputSchema) throws java.io.IOException {
         JsonNode declared = CanonicalJsonMapper.readTree(definition.schemaJson());
         if (declared.size() != relation.outputNames().size()) {
             throw invalid("Training Dataset declared schema differs from compiled source");
         }
         for (int i = 0; i < relation.outputNames().size(); i++) {
             String name = relation.outputNames().get(i);
-            if (name.isBlank() || !declared.has(name)
-                    || scalarType(text(declared, name)) != scalarType(relation.outputTypeNames().get(i))) {
+            if (name.isBlank() || !declared.has(name)) {
                 throw invalid("Training Dataset declared column differs from compiled output: " + name);
             }
+            String declaration = text(declared, name);
+            if (MANAGED_BLOB_ROW.equals(declaration) && definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT
+                    && definition.sources().size() == 1) {
+                requireManagedBlobRow(outputSchema, i);
+            } else if (scalarType(declaration) != scalarType(relation.outputTypeNames().get(i))) {
+                throw invalid("Training Dataset declared column differs from compiled output: " + name);
+            }
+        }
+    }
+
+    static void requireManagedBlobRow(io.substrait.proto.NamedStruct schema, int ordinal) {
+        var type = schema.getStruct().getTypes(ordinal);
+        if (!type.hasStruct() || type.getStruct().getTypesCount() != 2
+                || !type.getStruct().getTypes(0).hasBinary() || !type.getStruct().getTypes(1).hasString()
+                || !"data".equals(org.pangrova.protocol.substrait.SubstraitRelationLayout.nameAtTypePath(
+                        schema, ordinal, List.of(0)))
+                || !"uri".equals(org.pangrova.protocol.substrait.SubstraitRelationLayout.nameAtTypePath(
+                        schema, ordinal, List.of(1)))) {
+            throw invalid("Training Dataset Blob requires its exact data/uri ROW layout");
         }
     }
 
