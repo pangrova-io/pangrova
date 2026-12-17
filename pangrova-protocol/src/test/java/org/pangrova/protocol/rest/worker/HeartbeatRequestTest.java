@@ -73,6 +73,16 @@ class HeartbeatRequestTest {
     }
 
     @Test
+    void rejectsNegativeTenantUsageInsteadOfClampingIt() {
+        assertThatThrownBy(() -> new TenantUsageSnapshot("tenant", -1, 0))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("memoryBytes");
+        assertThatThrownBy(() -> new TenantUsageSnapshot("tenant", 0, -1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("activeQueries");
+    }
+
+    @Test
     void rejectsNonFiniteOrOutOfRangeCpuUtilization() {
         for (double invalid : new double[] {-0.1, 1.1, Double.NaN, Double.POSITIVE_INFINITY}) {
             assertThatThrownBy(() -> new HeartbeatRequest("w-1", "NONE", invalid, 0, 0L, HEARTBEAT_IDENTITY))

@@ -1078,7 +1078,7 @@ Worker and Coordinator share the same wire model.
 | `in_flight_task_count` | Exact attempt reservations with physical work still outstanding, including preparation and terminal cleanup. |
 | `cpu_utilization` | Sampled process CPU load as a finite fraction in `[0, 1]`; out-of-range values are rejected. |
 | `cached_file_paths` | The current cache locality sample. |
-| `tenant_usage` | One memory and active-query sample per tenant. |
+| `tenant_usage` | One non-negative memory and active-query sample per tenant; negative samples are rejected. |
 
 The admission registry increments the count on the first reservation for an
 attempt. It decrements the count after confirmed rollback or physical release.
