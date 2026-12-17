@@ -363,7 +363,7 @@ class DefaultWorkerSelectorMemoryFitTest {
                 "tiny",
                 MIN_TASK_MEMORY_BYTES - 1,
                 new CacheCatalogSummary(
-                        List.of(path), 1, 1, 1, 0)));
+                        List.of(path))));
         wm.registerWorker(worker("fit", MIN_TASK_MEMORY_BYTES, null));
         CacheAffinityAssigner affinity = new CacheAffinityAssigner();
         affinity.updateTopology(wm.getActiveWorkers());
@@ -386,7 +386,7 @@ class DefaultWorkerSelectorMemoryFitTest {
         var manager = buildWorkerManager();
         String path = "/data/cached.parquet";
         var cached = worker("cached", MIN_TASK_MEMORY_BYTES,
-                new CacheCatalogSummary(List.of(path), 1, 1, 1, 0));
+                new CacheCatalogSummary(List.of(path)));
         manager.registerWorker(cached);
         manager.registerWorker(worker("idle", MIN_TASK_MEMORY_BYTES));
         var localActive = new AtomicInteger(1);

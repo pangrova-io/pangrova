@@ -227,7 +227,7 @@ public final class WorkerResource {
     private static HeartbeatData toHeartbeatData(HeartbeatRequest request) {
         MemoryPressure pressure = parseMemoryPressure(request.memoryPressure());
         var cache = request.cachedFilePaths().isEmpty()
-                ? CacheCatalogSummary.EMPTY : new CacheCatalogSummary(request.cachedFilePaths(), 0, 0, 0, 0);
+                ? CacheCatalogSummary.EMPTY : new CacheCatalogSummary(request.cachedFilePaths());
         return new HeartbeatData(pressure, request.cpuUtilization(), request.inFlightTaskCount(),
                 request.availableMemoryBytes(), cache, tenantUsage(request));
     }
