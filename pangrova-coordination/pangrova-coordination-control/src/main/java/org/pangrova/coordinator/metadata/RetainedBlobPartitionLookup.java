@@ -3,6 +3,7 @@ package org.pangrova.coordinator.metadata;
 import org.pangrova.connector.api.metadata.NativeDatasetScanPage;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 
+import java.security.MessageDigest;
 import java.util.OptionalLong;
 
 /** Finds a candidate in an exact append-only manifest; Native still proves the stable row ID. */
@@ -23,8 +24,9 @@ final class RetainedBlobPartitionLookup {
             throw new IllegalArgumentException("Unknown stable Blob row");
         }
         var after = OptionalLong.empty();
+        NativeDatasetScanPage firstPage = null;
         int scanned = 0;
-        long remaining = stableRowId;
+        long seenRows = 0;
         do {
             budget.check((long) scanned + 1);
             int limit = Math.min(PAGE_SIZE, budget.remainingSplits() - scanned);
@@ -32,16 +34,50 @@ final class RetainedBlobPartitionLookup {
             if (page.partitions().size() > limit) throw new IllegalStateException("Blob scan exceeds its page grant");
             scanned += page.partitions().size();
             budget.check(scanned);
+            if (firstPage == null) {
+                firstPage = page;
+            } else {
+                requireSameManifest(firstPage, page);
+            }
+            requireCoverage(page, scanned);
+            Located selected = null;
+            long previous = after.orElse(-1);
             for (var part : page.partitions()) {
-                if (part.physicalRows() <= 0 || part.physicalRows() > expectedRows
-                        || part.visibleRows().orElse(part.physicalRows()) != part.physicalRows()) {
-                    throw new IllegalArgumentException("Blob window requires an append-only partition");
+                requireAppendOnly(part, previous, expectedRows - seenRows);
+                if (stableRowId >= seenRows && stableRowId - seenRows < part.physicalRows()) {
+                    selected = new Located(page, part, Math.toIntExact(stableRowId - seenRows));
                 }
-                if (remaining < part.physicalRows()) return new Located(page, part, Math.toIntExact(remaining));
-                remaining -= part.physicalRows();
+                seenRows += part.physicalRows();
+                previous = part.id();
             }
             after = page.nextAfter();
+            if (after.isEmpty() ? seenRows != expectedRows : seenRows >= expectedRows) {
+                throw new IllegalArgumentException("Blob scan differs from its accepted row count");
+            }
+            if (selected != null) return selected;
         } while (after.isPresent());
         throw new IllegalArgumentException("Stable Blob row is absent from the accepted manifest");
+    }
+
+    private static void requireAppendOnly(NativeDatasetScanPage.Partition part, long previous, long remainingRows) {
+        if (part.id() <= previous || part.physicalRows() <= 0 || part.physicalRows() > remainingRows
+                || part.visibleRows().orElse(part.physicalRows()) != part.physicalRows()) {
+            throw new IllegalArgumentException("Blob window requires ordered append-only partitions");
+        }
+    }
+
+    private static void requireSameManifest(NativeDatasetScanPage first, NativeDatasetScanPage next) {
+        if (first.version() != next.version() || first.totalPartitions() != next.totalPartitions()
+                || !MessageDigest.isEqual(first.manifestSha256(), next.manifestSha256())
+                || !MessageDigest.isEqual(first.schemaFingerprint(), next.schemaFingerprint())
+                || !MessageDigest.isEqual(first.serializedCatalogBinding(), next.serializedCatalogBinding())) {
+            throw new IllegalArgumentException("Blob scan manifest changed between pages");
+        }
+    }
+
+    private static void requireCoverage(NativeDatasetScanPage page, int scanned) {
+        if (page.nextAfter().isPresent() ? scanned >= page.totalPartitions() : scanned != page.totalPartitions()) {
+            throw new IllegalArgumentException("Blob scan omits or duplicates manifest partitions");
+        }
     }
 }

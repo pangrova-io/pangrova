@@ -71,6 +71,32 @@ class RetainedBlobPartitionLookupTest {
         assertThat(requests.get()).isEqualTo(expectedRequests);
     }
 
+    @Test
+    void rejectsAContinuationFromAnotherManifestEvenWhenItContainsTheTarget() {
+        assertThatThrownBy(() -> RetainedBlobPartitionLookup.locate(6, 9, budget(2), (after, limit) ->
+                after.isEmpty() ? page(2, 5, OptionalLong.of(2))
+                        : new NativeDatasetScanPage(2, new byte[32], new byte[32], new byte[]{1}, 2,
+                                List.of(new NativeDatasetScanPage.Partition(4, 4)), OptionalLong.empty())))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("manifest changed");
+    }
+
+    @Test
+    void rejectsDuplicatePartitionAndInflatedRowsEvenWhenTheTargetWouldFit() {
+        assertThatThrownBy(() -> RetainedBlobPartitionLookup.locate(6, 9, budget(2), (after, limit) ->
+                after.isEmpty() ? page(2, 5, OptionalLong.of(2)) : page(2, 4, OptionalLong.empty())))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("ordered");
+        assertThatThrownBy(() -> RetainedBlobPartitionLookup.locate(6, 9, budget(2), (after, limit) ->
+                after.isEmpty() ? page(2, 5, OptionalLong.of(2)) : page(4, 5, OptionalLong.empty())))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("append-only");
+    }
+
+    @Test
+    void rejectsEarlyTerminalPageBeforeSelectingItsFirstRow() {
+        assertThatThrownBy(() -> RetainedBlobPartitionLookup.locate(0, 9, budget(2),
+                (after, limit) -> page(2, 5, OptionalLong.empty())))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("omits");
+    }
+
     private static SplitPlanningBudget budget(int partitions) {
         return new SplitPlanningBudget(System.nanoTime() + TimeUnit.SECONDS.toNanos(10), partitions);
     }
