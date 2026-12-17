@@ -114,6 +114,20 @@ class HeartbeatCacheLocalityTest {
     }
 
     @Test
+    void heartbeatRegistrationAdvertisesBoundTransportPort() {
+        WorkerComponentRefs refs = newRefs();
+        refs.setResultServerPort(41337);
+        refs.setNativeCapabilityInventory(org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.encode(
+                org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory()));
+        WorkerBootstrapConfig config = WorkerBootstrapConfig.withDefaults("heartbeat-registration");
+
+        var request = WorkerHeartbeatBootstrap.registrationRequest(config, refs);
+
+        assertThat(request.resultServerPort()).isEqualTo(41337);
+        assertThat(request.transportPort()).isEqualTo(41337);
+    }
+
+    @Test
     void heartbeatPayloadRejectsInvalidCpuSample() {
         WorkerComponentRefs refs = newRefs();
         WorkerBootstrapConfig config = WorkerBootstrapConfig.withDefaults("heartbeat-cpu-invalid");

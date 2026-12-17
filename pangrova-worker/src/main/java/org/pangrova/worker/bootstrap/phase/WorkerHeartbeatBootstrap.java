@@ -89,23 +89,8 @@ public final class WorkerHeartbeatBootstrap {
             client = new WorkerRegistrationClient(
                     coordinatorUrl, config.internalAuthSecret());
         }
-        String httpHost = WorkerHttpBootstrap.resolveAdvertisedHost(config);
-        int httpPort = refs.httpServer() != null ? refs.httpServer().getPort() : 0;
-        int resultPort = Math.max(0, refs.resultServerPort());
-        int transportPort = 0;
         org.pangrova.protocol.rest.worker.WorkerRegistrationRequest request =
-                new org.pangrova.protocol.rest.worker.WorkerRegistrationRequest(
-                        config.workerId(), httpHost,
-                        httpPort, transportPort, resultPort,
-                        CanonicalProtocolIdentity.PROTOCOL_MAJOR,
-                        null, null, config.shuffleMode().name(),
-                        refs.nativeCapabilityInventory(),
-                        refs.httpServer() != null ? refs.httpServer().getCopyTaskTlsPort() : 0,
-                        refs.taskManager().workerExecutionIdentity(),
-                        config.shuffleMode() == org.pangrova.config.enums.ShuffleMode.REMOTE
-                                ? config.resourceConfig().shuffleProvider().id() : null,
-                        refs.taskManager().cdcIngestSupported(),
-                        refs.httpServer() == null ? null : refs.httpServer().stagePreparationCapability().orElse(null));
+                registrationRequest(config, refs);
         long coordinatorEpoch;
         try {
             coordinatorEpoch = attemptRegistration(client, request, config);
@@ -121,6 +106,25 @@ public final class WorkerHeartbeatBootstrap {
         refs.setRegistrationClient(client);
         LOG.info("event=registration_sent coordinatorUrl={} coordinatorEpoch={}",
                 coordinatorUrl, coordinatorEpoch);
+    }
+
+    static org.pangrova.protocol.rest.worker.WorkerRegistrationRequest registrationRequest(
+            WorkerBootstrapConfig config, WorkerComponentRefs refs) {
+        String httpHost = WorkerHttpBootstrap.resolveAdvertisedHost(config);
+        int httpPort = refs.httpServer() != null ? refs.httpServer().getPort() : 0;
+        int resultPort = Math.max(0, refs.resultServerPort());
+        return new org.pangrova.protocol.rest.worker.WorkerRegistrationRequest(
+                config.workerId(), httpHost,
+                httpPort, resultPort, resultPort,
+                CanonicalProtocolIdentity.PROTOCOL_MAJOR,
+                null, null, config.shuffleMode().name(),
+                refs.nativeCapabilityInventory(),
+                refs.httpServer() != null ? refs.httpServer().getCopyTaskTlsPort() : 0,
+                refs.taskManager().workerExecutionIdentity(),
+                config.shuffleMode() == org.pangrova.config.enums.ShuffleMode.REMOTE
+                        ? config.resourceConfig().shuffleProvider().id() : null,
+                refs.taskManager().cdcIngestSupported(),
+                refs.httpServer() == null ? null : refs.httpServer().stagePreparationCapability().orElse(null));
     }
 
     /**
