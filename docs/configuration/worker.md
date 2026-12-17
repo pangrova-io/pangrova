@@ -131,6 +131,14 @@ its output transfer instead of selecting another route.
 | `worker.compaction.stage.max-spool-bytes` | long | 4294967296 | Maximum draft bytes per active stage |
 | `worker.compaction.stage.max-concurrent` | int | 1 | Maximum concurrently executing stages |
 | `worker.compaction.stage.queue-capacity` | int | 1 | Maximum queued stages |
+| `worker.compaction.lance-indexed-finalizer.spill-directory` | string | — | Existing dedicated absolute local spill directory, required only by the signed Lance BTree producer |
+| `worker.compaction.lance-indexed-finalizer.spill-bytes` | long | 0 | Total dedicated indexed finalization spill capacity per Worker; zero disables reservation |
+
+The two indexed-finalizer settings do not enable the role. The Worker also needs
+the independently signed S3 BTree producer release, its matching Native inventory,
+and the existing private mutual-TLS compaction channel. The observer never uses this
+directory. A producer reserves the actual task's spill grant against this separate
+Worker-wide limit; it cannot borrow ordinary stage or Shuffle capacity.
 
 
 ## worker (root)

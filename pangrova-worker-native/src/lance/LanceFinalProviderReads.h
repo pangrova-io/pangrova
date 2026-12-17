@@ -7,6 +7,7 @@
 #include <optional>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/TaskObjectReadBudget.h"
@@ -19,23 +20,25 @@ class LanceFinalProviderReads final {
  public:
   using Budget = resource::TaskObjectReadBudget;
 
-  LanceFinalProviderReads(std::shared_ptr<Budget> original, size_t members)
-      : original_(std::move(original)), members_(members) {
-    if (!original_ || !members_) throw std::invalid_argument("Missing original Lance provider read roster");
+  LanceFinalProviderReads(std::shared_ptr<Budget> original, std::vector<uint64_t> memberExtents)
+      : original_(std::move(original)), member_extents_(std::move(memberExtents)) {
+    if (!original_ || member_extents_.empty() || std::any_of(member_extents_.begin(), member_extents_.end(),
+          [](uint64_t extent) { return extent == 0; })) {
+      throw std::invalid_argument("Missing original Lance provider read roster");
+    }
   }
 
   size_t completed() const noexcept { return completed_; }
 
-  void begin(uint64_t expectedBytes, uint64_t requestedBytes) {
-    if (failed_ || active_ || completed_ >= members_) {
-      throw std::logic_error("Original final metadata provider read is not the next reserved member");
+  void begin(uint64_t requestedBytes) {
+    if (failed_ || active_ || completed_ >= member_extents_.size()) {
+      throw std::logic_error("Original final provider read is not the next frozen member");
     }
-    if (expectedBytes <= offset_ || (extent_ && extent_ != expectedBytes)
-        || requestedBytes != std::min(resource::kExactReadRangeBytes, expectedBytes - offset_)) {
-      throw std::invalid_argument("Original final metadata provider read differs from the frozen bound");
+    const uint64_t remainingBytes = member_extents_[completed_] - offset_;
+    if (requestedBytes != std::min(resource::kExactReadRangeBytes, remainingBytes)) {
+      throw std::invalid_argument("Original final provider read differs from the frozen bound");
     }
     active_.emplace(original_->beginCall(requestedBytes));
-    extent_ = expectedBytes;
     bytes_ = requestedBytes;
   }
 
@@ -47,10 +50,9 @@ class LanceFinalProviderReads final {
     active_.reset();
     offset_ += verifiedBytes;
     bytes_ = 0;
-    if (offset_ == extent_) {
+    if (offset_ == member_extents_[completed_]) {
       ++completed_;
       offset_ = 0;
-      extent_ = 0;
     }
   }
 
@@ -62,9 +64,8 @@ class LanceFinalProviderReads final {
 
  private:
   const std::shared_ptr<Budget> original_;
-  const size_t members_;
+  const std::vector<uint64_t> member_extents_;
   std::optional<Budget::Attempt> active_;
-  uint64_t extent_ = 0;
   uint64_t offset_ = 0;
   uint64_t bytes_ = 0;
   size_t completed_ = 0;

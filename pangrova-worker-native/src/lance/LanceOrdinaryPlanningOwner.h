@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -28,9 +29,11 @@ class LanceOrdinaryPlanningOwner final : public resource::OrdinaryMaintenancePla
 
   LanceOrdinaryPlanningOwner(std::string acceptedWire, std::vector<std::string> receiptWire,
       std::string completeDigest, Storage storage, LanceCOrdinaryRewriteProfile profile,
-      uint64_t deadline, uint64_t rowBound, uint64_t metadataBytes, uint64_t decodedBytes, uint64_t readBytes)
+      uint64_t deadline, uint64_t rowBound, uint64_t metadataBytes, uint64_t decodedBytes, uint64_t readBytes,
+      std::optional<resource::RecordedBTreePlanningSource> btree)
       : accepted_wire_(std::move(acceptedWire)), receipt_wire_(std::move(receiptWire)),
-        storage_(std::move(storage)), profile_(profile), deadline_(deadline), row_bound_(rowBound),
+        storage_(std::move(storage)), profile_(profile), btree_(std::move(btree)), deadline_(deadline),
+        row_bound_(rowBound),
         metadata_bytes_(metadataBytes), decoded_bytes_(decodedBytes) {
     require(accepted_.ParseFromString(accepted_wire_) && accepted_.has_catalog() &&
         storage_.catalog().SerializeAsString() == accepted_.catalog().SerializeAsString() &&
@@ -38,6 +41,7 @@ class LanceOrdinaryPlanningOwner final : public resource::OrdinaryMaintenancePla
         receipt_wire_.size() >= 2 && receipt_wire_.size() <= 257 && completeDigest.size() == 32 &&
         deadline_ > 0 && rowBound > 0 && metadataBytes > 0 && decodedBytes > 0 && readBytes > 0);
     std::copy_n(completeDigest.begin(), complete_.size(), complete_.begin());
+    if (btree_) require(btree_->field_id >= 0);
     size_t wire = 0;
     receipts_.reserve(receipt_wire_.size());
     for (const auto& value : receipt_wire_) {
@@ -67,8 +71,16 @@ class LanceOrdinaryPlanningOwner final : public resource::OrdinaryMaintenancePla
     wire.reserve(receipt_wire_.size());
     for (const auto& value : receipt_wire_) wire.push_back({reinterpret_cast<const uint8_t*>(value.data()), value.size()});
     LanceCRewriteBytes accepted{reinterpret_cast<const uint8_t*>(accepted_wire_.data()), accepted_wire_.size()};
+    std::optional<LanceCRecordedBTreeSource> evidence;
+    if (btree_) {
+      auto& value = evidence.emplace();
+      std::copy(btree_->contributor.begin(), btree_->contributor.end(), value.contributor_uuid);
+      value.field_id = btree_->field_id;
+      std::copy(btree_->membership_sha256.begin(), btree_->membership_sha256.end(), value.membership_sha256);
+    }
     task_ = openOrdinaryMaintenanceReads(accepted_, storage_, members, lease_, accepted,
-        wire, complete_.data(), profile_, deadline_, row_bound_, metadata_bytes_, decoded_bytes_);
+        wire, complete_.data(), profile_, deadline_, row_bound_, metadata_bytes_, decoded_bytes_,
+        evidence ? &*evidence : nullptr);
     if (!task_) ffiError();
     requireActive();
   }
@@ -78,7 +90,8 @@ class LanceOrdinaryPlanningOwner final : public resource::OrdinaryMaintenancePla
     LanceCOrdinaryRewriteSummary value{};
     if (!task_ || lance_ffi_ordinary_rewrite_summary(task_, &value) != 0) ffiError();
     require(value.groups <= 256);
-    return {digest(value.plan_sha256), value.groups};
+    // The SDK has joined a plan and independently matched the manifested contributor and original versions.
+    return {digest(value.plan_sha256), value.groups, btree_};
   }
 
   Group group(size_t ordinal) const override {
@@ -131,6 +144,7 @@ class LanceOrdinaryPlanningOwner final : public resource::OrdinaryMaintenancePla
   std::vector<std::string> receipt_wire_;
   Storage storage_;
   LanceCOrdinaryRewriteProfile profile_{};
+  std::optional<resource::RecordedBTreePlanningSource> btree_;
   uint64_t deadline_, row_bound_, metadata_bytes_, decoded_bytes_;
   Accepted accepted_;
   std::vector<Receipt> receipts_;

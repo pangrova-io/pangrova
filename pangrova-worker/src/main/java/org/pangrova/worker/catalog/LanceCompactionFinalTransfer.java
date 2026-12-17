@@ -41,6 +41,9 @@ public final class LanceCompactionFinalTransfer {
 
     /** Charges and joins exact provider ranges against the original Native Worker's cumulative budget. */
     public interface ReadAccounting {
+        default void prepareRecovery(long[] exactExtents) {
+            throw new IllegalStateException("Original indexed recovery budget is unavailable");
+        }
         void begin(long bytes);
         void finish(long verifiedBytes);
         void abort();
@@ -164,6 +167,11 @@ public final class LanceCompactionFinalTransfer {
                 throw new IllegalStateException("Original indexed output still requires its frozen SDK spool");
             }
         }
+        var originalSlots = LanceFinalizationObjectClient.requireIndexedReservations(
+                identity, inventory.outputs(), retained);
+        var extents = orderIndexedOutputs(identity, inventory.outputs(), originalSlots, location).stream()
+                .mapToLong(item -> item.row().slot().output().bytes()).toArray();
+        accounting.prepareRecovery(extents);
         var receipts = transferIndexedReserved(session, inventory, accessor, location, retained, ordinal -> {
             throw new IllegalStateException("Indexed recovery cannot open unacknowledged bytes");
         }, checkpoint, accounting);

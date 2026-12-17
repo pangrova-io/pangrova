@@ -9,6 +9,7 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
+import org.pangrova.protocol.catalog.LanceCompactionIndexCandidate;
 import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
@@ -21,6 +22,7 @@ import java.io.UncheckedIOException;
 import java.nio.channels.SeekableByteChannel;
 import java.security.cert.X509Certificate;
 import java.time.Clock;
+import java.util.HashMap;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -61,7 +63,7 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationHan
                 LanceCompactionFinalTransfer.ReadAccounting readAccounting);
     }
 
-    public sealed interface Completion permits Produce, Observe {}
+    public sealed interface Completion permits Produce, Observe, ObserveIndexed, ProduceIndexed {}
 
     public record Produce(FrozenTransfer transfer) implements Completion {
         public Produce { Objects.requireNonNull(transfer); }
@@ -105,10 +107,58 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationHan
                 }
             });
         }
+
+        /** Connects the Native frozen files to the original indexed final-object ledger. */
+        static Produce indexed(LanceCompactionAuthority.FinalIdentity identity,
+                Supplier<LanceCompactionAuthority.StageSource> original,
+                LanceCompactionAuthority.IndexedFinalObjects session, ObjectStoreAccessor accessor,
+                ObjectLocation location, Runnable current) {
+            return new Produce((reader, frozen, readAccounting) -> {
+                var remap = Objects.requireNonNull(frozen.index(), "Original SDK BTree output is absent");
+                var proposal = LanceCompactionIndexCandidate.freeze(original.get(), identity, remap.successor(),
+                        remap.fieldId(), remap.members()).complete(frozen.manifest(), frozen.transaction());
+                // Native keeps manifest/transaction at 0/1; the slot ledger orders the entire roster by URI.
+                var nativeOrdinals = new HashMap<String, Integer>();
+                nativeOrdinals.put(frozen.manifest().uri(), 0);
+                nativeOrdinals.put(frozen.transaction().uri(), 1);
+                for (int i = 0; i < remap.members().size(); i++) {
+                    nativeOrdinals.put(remap.members().get(i).uri(), i + 2);
+                }
+                var metadata = new LanceCompactionFinalTransfer.FrozenMetadata() {
+                    @Override public MaintenanceStageObjectAuthority.Output output(int index) {
+                        return proposal.outputs().get(index);
+                    }
+
+                    @Override public SeekableByteChannel open(int index) {
+                        var output = output(index);
+                        return reader.open(nativeOrdinals.get(output.uri()), output.bytes());
+                    }
+                };
+                try {
+                    LanceCompactionFinalTransfer.transferIndexed(session, proposal, accessor, location, metadata,
+                            current, readAccounting);
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
+            });
+        }
+    }
+
+    record ProduceIndexed(Produce fresh, CatalogLanceFinalizationResources.IndexedRecovery recovery)
+            implements Completion {
+        ProduceIndexed {
+            Objects.requireNonNull(fresh);
+            Objects.requireNonNull(recovery);
+        }
     }
 
     public record Observe(Supplier<LanceCompactionAuthority.FinalMetadataReceipts> verified) implements Completion {
         public Observe { Objects.requireNonNull(verified); }
+    }
+
+    public record ObserveIndexed(Supplier<LanceCompactionAuthority.IndexedObserverInput> verified)
+            implements Completion {
+        public ObserveIndexed { Objects.requireNonNull(verified); }
     }
 
     /** Resolved from the actual current issued role; no copy of this capability is accepted from network JSON. */
@@ -129,7 +179,8 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationHan
     }
 
     static void requireRole(LanceFinalizationRole role, Completion completion) {
-        if ((completion instanceof Produce) != (role == LanceFinalizationRole.PRODUCER)) {
+        boolean producer = completion instanceof Produce || completion instanceof ProduceIndexed;
+        if (producer != (role == LanceFinalizationRole.PRODUCER)) {
             throw new IllegalArgumentException("Lance finalization differs from its original bounded assigned role");
         }
     }
@@ -140,18 +191,26 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationHan
     private final String workerId;
     private final LanceMaintenanceTaskPort tasks;
     private final OriginalResolver resolver;
+    private final Optional<LanceFinalizationSpill> spill;
     private final LanceFinalizationObserverReplies observerReplies =
             new LanceFinalizationObserverReplies(Clock.systemUTC(), CompactionStageFrames.MAX_REPLY_BYTES);
 
     CatalogLanceFinalizationOwner(CatalogLanceFinalizationResources catalog, NodeMemoryPool memory,
             MemoryArbitrator arbitrator, String workerId, LanceMaintenanceTaskPort tasks,
             OriginalResolver resolver) {
+        this(catalog, memory, arbitrator, workerId, tasks, resolver, Optional.empty());
+    }
+
+    CatalogLanceFinalizationOwner(CatalogLanceFinalizationResources catalog, NodeMemoryPool memory,
+            MemoryArbitrator arbitrator, String workerId, LanceMaintenanceTaskPort tasks,
+            OriginalResolver resolver, Optional<LanceFinalizationSpill> spill) {
         this.catalog = Objects.requireNonNull(catalog);
         this.memory = Objects.requireNonNull(memory);
         this.arbitrator = Objects.requireNonNull(arbitrator);
         this.workerId = Objects.requireNonNull(workerId);
         this.tasks = Objects.requireNonNull(tasks);
         this.resolver = Objects.requireNonNull(resolver);
+        this.spill = Objects.requireNonNull(spill);
     }
 
     @Override
@@ -181,12 +240,23 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationHan
                 issued.originalSource(), current, issued.requireDurable(), admission::joined)) {
             admission.onCancel(scope::cancel);
             current.run();
+            if (issued.completion() instanceof ProduceIndexed writer) {
+                var originalSpill = spill.orElseThrow(() ->
+                        new IllegalStateException("Indexed finalization lacks its configured local spill owner"));
+                return scope.freezeOrReopenIndexed(issued.stages(), originalSpill, writer.recovery(),
+                        (reader, frozen, accounting) -> writer.fresh().transfer()
+                                .transfer(reader::read, frozen, accounting));
+            }
             if (issued.completion() instanceof Produce writer) {
                 return scope.freezeAndTransfer(
                         issued.stages(), (reader, frozen, accounting) ->
                                 writer.transfer().transfer(reader::read, frozen, accounting));
             }
-            observed = scope.observe(issued.stages(), ((Observe) issued.completion()).verified().get());
+            if (issued.completion() instanceof ObserveIndexed indexed) {
+                observed = scope.observeIndexed(issued.stages(), indexed.verified());
+            } else {
+                observed = scope.observe(issued.stages(), ((Observe) issued.completion()).verified().get());
+            }
             current.run();
         } catch (UncheckedIOException failure) {
             throw failure.getCause();

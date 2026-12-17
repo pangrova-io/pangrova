@@ -450,6 +450,20 @@ public final class WorkerOptions {
                     .withDescription("Maximum total draft bytes per active compaction stage")
                     .build();
 
+    /** Dedicated local volume for a signed indexed Lance finalization producer. */
+    public static final ConfigOption<String> LANCE_INDEXED_FINALIZER_SPILL_DIRECTORY =
+            ConfigOptions.key("worker.compaction.lance-indexed-finalizer.spill-directory")
+                    .stringType()
+                    .withDescription("Existing absolute dedicated local spill directory for the indexed producer.")
+                    .build();
+
+    /** Total local spill bytes reserved across the indexed producer's concurrent finalizations. */
+    public static final ConfigOption<Long> LANCE_INDEXED_FINALIZER_SPILL_BYTES =
+            ConfigOptions.key("worker.compaction.lance-indexed-finalizer.spill-bytes")
+                    .longType().defaultValue(0L)
+                    .withDescription("Independent local indexed finalizer spill capacity in bytes, disabled at zero.")
+                    .build();
+
     public static final ConfigOption<Integer> COMPACTION_STAGE_CONCURRENCY =
             ConfigOptions.key("worker.compaction.stage.max-concurrent")
                     .intType().defaultValue(1)

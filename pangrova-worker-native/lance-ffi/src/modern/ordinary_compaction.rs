@@ -763,6 +763,28 @@ impl SnapshotReadSession {
         self.plan_exact_compaction(options, Some(contributor)).await
     }
 
+    /// Native half of the recorded single-contributor contract. The caller must verify the
+    /// exact receipt digest and qualified Worker role before opening this selected snapshot.
+    pub(crate) async fn plan_recorded_btree_compaction(
+        &self, options: &CompactionOptions, contributor: uuid::Uuid, field_id: i32,
+    ) -> Result<OrdinaryCompactionPlan> {
+        if contributor.is_nil() || field_id < 0 {
+            return Err(invalid("Recorded BTree rewrite requires the original stable column and contributor"));
+        }
+        let page = self.index_inventory_page(self.manifest_sha256, 0, super::index_query::MAX_QUERY_FRAGMENTS).await?;
+        let [index] = page.segments else {
+            return Err(invalid("Recorded BTree rewrite requires exactly one original contributor"));
+        };
+        if page.next_offset.is_some() || index.uuid != contributor || index.fields.as_slice() != [field_id]
+            || !index.fragment_bitmap.as_ref().is_some_and(|coverage|
+                coverage.len() == self.manifest.fragments.len() as u64) {
+            return Err(invalid("Recorded BTree rewrite differs from its original exact field and coverage"));
+        }
+        // This also validates that the bitmap names exactly the original live fragments and that every
+        // selected DATA and INDEX object has its frozen provider receipt.
+        self.plan_indexed_btree_compaction(options, contributor).await
+    }
+
     async fn plan_exact_compaction(
         &self, options: &CompactionOptions, indexed_contributor: Option<uuid::Uuid>,
     ) -> Result<OrdinaryCompactionPlan> {
@@ -1110,7 +1132,7 @@ impl SnapshotReadSession {
     }
 
     fn require_rewrite_manifest(&self, stages: &[ReopenedOrdinaryRewriteStage], original_ids: &HashSet<u64>,
-            manifest: &Manifest) -> Result<()> {
+            manifest: &Manifest, indexed: bool) -> Result<()> {
         let old_highwater = self.manifest.max_fragment_id()
             .ok_or_else(|| invalid("Rewrite lacks original fragment highwater"))?;
         if manifest.next_row_id != self.manifest.next_row_id
@@ -1124,7 +1146,7 @@ impl SnapshotReadSession {
             || manifest.config != self.manifest.config || manifest.table_metadata != self.manifest.table_metadata
             || manifest.data_storage_format != self.manifest.data_storage_format
             || manifest.clustering != self.manifest.clustering
-            || manifest.max_clustering_id != self.manifest.max_clustering_id || manifest.index_section.is_some() {
+            || manifest.max_clustering_id != self.manifest.max_clustering_id || manifest.index_section.is_some() != indexed {
             return Err(invalid("Observed rewrite changed unrelated retained snapshot facts"));
         }
         use lance_table::feature_flags::{FLAG_DELETION_FILES, FLAG_INLINE_DELETIONS};
@@ -1189,7 +1211,7 @@ impl SnapshotReadSession {
             &self.manifest, self.manifest_sha256, groups,
             intent, transaction, timestamp_nanos, self.metadata_budget,
         )?;
-        self.require_rewrite_manifest(stages, &original_ids, &prepared.manifest)?;
+        self.require_rewrite_manifest(stages, &original_ids, &prepared.manifest, false)?;
         Ok(prepared)
     }
 
@@ -1203,7 +1225,30 @@ impl SnapshotReadSession {
         if plan.indexed_contributor.is_some() {
             return Err(invalid("Indexed rewrite must use its own exact finalization owner"));
         }
-        let (groups, original_ids) = self.original_rewrite_groups(plan, stages)?;
+        self.observe_final_rewrite(plan, stages, intent, transaction_id, timestamp_nanos, candidate_object,
+            candidate_hash, transaction_object, transaction_hash, None).await
+    }
+
+    /// Replay exact settled stages and then validate the official successor with independently reopened receipts.
+    #[allow(dead_code)]
+    pub(crate) async fn observe_indexed_compaction(&self, plan: &OrdinaryCompactionPlan,
+            stages: &[ReopenedOrdinaryRewriteStage], intent: &str, transaction_id: uuid::Uuid,
+            timestamp_nanos: u128, candidate_object: ExactObject, candidate_hash: [u8; 32],
+            transaction_object: ExactObject, transaction_hash: [u8; 32],
+            index_members: Vec<(String, ExactObject, [u8; 32])>) -> Result<ObservedOrdinaryCompaction> {
+        if plan.indexed_contributor.is_none() || stages.len() != 1 || index_members.is_empty() {
+            return Err(invalid("Indexed observation requires one settled BTree rewrite and its original slots"));
+        }
+        self.observe_final_rewrite(plan, stages, intent, transaction_id, timestamp_nanos, candidate_object,
+            candidate_hash, transaction_object, transaction_hash, Some(index_members)).await
+    }
+
+    async fn observe_final_rewrite(&self, plan: &OrdinaryCompactionPlan,
+            stages: &[ReopenedOrdinaryRewriteStage], intent: &str, transaction_id: uuid::Uuid,
+            timestamp_nanos: u128, candidate_object: ExactObject, candidate_hash: [u8; 32],
+            transaction_object: ExactObject, transaction_hash: [u8; 32],
+            index_members: Option<Vec<(String, ExactObject, [u8; 32])>>) -> Result<ObservedOrdinaryCompaction> {
+        let (mut groups, original_ids) = self.original_rewrite_groups(plan, stages)?;
         if intent.len() != 64 || !intent.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || transaction_id.is_nil() || timestamp_nanos <= self.manifest.timestamp_nanos {
             return Err(invalid("Observed ordinary rewrite requires its original immutable publication intent"));
@@ -1222,15 +1267,37 @@ impl SnapshotReadSession {
         let (actual, transaction) = super::transaction_observe::reopen_exact_transaction_artifacts(
             &candidate_object, candidate_hash, &transaction_object, transaction_hash, self.metadata_budget,
         ).await?;
+        let indexed = index_members.is_some();
+        if indexed {
+            // Indexed SDK writes seal actual allocated fragment IDs in their sidecar.
+            let highwater = self.manifest.max_fragment_id()
+                .ok_or_else(|| invalid("Indexed observation lacks original fragment highwater"))?;
+            for (ordinal, fragment) in groups[0].new_fragments.iter_mut().enumerate() {
+                if fragment.id != 0 {
+                    return Err(invalid("Indexed observation cannot allocate an already assigned fragment"));
+                }
+                fragment.id = highwater + 1 + ordinal as u64;
+            }
+        }
+        let rewritten_indices = match (&transaction.operation, plan.indexed_contributor, indexed) {
+            (Operation::Rewrite { rewritten_indices, frag_reuse_index: None, .. }, Some(original), true)
+                if rewritten_indices.len() == 1
+                    && rewritten_indices[0].old_id == original
+                    && !rewritten_indices[0].new_id.is_nil()
+                    && rewritten_indices[0].new_id != original => rewritten_indices.clone(),
+            (_, None, false) => Vec::new(),
+            _ => return Err(invalid("Observed rewrite differs from the original indexed transaction")),
+        };
+        let successor = rewritten_indices.first().map(|index| index.new_id);
         let expected = TransactionBuilder::new(self.manifest.version, Operation::Rewrite {
-            groups, rewritten_indices: vec![], frag_reuse_index: None,
+            groups, rewritten_indices, frag_reuse_index: None,
         }).uuid(transaction_id.hyphenated().to_string()).tag(Some(intent.to_owned())).build();
         if pb::Transaction::try_from(&transaction)? != pb::Transaction::try_from(&expected)?
             || actual.timestamp_nanos != timestamp_nanos || actual.tag.as_deref() != Some(intent)
             || actual.transaction_file.as_deref() != Some(transaction_name.as_str()) {
             return Err(invalid("Observed final SDK transaction differs from original settled rewrite groups"));
         }
-        self.require_rewrite_manifest(stages, &original_ids, &actual)?;
+        self.require_rewrite_manifest(stages, &original_ids, &actual, indexed)?;
         let mut new_objects = stages.iter().flat_map(|stage| stage.data.iter()
             .map(|member| (member.relative.clone(), member.file.clone())))
             .collect::<BTreeMap<_, _>>();
@@ -1258,6 +1325,20 @@ impl SnapshotReadSession {
         if !new_objects.is_empty() || generated.is_empty() {
             return Err(invalid("Observed final rewrite omitted original physical outputs"));
         }
+        let mut original_index_members = Vec::new();
+        if let Some(index_members) = index_members {
+            let successor = successor.ok_or_else(|| invalid("Indexed observation lacks its successor"))?;
+            let prefix = format!("_indices/{successor}/");
+            for (relative, object, sha256) in index_members {
+                if !relative.starts_with(&prefix) || object.location() != &absolute(&relative)?
+                    || receipts.contains_key(&(None, object.location().clone())) {
+                    return Err(invalid("Indexed observation does not own its exact successor receipt"));
+                }
+                let bytes = object.size();
+                receipts.insert((None, object.location().clone()), object);
+                original_index_members.push((relative, bytes, sha256));
+            }
+        }
         let version = actual.version;
         let schema_sha256 = legacy_digest(&Schema::from(&actual.schema))?;
         let candidate = SnapshotReadSession::open(SnapshotReadInput {
@@ -1267,6 +1348,11 @@ impl SnapshotReadSession {
             version, manifest_sha256: candidate_hash, manifest: candidate_object, dataset_root: root,
             bases: HashMap::new(), objects: receipts,
         }, self.row_budget, self.metadata_budget, self.decoded_budget).await?;
+        if let (Some(original), Some(successor)) = (plan.indexed_contributor, successor) {
+            super::indexed_compaction::observe_exact_indexed_successor(
+                self, &candidate, original, successor, &original_index_members,
+            ).await?;
+        }
         let rows = candidate.stable_scope().await?.visible_rows();
         if rows != self.stable_scope().await?.visible_rows() {
             return Err(invalid("Observed final rewrite changed the original visible row count"));
@@ -1366,7 +1452,11 @@ mod indexed_compaction_fixture {
                 data_storage_version: Some(LanceFileVersion::V2_0), ..Default::default()
             };
             assert!(original.plan_ordinary_compaction(&options).await.is_err());
-            let plan = original.plan_indexed_btree_compaction(&options, index.uuid).await.unwrap();
+            let field = index.fields[0];
+            let plan = original.plan_recorded_btree_compaction(&options, index.uuid, field).await.unwrap();
+            assert!(original.plan_recorded_btree_compaction(&options, index.uuid, -1).await.is_err());
+            assert!(original.plan_recorded_btree_compaction(&options, index.uuid, field + 1).await.is_err());
+            assert!(original.plan_recorded_btree_compaction(&options, Uuid::new_v4(), field).await.is_err());
             let plan = original.reopen_indexed_btree_compaction_plan(&options, plan.descriptor()).await.unwrap();
             let attempt = Uuid::new_v4();
             let mut stage = original.stage_ordinary_compaction(&plan, 0, attempt, &fixture.0, 8, BUDGET).await.unwrap();
@@ -1387,14 +1477,18 @@ mod indexed_compaction_fixture {
                 ordinal: 0, attempt, result: at(&store, &result_path).await, result_sha256,
                 data, output_files: 8, output_bytes: BUDGET,
             }, &MetadataReadBudget::new(BUDGET)).await.unwrap();
-            let proof = original.prove_btree_rewrite_group(index, &plan, &reopened).unwrap();
-            let mut remapped = original.stage_private_compaction_btree_remap(proof, &fixture.0, BUDGET, 8).await.unwrap();
             let tag = "b".repeat(64);
-            let frozen = original.freeze_private_btree_rewrite(&remapped, &tag, Uuid::new_v4(),
-                manifest.timestamp_nanos + 1_000_000).await.unwrap();
+            assert!(original.freeze_recorded_btree_rewrite(&plan, &reopened, std::path::Path::new("relative"),
+                BUDGET, 8, BUDGET, &tag, Uuid::new_v4(), manifest.timestamp_nanos + 1_000_000).await.is_err());
+            let transaction_id = Uuid::new_v4();
+            let final_timestamp = manifest.timestamp_nanos + 1_000_000;
+            let (frozen, mut remapped) = original.freeze_recorded_btree_rewrite(&plan, &reopened, &fixture.0,
+                BUDGET, 8, BUDGET, &tag, transaction_id, final_timestamp).await.unwrap();
             let seal = remapped.seal_for_observation(&frozen).unwrap();
+            let mut index_receipts = Vec::new();
             for output in &remapped.outputs {
                 let file = place(&store, &root, &output.relative, output.chunks().await.unwrap()).await;
+                index_receipts.push((output.relative.clone(), file.clone(), output.sha256));
                 objects.insert((None, file.location().clone()), file);
             }
             remapped.retire().unwrap();
@@ -1403,7 +1497,7 @@ mod indexed_compaction_fixture {
             store.put(&transaction_path, frozen.transaction_bytes.into()).await.unwrap();
             store.put(&candidate_path, frozen.manifest_bytes.into()).await.unwrap();
             let candidate = SnapshotReadSession::open(SnapshotReadInput {
-                membership: ReadMembership::CatalogV1 { id: tag, schema_sha256 }, version: frozen.version,
+                membership: ReadMembership::CatalogV1 { id: tag.clone(), schema_sha256 }, version: frozen.version,
                 manifest_sha256: frozen.candidate_manifest_sha256, manifest: at(&store, &candidate_path).await,
                 dataset_root: root, bases: HashMap::new(), objects,
             }, 32, BUDGET, BUDGET as usize).await.unwrap();
@@ -1415,6 +1509,40 @@ mod indexed_compaction_fixture {
             assert!(super::super::indexed_compaction::observe_private_btree_rewrite(
                 &original, &candidate, &transaction, &seal, plan.descriptor().plan_sha256, Uuid::new_v4(), BUDGET,
             ).await.is_err());
+            // Exercise the actual observer path without the producer's in-memory seal or remap owner.
+            let observed = original.observe_indexed_compaction(
+                &plan, std::slice::from_ref(&reopened), &tag, transaction_id, final_timestamp,
+                at(&store, &candidate_path).await, frozen.candidate_manifest_sha256,
+                transaction.clone(), frozen.transaction_sha256, index_receipts.clone(),
+            ).await.unwrap();
+            assert_eq!(observed.version, frozen.version);
+            assert_eq!(observed.rows, 4);
+            index_receipts[0].2 = [0; 32];
+            assert!(original.observe_indexed_compaction(
+                &plan, std::slice::from_ref(&reopened), &tag, transaction_id, final_timestamp,
+                at(&store, &candidate_path).await, frozen.candidate_manifest_sha256,
+                transaction, frozen.transaction_sha256, index_receipts,
+            ).await.is_err());
+            // Each read remains bound to its own accepted version, even with identical logical row IDs.
+            assert!(candidate.indexed_i64_addresses(source_sha256, field, 7).await.is_err());
+            assert!(original.indexed_i64_addresses(frozen.candidate_manifest_sha256, field, 7).await.is_err());
+            // The serving lookup must use the successor contributor, not an ordinary scan or the old segment.
+            // Compare stable IDs: compaction moves physical rows without changing the logical population.
+            for (key, matches) in [(7, 2), (1, 1), (99, 0)] {
+                let before = original.indexed_i64_addresses(source_sha256, field, key).await.unwrap();
+                let after = candidate.indexed_i64_addresses(frozen.candidate_manifest_sha256, field, key).await.unwrap();
+                assert_eq!(before.segment_uuid, index.uuid);
+                assert_ne!(after.segment_uuid, before.segment_uuid);
+                let original_page = before.page(source_sha256, 0, 4).unwrap();
+                let successor_page = after.page(frozen.candidate_manifest_sha256, 0, 4).unwrap();
+                assert_eq!(original_page.total_matches, matches);
+                assert_eq!(successor_page.total_matches, matches);
+                assert_eq!(successor_page.next_offset, None);
+                let stable = |page: super::super::index_query::IndexedRowAddressPage<'_>| {
+                    page.stable_row_ids.unwrap().iter().copied().collect::<std::collections::BTreeSet<_>>()
+                };
+                assert_eq!(stable(original_page), stable(successor_page));
+            }
         });
     }
 }

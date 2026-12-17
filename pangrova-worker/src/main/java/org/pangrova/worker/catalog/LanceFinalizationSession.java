@@ -4,6 +4,9 @@ import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
+import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
+import org.pangrova.protocol.catalog.LanceCompactionIndexCandidate;
 import org.pangrova.protocol.catalog.LanceFinalizationReadPlan;
 import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure.Observed;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
@@ -80,6 +83,7 @@ final class LanceFinalizationSession implements AutoCloseable {
     private boolean memoryReleased;
     private volatile boolean cancelled;
     private JoinedReads joined;
+    private LanceFinalizationSpill.Grant indexedSpill;
 
     private LanceFinalizationSession(Run run, long handle, Runnable requireOwned, NodeMemoryPool node,
             MemoryArbitrator arbitrator) {
@@ -114,7 +118,9 @@ final class LanceFinalizationSession implements AutoCloseable {
             long handle = LanceFinalizationNativeCalls.open(original.accepted().toByteArray(),
                     original.orderedReceipts().stream().map(v -> v.toByteArray()).toArray(byte[][]::new),
                     HEX.parseHex(original.completeMembershipSha256()), run.storage().toByteArray(),
-                    run.nativeProfile(), run.deadline(), run.readBytes(), run.role() == LanceFinalizationRole.OBSERVER);
+                    run.nativeProfile(), run.deadline(), run.readBytes(), run.role() == LanceFinalizationRole.OBSERVER,
+                    original.btreeContributor()
+                            .map(LanceCompactionAuthority.StageSource.BTreeContributor::nativeEvidence).orElse(null));
             if (handle == 0) throw new IllegalStateException("Original Native finalization scope is absent");
             return new LanceFinalizationSession(run, handle, requireOwned, node, arbitrator);
         } catch (RuntimeException | Error failure) {
@@ -137,9 +143,12 @@ final class LanceFinalizationSession implements AutoCloseable {
         call(() -> {
             var plan = run.admission().plan();
             var identity = settled.receipt().identity();
-            var group = LanceOrdinaryRewriteGroup.fromAttempt(attempt);
+            var group = LanceOrdinaryRewriteGroup.fromRecordedAttempt(attempt);
+            var boundIndex = run.original().btreeContributor().orElse(null);
             var parent = HEX.formatHex(run.admission().source().manifestSha256());
             if (!began || identity.ordinal() != settledGroups || !group.profile().equals(run.profile())
+                    || !Objects.equals(group.btreeContributor(), boundIndex)
+                    || (boundIndex != null && settledGroups != 0)
                     || !group.sourceManifestSha256().equals(parent)
                     || settled.receipt().outputFiles() > plan.budget().maxOutputFilesPerGroup()
                     || settled.receipt().outputBytes() > plan.budget().maxOutputBytesPerGroup()) {
@@ -167,6 +176,35 @@ final class LanceFinalizationSession implements AutoCloseable {
         });
     }
 
+    /** New proposal only. A recovered ledger never takes a fresh disk grant or enters this SDK call. */
+    LanceFinalizationNativeCalls.IndexedInventory freezeIndexed(LanceFinalizationSpill allocator,
+            LanceCompactionFinalWorkerLease assigned, int outputFiles) {
+        return call(() -> {
+            requireRole(LanceFinalizationRole.PRODUCER);
+            var contributor = run.original().btreeContributor().orElseThrow();
+            if (!contributor.equals(assigned.indexedContributor()) || assigned.role() != run.role()
+                    || assigned.deadlineEpochMs() != run.deadline() || assigned.readBytes() != run.readBytes()
+                    || indexedSpill != null || settledGroups != 1 || outputFiles <= 0
+                    || outputFiles > LanceCompactionIndexCandidate.MAX_FILES) {
+                throw new IllegalArgumentException("Native indexed production differs from its original assignment");
+            }
+            try {
+                indexedSpill = allocator.reserve(assigned);
+            } catch (java.io.IOException failure) {
+                throw new java.io.UncheckedIOException(failure);
+            }
+            var id = run.identity();
+            var inventory = Objects.requireNonNull(LanceFinalizationNativeCalls.freezeIndexed(handle,
+                    HEX.parseHex(id.intentSha256()), uuid(id.transactionId()), id.timestampEpochNanos(),
+                    indexedSpill.path().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    outputFiles, indexedSpill.bytes()));
+            if (inventory.fieldId() != contributor.fieldId() || inventory.indexFiles() > outputFiles) {
+                throw new IllegalArgumentException("Native BTree output differs from its original field or file bound");
+            }
+            return inventory;
+        });
+    }
+
     LanceFinalizationNativeCalls.FrozenOutput output(int index) {
         return call(() -> {
             requireRole(LanceFinalizationRole.PRODUCER);
@@ -178,6 +216,17 @@ final class LanceFinalizationSession implements AutoCloseable {
         call(() -> {
             requireRole(LanceFinalizationRole.PRODUCER);
             LanceFinalizationNativeCalls.read(handle, index, offset, target);
+            return null;
+        });
+    }
+
+    void bindRecoveredReadExtents(long[] extents) {
+        call(() -> {
+            requireRole(LanceFinalizationRole.PRODUCER);
+            if (run.original().btreeContributor().isEmpty() || settledGroups != 1 || indexedSpill != null) {
+                throw new IllegalArgumentException("Recovered provider extents require the original indexed producer");
+            }
+            LanceFinalizationNativeCalls.bindRecoveredReadExtents(handle, extents);
             return null;
         });
     }
@@ -209,16 +258,32 @@ final class LanceFinalizationSession implements AutoCloseable {
     }
 
     Observed observe(LanceCompactionAuthority.FinalMetadataReceipts receipts) {
+        if (run.original().btreeContributor().isPresent()) {
+            throw new IllegalArgumentException("Indexed Native observer cannot consume the ordinary metadata pair");
+        }
+        return observe(receipts.identity(), receipts.observationReceipts());
+    }
+
+    LanceCompactionFinalJoin.Observation observeIndexed(LanceCompactionAuthority.IndexedObserverInput input) {
+        var contributor = run.original().btreeContributor().orElseThrow();
+        if (settledGroups != 1 || contributor.fieldId() != input.fieldId()
+                || contributor.segment().equals(input.successor()) || input.members().isEmpty()) {
+            throw new IllegalArgumentException("Indexed Native observer differs from its original planned BTree");
+        }
+        var actual = observe(input.metadata().identity(), input.observationReceipts());
+        return new LanceCompactionFinalJoin.Observation(actual, input.joinedIndex());
+    }
+
+    private Observed observe(LanceCompactionAuthority.FinalIdentity identity, List<LanceReadObjectReceipt> receipts) {
         return call(() -> {
             requireRole(LanceFinalizationRole.OBSERVER);
             var id = run.identity();
-            if (!id.equals(receipts.identity())) {
+            if (!id.equals(identity)) {
                 throw new IllegalArgumentException("Readback differs from its original final metadata reservation");
             }
             var observed = Objects.requireNonNull(LanceFinalizationNativeCalls.observe(handle,
                     HEX.parseHex(id.intentSha256()), uuid(id.transactionId()), id.timestampEpochNanos(),
-                    wire(receipts.observationReceipts()),
-                    run.original().orderedReceipts().size() - 1, generatedMembers));
+                    wire(receipts), run.original().orderedReceipts().size() - 1, generatedMembers));
             return new Observed(observed.version(), observed.rows(), settledGroups,
                     HEX.formatHex(observed.originalManifest()), HEX.formatHex(observed.schema()),
                     HEX.formatHex(observed.manifest()), HEX.formatHex(observed.transaction()),
@@ -276,6 +341,17 @@ final class LanceFinalizationSession implements AutoCloseable {
         }
     }
 
+    private void releaseIndexedSpill() {
+        if (indexedSpill != null) {
+            try {
+                indexedSpill.close();
+                indexedSpill = null;
+            } catch (java.io.IOException failure) {
+                throw new java.io.UncheckedIOException(failure);
+            }
+        }
+    }
+
     private void checkpoint() {
         requireOwned.run();
         if (cancelled || System.currentTimeMillis() >= run.deadline()) {
@@ -307,16 +383,26 @@ final class LanceFinalizationSession implements AutoCloseable {
                 handle = 0;
                 if (read == null || read.length != COUNTER_COUNT || read[0] > run.readBytes()
                         || Arrays.stream(read).anyMatch(value -> value < 0) || read[1] > read[0]) {
-                    releaseMemory();
-                    throw new IllegalStateException("Final Native accounting differs from its original grant");
+                    var invalid = new IllegalStateException("Final Native accounting differs from its original grant");
+                    try {
+                        releaseJoinedResources();
+                    } catch (RuntimeException | Error cleanup) {
+                        invalid.addSuppressed(cleanup);
+                    }
+                    throw invalid;
                 }
                 joined = new JoinedReads(read[0], read[1], read[2], read[3], read[4]);
             }
-            releaseMemory();
+            releaseJoinedResources();
             return Objects.requireNonNull(joined, "No valid original local join");
         } finally {
             lifecycle.unlock();
         }
+    }
+
+    /** A failed disk cleanup keeps its own grant, not memory already drained by Native. */
+    private void releaseJoinedResources() {
+        org.pangrova.common.lifecycle.ResourceCloser.closeAll(null, this::releaseIndexedSpill, this::releaseMemory);
     }
 
     private void releaseMemory() {

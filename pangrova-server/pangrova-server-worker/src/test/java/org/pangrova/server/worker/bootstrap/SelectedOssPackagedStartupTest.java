@@ -2,7 +2,8 @@ package org.pangrova.server.worker.bootstrap;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -25,6 +26,7 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -48,13 +50,54 @@ class SelectedOssPackagedStartupTest {
                 .hasMessageContaining("role proof and original Coordinator leaf");
     }
 
-    @ParameterizedTest
-    @EnumSource(value = TrustedReleaseRole.class, names = {
-            "LANCE_OSS_SELECTED_PARTITION_READ", "PAIMON_OSS_LOGICAL_READ", "PAIMON_SNAPSHOT_HISTORY",
-            "LANCE_COMPACT_RECORDED_PLANNER", "ICEBERG_RETAINED_EQUALITY_READ",
-            "LANCE_COMPACT_FINAL_PRODUCER", "LANCE_COMPACT_FINAL_OBSERVER"})
-    void childJvmBindsSignedDeploymentToItsPackagedEntrypoint(TrustedReleaseRole role, @TempDir Path directory)
+    @Test
+    void independentlySignedBtreeRolesDoNotBorrowOrdinaryStageSpill(@TempDir Path root) throws Exception {
+        var ordinarySpill = Files.createDirectory(root.resolve("ordinary"));
+        var indexedSpill = Files.createDirectory(root.resolve("indexed"));
+        var producer = indexedFinalizer(root, TrustedReleaseRole.LANCE_COMPACT_FINAL_PRODUCER);
+        var observer = indexedFinalizer(root, TrustedReleaseRole.LANCE_COMPACT_FINAL_OBSERVER);
+        var stageOnly = org.pangrova.config.PangrovaConfiguration.fromYaml(Map.of(
+                "worker.compaction.stage.directory", ordinarySpill.toString(),
+                "worker.compaction.stage.max-spool-bytes", "4096"));
+        assertThatThrownBy(() -> producer.bindInstalledCatalog(2, stageOnly))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("own spill directory");
+
+        var indexed = org.pangrova.config.PangrovaConfiguration.fromYaml(Map.of(
+                "worker.compaction.lance-indexed-finalizer.spill-directory", indexedSpill.toString(),
+                "worker.compaction.lance-indexed-finalizer.spill-bytes", "2048"));
+        var bound = producer.bindInstalledCatalog(2, indexed);
+        assertThat(bound.release().qualification().indexed()).isTrue();
+        assertThat(bound.maxConcurrent()).isEqualTo(2);
+        assertThat(bound.indexedSpill()).hasValueSatisfying(spill -> {
+            assertThat(spill.directory()).isEqualTo(indexedSpill);
+            assertThat(spill.capacityBytes()).isEqualTo(2048);
+        });
+        assertThat(observer.bindInstalledCatalog(2, indexed).indexedSpill()).isEmpty();
+    }
+
+    private static LanceFinalizationReleaseDeployment.Accepted indexedFinalizer(Path root, TrustedReleaseRole role)
             throws Exception {
+        var roleDirectory = Files.createDirectory(root.resolve(role.name()));
+        var signed = TrustedOfficialIndexWorkerReleaseTest.signed(roleDirectory, role, Set.of(
+                org.pangrova.protocol.catalog.LanceFinalizationQualification.BTREE_S3_COHORT));
+        return new LanceFinalizationReleaseDeployment.Accepted(
+                new TrustedLanceFinalizationWorkerRelease(signed), "a".repeat(64));
+    }
+
+    private static Stream<Arguments> releaseCases() {
+        return Stream.concat(Stream.of(TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ,
+                        TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ, TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY,
+                        TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER, TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ,
+                        TrustedReleaseRole.LANCE_COMPACT_FINAL_PRODUCER, TrustedReleaseRole.LANCE_COMPACT_FINAL_OBSERVER)
+                .map(role -> Arguments.of(role, false)), Stream.of(
+                        Arguments.of(TrustedReleaseRole.LANCE_COMPACT_FINAL_PRODUCER, true),
+                        Arguments.of(TrustedReleaseRole.LANCE_COMPACT_FINAL_OBSERVER, true)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("releaseCases")
+    void childJvmBindsSignedDeploymentToItsPackagedEntrypoint(
+            TrustedReleaseRole role, boolean indexed, @TempDir Path directory) throws Exception {
         var worker = packageWorkerEntrypoint(directory);
         var coordinator = Files.writeString(directory.resolve("coordinator.jar"), "fixture coordinator");
         var nativeLibrary = Files.writeString(directory.resolve("native"), "fixture native");
@@ -72,7 +115,8 @@ class SelectedOssPackagedStartupTest {
             case ICEBERG_RETAINED_MIXED_READ -> "ICEBERG112:MIXED_READ_V2:" + "a".repeat(64);
             case LANCE_COMPACT_RECORDED_PLANNER -> LanceRecordedPlanningQualification.COHORT;
             case LANCE_COMPACT_FINAL_PRODUCER, LANCE_COMPACT_FINAL_OBSERVER ->
-                org.pangrova.protocol.catalog.LanceFinalizationQualification.COHORT;
+                indexed ? org.pangrova.protocol.catalog.LanceFinalizationQualification.BTREE_S3_COHORT
+                        : org.pangrova.protocol.catalog.LanceFinalizationQualification.COHORT;
             default -> throw new AssertionError(role);
         };
         var acceptance = new TrustedReleaseEvidence.Acceptance(role, release, artifacts, "worker-fixture",
@@ -124,17 +168,15 @@ class SelectedOssPackagedStartupTest {
                 command.addAll(List.of("--dataset-trust-key", keyPath.toString(), "--dataset-release",
                         manifest.toString(), "--dataset-coordinator-artifact", coordinator.toString()));
             }
+            var verifiedRole = directory.resolve("verified-role.txt");
             var processBuilder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
-            if (finalizer) {
-                processBuilder.environment().put("PANGROVA_FIXTURE_STAGE_DIRECTORY", directory.toString());
-                processBuilder.environment().put("PANGROVA_FIXTURE_STAGE_ROOT", ca.root().toString());
-            }
+            processBuilder.environment().put("PANGROVA_FIXTURE_VERIFIED_ROLE", verifiedRole.toString());
+            if (finalizer) configureChildFinalizer(processBuilder, directory, ca.root(), role, indexed);
             var process = processBuilder.start();
             try {
                 assertThat(process.waitFor(30, TimeUnit.SECONDS)).as("Worker verifier should exit").isTrue();
                 assertThat(process.exitValue()).as(Files.readString(log)).isZero();
-                assertThat(Files.readAllLines(log).stream().filter(line -> line.startsWith("VERIFIED_ROLE=")))
-                        .containsExactly("VERIFIED_ROLE=" + role.name());
+                assertThat(Files.readAllLines(verifiedRole)).containsExactly(role.name());
             } finally {
                 if (process.isAlive()) process.destroyForcibly();
             }
@@ -154,6 +196,18 @@ class SelectedOssPackagedStartupTest {
                         .verifiedLanceFinalizationWorker(keyPath, manifest, coordinator, worker))
                         .hasMessageContaining("exactly one producer or independent observer");
             }
+        }
+    }
+
+    private static void configureChildFinalizer(ProcessBuilder process, Path directory, Path rootCa,
+            TrustedReleaseRole role, boolean indexed) throws IOException {
+        process.environment().put("PANGROVA_FIXTURE_STAGE_DIRECTORY", directory.toString());
+        process.environment().put("PANGROVA_FIXTURE_STAGE_ROOT", rootCa.toString());
+        if (!indexed) return;
+        process.environment().put("PANGROVA_FIXTURE_INDEXED_FINALIZER", "true");
+        if (role == TrustedReleaseRole.LANCE_COMPACT_FINAL_PRODUCER) {
+            var spill = Files.createDirectory(directory.resolve("indexed-producer-spill"));
+            process.environment().put("PANGROVA_FIXTURE_INDEXED_SPILL", spill.toString());
         }
     }
 
@@ -180,26 +234,37 @@ class SelectedOssPackagedStartupTest {
 
         /** Runs only the packaged Worker deployment verifier. */
         public static void main(String[] args) throws Exception {
+            var verified = new ArrayList<String>();
             var planner = LancePlanningReleaseDeployment.load(args);
-            planner.ifPresent(proof ->
-                    System.out.println("VERIFIED_ROLE=" + proof.role().verified().acceptance().role()));
+            planner.ifPresent(proof -> verified.add(proof.role().verified().acceptance().role().name()));
             var config = org.pangrova.config.PangrovaConfiguration.fromYaml(stageConfiguration());
             var finalizer = LanceFinalizationReleaseDeployment.loadConfigured(args, config);
             finalizer.ifPresent(role -> {
                 if (role.maxConcurrent() != 2) throw new IllegalStateException("Expected the original stage limit");
-                System.out.println("VERIFIED_ROLE=" + role.release().verified().acceptance().role());
+                boolean indexed = "true".equals(System.getenv("PANGROVA_FIXTURE_INDEXED_FINALIZER"));
+                if (role.release().qualification().indexed() != indexed) {
+                    throw new IllegalStateException("The packaged Worker changed its original signed finalization cohort");
+                }
+                var spill = System.getenv("PANGROVA_FIXTURE_INDEXED_SPILL");
+                if (spill == null ? role.indexedSpill().isPresent()
+                        : !role.indexedSpill().map(value -> value.directory().equals(Path.of(spill))
+                                && value.capacityBytes() == 2048).orElse(false)) {
+                    throw new IllegalStateException("The packaged Worker changed its original producer spill grant");
+                }
+                verified.add(role.release().verified().acceptance().role().name());
             });
             var roles = WorkerDatasetReleaseDeployment.load(args);
-            roles.lanceSelected().ifPresent(proof -> System.out.println("VERIFIED_ROLE=" + proof.acceptance().role()));
-            roles.paimonLogical().ifPresent(proof -> System.out.println("VERIFIED_ROLE=" + proof.acceptance().role()));
+            roles.lanceSelected().ifPresent(proof -> verified.add(proof.acceptance().role().name()));
+            roles.paimonLogical().ifPresent(proof -> verified.add(proof.acceptance().role().name()));
             roles.icebergEqualityRead().ifPresent(proof -> {
                 PangrovaWorkerMain.icebergEqualityReadQualification(proof);
-                System.out.println("VERIFIED_ROLE=" + proof.acceptance().role());
+                verified.add(proof.acceptance().role().name());
             });
             roles.paimonSnapshotHistory().ifPresent(proof -> {
                 PangrovaWorkerMain.paimonSnapshotHistoryQualification(proof);
-                System.out.println("VERIFIED_ROLE=" + proof.acceptance().role());
+                verified.add(proof.acceptance().role().name());
             });
+            Files.write(Path.of(System.getenv("PANGROVA_FIXTURE_VERIFIED_ROLE")), verified);
         }
 
         private static Map<String, String> stageConfiguration() throws IOException {
@@ -207,12 +272,18 @@ class SelectedOssPackagedStartupTest {
             if (configured == null) return Map.of();
             var directory = Path.of(configured);
             var credential = Files.writeString(directory.resolve("startup-probe-credential"), "probe only");
-            return Map.of("worker.compaction.stage.enabled", "true",
+            var settings = new java.util.HashMap<>(Map.of("worker.compaction.stage.enabled", "true",
                     "worker.compaction.stage.control-origin", "https://coordinator.example:8443",
                     "worker.compaction.stage.root-ca", System.getenv("PANGROVA_FIXTURE_STAGE_ROOT"),
                     "worker.compaction.stage.peer-credential-file", credential.toString(),
                     "worker.compaction.stage.directory", directory.toString(),
-                    "worker.compaction.stage.max-concurrent", "2");
+                    "worker.compaction.stage.max-concurrent", "2"));
+            var spill = System.getenv("PANGROVA_FIXTURE_INDEXED_SPILL");
+            if (spill != null) {
+                settings.put("worker.compaction.lance-indexed-finalizer.spill-directory", spill);
+                settings.put("worker.compaction.lance-indexed-finalizer.spill-bytes", "2048");
+            }
+            return settings;
         }
     }
 }

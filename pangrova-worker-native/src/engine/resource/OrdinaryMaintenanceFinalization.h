@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,12 @@ class OrdinaryMaintenanceFinalization {
     Digest sha256;
   };
 
+  struct IndexedInventory {
+    Attempt successor;
+    int32_t field_id;
+    size_t files;
+  };
+
   struct Observation {
     uint64_t version, rows;
     Digest original_manifest, schema, manifest, transaction;
@@ -52,10 +59,15 @@ class OrdinaryMaintenanceFinalization {
   virtual void reopenSettledStage(const OrdinaryMaintenancePlanner::Group& issued,
       const Attempt& attempt, std::span<const std::string> receipts, size_t outputFiles, uint64_t outputBytes) const = 0;
   virtual void freeze(const Intent& intent) const = 0;
+  virtual IndexedInventory freezeIndexed(const Intent& intent, const std::string& spill,
+      size_t outputFiles, uint64_t outputBytes) = 0;
   virtual Output frozenOutput(size_t index) const = 0;
   virtual void readFrozen(size_t index, uint64_t offset, std::span<uint8_t> destination) const = 0;
 
   // One physically joined exact Java provider range borrows the same original budget as the SDK.
+  virtual void bindRecoveredReadExtents(std::span<const uint64_t>) {
+    throw std::logic_error("Original indexed provider recovery is not installed");
+  }
   virtual void beginExternalRead(uint64_t bytes) = 0;
   virtual void finishExternalRead(uint64_t verifiedBytes) = 0;
   virtual void abortExternalRead() = 0;
@@ -71,6 +83,6 @@ class OrdinaryMaintenanceFinalization {
 std::unique_ptr<OrdinaryMaintenanceFinalization> openLanceOrdinaryMaintenanceFinalization(
     std::string accepted, std::vector<std::string> receipts, std::string completeDigest, std::string storage,
     OrdinaryMaintenancePlanningOptions options, uint64_t deadline, uint64_t readBytes,
-    OrdinaryMaintenanceFinalization::Role role);
+    OrdinaryMaintenanceFinalization::Role role, std::optional<RecordedBTreePlanningSource> btree);
 
 }  // namespace pangrova::resource

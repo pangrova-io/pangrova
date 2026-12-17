@@ -567,15 +567,23 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                 memory, arbitrator, tasks, resolver);
     }
 
-    /** Constructs only an explicitly owned finalization route; ordinary discovery never advertises it. */
+    /** The indexed producer gets only the dedicated volume installed with its signed release. */
     @Internal
     public CatalogLanceFinalizationOwner lanceFinalizationOwner(
             org.pangrova.worker.resource.memory.NodeMemoryPool memory,
             org.pangrova.worker.resource.memory.MemoryArbitrator arbitrator, String workerId,
             org.pangrova.worker.task.admission.LanceMaintenanceTaskPort tasks,
-            CatalogLanceFinalizationOwner.OriginalResolver resolver) {
+            CatalogLanceFinalizationOwner.OriginalResolver resolver,
+            Optional<LanceFinalizationSpillSettings> indexedSpill) {
+        var spill = indexedSpill.map(settings -> {
+            try {
+                return new LanceFinalizationSpill(settings.directory(), settings.capacityBytes());
+            } catch (java.io.IOException failure) {
+                throw new java.io.UncheckedIOException("Cannot open the original indexed finalizer volume", failure);
+            }
+        });
         return new CatalogLanceFinalizationOwner(new CatalogLanceFinalizationResources(catalogs, plugins),
-                memory, arbitrator, workerId, tasks, resolver);
+                memory, arbitrator, workerId, tasks, resolver, spill);
     }
 
     /** Resolves the Worker-local provider for the authenticated Coordinator's fixed source. */

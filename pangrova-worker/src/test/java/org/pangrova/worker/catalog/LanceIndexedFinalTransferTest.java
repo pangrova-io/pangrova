@@ -98,9 +98,29 @@ class LanceIndexedFinalTransferTest {
         joined.clear();
         var accessor = provider(location, Map.of(index, bytes, prepared(INTENT), metadata,
                 LanceCompactionAuthority.transactionRelativePath(reservation), metadata), physicalReads);
+        var replayAccounting = new LanceCompactionFinalTransfer.ReadAccounting() {
+            private boolean prepared;
+
+            @Override public void prepareRecovery(long[] exactExtents) {
+                assertThat(prepared).isFalse();
+                assertThat(physicalReads).isEmpty();
+                assertThat(exactExtents).containsExactly(ExactObjectRangeTransfer.MAX_RANGE_BYTES + 11L, 3L, 3L);
+                prepared = true;
+            }
+
+            @Override public void begin(long rangeBytes) {
+                assertThat(prepared).as("Frozen extents must be admitted before reading an output").isTrue();
+            }
+
+            @Override public void finish(long verifiedBytes) { joined.add(verifiedBytes); }
+
+            @Override public void abort() { throw new AssertionError("Expected complete retained replay"); }
+        };
         var resumed = LanceCompactionFinalTransfer.resumeIndexed(session(rows, receipts), original, identity,
-                accessor, location, () -> {}, accounting(joined)).orElseThrow();
+                accessor, location, () -> {}, replayAccounting).orElseThrow();
         assertThat(resumed.inventory().index().successor()).isEqualTo(successor);
+        assertThat(resumed.inventory().frozen()).isEqualTo(new LanceCompactionFinalJoin.Frozen(
+                initial.manifest(), initial.transaction(), initial.index()));
         assertThat(resumed.receipts()).isEqualTo(result);
         assertThat(joined).containsExactly((long) ExactObjectRangeTransfer.MAX_RANGE_BYTES, 11L, 3L, 3L);
         assertThat(physicalReads).containsExactly(index, index,
@@ -215,6 +235,9 @@ class LanceIndexedFinalTransferTest {
 
     private static LanceCompactionFinalTransfer.ReadAccounting accounting(List<Long> joined) {
         return new LanceCompactionFinalTransfer.ReadAccounting() {
+            @Override public void prepareRecovery(long[] exactExtents) {
+                assertThat(exactExtents).containsExactly(ExactObjectRangeTransfer.MAX_RANGE_BYTES + 11L, 3L, 3L);
+            }
             @Override public void begin(long bytes) {}
             @Override public void finish(long bytes) { joined.add(bytes); }
             @Override public void abort() { throw new AssertionError("Expected complete retained readback"); }

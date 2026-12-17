@@ -349,6 +349,9 @@ public final class WorkerNativeStorageTasks {
             var detail = plan.getRelations(0).getRoot().getInput().getExtensionLeaf().getDetail();
             if (!detail.is(RelationDetailEnvelope.class)) return Optional.empty();
             var envelope = detail.unpack(RelationDetailEnvelope.class);
+            if (envelope.hasRetainedBlobRead()) {
+                throw new IllegalArgumentException("Retained Blob result requires its independently enrolled owner");
+            }
             if (!envelope.hasTrainingRead()) return Optional.empty();
             var read = envelope.getTrainingRead();
             if (qualification) {

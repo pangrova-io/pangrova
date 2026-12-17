@@ -11,6 +11,10 @@ import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.config.constants.ConnectorOptions;
 import org.pangrova.config.enums.ShuffleMode;
+import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
+import org.pangrova.coordinator.query.statement.LanceCompactionPeerIdentity;
+import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.server.coordinator.bootstrap.LanceIndexedCompactionFixtureManifest;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain;
 import org.pangrova.server.coordinator.bootstrap.RealtimeEventQualificationMain;
@@ -97,6 +101,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private CoordinatorQualification coordinatorQualification;
     private boolean canonicalFrozenStageCoordinator;
     private List<String> stageWorkerReleaseArguments = List.of();
+    private Map<String, LocalLanceCompactionWorker> lanceCompactionWorkers = Map.of();
+    private Path lanceCompactionManifest;
     private String artifactRoot;
     private Path ossQualificationCa;
     private Path originalOssBlobTrustCa;
@@ -491,6 +497,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     private void restartIndexWorkers(List<String> args) throws Exception {
         stopWorkers();
+        lanceCompactionWorkers = Map.of();
+        lanceCompactionManifest = null;
         var workerArgs = new ArrayList<>(args);
         workerArgs.add("--dataset-coordinator-artifact");
         workerArgs.add(artifacts.roleArtifact("coordinator").toString());
@@ -499,6 +507,80 @@ final class IndependentLocalProcesses implements AutoCloseable {
         startWorker(workerId(2));
         coordinatorReleaseArguments = args;
         enrollOrdinaryWorkers();
+    }
+
+    record CompactionPorts(int producer, int observer) {}
+
+    /** Bind real registered processes to independently signed roles in the production static deployment. */
+    CompactionPorts restartWithIndexedLanceCompaction(String catalog, Map<TrustedReleaseRole, Path> roleReports)
+            throws Exception {
+        if (stageStorage != null || !stageWorkerReleaseArguments.isEmpty()) {
+            throw new IllegalStateException("Indexed COMPACT fixture cannot replace the original FILE fixture port");
+        }
+        String producer = workerId(1);
+        String observer = workerId(2);
+        var oldProducer = acceptedWorkers.get(producer).request();
+        var oldObserver = acceptedWorkers.get(observer).request();
+        var inventory = CapabilityInventoryCodec.decode(oldProducer.capabilityInventory());
+        if (!inventory.equals(CapabilityInventoryCodec.decode(oldObserver.capabilityInventory()))) {
+            throw new IllegalStateException("Indexed COMPACT requires the same Native build on both Workers");
+        }
+        var binding = CatalogExecutionBindingFactory.from(new PostgresCatalogDeploymentRepository(
+                metadataDataSource()).getCatalogDescriptor(catalog).orElseThrow());
+        var root = Files.createDirectory(workspace.resolve("indexed-lance-compact"));
+        LocalReleaseEvidence.writeLanceBtreeCompactionBundles(root, artifacts,
+                System.getProperty("pangrova.e2e.dataset.test-source"), inventory.toByteArray(), roleReports);
+        int controlPort = availablePort();
+        URI origin = URI.create("https://localhost:" + controlPort);
+        var producerToken = independentCompactionToken("lance-producer");
+        var observerToken = independentCompactionToken("lance-observer");
+        var coordinatorToken = independentCompactionToken("lance-coordinator");
+        var coordinatorArtifact = artifacts.roleArtifact("coordinator");
+        int producerPort = availablePort();
+        int observerPort = availablePort();
+        if (producerPort == observerPort || producerPort == controlPort || observerPort == controlPort) {
+            throw new IllegalStateException("Independent Lance fixture listeners received overlapping ports");
+        }
+        stopWorkers();
+        workerReleaseArguments = List.of();
+        lanceCompactionWorkers = Map.of(producer, LocalLanceCompactionWorker.prepare(root, coordinatorArtifact,
+                        coordinatorIdentity.certificateChain(), tls.root(), producerToken, origin, producerPort, true,
+                        LanceIndexedCompactionFixtureManifest.INDEX_SPILL_BYTES),
+                observer, LocalLanceCompactionWorker.prepare(root, coordinatorArtifact,
+                        coordinatorIdentity.certificateChain(), tls.root(), observerToken, origin, observerPort,
+                        false, 0));
+        startWorker(producer);
+        startWorker(observer);
+        var producerPeer = compactionPeer(oldProducer, producerPort, producerToken);
+        var observerPeer = compactionPeer(oldObserver, observerPort, observerToken);
+        var manifest = LanceIndexedCompactionFixtureManifest.write(root, controlPort, coordinatorIdentity,
+                tls.root(), coordinatorToken, ProcessSecurityAuthority.TENANT, binding, producerPeer, observerPeer);
+        restartStageCoordinatorKeepingWorkers(() -> {
+            coordinatorQualification = null;
+            coordinatorReleaseArguments = List.of();
+            lanceCompactionManifest = manifest;
+        });
+        return new CompactionPorts(producerPort, observerPort);
+    }
+
+    private Path independentCompactionToken(String role) throws IOException {
+        return Files.writeString(privateFile(role, ".token"), UUID.randomUUID() + ":" + UUID.randomUUID());
+    }
+
+    private LanceIndexedCompactionFixtureManifest.Peer compactionPeer(
+            WorkerRegistrationRequest original, int port, Path token) throws Exception {
+        String id = original.workerId();
+        var live = acceptedWorkers.get(id).request();
+        if (!live.capabilityInventory().equals(original.capabilityInventory())
+                || live.workerExecutionIdentity().equals(original.workerExecutionIdentity())
+                || live.copyTaskTlsPort() != port) {
+            throw new IllegalStateException("Lance fixture did not enroll the exact replacement Worker: " + id);
+        }
+        var inventorySha = org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                CapabilityInventoryCodec.decode(live.capabilityInventory()).toByteArray());
+        return new LanceIndexedCompactionFixtureManifest.Peer(new LanceCompactionPeerIdentity(id,
+                live.workerExecutionIdentity(), live.httpHost(), live.httpPort(), live.copyTaskTlsPort(), inventorySha),
+                FrozenStageFixturePeer.originalCertificateDigest(workerIdentities.get(id).certificateChain()), token);
     }
 
     /** Reopen the independently verified retained generation under packaged role entry points and real mTLS. */
@@ -1655,6 +1737,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
         if ("coordinator".equals(name)) command.addAll(coordinatorReleaseArguments);
         if (name.startsWith(nodeName + "-worker-")) command.addAll(workerReleaseArguments);
         if (name.equals(workerId(1))) command.addAll(stageWorkerReleaseArguments);
+        var lance = lanceCompactionWorkers.get(name);
+        if (lance != null) command.addAll(lance.arguments());
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
         if (stageStorage != null) {
             stageStorage.configureEnvironment(builder.environment());
@@ -1749,6 +1833,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 + (ordinaryReceiptPort != 0 && Files.isRegularFile(ordinaryRoster())
                         ? "coordinator.task.file-custody.peer-roster: " + ordinaryRoster() + "\n" : "")
                 + (remoteShuffle == null ? "" : "coordinator.shuffle.endpoints: " + remoteShuffle.endpoint() + "\n")
+                + (lanceCompactionManifest == null ? "" : "coordinator.compaction.deployment-provider: lance-static\n"
+                        + "coordinator.compaction.deployment.properties.manifest-file: " + lanceCompactionManifest + "\n")
                 + (coordinatorQualification != null
                         && coordinatorQualification.launcher() == FrozenStageCoordinatorFixtureMain.class
                         ? "coordinator.compaction.deployment-provider: " + FrozenStageFixtureControlProvider.NAME + "\n"
@@ -1822,6 +1908,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 spill, shuffleMode, shuffleSpill, indexing,
                 workspace.resolve(id + "-artifact-cache"), cdcKafkaBootstrap != null)
                 + aiWorkerYaml() + stageStorageYaml(id)
+                + (lanceCompactionWorkers.containsKey(id) ? lanceCompactionWorkers.get(id).yaml() : "")
                 + (ordinaryReceiptPort == 0 ? "" : "worker.task.file-custody.coordinator-tls-port: "
                         + ordinaryReceiptPort + "\n")
                 + (originalOssHeldMedia && id.equals(workerId(2))

@@ -2,6 +2,8 @@ package org.pangrova.testing.integration.e2e.speculation;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.protocol.catalog.LanceFinalizationQualification;
+import org.pangrova.protocol.catalog.LanceRecordedPlanningQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import java.nio.file.Files;
@@ -51,6 +53,50 @@ enum LocalReleaseEvidence {
                 LocalRuntimeArtifacts.hash(childReport), Set.of("FILE:FROZEN_NATIVE_CHILD_V1:" + target)), childReport);
         for (var bundle : Map.of("worker-release.json", List.of(prepare, read),
                 "coordinator-release.json", List.of(prepare, read, child)).entrySet()) {
+            mapper.writeValue(root.resolve(bundle.getKey()).toFile(), Map.of("version", 1, "release", release,
+                    "workerArtifact", worker.toString(), "nativeLibrary", nativeLibrary.toString(),
+                    "registeredWorkerInventory", observed.toString(), "proofs", bundle.getValue()));
+        }
+    }
+
+    /** One test-only release: combined Coordinator evidence and one distinct signed artifact proof per Worker. */
+    static void writeLanceBtreeCompactionBundles(Path root, LocalRuntimeArtifacts artifacts, String source,
+            byte[] inventory, Map<TrustedReleaseRole, Path> reports) throws Exception {
+        var planner = TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER;
+        var producer = TrustedReleaseRole.LANCE_COMPACT_FINAL_PRODUCER;
+        var observer = TrustedReleaseRole.LANCE_COMPACT_FINAL_OBSERVER;
+        if (!reports.keySet().equals(Set.of(planner, producer, observer))) {
+            throw new IllegalArgumentException("The Lance test fixture needs all three separate observed roles");
+        }
+        var signer = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        Files.write(root.resolve("trust-key"), signer.getPublic().getEncoded());
+        var observed = Files.write(root.resolve("worker-inventory.pb"), inventory);
+        var worker = artifacts.roleArtifact("worker");
+        var nativeLibrary = Path.of(System.getProperty("pangrova.e2e.local.native-lib")).toRealPath();
+        var hashes = new TrustedReleaseEvidence.Artifacts(LocalRuntimeArtifacts.hash(
+                artifacts.roleArtifact("coordinator")), LocalRuntimeArtifacts.hash(worker), artifacts.nativeSha256(),
+                Sha256Digests.sha256Hex(inventory));
+        var release = new TrustedReleaseEvidence.Release(source, "local-lance-compaction-only",
+                LocalRuntimeArtifacts.classifier(), Long.toString(ProcessHandle.current().pid()), "1");
+        var proofByRole = new java.util.EnumMap<TrustedReleaseRole, Map<String, Object>>(TrustedReleaseRole.class);
+        var observedReports = new java.util.HashSet<Path>();
+        for (var role : List.of(planner, producer, observer)) {
+            Path report = reports.get(role).toRealPath();
+            if (!observedReports.add(report)) {
+                throw new IllegalArgumentException("The Lance test fixture must not share a role report");
+            }
+            var cohort = role == planner ? LanceRecordedPlanningQualification.COHORT
+                    : LanceFinalizationQualification.BTREE_S3_COHORT;
+            proofByRole.put(role, stageProof(signer, new TrustedReleaseEvidence.Acceptance(role, release, hashes,
+                    "lance-btree-compaction-fixture-" + role.name(), LocalRuntimeArtifacts.hash(report),
+                    Set.of(cohort)), report));
+        }
+        var mapper = JsonMapperFactory.shared();
+        for (var bundle : Map.of("lance-coordinator-release.json", List.of(
+                        proofByRole.get(planner), proofByRole.get(producer), proofByRole.get(observer)),
+                "lance-planner-release.json", List.of(proofByRole.get(planner)),
+                "lance-producer-release.json", List.of(proofByRole.get(producer)),
+                "lance-observer-release.json", List.of(proofByRole.get(observer))).entrySet()) {
             mapper.writeValue(root.resolve(bundle.getKey()).toFile(), Map.of("version", 1, "release", release,
                     "workerArtifact", worker.toString(), "nativeLibrary", nativeLibrary.toString(),
                     "registeredWorkerInventory", observed.toString(), "proofs", bundle.getValue()));

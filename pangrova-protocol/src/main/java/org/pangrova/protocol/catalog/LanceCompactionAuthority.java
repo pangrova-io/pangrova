@@ -666,6 +666,24 @@ public interface LanceCompactionAuthority {
             Objects.requireNonNull(successor);
             members = List.copyOf(members);
         }
+
+        /** Manifest, transaction, then the canonical exact successor member order. */
+        public List<LanceReadObjectReceipt> observationReceipts() {
+            var receipts = new java.util.ArrayList<>(metadata.observationReceipts());
+            for (var member : members) {
+                receipts.add(NativeDatasetReadReceiptCodec.encodeObject(metadata.identity().root(), member));
+            }
+            return List.copyOf(receipts);
+        }
+
+        /** Preserve exact provider versions after Native has independently validated this successor. */
+        public LanceCompactionFinalJoin.ObservedIndex joinedIndex() {
+            var receipts = new java.util.ArrayList<>(members);
+            receipts.add(metadata.manifest());
+            receipts.add(metadata.transaction());
+            receipts.sort(java.util.Comparator.comparing(CatalogObjectMembership.ExactReceipt::uri));
+            return new LanceCompactionFinalJoin.ObservedIndex(successor, fieldId, receipts);
+        }
     }
 
     /** Reopen the exact predecessor and frozen objects from the assigned observer's read-only ledger. */

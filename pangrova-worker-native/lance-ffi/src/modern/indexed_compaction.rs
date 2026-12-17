@@ -23,21 +23,22 @@ use super::scalar_index_build::{
 /// Only a closed SDK spill owner and digest-sealed files. The original
 /// compaction task still owns any future transfer and catalog settlement.
 #[allow(dead_code)]
-pub(super) struct PrivateBTreeRemapStage {
+pub(crate) struct PrivateBTreeRemapStage {
     pub(super) source_sha256: [u8; 32],
     pub(super) plan_sha256: [u8; 32],
     pub(super) attempt: Uuid,
     data_members: Vec<super::ordinary_compaction::ClosedRewriteDataMember>,
+    pub(crate) field_id: i32,
     pub(super) group: lance_table::transaction::RewriteGroup,
     pub(super) expected_coverage: Vec<(Uuid, roaring::RoaringBitmap)>,
-    pub(super) index: lance_table::transaction::RewrittenIndex,
-    pub(super) outputs: Vec<OfficialIndexOutput>,
+    pub(crate) index: lance_table::transaction::RewrittenIndex,
+    pub(crate) outputs: Vec<OfficialIndexOutput>,
     stage: Arc<GeneratedStageStore>,
 }
 
 #[allow(dead_code)]
 impl PrivateBTreeRemapStage {
-    pub(super) fn retire(&mut self) -> Result<()> {
+    pub(crate) fn retire(&mut self) -> Result<()> {
         if Arc::strong_count(&self.stage) != self.outputs.len() + 1 {
             return Err(invalid("BTree remap stage transfers have not joined"));
         }
@@ -132,12 +133,31 @@ pub(super) async fn observe_private_btree_rewrite(
     let Operation::Rewrite { groups, rewritten_indices, frag_reuse_index: None } = transaction.operation else {
         return Err(invalid("Indexed rewrite sidecar differs from its original transaction kind"));
     };
-    if groups.len() != 1 || rewritten_indices.len() != 1 || rewritten_indices[0].new_id != seal.successor
+    if groups.len() != 1 || rewritten_indices.len() != 1
+        || rewritten_indices[0].old_id != seal.original_index
+        || rewritten_indices[0].new_id != seal.successor
         || transaction.read_version != original.manifest.version
         || Some(manifest.version) != original.manifest.version.checked_add(1)
         || manifest.version != candidate.manifest.version || manifest.tag != candidate.manifest.tag
     {
         return Err(invalid("Indexed rewrite sidecar differs from its retained successor"));
+    }
+    let original_inventory = original.index_inventory_page(
+        seal.source_sha256, 0, index_query::MAX_QUERY_FRAGMENTS,
+    ).await?;
+    let original_field = original_inventory.segments.iter()
+        .find(|index| index.uuid == seal.original_index)
+        .filter(|index| original_inventory.next_offset.is_none()
+            && index.results_are_row_addrs() && index.supports_eager_remap() && index.base_id.is_none())
+        .and_then(|index| match index.fields.as_slice() { [field] => Some(*field), _ => None })
+        .ok_or_else(|| invalid("Indexed rewrite observer did not reopen the original BTree field"))?;
+    let source_fragments = original.manifest.fragments.iter()
+        .map(|fragment| (fragment.id, fragment)).collect::<BTreeMap<_, _>>();
+    let mut old_fragments = HashSet::new();
+    if groups[0].old_fragments.is_empty() || groups[0].old_fragments.iter().any(|old|
+        !old_fragments.insert(old.id) || source_fragments.get(&old.id).copied() != Some(old)
+    ) {
+        return Err(invalid("Indexed rewrite replaced a fragment outside the retained source"));
     }
     let expected = seal.data_members.iter().map(|member| (member.relative.as_str(), member))
         .collect::<BTreeMap<_, _>>();
@@ -189,6 +209,9 @@ pub(super) async fn observe_private_btree_rewrite(
     let field = page.segments.iter().find(|index| index.uuid == seal.successor)
         .and_then(|index| match index.fields.as_slice() { [field] => Some(*field), _ => None })
         .ok_or_else(|| invalid("Indexed rewrite observer requires the original BTree field"))?;
+    if field != original_field {
+        return Err(invalid("Indexed rewrite successor changed the original stable BTree field"));
+    }
     let mut residual = Vec::new();
     for fragment in candidate.manifest.fragments.iter() {
         let id = u32::try_from(fragment.id).map_err(|_| invalid("Indexed rewrite observer fragment ID overflow"))?;
@@ -201,6 +224,50 @@ pub(super) async fn observe_private_btree_rewrite(
     residual.sort_unstable();
     let segments = expected.keys().copied().collect::<Vec<_>>();
     candidate.observe_scalar_i64_admitted_coverage(seal.manifest_sha256, field, &segments, &residual).await?;
+    Ok(())
+}
+
+/// Reopen the single fully covered BTree using the independently bound candidate receipts.
+pub(super) async fn observe_exact_indexed_successor(
+    original: &SnapshotReadSession, candidate: &SnapshotReadSession, predecessor: Uuid, successor: Uuid,
+    members: &[(String, u64, [u8; 32])],
+) -> Result<()> {
+    if predecessor.is_nil() || successor.is_nil() || predecessor == successor {
+        return Err(invalid("Indexed observation requires a distinct original BTree successor"));
+    }
+    let original_inventory = original.index_inventory_page(
+        original.manifest_sha256, 0, index_query::MAX_QUERY_FRAGMENTS,
+    ).await?;
+    let [old] = original_inventory.segments.as_slice() else {
+        return Err(invalid("Indexed observation requires one retained BTree"));
+    };
+    let [field] = old.fields.as_slice() else {
+        return Err(invalid("Indexed observation requires its original stable field"));
+    };
+    if original_inventory.next_offset.is_some() || old.uuid != predecessor
+        || !old.results_are_row_addrs() || !old.supports_eager_remap() || old.base_id.is_some()
+    {
+        return Err(invalid("Indexed observation differs from its retained BTree contributor"));
+    }
+    original.observe_scalar_i64_admitted_coverage(original.manifest_sha256, *field, &[predecessor], &[])
+        .await?;
+    let candidate_inventory = candidate.index_inventory_page(
+        candidate.manifest_sha256, 0, index_query::MAX_QUERY_FRAGMENTS,
+    ).await?;
+    let [new] = candidate_inventory.segments.as_slice() else {
+        return Err(invalid("Indexed observation requires exactly one successor BTree"));
+    };
+    if candidate_inventory.next_offset.is_some() || new.uuid != successor || new.fields.as_slice() != [*field] {
+        return Err(invalid("Indexed successor changed the original stable field or segment"));
+    }
+    let expected = members.iter().map(|(relative, bytes, sha256)| ClosedBTreeRemapMember {
+        relative: relative.clone(), bytes: *bytes, sha256: *sha256,
+    }).collect::<Vec<_>>();
+    let budget = expected.iter().try_fold(0u64, |total, member| total.checked_add(member.bytes))
+        .ok_or_else(|| invalid("Indexed successor observation byte count overflow"))?;
+    observe_btree_remap_members(candidate, candidate.manifest_sha256, successor, &expected, budget).await?;
+    candidate.observe_scalar_i64_admitted_coverage(candidate.manifest_sha256, *field, &[successor], &[])
+        .await?;
     Ok(())
 }
 
@@ -264,6 +331,53 @@ pub(super) async fn observe_btree_remap_members(
 }
 
 impl SnapshotReadSession {
+    /// Prepare under the one original indexed plan. Caller owns its explicit
+    /// spill grant and must not invoke a fresh remap for a reserved successor.
+    #[allow(dead_code)]
+    pub(crate) async fn freeze_recorded_btree_rewrite(
+        &self,
+        plan: &super::ordinary_compaction::OrdinaryCompactionPlan,
+        reopened: &super::ordinary_compaction::ReopenedOrdinaryRewriteStage,
+        spill: &FsPath,
+        output_bytes: u64,
+        output_objects: usize,
+        metadata_bytes: u64,
+        intent: &str,
+        transaction: Uuid,
+        timestamp_nanos: u128,
+    ) -> Result<(FrozenSnapshotCandidate, PrivateBTreeRemapStage)> {
+        let descriptor = plan.descriptor();
+        let source = descriptor.indexed_contributor
+            .ok_or_else(|| invalid("Missing original planned BTree contributor"))?;
+        if !spill.is_absolute() || descriptor.groups.len() != 1
+            || output_bytes == 0 || output_bytes > MAX_INDEX_BYTES
+            || output_objects == 0 || output_objects > index_query::MAX_QUERY_FRAGMENTS
+            || metadata_bytes == 0 || metadata_bytes > self.metadata_budget
+        {
+            return Err(invalid("Missing bounded original indexed finalization grant"));
+        }
+        let page = self.index_inventory_page(self.manifest_sha256, 0, index_query::MAX_QUERY_FRAGMENTS).await?;
+        if page.next_offset.is_some() {
+            return Err(invalid("Original BTree roster exceeds its exact bound"));
+        }
+        let original = page.segments.iter().find(|index| index.uuid == source)
+            .ok_or_else(|| invalid("Missing original BTree contributor in the retained snapshot"))?;
+        let proof = self.prove_btree_rewrite_group(original, plan, reopened)?;
+        let mut staged = self.stage_private_compaction_btree_remap(proof, spill, output_bytes, output_objects).await?;
+        let candidate = async {
+            let (prepared, indices) =
+                self.prepare_private_btree_rewrite_manifest(&staged, intent, transaction, timestamp_nanos).await?;
+            freeze_prepared_indexed_snapshot(prepared, indices, metadata_bytes).await
+        }.await;
+        match candidate {
+            Ok(frozen) => Ok((frozen, staged)),
+            Err(error) => {
+                staged.retire()?;
+                Err(error)
+            }
+        }
+    }
+
     /// Stage a replacement of one exact SDK BTree contributor. The original
     /// membership remains selected; output has no provider or catalog owner.
     #[allow(dead_code)]
@@ -356,7 +470,9 @@ impl SnapshotReadSession {
         };
         Ok(PrivateBTreeRemapStage {
             source_sha256: proof.source_sha256, plan_sha256: proof.plan_sha256, attempt: proof.attempt,
-            data_members: proof.data_members, group: proof.group, expected_coverage, index, outputs, stage: output,
+            data_members: proof.data_members, field_id: *original.fields.first()
+                .ok_or_else(|| invalid("Missing original BTree field"))?,
+            group: proof.group, expected_coverage, index, outputs, stage: output,
         })
     }
 

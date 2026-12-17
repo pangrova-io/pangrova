@@ -53,6 +53,15 @@ class CatalogLanceNativePlannerResourceTest {
     private static final String MANIFEST = "d".repeat(64);
 
     @Test
+    void recordedContributorUsesFixedNetworkByteLayout() {
+        var original = new LanceCompactionAuthority.StageSource.BTreeContributor(
+                UUID.fromString("00112233-4455-6677-8899-aabbccddeeff"), 0x01020304, "ab".repeat(32));
+        var wire = original.nativeEvidence();
+        assertThat(wire).containsExactly(HexFormat.of().parseHex(
+                "00112233445566778899aabbccddeeff01020304" + "ab".repeat(32)));
+    }
+
+    @Test
     void originalSdkPlannerBorrowsAndReleasesActualExistingWorkerPoolsBeforeNativeEntry() {
         var fixture = sourceFixture();
         var profile = new LanceOrdinaryRewriteGroup.Profile(64, 8 * MIB, 8 * MIB, 4, 2, MIB, 0, 2, MIB, MIB,

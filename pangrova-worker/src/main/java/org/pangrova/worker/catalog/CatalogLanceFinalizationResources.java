@@ -6,6 +6,8 @@ import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionIndexCandidate;
 import org.pangrova.protocol.catalog.LanceFinalizationReadPlan;
 import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
@@ -22,6 +24,7 @@ import java.io.UncheckedIOException;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -129,13 +132,26 @@ final class CatalogLanceFinalizationResources {
 
     private static final class ProviderReadJoin implements LanceCompactionFinalTransfer.ReadAccounting {
         private final LanceFinalizationSession reader;
-        private final int expectedRanges;
+        private int expectedRanges;
         private int joined;
         private boolean active;
 
         private ProviderReadJoin(LanceFinalizationSession reader, LanceCompactionFinalJoin.Frozen frozen) {
             this.reader = reader;
             this.expectedRanges = LanceFinalizationRangeJoin.expectedRanges(frozen);
+        }
+
+        private ProviderReadJoin(LanceFinalizationSession reader) {
+            this.reader = reader;
+        }
+
+        @Override public void prepareRecovery(long[] exactExtents) {
+            if (active || expectedRanges != 0 || joined != 0) {
+                throw new IllegalStateException("Original recovery range accounting is already active");
+            }
+            int count = LanceFinalizationRangeJoin.expectedRanges(exactExtents);
+            reader.bindRecoveredReadExtents(exactExtents);
+            expectedRanges = count;
         }
 
         @Override public void begin(long bytes) {
@@ -159,7 +175,7 @@ final class CatalogLanceFinalizationResources {
         }
 
         private void requireComplete() {
-            if (active || joined != expectedRanges) {
+            if (active || expectedRanges == 0 || joined != expectedRanges) {
                 throw new IllegalStateException("Every original final object range must join");
             }
         }
@@ -177,6 +193,11 @@ final class CatalogLanceFinalizationResources {
     interface FrozenTransfer {
         void transfer(LanceFinalizationSession reader, LanceCompactionFinalJoin.Frozen frozen,
                 LanceCompactionFinalTransfer.ReadAccounting readAccounting);
+    }
+
+    @FunctionalInterface
+    interface IndexedRecovery {
+        Optional<LanceCompactionFinalTransfer.ResumedIndexed> reopen(LanceCompactionFinalTransfer.ReadAccounting read);
     }
 
     /** Source declaration and plugin are retained until Native and original provider ranges actually join. */
@@ -212,9 +233,42 @@ final class CatalogLanceFinalizationResources {
             });
         }
 
+        LanceCompactionFinalJoin freezeOrReopenIndexed(CatalogLanceFinalizationOwner.StageFeed stages,
+                LanceFinalizationSpill spill, IndexedRecovery recovery, FrozenTransfer transfer) {
+            return run(stages, reader -> {
+                var recovering = new ProviderReadJoin(reader);
+                var resumed = recovery.reopen(recovering);
+                if (resumed.isPresent()) {
+                    recovering.requireComplete();
+                    return resumed.orElseThrow().inventory().frozen();
+                }
+                var inventory = reader.freezeIndexed(spill, original.lease(), LanceCompactionIndexCandidate.MAX_FILES);
+                var members = new java.util.ArrayList<MaintenanceStageObjectAuthority.Output>(inventory.indexFiles());
+                for (int index = 0; index < inventory.indexFiles(); index++) {
+                    var member = metadata(reader.output(index + 2));
+                    members.add(new MaintenanceStageObjectAuthority.Output(member.uri(), member.bytes(),
+                            member.sha256()));
+                }
+                var uuid = java.nio.ByteBuffer.wrap(inventory.successor());
+                var remap = new LanceCompactionFinalJoin.RemappedIndex(
+                        new java.util.UUID(uuid.getLong(), uuid.getLong()), inventory.fieldId(), members);
+                var frozen = new LanceCompactionFinalJoin.Frozen(
+                        metadata(reader.output(0)), metadata(reader.output(1)), remap);
+                var accounting = new ProviderReadJoin(reader, frozen);
+                transfer.transfer(reader, frozen, accounting);
+                accounting.requireComplete();
+                return frozen;
+            });
+        }
+
         LanceCompactionFinalJoin observe(CatalogLanceFinalizationOwner.StageFeed stages,
                 LanceCompactionAuthority.FinalMetadataReceipts metadata) {
             return run(stages, reader -> new LanceCompactionFinalJoin.Observation(reader.observe(metadata)));
+        }
+
+        LanceCompactionFinalJoin observeIndexed(CatalogLanceFinalizationOwner.StageFeed stages,
+                java.util.function.Supplier<LanceCompactionAuthority.IndexedObserverInput> input) {
+            return run(stages, reader -> reader.observeIndexed(input.get()));
         }
 
         private LanceCompactionFinalJoin run(CatalogLanceFinalizationOwner.StageFeed stages,

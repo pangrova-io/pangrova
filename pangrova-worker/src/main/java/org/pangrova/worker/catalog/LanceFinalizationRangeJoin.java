@@ -25,6 +25,12 @@ final class LanceFinalizationRangeJoin {
         return count;
     }
 
+    static int expectedRanges(long[] orderedExtents) {
+        int count = 0;
+        for (long extent : orderedExtents) count = Math.addExact(count, ranges(extent));
+        return count;
+    }
+
     private static int ranges(long extent) {
         if (extent <= 0) throw new IllegalArgumentException("Final object readback needs a positive extent");
         return Math.toIntExact(1 + (extent - 1) / ExactObjectRangeTransfer.MAX_RANGE_BYTES);

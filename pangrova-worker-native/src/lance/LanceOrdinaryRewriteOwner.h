@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -100,12 +101,14 @@ class LanceOrdinaryRewriteOwner final : public resource::OrdinaryMaintenanceRewr
     }
     LanceCRewriteBytes accepted{reinterpret_cast<const uint8_t*>(accepted_wire_.data()), accepted_wire_.size()};
     task_ = openOrdinaryMaintenanceReads(accepted_, storage_, members, lease_, accepted,
-        wire, complete_.data(), profile_, original_.deadline_epoch_ms(), row_bound_, metadata_bytes_, decoded_bytes_);
+        wire, complete_.data(), profile_, original_.deadline_epoch_ms(), row_bound_, metadata_bytes_, decoded_bytes_,
+        btree_ ? &*btree_ : nullptr);
     if (!task_) ffiError();
     requireActive();
     const auto& limits = original_.compaction_stage().budget();
-    if (lance_ffi_ordinary_rewrite_stage(task_, &group_, attempt_.data(), spill_.c_str(),
-        limits.max_output_files_per_group(), limits.max_output_bytes_per_group()) != 0) ffiError();
+    const auto stage = btree_ ? lance_ffi_indexed_btree_rewrite_stage : lance_ffi_ordinary_rewrite_stage;
+    if (stage(task_, &group_, attempt_.data(), spill_.c_str(), limits.max_output_files_per_group(),
+        limits.max_output_bytes_per_group()) != 0) ffiError();
     requireActive();
   }
 
@@ -202,7 +205,8 @@ class LanceOrdinaryRewriteOwner final : public resource::OrdinaryMaintenanceRewr
       if (end == std::string_view::npos) break;
       text.remove_prefix(end + 1);
     }
-    require(parts.size() == 20 && parts[0] == "lance-ordinary-sdk15-v1" &&
+    const bool indexed = parts.size() == 23 && parts[0] == "lance-indexed-btree-sdk15-v1";
+    require((indexed || (parts.size() == 20 && parts[0] == "lance-ordinary-sdk15-v1")) &&
         parts[1] == hex(accepted_.manifest_sha256().digest()) && parts[2] == issued.plan_fingerprint() &&
         number(parts[3]) == group.ordinal());
     decodeHex(parts[2], group_.plan_sha256);
@@ -221,11 +225,24 @@ class LanceOrdinaryRewriteOwner final : public resource::OrdinaryMaintenanceRewr
     require(threshold <= UINT32_MAX && group_.physical_rows > 0 && group_.physical_rows <= row_bound_ &&
         group_.input_files > 0 && group_.input_bytes > 0 && group_.input_bytes <= profile_.max_source_bytes);
     profile_.deletion_threshold_bits = static_cast<uint32_t>(threshold);
-    const auto& id = issued.group_attempt_id();
+    decodeUuid(issued.group_attempt_id(), attempt_);
+    if (indexed) {
+      // Reopen only the recorded BTree contributor carried in this exact issued group.
+      require(group_.ordinal == 0);
+      auto& evidence = btree_.emplace();
+      decodeUuid(parts[20], evidence.contributor_uuid);
+      auto field = number(parts[21]);
+      require(field <= static_cast<uint64_t>(INT32_MAX));
+      evidence.field_id = static_cast<int32_t>(field);
+      decodeHex(parts[22], evidence.membership_sha256);
+    }
+  }
+
+  static void decodeUuid(std::string_view id, std::span<uint8_t> result) {
     require(id.size() == 36 && id[8] == '-' && id[13] == '-' && id[18] == '-' && id[23] == '-');
     std::string compact;
     for (char c : id) if (c != '-') compact.push_back(c);
-    decodeHex(compact, attempt_);
+    decodeHex(compact, result);
   }
 
   const Request original_;
@@ -239,6 +256,7 @@ class LanceOrdinaryRewriteOwner final : public resource::OrdinaryMaintenanceRewr
   std::array<uint8_t, 16> attempt_{};
   LanceCOrdinaryRewriteProfile profile_{};
   LanceCOrdinaryRewriteGroup group_{};
+  std::optional<LanceCRecordedBTreeSource> btree_;
   uint64_t row_bound_ = 0, metadata_bytes_ = 0, decoded_bytes_ = 0;
   std::shared_ptr<Budget> budget_;
   std::shared_ptr<Lease> lease_;

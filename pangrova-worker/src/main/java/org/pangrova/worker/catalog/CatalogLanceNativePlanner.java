@@ -134,7 +134,9 @@ public final class CatalogLanceNativePlanner implements AutoCloseable {
             handle = nativeOpen0(original.accepted().toByteArray(),
                     original.orderedReceipts().stream().map(v -> v.toByteArray()).toArray(byte[][]::new),
                     HexFormat.of().parseHex(original.completeMembershipSha256()), storage.toByteArray(),
-                    profileOptions(), request.deadlineEpochMs(), request.budget().maxInputBytesPerGroup());
+                    profileOptions(), request.deadlineEpochMs(), request.budget().maxInputBytesPerGroup(),
+                    original.btreeContributor()
+                            .map(LanceCompactionAuthority.StageSource.BTreeContributor::nativeEvidence).orElse(null));
             if (handle == 0) throw new IllegalStateException("Original Native planning scope is absent");
             running = true;
             return handle;
@@ -189,7 +191,7 @@ public final class CatalogLanceNativePlanner implements AutoCloseable {
     }
 
     private static native long nativeOpen0(byte[] accepted, byte[][] receipts, byte[] complete, byte[] storage,
-            long[] profile, long deadline, long readBytes);
+            long[] profile, long deadline, long readBytes, byte[] recordedBTree);
     private static native LanceOrdinaryPlanResult nativePlan0(long handle);
     private static native void nativeCancel0(long handle);
     private static native void nativeClose0(long handle);

@@ -17,6 +17,7 @@ use crate::{
         require_original_manifest,
         remaining_commit_time, lance_object_membership_digest, OriginalManagedObject},
     modern_read::{ReadMembership, SnapshotReadInput, SnapshotReadSession, MAX_DECODED_BYTES, MAX_PARTITION_REQUIREMENTS,
+        indexed_compaction::PrivateBTreeRemapStage,
         ordinary_compaction::{ObservedOrdinaryCompaction, OrdinaryCompactionPlan, OrdinaryRewriteReceipt,
             OrdinaryRewriteStage,
             ReopenedOrdinaryRewriteStage, ordinary_rewrite_result_relative}},
@@ -76,6 +77,48 @@ impl LanceCOrdinaryRewriteProfile {
     }
 }
 
+/// Evidence bound by the governing recorded planning command, not an execution or publication grant.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct LanceCRecordedBTreeSource {
+    pub(crate) contributor_uuid: [u8; 16],
+    pub(crate) field_id: i32,
+    pub(crate) membership_sha256: [u8; 32],
+}
+
+impl LanceCRecordedBTreeSource {
+    fn require_membership(&self, accepted: &AcceptedSourceSnapshotRef,
+            source_members: &[LanceReadObjectReceipt]) -> Result<uuid::Uuid> {
+        let contributor = uuid::Uuid::from_bytes(self.contributor_uuid);
+        if contributor.is_nil() || self.field_id < 0 {
+            return Err("A recorded BTree planner requires its original contributor and stable field".into());
+        }
+        let prefix = format!("_indices/{contributor}/");
+        let mut index_members = Vec::new();
+        let mut bytes = 0u64;
+        for member in source_members {
+            if !member.relative_path.starts_with("_indices/") { continue; }
+            let name = member.relative_path.strip_prefix(&prefix)
+                .ok_or("Recorded BTree source contains another contributor")?;
+            if name.contains('/') || !name.ends_with(".lance") {
+                return Err("Recorded BTree source contains an unsupported member".into());
+            }
+            let revision = member.revision.as_ref().ok_or("Missing original BTree version")?;
+            let extent = revision.size_bytes.ok_or("Missing original BTree version extent")?;
+            bytes = bytes.checked_add(extent).ok_or("Recorded BTree source extent overflow")?;
+            if extent == 0 || bytes > 64 * 1024 * 1024 || index_members.len() == 64 {
+                return Err("Recorded BTree source exceeds its index grant".into());
+            }
+            index_members.push(member.clone());
+        }
+        if index_members.is_empty() || lance_object_membership_digest(
+                &accepted.dataset_uri, &accepted.exact_revision_scope_sha256, &index_members)? != self.membership_sha256 {
+            return Err("Recorded BTree source differs from its original versioned member roster".into());
+        }
+        Ok(contributor)
+    }
+}
+
 #[repr(C)]
 pub(crate) struct LanceCOrdinaryRewriteSummary {
     pub(crate) plan_sha256: [u8; 32],
@@ -103,6 +146,8 @@ struct FinalReadback {
     attempts: HashSet<uuid::Uuid>,
     metadata: MetadataReadBudget,
     failed: bool,
+    indexed: bool,
+    remap: Option<PrivateBTreeRemapStage>,
     candidate: Option<FrozenSnapshotCandidate>,
     observation: Option<ObservedOrdinaryCompaction>,
 }
@@ -158,7 +203,23 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_open(
     metadata_bytes: u64, decoded_bytes: u64,
 ) -> *mut LanceCOrdinaryRewriteTask {
     unsafe { open_ordinary_rewrite(Provider::S3, accepted, receipts, count, complete_digest, owners,
-        profile, deadline, row_bound, metadata_bytes, decoded_bytes) }
+        profile, deadline, row_bound, metadata_bytes, decoded_bytes, None) }
+}
+
+/// Only the qualified original S3 BTree planner can consume this recorded evidence.
+/// The returned handle exposes the same plan facts and close, not ordinary staging or finalization.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_recorded_btree_plan_open(
+    accepted: *const LanceCRewriteBytes, receipts: *const LanceCRewriteBytes, count: usize,
+    complete_digest: *const u8, owners: *mut LanceCJoinedReadOwner,
+    profile: *const LanceCOrdinaryRewriteProfile, deadline: u64, row_bound: u64,
+    metadata_bytes: u64, decoded_bytes: u64, original: *const LanceCRecordedBTreeSource,
+) -> *mut LanceCOrdinaryRewriteTask {
+    let Some(original) = (unsafe { original.as_ref() }).copied() else {
+        return ffi(ptr::null_mut(), || Err("Missing original recorded BTree planning evidence".into()));
+    };
+    unsafe { open_ordinary_rewrite(Provider::S3, accepted, receipts, count, complete_digest, owners,
+        profile, deadline, row_bound, metadata_bytes, decoded_bytes, Some(original)) }
 }
 
 /// A separate original OSS source ABI. The Worker still owns planning/attempt admission and every
@@ -171,14 +232,14 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_oss_rewrite_open(
     metadata_bytes: u64, decoded_bytes: u64,
 ) -> *mut LanceCOrdinaryRewriteTask {
     unsafe { open_ordinary_rewrite(Provider::Oss, accepted, receipts, count, complete_digest, owners,
-        profile, deadline, row_bound, metadata_bytes, decoded_bytes) }
+        profile, deadline, row_bound, metadata_bytes, decoded_bytes, None) }
 }
 
 unsafe fn open_ordinary_rewrite(
     provider: Provider, accepted: *const LanceCRewriteBytes, receipts: *const LanceCRewriteBytes, count: usize,
     complete_digest: *const u8, owners: *mut LanceCJoinedReadOwner,
     profile: *const LanceCOrdinaryRewriteProfile, deadline: u64, row_bound: u64,
-    metadata_bytes: u64, decoded_bytes: u64,
+    metadata_bytes: u64, decoded_bytes: u64, btree: Option<LanceCRecordedBTreeSource>,
 ) -> *mut LanceCOrdinaryRewriteTask {
     ffi(ptr::null_mut(), || {
         remaining_commit_time(deadline)?;
@@ -215,6 +276,10 @@ unsafe fn open_ordinary_rewrite(
             || lance_object_membership_digest(&accepted.dataset_uri, scope, &receipts[1..])?.as_slice() != expected {
             return Err("Ordinary rewrite requires the complete original ordered source receipt inventory".into());
         }
+        let indexed = btree.map(|proof| -> Result<_> {
+            if provider != Provider::S3 { return Err("Recorded BTree requires the original S3 cohort".into()); }
+            Ok((proof.require_membership(&accepted, &receipts[1..])?, proof.field_id))
+        }).transpose()?;
         let owned = receipts[1..].iter().map(|receipt|
             original_managed_object_for(&root, scope, receipt, provider)).collect::<Result<Vec<_>>>()?;
         if owned.iter().any(|object| object.path == manifest.path) { return Err("Original data repeats accepted manifest".into()); }
@@ -239,7 +304,10 @@ unsafe fn open_ordinary_rewrite(
                 version: accepted.version, manifest_sha256: exact_digest32(accepted.manifest_sha256.as_ref())?,
                 manifest, dataset_root: root, bases: HashMap::new(), objects,
             }, &joined, row_bound, metadata_bytes, decoded_bytes as usize).await.map_err(|error| error.to_string())?;
-            let plan = source.plan_ordinary_compaction(&options).await.map_err(|error| error.to_string())?;
+            let plan = match indexed {
+                Some((contributor, field)) => source.plan_recorded_btree_compaction(&options, contributor, field).await,
+                None => source.plan_ordinary_compaction(&options).await,
+            }.map_err(|error| error.to_string())?;
             remaining_commit_time(deadline)?;
             Ok((source, plan))
         });
@@ -289,10 +357,28 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_group(task: *const La
 pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_stage(task: *mut LanceCOrdinaryRewriteTask,
         group: *const LanceCOrdinaryRewriteGroup, attempt: *const u8, spill: *const c_char,
         output_files: usize, output_bytes: u64) -> i32 {
+    unsafe { stage_original_rewrite(task, group, attempt, spill, output_files, output_bytes, false) }
+}
+
+/// Execute DATA rewrite only for the exact recorded single BTree plan; no remap or publication here.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_indexed_btree_rewrite_stage(task: *mut LanceCOrdinaryRewriteTask,
+        group: *const LanceCOrdinaryRewriteGroup, attempt: *const u8, spill: *const c_char,
+        output_files: usize, output_bytes: u64) -> i32 {
+    unsafe { stage_original_rewrite(task, group, attempt, spill, output_files, output_bytes, true) }
+}
+
+unsafe fn stage_original_rewrite(task: *mut LanceCOrdinaryRewriteTask,
+        group: *const LanceCOrdinaryRewriteGroup, attempt: *const u8, spill: *const c_char,
+        output_files: usize, output_bytes: u64, indexed: bool) -> i32 {
     ffi(-1, || {
         let task = unsafe { task.as_mut() }.ok_or("Missing original rewrite owner")?;
         let group = unsafe { group.as_ref() }.ok_or("Missing frozen original rewrite group")?;
         task.active()?;
+        if indexed != task.plan.descriptor().indexed_contributor.is_some()
+            || (indexed && (task.plan.task_count() != 1 || task.route.provider != Provider::S3)) {
+            return Err("Original DATA rewrite differs from its recorded SDK plan mode".into());
+        }
         let ordinal = usize::try_from(group.ordinal).map_err(|_| "Original group ordinal exceeds platform extent")?;
         if task.stage.is_some() || task.readback.is_some() || task.group(ordinal)? != *group
             || attempt.is_null() || spill.is_null() {
@@ -379,16 +465,33 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_read(task: *const Lan
 pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_begin_readback(
     task: *mut LanceCOrdinaryRewriteTask, plan_sha256: *const u8,
 ) -> i32 {
+    unsafe { begin_final_readback(task, plan_sha256, false) }
+}
+
+/// Enter the distinct indexed final scope, never the ordinary metadata path.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_indexed_btree_begin_readback(
+    task: *mut LanceCOrdinaryRewriteTask, plan_sha256: *const u8,
+) -> i32 {
+    unsafe { begin_final_readback(task, plan_sha256, true) }
+}
+
+unsafe fn begin_final_readback(task: *mut LanceCOrdinaryRewriteTask, plan_sha256: *const u8, indexed: bool) -> i32 {
     ffi(-1, || {
         let task = unsafe { task.as_mut() }.ok_or("Missing original rewrite owner")?;
         task.active()?;
+        if indexed != task.plan.descriptor().indexed_contributor.is_some()
+            || (indexed && task.plan.task_count() != 1) {
+            return Err("Original final scope differs from its recorded rewrite role".into());
+        }
         if plan_sha256.is_null() || task.stage.is_some() || task.readback.is_some()
             || task.plan.task_count() == 0
             || unsafe { std::slice::from_raw_parts(plan_sha256, 32) } != task.plan.descriptor().plan_sha256 {
             return Err("Readback requires the exact nonempty original SDK plan".into());
         }
         task.readback = Some(FinalReadback { stages: Vec::new(), attempts: HashSet::new(),
-            metadata: MetadataReadBudget::new(task.metadata_bytes), failed: false, candidate: None, observation: None });
+            metadata: MetadataReadBudget::new(task.metadata_bytes), failed: false, indexed,
+            remap: None, candidate: None, observation: None });
         Ok(0)
     })
 }
@@ -414,7 +517,8 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_reopen_stage(
         let attempt = uuid::Uuid::from_slice(unsafe { std::slice::from_raw_parts(attempt, 16) })
             .map_err(|error| error.to_string())?;
         let readback = task.readback.as_mut().ok_or("Original readback owner is absent")?;
-        if readback.failed || readback.candidate.is_some() || readback.observation.is_some()
+        if readback.indexed != task.plan.descriptor().indexed_contributor.is_some()
+            || readback.failed || readback.candidate.is_some() || readback.observation.is_some()
             || ordinal != readback.stages.len()
             || attempt.is_nil() || readback.attempts.contains(&attempt) {
             return Err("Readback requires the next exact settled group and attempt".into());
@@ -478,6 +582,9 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_prepare_final(
     ffi(-1, || {
         let task = unsafe { task.as_mut() }.ok_or("Missing original rewrite owner")?;
         task.active()?;
+        if task.plan.descriptor().indexed_contributor.is_some() {
+            return Err("A recorded BTree planning handle cannot perform ordinary maintenance".into());
+        }
         if intent_sha256.is_null() || transaction_uuid.is_null() || timestamp_nanos == 0 {
             return Err("Missing exact original final rewrite identity".into());
         }
@@ -509,6 +616,52 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_prepare_final(
     })
 }
 
+/// Freeze official remap output for a new indexed proposal. The host must choose this only when
+/// the original publication ledger has no roster; a reserved successor cannot be regenerated.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_indexed_btree_prepare_final(
+    task: *mut LanceCOrdinaryRewriteTask, intent_sha256: *const u8, transaction_uuid: *const u8,
+    timestamp_nanos: u64, spill_directory: *const c_char, output_objects: usize, output_bytes: u64,
+) -> i32 {
+    ffi(-1, || {
+        let task = unsafe { task.as_mut() }.ok_or("Missing indexed rewrite owner")?;
+        task.active()?;
+        if intent_sha256.is_null() || transaction_uuid.is_null() || timestamp_nanos == 0
+            || spill_directory.is_null() || task.plan.descriptor().indexed_contributor.is_none()
+            || task.route.provider != Provider::S3 || output_objects == 0 || output_objects > 64 {
+            return Err("Missing original S3 indexed final rewrite grant".into());
+        }
+        let spill = unsafe { CStr::from_ptr(spill_directory) }.to_str().map_err(|error| error.to_string())?;
+        if spill.len() > 8192 || !std::path::Path::new(spill).is_absolute() {
+            return Err("Missing original indexed spill directory".into());
+        }
+        let intent = crate::write_identity::hex_digest(unsafe { std::slice::from_raw_parts(intent_sha256, 32) });
+        let transaction = uuid::Uuid::from_slice(unsafe { std::slice::from_raw_parts(transaction_uuid, 16) })
+            .map_err(|error| error.to_string())?;
+        let readback = task.readback.as_mut().ok_or("Original indexed readback owner is absent")?;
+        if !readback.indexed || transaction.is_nil() || readback.failed || readback.candidate.is_some()
+            || readback.remap.is_some() || readback.observation.is_some() || readback.stages.len() != 1 {
+            return Err("Indexed rewrite requires its exact settled group".into());
+        }
+        let metadata_bytes = readback.metadata.remaining().min(FINAL_METADATA_BYTES);
+        readback.failed = true;
+        let (candidate, remap) = task.runtime.block_on(task.source.freeze_recorded_btree_rewrite(&task.plan,
+            &readback.stages[0], std::path::Path::new(spill), output_bytes, output_objects, metadata_bytes,
+            &intent, transaction, u128::from(timestamp_nanos))).map_err(|error| error.to_string())?;
+        readback.remap = Some(remap);
+        if candidate.manifest_bytes.len() as u64 > FINAL_METADATA_OBJECT_BYTES
+            || candidate.transaction_bytes.len() as u64 > FINAL_METADATA_OBJECT_BYTES {
+            return Err("One indexed final metadata object exceeds its original extent".into());
+        }
+        remaining_commit_time(task.deadline)?;
+        task.joined.require_active().map_err(|error| error.to_string())?;
+        readback.candidate = Some(candidate);
+        readback.failed = false;
+        Ok(0)
+    })
+}
+
+
 fn final_object(task: &LanceCOrdinaryRewriteTask, index: usize) -> Result<(String, &[u8], [u8; 32])> {
     task.active()?;
     let candidate = task.readback.as_ref().filter(|state| !state.failed)
@@ -522,7 +675,34 @@ fn final_object(task: &LanceCOrdinaryRewriteTask, index: usize) -> Result<(Strin
     }
 }
 
-/// Ordinal 0 is the candidate manifest; ordinal 1 is its original SDK transaction.
+#[repr(C)]
+pub(crate) struct LanceCIndexedBTreeFinalInventory {
+    pub(crate) successor: [u8; 16],
+    pub(crate) field_id: i32,
+    pub(crate) index_files: usize,
+}
+
+fn final_remap(task: &LanceCOrdinaryRewriteTask) -> Result<&PrivateBTreeRemapStage> {
+    task.active()?;
+    task.readback.as_ref().filter(|state| state.indexed && !state.failed && state.candidate.is_some())
+        .and_then(|state| state.remap.as_ref()).ok_or_else(|| "Missing exact frozen BTree remap".into())
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_indexed_btree_final_inventory(
+    task: *const LanceCOrdinaryRewriteTask, output: *mut LanceCIndexedBTreeFinalInventory,
+) -> i32 {
+    ffi(-1, || {
+        let task = unsafe { task.as_ref() }.ok_or("Missing original indexed rewrite owner")?;
+        let output = unsafe { output.as_mut() }.ok_or("Missing original indexed rewrite inventory")?;
+        let remap = final_remap(task)?;
+        *output = LanceCIndexedBTreeFinalInventory { successor: *remap.index.new_id.as_bytes(),
+            field_id: remap.field_id, index_files: remap.outputs.len() };
+        Ok(0)
+    })
+}
+
+/// Manifest and transaction occupy 0 and 1; indexed members are the SDK's sealed path order.
 #[no_mangle]
 pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_final_output(
     task: *const LanceCOrdinaryRewriteTask, index: usize, output: *mut LanceCOrdinaryRewriteOutput,
@@ -530,16 +710,22 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_final_output(
     ffi(-1, || {
         let task = unsafe { task.as_ref() }.ok_or("Missing original rewrite owner")?;
         let output = unsafe { output.as_mut() }.ok_or("Missing final metadata descriptor")?;
-        let (relative, bytes, sha256) = final_object(task, index)?;
-        if relative.len() > MAX_PATH { return Err("Original final metadata path exceeds its bound".into()); }
+        let (relative, bytes, sha256) = if let Some(member) = index.checked_sub(2) {
+            let output = final_remap(task)?.outputs.get(member).ok_or("Absent original frozen BTree member")?;
+            (output.relative.clone(), output.size(), output.sha256)
+        } else {
+            let (relative, bytes, sha256) = final_object(task, index)?;
+            (relative, bytes.len() as u64, sha256)
+        };
+        if relative.len() > MAX_PATH { return Err("Original final object path exceeds its bound".into()); }
         let mut path = [0; MAX_PATH];
         path[..relative.len()].copy_from_slice(relative.as_bytes());
-        *output = LanceCOrdinaryRewriteOutput { path_len: relative.len(), path, bytes: bytes.len() as u64, sha256 };
+        *output = LanceCOrdinaryRewriteOutput { path_len: relative.len(), path, bytes, sha256 };
         Ok(0)
     })
 }
 
-/// Transfer only a bounded slice of the frozen metadata. The existing host retains object receipts.
+/// Transfer only a bounded slice from the original frozen owner. The host retains object receipts.
 #[no_mangle]
 pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_final_read(
     task: *const LanceCOrdinaryRewriteTask, index: usize, offset: u64, destination: *mut u8, count: usize,
@@ -548,6 +734,25 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_final_read(
         let task = unsafe { task.as_ref() }.ok_or("Missing original rewrite owner")?;
         if destination.is_null() || count == 0 || count > OUTPUT_CHUNK {
             return Err("Invalid bounded final metadata range".into());
+        }
+        if let Some(member) = index.checked_sub(2) {
+            let output = final_remap(task)?.outputs.get(member).ok_or("Absent original frozen BTree member")?;
+            let end = offset.checked_add(count as u64).filter(|end| *end <= output.size())
+                .ok_or("Final BTree range exceeds its original extent")?;
+            let bytes = task.runtime.block_on(async {
+                let mut ranges = output.object.stream_range(offset..end, count).await?;
+                let bytes = ranges.try_next().await?.ok_or_else(|| object_store::Error::Generic {
+                    store: "indexed-finalization", source: Box::new(std::io::Error::other("Empty BTree range")),
+                })?;
+                if bytes.len() != count || ranges.try_next().await?.is_some() {
+                    return Err(object_store::Error::Generic { store: "indexed-finalization",
+                        source: Box::new(std::io::Error::other("Wrong original BTree range length")) });
+                }
+                Ok::<_, object_store::Error>(bytes)
+            }).map_err(|error| error.to_string())?;
+            task.active()?;
+            unsafe { std::slice::from_raw_parts_mut(destination, count) }.copy_from_slice(&bytes);
+            return Ok(0);
         }
         let (_, bytes, _) = final_object(task, index)?;
         let start = usize::try_from(offset).map_err(|_| "Final metadata offset overflow")?;
@@ -590,23 +795,27 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_observe_final(
         let task = unsafe { task.as_mut() }.ok_or("Missing original rewrite observer")?;
         let output = unsafe { output.as_mut() }.ok_or("Missing final observation output")?;
         task.active()?;
+        let indexed = task.plan.descriptor().indexed_contributor.is_some();
         if intent_sha256.is_null() || transaction_uuid.is_null() || timestamp_nanos == 0
-            || receipts.is_null() || owners.is_null() || count != 2 {
-            return Err("Missing exact original manifest and transaction observations".into());
+            || receipts.is_null() || owners.is_null()
+            || (indexed && (task.route.provider != Provider::S3 || !(3..=66).contains(&count)))
+            || (!indexed && count != 2) {
+            return Err("Missing exact original final observation inventory".into());
         }
         let intent = crate::write_identity::hex_digest(unsafe { std::slice::from_raw_parts(intent_sha256, 32) });
         let transaction = uuid::Uuid::from_slice(unsafe { std::slice::from_raw_parts(transaction_uuid, 16) })
             .map_err(|error| error.to_string())?;
         let readback = task.readback.as_mut().ok_or("Original observer has no readback owner")?;
-        if transaction.is_nil() || readback.failed || readback.candidate.is_some() || readback.observation.is_some()
+        if transaction.is_nil() || readback.failed || readback.indexed != indexed
+            || readback.candidate.is_some() || readback.observation.is_some()
             || task.plan.task_count() == 0 || readback.stages.len() != task.plan.task_count() {
             return Err("Final rewrite observation requires a fresh owner and complete original settlement".into());
         }
         let wire = unsafe { std::slice::from_raw_parts(receipts, count) };
         let slots = unsafe { std::slice::from_raw_parts_mut(owners, count) };
-        if slots[0].owner == slots[1].owner || slots.iter().any(|slot|
-            slot.owner.is_null() || slot.stat.is_none() || slot.read.is_none()
-                || slot.cancel.is_none() || slot.close.is_none()) {
+        let mut distinct = HashSet::new();
+        if slots.iter().any(|slot| slot.owner.is_null() || !distinct.insert(slot.owner)
+            || slot.stat.is_none() || slot.read.is_none() || slot.cancel.is_none() || slot.close.is_none()) {
             return Err("Final exact metadata requires distinct complete joined owners".into());
         }
         let decode_object = |index: usize| {
@@ -625,8 +834,21 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_observe_final(
         }
         let bytes = manifest.bytes.checked_add(txn.bytes).filter(|bytes| *bytes <= FINAL_METADATA_BYTES)
             .ok_or("Final observed metadata exceeds its original extent")?;
-        let total = (wire[0].len as u64).checked_add(wire[1].len as u64)
-            .and_then(|wire_bytes| wire_bytes.checked_add(bytes)).ok_or("Final metadata extent overflow")?;
+        let total = wire.iter().try_fold(bytes, |sum, entry| sum.checked_add(entry.len as u64))
+            .ok_or("Final metadata extent overflow")?;
+        let mut index_objects = Vec::with_capacity(count - 2);
+        let mut index_bytes = 0u64;
+        let index_prefix = format!("{root}/_indices/");
+        for ordinal in 2..count {
+            let object = decode_object(ordinal)?;
+            if !object.path.as_ref().starts_with(&index_prefix) || object.bytes == 0 {
+                return Err("Indexed observer requires exact original index objects".into());
+            }
+            index_bytes = index_bytes.checked_add(object.bytes).filter(|total| *total <= 64 * 1024 * 1024)
+                .ok_or("Indexed observation exceeds its bounded exact object extent")?;
+            index_objects.push(object);
+        }
+        let base_prefix = format!("{root}/");
         // This checks descriptor and artifact extents. The joined provider owner separately
         // meters every real physical range, including any independent SDK rereads.
         readback.metadata.charge(total).map_err(|error| error.to_string())?;
@@ -636,9 +858,23 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_observe_final(
         let actual = task.runtime.block_on(async {
             let manifest = open_object(&task.joined, manifest, &mut slots[0]).await?;
             let txn = open_object(&task.joined, txn, &mut slots[1]).await?;
-            task.source.observe_ordinary_compaction(&task.plan, &readback.stages, &intent, transaction,
-                u128::from(timestamp_nanos), manifest, manifest_hash, txn, txn_hash)
-                .await.map_err(|error| error.to_string())
+            if indexed {
+                let mut objects = Vec::with_capacity(index_objects.len());
+                for (descriptor, slot) in index_objects.into_iter().zip(&mut slots[2..]) {
+                    let relative = descriptor.path.as_ref().strip_prefix(&base_prefix)
+                        .ok_or("Indexed observer object is outside the original root")?.to_owned();
+                    let sha256 = descriptor.sha256;
+                    let object = open_object(&task.joined, descriptor, slot).await?;
+                    objects.push((relative, object, sha256));
+                }
+                task.source.observe_indexed_compaction(&task.plan, &readback.stages, &intent, transaction,
+                    u128::from(timestamp_nanos), manifest, manifest_hash, txn, txn_hash, objects)
+                    .await.map_err(|error| error.to_string())
+            } else {
+                task.source.observe_ordinary_compaction(&task.plan, &readback.stages, &intent, transaction,
+                    u128::from(timestamp_nanos), manifest, manifest_hash, txn, txn_hash)
+                    .await.map_err(|error| error.to_string())
+            }
         })?;
         remaining_commit_time(task.deadline)?;
         task.joined.require_active().map_err(|error| error.to_string())?;
@@ -689,7 +925,49 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_close(task: *mut Lanc
         let owner = unsafe { task.as_mut() }.ok_or("Missing original rewrite owner")?;
         if let Some(stage) = owner.stage.as_mut() { stage.stage.retire().map_err(|error| error.to_string())?; }
         owner.stage = None;
+        if let Some(readback) = owner.readback.as_mut() {
+            if let Some(remap) = readback.remap.as_mut() { remap.retire().map_err(|error| error.to_string())?; }
+            readback.remap = None;
+        }
         owner.runtime.block_on(owner.joined.close()).map_err(|error| error.to_string())?;
         drop(unsafe { Box::from_raw(task) }); Ok(0)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canonical::pangrova::protocol::v2::{checksum::Algorithm, Checksum, ExactObjectRevisionRef};
+
+    #[test]
+    fn recorded_btree_source_rejects_other_versions() {
+        let contributor = uuid::Uuid::from_bytes([1; 16]);
+        let accepted = AcceptedSourceSnapshotRef {
+            dataset_uri: "s3://fixture/table.lance".into(),
+            exact_revision_scope_sha256: vec![9; 32],
+            ..Default::default()
+        };
+        let path = format!("_indices/{contributor}/pages.lance");
+        let mut member = LanceReadObjectReceipt {
+            relative_path: path.clone(),
+            revision: Some(ExactObjectRevisionRef {
+                provider: Provider::S3 as i32,
+                scope_sha256: vec![9; 32],
+                object_key: format!("table.lance/{path}"),
+                version_id: "original".into(),
+                size_bytes: Some(12),
+            }),
+            content_sha256: Some(Checksum { algorithm: Algorithm::Sha256 as i32, digest: vec![7; 32] }),
+        };
+        let membership_sha256 = lance_object_membership_digest(
+            &accepted.dataset_uri, &accepted.exact_revision_scope_sha256, std::slice::from_ref(&member)).unwrap();
+        let proof = LanceCRecordedBTreeSource { contributor_uuid: *contributor.as_bytes(), field_id: 17,
+            membership_sha256 };
+        assert_eq!(proof.require_membership(&accepted, std::slice::from_ref(&member)).unwrap(), contributor);
+        member.revision.as_mut().unwrap().version_id = "replacement".into();
+        assert!(proof.require_membership(&accepted, std::slice::from_ref(&member)).is_err());
+        member.relative_path = format!("_indices/{}/pages.lance", uuid::Uuid::from_bytes([2; 16]));
+        assert!(proof.require_membership(&accepted, &[member]).is_err());
+        assert!(proof.require_membership(&accepted, &[]).is_err());
+    }
 }

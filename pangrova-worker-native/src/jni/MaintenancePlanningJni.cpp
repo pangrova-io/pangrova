@@ -1,5 +1,6 @@
 #include <jni.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -9,6 +10,7 @@
 #include <vector>
 
 #include "jni/JniEntryPoints.h"
+#include "jni/LanceRecordedBTreeEvidence.h"
 #include "engine/resource/OrdinaryMaintenancePlanner.h"
 
 namespace pangrova::jni {
@@ -51,7 +53,7 @@ extern "C" {
 JNIEXPORT jlong JNICALL
 Java_org_pangrova_worker_catalog_CatalogLanceNativePlanner_nativeOpen0(
     JNIEnv* env, jclass, jbyteArray accepted, jobjectArray receipts, jbyteArray complete,
-    jbyteArray storage, jlongArray profile, jlong deadline, jlong readBytes) {
+    jbyteArray storage, jlongArray profile, jlong deadline, jlong readBytes, jbyteArray recordedBTree) {
   using namespace pangrova::jni;
   try {
     constexpr size_t limit = 2 * 1024 * 1024;
@@ -79,9 +81,10 @@ Java_org_pangrova_worker_catalog_CatalogLanceNativePlanner_nativeOpen0(
       total += wire.size();
       members.push_back(std::move(wire));
     }
+    auto btree = optionalRecordedBTree(env, recordedBTree);
     auto scope = pangrova::resource::openLanceOrdinaryMaintenancePlanner(bytes(env, accepted, limit), std::move(members),
         bytes(env, complete, 32), std::move(originalStorage), nativeProfile, static_cast<uint64_t>(deadline),
-        static_cast<uint64_t>(readBytes));
+        static_cast<uint64_t>(readBytes), btree);
     return static_cast<jlong>(reinterpret_cast<intptr_t>(scope.release()));
   } catch (const std::exception& error) { fail(env, error); }
   catch (...) { if (!env->ExceptionCheck()) throwJniCallException(env, "Original Native planning open failed"); }
@@ -102,9 +105,10 @@ Java_org_pangrova_worker_catalog_CatalogLanceNativePlanner_nativePlan0(
     auto resultType = env->FindClass("org/pangrova/protocol/catalog/LanceOrdinaryPlanResult");
     require(factType && resultType && !env->ExceptionCheck());
     auto factCtor = env->GetMethodID(factType, "<init>", "(JLjava/lang/String;Ljava/lang/String;IJJ)V");
-    auto resultCtor = env->GetMethodID(resultType, "<init>",
-        "(Ljava/lang/String;[Lorg/pangrova/protocol/catalog/LanceOrdinaryPlanResult$GroupFact;)V");
-    require(factCtor && resultCtor && !env->ExceptionCheck());
+    auto nativeResult = env->GetStaticMethodID(resultType, "nativeResult",
+        "(Ljava/lang/String;[Lorg/pangrova/protocol/catalog/LanceOrdinaryPlanResult$GroupFact;[B)"
+        "Lorg/pangrova/protocol/catalog/LanceOrdinaryPlanResult;");
+    require(factCtor && nativeResult && !env->ExceptionCheck());
     auto groups = env->NewObjectArray(static_cast<jsize>(summary.groups), factType, nullptr);
     require(groups && !env->ExceptionCheck());
     const auto plan = hex(summary.plan_sha256.data());
@@ -125,7 +129,21 @@ Java_org_pangrova_worker_catalog_CatalogLanceNativePlanner_nativePlan0(
     }
     auto fingerprint = env->NewStringUTF(plan.c_str());
     require(fingerprint && !env->ExceptionCheck());
-    auto result = env->NewObject(resultType, resultCtor, fingerprint, groups);
+    jbyteArray evidence = nullptr;
+    if (summary.btree) {
+      const auto& source = *summary.btree;
+      std::array<uint8_t, 52> wire{};
+      std::copy(source.contributor.begin(), source.contributor.end(), wire.begin());
+      const auto field = static_cast<uint32_t>(source.field_id);
+      for (size_t i = 0; i < 4; ++i) wire[16 + i] = static_cast<uint8_t>(field >> (8 * (3 - i)));
+      std::copy(source.membership_sha256.begin(), source.membership_sha256.end(), wire.begin() + 20);
+      evidence = env->NewByteArray(static_cast<jsize>(wire.size()));
+      require(evidence && !env->ExceptionCheck());
+      env->SetByteArrayRegion(evidence, 0, static_cast<jsize>(wire.size()),
+          reinterpret_cast<const jbyte*>(wire.data()));
+      require(!env->ExceptionCheck());
+    }
+    auto result = env->CallStaticObjectMethod(resultType, nativeResult, fingerprint, groups, evidence);
     require(result && !env->ExceptionCheck());
     return frame.popWithResult(result);
   } catch (const std::exception& error) { fail(env, error); }

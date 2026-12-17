@@ -104,8 +104,9 @@ public final class LanceFinalizationTaskClient {
     /** The only transfer operation exposed by the already selected local provider. */
     @FunctionalInterface
     interface ProducerTransfer {
-        CatalogLanceFinalizationOwner.Produce prepare(LanceFinalizationObjectClient objects,
-                LanceCompactionFinalCommand locator, LanceFinalizationPlanContext.Expected expected);
+        CatalogLanceFinalizationOwner.Completion prepare(LanceFinalizationObjectClient objects,
+                LanceCompactionFinalCommand locator, LanceFinalizationPlanContext.Expected expected,
+                Supplier<StageSource> original);
     }
 
     /** Only the admitted local provider route; source authority remains with the Coordinator. */
@@ -124,7 +125,9 @@ public final class LanceFinalizationTaskClient {
             }
             // Borrow the registered provider only inside the same final-slot transfer. Do not expose its handle.
             return new OriginalSource(location, current,
-                    (objects, locator, expected) -> objects.producer(locator, expected, accessor, location, current));
+                    (objects, locator, expected, original) -> expected.role().assignment().indexedContributor() == null
+                            ? objects.producer(locator, expected, accessor, location, current)
+                            : objects.indexedProducer(locator, expected, accessor, location, current, original));
         }
     }
 
@@ -140,16 +143,23 @@ public final class LanceFinalizationTaskClient {
             }
             var current = source.requireLiveRegistration();
             current.run();
-            CatalogLanceFinalizationOwner.Completion completion = locator.role() == LanceFinalizationRole.PRODUCER
-                    ? source.transfer().prepare(objects, locator, expected)
-                    : objects.observer(locator, expected, current);
-            return new LocalRole(expected, completion, () -> {
+            Supplier<StageSource> originalSource = () -> {
                 try {
                     return readOriginalSource(channel, locator, expected);
                 } catch (IOException failure) {
                     throw new UncheckedIOException(failure);
                 }
-            }, current);
+            };
+            CatalogLanceFinalizationOwner.Completion completion;
+            if (locator.role() == LanceFinalizationRole.PRODUCER) {
+                completion = source.transfer().prepare(objects, locator, expected, originalSource);
+            } else if (expected.role().assignment().indexedContributor() != null) {
+                completion = new CatalogLanceFinalizationOwner.ObserveIndexed(
+                        () -> objects.indexedObserverInput(locator, expected, originalSource.get(), current));
+            } else {
+                completion = objects.observer(locator, expected, current);
+            }
+            return new LocalRole(expected, completion, originalSource, current);
         };
     }
 

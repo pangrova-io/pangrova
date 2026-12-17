@@ -10,6 +10,7 @@ import java.util.OptionalInt;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LanceOrdinaryRewriteGroupTest {
     @Test
@@ -36,5 +37,13 @@ class LanceOrdinaryRewriteGroupTest {
         assertThat(reopened.inputReference()).startsWith("lance-ordinary-sdk15-v1:" + source + ":" + planSha + ":0:" + task);
         assertThat(reopened.inputReference().length()).isLessThan(1024);
         assertThat(reopened.profile().nativeBytes()).isEqualTo(24 * mib + 2 * 64 * 1024);
+
+        // Even byte-identical bounds and receipts cannot make an indexed plan an ordinary attempt.
+        var indexed = new CompactionPlan.Group(group.ordinal(), group.scope(), group.inputInventorySha256(),
+                binding.inputReference().replace("lance-ordinary-sdk15-v1:", "lance-indexed-btree-sdk15-v1:"),
+                group.inputFiles(), group.inputBytes(), group.workingSetBytes());
+        assertThatThrownBy(() -> LanceOrdinaryRewriteGroup.fromAttempt(
+                new CompactionStage.Attempt(plan, indexed, attempt.attemptId())))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("reference is not supported");
     }
 }

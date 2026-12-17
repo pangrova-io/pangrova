@@ -64,7 +64,7 @@ final class WorkerLanceRewriteResources implements Resources, AutoCloseable {
             MemoryArbitrator arbitrator, ObjectStoreAccessorFactory stores) {
         budget.requireWithin(original.getResourceGrant());
         var work = CompactionStageCodec.decodeTask(original);
-        var binding = LanceOrdinaryRewriteGroup.fromAttempt(work.attempt());
+        var binding = LanceOrdinaryRewriteGroup.fromRecordedAttempt(work.attempt());
         if (binding.profile().nativeBytes() != budget.nativeBytes()
                 || !storage.getCatalog().equals(work.catalog())
                 || !storage.getTenantId().equals(original.getSecurity().getTenantId())

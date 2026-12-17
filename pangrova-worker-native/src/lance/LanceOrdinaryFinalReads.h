@@ -54,8 +54,9 @@ class LanceOrdinaryFinalReads final {
         root + "/" + original_.manifest_relative_path());
   }
 
-  void begin(LanceCOrdinaryRewriteTask* task, const Digest& plan) const {
-    requireSdk(lance_ffi_ordinary_rewrite_begin_readback(task, plan.data()));
+  void begin(LanceCOrdinaryRewriteTask* task, const Digest& plan, bool indexed) const {
+    requireSdk(indexed ? lance_ffi_indexed_btree_begin_readback(task, plan.data())
+                      : lance_ffi_ordinary_rewrite_begin_readback(task, plan.data()));
   }
 
   void reopenStage(LanceCOrdinaryRewriteTask* task, const LanceCOrdinaryRewriteGroup& group,
@@ -71,6 +72,16 @@ class LanceOrdinaryFinalReads final {
     requireSdk(lance_ffi_ordinary_rewrite_prepare_final(task, intent.data(), transaction.data(), timestampNanos));
   }
 
+  LanceCIndexedBTreeFinalInventory freezeIndexed(LanceCOrdinaryRewriteTask* task, const Digest& intent,
+      const Attempt& transaction, uint64_t timestampNanos, const std::string& spill,
+      size_t outputFiles, uint64_t outputBytes) const {
+    requireSdk(lance_ffi_indexed_btree_prepare_final(task, intent.data(), transaction.data(), timestampNanos,
+        spill.c_str(), outputFiles, outputBytes));
+    LanceCIndexedBTreeFinalInventory inventory{};
+    requireSdk(lance_ffi_indexed_btree_final_inventory(task, &inventory));
+    return inventory;
+  }
+
   LanceCOrdinaryRewriteOutput frozenOutput(const LanceCOrdinaryRewriteTask* task, size_t index) const {
     LanceCOrdinaryRewriteOutput output{};
     requireSdk(lance_ffi_ordinary_rewrite_final_output(task, index, &output));
@@ -84,8 +95,13 @@ class LanceOrdinaryFinalReads final {
 
   Observation observeFinal(LanceCOrdinaryRewriteTask* task,
       const Digest& intent, const Attempt& transaction, uint64_t timestampNanos,
-      std::span<const std::string> receipts, size_t originalRetainedLimit, size_t originalGeneratedCount) const {
-    if (receipts.size() != 2) throw std::invalid_argument("Expected original final manifest and transaction");
+      std::span<const std::string> receipts, size_t originalRetainedLimit, size_t originalGeneratedCount,
+      bool indexed) const {
+    constexpr size_t maxIndexedObservationObjects = 66;
+    if ((!indexed && receipts.size() != 2)
+        || (indexed && (receipts.size() < 3 || receipts.size() > maxIndexedObservationObjects))) {
+      throw std::invalid_argument("Expected the original exact final observation inventory");
+    }
     Observation observation{};
     withOwners(receipts, [&](const auto& wire, auto slots) {
       return lance_ffi_ordinary_rewrite_observe_final(task, intent.data(), transaction.data(), timestampNanos,

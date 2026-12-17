@@ -1,21 +1,30 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
+import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.testkit.MinioContainer;
@@ -137,6 +146,16 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     @Test
     void formatBtreePublishesOnlyAfterIndependentWorkerObservation(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
+        verifyIndexedPublication(oracle, false);
+    }
+
+    @Test
+    void formatBtreeSurvivesIndependentNativeCompactionAndServesSql(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
+        verifyIndexedPublication(oracle, true);
+    }
+
+    private static void verifyIndexedPublication(java.nio.file.Path oracle, boolean compact) throws Exception {
         var target = new AtomicReference<URI>();
         var peerTarget = new AtomicReference<URI>();
         var observe = new java.util.concurrent.atomic.AtomicBoolean();
@@ -162,9 +181,13 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.enrollOrdinaryWorkers();
                 createLanceTable(processes, endpoint);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (1, 10, 100), (2, 22, 100)", FLIGHT);
+                if (compact) {
+                    processes.command("INSERT INTO " + SOURCE + " VALUES (3, 30, 100), (4, 40, 100)", FLIGHT);
+                }
                 var db = processes.metadataDataSource();
                 long before = acceptedVersion(db);
-                var expectedScores = Map.of(1L, 10L, 2L, 22L);
+                var expectedScores = compact ? Map.of(1L, 10L, 2L, 22L, 3L, 30L, 4L, 40L)
+                        : Map.of(1L, 10L, 2L, 22L);
                 var original = PublishedLanceSchemaOracle.observeBtree(
                         db, CATALOG, before, s3, oracle, false, expectedScores);
                 processes.restartWithScalarIndexPair(original.manifest());
@@ -172,27 +195,112 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                         + " (id) USING BTREE WITH ('storage'='format','snapshot'='" + before + "')";
                 var result = processes.query(ddl, FLIGHT);
                 assertThat(result.output()).contains("by_id", "PUBLISHED");
-                assertThat(acceptedVersion(db)).isEqualTo(before + 1);
+                long selected = before + 1;
+                assertThat(acceptedVersion(db)).isEqualTo(selected);
                 var indexed = PublishedLanceSchemaOracle.observeBtree(
-                        db, CATALOG, before + 1, s3, oracle, true, expectedScores);
+                        db, CATALOG, selected, s3, oracle, true, expectedScores);
                 assertThat(indexed.rows()).isEqualTo(original.rows());
+                Optional<UUID> remappedSegment = Optional.empty();
+                // The compaction probe is from the original second fragment, not a coincidentally unmoved row.
+                long probeId = compact ? 3L : 2L;
+                if (compact) {
+                    int originalFragments = btreeFragmentCount(oracle, selected);
+                    assertThat(originalFragments).isGreaterThan(1);
+                    remappedSegment = Optional.of(compactIndexedBtree(processes, indexed.manifest(), selected, oracle));
+                    selected++;
+                    assertThat(acceptedVersion(db)).isEqualTo(selected);
+                    var rewritten = PublishedLanceSchemaOracle.observeBtree(
+                            db, CATALOG, selected, s3, oracle, true, expectedScores);
+                    assertThat(rewritten.rows()).isEqualTo(indexed.rows());
+                    // Verify the exact key projected by normal SQL below moved physically.
+                    assertThat(rewritten.address(probeId)).isNotEqualTo(indexed.address(probeId));
+                    assertThat(btreeFragmentCount(oracle, selected)).isLessThan(originalFragments);
+                    // Reopen the older index after publishing the replacement, not from a prior local cache.
+                    var history = Files.createDirectory(oracle.resolve("retained"));
+                    var retained = PublishedLanceSchemaOracle.observeBtree(
+                            db, CATALOG, selected - 1, s3, history, true, expectedScores);
+                    assertThat(retained.rows()).isEqualTo(indexed.rows());
+                    assertThat(retained.address(probeId)).isEqualTo(indexed.address(probeId));
+                    assertThat(btreeFragmentCount(history, selected - 1)).isEqualTo(originalFragments);
+                }
                 observe.set(true);
-                processes.restartWithScalarReader(oracle.resolve("btree-" + (before + 1) + ".log"));
-                assertThat(acceptedVersion(db)).isEqualTo(before + 1);
+                processes.restartWithScalarReader(oracle.resolve("btree-" + selected + ".log"));
+                assertThat(acceptedVersion(db)).isEqualTo(selected);
                 try (var jdbc = processes.openJdbc(); var sql = jdbc.createStatement();
-                        var rows = sql.executeQuery("SELECT score FROM " + SOURCE + " WHERE id = 2")) {
+                        var rows = sql.executeQuery("SELECT score FROM " + SOURCE + " WHERE id = " + probeId)) {
                     assertThat(rows.next()).isTrue();
-                    assertThat(rows.getLong(1)).isEqualTo(22L);
+                    assertThat(rows.getLong(1)).isEqualTo(expectedScores.get(probeId));
                     assertThat(rows.next()).isFalse();
                 }
                 assertThat(reader.forwardingFailures()).isEmpty();
                 assertThat(peer.forwardingFailures()).isEmpty();
-                verifySelectedIndex(reader, peer, db, before + 1, "id", List.of());
+                verifySelectedIndex(reader, peer, db, selected, "id", List.of(), remappedSegment, probeId);
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Lance B-tree diagnostics retained at "
                         + processes.retainDiagnostics()));
                 throw failure;
+            }
+        }
+    }
+
+    private static int btreeFragmentCount(Path root, long version) throws java.io.IOException {
+        String marker = "BTREE_FRAGMENT_COUNT ";
+        try (var lines = Files.lines(root.resolve("btree-" + version + ".log"))) {
+            var counts = lines.filter(line -> line.startsWith(marker))
+                    .map(line -> Integer.parseInt(line.substring(marker.length()))).toList();
+            assertThat(counts).hasSize(1);
+            return counts.get(0);
+        }
+    }
+
+    private static UUID compactIndexedBtree(IndependentLocalProcesses processes, Path manifest,
+            long indexedVersion, Path root) throws Exception {
+        var directory = Files.createDirectory(root.resolve("compaction-evidence"));
+        var reports = new EnumMap<TrustedReleaseRole, Path>(TrustedReleaseRole.class);
+        for (var role : List.of(TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER,
+                TrustedReleaseRole.LANCE_COMPACT_FINAL_PRODUCER, TrustedReleaseRole.LANCE_COMPACT_FINAL_OBSERVER)) {
+            var report = directory.resolve(role.name() + ".json");
+            JsonMapperFactory.shared().writeValue(report.toFile(), Map.of("testOnly", true, "role", role.name(),
+                    "existingIndexedVersion", indexedVersion, "manifestSha256", LocalRuntimeArtifacts.hash(manifest)));
+            reports.put(role, report);
+        }
+        var ports = processes.restartWithIndexedLanceCompaction(CATALOG, reports);
+        processes.command("COMPACT " + SOURCE, FLIGHT);
+        return verifyOriginalBtreeCompactionReceipt(processes.metadataDataSource(), indexedVersion + 1, ports);
+    }
+
+    private static UUID verifyOriginalBtreeCompactionReceipt(DataSource database, long version,
+            IndependentLocalProcesses.CompactionPorts ports) throws Exception {
+        try (var connection = database.getConnection(); var query = connection.prepareStatement("""
+                SELECT p.worker_endpoint AS producer_endpoint, o.worker_endpoint AS observer_endpoint,
+                       r.details->>'lance_compaction_index_segment' AS successor,
+                       r.details->>'lance_compaction_index_members_sha256' AS index_members
+                FROM managed_source_publications m
+                JOIN managed_source_exact_closure_seals s USING(fingerprint)
+                JOIN table_control_maintenance_run r ON r.run_id::text=m.execution_id
+                    AND r.details->>'lance_compaction_membership'=m.fingerprint
+                    AND r.details->>'lance_compaction_observer_invocation'=s.invocation_id
+                JOIN managed_source_prepare_invocations p ON p.fingerprint=m.fingerprint
+                    AND p.execution_id=m.execution_id AND p.after_path=? AND p.state='DRAINED'
+                JOIN managed_source_prepare_invocations o ON o.fingerprint=m.fingerprint
+                    AND o.invocation_id=s.invocation_id AND o.execution_id=m.execution_id
+                    AND o.after_path=? AND o.state='DRAINED' AND o.response_sha256=s.response_sha256
+                WHERE m.catalog_name=? AND m.schema_name='default' AND m.table_name='records'
+                    AND m.published_version=? AND m.state='ACCEPTED' AND r.state='SUCCEEDED'
+                """)) {
+            query.setString(1, LanceCompactionFinalCommand.afterPath(LanceFinalizationRole.PRODUCER));
+            query.setString(2, LanceCompactionFinalCommand.afterPath(LanceFinalizationRole.OBSERVER));
+            query.setString(3, CATALOG);
+            query.setLong(4, version);
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(URI.create(row.getString("producer_endpoint")).getPort()).isEqualTo(ports.producer());
+                assertThat(URI.create(row.getString("observer_endpoint")).getPort()).isEqualTo(ports.observer());
+                var successor = UUID.fromString(row.getString("successor"));
+                assertThat(row.getString("index_members")).matches("[0-9a-f]{64}");
+                assertThat(row.next()).isFalse();
+                return successor;
             }
         }
     }
@@ -739,6 +847,12 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
 
     private static void verifySelectedIndex(ProcessWorkerHttpRelay reader, ProcessWorkerHttpRelay peer,
             DataSource db, long version, String field, List<String> clients) throws Exception {
+        verifySelectedIndex(reader, peer, db, version, field, clients, Optional.empty(), 2L);
+    }
+
+    private static void verifySelectedIndex(ProcessWorkerHttpRelay reader, ProcessWorkerHttpRelay peer,
+            DataSource db, long version, String field, List<String> clients, Optional<UUID> remappedSegment, long probeId)
+            throws Exception {
         var selected = new ArrayList<String>();
         var transfers = new ArrayList<>(reader.transfers());
         transfers.addAll(peer.transfers());
@@ -756,8 +870,13 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     assertThat(split.getFileDetail().hasLanceScalarIndex()).as("Selected task %s", plan).isTrue();
                     var index = split.getFileDetail().getLanceScalarIndex();
                     assertThat(index.getFieldName()).isEqualTo("id");
-                    assertThat(index.getEqualsI64()).isEqualTo(2L);
+                    assertThat(index.getEqualsI64()).isEqualTo(probeId);
                     assertThat(index.getAcceptedSnapshot().getVersion()).isEqualTo(version);
+                    remappedSegment.ifPresent(expected -> {
+                        var bytes = ByteBuffer.wrap(index.getSegmentUuid().toByteArray());
+                        assertThat(bytes.remaining()).isEqualTo(2 * Long.BYTES);
+                        assertThat(new UUID(bytes.getLong(), bytes.getLong())).isEqualTo(expected);
+                    });
                     org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.requireOriginalPredicate(plan, SOURCE, index);
                 } else {
                     assertThat(split.getFileDetail().hasLanceOfficialIndex()).as("Ranked task %s", plan).isTrue();

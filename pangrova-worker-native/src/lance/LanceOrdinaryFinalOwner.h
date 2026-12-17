@@ -29,11 +29,8 @@ class LanceOrdinaryFinalOwner final : public resource::OrdinaryMaintenanceFinali
     original_->prepare();
     auto reads = std::make_unique<LanceOrdinaryFinalReads>(
         original_->accepted_, original_->storage_, original_->lease_, original_->deadline_);
-    reads->begin(original_->task_, originalPlan);
+    reads->begin(original_->task_, originalPlan, original_->btree_.has_value());
     final_reads_ = std::move(reads);
-    if (role_ == Role::Producer) {
-      provider_reads_ = std::make_unique<LanceFinalProviderReads>(original_->budget_, kOrdinaryMembers);
-    }
   }
 
   void reopenSettledStage(const resource::OrdinaryMaintenancePlanner::Group& issued,
@@ -61,11 +58,31 @@ class LanceOrdinaryFinalOwner final : public resource::OrdinaryMaintenanceFinali
 
   void freeze(const Intent& intent) const override {
     requireRole(Role::Producer);
+    if (original_->btree_) throw std::logic_error("Indexed Lance finalization requires its original disk grant");
     finalReads().freezeFinal(original_->task_, intent.fingerprint, intent.transaction, intent.timestamp_nanos);
+  }
+
+  IndexedInventory freezeIndexed(const Intent& intent, const std::string& spill,
+      size_t outputFiles, uint64_t outputBytes) override {
+    requireRole(Role::Producer);
+    if (!original_->btree_ || indexed_files_ != 0 || outputFiles == 0 || outputFiles > kMaxIndexFiles) {
+      throw std::logic_error("Original indexed finalization is not available");
+    }
+    const auto inventory = finalReads().freezeIndexed(original_->task_, intent.fingerprint, intent.transaction,
+        intent.timestamp_nanos, spill, outputFiles, outputBytes);
+    if (inventory.field_id != original_->btree_->field_id || inventory.index_files == 0
+        || inventory.index_files > outputFiles) {
+      throw std::runtime_error("Official indexed output differs from the original field or file bound");
+    }
+    Attempt successor{};
+    std::copy_n(inventory.successor, successor.size(), successor.begin());
+    indexed_files_ = inventory.index_files;
+    return {successor, inventory.field_id, indexed_files_};
   }
 
   Output frozenOutput(size_t index) const override {
     requireRole(Role::Producer);
+    requireFrozenIndex(index);
     auto result = finalReads().frozenOutput(original_->task_, index);
     if (!result.path_len || result.path_len > sizeof(result.path) || !result.bytes) {
       throw std::runtime_error("Invalid original Lance final metadata output");
@@ -76,16 +93,32 @@ class LanceOrdinaryFinalOwner final : public resource::OrdinaryMaintenanceFinali
 
   void readFrozen(size_t index, uint64_t offset, std::span<uint8_t> destination) const override {
     requireRole(Role::Producer);
+    requireFrozenIndex(index);
     finalReads().readFrozen(original_->task_, index, offset, destination);
+  }
+
+  void bindRecoveredReadExtents(std::span<const uint64_t> extents) override {
+    requireRole(Role::Producer);
+    if (!original_->btree_ || indexed_files_ != 0 || provider_reads_
+        || extents.size() < 3 || extents.size() > kMaxIndexFiles + 2) {
+      throw std::logic_error("Indexed recovery differs from its original provider layout");
+    }
+    provider_reads_ = std::make_unique<LanceFinalProviderReads>(original_->budget_,
+        std::vector<uint64_t>(extents.begin(), extents.end()));
   }
 
   void beginExternalRead(uint64_t bytes) override {
     requireRole(Role::Producer);
-    if (!provider_reads_) throw std::logic_error("Original provider budget is unavailable");
-    const size_t completed = provider_reads_->completed();
-    if (completed >= kOrdinaryMembers) throw std::logic_error("Original provider read roster is complete");
-    const size_t expectedIndex = kOrdinaryMembers - 1 - completed;
-    provider_reads_->begin(frozenOutput(expectedIndex).object.bytes, bytes);
+    if (!provider_reads_) {
+      // The real SDK extents also determine the required provider transfer order.
+      std::vector<uint64_t> extents;
+      extents.reserve(indexed_files_ + 2);
+      for (size_t i = 0; i < indexed_files_; ++i) extents.push_back(frozenOutput(i + 2).object.bytes);
+      extents.push_back(frozenOutput(1).object.bytes);
+      extents.push_back(frozenOutput(0).object.bytes);
+      provider_reads_ = std::make_unique<LanceFinalProviderReads>(original_->budget_, std::move(extents));
+    }
+    provider_reads_->begin(bytes);
   }
 
   void finishExternalRead(uint64_t verifiedBytes) override {
@@ -102,7 +135,7 @@ class LanceOrdinaryFinalOwner final : public resource::OrdinaryMaintenanceFinali
       size_t generatedCount) const override {
     requireRole(Role::Observer);
     auto observed = finalReads().observeFinal(original_->task_, intent.fingerprint, intent.transaction,
-        intent.timestamp_nanos, receipts, retainedLimit, generatedCount);
+        intent.timestamp_nanos, receipts, retainedLimit, generatedCount, original_->btree_.has_value());
     const auto& actual = observed.summary;
     return {actual.version, actual.rows, digest(actual.source_manifest_sha256), digest(actual.schema_sha256),
         digest(actual.manifest_sha256), digest(actual.transaction_sha256), std::move(observed.retained),
@@ -121,7 +154,13 @@ class LanceOrdinaryFinalOwner final : public resource::OrdinaryMaintenanceFinali
   }
 
  private:
-  static constexpr size_t kOrdinaryMembers = 2;  // transaction, then manifest
+  static constexpr size_t kMaxIndexFiles = 64;
+
+  void requireFrozenIndex(size_t ordinal) const {
+    if (ordinal >= 2 + indexed_files_ || (original_->btree_ && indexed_files_ == 0)) {
+      throw std::invalid_argument("No such exact frozen Lance output");
+    }
+  }
 
   static Digest digest(const uint8_t (&bytes)[32]) {
     Digest output{};
@@ -143,6 +182,7 @@ class LanceOrdinaryFinalOwner final : public resource::OrdinaryMaintenanceFinali
   const Role role_;
   std::unique_ptr<LanceOrdinaryFinalReads> final_reads_;
   std::unique_ptr<LanceFinalProviderReads> provider_reads_;
+  size_t indexed_files_ = 0;
 };
 
 }  // namespace pangrova::lance

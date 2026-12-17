@@ -1,6 +1,9 @@
 package org.pangrova.server.worker.bootstrap;
 
 import org.pangrova.config.PangrovaConfiguration;
+import org.pangrova.config.constants.WorkerOptions;
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
+import org.pangrova.worker.catalog.LanceFinalizationSpillSettings;
 import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
 
 import java.io.IOException;
@@ -37,7 +40,7 @@ final class LanceFinalizationReleaseDeployment {
         if (verified.isEmpty()) return Optional.empty();
         var stages = WorkerCompactionRuntimeBootstrap.read(configuration).orElseThrow(() ->
                 new IllegalStateException("Lance finalization requires configured compaction stage control"));
-        return verified.map(role -> role.bindInstalledCatalog(stages.concurrent()));
+        return verified.map(role -> role.bindInstalledCatalog(stages.concurrent(), configuration));
     }
 
     static Accepted verify(Path trust, Path manifest, Path coordinator, Path peer, Path runningWorker)
@@ -49,7 +52,17 @@ final class LanceFinalizationReleaseDeployment {
 
     record Accepted(TrustedLanceFinalizationWorkerRelease role, String coordinatorLeafSha256) {
         /** Composes the installed local provider with the original Coordinator's durable task authority. */
-        LanceFinalizationWorkerRole bindInstalledCatalog(int maxConcurrent) {
+        LanceFinalizationWorkerRole bindInstalledCatalog(int maxConcurrent, PangrovaConfiguration configuration) {
+            var qualification = role.qualification();
+            Optional<LanceFinalizationSpillSettings> spill = Optional.empty();
+            if (qualification.indexed() && qualification.role() == LanceFinalizationRole.PRODUCER) {
+                var path = configuration.getString(WorkerOptions.LANCE_INDEXED_FINALIZER_SPILL_DIRECTORY);
+                var bytes = configuration.getLong(WorkerOptions.LANCE_INDEXED_FINALIZER_SPILL_BYTES);
+                if (path == null || path.isBlank()) {
+                    throw new IllegalArgumentException("Indexed Lance producer requires its own spill directory");
+                }
+                spill = Optional.of(new LanceFinalizationSpillSettings(Path.of(path), bytes));
+            }
             return new LanceFinalizationWorkerRole(role, (channel, catalogs, accessors) -> {
                 var local = org.pangrova.worker.catalog.LanceFinalizationTaskClient.catalogOriginal(channel,
                         catalogs.lanceFinalizationLocalCatalog(accessors));
@@ -58,7 +71,7 @@ final class LanceFinalizationReleaseDeployment {
                     role.qualification().requireRole(command.role());
                     return local.resolve(certificate, command);
                 };
-            }, maxConcurrent);
+            }, maxConcurrent, spill);
         }
 
     }

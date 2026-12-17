@@ -46,13 +46,21 @@ final class PublishedLanceSchemaOracle {
         assertThat(added.get(2)).isGreaterThan(java.util.Collections.max(original));
     }
 
-    record BtreeSnapshot(Path manifest, Map<Long, LanceBtreeRowsOracle.Row> rows) {}
+    record BtreeSnapshot(Path manifest, LanceBtreeRowsOracle.Snapshot contents) {
+        Map<Long, LanceBtreeRowsOracle.Row> rows() { return contents.rows(); }
+
+        long address(long key) {
+            var address = contents.addresses().get(key);
+            if (address == null) throw new IllegalArgumentException("Missing physical BTree probe key: " + key);
+            return address;
+        }
+    }
 
     static BtreeSnapshot observeBtree(DataSource database, String catalog, long version, S3Client s3,
             Path parent, boolean indexed, Map<Long, Long> expectedScores) throws Exception {
         var root = Files.createDirectory(parent.resolve(Long.toString(version)));
         copySnapshot(database, catalog, version, s3, root);
-        var observed = LanceBtreeRowsOracle.read(root, version, expectedScores);
+        var observed = LanceBtreeRowsOracle.readSnapshot(root, version, expectedScores);
         // Java SDK 0.39 does not enumerate the Lance 15 scalar index. Check both generations
         // with the pinned independent SDK, including fragment coverage and the executed predicate.
         var python = System.getProperty("pangrova.e2e.lance.python", "python3");

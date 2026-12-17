@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -29,11 +30,19 @@ struct OrdinaryMaintenancePlanningOptions {
   uint32_t deletion_threshold_bits;
 };
 
+// Typed locator metadata from the existing independently authenticated planning owner.
+struct RecordedBTreePlanningSource {
+  std::array<uint8_t, 16> contributor;
+  int32_t field_id;
+  std::array<uint8_t, 32> membership_sha256;
+};
+
 class OrdinaryMaintenancePlanner {
  public:
   struct Summary {
     std::array<uint8_t, 32> plan_sha256;
     uint64_t groups;
+    std::optional<RecordedBTreePlanningSource> btree;
   };
   struct Group {
     std::array<uint8_t, 32> plan_sha256, sdk_task_sha256, input_inventory_sha256;
@@ -53,6 +62,6 @@ class OrdinaryMaintenancePlanner {
 std::unique_ptr<OrdinaryMaintenancePlanner> openLanceOrdinaryMaintenancePlanner(
     std::string accepted, std::vector<std::string> receipts, std::string completeDigest,
     std::string storage, OrdinaryMaintenancePlanningOptions options, uint64_t deadline,
-    uint64_t readBytes);
+    uint64_t readBytes, std::optional<RecordedBTreePlanningSource> btree = std::nullopt);
 
 }  // namespace pangrova::resource

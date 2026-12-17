@@ -605,6 +605,18 @@ LanceCOrdinaryRewriteTask* lance_ffi_ordinary_rewrite_open(
     const uint8_t* complete_digest, LanceCJoinedReadOwner* owners,
     const LanceCOrdinaryRewriteProfile* profile, uint64_t deadline_epoch_ms,
     uint64_t row_bound, uint64_t metadata_bytes, uint64_t decoded_bytes);
+typedef struct LanceCRecordedBTreeSource {
+  uint8_t contributor_uuid[16];
+  int32_t field_id;
+  uint8_t membership_sha256[32];
+} LanceCRecordedBTreeSource;
+// Original S3 recorded BTree evidence. Planning-only; ordinary stage and finalization calls reject this handle.
+LanceCOrdinaryRewriteTask* lance_ffi_recorded_btree_plan_open(
+    const LanceCRewriteBytes* accepted, const LanceCRewriteBytes* receipts, size_t count,
+    const uint8_t* complete_digest, LanceCJoinedReadOwner* owners,
+    const LanceCOrdinaryRewriteProfile* profile, uint64_t deadline_epoch_ms,
+    uint64_t row_bound, uint64_t metadata_bytes, uint64_t decoded_bytes,
+    const LanceCRecordedBTreeSource* original);
 // Independent OSS ABI; requires original OSS receipts and an already admitted Worker owner.
 // It does not authorize provider writes or publication and cannot consume S3 receipts.
 LanceCOrdinaryRewriteTask* lance_ffi_ordinary_oss_rewrite_open(
@@ -623,6 +635,9 @@ int32_t lance_ffi_ordinary_rewrite_group(const LanceCOrdinaryRewriteTask* task, 
 int32_t lance_ffi_ordinary_rewrite_stage(LanceCOrdinaryRewriteTask* task,
     const LanceCOrdinaryRewriteGroup* original_group, const uint8_t* attempt,
     const char* spill_root, size_t output_files, uint64_t output_bytes);
+int32_t lance_ffi_indexed_btree_rewrite_stage(LanceCOrdinaryRewriteTask* task,
+    const LanceCOrdinaryRewriteGroup* original_group, const uint8_t* attempt,
+    const char* spill_directory, size_t output_files, uint64_t output_bytes);
 int32_t lance_ffi_ordinary_rewrite_output_count(const LanceCOrdinaryRewriteTask* task, size_t* output);
 // Ordinal zero is portable official SDK metadata; remaining outputs are
 // actual generated data. All must be reserved and verified by original V306
@@ -637,6 +652,8 @@ int32_t lance_ffi_ordinary_rewrite_read(const LanceCOrdinaryRewriteTask* task, s
 // exact-version readers. This never re-runs Worker staging or grants publication.
 int32_t lance_ffi_ordinary_rewrite_begin_readback(
     LanceCOrdinaryRewriteTask* task, const uint8_t* original_plan_sha256);
+int32_t lance_ffi_indexed_btree_begin_readback(
+    LanceCOrdinaryRewriteTask* task, const uint8_t* original_plan_sha256);
 int32_t lance_ffi_ordinary_rewrite_reopen_stage(
     LanceCOrdinaryRewriteTask* task, const LanceCOrdinaryRewriteGroup* original_group,
     const uint8_t* attempt, const LanceCRewriteBytes* receipts, LanceCJoinedReadOwner* owners,
@@ -645,7 +662,18 @@ int32_t lance_ffi_ordinary_rewrite_reopen_stage(
 // the original final metadata reservation. Bytes are frozen only in bounded memory.
 int32_t lance_ffi_ordinary_rewrite_prepare_final(LanceCOrdinaryRewriteTask* task,
     const uint8_t* intent_sha256, const uint8_t* transaction_uuid, uint64_t timestamp_nanos);
-// Original candidate manifest at index 0 and original SDK transaction at index 1.
+// Only a new indexed producer with an explicit bounded spill grant may freeze a new successor.
+int32_t lance_ffi_indexed_btree_prepare_final(LanceCOrdinaryRewriteTask* task,
+    const uint8_t* intent_sha256, const uint8_t* transaction_uuid, uint64_t timestamp_nanos,
+    const char* spill_directory, size_t output_objects, uint64_t output_bytes);
+typedef struct LanceCIndexedBTreeFinalInventory {
+  uint8_t successor[16];
+  int32_t field_id;
+  size_t index_files;
+} LanceCIndexedBTreeFinalInventory;
+int32_t lance_ffi_indexed_btree_final_inventory(const LanceCOrdinaryRewriteTask* task,
+    LanceCIndexedBTreeFinalInventory* output);
+// Manifest at 0 and transaction at 1; an indexed owner appends its sealed members.
 int32_t lance_ffi_ordinary_rewrite_final_output(const LanceCOrdinaryRewriteTask* task,
     size_t index, LanceCOrdinaryRewriteOutput* output);
 int32_t lance_ffi_ordinary_rewrite_final_read(const LanceCOrdinaryRewriteTask* task,

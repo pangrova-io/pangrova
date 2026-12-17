@@ -1,5 +1,7 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.protocol.catalog.LanceCompactionIndexCandidate;
+
 import java.util.Objects;
 
 /** Private JNI representation; never an admission token, HTTP contract, or durable join proof. */
@@ -15,6 +17,18 @@ final class LanceFinalizationNativeCalls {
         }
 
         @Override public byte[] sha256() { return sha256.clone(); }
+    }
+
+    record IndexedInventory(byte[] successor, int fieldId, int indexFiles) {
+        IndexedInventory {
+            successor = successor.clone();
+            if (successor.length != 16 || fieldId < 0 || indexFiles <= 0
+                    || indexFiles > LanceCompactionIndexCandidate.MAX_FILES) {
+                throw new IllegalArgumentException("Invalid original Native BTree file roster");
+            }
+        }
+
+        @Override public byte[] successor() { return successor.clone(); }
     }
 
     record Member(String path, long bytes) {
@@ -59,7 +73,7 @@ final class LanceFinalizationNativeCalls {
     }
 
     static native long open(byte[] accepted, byte[][] retained, byte[] complete, byte[] storage,
-            long[] options, long deadline, long readBytes, boolean observer);
+            long[] options, long deadline, long readBytes, boolean observer, byte[] recordedBTree);
 
     static native void begin(long handle, byte[] plan);
 
@@ -69,9 +83,14 @@ final class LanceFinalizationNativeCalls {
 
     static native void freeze(long handle, byte[] intent, byte[] transaction, long timestamp);
 
+    static native IndexedInventory freezeIndexed(long handle, byte[] intent, byte[] transaction, long timestamp,
+            byte[] trustedSpillDirectory, int outputFiles, long outputBytes);
+
     static native FrozenOutput output(long handle, int index);
 
     static native void read(long handle, int index, long offset, byte[] range);
+
+    static native void bindRecoveredReadExtents(long handle, long[] extents);
 
     static native void beginProviderRead(long handle, long bytes);
 

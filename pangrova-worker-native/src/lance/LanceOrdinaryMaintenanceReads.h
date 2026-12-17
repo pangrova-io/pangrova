@@ -20,7 +20,8 @@ inline LanceCOrdinaryRewriteTask* openOrdinaryMaintenanceReads(
     const std::shared_ptr<resource::StorageReadLease>& lease,
     const LanceCRewriteBytes& accepted, std::span<const LanceCRewriteBytes> receipts,
     const uint8_t* completeDigest, const LanceCOrdinaryRewriteProfile& profile,
-    uint64_t deadline, uint64_t rowBound, uint64_t metadataBytes, uint64_t decodedBytes) {
+    uint64_t deadline, uint64_t rowBound, uint64_t metadataBytes, uint64_t decodedBytes,
+    const LanceCRecordedBTreeSource* btree = nullptr) {
   namespace pb = protocol::v2;
   const auto provider = resource::ordinaryFileProvider(storage);
   if (provider != resource::ordinaryFileProviderFromRoot(source.dataset_uri()) || members.empty()
@@ -35,10 +36,17 @@ inline LanceCOrdinaryRewriteTask* openOrdinaryMaintenanceReads(
           return resource::openScopedS3RetainedReader(authority->get(), source, receipt, storage, storage.tenant_id());
         });
     auto slots = readers.slots();
+    if (btree) {
+      return lance_ffi_recorded_btree_plan_open(&accepted, receipts.data(), receipts.size(), completeDigest,
+          slots.data(), &profile, deadline, rowBound, metadataBytes, decodedBytes, btree);
+    }
     return lance_ffi_ordinary_rewrite_open(&accepted, receipts.data(), receipts.size(), completeDigest,
         slots.data(), &profile, deadline, rowBound, metadataBytes, decodedBytes);
   }
 
+  if (btree) {
+    throw std::invalid_argument("Recorded BTree planning requires its original S3 cohort");
+  }
   const auto& root = source.dataset_uri();
   const auto& manifest = *members.front();
   if (!source.has_catalog() || source.naming_scheme() != "V2"

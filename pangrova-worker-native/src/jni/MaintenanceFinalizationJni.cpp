@@ -12,6 +12,7 @@
 
 #include "engine/resource/OrdinaryMaintenanceFinalization.h"
 #include "jni/JniEntryPoints.h"
+#include "jni/LanceRecordedBTreeEvidence.h"
 
 namespace pangrova::jni {
 namespace {
@@ -136,7 +137,7 @@ decltype(auto) invoke(JNIEnv* env, Operation body) {
 extern "C" {
 JNIEXPORT jlong JNICALL Java_org_pangrova_worker_catalog_LanceFinalizationNativeCalls_open(
     JNIEnv* env, jclass, jbyteArray accepted, jobjectArray retained, jbyteArray complete, jbyteArray storage,
-    jlongArray options, jlong deadline, jlong readBytes, jboolean observe) {
+    jlongArray options, jlong deadline, jlong readBytes, jboolean observe, jbyteArray recordedBTree) {
   using namespace pangrova::jni;
   return invoke(env, [&] {
     require(deadline > 0 && readBytes > 0);
@@ -148,7 +149,7 @@ JNIEXPORT jlong JNICALL Java_org_pangrova_worker_catalog_LanceFinalizationNative
     auto scope = pangrova::resource::openLanceOrdinaryMaintenanceFinalization(std::move(input),
         std::move(original), std::move(digest), std::move(binding), profile(env, options),
         static_cast<uint64_t>(deadline), static_cast<uint64_t>(readBytes),
-        observe ? Finalization::Role::Observer : Finalization::Role::Producer);
+        observe ? Finalization::Role::Observer : Finalization::Role::Producer, optionalRecordedBTree(env, recordedBTree));
     return static_cast<jlong>(reinterpret_cast<intptr_t>(scope.release()));
   });
 }
@@ -181,11 +182,35 @@ JNIEXPORT void JNICALL Java_org_pangrova_worker_catalog_LanceFinalizationNativeC
   invoke(env, [&] { owner(handle).freeze(publication(env, intent, transaction, timestamp)); });
 }
 
+JNIEXPORT jobject JNICALL Java_org_pangrova_worker_catalog_LanceFinalizationNativeCalls_freezeIndexed(
+    JNIEnv* env, jclass, jlong handle, jbyteArray intent, jbyteArray transaction, jlong timestamp,
+    jbyteArray spillRoot, jint outputFiles, jlong outputBytes) {
+  using namespace pangrova::jni;
+  return invoke(env, [&] {
+    constexpr jint kIndexedFiles = 64;
+    require(outputFiles > 0 && outputFiles <= kIndexedFiles && outputBytes > 0);
+    const auto spill = bytes(env, spillRoot, 8192);
+    require(spill.find('\0') == std::string::npos);
+    const auto inventory = owner(handle).freezeIndexed(publication(env, intent, transaction, timestamp), spill,
+        static_cast<size_t>(outputFiles), static_cast<uint64_t>(outputBytes));
+    JniLocalFrameGuard frame(env, 8);
+    require(frame.valid());
+    auto type = env->FindClass("org/pangrova/worker/catalog/LanceFinalizationNativeCalls$IndexedInventory");
+    require(type && !env->ExceptionCheck());
+    auto ctor = env->GetMethodID(type, "<init>", "([BII)V");
+    require(ctor && !env->ExceptionCheck());
+    auto result = env->NewObject(type, ctor, binary(env, inventory.successor), static_cast<jint>(inventory.field_id),
+        checked<jint>(inventory.files));
+    require(result && !env->ExceptionCheck());
+    return frame.popWithResult(result);
+  });
+}
+
 JNIEXPORT jobject JNICALL Java_org_pangrova_worker_catalog_LanceFinalizationNativeCalls_output(
     JNIEnv* env, jclass, jlong handle, jint index) {
   using namespace pangrova::jni;
   return invoke(env, [&] {
-    require(index == 0 || index == 1);
+    require(index >= 0 && index < 66);
     const auto output = owner(handle).frozenOutput(static_cast<size_t>(index));
     JniLocalFrameGuard frame(env, 8);
     require(frame.valid());
@@ -205,13 +230,33 @@ JNIEXPORT void JNICALL Java_org_pangrova_worker_catalog_LanceFinalizationNativeC
     JNIEnv* env, jclass, jlong handle, jint index, jlong offset, jbyteArray range) {
   using namespace pangrova::jni;
   invoke(env, [&] {
-    require((index == 0 || index == 1) && offset >= 0 && range);
+    require(index >= 0 && index < 66 && offset >= 0 && range);
     const auto count = env->GetArrayLength(range);
     require(count > 0 && static_cast<size_t>(count) <= kFrozenChunkBytes);
     std::vector<uint8_t> data(static_cast<size_t>(count));
     owner(handle).readFrozen(static_cast<size_t>(index), static_cast<uint64_t>(offset), data);
     env->SetByteArrayRegion(range, 0, count, reinterpret_cast<const jbyte*>(data.data()));
     require(!env->ExceptionCheck());
+  });
+}
+
+JNIEXPORT void JNICALL Java_org_pangrova_worker_catalog_LanceFinalizationNativeCalls_bindRecoveredReadExtents(
+    JNIEnv* env, jclass, jlong handle, jlongArray values) {
+  using namespace pangrova::jni;
+  invoke(env, [&] {
+    require(values);
+    const auto count = env->GetArrayLength(values);
+    require(count >= 3 && count <= 66);
+    std::array<jlong, 66> input{};
+    env->GetLongArrayRegion(values, 0, count, input.data());
+    require(!env->ExceptionCheck());
+    std::vector<uint64_t> result;
+    result.reserve(static_cast<size_t>(count));
+    for (jsize index = 0; index < count; ++index) {
+      require(input[index] > 0);
+      result.push_back(static_cast<uint64_t>(input[index]));
+    }
+    owner(handle).bindRecoveredReadExtents(result);
   });
 }
 
@@ -245,7 +290,8 @@ JNIEXPORT jobject JNICALL Java_org_pangrova_worker_catalog_LanceFinalizationNati
   using namespace pangrova::jni;
   return invoke(env, [&] {
     require(retainedLimit >= 0 && generatedCount > 0);
-    auto metadata = receipts(env, finalObjects, 2);
+    constexpr int maxFinalObservationObjects = 66;
+    auto metadata = receipts(env, finalObjects, maxFinalObservationObjects);
     auto observed = owner(handle).observe(publication(env, intent, transaction, timestamp), metadata,
         static_cast<size_t>(retainedLimit), static_cast<size_t>(generatedCount));
     JniLocalFrameGuard frame(env, 24);

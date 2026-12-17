@@ -550,6 +550,11 @@ class LanceOrdinaryPlanResultTest {
         assertThat(readInput.fieldId()).isEqualTo(recovered.fieldId());
         assertThat(readInput.metadata().manifest()).isEqualTo(recovered.metadata().manifest());
         assertThat(readInput.members()).containsExactlyElementsOf(recovered.indexMembers());
+        assertThat(readInput.observationReceipts()).hasSize(receipts.size());
+        assertThat(readInput.observationReceipts().subList(0, 2))
+                .containsExactlyElementsOf(readInput.metadata().observationReceipts());
+        assertThat(readInput.joinedIndex().objects()).containsExactlyInAnyOrderElementsOf(receipts);
+
         assertThat(checkpoints.get()).isGreaterThan(1);
         assertThatThrownBy(() -> LanceCompactionAuthority.reopenIndexedObserverInput(
                 expected, source, () -> {}, () -> receipts.subList(0, 2)))

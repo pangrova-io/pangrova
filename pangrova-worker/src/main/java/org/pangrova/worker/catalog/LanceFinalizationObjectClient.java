@@ -50,6 +50,24 @@ public final class LanceFinalizationObjectClient {
         return CatalogLanceFinalizationOwner.Produce.original(original, accessor, location, current);
     }
 
+    /** Indexed production recovers the exact original provider slots before considering any SDK remap. */
+    CatalogLanceFinalizationOwner.ProduceIndexed indexedProducer(LanceCompactionFinalCommand locator,
+            LanceFinalizationPlanContext.Expected context, ObjectStoreAccessor accessor, ObjectLocation location,
+            Runnable current, java.util.function.Supplier<LanceCompactionAuthority.StageSource> original) {
+        requireOriginal(locator, context, LanceFinalizationRole.PRODUCER);
+        var objects = indexed(locator, context, current);
+        var fresh = CatalogLanceFinalizationOwner.Produce.indexed(context.identity(), original, objects,
+                accessor, location, current);
+        return new CatalogLanceFinalizationOwner.ProduceIndexed(fresh, accounting -> {
+            try {
+                return LanceCompactionFinalTransfer.resumeIndexed(objects, original.get(), context.identity(),
+                        accessor, location, current, accounting);
+            } catch (java.io.IOException failure) {
+                throw new java.io.UncheckedIOException(failure);
+            }
+        });
+    }
+
     /** The observer receives only the independently verified immutable original pair. */
     public CatalogLanceFinalizationOwner.Observe observer(LanceCompactionFinalCommand locator,
             LanceFinalizationPlanContext.Expected context, Runnable current) {

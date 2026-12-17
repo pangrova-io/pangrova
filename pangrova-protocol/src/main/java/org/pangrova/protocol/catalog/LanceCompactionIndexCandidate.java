@@ -149,6 +149,18 @@ public final class LanceCompactionIndexCandidate {
         public LanceCompactionIndexCandidate index() { return index; }
         public List<Output> outputs() { return outputs; }
 
+        /** Recreate the immutable proposal for recovery; this does not prove a Native join. */
+        public LanceCompactionFinalJoin.Frozen frozen() {
+            var identity = index.finalIdentity;
+            var manifest = outputs.stream().filter(output -> output.uri().equals(identity.manifestUri()))
+                    .findFirst().orElseThrow();
+            var transaction = outputs.stream().filter(output -> output.uri().equals(identity.transactionUri()))
+                    .findFirst().orElseThrow();
+            var remap = new LanceCompactionFinalJoin.RemappedIndex(index.successor, index.original.fieldId(),
+                    index.members);
+            return new LanceCompactionFinalJoin.Frozen(metadata(manifest), metadata(transaction), remap);
+        }
+
         /** Rebuild receipt evidence from the original slots, not from the producer reply. */
         public List<ExactReceipt> requireVerifiedSlots(List<MaintenanceStageObjectAuthority.Recorded> slots) {
             if (slots.size() != outputs.size()) {
