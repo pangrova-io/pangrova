@@ -3,12 +3,13 @@ package org.pangrova.coordinator.query.stage;
 import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
 import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.plan.volcano.VolcanoPlanner;
-import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.logical.LogicalValues;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rex.RexBuilder;
 import org.junit.jupiter.api.Test;
 import org.pangrova.planner.enums.ShuffleType;
+import org.pangrova.query.api.enums.StageState;
+import org.pangrova.query.api.error.QueryFailure;
 
 import java.util.List;
 import java.util.Map;
@@ -95,6 +96,52 @@ class StageDAGTest {
 
         // both completed — nothing ready
         assertThat(dag.readyStages(Set.of(0, 1))).isEmpty();
+    }
+
+    @Test
+    void incompletePairedAdmissionLeavesTheReadyProducerEligibleForRetry() {
+        var dag = pairedDag();
+        Stage left = dag.findStage(0);
+        startProducer(left, "left-original");
+
+        assertThat(dag.admitInputs(2)).isFalse();
+        var failure = upstreamConnectionLoss();
+        left.onTaskFailed("left-original", failure);
+        assertThat(left.tryRestartFailedGeneration(0, 2, failure.errorCode())).isTrue();
+        assertThat(left.stateMachine().getState()).isEqualTo(StageState.PLANNED);
+    }
+
+    @Test
+    void successfulPairedAdmissionPinsBothProducerGenerations() {
+        var dag = pairedDag();
+        Stage left = dag.findStage(0);
+        Stage right = dag.findStage(1);
+        startProducer(left, "left-original");
+        startProducer(right, "right-original");
+
+        assertThat(dag.admitInputs(2)).isTrue();
+        var failure = upstreamConnectionLoss();
+        left.onTaskFailed("left-original", failure);
+        right.onTaskFailed("right-original", failure);
+        assertThat(left.tryRestartFailedGeneration(0, 2, failure.errorCode())).isFalse();
+        assertThat(right.tryRestartFailedGeneration(0, 2, failure.errorCode())).isFalse();
+    }
+
+    private StageDAG pairedDag() {
+        var nodes = List.of(new StageNode(0, dummyPlan(), 1, "COMPUTE", List.of()),
+                new StageNode(1, dummyPlan(), 1, "COMPUTE", List.of()),
+                new StageNode(2, dummyPlan(), 1, "OUTPUT", List.of()));
+        return StageDAG.fromNodes(nodes, Map.of(2, List.of(0, 1)), List.of()).withStages("paired-query");
+    }
+
+    private static void startProducer(Stage producer, String task) {
+        producer.addTaskId(task);
+        producer.stateMachine().transitionTo(StageState.SCHEDULING);
+        producer.stateMachine().transitionTo(StageState.RUNNING);
+    }
+
+    private static QueryFailure upstreamConnectionLoss() {
+        return new QueryFailure("EXCHANGE_CONNECTION_FAILED", "Exchange failure", "Producer connection lost");
     }
 
     @Test

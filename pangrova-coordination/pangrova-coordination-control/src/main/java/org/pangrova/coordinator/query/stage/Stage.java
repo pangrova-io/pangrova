@@ -68,14 +68,32 @@ public final class Stage {
 
     /** Pins this generation when a consumer begins to bind its issued producer records. */
     public synchronized boolean admitDownstream() {
-        if (terminalDecisionClaimed && !failedTaskIds.isEmpty()) return false;
-        StageState state = stateMachine.getState();
-        if (state != StageState.RUNNING && state != StageState.FLUSHING && state != StageState.FINISHED) {
-            return false;
-        }
-        if (!exchangeReadyForConsumers()) return false;
+        if (!readyForAdmission()) return false;
         consumerAdmitted = true;
         return true;
+    }
+
+    /** A join needs both original producers, or it must leave both generations untouched. */
+    static boolean admitPairedDownstream(Stage first, Stage second) {
+        if (first == second) return first.admitDownstream();
+        // All multi-producer admission calls acquire stage monitors in the same DAG order.
+        Stage low = first.stageId() < second.stageId() ? first : second;
+        Stage high = low == first ? second : first;
+        synchronized (low) {
+            synchronized (high) {
+                if (!low.readyForAdmission() || !high.readyForAdmission()) return false;
+                low.consumerAdmitted = true;
+                high.consumerAdmitted = true;
+                return true;
+            }
+        }
+    }
+
+    private boolean readyForAdmission() {
+        if (terminalDecisionClaimed && !failedTaskIds.isEmpty()) return false;
+        StageState state = stateMachine.getState();
+        return (state == StageState.RUNNING || state == StageState.FLUSHING || state == StageState.FINISHED)
+                && exchangeReadyForConsumers();
     }
 
     /** Freeze the physical cohort before allocating its shuffle output or issuing any task. */
