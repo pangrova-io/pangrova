@@ -508,6 +508,7 @@ class LanceOrdinaryPlanResultTest {
         var indexed = LanceCompactionVerifiedClosure.reconcileIndexed(
                 admission, recovered, source, List.of(originalStage), observed);
         assertThat(indexed.members()).containsExactly(data, generated);
+        assertThat(indexed.indexed()).containsSame(recovered);
         assertThat(indexed.publicationMetrics().outputFilesPublished()).isEqualTo(1);
         assertThatThrownBy(() -> LanceCompactionVerifiedClosure.reconcile(
                 admission, recovered.metadata(), source, List.of(originalStage), observed))

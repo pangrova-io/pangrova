@@ -1046,7 +1046,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             acceptCandidate(connection, reservation, prepared, adoption.next());
             updateMutationHead(connection, original.table(), adoption.next());
             JdbcLanceCompactionTerminal.complete(connection, admission, reservation, adoption.next(),
-                    observer.issuance(), reply, expected, proof.publicationMetrics());
+                    observer.issuance(), reply, expected, proof);
             return new SourceSnapshot(adoption.next(), prepared.candidate());
         });
     }
@@ -1083,7 +1083,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 reopenedLanceSettlements(connection, dispatch, adoption.settlements(), exactScope),
                 observer.issuance());
         JdbcLanceCompactionTerminal.requireReplay(connection, adoption, accepted, observer.issuance(),
-                observer.joined().orElseThrow(), proof.publicationMetrics());
+                observer.joined().orElseThrow(), proof);
         requireLanceCompactionNext(base.table(), adoption.next(), proof);
         var observedManifest = proof.finalMetadata().manifest();
         var acceptedData = JdbcSourceExactClosures.accepted(connection, accepted.reference()).orElseThrow();
@@ -4028,7 +4028,13 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireExecutionOwner(connection, expected);
             guard.requireCatalog(connection, key.tenant());
             var observed = JdbcAcceptedLanceIndex.find(connection, key, source, Optional.of(field), operation);
-            if (observed.isEmpty()) return Optional.empty();
+            if (observed.isEmpty()) {
+                if (scalarSegments != 1 || residual) return Optional.empty();
+                var remapped = JdbcAcceptedLanceIndex.selectRemappedField(connection, key, source, field);
+                if (remapped.isEmpty()) return Optional.empty();
+                pinQualifiedIndex(connection, key, source, owner);
+                return remapped.map(value -> new ObservedIndexAdmission(value, ""));
+            }
             var index = observed.orElseThrow();
             String residualSha = "";
             if (scalarSegments != 0) {
@@ -4042,11 +4048,16 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     residualSha = java.util.HexFormat.of().formatHex(coverage.residualSha256().toByteArray());
                 }
             }
-            JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment,
-                    new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, RetainedSourceSnapshotOperation.PIN),
-                    SourceRetentionIdentity.from(source), retainedReads());
+            pinQualifiedIndex(connection, key, source, owner);
             return Optional.of(new ObservedIndexAdmission(index.fieldId(), residualSha));
         });
+    }
+
+    private void pinQualifiedIndex(Connection connection, SourceTableKey key, AcceptedSourceSnapshot source,
+            SnapshotPinOwner owner) throws SQLException {
+        JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment,
+                new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, RetainedSourceSnapshotOperation.PIN),
+                SourceRetentionIdentity.from(source), retainedReads());
     }
 
     private SourceSnapshot retainedPublication(SourceTableKey key, SourceRetentionIdentity expected,

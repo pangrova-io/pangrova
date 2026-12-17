@@ -306,6 +306,10 @@ class JdbcIndexedLanceFinalizationIntegrationTest {
             if (!Arrays.equals(joined.joined().orElseThrow(), joinedRetry.joined().orElseThrow())) {
                 throw new AssertionError("Recovered original observer response drifted");
             }
+            if (JdbcAcceptedLanceIndex.selectRemappedField(c, reservation.base().key(),
+                    reservation.baseSnapshot().orElseThrow(), "id").isPresent()) {
+                throw new AssertionError("A joined observer without an accepted publication enabled indexed reads");
+            }
             c.rollback();
         }
     }

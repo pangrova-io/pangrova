@@ -14,6 +14,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /** Reconcile independent native observation with original immutable receipts, before the catalog transaction. */
 @Internal
@@ -45,20 +46,28 @@ public final class LanceCompactionVerifiedClosure {
         private final List<ExactReceipt> members;
         private final String membershipSha256;
         private final CompactionPublicationMetrics publicationMetrics;
+        private final LanceCompactionAuthority.IndexedFinalReceipts indexed;
 
         private Result(Observed observation, LanceCompactionAuthority.FinalMetadataReceipts finalMetadata,
-                List<ExactReceipt> members, String membershipSha256, CompactionPublicationMetrics publicationMetrics) {
+                List<ExactReceipt> members, String membershipSha256, CompactionPublicationMetrics publicationMetrics,
+                LanceCompactionAuthority.IndexedFinalReceipts indexed) {
             this.observation = observation;
             this.finalMetadata = finalMetadata;
             this.members = List.copyOf(members);
             this.membershipSha256 = membershipSha256;
             this.publicationMetrics = publicationMetrics;
+            this.indexed = indexed;
         }
 
         public Observed observation() { return observation; }
         public LanceCompactionAuthority.FinalMetadataReceipts finalMetadata() { return finalMetadata; }
         public List<ExactReceipt> members() { return members; }
         public String membershipSha256() { return membershipSha256; }
+
+        /** The exact successor evidence included in the reconciled publication, if this rewrote a BTree. */
+        public Optional<LanceCompactionAuthority.IndexedFinalReceipts> indexed() {
+            return Optional.ofNullable(indexed);
+        }
 
         /** The exact published member counts, excluding manifests, transaction objects and staging. */
         public CompactionPublicationMetrics publicationMetrics() { return publicationMetrics; }
@@ -137,7 +146,7 @@ public final class LanceCompactionVerifiedClosure {
         var expected = result.stream().map(r -> new Required(r.uri(), r.revision().sizeBytes()));
         var membership = CatalogObjectMembership.verifyExact(scope, expected.iterator(), result.iterator());
         var metrics = new CompactionPublicationMetrics(retained.size(), observed.generated().size());
-        return new Result(observed, metadata, result, membership.digest(scope), metrics);
+        return new Result(observed, metadata, result, membership.digest(scope), metrics, index);
     }
 
     private static Map<String, ExactReceipt> retainedData(LanceCompactionAuthority.StageSource original,
