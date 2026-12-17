@@ -139,6 +139,13 @@ public final class WorkerHeartbeatBootstrap {
 
     static HeartbeatRequest collectHeartbeatRequest(WorkerBootstrapConfig config,
                                                      WorkerComponentRefs refs) {
+        return collectHeartbeatRequest(config, refs,
+                org.pangrova.worker.heartbeat.CpuUsageReader::getProcessCpuLoad);
+    }
+
+    static HeartbeatRequest collectHeartbeatRequest(WorkerBootstrapConfig config,
+                                                     WorkerComponentRefs refs,
+                                                     java.util.function.DoubleSupplier cpuUsage) {
         int inFlightTasks = refs.taskManager().getInFlightTaskCount();
         long availableMemory = refs.resourceManager() != null
                 ? refs.resourceManager().getMemoryArbitrator().getAvailableMemory() : 0;
@@ -150,12 +157,16 @@ public final class WorkerHeartbeatBootstrap {
         }
         String pressure = refs.resourceManager() != null
                 ? refs.resourceManager().getOverallPressure().name() : "NONE";
+        double cpuUtilization = cpuUsage.getAsDouble();
+        if (!Double.isFinite(cpuUtilization) || cpuUtilization < 0.0 || cpuUtilization > 1.0) {
+            throw new IllegalArgumentException("cpuUtilization must be a finite ratio in [0, 1]");
+        }
 
         List<String> cachedFilePaths = refs.recentFileAccessTracker() == null
                 ? List.of() : refs.recentFileAccessTracker().heartbeatSample();
         List<TenantUsageSnapshot> usage = refs.tenantResourceTracker() == null
                 ? List.of() : List.copyOf(refs.tenantResourceTracker().snapshotUsage().values());
-        return new HeartbeatRequest(config.workerId(), pressure, 0.0, inFlightTasks, availableMemory,
+        return new HeartbeatRequest(config.workerId(), pressure, cpuUtilization, inFlightTasks, availableMemory,
                 cachedFilePaths, usage, refs.taskManager().workerExecutionIdentity());
     }
 
