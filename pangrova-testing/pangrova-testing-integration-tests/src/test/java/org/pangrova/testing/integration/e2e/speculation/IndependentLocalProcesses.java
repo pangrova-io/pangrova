@@ -891,6 +891,30 @@ final class IndependentLocalProcesses implements AutoCloseable {
         restartQueryCoordinator();
     }
 
+    void qualifyOriginalResultForIsolatedRestart(Path report) throws Exception {
+        byte[] inventory = CapabilityInventoryCodec.decode(
+                acceptedWorkers.get(workerId(1)).request().capabilityInventory()).toByteArray();
+        byte[] second = CapabilityInventoryCodec.decode(
+                acceptedWorkers.get(workerId(2)).request().capabilityInventory()).toByteArray();
+        if (!Arrays.equals(inventory, second)) {
+            throw new IllegalStateException("Original-result fixture needs the same independently observed inventory");
+        }
+        String commit = System.getProperty("pangrova.e2e.local.source-commit");
+        if (commit == null || !commit.matches("[0-9a-f]{40}")) {
+            throw new IllegalStateException("Original-result fixture needs the exact packaged source commit");
+        }
+        var directory = Files.createDirectory(workspace.resolve("original-result-release"));
+        coordinatorReleaseArguments = LocalReleaseEvidence.ORIGINAL_RESULT.signedArguments(
+                directory, artifacts, commit, "REMOTE:ORIGINAL_OUTPUT_V1:pangrova",
+                Map.of(org.pangrova.server.bootstrap.enums.TrustedReleaseRole.REMOTE_ORIGINAL_RESULT_CONTINUATION,
+                        report.toRealPath()), inventory);
+    }
+
+    Path originalResultFixtureReport(Map<String, Object> observed) throws IOException {
+        return Files.write(workspace.resolve("original-result-test-only.json"),
+                JsonMapperFactory.shared().writeValueAsBytes(observed));
+    }
+
     void restartQueryCoordinator() throws Exception {
         stopWorkers();
         stopCoordinator();

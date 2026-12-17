@@ -19,7 +19,8 @@ import java.util.Set;
 /** Test-only signer over completed private checks. No deployment key or production release is created. */
 enum LocalReleaseEvidence {
     DATASET("dataset"),
-    REALTIME("realtime");
+    REALTIME("realtime"),
+    ORIGINAL_RESULT("original-result");
 
     private final String domain;
 

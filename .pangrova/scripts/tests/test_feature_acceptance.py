@@ -90,6 +90,24 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write()
         self.assertEqual(replay_status(), "observed-local")
 
+    def test_remote_original_result_requires_its_own_native_case(self):
+        self.name = capture.PACKAGE + "OriginalRemoteResultRecoveryE2ETest"
+        self.path = self.root / f"TEST-{self.name}.xml"
+
+        def replay():
+            return next(row for row in capture.matrix(self.args)["features"]
+                        if row["feature"] == "Remote SQL original result recovery")
+
+        self.method = "ordinaryRemoteQueryCompleted"
+        self.write()
+        self.assertEqual(replay()["status"], "not-run")
+        self.method = "sameAuthenticatedRetryRunsOnlyTheUntouchedNativeResultAfterCoordinatorExit"
+        self.write(outcome="skipped")
+        self.assertEqual(replay()["status"], "skipped")
+        self.write()
+        self.assertEqual(replay()["status"], "observed-local")
+        self.assertIn("fixture-signed", replay()["storage"])
+
     def test_blob_rest_evidence_requires_distinct_completed_window_assertion(self):
         feature = capture.DATASET_BLOB_REST_FEATURE
         self.suite = "IndependentManagedBlobPublicationE2ETest"
