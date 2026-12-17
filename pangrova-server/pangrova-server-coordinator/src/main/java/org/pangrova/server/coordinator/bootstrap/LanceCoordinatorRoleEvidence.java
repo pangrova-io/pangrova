@@ -77,6 +77,10 @@ record LanceCoordinatorRoleEvidence(TrustedLanceRecordedPlanningCoordinatorRelea
         return provider;
     }
 
+    boolean indexed() {
+        return TrustedLanceFinalizationCoordinatorRelease.project(finalization.workers().get(0).verified()).indexed();
+    }
+
     private static void requireOneProvider(java.util.Map<TrustedReleaseRole, VerifiedRole> proofs) {
         var planner = proofs.get(TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER);
         var producer = proofs.get(TrustedReleaseRole.LANCE_COMPACT_FINAL_PRODUCER);

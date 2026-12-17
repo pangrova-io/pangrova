@@ -236,6 +236,10 @@ public final class LanceRecordedCompactionDeployment {
         }
         var evidence = verify(key, releaseManifest, enrollments);
         Objects.requireNonNull(finalization);
+        if (evidence.indexed() && finalization.indexedProducerSpillBytes() == 0) {
+            throw new IllegalArgumentException(
+                    "Signed BTree compaction requires an explicit indexed producer spill grant");
+        }
         return new Startup(evidence, hosted -> new ResolvedCatalogs(scopes.stream()
                 .map(scope -> LanceCompactionCatalogs.resolve(scope, hosted.catalog()::getCatalogDescriptor,
                         hosted.plugins(), hosted.secrets(), hosted.owner()))

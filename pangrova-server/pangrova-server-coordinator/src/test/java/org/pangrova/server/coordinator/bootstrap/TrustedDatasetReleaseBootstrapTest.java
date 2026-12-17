@@ -327,9 +327,7 @@ class TrustedDatasetReleaseBootstrapTest {
         Files.write(enrollment, mapper.writeValueAsBytes(Map.of("version", 1, "peers", peers)));
         assertThat(runLancePackage(root, fixture.coordinator, key, manifest, enrollment, 0))
                 .contains("VERIFIED_LANCE_DEPLOYMENT");
-        var standard = packagedStaticManifest(root, key, manifest, enrollment, peers);
-        assertThat(runLancePackage(root, fixture.coordinator, key, manifest, enrollment, 0, standard))
-                .contains("BUILTIN_LANCE_PREPARED");
+        verifyHostedSpillPreflight(root, fixture.coordinator, key, manifest, enrollment, peers, indexed);
         assertThatThrownBy(() -> LanceCoordinatorRoleEvidence.load(key, manifest, fixture.worker, peers))
                 .isInstanceOf(java.security.GeneralSecurityException.class);
         requireMixedFinalizersRejected(root, fixture, key, manifest, peers, proofs, values, indexed);
@@ -397,8 +395,24 @@ class TrustedDatasetReleaseBootstrapTest {
         }
     }
 
+    private static void verifyHostedSpillPreflight(Path root, Path coordinator, Path key, Path release,
+            Path enrollment, List<LanceCoordinatorRoleEvidence.Peer> peers, boolean indexed) throws Exception {
+        var standard = packagedStaticManifest(root, key, release, enrollment, peers, indexed ? 1024 : 0);
+        assertThat(runLancePackage(root, coordinator, key, release, enrollment, 0, standard))
+                .contains("BUILTIN_LANCE_PREPARED");
+        if (indexed) {
+            var mapper = org.pangrova.common.json.JsonMapperFactory.create();
+            var configuration = mapper.readTree(standard.toFile());
+            ((com.fasterxml.jackson.databind.node.ObjectNode) configuration.get("finalization"))
+                    .put("indexedProducerSpillBytes", 0);
+            Files.write(standard, mapper.writeValueAsBytes(configuration));
+            assertThat(runLancePackage(root, coordinator, key, release, enrollment, 1, standard))
+                    .contains("explicit indexed producer spill grant").doesNotContain("BUILTIN_LANCE_PREPARED");
+        }
+    }
+
     private static Path packagedStaticManifest(Path root, Path key, Path release, Path enrollment,
-            List<LanceCoordinatorRoleEvidence.Peer> enrolled) throws Exception {
+            List<LanceCoordinatorRoleEvidence.Peer> enrolled, long indexedSpillBytes) throws Exception {
         var coordinatorCredential = Files.writeString(root.resolve("coordinator-token"), "q".repeat(48));
         var workers = new ArrayList<LanceCompactionDeploymentFactory.Worker>();
         for (var peer : enrolled) {
@@ -426,7 +440,7 @@ class TrustedDatasetReleaseBootstrapTest {
             var bundle = new LanceCompactionDeploymentFactory.Manifest(1, key.toString(), release.toString(),
                     enrollment.toString(), coordinatorCredential.toString(), listener, run, 1000,
                     List.of(new LanceCompactionDeploymentFactory.Catalog(scope, profile)), workers,
-                    new LanceCompactionFinalizationBudget(4096, 4096, 4096, 5000));
+                    new LanceCompactionFinalizationBudget(4096, 4096, 4096, 5000, indexedSpillBytes));
             return Files.write(root.resolve("lance-built-in.json"),
                     org.pangrova.common.json.JsonMapperFactory.create().writeValueAsBytes(bundle));
         }
