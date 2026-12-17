@@ -9,6 +9,9 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
+import org.pangrova.protocol.catalog.CompactionStageFrames;
+import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
+import org.pangrova.protocol.catalog.LanceCompactionIndexCandidate;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
@@ -39,12 +42,12 @@ final class JdbcMaintenanceObjectSlots implements MaintenanceStageObjectAuthorit
 
     private record Owner(String fingerprint, UUID runId, SourceTableKey key, SourceCatalogDeployment deployment,
             UUID controlTable, UUID workerIssuance, String publication, int fileLimit, long byteLimit,
-            Set<String> exactUris, long fileBytes) {
+            Set<String> exactUris, long fileBytes, long indexedByteBudget) {
         static Owner stage(CompactionStageRequest request) {
             var plan = request.attempt().plan();
             return new Owner(request.attemptSha256(), plan.run().runId(), request.key(), request.deployment(),
                     plan.run().tableId(), request.attempt().attemptId(), null, plan.budget().maxOutputFilesPerGroup(),
-                    plan.budget().maxOutputBytesPerGroup(), Set.of(), Long.MAX_VALUE);
+                    plan.budget().maxOutputBytesPerGroup(), Set.of(), Long.MAX_VALUE, 0);
         }
 
         static Owner publication(LanceCompactionAuthority.Admission admission,
@@ -57,7 +60,7 @@ final class JdbcMaintenanceObjectSlots implements MaintenanceStageObjectAuthorit
                     2, Math.min(Math.multiplyExact(2, bound), plan.budget().maxWorkingSetBytesPerGroup()),
                     Set.of(base.datasetUri() + "/" + reservation.manifestRelativePath(),
                             base.datasetUri() + "/" + LanceCompactionAuthority.transactionRelativePath(reservation)),
-                    bound);
+                    bound, plan.budget().maxWorkingSetBytesPerGroup());
         }
     }
 
@@ -126,9 +129,36 @@ final class JdbcMaintenanceObjectSlots implements MaintenanceStageObjectAuthorit
 
     @Override
     public List<Recorded> reserveAll(List<Output> outputs) {
-        var original = requireInventory(outputs);
+        return reserve(requireInventory(outputs), null);
+    }
+
+    /** Only an exact original indexed producer may reserve its frozen metadata and index outputs together. */
+    List<Recorded> reserveIndexedAll(LanceCompactionIndexCandidate.CompleteInventory proposal) {
+        var index = proposal.index();
+        var identity = index.finalIdentity();
+        if (owner.publication() == null || provider != StorageType.S3
+                || !Sha256Digests.equalSha256(identity.intentSha256(), owner.fingerprint())
+                || !Sha256Digests.equalSha256(identity.scopeSha256(), scope.namespaceId())
+                || !identity.root().equals(scope.tableRoot())
+                || !owner.exactUris().equals(Set.of(identity.manifestUri(), identity.transactionUri()))) {
+            throw new IllegalArgumentException("Indexed reservation does not belong to the original maintenance owner");
+        }
+        long remaining = owner.indexedByteBudget();
+        for (var output : proposal.outputs()) {
+            target(output);
+            if (output.bytes() > remaining) {
+                throw new IllegalArgumentException("Indexed finalization exceeds its original working-set grant");
+            }
+            remaining -= output.bytes();
+        }
+        var roster = new LanceCompactionFinalJoin.RemappedIndex(
+                index.successor(), index.original().fieldId(), index.members());
+        return reserve(proposal.outputs(), CompactionStageFrames.value(roster).toString());
+    }
+
+    private List<Recorded> reserve(List<Output> original, String indexedRoster) {
         return transactions.run(c -> {
-            enrollOwner(c);
+            enrollOwner(c, indexedRoster);
             var prior = readAll(c);
             if (!prior.isEmpty()) {
                 if (!prior.stream().map(r -> r.slot().output()).toList().equals(original)) {
@@ -191,26 +221,31 @@ final class JdbcMaintenanceObjectSlots implements MaintenanceStageObjectAuthorit
         return new Slot(id, owner.fingerprint(), output, target(output));
     }
 
-    private void enrollOwner(Connection c) throws SQLException {
+    private void enrollOwner(Connection c, String indexedRoster) throws SQLException {
         try (var insert = c.prepareStatement("""
                 INSERT INTO iceberg_object_owners(fingerprint,maintenance_issuance_event,maintenance_scope_sha256,
-                    maintenance_publication_fingerprint) VALUES(?,?,?,?) ON CONFLICT(fingerprint) DO NOTHING
+                    maintenance_publication_fingerprint,lance_maintenance_index_roster)
+                VALUES(?,?,?,?,CAST(? AS jsonb)) ON CONFLICT(fingerprint) DO NOTHING
                 """)) {
             insert.setString(1, owner.fingerprint());
             insert.setObject(2, owner.workerIssuance());
             insert.setString(3, scope.namespaceId());
             insert.setString(4, owner.publication());
+            insert.setString(5, indexedRoster);
             insert.executeUpdate();
         }
         try (var query = c.prepareStatement("""
-                SELECT maintenance_issuance_event,maintenance_scope_sha256,maintenance_publication_fingerprint
+                SELECT maintenance_issuance_event,maintenance_scope_sha256,maintenance_publication_fingerprint,
+                    lance_maintenance_index_roster IS NOT DISTINCT FROM CAST(? AS jsonb) AS original_roster
                 FROM iceberg_object_owners WHERE fingerprint=? FOR UPDATE
                 """)) {
-            query.setString(1, owner.fingerprint());
+            query.setString(1, indexedRoster);
+            query.setString(2, owner.fingerprint());
             try (var row = query.executeQuery()) {
                 if (!row.next() || !Objects.equals(owner.workerIssuance(), row.getObject(1, UUID.class))
                         || !scope.namespaceId().equals(row.getString(2))
-                        || !Objects.equals(owner.publication(), row.getString(3))) {
+                        || !Objects.equals(owner.publication(), row.getString(3))
+                        || !row.getBoolean("original_roster")) {
                     throw new IllegalStateException("Original maintenance physical owner differs");
                 }
             }
