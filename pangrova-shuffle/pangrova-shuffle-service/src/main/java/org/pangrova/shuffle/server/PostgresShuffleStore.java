@@ -241,8 +241,26 @@ final class PostgresShuffleStore implements ShuffleLifecycleStore {
             String queryId, ExecutionOwnerIdentity owner, String shuffleId, int partitionId,
             long startSequence, org.pangrova.shuffle.api.ShuffleCommitReceipt.ReadRange range,
             long readUntilMs, long drainMillis) {
+        return openRead(queryId, owner, shuffleId, partitionId, startSequence, range, readUntilMs, drainMillis, null);
+    }
+
+    @Override
+    public ReadAdmission openTaskRead(TaskAttemptId consumer, String shuffleId, int partitionId, long startSequence,
+            org.pangrova.shuffle.api.ShuffleCommitReceipt.ReadRange range, long readUntilMs, long drainMillis) {
+        return openRead(consumer.getQueryOrJobId(), consumer.getExecutionOwner(), shuffleId, partitionId,
+                startSequence, range, readUntilMs, drainMillis, consumer);
+    }
+
+    private ReadAdmission openRead(String queryId, ExecutionOwnerIdentity owner, String shuffleId, int partitionId,
+            long startSequence, org.pangrova.shuffle.api.ShuffleCommitReceipt.ReadRange range,
+            long readUntilMs, long drainMillis, TaskAttemptId consumer) {
         return transaction(dataSource, connection -> {
-            requireActiveOwner(connection, queryId, owner);
+            if (consumer == null) {
+                requireActiveOwner(connection, queryId, owner);
+            } else if (requireTaskReadScope(connection, consumer, shuffleId, readUntilMs)
+                    && (partitionId != consumer.getPartitionId() || range != null)) {
+                throw new SecurityException("Recovered Worker can only reopen its original whole partition");
+            }
             var published = PostgresShuffleRecords.readPublishedPartition(
                     connection, queryId, shuffleId, partitionId, range != null);
             if (range != null && (!published.partition().readRanges().contains(range)
@@ -253,6 +271,36 @@ final class PostgresShuffleStore implements ShuffleLifecycleStore {
                 throw new IllegalArgumentException("read start sequence exceeds partition range");
             }
             return new ReadAdmission(published, pinRead(connection, queryId, readUntilMs, drainMillis));
+        });
+    }
+
+    /** Validates only the scope nearest the actual read. Neither branch changes the allocator or its retention. */
+    private static boolean requireTaskReadScope(
+            Connection connection, TaskAttemptId attempt, String shuffleId, long readUntilMs) throws SQLException {
+        var queryId = attempt.getQueryOrJobId();
+        var owner = attempt.getExecutionOwner();
+        ExecutionAnchorFence.requireLiveOwner(connection, queryId, owner, true);
+        var scope = readExistingQueryScope(connection, queryId, false);
+        if (scope == null || !"ACTIVE".equals(scope.state())) {
+            throw new SecurityException("shuffle query scope is not active");
+        }
+        requireNoCleanupIntent(connection, queryId);
+        if (scope.owner().equals(owner)) return false;
+        var original = PostgresShuffleRecords.findAllocation(connection, shuffleId, false).orElseThrow(
+                () -> new ShuffleServiceException(FailureKind.NOT_FOUND, "original shuffle does not exist"));
+        long deadline = PostgresOriginalReadIntent.requireGrant(connection, scope, original, attempt, readUntilMs);
+        if (deadline != readUntilMs) {
+            throw new SecurityException("Recovered read deadline differs from the issued reservation");
+        }
+        PostgresOriginalReadIntent.requireIssued(connection, attempt, deadline);
+        return true;
+    }
+
+    @Override
+    public long grantTaskReadWindow(TaskAttemptId consumer, String shuffleId, long readUntilMs, UUID id) {
+        return transaction(dataSource, connection -> {
+            requireTaskReadScope(connection, consumer, shuffleId, readUntilMs);
+            return grantReadWindow(connection, consumer.getQueryOrJobId(), id);
         });
     }
 
@@ -379,31 +427,32 @@ final class PostgresShuffleStore implements ShuffleLifecycleStore {
             String shuffleId,
             ExecutionOwnerIdentity owner,
             long expiresAtMs) {
-        renewAccess(queryId, shuffleId, owner, expiresAtMs, allocation -> {});
+        renewAccess(queryId, shuffleId, owner, expiresAtMs, allocation -> {}, null);
     }
 
     @Override
-    public void renewTaskAccess(String shuffleId, ExecutionOwnerIdentity owner, long expiresAtMs,
-            TaskAttemptId attempt, CapabilityOperation operation) {
-        renewAccess(attempt.getQueryOrJobId(), shuffleId, owner, expiresAtMs, allocation -> {
+    public long renewTaskAccess(String shuffleId, ExecutionOwnerIdentity owner, long expiresAtMs,
+            TaskAttemptId attempt, CapabilityOperation operation, boolean coordinatorPeer) {
+        TaskAttemptId recoveredCandidate = coordinatorPeer && operation == CapabilityOperation.READ ? attempt : null;
+        return renewAccess(attempt.getQueryOrJobId(), shuffleId, owner, expiresAtMs, allocation -> {
             switch (operation) {
                 case READ -> ShuffleAccessControl.requireConsumerAttempt(allocation, attempt);
                 case WRITE -> ShuffleAccessControl.requireProducerAttempt(allocation, attempt, -1);
                 default -> throw new IllegalArgumentException("task access requires READ or WRITE");
             }
-        });
+        }, recoveredCandidate);
     }
 
-    private void renewAccess(String queryId, String shuffleId, ExecutionOwnerIdentity owner, long expiresAtMs,
-            Consumer<Allocation> validateAllocation) {
-        transaction(dataSource, connection -> {
+    private long renewAccess(String queryId, String shuffleId, ExecutionOwnerIdentity owner, long expiresAtMs,
+            Consumer<Allocation> validateAllocation, TaskAttemptId recoveredCandidate) {
+        return transaction(dataSource, connection -> {
             requireFutureExpiry(connection, expiresAtMs);
             ExecutionAnchorFence.requireLiveOwner(connection, queryId, owner, true);
             QueryScope scope = lockExistingQueryScope(connection, queryId);
             if (scope == null || (!shuffleId.isBlank() && !"ACTIVE".equals(scope.state()))) {
                 throw new SecurityException("shuffle query scope is not active");
             }
-            requireSameOwner(scope.owner(), owner);
+            if (recoveredCandidate == null) requireSameOwner(scope.owner(), owner);
             if (!shuffleId.isBlank()) {
                 Allocation allocation = PostgresShuffleRecords.findAllocation(
                         connection, shuffleId, true).orElseThrow(
@@ -412,11 +461,15 @@ final class PostgresShuffleStore implements ShuffleLifecycleStore {
                         || allocation.state() == ShuffleAllocationState.CLEANING) {
                     throw new SecurityException("shuffle allocation does not belong to query");
                 }
+                if (recoveredCandidate != null && !scope.owner().equals(owner)) {
+                    return PostgresOriginalReadIntent.requireGrant(
+                            connection, scope, allocation, recoveredCandidate, expiresAtMs);
+                }
                 validateAllocation.accept(allocation);
                 refreshAllocationExpiry(connection, shuffleId, expiresAtMs);
             }
             refreshQueryScopeExpiry(connection, queryId, expiresAtMs);
-            return null;
+            return expiresAtMs;
         });
     }
     @Override
@@ -463,6 +516,11 @@ final class PostgresShuffleStore implements ShuffleLifecycleStore {
     @Override
     public FinalizeResult finalizeShuffle(FinalizeCommand command) {
         return transitions.finalizeShuffle(command);
+    }
+
+    @Override
+    public FinalizeResult observeFinalized(ShuffleServiceModel.FinalizedObservation request) {
+        return transitions.observeFinalized(request);
     }
 
     @Override
@@ -626,11 +684,16 @@ final class PostgresShuffleStore implements ShuffleLifecycleStore {
     static QueryScope lockExistingQueryScope(
             Connection connection,
             String queryId) throws SQLException {
+        return readExistingQueryScope(connection, queryId, true);
+    }
+
+    private static QueryScope readExistingQueryScope(Connection connection, String queryId, boolean mutating)
+            throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "SELECT owner_id, owner_incarnation, owner_fencing_token, "
                         + "cleanup_expires_at_ms, state, cleanup_lease_owner, "
                         + "cleanup_lease_expires_at_ms FROM shuffle_query_scope "
-                        + "WHERE query_id = ? FOR UPDATE")) {
+                        + "WHERE query_id = ?" + (mutating ? " FOR UPDATE" : " FOR SHARE"))) {
             statement.setString(1, queryId);
             try (ResultSet rows = statement.executeQuery()) {
                 if (!rows.next()) {

@@ -4450,6 +4450,18 @@ file {
     field { name: "access_capability" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "accessCapability" }
   }
   message_type {
+    name: "ObserveFinalizedShuffleRequest"
+    field { name: "query_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "queryId" }
+    field { name: "shuffle_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleId" }
+    field { name: "producer_stage_id" number: 3 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "producerStageId" }
+    field { name: "plan_epoch" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "planEpoch" }
+    field { name: "expected_partitions" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "expectedPartitions" }
+    field { name: "expected_producer_partitions" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "expectedProducerPartitions" }
+    field { name: "expected_producer_set_checksum" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "expectedProducerSetChecksum" }
+    field { name: "original_owner" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "originalOwner" }
+    field { name: "observing_owner" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "observingOwner" }
+  }
+  message_type {
     name: "PartitionFinalizationSummary"
     field { name: "partition_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "partitionId" }
     field { name: "total_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBytes" }
@@ -4543,6 +4555,7 @@ file {
     method { name: "WriteBatch" input_type: ".pangrova.protocol.v2.shuffle.WriteBatchRequest" output_type: ".pangrova.protocol.v2.shuffle.WriteBatchResponse" client_streaming: true }
     method { name: "CommitProducerAttempt" input_type: ".pangrova.protocol.v2.shuffle.CommitProducerAttemptRequest" output_type: ".pangrova.protocol.v2.shuffle.CommitProducerAttemptResponse" }
     method { name: "FinalizeShuffle" input_type: ".pangrova.protocol.v2.shuffle.FinalizeShuffleRequest" output_type: ".pangrova.protocol.v2.shuffle.FinalizeShuffleResponse" }
+    method { name: "ObserveFinalizedShuffle" input_type: ".pangrova.protocol.v2.shuffle.ObserveFinalizedShuffleRequest" output_type: ".pangrova.protocol.v2.shuffle.FinalizeShuffleResponse" }
     method { name: "ReadPartition" input_type: ".pangrova.protocol.v2.shuffle.ReadPartitionRequest" output_type: ".pangrova.protocol.v2.shuffle.ReadBatchResponse" server_streaming: true }
     method { name: "Cleanup" input_type: ".pangrova.protocol.v2.shuffle.CleanupRequest" output_type: ".pangrova.protocol.v2.shuffle.CleanupResponse" }
     method { name: "RenewAccess" input_type: ".pangrova.protocol.v2.shuffle.RenewAccessRequest" output_type: ".pangrova.protocol.v2.shuffle.RenewAccessResponse" }

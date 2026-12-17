@@ -2,6 +2,7 @@ package org.pangrova.shuffle.server;
 
 import org.pangrova.common.concurrency.NotThreadSafe;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.TaskAttemptId;
 
 import java.time.Clock;
 import java.util.UUID;
@@ -14,10 +15,9 @@ final class ShuffleReadLease implements AutoCloseable {
     private static final long CLOCK_GUARD_MILLIS = 50L;
 
     private final ShuffleLifecycleStore store;
-    private final String queryId;
-    private final ExecutionOwnerIdentity owner;
     private final UUID pin;
     private final Clock clock;
+    private final Renewal renewal;
     private long validUntilNanos;
     private long validUntilMillis;
     private boolean closed;
@@ -25,19 +25,32 @@ final class ShuffleReadLease implements AutoCloseable {
 
     ShuffleReadLease(ShuffleLifecycleStore store, String queryId, ExecutionOwnerIdentity owner,
                      ShuffleLifecycleStore.ReadPin grant, Clock clock, long startedNanos, long startedMillis) {
+        this(store, grant, clock, startedNanos, startedMillis, readId -> store.grantReadWindow(queryId, owner, readId));
+    }
+
+    ShuffleReadLease(ShuffleLifecycleStore store, TaskAttemptId attempt, String allocation, long readUntilMs,
+            ShuffleLifecycleStore.ReadPin grant, Clock clock, long startedNanos, long startedMillis) {
+        this(store, grant, clock, startedNanos, startedMillis,
+                readId -> store.grantTaskReadWindow(attempt, allocation, readUntilMs, readId));
+    }
+
+    private ShuffleReadLease(ShuffleLifecycleStore store, ShuffleLifecycleStore.ReadPin grant, Clock clock,
+            long startedNanos, long startedMillis, Renewal renewal) {
         this.store = store;
-        this.queryId = queryId;
-        this.owner = owner;
         this.pin = grant.id();
         this.clock = clock;
+        this.renewal = renewal;
         setLocalDeadline(startedNanos, startedMillis, grant.protectedForMillis());
     }
+
+    @FunctionalInterface
+    private interface Renewal { long grant(UUID pin); }
 
     void requireLive(long nowMillis) {
         if (closed) throw new SecurityException("shuffle read pin is closed or expired");
         long startedNanos = System.nanoTime();
         if (unexpired(startedNanos, nowMillis)) return;
-        setLocalDeadline(startedNanos, nowMillis, store.grantReadWindow(queryId, owner, pin));
+        setLocalDeadline(startedNanos, nowMillis, renewal.grant(pin));
         if (!unexpired(System.nanoTime(), clock.millis())) {
             throw new SecurityException("shuffle read authority window expired during admission");
         }
