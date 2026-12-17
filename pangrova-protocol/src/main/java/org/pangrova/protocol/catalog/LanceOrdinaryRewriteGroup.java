@@ -7,14 +7,17 @@ import org.pangrova.protocol.v2.StageResourceGrant;
 
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.UUID;
 
 /** Original SDK15 ordinary maintenance group identity in the existing immutable V300/V249 reference. */
 @Internal
 public record LanceOrdinaryRewriteGroup(String sourceManifestSha256, String planSha256, long ordinal,
         String sdkTaskSha256, String inventorySha256, int inputFiles, long inputBytes, long physicalRows,
-        Profile profile) {
+        Profile profile, LanceCompactionAuthority.StageSource.BTreeContributor btreeContributor) {
     private static final String FORMAT = "lance-ordinary-sdk15-v1";
+    private static final String INDEXED_FORMAT = "lance-indexed-btree-sdk15-v1";
     private static final int REFERENCE_FIELDS = 20;
+    private static final int INDEXED_FIELDS = 23;
     private static final int REFERENCE_LIMIT = 1024;
     private static final long RANGE_BYTES = 8L * 1024 * 1024;
     private static final long DECODED_LIMIT = 64L * 1024 * 1024;
@@ -63,6 +66,14 @@ public record LanceOrdinaryRewriteGroup(String sourceManifestSha256, String plan
         }
     }
 
+    /** Freeze an ordinary group with no index contributor. */
+    public LanceOrdinaryRewriteGroup(String sourceManifestSha256, String planSha256, long ordinal,
+            String sdkTaskSha256, String inventorySha256, int inputFiles, long inputBytes, long physicalRows,
+            Profile profile) {
+        this(sourceManifestSha256, planSha256, ordinal, sdkTaskSha256, inventorySha256,
+                inputFiles, inputBytes, physicalRows, profile, null);
+    }
+
     public LanceOrdinaryRewriteGroup {
         Sha256Digests.requireSha256(sourceManifestSha256, "original source manifest");
         Sha256Digests.requireSha256(planSha256, "original SDK plan");
@@ -75,22 +86,44 @@ public record LanceOrdinaryRewriteGroup(String sourceManifestSha256, String plan
         }
     }
 
+    /** Complete canonical source and SDK options for this original durable group. */
     public String inputReference() {
-        return FORMAT + ":" + sourceManifestSha256 + ":" + planSha256 + ":" + ordinal + ":" + sdkTaskSha256
+        String header = btreeContributor == null ? FORMAT : INDEXED_FORMAT;
+        String common = header + ":" + sourceManifestSha256 + ":" + planSha256 + ":" + ordinal + ":" + sdkTaskSha256
                 + ":" + physicalRows + ":" + profile.reference();
+        return btreeContributor == null ? common : common + ":" + btreeContributor.segment() + ":"
+                + btreeContributor.fieldId() + ":" + btreeContributor.membershipSha256();
     }
 
     /** Decode only the already frozen ordinary group and its actual original options, never current defaults. */
     public static LanceOrdinaryRewriteGroup fromAttempt(CompactionStage.Attempt attempt) {
+        return decode(attempt, false);
+    }
+
+    /** The prefix selects a typed decoder only; the exact stage identity must still be authenticated. */
+    public static boolean isRecordedBTree(CompactionStage.Attempt attempt) {
+        return attempt.group().inputReference().startsWith(INDEXED_FORMAT + ":");
+    }
+
+    /** Recorded maintenance reopen can decode an indexed shape, without imparting Worker rights. */
+    public static LanceOrdinaryRewriteGroup fromRecordedAttempt(CompactionStage.Attempt attempt) {
+        return decode(attempt, true);
+    }
+
+    private static LanceOrdinaryRewriteGroup decode(CompactionStage.Attempt attempt, boolean indexedAllowed) {
         var group = attempt.group();
         String reference = group.inputReference();
         if (reference.length() > REFERENCE_LIMIT) {
             throw new IllegalArgumentException("Original SDK rewrite reference exceeds its bound");
         }
         String[] parts = reference.split(":", -1);
-        if (parts.length != REFERENCE_FIELDS || !FORMAT.equals(parts[0])) {
+        boolean indexed = indexedAllowed && parts.length == INDEXED_FIELDS && INDEXED_FORMAT.equals(parts[0]);
+        if (!indexed && (parts.length != REFERENCE_FIELDS || !FORMAT.equals(parts[0]))) {
             throw new IllegalArgumentException("Original ordinary SDK rewrite reference is not supported");
         }
+        var btree = indexed ? new LanceCompactionAuthority.StageSource.BTreeContributor(
+                UUID.fromString(parts[REFERENCE_FIELDS]), Integer.parseInt(parts[REFERENCE_FIELDS + 1]),
+                parts[REFERENCE_FIELDS + 2]) : null;
         int position = 6;
         var profile = new Profile(number(parts[position++]), number(parts[position++]), number(parts[position++]),
                 number(parts[position++]), number(parts[position++]), number(parts[position++]),
@@ -98,7 +131,7 @@ public record LanceOrdinaryRewriteGroup(String sourceManifestSha256, String plan
                 number(parts[position++]), number(parts[position++]), number(parts[position++]),
                 number(parts[position++]), Integer.parseUnsignedInt(parts[position]));
         var original = new LanceOrdinaryRewriteGroup(parts[1], parts[2], number(parts[3]), parts[4],
-                group.inputInventorySha256(), group.inputFiles(), group.inputBytes(), number(parts[5]), profile);
+                group.inputInventorySha256(), group.inputFiles(), group.inputBytes(), number(parts[5]), profile, btree);
         if (!attempt.plan().fingerprint().equals(original.planSha256()) || original.ordinal() != group.ordinal()
                 || !original.inputReference().equals(reference)) {
             throw new IllegalArgumentException("Original ordinary SDK group differs from its frozen plan");
@@ -115,7 +148,8 @@ public record LanceOrdinaryRewriteGroup(String sourceManifestSha256, String plan
         var budget = attempt.plan().budget();
         String manifest = HexFormat.of().formatHex(accepted.getManifestSha256().getDigest().toByteArray());
         if (!sourceManifestSha256.equals(manifest)
-                || !equals(fromAttempt(attempt)) || profile.nativeBytes() > grant.getNativeMemoryBytes()
+                || !Objects.equals(btreeContributor, original.btreeContributor().orElse(null))
+                || !equals(fromRecordedAttempt(attempt)) || profile.nativeBytes() > grant.getNativeMemoryBytes()
                 || grant.getObjectStoreReadBytes() < inputBytes
                 || budget.maxOutputBytesPerGroup() > grant.getObjectStoreReadBytes() - inputBytes
                 || grant.getCpuSlots() < 1

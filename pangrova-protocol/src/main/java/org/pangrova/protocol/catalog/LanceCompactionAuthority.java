@@ -30,6 +30,7 @@ import org.pangrova.protocol.v2.TaskState;
 
 import java.io.IOException;
 import java.net.URI;
+import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -146,12 +147,35 @@ public interface LanceCompactionAuthority {
 
         /** Original single covered BTree input, not a Worker admission or an output reservation. */
         public record BTreeContributor(UUID segment, int fieldId, String membershipSha256) {
+            private static final int DIGEST_BYTES = 32;
+            private static final int NATIVE_EVIDENCE_BYTES = 2 * Long.BYTES + Integer.BYTES + DIGEST_BYTES;
+
             public BTreeContributor {
                 Objects.requireNonNull(segment);
                 if ((segment.getMostSignificantBits() == 0 && segment.getLeastSignificantBits() == 0) || fieldId < 0) {
                     throw new IllegalArgumentException("Invalid original BTree identity");
                 }
                 Sha256Digests.requireSha256(membershipSha256, "original BTree object roster");
+            }
+
+            /** Fixed Native ABI bytes: UUID, big-endian stable field, then the roster digest. */
+            public byte[] nativeEvidence() {
+                return ByteBuffer.allocate(NATIVE_EVIDENCE_BYTES).putLong(segment.getMostSignificantBits())
+                        .putLong(segment.getLeastSignificantBits()).putInt(fieldId)
+                        .put(HexFormat.of().parseHex(membershipSha256)).array();
+            }
+
+            /** Decode the verified Native planner's bounded contributor identity. */
+            public static BTreeContributor reopenNative(byte[] bytes) {
+                if (bytes.length != NATIVE_EVIDENCE_BYTES) {
+                    throw new IllegalArgumentException("Invalid original Native BTree evidence");
+                }
+                var wire = ByteBuffer.wrap(bytes);
+                var id = new UUID(wire.getLong(), wire.getLong());
+                int field = wire.getInt();
+                var digest = new byte[DIGEST_BYTES];
+                wire.get(digest);
+                return new BTreeContributor(id, field, HexFormat.of().formatHex(digest));
             }
         }
 

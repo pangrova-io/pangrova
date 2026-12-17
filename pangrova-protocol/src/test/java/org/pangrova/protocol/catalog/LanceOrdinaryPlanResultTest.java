@@ -329,7 +329,24 @@ class LanceOrdinaryPlanResultTest {
                 new LanceCompactionAuthority.StageSource.BTreeContributor(contributor, 17, "a".repeat(64))))
                 .hasMessageContaining("sealed original");
         assertThatThrownBy(() -> new LanceOrdinaryPlanResult(PLAN, List.of()).prepare(
-                fixture.request(), indexed, profile())).hasMessageContaining("indexed rewrite cannot emit");
+                fixture.request(), indexed, profile())).hasMessageContaining("original BTree source");
+        var groups = new LanceOrdinaryPlanResult.GroupFact[] {
+            new LanceOrdinaryPlanResult.GroupFact(0, "5".repeat(64), "6".repeat(64), 1, 569, 1)
+        };
+        var result = LanceOrdinaryPlanResult.nativeResult(PLAN, groups, evidence.nativeEvidence());
+        var prepared = result.prepare(fixture.request(), indexed, profile());
+        var frame = CompactionStageFrames.encode(prepared.observation(), CompactionStageFrames.MAX_COMMAND_BYTES);
+        var reopened = frame.read(LanceRecordedPlanObservation.class)
+                .requireOriginal(fixture.request(), indexed, profile());
+        var group = reopened.pages().get(0).groups().get(0);
+        var attempt = new CompactionStage.Attempt(reopened.plan(), group, UUID.randomUUID());
+        var frozen = LanceOrdinaryRewriteGroup.fromRecordedAttempt(attempt);
+        assertThat(frozen.btreeContributor()).isEqualTo(evidence);
+        assertThat(frozen.inputReference()).startsWith("lance-indexed-btree-sdk15-v1:");
+        assertThatThrownBy(() -> LanceOrdinaryRewriteGroup.fromAttempt(attempt))
+                .hasMessageContaining("reference is not supported");
+        assertThatThrownBy(() -> result.prepare(fixture.request(), changedField, profile()))
+                .hasMessageContaining("original BTree source");
         assertOriginalPlanningJournal(new Fixture(fixture.request(), indexed));
     }
 

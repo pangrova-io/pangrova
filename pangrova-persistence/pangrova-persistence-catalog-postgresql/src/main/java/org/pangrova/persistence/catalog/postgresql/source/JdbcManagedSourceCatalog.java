@@ -514,11 +514,16 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var inventory = completeCompactionInventory(connection, original.reference());
         var retained = LanceCompactionAuthority.StageSource.complete(original.reference(), request,
                 inventory.closure(), inventory.data());
-        if (!admission.coveredBTree()) return retained;
-        var index = JdbcAcceptedLanceIndex.find(connection, request.key(), original.reference(),
-                Optional.empty(), "CREATE_SCALAR_INDEX").orElseThrow(() ->
+        return admission.coveredBTree()
+                ? withOriginalBTree(connection, request.key(), original.reference(), retained) : retained;
+    }
+
+    private static LanceCompactionAuthority.StageSource withOriginalBTree(Connection connection, SourceTableKey key,
+            AcceptedSourceSnapshot source, LanceCompactionAuthority.StageSource retained) throws SQLException {
+        var index = JdbcAcceptedLanceIndex.find(connection, key, source, Optional.empty(), "CREATE_SCALAR_INDEX")
+                .orElseThrow(() ->
                         new IllegalStateException("Original Lance rewrite has no independently observed BTree"));
-        return retained.withOriginalBTree(index.coverage(original.reference(), false));
+        return retained.withOriginalBTree(index.coverage(source, false));
     }
 
     @Override
@@ -551,8 +556,15 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var source = transactions.run(c -> {
             var reference = admission.source().reference();
             var inventory = completeCompactionInventory(c, reference);
-            return LanceCompactionAuthority.StageSource.complete(reference, request,
+            var retained = LanceCompactionAuthority.StageSource.complete(reference, request,
                     inventory.closure(), inventory.data());
+            if (!LanceOrdinaryRewriteGroup.isRecordedBTree(request.attempt())) return retained;
+            var group = LanceOrdinaryRewriteGroup.fromRecordedAttempt(request.attempt());
+            var indexed = withOriginalBTree(c, request.key(), reference, retained);
+            if (!Objects.equals(indexed.btreeContributor().orElse(null), group.btreeContributor())) {
+                throw new IllegalStateException("Original BTree stage differs from its issued contributor");
+            }
+            return indexed;
         });
         var session = new JdbcMaintenanceObjectSlots(request, scope, transactions);
         return new LanceCompactionAuthority.Stage(source, session);

@@ -15,7 +15,8 @@ import java.util.OptionalInt;
 
 /** Actual ordinary pinned SDK plan facts; no source data, credentials, or stage/publication right. */
 @Internal
-public record LanceOrdinaryPlanResult(String planSha256, List<GroupFact> groups) {
+public record LanceOrdinaryPlanResult(String planSha256, List<GroupFact> groups,
+        LanceCompactionAuthority.StageSource.BTreeContributor btreeContributor) {
     private static final String UNPARTITIONED = Sha256Digests.sha256Hex("pangrova-lance-ordinary-unpartitioned-v1");
 
     public LanceOrdinaryPlanResult {
@@ -31,9 +32,20 @@ public record LanceOrdinaryPlanResult(String planSha256, List<GroupFact> groups)
         }
     }
 
-    /** Constructor used by the actual private bounded JNI planner. */
+    /** An ordinary rewrite has no selected BTree contributor. */
+    public LanceOrdinaryPlanResult(String planSha256, List<GroupFact> groups) {
+        this(planSha256, groups, null);
+    }
+
+    /** The actual bounded JNI planner returns the independently checked source evidence, if indexed. */
+    public static LanceOrdinaryPlanResult nativeResult(String planSha256, GroupFact[] groups, byte[] btree) {
+        return new LanceOrdinaryPlanResult(planSha256, List.of(groups),
+                btree == null ? null : LanceCompactionAuthority.StageSource.BTreeContributor.reopenNative(btree));
+    }
+
+    /** Ordinary Native plan fixtures have no contributor. */
     public LanceOrdinaryPlanResult(String planSha256, GroupFact[] groups) {
-        this(planSha256, List.of(groups));
+        this(planSha256, List.of(groups), null);
     }
 
     /** These are exactly the original SDK group's metadata and descriptor hashes. */
@@ -59,8 +71,11 @@ public record LanceOrdinaryPlanResult(String planSha256, List<GroupFact> groups)
             LanceCompactionAuthority.StageSource original, LanceOrdinaryRewriteGroup.Profile profile) {
         Objects.requireNonNull(profile);
         var source = original.accepted();
-        if (original.btreeContributor().isPresent()) {
-            throw new IllegalArgumentException("An indexed rewrite cannot emit an ordinary SDK plan");
+        if (!Objects.equals(original.btreeContributor().orElse(null), btreeContributor)) {
+            throw new IllegalArgumentException("Native SDK plan differs from its original BTree source");
+        }
+        if (btreeContributor != null && groups.size() != 1) {
+            throw new IllegalArgumentException("Recorded BTree SDK plan requires exactly one bounded rewrite group");
         }
         if (!request.table().format().equals("LANCE") || !request.table().formatTableUuid().equals(source.getTableId())
                 || !request.table().location().equals(source.getDatasetUri())
@@ -76,9 +91,10 @@ public record LanceOrdinaryPlanResult(String planSha256, List<GroupFact> groups)
             files = Math.addExact(files, group.inputFiles());
             bytes = Math.addExact(bytes, group.inputBytes());
         }
-        long retainedBytes = original.orderedReceipts().stream().skip(1)
-                .mapToLong(v -> v.getRevision().getSizeBytes()).reduce(0, Math::addExact);
-        if (files > original.orderedReceipts().size() - 1L || bytes > retainedBytes) {
+        var data = original.orderedReceipts().stream().skip(1)
+                .filter(member -> btreeContributor == null || member.getRelativePath().startsWith("data/")).toList();
+        long retainedBytes = data.stream().mapToLong(v -> v.getRevision().getSizeBytes()).reduce(0, Math::addExact);
+        if (files > data.size() || bytes > retainedBytes) {
             throw new IllegalArgumentException("Ordinary SDK plan exceeds the complete original source inventory");
         }
         String manifest = HexFormat.of().formatHex(source.getManifestSha256().getDigest().toByteArray());
@@ -87,7 +103,8 @@ public record LanceOrdinaryPlanResult(String planSha256, List<GroupFact> groups)
         var work = new ArrayList<CompactionPlan.Group>(groups.size());
         for (var group : groups) {
             var reference = new LanceOrdinaryRewriteGroup(manifest, planSha256, group.ordinal(), group.taskSha256(),
-                    group.inventorySha256(), group.inputFiles(), group.inputBytes(), group.physicalRows(), profile);
+                    group.inventorySha256(), group.inputFiles(), group.inputBytes(), group.physicalRows(), profile,
+                    btreeContributor);
             work.add(new CompactionPlan.Group(group.ordinal(), scope, group.inventorySha256(),
                     reference.inputReference(), group.inputFiles(), group.inputBytes(), profile.nativeBytes()));
         }

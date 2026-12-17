@@ -92,13 +92,15 @@ public final class LanceCompactionStageExchange {
         public LanceCompactionAuthority.StageSource open(CompactionStageRequest issued) {
             var decoded = decode(issued.locator(), issued.catalogBinding(), issued.key(),
                     issued.attempt().plan().table());
-            var group = LanceOrdinaryRewriteGroup.fromAttempt(issued.attempt());
+            var group = LanceOrdinaryRewriteGroup.fromRecordedAttempt(issued.attempt());
             if (!group.sourceManifestSha256().equals(
                     HexFormat.of().formatHex(decoded.reference().manifestSha256()))) {
                 throw new IllegalArgumentException("Original rewrite receipt differs from its issued group manifest");
             }
-            return LanceCompactionAuthority.StageSource.complete(decoded.reference(), issued, decoded.closure(),
+            var source = LanceCompactionAuthority.StageSource.complete(decoded.reference(), issued, decoded.closure(),
                     decoded.members());
+            var btree = group.btreeContributor();
+            return btree == null ? source : source.reopenOriginalBTree(btree);
         }
 
         Decoded decode(CompactionStageLocator expected, CatalogExecutionBinding catalog, SourceTableKey key,
