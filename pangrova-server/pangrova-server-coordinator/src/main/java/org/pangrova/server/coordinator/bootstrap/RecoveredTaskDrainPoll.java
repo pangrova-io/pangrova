@@ -261,8 +261,15 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
             if (result.isSuccess()) {
                 // Recovery's transport validates the original admission seal. Required
                 // observers must persist this exact proof before the journal retires it.
-                recoveredDrainObserver.accept(result.executionDrainReceipt());
-                receipts.add(new DrainReceipt(attempt.rowId(), result.executionDrainReceipt().toByteArray()));
+                try {
+                    var proof = result.executionDrainReceipt();
+                    recoveredDrainObserver.accept(proof);
+                    receipts.add(new DrainReceipt(attempt.rowId(), proof.toByteArray()));
+                } catch (RuntimeException | LinkageError failure) {
+                    // This proof is not retained, but the other exact Worker receipts are still valid.
+                    LOG.debug("event=recovered_task_drain_observer_pending queryId={} taskId={}",
+                            attempt.event().queryId(), attempt.event().taskId(), failure);
+                }
             } else {
                 LOG.debug("event=recovered_task_drain_pending queryId={} taskId={} status={} reason={}",
                         attempt.event().queryId(), attempt.event().taskId(), result.status(), result.errorMessage());
@@ -318,7 +325,7 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
                 }
                 return result != null ? result : SchedulerCancelResult.failed("Missing drain result", true);
             });
-        } catch (RuntimeException failure) {
+        } catch (RuntimeException | LinkageError failure) {
             return CompletableFuture.completedFuture(SchedulerCancelResult.failed(failure.toString(), true));
         }
     }

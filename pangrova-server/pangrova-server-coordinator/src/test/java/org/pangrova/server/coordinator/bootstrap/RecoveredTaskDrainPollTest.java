@@ -67,14 +67,56 @@ class RecoveredTaskDrainPollTest {
             if (event.taskId().equals("1")) throw new IllegalStateException("control request unavailable");
             if (event.taskId().equals("2")) return CompletableFuture.failedFuture(
                     new IllegalStateException("control response unavailable"));
+            if (event.taskId().equals("3")) throw new NoClassDefFoundError("Worker transport unavailable");
             return CompletableFuture.completedFuture(SchedulerCancelResult.drained(receipt));
         }, anchor -> true, executor, 25)) {
             poll.start(scheduler);
             poll.track(List.of(claim));
             await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
-                    assertThat(journal.retained).hasSize(RecoveredTaskDrainJournal.PAGE_SIZE - 1));
-            assertThat(journal.retained).doesNotContain(1L, 2L)
+                    assertThat(journal.retained).hasSize(RecoveredTaskDrainJournal.PAGE_SIZE - 2));
+            assertThat(journal.retained).doesNotContain(1L, 2L, 3L)
                     .contains((long) RecoveredTaskDrainJournal.PAGE_SIZE + 1);
+        } finally {
+            executor.shutdownNow();
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
+    void observerFailureCannotDiscardIndependentlyVerifiedPeersInTheSameOrLaterPage() {
+        var journal = new RecordingJournal();
+        var claim = claim("execution", 2);
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var executor = Executors.newSingleThreadExecutor();
+        var allowOriginal = new java.util.concurrent.atomic.AtomicBoolean();
+        var observed = new ConcurrentLinkedQueue<String>();
+        var retire = new CompletableFuture<ExecutionAnchor>();
+        try (var poll = new RecoveredTaskDrainPoll(journal, event -> {
+            observed.add(event.taskId());
+            return CompletableFuture.completedFuture(SchedulerCancelResult.drained(TaskReport.newBuilder()
+                    .setAttempt(org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setTaskId(event.taskId()))
+                    .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED)
+                    .build()));
+        }, anchor -> {
+            retire.complete(anchor);
+            return true;
+        }, executor, 25, proof -> {
+            if (proof.getAttempt().getTaskId().equals("1") && !allowOriginal.get()) {
+                throw new IllegalStateException("Original attempt observer unavailable");
+            }
+        })) {
+            poll.start(scheduler);
+            poll.track(List.of(claim));
+            await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
+                    assertThat(journal.retained).hasSize(RecoveredTaskDrainJournal.PAGE_SIZE));
+            assertThat(journal.retained).doesNotContain(1L)
+                    .contains(2L, (long) RecoveredTaskDrainJournal.PAGE_SIZE + 1);
+            assertThat(retire).isNotDone();
+            allowOriginal.set(true);
+            await().atMost(Duration.ofSeconds(3)).until(retire::isDone);
+            assertThat(retire.join()).isEqualTo(claim);
+            assertThat(journal.retained).hasSize(RecoveredTaskDrainJournal.PAGE_SIZE + 1).contains(1L);
+            assertThat(observed.stream().filter("2"::equals).count()).isOne();
         } finally {
             executor.shutdownNow();
             scheduler.shutdownNow();
