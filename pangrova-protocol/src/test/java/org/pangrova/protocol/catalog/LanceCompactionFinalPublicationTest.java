@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 
 import java.lang.reflect.Proxy;
 import java.time.Instant;
@@ -96,15 +97,26 @@ class LanceCompactionFinalPublicationTest {
         var session = (MaintenanceStageObjectAuthority.Session) Proxy.newProxyInstance(
                 MaintenanceStageObjectAuthority.Session.class.getClassLoader(),
                 new Class<?>[] {MaintenanceStageObjectAuthority.Session.class}, (proxy, method, args) ->
-                        switch (method.getName()) {
-                            case "requireActive" -> {
-                                gates.incrementAndGet();
-                                yield null;
-                            }
-                            case "verifiedOutputs" -> available;
-                            default -> throw new AssertionError("Must only reopen verified outputs: " + method);
-                        });
-        return new LanceCompactionAuthority.FinalPublication(reservation, timestamp, session, List::of);
+                switch (method.getName()) {
+                    case "requireActive" -> {
+                        gates.incrementAndGet();
+                        yield null;
+                    }
+                    case "verifiedOutputs" -> available;
+                    default -> throw new AssertionError("Must only reopen verified outputs: " + method);
+                });
+        return new LanceCompactionAuthority.FinalPublication(reservation, timestamp, session,
+                () -> available.stream().map(receipt -> {
+                    var revision = receipt.revision();
+                    var target = new ExactObjectRevision.Target(revision.provider(), revision.scopeSha256(),
+                            revision.objectKey(), revision.sizeBytes());
+                    var output = new MaintenanceStageObjectAuthority.Output(receipt.uri(), revision.sizeBytes(),
+                            receipt.sha256());
+                    var slot = new MaintenanceStageObjectAuthority.Slot(
+                            UUID.randomUUID(), reservation.fingerprint(), output, target);
+                    return new MaintenanceStageObjectAuthority.Recorded(
+                            slot, CatalogWriteObjectState.VERIFIED, Optional.of(revision));
+                }).toList());
     }
 
     private static SourcePublicationReservation reservation() {

@@ -440,6 +440,18 @@ class LanceOrdinaryPlanResultTest {
         var catalogPublication = LanceCompactionFinalPublicationTest.publication(reservation,
                 Instant.ofEpochSecond(1_700_000_000), new AtomicInteger(), settled);
         var owned = catalogPublication.verifyIndexedMetadata(proof.inventory(), List.of(data, transaction, manifest));
+        var lostSlot = new LanceCompactionAuthority.FinalPublication(reservation, catalogPublication.startedAt(),
+                catalogPublication.objects(), () -> catalogPublication.reopenOriginalOutputs().subList(0, 2));
+        assertThatThrownBy(() -> lostSlot.verifyIndexedMetadata(proof.inventory(), settled))
+                .hasMessageContaining("lacks its original slot roster");
+        var early = catalogPublication.reopenOriginalOutputs().get(0);
+        var wrongState = new MaintenanceStageObjectAuthority.Recorded(early.slot(),
+                org.pangrova.protocol.catalog.enums.CatalogWriteObjectState.ACKNOWLEDGED, early.revision());
+        var notVerified = new LanceCompactionAuthority.FinalPublication(reservation, catalogPublication.startedAt(),
+                catalogPublication.objects(), () -> List.of(wrongState, catalogPublication.reopenOriginalOutputs().get(1),
+                        catalogPublication.reopenOriginalOutputs().get(2)));
+        assertThatThrownBy(() -> notVerified.verifyIndexedMetadata(proof.inventory(), settled))
+                .hasMessageContaining("differs from its original verified slots");
         assertThat(owned.metadata().manifest()).isEqualTo(manifest);
         assertThat(owned.indexMembers()).containsExactly(data);
         assertThat(owned.inventorySha256()).isEqualTo(proof.inventory().verifyJoined(settled, settled));

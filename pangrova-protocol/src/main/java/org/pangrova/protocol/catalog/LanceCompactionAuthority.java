@@ -580,8 +580,7 @@ public interface LanceCompactionAuthority {
             if (!identity.equals(proposal.index().finalIdentity())) {
                 throw new IllegalArgumentException("Indexed outputs belong to a different final publication");
             }
-            objects.requireActive();
-            var verified = List.copyOf(objects.verifiedOutputs());
+            var verified = proposal.requireVerifiedSlots(reopenOriginalOutputs());
             String digest = proposal.verifyJoined(verified, observed);
             var manifest = identity.requireObject(verified, identity.manifestUri(), Optional.empty());
             var transaction = identity.requireObject(verified, identity.transactionUri(), Optional.empty());

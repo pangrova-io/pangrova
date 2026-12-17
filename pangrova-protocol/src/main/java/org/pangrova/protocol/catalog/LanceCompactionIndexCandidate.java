@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Output;
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -147,6 +148,26 @@ public final class LanceCompactionIndexCandidate {
 
         public LanceCompactionIndexCandidate index() { return index; }
         public List<Output> outputs() { return outputs; }
+
+        /** Rebuild receipt evidence from the original slots, not from the producer reply. */
+        List<ExactReceipt> requireVerifiedSlots(List<MaintenanceStageObjectAuthority.Recorded> slots) {
+            if (slots.size() != outputs.size()) {
+                throw new IllegalArgumentException("Indexed publication lacks its original slot roster");
+            }
+            var ordered = slots.stream().sorted(Comparator.comparing(row -> row.slot().output().uri())).toList();
+            var receipts = new ArrayList<ExactReceipt>(outputs.size());
+            for (int i = 0; i < outputs.size(); i++) {
+                var row = ordered.get(i);
+                var output = outputs.get(i);
+                if (!row.slot().originalAttemptSha256().equals(index.finalIdentity.intentSha256())
+                        || !row.slot().output().equals(output)
+                        || row.state() != CatalogWriteObjectState.VERIFIED) {
+                    throw new IllegalArgumentException("Indexed publication differs from its original verified slots");
+                }
+                receipts.add(new ExactReceipt(output.uri(), row.revision().orElseThrow(), output.sha256()));
+            }
+            return List.copyOf(receipts);
+        }
 
         /** Requires the same immutable provider receipts for every generated object, including the metadata pair. */
         public String verifyJoined(List<ExactReceipt> ledger, List<ExactReceipt> observer) {
