@@ -20,6 +20,7 @@ import java.nio.file.Path;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -45,12 +46,13 @@ final class PublishedLanceSchemaOracle {
         assertThat(added.get(2)).isGreaterThan(java.util.Collections.max(original));
     }
 
-    static Path verifyBtree(DataSource database, String catalog, long version, S3Client s3,
-            Path parent, boolean indexed) throws Exception {
-        var names = List.of("id", "score", "payload");
-        var ids = read(database, catalog, version, s3, parent, names, true);
-        assertThat(ids).hasSize(3);
-        var root = parent.resolve(Long.toString(version));
+    record BtreeSnapshot(Path manifest, Map<Long, LanceBtreeRowsOracle.Row> rows) {}
+
+    static BtreeSnapshot observeBtree(DataSource database, String catalog, long version, S3Client s3,
+            Path parent, boolean indexed, Map<Long, Long> expectedScores) throws Exception {
+        var root = Files.createDirectory(parent.resolve(Long.toString(version)));
+        copySnapshot(database, catalog, version, s3, root);
+        var observed = LanceBtreeRowsOracle.read(root, version, expectedScores);
         // Java SDK 0.39 does not enumerate the Lance 15 scalar index. Check both generations
         // with the pinned independent SDK, including fragment coverage and the executed predicate.
         var python = System.getProperty("pangrova.e2e.lance.python", "python3");
@@ -71,10 +73,11 @@ final class PublishedLanceSchemaOracle {
                 plan = scan.explain_plan(True)
                 assert ("ScalarIndexQuery:" in plan) == indexed, plan
                 assert scan.to_table().to_pylist() == [{"score": 22}]
+                print("BTREE_FRAGMENT_COUNT", len(ds.get_fragments()))
                 print("Lance SDK", lance.__version__, plan)
                 """, root.toString(), Long.toString(version), Boolean.toString(indexed))
                 .redirectErrorStream(true).redirectOutput(report.toFile()).start();
-        return checkedManifest(root, report, process, indexed);
+        return new BtreeSnapshot(checkedManifest(root, report, process, indexed), observed);
     }
 
     static Path verifySearch(DataSource database, String catalog, long version, S3Client s3,

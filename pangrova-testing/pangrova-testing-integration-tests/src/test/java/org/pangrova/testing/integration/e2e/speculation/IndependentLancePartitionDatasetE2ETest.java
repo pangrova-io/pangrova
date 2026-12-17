@@ -164,14 +164,18 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.command("INSERT INTO " + SOURCE + " VALUES (1, 10, 100), (2, 22, 100)", FLIGHT);
                 var db = processes.metadataDataSource();
                 long before = acceptedVersion(db);
-                var original = PublishedLanceSchemaOracle.verifyBtree(db, CATALOG, before, s3, oracle, false);
-                processes.restartWithScalarIndexPair(original);
+                var expectedScores = Map.of(1L, 10L, 2L, 22L);
+                var original = PublishedLanceSchemaOracle.observeBtree(
+                        db, CATALOG, before, s3, oracle, false, expectedScores);
+                processes.restartWithScalarIndexPair(original.manifest());
                 String ddl = "CREATE INDEX by_id ON " + SOURCE
                         + " (id) USING BTREE WITH ('storage'='format','snapshot'='" + before + "')";
                 var result = processes.query(ddl, FLIGHT);
                 assertThat(result.output()).contains("by_id", "PUBLISHED");
                 assertThat(acceptedVersion(db)).isEqualTo(before + 1);
-                PublishedLanceSchemaOracle.verifyBtree(db, CATALOG, before + 1, s3, oracle, true);
+                var indexed = PublishedLanceSchemaOracle.observeBtree(
+                        db, CATALOG, before + 1, s3, oracle, true, expectedScores);
+                assertThat(indexed.rows()).isEqualTo(original.rows());
                 observe.set(true);
                 processes.restartWithScalarReader(oracle.resolve("btree-" + (before + 1) + ".log"));
                 assertThat(acceptedVersion(db)).isEqualTo(before + 1);
