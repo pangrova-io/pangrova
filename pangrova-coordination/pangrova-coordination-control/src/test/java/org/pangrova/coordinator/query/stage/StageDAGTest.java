@@ -15,6 +15,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -156,6 +160,33 @@ class StageDAGTest {
             Stage stage = dag.findStage(producer);
             stage.onTaskFailed("original-" + producer, failure);
             assertThat(stage.tryRestartFailedGeneration(0, 2, failure.errorCode())).isFalse();
+        }
+    }
+
+    @Test
+    void fanInAdmissionAndProducerRestartCannotBothWin() throws Exception {
+        var dag = threeInputDag();
+        for (int producer = 0; producer < 3; producer++) {
+            startProducer(dag.findStage(producer), "original-" + producer);
+        }
+        var start = new CyclicBarrier(2);
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var admission = executor.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return dag.admitInputs(3);
+            });
+            var restart = executor.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                var first = dag.findStage(0);
+                var failure = upstreamConnectionLoss();
+                first.onTaskFailed("original-0", failure);
+                return first.tryRestartFailedGeneration(0, 2, failure.errorCode());
+            });
+            assertThat(admission.get(5, TimeUnit.SECONDS))
+                    .isNotEqualTo(restart.get(5, TimeUnit.SECONDS));
+        } finally {
+            executor.shutdownNow();
         }
     }
 

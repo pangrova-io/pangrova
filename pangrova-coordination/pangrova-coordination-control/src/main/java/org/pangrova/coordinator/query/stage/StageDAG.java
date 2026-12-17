@@ -155,8 +155,10 @@ public record StageDAG(
      */
     public StageDAG withStages(String queryId) {
         checkNotNull(queryId, "queryId must not be null");
+        // Admission and generation updates across this DAG share one in-memory lifecycle boundary.
+        var lifecycle = new Object();
         List<Stage> entities = stages.stream()
-                .map(node -> Stage.create(node, queryId))
+                .map(node -> Stage.create(node, queryId, lifecycle))
                 .toList();
         return new StageDAG(entities, stages, edges, stageEdges, buildEntityIndex(entities),
                 stageNodeIndex, downstreamIndex, runtimeFilters, incomingStageEdges, outgoingStageEdges);
