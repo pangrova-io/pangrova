@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import javax.sql.DataSource;
@@ -18,8 +19,10 @@ import org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
+import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.journal.QueryStateEvent;
 import org.pangrova.persistence.query.api.exception.JournalWriteException;
+import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
@@ -29,7 +32,8 @@ import org.pangrova.query.api.session.JournalSessionPayload;
 
 /** PostgreSQL journal with one query-fair, per-query ordered commit owner and retryable actual SQL drain. */
 @ThreadSafe
-public final class JdbcQueryStateJournal implements QueryStateJournal, RecoveredTaskDrainJournal {
+public final class JdbcQueryStateJournal
+        implements QueryStateJournal, RecoveredTaskDrainJournal, LiveReadCheckpointJournal {
     private static final long DRAIN_MS = 5000;
     private static final int MAX_EXPIRED_ACCEPTANCES_PER_SWEEP = 1000;
     private final DataSource dataSource;
@@ -119,6 +123,119 @@ public final class JdbcQueryStateJournal implements QueryStateJournal, Recovered
     @Override public void appendTaskEventSync(TaskStateEvent event) {
         var owner = pending.admit(new JournalPendingWrites.Write(pending, event), true);
         await(owner.attempt());
+    }
+
+    @Override public boolean freezeLiveReadCheckpoint(ExecutionAnchor owner, UUID eventId, byte[] checkpoint) {
+        Objects.requireNonNull(owner, "original execution owner");
+        Objects.requireNonNull(eventId, "original acceptance event");
+        Objects.requireNonNull(checkpoint, "original read checkpoint");
+        if (checkpoint.length == 0 || checkpoint.length > MAX_CHECKPOINT_BYTES) {
+            throw new IllegalArgumentException("Invalid live read checkpoint length");
+        }
+        if (processIdentity != null && !processIdentity.incarnationId().equals(owner.ownerIncarnation())) {
+            return false;
+        }
+        var exact = checkpoint.clone();
+        try {
+            return pending.enterIssuance(owner.executionId()).perform(dataSource,
+                    connection -> JournalLiveReadCheckpointSql.commit(connection, owner, eventId, exact));
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to freeze original live read checkpoint", failure);
+        }
+    }
+
+    @Override public boolean recordOriginalShuffle(ExecutionAnchor owner, UUID eventId, int stage, long epoch,
+            byte[] registration, byte[] publication) {
+        Objects.requireNonNull(owner, "original execution owner");
+        Objects.requireNonNull(eventId, "original acceptance event");
+        if (processIdentity != null && !processIdentity.incarnationId().equals(owner.ownerIncarnation())) {
+            return false;
+        }
+        JournalLiveShuffleEvidenceSql.requireBounded(stage, epoch, registration, publication);
+        var original = registration.clone();
+        var finalized = publication == null ? null : publication.clone();
+        try {
+            return pending.enterIssuance(owner.executionId()).perform(dataSource,
+                    connection -> JournalLiveReadCheckpointSql.commitOriginalEvidence(connection,
+                            () -> JournalLiveShuffleEvidenceSql.record(
+                                    connection, owner, eventId, stage, epoch, original, finalized)));
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to record original live shuffle evidence", failure);
+        }
+    }
+
+    @Override public Optional<LiveReadCheckpointJournal.Checkpoint> observeLiveReadCheckpoint(
+            ExecutionAnchor claim, String tenant, QueryAcceptanceRequest retry) {
+        Objects.requireNonNull(claim, "current recovery claim");
+        Objects.requireNonNull(retry, "fresh authenticated retry");
+        if (processIdentity != null && !processIdentity.incarnationId().equals(claim.ownerIncarnation())) {
+            return Optional.empty();
+        }
+        try {
+            return pending.enterSql().perform(dataSource,
+                    connection -> JournalLiveReadCheckpointSql.observe(connection, claim, tenant, retry));
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to read original live query checkpoint", failure);
+        }
+    }
+
+    @Override public boolean mayAwaitOriginalReadRetry(ExecutionAnchor claim) {
+        Objects.requireNonNull(claim, "exact current recovery claim");
+        if (processIdentity != null && !processIdentity.incarnationId().equals(claim.ownerIncarnation())) return false;
+        try {
+            return pending.enterSql().perform(dataSource, connection ->
+                    JournalLiveReadCheckpointSql.mayAwaitRetry(connection, claim));
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to observe readiness for original read retry", failure);
+        }
+    }
+
+    @Override public boolean prepareRecoveredReadIntent(ExecutionAnchor claim, String tenant,
+            QueryAcceptanceRequest retry, Checkpoint witnessed, byte[] canonicalIntent) {
+        Objects.requireNonNull(claim, "exact current recovery claim");
+        Objects.requireNonNull(retry, "fresh authenticated retry");
+        Objects.requireNonNull(witnessed, "original read observations");
+        if (processIdentity != null && !processIdentity.incarnationId().equals(claim.ownerIncarnation())) return false;
+        if (canonicalIntent == null || canonicalIntent.length == 0 || canonicalIntent.length > MAX_CHECKPOINT_BYTES) {
+            throw new IllegalArgumentException("Original result intent exceeds its bound");
+        }
+        var exact = canonicalIntent.clone();
+        try {
+            return pending.enterIssuance(claim.executionId()).perform(dataSource,
+                    connection -> JournalLiveReadCheckpointSql.prepareReadIntent(
+                            connection, claim, tenant, retry, witnessed, exact));
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to prepare the original result read intent", failure);
+        }
+    }
+
+    @Override public boolean issueRecoveredResult(ExecutionAnchor claim, String tenant, QueryAcceptanceRequest retry,
+            Checkpoint witnessed, int resultStage, List<TaskStateEvent> events) {
+        Objects.requireNonNull(claim, "exact current recovery claim");
+        Objects.requireNonNull(retry, "fresh authenticated retry");
+        Objects.requireNonNull(witnessed, "original read observations");
+        var cohort = QueryStateJournal.requireTaskIssuanceCohort(events);
+        if (processIdentity != null && !processIdentity.incarnationId().equals(claim.ownerIncarnation())) return false;
+        if (resultStage < 0 || cohort.stream().anyMatch(event -> !isRecoveredResultTask(event, claim, resultStage))) {
+            throw new IllegalArgumentException("Recovered result may only issue its exact read-only output cohort");
+        }
+        try {
+            return pending.enterIssuance(claim.executionId()).perform(dataSource,
+                    connection -> JournalLiveReadCheckpointSql.issueResult(
+                            connection, claim, tenant, retry, witnessed, resultStage, cohort));
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to issue previously untouched query result", failure);
+        }
+    }
+
+    private static boolean isRecoveredResultTask(TaskStateEvent task, ExecutionAnchor claim, int resultStage) {
+        var fact = task.issuance();
+        return task.stageId() == resultStage && task.queryId().equals(claim.executionId())
+                && task.context().coordinatorId().equals(claim.ownerId())
+                && fact.ownerIncarnation().equals(claim.ownerIncarnation())
+                && fact.fencingToken() == claim.fencingToken()
+                && fact.physicalWrite() == null && fact.managedSourceReads() == null
+                && fact.drainIdentity() != null && fact.drainIdentity().remoteShuffle();
     }
 
     @Override public void appendTaskIssuancesSync(List<TaskStateEvent> events) {
@@ -219,6 +336,36 @@ public final class JdbcQueryStateJournal implements QueryStateJournal, Recovered
             return pending.enterSql().perform(dataSource, connection -> JournalTaskDrainSql.confirm(connection, claim));
         } catch (SQLException failure) {
             throw JournalPendingWrites.failure("Failed to confirm predecessor exit", failure);
+        }
+    }
+
+    @Override public boolean retainJoinedResultExit(String executionId, String taskId, String incarnation, long fence,
+            String attemptSha256, byte[] compactReceipt) {
+        byte[] proof = Objects.requireNonNull(compactReceipt, "compact result exit receipt").clone();
+        if (proof.length == 0 || proof.length > RecoveredTaskDrainJournal.MAX_RECEIPT_BYTES) {
+            throw new IllegalArgumentException("Invalid compact result exit receipt");
+        }
+        if (processIdentity != null && !processIdentity.incarnationId().equals(incarnation)) return false;
+        try {
+            return pending.enterSql().perform(dataSource, connection ->
+                    JournalLiveReadCheckpointSql.commitOriginalEvidence(connection,
+                            () -> JournalRecoveredResultDrainSql.retain(connection, executionId, taskId, incarnation,
+                                    fence, attemptSha256, proof)));
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to retain original result exit", failure);
+        }
+    }
+
+    @Override public RecoveredTaskDrainOutcome confirmJoinedResultDrains(ExecutionAnchor claim) {
+        Objects.requireNonNull(claim, "exact current recovery claim");
+        if (processIdentity != null && !processIdentity.incarnationId().equals(claim.ownerIncarnation())) {
+            return RecoveredTaskDrainOutcome.LOST_CLAIM;
+        }
+        try {
+            return pending.enterSql().perform(dataSource,
+                    connection -> JournalTaskDrainSql.confirm(connection, claim, true));
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to confirm original result exit", failure);
         }
     }
 

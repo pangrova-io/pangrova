@@ -74,7 +74,7 @@ final class JournalTaskDrainSql {
     // issuance that held FOR SHARE before our lock must be visible to the proof.
     // The same proof authorizes handoff of staged files for the fenced abort fingerprint.
     private static final String LOCK_CLAIM = CLAIM + " FOR UPDATE";
-    private static final String CONFIRM = """
+    private static final String DRAIN_OUTCOME = """
             WITH claim AS MATERIALIZED (
             """ + CLAIM + """
                 AND expires_at > clock_timestamp() AND recovery_drain_state IN (1, 2)
@@ -87,6 +87,8 @@ final class JournalTaskDrainSql {
             ), write_state AS MATERIALIZED (
                 SELECT w.query_id, w.commit_fingerprint, w.state, w.staging_drain_token, w.execution_fencing_token
                 FROM write_commit_journal w JOIN claim c ON w.query_id = c.execution_id
+            ), current_exits AS MATERIALIZED (
+                SELECT * FROM unnest(?::bigint[]) AS verified(id)
             ), outcome AS MATERIALIZED (
                 SELECT CASE
                     WHEN NOT EXISTS (SELECT 1 FROM claim) THEN 'LOST_CLAIM'
@@ -113,8 +115,15 @@ final class JournalTaskDrainSql {
                               WHERE q.state = 'QUEUED'
                           )) OR EXISTS (
                              SELECT 1 FROM task_state_journal t JOIN claim c ON t.query_id = c.execution_id
-                             WHERE t.owner_fencing_token >= c.fencing_token
-                                OR (t.admission_seal IS NULL AND NOT EXISTS (
+                             WHERE (t.owner_fencing_token >= c.fencing_token AND NOT EXISTS (
+                                    SELECT 1 FROM current_exits x JOIN task_state_journal issued ON issued.id=x.id
+                                    WHERE issued.query_id = t.query_id AND issued.task_id = t.task_id
+                                      AND issued.worker_id = t.worker_id AND issued.stage_id = t.stage_id
+                                      AND issued.coordinator_id = t.coordinator_id
+                                      AND issued.owner_incarnation = t.owner_incarnation
+                                      AND issued.owner_fencing_token = t.owner_fencing_token
+                                      AND (t.admission_seal IS NULL OR issued.id = t.id)
+                                )) OR (t.admission_seal IS NULL AND NOT EXISTS (
                                     SELECT 1 FROM task_state_journal issued
                                     WHERE issued.query_id = t.query_id AND issued.task_id = t.task_id
                                       AND issued.worker_id = t.worker_id AND issued.stage_id = t.stage_id
@@ -138,7 +147,12 @@ final class JournalTaskDrainSql {
                     ) THEN 'PENDING_WRITE'
                     ELSE 'CONFIRMED'
                 END AS state FROM evidence
-            ), staging_handoff AS (
+            )
+            """;
+
+    private static final String OBSERVE_DRAIN = DRAIN_OUTCOME + "SELECT state FROM outcome";
+    private static final String CONFIRM = DRAIN_OUTCOME + """
+            , staging_handoff AS (
                 UPDATE write_commit_journal w SET staging_drain_token = c.fencing_token,
                     staging_observed_due_at = clock_timestamp()
                 FROM claim c, outcome o, write_state original
@@ -248,7 +262,29 @@ final class JournalTaskDrainSql {
         }
     }
 
+    /** Caller holds the exact authenticated recovery claim for this lookup. No terminal is appended. */
+    static RecoveredTaskDrainOutcome observeUnderClaim(Connection connection, ExecutionAnchor claim)
+            throws SQLException {
+        if (connection.getAutoCommit()) {
+            throw new IllegalArgumentException("Drain observation requires the locked recovery claim");
+        }
+        try (var statement = connection.prepareStatement(OBSERVE_DRAIN);
+                var arrays = new JournalSqlArrays(connection)) {
+            bindClaim(statement, claim);
+            arrays.bind(statement, FENCE_PARAMETERS + 1, "bigint", new Long[0]);
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) throw new SQLException("Task drain observation returned no outcome");
+                return RecoveredTaskDrainOutcome.valueOf(rows.getString(1));
+            }
+        }
+    }
+
     static RecoveredTaskDrainOutcome confirm(Connection connection, ExecutionAnchor claim)
+            throws SQLException {
+        return confirm(connection, claim, false);
+    }
+
+    static RecoveredTaskDrainOutcome confirm(Connection connection, ExecutionAnchor claim, boolean joinedResult)
             throws SQLException {
         connection.setAutoCommit(false);
         try (var lock = connection.prepareStatement(LOCK_CLAIM)) {
@@ -261,8 +297,16 @@ final class JournalTaskDrainSql {
             }
             RecoveredTaskDrainOutcome outcome;
             java.util.UUID terminalEvent;
-            try (var statement = connection.prepareStatement(CONFIRM)) {
+            var currentRows = joinedResult ? JournalRecoveredResultDrainSql.provenResultRows(connection, claim)
+                    : List.<Long>of();
+            if (joinedResult && currentRows.isEmpty()) {
+                connection.rollback();
+                return RecoveredTaskDrainOutcome.PENDING_RECEIPTS;
+            }
+            try (var statement = connection.prepareStatement(CONFIRM);
+                    var arrays = new JournalSqlArrays(connection)) {
                 bindClaim(statement, claim);
+                arrays.bind(statement, FENCE_PARAMETERS + 1, "bigint", currentRows.toArray(Long[]::new));
                 try (var rows = statement.executeQuery()) {
                     if (!rows.next()) throw new SQLException("Task drain proof returned no outcome");
                     outcome = RecoveredTaskDrainOutcome.valueOf(rows.getString(1));
