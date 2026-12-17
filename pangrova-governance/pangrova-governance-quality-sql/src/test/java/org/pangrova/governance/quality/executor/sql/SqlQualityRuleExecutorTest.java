@@ -64,8 +64,9 @@ class SqlQualityRuleExecutorTest {
         });
         assertThatThrownBy(() -> executor.execute(rule("col > 0", false)))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> executor.execute(rule(" ", true)))
-                .isInstanceOf(GovernanceQueryException.class);
+        assertThatThrownBy(() -> rule(" ", true))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("checkExpression");
     }
 
     @Test

@@ -260,6 +260,10 @@ SELECT * FROM system.lineage.path(
 > present in the parser and are not wired into SQL statement dispatch. The syntax
 > below is therefore target design rather than an available SQL surface.
 >
+> Rule definitions fail closed at construction: a non-positive rule ID, blank
+> name/catalog/schema/table/expression, or missing severity is rejected before
+> persistence, scheduling or query admission.
+>
 > The production coordinator installs `CoordinatorQualityQueryRunner` behind
 > `SqlQualityRuleExecutor` once the ordinary query runtime and tenant authority
 > exist. Each rule re-validates its stable table UUID against the live ACTIVE
