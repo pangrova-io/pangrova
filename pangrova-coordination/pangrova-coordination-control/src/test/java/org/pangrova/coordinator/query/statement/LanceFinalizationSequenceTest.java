@@ -5,6 +5,8 @@ import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsParameters;
 import com.sun.net.httpserver.HttpsServer;
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
@@ -16,6 +18,7 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
@@ -23,6 +26,9 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.AcceptedSourceClosure;
+import org.pangrova.protocol.catalog.LanceCompactionIndexCandidate;
+import org.pangrova.protocol.catalog.LanceOriginalSourceInventory;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
@@ -145,6 +151,71 @@ class LanceFinalizationSequenceTest {
         LanceFinalizationOriginalObjects.execute(publication, LanceFinalizationRole.PRODUCER,
                 new LanceFinalizationObjectExchange.Call(producer, LanceCompactionStageOperation.RESERVE, wire));
         assertThat(operations).containsExactly("requireActive", "requireActive", "reserveAll");
+    }
+
+    @Test
+    void indexedOriginalSlotsRequireTheAssignedProducerAndTypedReservation() throws Exception {
+        var fixture = new Fixture(false, false);
+        var source = indexedSource(fixture);
+        var reserved = new ArrayList<LanceCompactionIndexCandidate.CompleteInventory>();
+        var objects = port(LanceCompactionAuthority.IndexedFinalObjects.class, (ignored, method, args) -> {
+            return switch (method.getName()) {
+                case "requireActive" -> null;
+                case "reserveIndexedAll" -> {
+                    reserved.add((LanceCompactionIndexCandidate.CompleteInventory) args[0]);
+                    yield List.of();
+                }
+                default -> throw new AssertionError(method);
+            };
+        });
+        var publication = new LanceCompactionAuthority.FinalPublication(
+                fixture.producer.reservation(), Instant.ofEpochSecond(123), objects, List::of);
+        var identity = publication.identity();
+        var successor = UUID.randomUUID();
+        var metadata = new LanceCompactionFinalJoin.Metadata(identity.manifestUri(), 10, BASE);
+        var transaction = new LanceCompactionFinalJoin.Metadata(identity.transactionUri(), 10, REQUEST);
+        var index = new LanceCompactionFinalJoin.RemappedIndex(successor, 17, List.of(
+                new MaintenanceStageObjectAuthority.Output(ROOT + "/_indices/" + successor + "/pages.lance", 10, BASE)));
+        var reserve = new LanceFinalizationObjectExchange.IndexedReserve(metadata, transaction, index);
+        var observer = invocation(LanceFinalizationRole.OBSERVER);
+        var mutate = new LanceFinalizationObjectExchange.Call(
+                LanceCompactionFinalCommand.from(LanceFinalizationRole.OBSERVER, observer),
+                LanceCompactionStageOperation.RESERVE, CompactionStageFrames.value(reserve));
+        assertThatThrownBy(() -> LanceFinalizationOriginalObjects.execute(
+                publication, LanceFinalizationRole.OBSERVER, mutate, source)).hasMessageContaining("original role");
+        assertThat(reserved).isEmpty();
+        var producer = invocation(LanceFinalizationRole.PRODUCER);
+        var open = new LanceFinalizationObjectExchange.Call(
+                LanceCompactionFinalCommand.from(LanceFinalizationRole.PRODUCER, producer),
+                LanceCompactionStageOperation.RESERVE, CompactionStageFrames.value(reserve));
+        LanceFinalizationOriginalObjects.execute(publication, LanceFinalizationRole.PRODUCER, open, source);
+        assertThat(reserved).singleElement().satisfies(bound -> {
+            assertThat(bound.outputs()).hasSize(3);
+            assertThat(bound.index().successor()).isEqualTo(successor);
+        });
+    }
+
+    private static LanceCompactionAuthority.StageSource indexedSource(Fixture fixture) throws Exception {
+        var reference = fixture.snapshot.reference();
+        var segment = UUID.randomUUID();
+        var original = exactRead("_indices/" + segment + "/pages.lance", 40, BASE);
+        var scope = new CatalogObjectMembership.Scope(SCOPE, ROOT);
+        var required = new CatalogObjectMembership.Required(original.uri(), 40);
+        var roster = CatalogObjectMembership.verifyExact(scope, List.of(required).iterator(),
+                List.of(original).iterator()).digest(scope);
+        var closure = new AcceptedSourceClosure(SourceRetentionIdentity.from(reference),
+                exactRead(reference.manifestRelativePath(), 256, BASE), 1, roster);
+        var request = fixture.producer.request();
+        var retained = LanceCompactionAuthority.StageSource.complete(reference, request, closure, List.of(original));
+        var wire = LanceOriginalSourceInventory.from(retained);
+        return new LanceOriginalSourceInventory(wire.accepted(), wire.receipts(), wire.membershipSha256(),
+                new LanceCompactionAuthority.StageSource.BTreeContributor(segment, 17, roster)).reopen(request);
+    }
+
+    private static CatalogObjectMembership.ExactReceipt exactRead(String relative, long bytes, String digest) {
+        return new CatalogObjectMembership.ExactReceipt(ROOT + "/" + relative,
+                new ExactObjectRevision(StorageType.S3, SCOPE, "warehouse/source.lance/" + relative,
+                        "version", bytes), digest);
     }
 
     @Test

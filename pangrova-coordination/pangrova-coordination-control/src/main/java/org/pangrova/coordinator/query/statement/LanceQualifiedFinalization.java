@@ -107,8 +107,9 @@ public final class LanceQualifiedFinalization {
     public Object originalFinalObjects(IssuedCompactionStages.Peer peer, LanceFinalizationObjectExchange.Call call)
             throws IOException {
         var original = originalForWorker(peer, call.locator()).scope();
-        var result = LanceFinalizationOriginalObjects.execute(original.publication(),
-                original.dispatch().lease().role(), call);
+        var lease = original.dispatch().lease();
+        var indexed = lease.indexedContributor() == null ? null : finalSource(original);
+        var result = LanceFinalizationOriginalObjects.execute(original.publication(), lease.role(), call, indexed);
         scopes.requireActive(call.locator(), original);
         return result;
     }
@@ -117,6 +118,13 @@ public final class LanceQualifiedFinalization {
     public LanceFinalizationSourceExchange.Opened readOriginalSource(IssuedCompactionStages.Peer peer,
             LanceCompactionFinalCommand locator) throws IOException {
         var live = originalForWorker(peer, locator).scope();
+        var answer = LanceOriginalSourceInventory.from(finalSource(live));
+        scopes.requireActive(locator, live);
+        return new LanceFinalizationSourceExchange.Opened(locator, answer);
+    }
+
+    private static LanceCompactionAuthority.StageSource finalSource(LanceFinalizationDispatchScopes.Original live)
+            throws IOException {
         var dispatch = live.dispatch();
         var recorded = Optional.ofNullable(dispatch.lease().indexedContributor());
         var retained = live.authority().openPlanningSource(new LanceCompactionAuthority.PlanningAdmission(
@@ -124,9 +132,7 @@ public final class LanceQualifiedFinalization {
         if (!recorded.equals(retained.btreeContributor())) {
             throw new IOException("Original Lance finalization source differs from the assigned BTree contributor");
         }
-        var answer = LanceOriginalSourceInventory.from(retained);
-        scopes.requireActive(locator, live);
-        return new LanceFinalizationSourceExchange.Opened(locator, answer);
+        return retained;
     }
 
     private record ReopenedWorkerScope(LanceFinalizationDispatchScopes.Original scope,

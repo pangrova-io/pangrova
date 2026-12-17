@@ -12,7 +12,6 @@ import org.pangrova.protocol.catalog.CompactionStageRequest;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionIndexCandidate;
-import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Output;
@@ -37,7 +36,7 @@ import java.util.Set;
 import java.util.UUID;
 
 /** Format-neutral existing physical receipt rows, opened only by the original catalog host. */
-final class JdbcMaintenanceObjectSlots implements MaintenanceStageObjectAuthority.Session {
+final class JdbcMaintenanceObjectSlots implements LanceCompactionAuthority.IndexedFinalObjects {
     private final Owner owner;
 
     private record Owner(String fingerprint, UUID runId, SourceTableKey key, SourceCatalogDeployment deployment,
@@ -133,7 +132,8 @@ final class JdbcMaintenanceObjectSlots implements MaintenanceStageObjectAuthorit
     }
 
     /** Only an exact original indexed producer may reserve its frozen metadata and index outputs together. */
-    List<Recorded> reserveIndexedAll(LanceCompactionIndexCandidate.CompleteInventory proposal) {
+    @Override
+    public List<Recorded> reserveIndexedAll(LanceCompactionIndexCandidate.CompleteInventory proposal) {
         var index = proposal.index();
         var identity = index.finalIdentity();
         if (owner.publication() == null || provider != StorageType.S3
@@ -154,6 +154,28 @@ final class JdbcMaintenanceObjectSlots implements MaintenanceStageObjectAuthorit
         var roster = new LanceCompactionFinalJoin.RemappedIndex(
                 index.successor(), index.original().fieldId(), index.members());
         return reserve(proposal.outputs(), CompactionStageFrames.value(roster).toString());
+    }
+
+    @Override
+    public List<Recorded> reopenIndexedFinalOutputs() {
+        if (owner.publication() == null || provider != StorageType.S3) {
+            throw new IllegalStateException("Only its original S3 publication may reopen indexed outputs");
+        }
+        return transactions.run(c -> {
+            try (var query = c.prepareStatement("""
+                    SELECT lance_maintenance_index_roster IS NOT NULL
+                    FROM iceberg_object_owners WHERE fingerprint=? FOR SHARE
+                    """)) {
+                query.setString(1, owner.fingerprint());
+                try (var row = query.executeQuery()) {
+                    if (!row.next()) return List.of();
+                    if (!row.getBoolean(1)) {
+                        throw new IllegalStateException("Original Lance publication has an ordinary output roster");
+                    }
+                }
+            }
+            return readAll(c);
+        });
     }
 
     private List<Recorded> reserve(List<Output> original, String indexedRoster) {

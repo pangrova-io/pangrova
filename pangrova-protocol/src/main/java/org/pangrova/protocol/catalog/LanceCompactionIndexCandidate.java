@@ -150,7 +150,7 @@ public final class LanceCompactionIndexCandidate {
         public List<Output> outputs() { return outputs; }
 
         /** Rebuild receipt evidence from the original slots, not from the producer reply. */
-        List<ExactReceipt> requireVerifiedSlots(List<MaintenanceStageObjectAuthority.Recorded> slots) {
+        public List<ExactReceipt> requireVerifiedSlots(List<MaintenanceStageObjectAuthority.Recorded> slots) {
             if (slots.size() != outputs.size()) {
                 throw new IllegalArgumentException("Indexed publication lacks its original slot roster");
             }
@@ -164,7 +164,9 @@ public final class LanceCompactionIndexCandidate {
                         || row.state() != CatalogWriteObjectState.VERIFIED) {
                     throw new IllegalArgumentException("Indexed publication differs from its original verified slots");
                 }
-                receipts.add(new ExactReceipt(output.uri(), row.revision().orElseThrow(), output.sha256()));
+                var receipt = new ExactReceipt(output.uri(), row.revision().orElseThrow(), output.sha256());
+                receipt.toMembershipReceipt(index.scope);
+                receipts.add(receipt);
             }
             return List.copyOf(receipts);
         }

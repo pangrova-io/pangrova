@@ -544,6 +544,13 @@ public interface LanceCompactionAuthority {
     /** Join the exact observer, seal receipts, CAS HEAD and finish the original run in one transaction. */
     SourceSnapshot adoptFinalization(FinalizationAdoption adoption);
 
+    /** Indexed finalization stays on the original bounded object ledger, not the ordinary stage API. */
+    interface IndexedFinalObjects extends MaintenanceStageObjectAuthority.Session {
+        List<MaintenanceStageObjectAuthority.Recorded> reserveIndexedAll(
+                LanceCompactionIndexCandidate.CompleteInventory proposal);
+        List<MaintenanceStageObjectAuthority.Recorded> reopenIndexedFinalOutputs();
+    }
+
     /** No provider or SDK permission is conveyed; this is only the original bounded physical receipt session. */
     record FinalPublication(SourcePublicationReservation reservation, Instant startedAt,
             MaintenanceStageObjectAuthority.Session objects,
