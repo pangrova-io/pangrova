@@ -87,7 +87,8 @@ public final class TrustedReleaseEvidence {
                         DATASET_TERMINAL_EXPORT, DATASET_COMPUTE_EXPORT,
                         DATASET_PUBLIC_MATERIALIZED -> MAX_DATASET_COHORTS;
                 case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
-                        OSS_RETAINED_BLOB_READ, LANCE_GENERATED_SOURCE, LANCE_EXTERNAL_REGISTRATION,
+                        OSS_RETAINED_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_READ, LANCE_GENERATED_SOURCE,
+                        LANCE_EXTERNAL_REGISTRATION,
                         LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION, FILE_FROZEN_STAGE_READ,
                         FILE_RETAINED_STAGE_QUERY_READ, FILE_STAGE_DISPLACED_RETIREMENT,
                         FILE_FROZEN_NATIVE_CHILD, LANCE_COMPACT_RECORDED_PLANNER, LANCE_COMPACT_FINAL_PRODUCER,
@@ -143,6 +144,10 @@ public final class TrustedReleaseEvidence {
                     || role == TrustedReleaseRole.DATASET_SINGLETON_TERMINAL_EXPORT) && cohorts.stream()
                     .anyMatch(cohort -> !Set.of("ICEBERG", "PAIMON", "LANCE").contains(cohort))) {
                 throw new IllegalArgumentException("Expected independent canonical S3 singleton cohorts");
+            }
+            if (role == TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ
+                    && !cohorts.equals(Set.of("LANCE"))) {
+                throw new IllegalArgumentException("Public S3 Blob read requires its exact Lance cohort");
             }
             if (role == TrustedReleaseRole.FILE_FROZEN_STAGE_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("FILE:FROZEN_READ_V1:[0-9a-f]{64}"))) {

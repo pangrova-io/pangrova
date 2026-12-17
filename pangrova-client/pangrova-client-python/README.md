@@ -47,6 +47,14 @@ close is acknowledged. Publish the draft and checkpoint atomically in your own
 application; discard the draft on any failure. No page-sized tuple, automatic
 checkpoint commit, or training framework dependency is required.
 
+For a release-qualified single-source Lance S3 Dataset, use
+`pangrova.dataset_blob.read_dataset_blob_window` to read one exact historical Blob
+window. Supply the immutable Dataset manifest, direct column name, source stable
+row ID, offset and length. `DatasetBlobCell.data` is `None` for a NULL cell,
+`b""` for an empty window, or immutable bytes. A window is limited to 64 KiB;
+retention, source permissions and release qualification are enforced by the
+Coordinator. This is the bounded REST read, not a Flight page.
+
 For standard Arrow supply to numeric training consumers, see the external
 [PyTorch example](../../examples/python/pytorch_arrow.py) and
 [JAX example](../../examples/python/jax_arrow.py). They own framework-specific

@@ -23,6 +23,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.exception.PangrovaServerException;
+import org.pangrova.common.client.dataset.DatasetBlobWindow;
 import org.pangrova.common.client.dataset.DatasetPage;
 import org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint;
 import org.pangrova.common.client.dataset.DatasetPhysicalRead;
@@ -96,6 +97,21 @@ class DatasetReadClientFlightTest {
     static void closeAuthority() throws Exception {
         if (authority != null) {
             authority.close();
+        }
+    }
+
+    @Test
+    void publicBlobWindowUsesAuthenticatedVersionRouteAndReturnsOriginalBytes() throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(true)) {
+            var version = rest.trainingDatasets().versionStatus(ID);
+            assertThat(version.sourceVersions()).hasSize(1);
+            assertThat(version.physicalRead()).isNotNull();
+            var cell = rest.trainingDatasets().readBlobWindow(version, new DatasetBlobWindow("payload", 9, 1, 2),
+                    TIMEOUT);
+            assertThat(cell.sourceManifestSha256()).isEqualTo("b".repeat(64));
+            assertThat(cell.sizeBytes()).isEqualTo(3);
+            assertThat(cell.bytes().orElseThrow()).containsExactly(11, 22);
+            assertThat(fixture.alternateDatasetOrStatus).hasValue(0);
         }
     }
 
@@ -822,6 +838,23 @@ class DatasetReadClientFlightTest {
 
         private void dataset(HttpExchange exchange) throws IOException {
             requireAuthentication(exchange);
+            if ("GET".equals(exchange.getRequestMethod())
+                    && exchange.getRequestURI().getPath().equals("/v1/training-datasets/lake/training/samples/versions/7")) {
+                var status = JsonMapperFactory.create().createObjectNode();
+                status.put("catalog", "lake").put("schema", "training").put("name", "samples").put("version", 7)
+                        .put("state", "PUBLISHED").put("manifestSha256", DIGEST).put("schemaSha256", DIGEST)
+                        .put("readStrategy", "SNAPSHOT").put("readCapability", "SNAPSHOT_SQL")
+                        .put("retentionUntilEpochMs", Instant.now().plusSeconds(60).toEpochMilli())
+                        .putNull("generation").putNull("splitRowCounts").putNull("orderVersion").putNull("epoch")
+                        .putNull("jobId");
+                status.putArray("columns").add("id").add("payload");
+                status.putArray("sourceVersions").addObject().put("sourceId", "lake.raw.samples")
+                        .put("format", "LANCE").put("snapshot", "7");
+                status.putObject("physicalRead").put("contractVersion", DatasetPhysicalRead.CONTRACT_VERSION)
+                        .putNull("planSha256").put("maxPageRows", 64);
+                send(exchange, 200, status);
+                return;
+            }
             if ("DELETE".equals(exchange.getRequestMethod())) {
                 closeRead(exchange);
                 return;
@@ -829,6 +862,15 @@ class DatasetReadClientFlightTest {
             assertThat(exchange.getRequestMethod()).isEqualTo("POST");
             String path = exchange.getRequestURI().getPath();
             JsonNode body = JsonMapperFactory.reader().readTree(exchange.getRequestBody());
+            if (path.endsWith("/blob-window")) {
+                assertThat(path).isEqualTo("/v1/training-datasets/lake/training/samples/versions/7/blob-window");
+                assertThat(body).isEqualTo(JsonMapperFactory.reader().readTree(
+                        "{\"manifestSha256\":\"" + DIGEST
+                                + "\",\"column\":\"payload\",\"rowId\":9,\"offset\":1,\"length\":2}"));
+                send(exchange, 200, Map.of("manifestSha256", DIGEST, "sourceManifestSha256", "b".repeat(64),
+                        "isNull", false, "sizeBytes", 3, "dataBase64", "CxY="));
+                return;
+            }
             if (path.endsWith("/physical-members")) {
                 assertThat(physicalPages).isTrue();
                 assertThat(active.get()).isNull();

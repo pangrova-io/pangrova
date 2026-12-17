@@ -226,6 +226,34 @@ class PhysicalLocatorPagePlanTest {
     }
 
     @Test
+    void publicBlobWindowRequiresSeparateSameArtifactAndNativeInventoryAcceptance() throws Exception {
+        var inventory = org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory();
+        String artifact = "a".repeat(64);
+        String inventorySha = org.pangrova.common.crypto.Sha256Digests.sha256Hex(inventory.toByteArray());
+        var lance = Set.of(Set.of(org.pangrova.connector.api.enums.ConnectorFormat.LANCE));
+        var singleton = new DatasetPhysicalServingPolicy.Qualification(artifact, "b".repeat(64), inventorySha,
+                lance);
+        var blob = new DatasetPhysicalServingPolicy.Qualification(artifact, "c".repeat(64), inventorySha, lance);
+        assertThatThrownBy(() -> DatasetPhysicalServingPolicy.unavailable()
+                .withQualifiedPublicS3BlobRead(artifact, blob)).isInstanceOf(IllegalArgumentException.class);
+        var pages = DatasetPhysicalServingPolicy.unavailable().withQualifiedSingleton(artifact, singleton);
+        assertThat(pages.publicS3BlobReadEnabled()).isFalse();
+        assertThat(pages.supportsPublicS3BlobRead(inventory)).isFalse();
+        assertThatThrownBy(() -> pages.withQualifiedPublicS3BlobRead(artifact, singleton))
+                .isInstanceOf(IllegalArgumentException.class);
+        var otherInventory = new DatasetPhysicalServingPolicy.Qualification(artifact, "d".repeat(64),
+                "e".repeat(64), lance);
+        assertThatThrownBy(() -> pages.withQualifiedPublicS3BlobRead(artifact, otherInventory))
+                .isInstanceOf(IllegalArgumentException.class);
+        var reads = pages.withQualifiedPublicS3BlobRead(artifact, blob);
+        assertThat(reads.publicS3BlobReadEnabled()).isTrue();
+        assertThat(reads.supportsPublicS3BlobRead(inventory)).isTrue();
+        assertThat(reads.supportsPublicS3BlobRead(inventory.toBuilder()
+                .setImmutableArtifactCacheCapacityBytes(inventory.getImmutableArtifactCacheCapacityBytes() + 1)
+                .build())).isFalse();
+    }
+
+    @Test
     void independentSingletonEvidenceDoesNotReuseVectorProofOrAuthorizeOss() throws Exception {
         var inventory = org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory();
         String artifact = "a".repeat(64);

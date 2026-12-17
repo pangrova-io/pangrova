@@ -1,6 +1,8 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.client.dataset.DatasetBlobWindow;
+import org.pangrova.common.client.dataset.DatasetVersionId;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -42,7 +44,8 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
     private static final String TABLE = ManagedBlobQualificationMain.TABLE;
 
     @Test
-    void actualOriginalArrowProducerAndOfficialSdkPublishAndReopenRetainedMediaVersions() throws Exception {
+    void actualOriginalArrowProducerAndOfficialSdkPublishAndReopenRetainedMediaVersions(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path reports) throws Exception {
         try (var objects = MinioContainer.create().withExposedPorts(9000)
                     .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
                     .withCommand("server", "/data");
@@ -97,12 +100,54 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                     assertThat(registered).hasSize(2);
                     verifyGenerations(processes.metadataDataSource(), generations, s3, registered);
                     assertThat(processes.reports().forwardingFailures()).isEmpty();
+                    verifyPublicDatasetWindowOfOriginalVersion(processes, generations.initial(), reports);
                 } catch (Exception | Error failure) {
                     failure.addSuppressed(new IllegalStateException(
                             "Managed Blob diagnostics retained at " + processes.retainDiagnostics()));
                     throw failure;
                 }
             }
+        }
+    }
+
+    private static void verifyPublicDatasetWindowOfOriginalVersion(IndependentLocalProcesses processes,
+            ManagedBlobQualificationMain.Receipt initial, java.nio.file.Path reports) throws Exception {
+        String source = CATALOG + ".default." + TABLE;
+        String dataset = "spec_catalog.default.historical_blob";
+        String definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
+                "source_snapshots", Map.of(source, "1"), "source_query", "SELECT payload FROM " + source,
+                "schema", Map.of("payload", "ROW(data VARBINARY, uri VARCHAR)"), "lineage", java.util.List.of(source),
+                "retention_until_epoch_ms", java.time.Instant.now().plus(Duration.ofMinutes(15)).toEpochMilli(),
+                "read_strategy", "SNAPSHOT"));
+        processes.query("CREATE TRAINING DATASET " + dataset + " VERSION 1 AS '"
+                + definition.replace("'", "''") + "'", ResultProtocol.GRPC_TLS);
+        processes.query("ALTER TRAINING DATASET " + dataset + " PUBLISH VERSION 1", ResultProtocol.GRPC_TLS);
+
+        var id = new DatasetVersionId("spec_catalog", "default", "historical_blob", 1);
+        var pageReport = reports.resolve("published-singleton-fixture.json");
+        String originalManifest;
+        try (var http = processes.coordinatorClientBuilder().build()) {
+            var published = http.trainingDatasets().versionStatus(id);
+            originalManifest = published.manifestSha256();
+            assertThat(published.sourceVersions()).singleElement()
+                    .satisfies(member -> assertThat(member.snapshot()).isEqualTo("1"));
+            assertThat(published.manifestSha256()).hasSize(64);
+            JsonMapperFactory.shared().writeValue(pageReport.toFile(),
+                    Map.of("logicalManifest", published.manifestSha256(), "sourceSnapshot", "1"));
+        }
+        var blobReport = reports.resolve("independent-native-blob-observation.json");
+        JsonMapperFactory.shared().writeValue(blobReport.toFile(), initial);
+        processes.restartWithPublicLanceBlobFixture(pageReport, blobReport);
+        try (var http = processes.coordinatorClientBuilder().build()) {
+            var client = http.trainingDatasets();
+            var published = client.versionStatus(id);
+            var data = ManagedBlobQualificationMain.mediaBytes(0);
+            var exactWindow = new DatasetBlobWindow("payload", 0, 11, 32);
+            var window = client.readBlobWindow(published, exactWindow, Duration.ofSeconds(20));
+            assertThat(published.manifestSha256()).isEqualTo(originalManifest);
+            assertThat(window.sourceManifestSha256()).matches("[0-9a-f]{64}");
+            assertThat(window.sizeBytes()).isEqualTo((long) data.length);
+            assertThat(window.bytes().orElseThrow()).containsExactly(java.util.Arrays.copyOfRange(data, 11, 43));
         }
     }
 

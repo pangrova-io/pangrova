@@ -90,6 +90,38 @@ class TrustedDatasetReleaseBootstrapTest {
     }
 
     @Test
+    void publicS3BlobRoleUsesSeparateSignedEvidenceFromSingletonPages(@TempDir Path root) throws Exception {
+        var release = new TrustedReleaseEvidence.Release("f".repeat(40), "blob-fixture",
+                "linux-x86_64", "9", "1");
+        var fixture = new EvidenceFixture(root, release);
+        var pageRole = TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON;
+        var blobRole = TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ;
+        var key = Files.write(root.resolve("key.der"), fixture.keys.getPublic().getEncoded());
+        var proofs = new java.util.ArrayList<Map<String, Object>>();
+        for (var role : List.of(pageRole, blobRole)) {
+            var proof = fixture.verify(role, Set.of("LANCE"));
+            var signer = Signature.getInstance("Ed25519");
+            signer.initSign(fixture.keys.getPrivate());
+            signer.update(proof.acceptance().canonicalPayload());
+            proofs.add(Map.of("acceptance", proof.acceptance(),
+                    "signature", java.util.Base64.getEncoder().encodeToString(signer.sign()),
+                    "report", root.resolve(role.name()).toString()));
+        }
+        var manifest = Files.write(root.resolve("blob-release.json"),
+                org.pangrova.common.json.JsonMapperFactory.create().writeValueAsBytes(Map.of(
+                        "version", 1, "release", release, "workerArtifact", fixture.worker.toString(),
+                        "nativeLibrary", fixture.nativeArtifact.toString(),
+                        "registeredWorkerInventory", fixture.inventory.toString(), "proofs", proofs)));
+        var accepted = DatasetReleaseDeployment.verify(key, manifest, fixture.coordinator);
+        assertThat(accepted.physicalSingleton().orElseThrow().acceptance().role()).isEqualTo(pageRole);
+        assertThat(accepted.publicS3BlobRead().orElseThrow().acceptance().role()).isEqualTo(blobRole);
+        assertThat(accepted.policy(Optional.empty())).isPresent();
+        assertThat(accepted.retainedOssBlob()).isEmpty();
+        assertThatThrownBy(() -> fixture.verify(blobRole, Set.of("ICEBERG")))
+                .hasMessageContaining("exact Lance cohort");
+    }
+
+    @Test
     void independentlyVerifiedHistoryRoleCarriesOnlyItsOwnOriginalReadBudget(@TempDir Path location)
             throws Exception {
         var release = new TrustedReleaseEvidence.Release("c".repeat(40), "history-fixture",

@@ -23,7 +23,7 @@ public final class VerifiedDatasetDeployment {
             TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED, TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ,
             TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ, TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY,
             TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ, TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ,
-            TrustedReleaseRole.OSS_RETAINED_BLOB_READ,
+            TrustedReleaseRole.OSS_RETAINED_BLOB_READ, TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ,
             TrustedReleaseRole.OFFICIAL_INDEX_BUILD, TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE,
             TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ,
             TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,

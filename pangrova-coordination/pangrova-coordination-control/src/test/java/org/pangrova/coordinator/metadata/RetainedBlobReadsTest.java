@@ -1,0 +1,118 @@
+package org.pangrova.coordinator.metadata;
+
+import com.google.protobuf.ByteString;
+import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobPage;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobWindow;
+
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class RetainedBlobReadsTest {
+    @Test
+    void retainedWindowUsesOneExactQueryPinBeforeWorkerAndReleasesItAfterJoin() {
+        var fixture = new Fixture(false);
+        assertThat(fixture.read()).contains(new BlobPage(5, ByteString.copyFromUtf8("ab")));
+        assertThat(fixture.calls).containsExactly("pinRetainedSnapshot", "worker", "unpinRetainedSnapshot");
+    }
+
+    @Test
+    void pendingWorkerOutcomeKeepsOriginalPinUntilIndependentDrain() {
+        var fixture = new Fixture(true);
+        assertThatThrownBy(fixture::read).isInstanceOf(IllegalStateException.class)
+                .hasMessage("Worker response pending");
+        assertThat(fixture.calls).containsExactly("pinRetainedSnapshot", "worker");
+    }
+
+    @Test
+    void qualifiedDatasetPassesTheAdmittedIncarnationToTheOriginalReadPort() {
+        var target = new RetainedReadWorker("worker", "domain", "process", "c".repeat(64));
+        var fixture = new Fixture(false, Optional.of(target));
+        assertThat(fixture.read()).contains(new BlobPage(5, ByteString.copyFromUtf8("ab")));
+        assertThat(fixture.calls).containsExactly("pinRetainedSnapshot", "worker", "unpinRetainedSnapshot");
+    }
+
+    private static final class Fixture {
+        private final List<String> calls = new ArrayList<>();
+        private final boolean workerPending;
+        private final Optional<RetainedReadWorker> admittedWorker;
+
+        private Fixture(boolean workerPending) {
+            this(workerPending, Optional.empty());
+        }
+
+        private Fixture(boolean workerPending, Optional<RetainedReadWorker> admittedWorker) {
+            this.workerPending = workerPending;
+            this.admittedWorker = admittedWorker;
+        }
+
+        private Optional<BlobPage> read() {
+            String query = UUID.randomUUID().toString();
+            var owner = SnapshotPinOwner.forBlobRead(query);
+            var accepted = selectedSnapshot();
+            var identity = new TableIdentity("lance", accepted.tableId(), accepted.datasetUri(), "0".repeat(64));
+            var window = new BlobWindow("blob", 4, 1, 2);
+            var pinProvider = stub(SnapshotPinProvider.class, (self, method, args) -> {
+                assertThat(method.getName()).isIn("pinRetainedSnapshot", "unpinRetainedSnapshot");
+                assertThat(args).containsExactly("lake", "raw", "media", "7", owner, identity);
+                calls.add(method.getName());
+                return null;
+            });
+            var metadata = stub(ConnectorMetadata.class, (self, method, args) -> {
+                assertThat(method.getName()).isEqualTo("getRetainedSnapshotPinProvider");
+                return Optional.of(pinProvider);
+            });
+            var authority = stub(ConnectorQueryAuthority.class, (self, method, args) -> {
+                assertThat(method.getName()).isEqualTo("queryId");
+                return query;
+            });
+            var session = stub(ConnectorSession.class, (self, method, args) -> {
+                assertThat(method.getName()).isEqualTo("getQueryAuthority");
+                return Optional.of(authority);
+            });
+            var target = new SourceTableKey("tenant", new SchemaTableName("raw", "media"));
+            var port = stub(NativeDatasetReadReceiptPort.class, (self, method, args) -> {
+                assertThat(method.getName()).isEqualTo("readBlobWindow");
+                assertThat(args[0]).isSameAs(session);
+                assertThat(java.util.Arrays.copyOfRange(args, 1, args.length))
+                        .containsExactly(target, owner, accepted, window, admittedWorker);
+                calls.add("worker");
+                if (workerPending) throw new IllegalStateException("Worker response pending");
+                return Optional.of(new BlobPage(5, ByteString.copyFromUtf8("ab")));
+            });
+            return RetainedBlobReads.readPinnedS3(port, metadata, session,
+                    new QualifiedTableName("lake", "raw", "media"), target, accepted, window, identity, admittedWorker);
+        }
+    }
+
+    private static AcceptedSourceSnapshot selectedSnapshot() {
+        String membership = "a".repeat(64);
+        return new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "incarnation", 1), "tenant", "table", 1,
+                "s3://bucket/managed/media.lance", 7, "_pangrova/prepared/" + membership + ".manifest", new byte[32],
+                new byte[32], 32, "V2", membership, 1, "b".repeat(64));
+    }
+
+    private static <T> T stub(Class<T> type, InvocationHandler handler) {
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, handler));
+    }
+}

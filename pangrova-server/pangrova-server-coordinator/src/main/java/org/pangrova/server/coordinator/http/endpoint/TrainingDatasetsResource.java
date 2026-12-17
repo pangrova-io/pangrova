@@ -360,6 +360,21 @@ public final class TrainingDatasetsResource {
                 });
     }
 
+    /** Opens a bounded Blob window from a public snapshot under current Dataset and source authority. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/blob-window")
+    public void readPublicBlobWindow(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        var scope = parseBlobWindow(request);
+        var caller = session(context);
+        if (!reads.publicBlobWindowEnabled()) {
+            throw new jakarta.ws.rs.NotFoundException("Public Dataset Blob window is unavailable");
+        }
+        reads.readPublicRetainedBlob(key(caller, catalog, schema, name, version), scope.manifestSha256(),
+                scope.window(), caller).whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+    }
+
     record BlobWindowRequest(String manifestSha256,
             org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobWindow window) {}
 

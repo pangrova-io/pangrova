@@ -754,6 +754,19 @@ final class IndependentLocalProcesses implements AutoCloseable {
         startSecondWorker();
     }
 
+    /** Test-only signing after real fixture observations; this key never qualifies a production deployment. */
+    void restartWithPublicLanceBlobFixture(Path pageReport, Path blobReport) throws Exception {
+        var registration = acceptedWorkers.get(workerId(1)).request();
+        var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
+        coordinatorReleaseArguments = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts,
+                System.getProperty("pangrova.e2e.local.source-commit"), "LANCE",
+                Map.of(TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON, pageReport,
+                        TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ, blobReport), inventory);
+        physicalDatasetQualification = false;
+        coordinatorQualification = null;
+        restartQueryCoordinator();
+    }
+
     void restartWithPhysicalVectorAcceptance(String source, String cohort, String manifest, String plan,
             List<Long> verified) throws Exception {
         var registration = acceptedWorkers.get(workerId(2)).request();

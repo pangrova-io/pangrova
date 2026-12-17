@@ -303,6 +303,35 @@ public final class DatasetClient {
         }
     }
 
+    /** One exact retained Blob response. NULL has no extent or bytes; an empty value has zero extent. */
+    public record RetainedBlobCell(String sourceManifestSha256, Long sizeBytes, String dataBase64) {
+        /** Binary contents of the selected window. Every decoded array is caller-owned. */
+        public Optional<byte[]> bytes() {
+            return Optional.ofNullable(dataBase64).map(java.util.Base64.getDecoder()::decode);
+        }
+    }
+
+    /** Reads one explicitly bounded window of the original retained Dataset snapshot. */
+    public RetainedBlobCell readBlobWindow(DatasetVersionStatus status,
+            org.pangrova.common.client.dataset.DatasetBlobWindow window, Duration timeout) {
+        requireSnapshot(status);
+        requireRetained(status);
+        Objects.requireNonNull(window);
+        if (status.sourceVersions().size() != 1 || !status.columns().contains(window.column())) {
+            throw new IllegalArgumentException("Blob window requires one retained source and a projected column");
+        }
+        var observation = new QueryObservation(timeout);
+        observation.checkActive();
+        var request = Map.of("manifestSha256", status.manifestSha256(), "column", window.column(),
+                "rowId", window.rowId(), "offset", window.offset(), "length", window.length());
+        var response = transport.blobWindow(versionPath(status.id()) + "/blob-window",
+                request, observation, DatasetBlobWire.responseLimit(window));
+        var cell = DatasetBlobWire.read(response, status.manifestSha256(), window);
+        observation.checkActive();
+        requireRetained(status);
+        return cell;
+    }
+
     /** The application owns an uncommitted draft; never publish rows before a successful candidate return. */
     public interface PhysicalPageDraft {
         void schema(List<ColumnDescriptor> projection, ResultSchemaIdentity identity);

@@ -114,8 +114,9 @@ class RestTransport:
 
     def request(self, method: str, path: str, body: dict | None, timeout: float,
                 headers: dict[str, str] | None = None,
-                accepted: tuple[int, ...] = (200,)) -> tuple[int, dict]:
-        status, raw, _ = self._request(method, path, body, timeout, headers, accepted, "application/json")
+                accepted: tuple[int, ...] = (200,), *, response_limit: int | None = None) -> tuple[int, dict]:
+        status, raw, _ = self._request(method, path, body, timeout, headers, accepted, "application/json",
+                                       response_limit)
         if status == 204:
             if raw:
                 raise ProtocolError("No-content response contains a body")
@@ -131,7 +132,9 @@ class RestTransport:
 
     def _request(self, method: str, path: str, body: dict | None, timeout: float,
                  headers: dict[str, str] | None, accepted: tuple[int, ...],
-                 accept: str) -> tuple[int, bytes, str | None]:
+                 accept: str, response_limit: int | None = None) -> tuple[int, bytes, str | None]:
+        if response_limit is not None and (type(response_limit) is not int or response_limit <= 0):
+            raise ValueError("REST response limit must be positive")
         request_headers = {"Accept": accept, "X-Pangrova-Api-Version": "2"}
         if self._auth is not None:
             request_headers["Authorization"] = self._auth
@@ -155,12 +158,12 @@ class RestTransport:
                 try:
                     with self._opener.open(request, timeout=remaining) as response:
                         status = response.status
-                        raw = self._read(response)
+                        raw = self._read(response, response_limit)
                         actual = response.headers.get_content_type()
                 except HTTPError as exc:
                     with exc:
                         status = exc.code
-                        raw = self._read(exc)
+                        raw = self._read(exc, response_limit)
                         actual = exc.headers.get_content_type()
             except (URLError, OSError, TimeoutError, HTTPException) as exc:
                 last_error = exc
@@ -201,8 +204,9 @@ class RestTransport:
             return status, raw, actual
         raise ConnectionError(f"Coordinator {method} request exhausted retries") from last_error
 
-    def _read(self, response) -> bytes:
-        return _read_bounded(response, self._max_bytes, "Coordinator")
+    def _read(self, response, response_limit: int | None = None) -> bytes:
+        limit = self._max_bytes if response_limit is None else min(self._max_bytes, response_limit)
+        return _read_bounded(response, limit, "Coordinator")
 
     @staticmethod
     def _decode(raw: bytes) -> dict:

@@ -35,11 +35,13 @@ public record TrustedDatasetRelease(
         Optional<TrustedReleaseEvidence.VerifiedRole> icebergEqualityRead,
         Optional<TrustedReleaseEvidence.VerifiedRole> icebergMixedRead,
         Optional<TrustedReleaseEvidence.VerifiedRole> physicalSingleton,
-        Optional<TrustedReleaseEvidence.VerifiedRole> singletonTerminalExport) {
+        Optional<TrustedReleaseEvidence.VerifiedRole> singletonTerminalExport,
+        Optional<TrustedReleaseEvidence.VerifiedRole> publicS3BlobRead) {
     public TrustedDatasetRelease {
         Objects.requireNonNull(physicalVector);
         Objects.requireNonNull(physicalSingleton);
         Objects.requireNonNull(singletonTerminalExport);
+        Objects.requireNonNull(publicS3BlobRead);
         Objects.requireNonNull(terminalExport);
         Objects.requireNonNull(computeExport);
         Objects.requireNonNull(publicMaterialized);
@@ -73,7 +75,8 @@ public record TrustedDatasetRelease(
             Optional<TrustedReleaseEvidence.VerifiedRole> paimonSnapshotHistory) {
         this(physicalVector, terminalExport, computeExport, publicMaterialized, selectedOssPartition,
                 paimonOssLogicalRead, retainedOssBlob, scalarPublication, scalarRead, searchPublication, searchRead,
-                paimonSnapshotHistory, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+                paimonSnapshotHistory, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
+                Optional.empty());
     }
 
     Optional<org.pangrova.protocol.catalog.IcebergEqualityReadQualification> icebergEqualityPolicy(
@@ -195,7 +198,7 @@ public record TrustedDatasetRelease(
             Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance) {
         Objects.requireNonNull(synchronousAcceptance);
         var proofs = List.of(physicalVector, physicalSingleton, singletonTerminalExport, terminalExport,
-                        computeExport, publicMaterialized)
+                        computeExport, publicMaterialized, publicS3BlobRead)
                 .stream()
                 .flatMap(Optional::stream).toList();
         if (proofs.isEmpty()) return Optional.empty();
@@ -225,6 +228,10 @@ public record TrustedDatasetRelease(
         if (publicMaterialized.isPresent()) {
             policy = policy.withQualifiedPublicMaterialized(artifact, qualification(publicMaterialized.orElseThrow(),
                     TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED));
+        }
+        if (publicS3BlobRead.isPresent()) {
+            policy = policy.withQualifiedPublicS3BlobRead(artifact, qualification(publicS3BlobRead.orElseThrow(),
+                    TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ));
         }
         return Optional.of(policy);
     }

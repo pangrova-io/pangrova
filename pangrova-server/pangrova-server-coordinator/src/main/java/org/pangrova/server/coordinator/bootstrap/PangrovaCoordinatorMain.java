@@ -222,7 +222,8 @@ public final class PangrovaCoordinatorMain {
         }
         String observedCoordinator = verified.observedArtifacts().coordinatorSha256();
         java.util.stream.Stream.of(release.synchronous(), release.datasets().physicalVector(),
-                release.datasets().physicalSingleton(), release.datasets().singletonTerminalExport(),
+                release.datasets().physicalSingleton(), release.datasets().publicS3BlobRead(),
+                release.datasets().singletonTerminalExport(),
                 release.datasets().terminalExport(),
                 release.datasets().computeExport(),
                 release.datasets().publicMaterialized(), release.retainedHistory(),
@@ -247,7 +248,8 @@ public final class PangrovaCoordinatorMain {
                 release.synchronous(), release.retainedHistory(), release.generatedSource(),
                 release.externalRegistration().acceptance(),
                 release.externalRegistration().oss().map(TrustedExternalLanceRegistration.OssEvidence::acceptance),
-                datasets.physicalVector(), datasets.physicalSingleton(), datasets.singletonTerminalExport(),
+                datasets.physicalVector(), datasets.physicalSingleton(), datasets.publicS3BlobRead(),
+                datasets.singletonTerminalExport(),
                 datasets.terminalExport(),
                 datasets.computeExport(), datasets.publicMaterialized(), datasets.paimonOssLogicalRead(),
                 datasets.retainedOssBlob(), datasets.scalarPublication().map(pair -> pair.producer()),
@@ -268,6 +270,7 @@ public final class PangrovaCoordinatorMain {
     private static void requireSameHistoryCoordinatorRelease(TrustedReleaseEvidence.VerifiedRole history,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> synchronous, TrustedDatasetRelease datasets) {
         java.util.stream.Stream.of(synchronous, datasets.physicalVector(), datasets.physicalSingleton(),
+                datasets.publicS3BlobRead(),
                 datasets.singletonTerminalExport(), datasets.terminalExport(),
                 datasets.computeExport(), datasets.publicMaterialized()).flatMap(java.util.Optional::stream)
                 .forEach(other -> {

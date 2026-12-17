@@ -183,7 +183,7 @@ public interface NativeDatasetReadReceiptPort {
 
     /** Logical selection only. The caller never chooses a storage path, field ID or fragment. */
     record BlobWindow(String column, long rowId, long offset, int length) {
-        public static final int MAX_BYTES = 64 * 1024;
+        public static final int MAX_BYTES = org.pangrova.common.client.dataset.DatasetBlobWindow.MAX_BYTES;
 
         public BlobWindow {
             if (column == null || column.isBlank() || rowId < 0 || offset < 0
@@ -196,6 +196,12 @@ public interface NativeDatasetReadReceiptPort {
             return size >= 0 && offset <= size && length <= size - offset;
         }
 
+        /** Shape one joined result after read drain, before converting it to SQL, JSON or Arrow. */
+        public JoinedBlobWindow response(String sourceManifestSha256, Optional<BlobPage> result) {
+            requireJoined(result);
+            return new JoinedBlobWindow(sourceManifestSha256, result);
+        }
+
         /** Validate the joined result only after the original read owner's hold can be released. */
         public void requireJoined(Optional<BlobPage> result) {
             boolean valid = result.map(page -> fits(page.size()) && page.bytes().size() == length)
@@ -204,6 +210,28 @@ public interface NativeDatasetReadReceiptPort {
                 throw new IllegalArgumentException("Requested range exceeds the selected Blob");
             }
         }
+    }
+
+    /**
+     * A checked window for response transports. A missing row is a selection failure before this point;
+     * a NULL cell has neither extent nor bytes, and an empty cell has an extent of zero.
+     */
+    final class JoinedBlobWindow {
+        private final String sourceManifestSha256;
+        private final Optional<BlobPage> page;
+
+        private JoinedBlobWindow(String sourceManifestSha256, Optional<BlobPage> page) {
+            if (!Sha256Digests.isSha256Hex(sourceManifestSha256)) {
+                throw new IllegalArgumentException("Blob window requires the exact source manifest");
+            }
+            this.sourceManifestSha256 = sourceManifestSha256;
+            this.page = page;
+        }
+
+        public String sourceManifestSha256() { return sourceManifestSha256; }
+        public boolean isNull() { return page.isEmpty(); }
+        public Optional<Long> sizeBytes() { return page.map(BlobPage::size); }
+        public Optional<com.google.protobuf.ByteString> bytes() { return page.map(BlobPage::bytes); }
     }
 
     /** Empty optional denotes SQL NULL. A present zero-byte object has size zero. */
@@ -217,7 +245,8 @@ public interface NativeDatasetReadReceiptPort {
 
     /** Read one authorized window under the active query pin. An absent page means SQL NULL. */
     default Optional<BlobPage> readBlobWindow(ConnectorSession session, SourceTableKey key,
-            SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, BlobWindow window) {
+            SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, BlobWindow window,
+            Optional<org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker> target) {
         throw new UnsupportedOperationException("No retained Blob reader");
     }
 

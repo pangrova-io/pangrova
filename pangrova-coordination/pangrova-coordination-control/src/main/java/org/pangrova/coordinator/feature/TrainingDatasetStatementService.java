@@ -1515,13 +1515,16 @@ public final class TrainingDatasetStatementService {
     }
 
     TrainingDatasetSourceRetention.RetainedBlobSource retainedBlobSource(Key key, QuerySession caller,
-            String manifestSha256, String column) {
-        var read = heldPhysicalSnapshotRead(key, caller, manifestSha256);
+            String manifestSha256, String column, Optional<Consumer<SnapshotRead>> publicAdmission) {
+        var read = publicAdmission.isPresent() ? snapshotRead(key, caller, manifestSha256)
+                : heldPhysicalSnapshotRead(key, caller, manifestSha256);
+        publicAdmission.ifPresent(admit -> admit.accept(read));
         var hold = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
         var source = TrainingDatasetSourceRetention.name(hold.source());
         DatasetBlobSourceAdmission.requireRawProjection(read.relation(), source, column);
         read.validateOwner().accept(hold);
-        return retention.retainedBlobSource(read.version(), read.session(), hold);
+        return publicAdmission.isPresent() ? retention.publicBlobSource(read.version(), read.session(), hold)
+                : retention.retainedBlobSource(read.version(), read.session(), hold);
     }
 
     /** Private physical read only; ordinary SQL and public physical eligibility are unchanged. */

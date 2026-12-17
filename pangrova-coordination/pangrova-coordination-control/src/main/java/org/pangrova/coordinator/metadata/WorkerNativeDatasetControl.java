@@ -895,6 +895,12 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private ScanObservation scan(ConnectorSession session, AcceptedSourceSnapshot snapshot,
             OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget,
             Optional<WorkerInfo> observer, Optional<LanceDeleteSelection> selection) {
+        return scan(session, snapshot, afterPartitionId, pageSize, budget, observer, selection, observer.isPresent());
+    }
+
+    private ScanObservation scan(ConnectorSession session, AcceptedSourceSnapshot snapshot,
+            OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget,
+            Optional<WorkerInfo> observer, Optional<LanceDeleteSelection> selection, boolean includeOriginalFields) {
         long version = snapshot.version();
         byte[] schemaFingerprint = snapshot.schemaSha256();
         if (!security(session).getTenantId().equals(snapshot.tenant())) {
@@ -912,7 +918,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         .setDigest(ByteString.copyFrom(schemaFingerprint)))
                 .setAcceptedSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, binding))
                 .setPageSize(pageSize).setHasCursor(afterPartitionId.isPresent())
-                .setIncludeOriginalFields(observer.isPresent() && selection.isEmpty());
+                .setIncludeOriginalFields(includeOriginalFields && selection.isEmpty());
         selection.ifPresent(request::setDeleteSelection);
         afterPartitionId.ifPresent(request::setAfterPartitionId);
         return executeScan(snapshot, afterPartitionId, pageSize, budget, binding, request, observer);
@@ -1038,9 +1044,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     private BlobCell openRetainedBlobCell(ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin,
             AcceptedSourceSnapshot snapshot, ScanPartitionDetail partition, int rowOffset, long stableRowId,
-            int fieldId, String originalColumn, Optional<WorkerInfo> originalOssWorker) {
-        boolean oss = originalOssWorker.isPresent();
-        if (oss != snapshot.datasetUri().startsWith("oss://")) {
+            int fieldId, String originalColumn, Optional<WorkerInfo> selectedWorker) {
+        boolean oss = snapshot.datasetUri().startsWith("oss://");
+        if (oss && selectedWorker.isEmpty()) {
             throw new IllegalArgumentException("Original OSS Blob requires its separate qualified read role");
         }
         var query = session.getQueryAuthority().orElseThrow();
@@ -1060,12 +1066,12 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             if (oss) {
                 fieldBuilder.setOriginalOssBlobOwner(org.pangrova.protocol.v2.LanceOssBlobManifestOwner
                         .newBuilder().setExecutionId(query.queryId()).setExecutionOwner(context.owner())
-                        .setControlEpoch(context.epoch()).setTarget(ossBlobTarget(originalOssWorker.orElseThrow())));
+                        .setControlEpoch(context.epoch()).setTarget(ossBlobTarget(selectedWorker.orElseThrow())));
             }
             var planField = fieldBuilder.build();
             if (oss) NativeDatasetReadPlanCodec.requireQualifiedOssBlobRequest(planField);
             else NativeDatasetReadPlanCodec.requireRequest(planField);
-            var target = originalOssWorker.map(worker -> workerEndpoint(currentOriginalReadWorker(worker)))
+            var target = selectedWorker.map(worker -> workerEndpoint(currentOriginalReadWorker(worker)))
                     .orElseGet(this::endpoint);
             var fieldResponse = client.call(target, command(
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ, planField),
@@ -1081,13 +1087,14 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     .setSecurity(context.security()).setExecutionId(query.queryId())
                         .setExecutionOwner(context.owner())
                     .setControlEpoch(context.epoch()).setDeadlineEpochMs(context.deadline()).setSelection(selection);
-            if (oss) builder.setOriginalOssBlobTarget(ossBlobTarget(originalOssWorker.orElseThrow()));
+            if (oss) builder.setOriginalOssBlobTarget(ossBlobTarget(selectedWorker.orElseThrow()));
             var request = builder.build();
             if (oss) NativeLanceBlobCodec.requireQualifiedOssRequest(request);
             else NativeLanceBlobCodec.requireRequest(request);
             // Keep exactly the originally enrolled process throughout manifest and descriptor reads.
-            originalOssWorker.ifPresent(this::currentOriginalReadWorker);
-            var response = client.call(oss ? target : endpoint(),
+            selectedWorker.ifPresent(this::currentOriginalReadWorker);
+            var response = client.call(selectedWorker.map(worker -> workerEndpoint(currentOriginalReadWorker(worker)))
+                            .orElseGet(this::endpoint),
                     command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN, request), context.deadline());
             var plan = response.getPayload().unpack(LanceBlobPlanResult.class);
             NativeLanceBlobCodec.requirePlan(selection, plan);
@@ -1095,9 +1102,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             // Hydration independently reselects the same durable immutable payload. The
             // descriptor is not a license to fetch the latest object at that path.
             if (!plan.getIsNull()) NativeLanceBlobCodec.hydratePayload(snapshot, selection, plan, exact);
-            originalOssWorker.ifPresent(this::currentOriginalReadWorker);
+            selectedWorker.ifPresent(this::currentOriginalReadWorker);
             return new BlobCell(key, pin, snapshot, selection, plan, context.security(), query.queryId(),
-                    originalOssWorker);
+                    selectedWorker);
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new NativeDatasetControlRpcException("Native Blob plan response is unconfirmed", malformed);
         }
@@ -1132,7 +1139,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     /** Obtain only one selected media window under the current read query. */
     @Override
     public Optional<BlobPage> readBlobWindow(ConnectorSession session, SourceTableKey key,
-            SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, BlobWindow window) {
+            SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, BlobWindow window,
+            Optional<RetainedReadWorker> target) {
         var query = session.getQueryAuthority().orElseThrow();
         if (!pin.equals(SnapshotPinOwner.forBlobRead(query.queryId()))
                 || !(sourceCatalog instanceof org.pangrova.protocol.catalog.LanceBlobStageAuthority stages)
@@ -1141,8 +1149,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
         try (var operation = query.enterOperation()) {
             var owner = retainedReadOwner(session, key, pin, snapshot);
-            var cell = locateBlob(session, key, pin, snapshot, stages, window.rowId(), window.column());
+            var worker = target.map(this::resolveRetainedReadWorker);
+            var cell = locateBlob(session, key, pin, snapshot, stages, window.rowId(), window.column(), worker);
             var result = cell.window(session, window);
+            worker.ifPresent(this::currentOriginalReadWorker);
             requireOwner(owner.fencer(), owner.anchor(), query.queryId());
             return result;
         }
@@ -1202,13 +1212,20 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private BlobCell locateBlob(ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin,
             AcceptedSourceSnapshot snapshot, org.pangrova.protocol.catalog.LanceBlobStageAuthority stages,
             long stableRowId, String column) {
+        return locateBlob(session, key, pin, snapshot, stages, stableRowId, column, Optional.empty());
+    }
+
+    private BlobCell locateBlob(ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin,
+            AcceptedSourceSnapshot snapshot, org.pangrova.protocol.catalog.LanceBlobStageAuthority stages,
+            long stableRowId, String column, Optional<WorkerInfo> worker) {
         var field = stages.retainedBlobField(key, pin, snapshot);
         var budget = SplitPlanningBudget.standard();
         var located = RetainedBlobPartitionLookup.locate(stableRowId, field.rows(), budget,
-                (after, limit) -> scanPartitions(session, snapshot, after, limit, budget));
+                (after, limit) -> scan(session, snapshot, after, limit, budget,
+                        worker.map(this::currentOriginalReadWorker), Optional.empty(), false).page());
         var descriptor = blobPartition(snapshot, located.page(), located.partition());
         return openRetainedBlobCell(session, key, pin, snapshot, descriptor,
-                located.offset(), stableRowId, field.id(), column);
+                located.offset(), stableRowId, field.id(), column, worker);
     }
 
     @Override
@@ -1431,6 +1448,14 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()));
     }
 
+    private WorkerInfo resolveRetainedReadWorker(RetainedReadWorker target) {
+        return dependencies.workers().get().stream()
+                .filter(candidate -> candidate.healthState() == HealthState.ACTIVE
+                        && candidate.workerExecutionIdentity() != null && candidate.capabilityInventory() != null
+                        && retainedReadWorker(candidate).equals(target))
+                .findFirst().orElseThrow(NativeDatasetWorkerUnavailableException::new);
+    }
+
     @Override
     public DataSplit planHeldOssReadSplit(ConnectorSession session, SourceTableKey key, SnapshotPinOwner owner,
             DataSplit split, NativeDatasetReadPlanCodec.PhysicalProjection finalProjection, ReadPlanningLimits limits,
@@ -1438,11 +1463,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         limits.requireCurrent();
         var role = Objects.requireNonNull(ossSelectedRead, "Original OSS Dataset role is unavailable");
         var qualification = role.get().orElseThrow();
-        var worker = dependencies.workers().get().stream()
-                .filter(candidate -> candidate.healthState() == HealthState.ACTIVE
-                        && candidate.workerExecutionIdentity() != null && candidate.capabilityInventory() != null
-                        && retainedReadWorker(candidate).equals(target))
-                .findFirst().orElseThrow(NativeDatasetWorkerUnavailableException::new);
+        var worker = resolveRetainedReadWorker(target);
         var projection = finalProjection.requireSplit(split);
         org.pangrova.protocol.source.DataSplitProtoCodec.requireStableSplitId(split);
         var partition = split.getFileDetail().getScanPartition();
@@ -1660,11 +1681,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         private final LanceBlobPlanResult plan;
         private final SecurityContext originalPrincipal;
         private final String executionId;
-        private final Optional<WorkerInfo> originalOssWorker;
+        private final Optional<WorkerInfo> selectedWorker;
 
         private BlobCell(SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot,
                 LanceBlobSelection selection, LanceBlobPlanResult plan, SecurityContext originalPrincipal,
-                String executionId, Optional<WorkerInfo> originalOssWorker) {
+                String executionId, Optional<WorkerInfo> selectedWorker) {
             this.key = key;
             this.pin = pin;
             this.snapshot = snapshot;
@@ -1672,7 +1693,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             this.plan = plan;
             this.originalPrincipal = originalPrincipal;
             this.executionId = executionId;
-            this.originalOssWorker = originalOssWorker;
+            this.selectedWorker = selectedWorker;
         }
 
         boolean isNull() { return plan.getIsNull(); }
@@ -1702,8 +1723,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         readReceiptAuthority.orElseThrow());
                 var placement = plan.getBlobDescriptor();
                 Checksum digest;
-                if (originalOssWorker.isEmpty() && requested.rangeOffset() == 0 && placement.getObjectOffset() == 0
-                        && requested.rangeLength() == size()
+                if (!snapshot.datasetUri().startsWith("oss://") && requested.rangeOffset() == 0
+                        && placement.getObjectOffset() == 0 && requested.rangeLength() == size()
                         && payload.getRevision().getSizeBytes() == size()) {
                     // A complete immutable carrier already has the original independently witnessed SHA.
                     digest = payload.getContentSha256();
@@ -1808,19 +1829,19 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         .setControlEpoch(context.epoch()).setDeadlineEpochMs(context.deadline()).setSelection(selection)
                         .setOriginalPlan(plan).setPayload(payload).setRangeOffset(offset)
                         .setRangeLength(length);
-                originalOssWorker.ifPresent(worker -> builder.setOriginalOssBlobTarget(ossBlobTarget(worker)));
+                boolean oss = snapshot.datasetUri().startsWith("oss://");
+                if (oss) builder.setOriginalOssBlobTarget(ossBlobTarget(selectedWorker.orElseThrow()));
                 var request = builder.build();
-                boolean oss = originalOssWorker.isPresent();
                 if (oss) NativeLanceBlobCodec.requireQualifiedOssRequest(request);
                 else NativeLanceBlobCodec.requireRequest(request);
-                var target = originalOssWorker.map(worker -> workerEndpoint(currentOriginalReadWorker(worker)))
+                var target = selectedWorker.map(worker -> workerEndpoint(currentOriginalReadWorker(worker)))
                         .orElseGet(WorkerNativeDatasetControl.this::endpoint);
                 var response = client.call(target,
                         command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ, request), context.deadline());
                 var result = response.getPayload().unpack(LanceBlobReadResult.class);
                 if (oss) NativeLanceBlobCodec.requireQualifiedOssResult(request, result);
                 else NativeLanceBlobCodec.requireResult(request, result);
-                originalOssWorker.ifPresent(WorkerNativeDatasetControl.this::currentOriginalReadWorker);
+                selectedWorker.ifPresent(WorkerNativeDatasetControl.this::currentOriginalReadWorker);
                 requireOwner(context.fencer(), context.anchor(), query.queryId());
                 return result;
             } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {

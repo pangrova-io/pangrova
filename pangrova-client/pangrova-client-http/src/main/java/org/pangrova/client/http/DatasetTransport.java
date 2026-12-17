@@ -53,6 +53,10 @@ final class DatasetTransport {
         return exchange(DatasetHttpOperation.OPEN, selected, path, body, bounded(observation));
     }
 
+    byte[] blobWindow(String path, Object body, QueryObservation observation, int limit) {
+        return exchange(DatasetHttpOperation.OPEN, current(), path, body, bounded(observation), limit);
+    }
+
     private Duration bounded(QueryObservation observation) {
         long remaining = Math.max(1, observation.deadlineEpochMillis() - System.currentTimeMillis());
         Duration budget = Duration.ofMillis(remaining);
@@ -69,6 +73,11 @@ final class DatasetTransport {
 
     private byte[] exchange(DatasetHttpOperation operation, EndpointSelector.Selection selected, String path,
             Object body, Duration limit) {
+        return exchange(operation, selected, path, body, limit, DatasetMetadataWire.MAX_RESPONSE_BYTES);
+    }
+
+    private byte[] exchange(DatasetHttpOperation operation, EndpointSelector.Selection selected, String path,
+            Object body, Duration limit, int responseLimit) {
         var builder = HttpRequest.newBuilder(URI.create(selected.baseUrl() + path))
                 .timeout(limit).header("Accept", "application/json");
         if (body == null) {
@@ -79,7 +88,7 @@ final class DatasetTransport {
         }
         headers.accept(builder);
         var response = executor.executeBounded(routing.bind(selected, builder.build()),
-                DatasetMetadataWire.MAX_RESPONSE_BYTES, operation.purpose());
+                responseLimit, operation.purpose());
         responses.checkBounded(response);
         if (response.statusCode() != operation.expected()) {
             throw operation.purpose().invalid("Dataset " + operation.name().toLowerCase(java.util.Locale.ROOT)

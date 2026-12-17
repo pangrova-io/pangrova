@@ -223,18 +223,24 @@ class Client:
     def _request_json(self, method: str, path: str, *, body: dict | None = None,
                       headers: dict[str, str] | None = None,
                       timeout: float | None = None,
-                      accepted: tuple[int, ...] = (200,)) -> tuple[int, dict]:
+                      accepted: tuple[int, ...] = (200,), response_limit: int | None = None) -> tuple[int, dict]:
+        if response_limit is None:
+            return self._request_json_at(self._rest, method, path, body=body, headers=headers,
+                                         timeout=timeout, accepted=accepted)
         return self._request_json_at(self._rest, method, path, body=body, headers=headers,
-                                     timeout=timeout, accepted=accepted)
+                                     timeout=timeout, accepted=accepted, response_limit=response_limit)
 
     def _request_json_at(self, transport: RestTransport, method: str, path: str, *,
                          body: dict | None = None, headers: dict[str, str] | None = None,
-                         timeout: float | None = None, accepted: tuple[int, ...] = (200,)) -> tuple[int, dict]:
+                         timeout: float | None = None, accepted: tuple[int, ...] = (200,),
+                         response_limit: int | None = None) -> tuple[int, dict]:
         self._require_open()
         if transport not in self._transports or not path.startswith("/v1/"):
             raise ValueError("REST request must target an approved Coordinator API")
         effective = self.timeout if timeout is None else min(self.timeout, _positive(timeout, "timeout"))
-        return transport.request(method, path, body, effective, headers, accepted)
+        if response_limit is None:
+            return transport.request(method, path, body, effective, headers, accepted)
+        return transport.request(method, path, body, effective, headers, accepted, response_limit=response_limit)
 
     def server_info(self) -> dict:
         """Check the service's advertised REST API compatibility."""

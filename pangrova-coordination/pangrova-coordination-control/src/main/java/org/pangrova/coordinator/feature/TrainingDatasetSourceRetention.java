@@ -166,11 +166,54 @@ final class TrainingDatasetSourceRetention {
             throw new IllegalStateException("Dataset Blob declaration differs from the original held source");
         }
         return new RetainedBlobSource(declared.source(), declared.declaration().publication(),
-                declared.declaration().selection());
+                declared.declaration().selection(), version.definition().retentionUntil());
     }
 
-    record RetainedBlobSource(SourceContext context,
-            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot publication, ConnectorReadSelection selection) {}
+    /** Bind a public singleton to its original S3 source and immutable selected publication. */
+    RetainedBlobSource publicBlobSource(Version version, QuerySession session, DatasetSourceHold hold) {
+        var source = hold.source();
+        if (!source.location().startsWith("s3://") || !ConnectorFormat.LANCE.formatName().equals(source.format())) {
+            throw new IllegalArgumentException("Public Dataset Blob requires its original managed Lance S3 source");
+        }
+        var name = name(source);
+        var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
+        var deployment = deployment(name, connector, hold.catalogSha256());
+        var metadata = deployment.queryCatalog(connector).metadata();
+        var table = metadata.getTableHandle(connector, new SchemaTableName(name.schema(), name.table()));
+        if (table == null) throw new IllegalStateException("Retained Blob source disappeared");
+        var selection = metadata.bindRead(connector, table.withTimeTravelSnapshot(source.snapshot()));
+        var identity = expected(source);
+        if (!hold.readIdentity().equals(selection.sourceIdentity())
+                || selection.snapshotId().isEmpty()
+                || !source.snapshot().equals(Long.toString(selection.snapshotId().orElseThrow()))
+                || selection.schemaIdentity().map(ConnectorReadSchemaIdentity::tableIdentity)
+                        .or(selection.handle()::tableIdentity).filter(identity::equals).isEmpty()) {
+            throw new IllegalStateException("Retained Blob source selection differs from the Dataset hold");
+        }
+        requireRetainedSnapshotUse(metadata, connector, selection, TrainingDatasetReadStrategy.SNAPSHOT);
+        var publication = metadata.retainedPublication(connector, selection).orElseThrow();
+        if (!publication.tenant().equals(session.tenantId())
+                || !publication.deployment().equals(new SourceCatalogDeployment(deployment.descriptor().name(),
+                        deployment.descriptor().incarnationId(), deployment.descriptor().revision()))
+                || !source.snapshot().equals(Long.toString(publication.version()))
+                || !identity.location().equals(publication.datasetUri())
+                || !identity.formatTableUuid().equals(publication.tableId())
+                || !identity.schemaFingerprint().equals(HexFormat.of().formatHex(publication.schemaSha256()))) {
+            throw new IllegalStateException("Retained Blob publication differs from the Dataset hold");
+        }
+        deployment.verifyCurrent();
+        return new RetainedBlobSource(new SourceContext(new SourceSelector(name, source.snapshot()), connector,
+                deployment, Optional.empty(), false), publication, selection, version.definition().retentionUntil());
+    }
+
+    record RetainedBlobSource(SourceContext context, org.pangrova.connector.api.metadata.AcceptedSourceSnapshot
+            publication, ConnectorReadSelection selection, java.time.Instant expiresAt) {
+        void requireReadableAt(java.time.Instant now) {
+            if (!expiresAt.isAfter(now)) {
+                throw new IllegalStateException("Retained Dataset Blob is no longer readable");
+            }
+        }
+    }
 
     /** Only used after the original Dataset lifecycle has reserved the exact immutable hold intent. */
     void pinDeclaredPartition(DeclaredPartitionContext context, DatasetSourceHold member) {

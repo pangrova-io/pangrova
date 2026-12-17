@@ -46,10 +46,13 @@ public final class DatasetPhysicalServingPolicy {
     private final Optional<Qualification> terminalExportRelease;
     private final Optional<Qualification> computeExportRelease;
     private final Optional<Qualification> publicMaterializedRelease;
+    private final Optional<Qualification> publicS3BlobReadRelease;
 
     private DatasetPhysicalServingPolicy(Optional<Qualification> release, Optional<Qualification> singletonRelease,
             Optional<Qualification> terminalExportRelease, Optional<Qualification> computeExportRelease,
-            Optional<Qualification> publicMaterializedRelease, Optional<Qualification> singletonTerminalExportRelease) {
+            Optional<Qualification> publicMaterializedRelease, Optional<Qualification> singletonTerminalExportRelease,
+            Optional<Qualification> publicS3BlobReadRelease) {
+        this.publicS3BlobReadRelease = publicS3BlobReadRelease;
         this.singletonTerminalExportRelease = singletonTerminalExportRelease;
         singletonTerminalExportRelease.ifPresent(single -> {
             if (single.sourceCohorts().stream().anyMatch(cohort -> cohort.size() != 1)
@@ -70,7 +73,7 @@ public final class DatasetPhysicalServingPolicy {
     public static DatasetPhysicalServingPolicy unavailable() {
         return new DatasetPhysicalServingPolicy(
                 Optional.empty(), Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     /** Consumed by a release owner only, with the independently observed current artifact identity. */
@@ -82,7 +85,7 @@ public final class DatasetPhysicalServingPolicy {
         }
         return new DatasetPhysicalServingPolicy(
                 Optional.of(proof), Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     /** A separate positive same-release terminal export observation; it never enables public physical reads. */
@@ -98,7 +101,7 @@ public final class DatasetPhysicalServingPolicy {
         }
         return new DatasetPhysicalServingPolicy(
                 release, singletonRelease, Optional.of(proof), computeExportRelease,
-                publicMaterializedRelease, singletonTerminalExportRelease);
+                publicMaterializedRelease, singletonTerminalExportRelease, publicS3BlobReadRelease);
     }
 
     /** Independent same-release retained compute evidence, not inferred from terminal output acceptance. */
@@ -114,7 +117,7 @@ public final class DatasetPhysicalServingPolicy {
         }
         return new DatasetPhysicalServingPolicy(
                 release, singletonRelease, terminalExportRelease, Optional.of(proof),
-                publicMaterializedRelease, singletonTerminalExportRelease);
+                publicMaterializedRelease, singletonTerminalExportRelease, publicS3BlobReadRelease);
     }
 
     /** Separate full-chain release evidence for the ordinary materialized Dataset serving route. */
@@ -129,7 +132,7 @@ public final class DatasetPhysicalServingPolicy {
             throw new IllegalArgumentException("Materialized Dataset qualification belongs to another release");
         }
         return new DatasetPhysicalServingPolicy(release, singletonRelease, terminalExportRelease, computeExportRelease,
-                Optional.of(proof), singletonTerminalExportRelease);
+                Optional.of(proof), singletonTerminalExportRelease, publicS3BlobReadRelease);
     }
 
     /** Separate S3 singleton qualification; a same-format vector grant cannot stand in for it. */
@@ -147,7 +150,8 @@ public final class DatasetPhysicalServingPolicy {
                     "Singleton Dataset qualification requires separate same-release evidence");
         }
         return new DatasetPhysicalServingPolicy(release, Optional.of(proof), terminalExportRelease,
-                computeExportRelease, publicMaterializedRelease, singletonTerminalExportRelease);
+                computeExportRelease, publicMaterializedRelease, singletonTerminalExportRelease,
+                publicS3BlobReadRelease);
     }
 
     /** Only one exact retained source at the terminal sink. No shuffle or physical serving authority. */
@@ -158,7 +162,31 @@ public final class DatasetPhysicalServingPolicy {
             throw new IllegalArgumentException("Singleton terminal export requires its original release");
         }
         return new DatasetPhysicalServingPolicy(release, singletonRelease, terminalExportRelease, computeExportRelease,
-                publicMaterializedRelease, Optional.of(proof));
+                publicMaterializedRelease, Optional.of(proof), publicS3BlobReadRelease);
+    }
+
+    /** A public media window requires its own same-release evidence in addition to the retained page grant. */
+    public DatasetPhysicalServingPolicy withQualifiedPublicS3BlobRead(String runningCoordinatorArtifactSha256,
+            Qualification proof) {
+        var singleton = singletonRelease.orElseThrow(() ->
+                new IllegalArgumentException("Public S3 Blob requires an independent singleton Dataset grant"));
+        var lance = Set.of(ConnectorFormat.LANCE);
+        if (!proof.sourceCohorts().equals(Set.of(lance)) || !singleton.sourceCohorts().contains(lance)
+                || publicS3BlobReadRelease.isPresent()
+                || !Sha256Digests.equalSha256(runningCoordinatorArtifactSha256, proof.coordinatorArtifactSha256())
+                || !Sha256Digests.equalSha256(singleton.coordinatorArtifactSha256(), proof.coordinatorArtifactSha256())
+                || !Sha256Digests.equalSha256(singleton.nativeInventorySha256(), proof.nativeInventorySha256())
+                || Sha256Digests.equalSha256(singleton.acceptanceEvidenceSha256(), proof.acceptanceEvidenceSha256())) {
+            throw new IllegalArgumentException("Public S3 Blob requires its own Lance acceptance and exact inventory");
+        }
+        return new DatasetPhysicalServingPolicy(release, singletonRelease, terminalExportRelease, computeExportRelease,
+                publicMaterializedRelease, singletonTerminalExportRelease, Optional.of(proof));
+    }
+
+    boolean publicS3BlobReadEnabled() { return publicS3BlobReadRelease.isPresent(); }
+
+    boolean supportsPublicS3BlobRead(CapabilityInventory inventory) {
+        return matches(inventory, publicS3BlobReadRelease) && supportsSingleton(inventory);
     }
 
     boolean approvesSingleton(List<TrainingDatasetStatementService.SourceVersion> sources) {
@@ -257,4 +285,5 @@ public final class DatasetPhysicalServingPolicy {
     boolean enabled() { return release.isPresent(); }
 
     boolean publicPhysicalEnabled() { return release.isPresent() || singletonRelease.isPresent(); }
+
 }

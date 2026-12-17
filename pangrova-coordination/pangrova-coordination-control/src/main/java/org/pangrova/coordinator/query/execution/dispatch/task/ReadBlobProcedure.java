@@ -1,8 +1,8 @@
 package org.pangrova.coordinator.query.execution.dispatch.task;
 
-import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.coordinator.metadata.RetainedBlobReads;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
@@ -63,21 +63,15 @@ final class ReadBlobProcedure {
             if (original.isPresent()) {
                 page = port.readOriginalBlobWindow(connector, key, snapshot, window, identity);
             } else {
-                var pins = metadata.getRetainedSnapshotPinProvider(connector).orElseThrow();
-                var owner = SnapshotPinOwner.forBlobRead(query.queryId());
-                pins.pinRetainedSnapshot(target.catalog(), target.schema(), target.table(), Long.toString(version),
-                        owner, identity);
-                // Uncertain Worker outcomes retain the hold. Release only after a confirmed join.
-                page = port.readBlobWindow(connector, key, owner, snapshot, window);
-                pins.unpinRetainedSnapshot(target.catalog(), target.schema(), target.table(), Long.toString(version),
-                        owner, identity);
+                page = RetainedBlobReads.readPinnedS3(port, metadata, connector, target, key, snapshot, window,
+                        identity, java.util.Optional.empty());
             }
-            window.requireJoined(page);
-            var result = TypedRow.builder().putRaw("is_null", page.isEmpty())
-                    .putRaw("size_bytes", page.map(value -> value.size()).orElse(null))
-                    .putString("data_base64", page.map(value -> java.util.Base64.getEncoder()
-                            .encodeToString(value.bytes().toByteArray())).orElse(null))
-                    .putString("manifest_sha256", java.util.HexFormat.of().formatHex(snapshot.manifestSha256()))
+            var joined = window.response(java.util.HexFormat.of().formatHex(snapshot.manifestSha256()), page);
+            var result = TypedRow.builder().putRaw("is_null", joined.isNull())
+                    .putRaw("size_bytes", joined.sizeBytes().orElse(null))
+                    .putString("data_base64", joined.bytes().map(bytes -> java.util.Base64.getEncoder()
+                            .encodeToString(bytes.toByteArray())).orElse(null))
+                    .putString("manifest_sha256", joined.sourceManifestSha256())
                     .build();
             return new StatementResult(List.of(result),
                     List.of("is_null", "size_bytes", "data_base64", "manifest_sha256"),

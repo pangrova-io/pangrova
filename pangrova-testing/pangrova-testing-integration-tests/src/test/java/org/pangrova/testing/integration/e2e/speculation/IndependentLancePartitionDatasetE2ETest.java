@@ -82,6 +82,12 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 var metadata = api.get(API);
                 assertThat(metadata.path("readCapability").asText()).isEqualTo("SNAPSHOT_SQL");
                 String manifest = metadata.path("manifestSha256").asText();
+                // This deployment enables only private physical tests; it must not expose a public Blob window.
+                var publicBlob = JsonMapperFactory.shared().createObjectNode().put("manifestSha256", manifest)
+                        .put("column", "payload").put("rowId", 0).put("offset", 0).put("length", 0);
+                var unavailable = api.request("POST", API + "/blob-window", publicBlob);
+                assertThat(unavailable.statusCode()).isEqualTo(404);
+                assertThat(unavailable.body()).contains("Public Dataset Blob window is unavailable");
                 var initial = IndependentPhysicalDatasetE2ETest.discover(api, MEMBER, manifest, null);
                 var baseline = IndependentPhysicalDatasetE2ETest.readAndObservePage(
                         processes, api, PAGE, manifest, initial, 1, FULL_COLUMNS, true);

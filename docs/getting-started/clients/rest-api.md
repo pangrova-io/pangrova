@@ -1047,6 +1047,7 @@ principal and current tenant, resource and publication authorization.
 | --- | --- | --- |
 | GET | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}` | Exact version metadata and state |
 | POST | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/open-snapshot` | Ordinary authorized snapshot query and Flight endpoint |
+| POST | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/blob-window` | One bounded media window from a qualified singleton Lance S3 snapshot |
 | POST | `/v1/training-datasets/next-page` | Authorized bounded prefix of an immutable materialized range |
 | POST | `/v1/training-datasets/open-range` | One authorized immutable range and signed Worker endpoint |
 | DELETE | `/v1/training-datasets/reads/{readId}` | 204 close/cancel intent; not physical drain evidence |
@@ -1168,6 +1169,27 @@ read lifecycle fails.
 | --- | --- | --- | --- |
 | `SNAPSHOT` | `SNAPSHOT_SQL` | Logical source, selection, schema, policy and retention identity | `generation`, `splitRowCounts`, `orderVersion`, `epoch`, `jobId` have no value |
 | `MATERIALIZED` | `MATERIALIZED_RANGE` | Exact immutable output manifest | Generation, row counts, order, epoch and export job identity |
+
+
+### Read retained Blob bytes
+
+Use the Dataset version's `manifestSha256`, the directly projected Blob column,
+the source's stable `rowId` (not a Dataset page ordinal), and a byte `offset` and
+`length`. Each POST to the version's `blob-window` is a separate request under
+the current caller's authorization. It reads at most 65,536 bytes without
+exposing a storage path or credential. Declare the projected field as
+`ROW(data VARBINARY, uri VARCHAR)` in the singleton snapshot's `schema` object.
+The planner checks the child names and types, not just the outer ROW.
+The route requires both public singleton and public S3 Blob qualification;
+the private qualification switch does not open it.
+
+The JSON result echoes `manifestSha256` and includes `sourceManifestSha256`,
+`isNull`, `sizeBytes`, and `dataBase64`. Use offset and length zero to check
+the whole cell's size without downloading payload bytes. NULL returns null
+size and bytes. An empty, non-NULL cell has size zero and an empty encoded
+string. Invalid ranges fail instead of returning a partial window. Combine
+windows only when both manifest identifiers agree.
+
 
 ### Ordinary snapshot read
 

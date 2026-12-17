@@ -717,11 +717,32 @@ public final class TrainingDatasetReadService {
     /** Qualification-only bounded media read. Normal Dataset and SQL result paths remain unchanged. */
     public CompletionStage<RetainedBlobWindow> readRetainedBlob(Key key, String manifestSha256,
             NativeDatasetReadReceiptPort.BlobWindow window, QuerySession caller) {
+        return readRetainedBlob(key, manifestSha256, window, caller, Optional.empty());
+    }
+
+    /** Whether this release can serve public singleton windows, independent of a caller's authorization. */
+    public boolean publicBlobWindowEnabled() {
+        return statements.servingPolicy().publicS3BlobReadEnabled();
+    }
+
+    /** Public bounded Blob reads use only the approved singleton snapshot, not private qualification. */
+    public CompletionStage<RetainedBlobWindow> readPublicRetainedBlob(Key key, String manifestSha256,
+            NativeDatasetReadReceiptPort.BlobWindow window, QuerySession caller) {
+        if (!publicBlobWindowEnabled()) {
+            throw new IllegalStateException("Public Dataset Blob requires its singleton release qualification");
+        }
+        return readRetainedBlob(key, manifestSha256, window, caller, Optional.of(this::requirePublicPhysical));
+    }
+
+    private CompletionStage<RetainedBlobWindow> readRetainedBlob(Key key, String manifestSha256,
+            NativeDatasetReadReceiptPort.BlobWindow window, QuerySession caller,
+            Optional<Consumer<TrainingDatasetStatementService.SnapshotRead>> publicAdmission) {
         requireSnapshotIdentity(key, manifestSha256, caller);
         return runAdmittedDatasetOperation(caller, "DATASET RETAINED BLOB",
                 (id, label, session, operation) -> submitRead.submit(id, label, session, operation::dispatch),
                 (session, state) -> {
-                    var selected = statements.retainedBlobSource(key, session, manifestSha256, window.column());
+                    var selected = statements.retainedBlobSource(key, session, manifestSha256, window.column(),
+                            publicAdmission);
                     var context = selected.context();
                     var source = context.selector().name();
                     var target = new SourceTableKey(session.tenantId(), new SchemaTableName(source.schema(),
@@ -735,15 +756,37 @@ public final class TrainingDatasetReadService {
                     var port = nativeReadReceipts.apply(context.deployment().descriptor()).orElseThrow();
                     state.bindOriginalInputDefinition(new OriginalInputDefinitionScope(session.queryId(),
                             session.tenantId(), source));
-                    var page = port.readOriginalBlobWindow(context.connector(), target, selected.publication(),
-                            window, identity);
-                    window.requireJoined(page);
-                    return new RetainedBlobWindow(manifestSha256,
-                            java.util.HexFormat.of().formatHex(selected.publication().manifestSha256()),
-                            page.isEmpty(), page.map(NativeDatasetReadReceiptPort.BlobPage::size).orElse(null),
-                            page.map(value -> java.util.Base64.getEncoder()
-                                    .encodeToString(value.bytes().toByteArray())).orElse(null));
+                    var page = publicAdmission.isPresent()
+                            ? readPublicBlobPage(port, selected, target, window, identity)
+                            : port.readOriginalBlobWindow(context.connector(), target, selected.publication(),
+                                    window, identity);
+                    selected.requireReadableAt(clock.instant());
+                    var joined = window.response(
+                            java.util.HexFormat.of().formatHex(selected.publication().manifestSha256()), page);
+                    return new RetainedBlobWindow(manifestSha256, joined.sourceManifestSha256(), joined.isNull(),
+                            joined.sizeBytes().orElse(null), joined.bytes().map(bytes ->
+                                    java.util.Base64.getEncoder().encodeToString(bytes.toByteArray())).orElse(null));
                 });
+    }
+
+    private Optional<NativeDatasetReadReceiptPort.BlobPage> readPublicBlobPage(
+            NativeDatasetReadReceiptPort port, TrainingDatasetSourceRetention.RetainedBlobSource selected,
+            SourceTableKey target, NativeDatasetReadReceiptPort.BlobWindow window,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+        var context = selected.context();
+        var connector = context.connector();
+        var source = context.selector();
+        var metadata = context.deployment().queryCatalog(connector).metadata();
+        var policy = statements.servingPolicy();
+        var worker = workerPlacement.get().selectMatching(target.tenant(),
+                candidate -> candidate.workerExecutionIdentity() != null
+                        && policy.supportsPublicS3BlobRead(candidate.capabilityInventory()));
+        var incarnation = worker.workerExecutionIdentity();
+        var selectedWorker = new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
+                worker.workerId(), incarnation.admissionDomainId(), incarnation.incarnationId(),
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()));
+        return org.pangrova.coordinator.metadata.RetainedBlobReads.readPinnedS3(port, metadata, connector,
+                source.name(), target, selected.publication(), window, identity, Optional.of(selectedWorker));
     }
 
     public record RetainedBlobWindow(String manifestSha256, String sourceManifestSha256, boolean isNull,

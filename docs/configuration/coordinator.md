@@ -102,6 +102,13 @@ a read lease or a physical manifest. Member discovery seals the plan; page
 open rechecks the original snapshot, exact manifest and selected Worker.
 This role does not qualify any OSS source, export, or private Dataset read.
 
+Public retained Lance Blob windows additionally require
+`DATASET_PUBLIC_LANCE_S3_BLOB_READ` with cohort `LANCE`. Install a distinct
+acceptance report for the same Coordinator artifact and Native inventory as the
+Lance singleton grant. The selected Worker must match that inventory and stay
+the same incarnation for manifest lookup and byte reads. Neither grant opens
+the private OSS qualification or adds permissions to the Dataset.
+
 Use `DATASET_SINGLETON_TERMINAL_EXPORT` to admit a single retained S3 input
 to an ordered materialized Dataset export. Supply separate signed evidence
 for each supported source format and match the running Coordinator, Worker,
