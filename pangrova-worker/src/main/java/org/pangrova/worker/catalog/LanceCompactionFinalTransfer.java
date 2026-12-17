@@ -2,23 +2,28 @@ package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority.IndexedFinalObjects;
+import org.pangrova.protocol.catalog.LanceCompactionIndexCandidate;
+import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Recorded;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 
 import java.io.IOException;
 import java.net.URI;
 import java.nio.channels.SeekableByteChannel;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
-/** The original COMPACT owner transfers two frozen SDK objects without granting catalog publication. */
+/** Original versioned object transfer for frozen SDK output, never a catalog grant. */
 @Internal
 public final class LanceCompactionFinalTransfer {
     private static final int MANIFEST = 0;
@@ -27,13 +32,13 @@ public final class LanceCompactionFinalTransfer {
 
     private LanceCompactionFinalTransfer() {}
 
-    /** One scoped SDK owner; frozen descriptors and byte ranges cannot change until both transfers join. */
+    /** One scoped SDK owner; frozen descriptors and byte ranges remain fixed until every transfer joins. */
     public interface FrozenMetadata {
         MaintenanceStageObjectAuthority.Output output(int ordinal);
         SeekableByteChannel open(int ordinal) throws IOException;
     }
 
-    /** Charges and finishes the one exact response in the original Native Worker budget. */
+    /** Charges and joins exact provider ranges against the original Native Worker's cumulative budget. */
     public interface ReadAccounting {
         void begin(long bytes);
         void finish(long verifiedBytes);
@@ -110,10 +115,66 @@ public final class LanceCompactionFinalTransfer {
         return new Uploaded(manifestReceipt, transactionReceipt);
     }
 
+    /** Transfer the already qualified complete indexed roster under its one original slot owner. */
+    static List<ExactReceipt> transferIndexed(IndexedFinalObjects session,
+            LanceCompactionIndexCandidate.CompleteInventory proposal, ObjectStoreAccessor accessor,
+            ObjectLocation location, FrozenMetadata frozen, Runnable checkpoint, ReadAccounting accounting)
+            throws IOException {
+        Objects.requireNonNull(accounting, "original cumulative readback budget");
+        var identity = proposal.index().finalIdentity();
+        requireRoute(location, identity, accessor);
+        var outputs = proposal.outputs();
+        for (int i = 0; i < outputs.size(); i++) {
+            if (!outputs.get(i).equals(frozen.output(i))) {
+                throw new IllegalStateException("Original indexed SDK output differs from its frozen roster");
+            }
+        }
+        checkpoint.run();
+        session.requireActive();
+        var retained = session.reopenIndexedFinalOutputs();
+        var reserved = retained.isEmpty() ? session.reserveIndexedAll(proposal) : retained;
+        var exact = LanceFinalizationObjectClient.requireIndexedReservations(identity, outputs, reserved);
+        var ordered = orderIndexedOutputs(identity, outputs, exact, location);
+        for (var item : ordered) requireRetryable(item.row());
+        for (var item : ordered) preflight(accessor, location, identity.root(), item.row());
+        var receipts = new ArrayList<ExactReceipt>(ordered.size());
+        for (var item : ordered) {
+            receipts.add(transferOne(session, item.row(), item.ordinal(), identity.root(), accessor, location,
+                    frozen, checkpoint, accounting));
+        }
+        session.requireActive();
+        proposal.verifyJoined(receipts, session.verifiedOutputs());
+        checkpoint.run();
+        return List.copyOf(receipts);
+    }
+
+    private record IndexedOutput(Recorded row, int ordinal) {}
+
+    private static List<IndexedOutput> orderIndexedOutputs(LanceCompactionAuthority.FinalIdentity identity,
+            List<MaintenanceStageObjectAuthority.Output> outputs, List<Recorded> rows, ObjectLocation location) {
+        var ordered = new ArrayList<IndexedOutput>(rows.size());
+        IndexedOutput manifest = null;
+        IndexedOutput transaction = null;
+        for (int i = 0; i < outputs.size(); i++) {
+            var output = outputs.get(i);
+            var item = new IndexedOutput(requireSlot(rows, location, identity.root(), output), i);
+            if (output.uri().equals(identity.manifestUri())) {
+                manifest = item;
+            } else if (output.uri().equals(identity.transactionUri())) {
+                transaction = item;
+            } else {
+                ordered.add(item);
+            }
+        }
+        ordered.add(Objects.requireNonNull(transaction, "original transaction"));
+        ordered.add(Objects.requireNonNull(manifest, "original manifest"));
+        return ordered;
+    }
+
     private static void requireRoute(ObjectLocation location, LanceCompactionAuthority.FinalIdentity original,
             ObjectStoreAccessor accessor) {
         var root = URI.create(original.root());
-        if (!original.scopeSha256().equals(location.revisionScopeSha256())
+        if (!Sha256Digests.equalSha256(original.scopeSha256(), location.revisionScopeSha256())
                 || !location.profile().matchesScheme(root.getScheme())
                 || !location.profile().bucket().equals(root.getRawAuthority())
                 || !("/" + location.baseKey()).equals(root.getRawPath())
@@ -190,26 +251,16 @@ public final class LanceCompactionFinalTransfer {
 
     private static ReservedObjectTransfer.Verified verifyRange(long bytes, ReadAccounting accounting, Verify verify)
             throws IOException {
-        boolean[] started = {false};
+        var original = new LanceFinalizationRangeJoin(bytes, accounting);
         try {
-            var verified = verify.read(requested -> {
-                // Each final metadata slot fits in the exact reader's one 8 MiB window.
-                if (started[0] || requested != bytes) {
-                    throw new IllegalStateException("Unexpected original Lance metadata verification range");
-                }
-                accounting.begin(requested);
-                started[0] = true;
-            });
-            if (!started[0]) throw new IllegalStateException("Original Lance metadata readback did not run");
-            accounting.finish(bytes);
+            var verified = verify.read(original::reserve);
+            original.complete();
             return verified;
         } catch (IOException | RuntimeException | Error failure) {
-            if (started[0]) {
-                try {
-                    accounting.abort();
-                } catch (RuntimeException | Error abortFailure) {
-                    if (abortFailure != failure) failure.addSuppressed(abortFailure);
-                }
+            try {
+                original.abort();
+            } catch (RuntimeException | Error abortFailure) {
+                if (abortFailure != failure) failure.addSuppressed(abortFailure);
             }
             throw failure;
         }
