@@ -61,6 +61,16 @@ public final class LanceFinalizationObjectClient {
                 objects::verifiedOutputs));
     }
 
+    /** Resolve an indexed observer's exact read-only inputs over its existing authenticated slot channel. */
+    public LanceCompactionAuthority.IndexedObserverInput indexedObserverInput(
+            LanceCompactionFinalCommand locator, LanceFinalizationPlanContext.Expected context,
+            LanceCompactionAuthority.StageSource original, Runnable current) {
+        requireOriginal(locator, context, LanceFinalizationRole.OBSERVER);
+        var objects = indexed(locator, context, current);
+        return LanceCompactionAuthority.reopenIndexedObserverInput(
+                context, original, objects::requireActive, objects::verifiedOutputs);
+    }
+
     /** Indexed objects stay on the original invocation; there is no ordinary transfer fallback. */
     public IndexedFinalObjects indexed(LanceCompactionFinalCommand locator,
             LanceFinalizationPlanContext.Expected context, Runnable current) {

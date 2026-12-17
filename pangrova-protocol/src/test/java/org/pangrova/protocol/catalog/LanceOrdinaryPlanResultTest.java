@@ -543,6 +543,17 @@ class LanceOrdinaryPlanResultTest {
         var expected = new LanceFinalizationPlanContext.Expected(producer.request(), producer.profile(),
                 producer.readPlan(), producer.identity(), producer.receiptProtocol(),
                 new LanceFinalizationCatalogExchange.RoleInput(lease, invocation), assignment);
+        var checkpoints = new AtomicInteger();
+        var readInput = LanceCompactionAuthority.reopenIndexedObserverInput(
+                expected, source, checkpoints::incrementAndGet, () -> receipts);
+        assertThat(readInput.successor()).isEqualTo(recovered.successor());
+        assertThat(readInput.fieldId()).isEqualTo(recovered.fieldId());
+        assertThat(readInput.metadata().manifest()).isEqualTo(recovered.metadata().manifest());
+        assertThat(readInput.members()).containsExactlyElementsOf(recovered.indexMembers());
+        assertThat(checkpoints.get()).isGreaterThan(1);
+        assertThatThrownBy(() -> LanceCompactionAuthority.reopenIndexedObserverInput(
+                expected, source, () -> {}, () -> receipts.subList(0, 2)))
+                .hasMessageContaining("original output count");
         var observed = new LanceCompactionVerifiedClosure.Observed(5, 21, 1, MANIFEST, SCHEMA, MANIFEST, SCHEMA,
                 List.of(), List.of(new CatalogObjectMembership.Required(ROOT + "/data/next.lance", 17)));
         var ordered = receipts.stream().sorted(java.util.Comparator.comparing(

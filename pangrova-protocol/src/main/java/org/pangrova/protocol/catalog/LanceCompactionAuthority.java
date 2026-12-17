@@ -658,6 +658,54 @@ public interface LanceCompactionAuthority {
         public String inventorySha256() { return inventorySha256; }
     }
 
+    /** Read-only slot evidence to hand to Native, not an independently observed result. */
+    record IndexedObserverInput(FinalMetadataReceipts metadata, UUID successor, int fieldId,
+            List<CatalogObjectMembership.ExactReceipt> members) {
+        public IndexedObserverInput {
+            Objects.requireNonNull(metadata);
+            Objects.requireNonNull(successor);
+            members = List.copyOf(members);
+        }
+    }
+
+    /** Reopen the exact predecessor and frozen objects from the assigned observer's read-only ledger. */
+    static IndexedObserverInput reopenIndexedObserverInput(LanceFinalizationPlanContext.Expected expected,
+            StageSource original, Runnable requireCurrent,
+            Supplier<List<CatalogObjectMembership.ExactReceipt>> readVerified) {
+        var identity = expected.identity();
+        var lease = expected.role().assignment();
+        requireOriginalWorkerPair(lease, Optional.ofNullable(expected.originalProducer()));
+        var retained = expected.source();
+        var supplied = original.accepted();
+        if (lease.role() != LanceFinalizationRole.OBSERVER
+                || !supplied.equals(SourceSnapshotCodec.encode(retained, supplied.getCatalog()))
+                || original.btreeContributor().filter(value -> value.equals(lease.indexedContributor())).isEmpty()) {
+            throw new IllegalArgumentException("Indexed observer input differs from its original accepted assignment");
+        }
+        requireCurrent.run();
+        var receipts = List.copyOf(readVerified.get());
+        var inventory = LanceCompactionIndexCandidate.reopen(original, identity, receipts.stream()
+                .map(receipt -> new MaintenanceStageObjectAuthority.Output(receipt.uri(),
+                        receipt.revision().sizeBytes(), receipt.sha256())).toList());
+        expected.originalProducer().requireIndexedSpill(inventory.index().members().stream()
+                .mapToLong(MaintenanceStageObjectAuthority.Output::bytes).sum());
+        var scope = new CatalogObjectMembership.Scope(identity.scopeSha256(), identity.root());
+        var exact = receipts.stream().sorted(java.util.Comparator.comparing(CatalogObjectMembership.ExactReceipt::uri))
+                .toList();
+        var required = inventory.outputs().stream().map(value ->
+                new CatalogObjectMembership.Required(value.uri(), value.bytes()));
+        CatalogObjectMembership.verifyExact(scope, required.iterator(), exact.iterator());
+        var manifest = identity.requireObject(receipts, identity.manifestUri(), Optional.empty());
+        var transaction = identity.requireObject(receipts, identity.transactionUri(), Optional.empty());
+        var metadata = reopenObservedMetadata(expected.request().key(), expected.readPlan(), identity, requireCurrent,
+                () -> List.of(manifest, transaction));
+        var members = exact.stream().filter(receipt -> !receipt.equals(manifest) && !receipt.equals(transaction))
+                .toList();
+        requireCurrent.run();
+        var index = inventory.index();
+        return new IndexedObserverInput(metadata, index.successor(), index.original().fieldId(), members);
+    }
+
     /** Read-only Worker evidence; no publication reservation or slot mutation crosses this boundary. */
     static FinalMetadataReceipts reopenObservedMetadata(SourceTableKey key, LanceFinalizationReadPlan readPlan,
             FinalIdentity identity, Runnable requireCurrent,
