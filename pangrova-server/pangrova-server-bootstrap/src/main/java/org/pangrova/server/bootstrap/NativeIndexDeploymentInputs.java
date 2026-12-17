@@ -26,6 +26,21 @@ public final class NativeIndexDeploymentInputs {
     public record Settings(String tenant, String root, StorageType provider, String endpoint, String region,
             Map<String, String> routingOptions, byte[] catalogBinding, long readBytes, long writeBytes,
             String credentialRef) {
+        public Settings {
+            routingOptions = Map.copyOf(routingOptions);
+            catalogBinding = catalogBinding.clone();
+        }
+
+        @Override
+        public Map<String, String> routingOptions() {
+            return Map.copyOf(routingOptions);
+        }
+
+        @Override
+        public byte[] catalogBinding() {
+            return catalogBinding.clone();
+        }
+
         public NativeIndexOutputConfiguration geometry() throws IOException {
             return new NativeIndexOutputConfiguration(tenant, root, provider, endpoint, region, routingOptions,
                     CatalogExecutionBinding.parseFrom(catalogBinding), readBytes, writeBytes);
@@ -35,6 +50,21 @@ public final class NativeIndexDeploymentInputs {
     /** The existing catalog owner supplies writer credentials; this role accepts only non-secret geometry. */
     public record OutputSettings(String tenant, String root, StorageType provider, String endpoint, String region,
             Map<String, String> routingOptions, byte[] catalogBinding, long readBytes, long writeBytes) {
+        public OutputSettings {
+            routingOptions = Map.copyOf(routingOptions);
+            catalogBinding = catalogBinding.clone();
+        }
+
+        @Override
+        public Map<String, String> routingOptions() {
+            return Map.copyOf(routingOptions);
+        }
+
+        @Override
+        public byte[] catalogBinding() {
+            return catalogBinding.clone();
+        }
+
         public NativeIndexOutputConfiguration geometry() throws IOException {
             return new NativeIndexOutputConfiguration(tenant, root, provider, endpoint, region, routingOptions,
                     CatalogExecutionBinding.parseFrom(catalogBinding), readBytes, writeBytes);
