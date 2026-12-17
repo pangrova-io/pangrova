@@ -71,6 +71,13 @@ final class JdbcNativeIndexRetiredOutputs {
             WHERE tenant_id=? AND job_id=?
             """;
 
+    private static final String OUTPUT_PAGE_ORDER = " ORDER BY page_id,object_id LIMIT ?";
+    private static final String OUTPUT_PAGE_CURSOR = " AND (page_id,object_id) > (?,?)";
+    private static final String PENDING_OUTPUTS = OUTPUTS + " AND native_index_reclaimed_at IS NULL";
+    private static final String OUTPUT_PAGE = OUTPUTS + OUTPUT_PAGE_ORDER;
+    private static final String OUTPUT_PAGE_AFTER = OUTPUTS + OUTPUT_PAGE_CURSOR + OUTPUT_PAGE_ORDER;
+    private static final String PENDING_OUTPUT_PAGE = PENDING_OUTPUTS + OUTPUT_PAGE_ORDER;
+
     private static final String FULL_OUTPUT_IDENTITY = """
             WHERE tenant_id=? AND job_id=? AND page_id=? AND object_id=? AND opaque_uri=?
                 AND checksum_sha256=? AND size_bytes=? AND exact_revision_provider=?
@@ -157,10 +164,7 @@ final class JdbcNativeIndexRetiredOutputs {
         if (!lockPin(connection, publication) || !matches(connection, publication)) {
             return Optional.empty();
         }
-        String sql = OUTPUTS + (pendingOnly ? " AND native_index_reclaimed_at IS NULL" : "")
-                + (after.isPresent() ? " AND (page_id,object_id) > (?,?)" : "")
-                + " ORDER BY page_id,object_id LIMIT ?";
-        try (var statement = connection.prepareStatement(sql)) {
+        try (var statement = prepareOutputPage(connection, after, pendingOnly)) {
             statement.setString(1, publication.tenantId());
             statement.setString(2, publication.jobId());
             if (after.isPresent()) {
@@ -213,6 +217,19 @@ final class JdbcNativeIndexRetiredOutputs {
             List<NativeOutputAbsence> observations, Instant now, Runnable requireCurrent) throws SQLException {
         return storeObservations(connection, publication, Optional.empty(), maxRows, observations, now,
                 requireCurrent, true);
+    }
+
+    private static PreparedStatement prepareOutputPage(Connection connection,
+            Optional<NativeOutputCursor> after, boolean pendingOnly) throws SQLException {
+        if (pendingOnly) {
+            // Newly confirmed rows leave the pending set, so the next page starts at its first remaining member.
+            if (after.isPresent()) {
+                throw new IllegalArgumentException("Pending Native retirement pages have no cursor");
+            }
+            return connection.prepareStatement(PENDING_OUTPUT_PAGE);
+        }
+        return after.isPresent() ? connection.prepareStatement(OUTPUT_PAGE_AFTER)
+                : connection.prepareStatement(OUTPUT_PAGE);
     }
 
     private static boolean storeObservations(Connection connection, NativeRetiredPublication publication,
