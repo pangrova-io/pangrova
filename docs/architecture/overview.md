@@ -223,10 +223,11 @@ When constructing a SELECT in Java, supply all `Query` record components, includ
 window definitions, ordering, row limit and offset. An absent clause uses an empty list or
 `Optional.empty()` according to its component type. `FunctionCall` also requires an explicit
 aggregate filter, so a planner rewrite can carry the original predicate forward.
-The extension registry publishes one immutable sorted snapshot per change. Default
-parser construction creates an empty registry; service discovery remains explicit,
-and no production custom-statement provider is currently registered. Registration
-does not invalidate existing parse-cache entries.
+The extension registry publishes one immutable sorted snapshot per change. The
+planner parser factory discovers statement providers through `ServiceLoader` from
+the explicit registry, while direct default parser construction starts empty; no
+production custom-statement provider is currently registered. Registration does
+not invalidate existing parse-cache entries.
 
 The Coordinator routes clustering SQL to the governed Iceberg maintenance
 path. The [maintenance reference](../sql-reference/maintenance.md#clustering)

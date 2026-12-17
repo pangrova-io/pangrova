@@ -9,6 +9,10 @@ import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.diagnostic.SourceLocation;
 import org.junit.jupiter.api.Test;
 
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.*;
@@ -77,6 +81,49 @@ class StatementParserExtensionTest {
         @Override
         public Statement parse(String sql, SqlParser parentParser) {
             return new PingStatement("health");
+        }
+    }
+
+    /** Provider loaded through a temporary META-INF/services entry. */
+    public static class DiscoveryParser implements StatementParser {
+        public DiscoveryParser() { }
+
+        @Override
+        public String name() {
+            return "discovery";
+        }
+
+        @Override
+        public boolean canParse(String sql) {
+            return sql.strip().equalsIgnoreCase("DISCOVERED");
+        }
+
+        @Override
+        public Statement parse(String sql, SqlParser parentParser) {
+            return new PingStatement("discovered");
+        }
+    }
+
+    @Test
+    void serviceLoaderDiscoveryRegistersProviderFromClassLoaderResources() throws Exception {
+        Path root = Files.createTempDirectory("pangrova-parser-discovery");
+        Path service = root.resolve("META-INF/services/org.pangrova.parser.api.syntax.StatementParser");
+        Files.createDirectories(service.getParent());
+        Files.writeString(service, DiscoveryParser.class.getName() + "\n");
+        try (URLClassLoader loader = new URLClassLoader(new URL[]{root.toUri().toURL()},
+                StatementParserExtensionTest.class.getClassLoader())) {
+            StatementParserRegistry registry = StatementParserRegistry.createWithServiceLoader(loader);
+            assertThat(registry.registeredParsers())
+                    .extracting(StatementParser::name).contains("discovery");
+            var parser = new AntlrSqlParser(AntlrSqlParser.DEFAULT_MAX_SQL_LENGTH,
+                    AntlrSqlParser.DEFAULT_MAX_TREE_DEPTH, AntlrSqlParser.DEFAULT_CACHE_INITIAL_SIZE,
+                    SqlDialect.PANGROVA, registry);
+            assertThat(((PingStatement) parser.parse("DISCOVERED")).target()).isEqualTo("discovered");
+        } finally {
+            Files.deleteIfExists(service);
+            Files.deleteIfExists(service.getParent());
+            Files.deleteIfExists(service.getParent().getParent());
+            Files.deleteIfExists(root);
         }
     }
 

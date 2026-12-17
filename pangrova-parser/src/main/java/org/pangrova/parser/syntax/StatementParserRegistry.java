@@ -70,7 +70,8 @@ public final class StatementParserRegistry {
      * @return a new registry with ServiceLoader-discovered parsers registered
      */
     public static StatementParserRegistry createWithServiceLoader() {
-        return createWithServiceLoader(Thread.currentThread().getContextClassLoader());
+        ClassLoader loader = Thread.currentThread().getContextClassLoader();
+        return createWithServiceLoader(loader != null ? loader : StatementParserRegistry.class.getClassLoader());
     }
 
     /**
