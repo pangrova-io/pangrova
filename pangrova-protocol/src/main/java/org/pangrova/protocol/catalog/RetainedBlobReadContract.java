@@ -35,7 +35,7 @@ public final class RetainedBlobReadContract {
     private RetainedBlobReadContract() {}
 
     public static NamedStruct outputSchema() {
-        return OUTPUT;
+        return OUTPUT.toBuilder().build();
     }
 
     /** Shape validation alone cannot grant storage, result, or deployment authority. */
