@@ -17,7 +17,9 @@ before changing an owner, API, or execution boundary.
 | Work | Environment |
 |---|---|
 | Documentation | Node.js 22, pnpm 10 and Git |
-| Java | JDK 17, Maven 3.9+, Python 3.10+; JDK 21 for Checkstyle |
+| Java | JDK 17, Maven 3.9+; JDK 21 for Checkstyle |
+| Repository verification scripts | Python 3.11+ |
+| Python client and standalone function-contract generation | Python 3.10+ |
 | Native | Supported Linux/macOS, C++20 compiler, CMake, Ninja, Rust/Cargo |
 | Integration/E2E | Real dependency services, Docker for containers, matching Native and fixture artifacts |
 

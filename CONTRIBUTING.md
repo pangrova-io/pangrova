@@ -6,7 +6,9 @@ covered by the [Code of Conduct](CODE_OF_CONDUCT.md). Report vulnerabilities usi
 
 ## Development setup
 
-Use JDK 17, Maven 3.9+, and Python 3.10+. Native builds require CMake, Ninja, a C++20 compiler and the
+Use JDK 17, Maven 3.9+, and Python 3.11+ for repository development and its
+verification scripts. This is separate from the Python client requirement
+(Python 3.10+). Native builds require CMake, Ninja, a C++20 compiler and the
 platform prerequisites reported by the native bootstrap. Docker is required for
 container tests; a matching native bundle is required for Worker query execution.
 
