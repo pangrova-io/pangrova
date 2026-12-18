@@ -45,6 +45,12 @@ import static org.pangrova.shuffle.server.ShuffleServiceModel.RegisterCommand;
 /** PostgreSQL-backed allocation and finalization state machine. */
 final class PostgresShuffleStore implements ShuffleLifecycleStore {
     private static final String SHUFFLE_SCHEMA = "shuffle";
+    private static final String SELECT_QUERY_SCOPE = """
+            SELECT owner_id, owner_incarnation, owner_fencing_token, cleanup_expires_at_ms,
+                    state, cleanup_lease_owner, cleanup_lease_expires_at_ms
+            FROM shuffle_query_scope
+            WHERE query_id = ?
+            """;
     private static final String RECORD_READ_WINDOW = """
             , admission AS MATERIALIZED (
                 SELECT query_id, granted_at,
@@ -689,11 +695,8 @@ final class PostgresShuffleStore implements ShuffleLifecycleStore {
 
     private static QueryScope readExistingQueryScope(Connection connection, String queryId, boolean mutating)
             throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT owner_id, owner_incarnation, owner_fencing_token, "
-                        + "cleanup_expires_at_ms, state, cleanup_lease_owner, "
-                        + "cleanup_lease_expires_at_ms FROM shuffle_query_scope "
-                        + "WHERE query_id = ?" + (mutating ? " FOR UPDATE" : " FOR SHARE"))) {
+        try (PreparedStatement statement = mutating ? connection.prepareStatement(SELECT_QUERY_SCOPE + "FOR UPDATE")
+                : connection.prepareStatement(SELECT_QUERY_SCOPE + "FOR SHARE")) {
             statement.setString(1, queryId);
             try (ResultSet rows = statement.executeQuery()) {
                 if (!rows.next()) {
