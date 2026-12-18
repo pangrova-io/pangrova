@@ -4,7 +4,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -18,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -165,6 +172,40 @@ class TrustedExternalTableMetadataReleaseTest {
                         StorageType.OSS));
         assertThat(qualification.inventory().orElseThrow().sha256()).isEqualTo(documentSha);
         assertThat(qualification.inventory().orElseThrow().bytes()).containsExactly(document);
+        var original = planningSnapshot("d".repeat(64), "e".repeat(64));
+        String artifact = planningArtifact(qualification.serviceArtifactSha256(), qualification.loaderClosureSha256());
+        var planningReport = file("independent-planning-report");
+        var planningManifest = directory.resolve("planning-release.json");
+        long readBudget = 4096;
+        var planningAcceptance = new TrustedReleaseEvidence.Acceptance(
+                TrustedReleaseRole.ICEBERG_V161_OSS_READ_PLANNING, release, metadata.observedArtifacts(),
+                "v161-planning-fixture", digest(planningReport),
+                Set.of(TrustedExternalIcebergReadPlanning.cohort(original, artifact, readBudget)));
+        writeDeployment(planningManifest, key, planningAcceptance, worker, nativeArtifact, inventory, planningReport);
+        String[] withPlanning = java.util.Arrays.copyOf(installed, installed.length + 2);
+        withPlanning[installed.length] = "--external-iceberg-planning-release";
+        withPlanning[installed.length + 1] = planningManifest.toString();
+        var planning = PangrovaCoordinatorMain.loadRelease(withPlanning, coordinator).externalMetadata()
+                .resolve(Stream.empty()).readPlanning().orElseThrow();
+        planning.require(original, artifact, readBudget);
+        assertThatThrownBy(() -> planning.require(
+                planningSnapshot("f".repeat(64), original.storageScopeSha256()), artifact, readBudget))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> planning.require(
+                planningSnapshot(original.registrationSha256(), "f".repeat(64)), artifact, readBudget))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> planning.require(original,
+                planningArtifact("f".repeat(64), qualification.loaderClosureSha256()), readBudget))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> planning.require(original,
+                planningArtifact(qualification.serviceArtifactSha256(), "f".repeat(64)), readBudget))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> planning.require(original, artifact, readBudget + 1))
+                .isInstanceOf(SecurityException.class);
+        withPlanning[installed.length + 1] = manifest.toString();
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.loadRelease(withPlanning, coordinator))
+                .hasMessage("Unexpected or repeated deployment role");
+
         Files.writeString(selected, "another immutable inventory");
         assertThatThrownBy(() -> ExternalIcebergInventoryFiles.read(root, verified))
                 .hasMessage("External Iceberg inventory bytes differ from the signed deployment");
@@ -173,6 +214,21 @@ class TrustedExternalTableMetadataReleaseTest {
         Files.createSymbolicLink(selected, other);
         assertThatThrownBy(() -> ExternalIcebergInventoryFiles.read(root, verified))
                 .hasMessage("Unprotected external Iceberg inventory deployment path");
+    }
+
+    private static ExternalIcebergReadSnapshot planningSnapshot(String registration, String scope) {
+        String root = "oss://bucket/external/table";
+        String uri = root + "/metadata/v1.json";
+        var revision = new ExactObjectRevision(StorageType.OSS, scope, "external/table/metadata/v1.json", "v1", 2);
+        var deployment = new SourceCatalogDeployment("lake", "original", 1);
+        var key = new SourceTableKey("tenant", new SchemaTableName("db", "table"));
+        return new ExternalIcebergReadSnapshot(deployment, key, "registration",
+                UUID.fromString("a823be24-a16f-4f9a-b06c-e7b0252d8761"), root, uri, 11, 2, scope, registration,
+                List.of(new MetadataReceipt(uri, revision, "a".repeat(64))));
+    }
+
+    private static String planningArtifact(String artifact, String closure) {
+        return Sha256Digests.sha256Hex(artifact + ":" + closure);
     }
 
     private TrustedReleaseEvidence.VerifiedRole acceptance(KeyPair key, TrustedReleaseEvidence.Release release,

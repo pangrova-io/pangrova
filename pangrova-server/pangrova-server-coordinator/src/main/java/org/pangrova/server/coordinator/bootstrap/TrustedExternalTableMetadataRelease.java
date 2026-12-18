@@ -25,7 +25,12 @@ import java.util.stream.Stream;
 /** Independent fixed-format storage roles from the existing trusted deployment owner. */
 @Internal
 public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, Optional<Enrollment> paimon,
-        Optional<Enrollment> icebergOss, Optional<Enrollment> paimonOss) {
+        Optional<Enrollment> icebergOss, Optional<Enrollment> paimonOss,
+        Optional<TrustedReleaseEvidence.VerifiedRole> readPlanning) {
+    public TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, Optional<Enrollment> paimon,
+            Optional<Enrollment> icebergOss, Optional<Enrollment> paimonOss) {
+        this(iceberg, paimon, icebergOss, paimonOss, Optional.empty());
+    }
     public TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, Optional<Enrollment> paimon) {
         this(iceberg, paimon, Optional.empty(), Optional.empty());
     }
@@ -34,6 +39,16 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
         Objects.requireNonNull(paimon);
         Objects.requireNonNull(icebergOss);
         Objects.requireNonNull(paimonOss);
+        Objects.requireNonNull(readPlanning);
+        readPlanning.ifPresent(proof -> {
+            var registered = icebergOss.orElseThrow(() ->
+                    new IllegalArgumentException("V161 planning requires its original OSS registration role"));
+            if (registered.inventory().isEmpty()) {
+                throw new IllegalArgumentException("V161 planning cannot use a metadata-only registration role");
+            }
+            requireSameCoordinator(registered.verified(), proof);
+            new TrustedExternalIcebergReadPlanning(proof);
+        });
         iceberg.ifPresent(value -> requireRole(ExternalMetadataReleaseCohort.ICEBERG_S3, value.verified()));
         paimon.ifPresent(value -> requireRole(ExternalMetadataReleaseCohort.PAIMON_S3, value.verified()));
         icebergOss.ifPresent(value -> requireRole(ExternalMetadataReleaseCohort.ICEBERG_OSS, value.verified()));
@@ -53,7 +68,9 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
         var manifest = VerifiedRoleDeployment.argument(args, "--external-metadata-release");
         var settings = VerifiedRoleDeployment.argument(args, "--external-metadata-observation-budget");
         var inventories = VerifiedRoleDeployment.argument(args, "--external-iceberg-inventory-directory");
-        if (key.isEmpty() && manifest.isEmpty() && settings.isEmpty() && inventories.isEmpty()) return unavailable();
+        var planning = VerifiedRoleDeployment.argument(args, "--external-iceberg-planning-release");
+        if (key.isEmpty() && manifest.isEmpty() && settings.isEmpty() && inventories.isEmpty()
+                && planning.isEmpty()) return unavailable();
         if (key.isEmpty() || manifest.isEmpty() || settings.isEmpty()) {
             throw new IllegalArgumentException("External metadata needs its trust key, release and observation budget");
         }
@@ -69,7 +86,10 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
                 enrollment(roles, TrustedReleaseRole.ICEBERG_EXTERNAL_METADATA, budget, inventories),
                 enrollment(roles, TrustedReleaseRole.PAIMON_EXTERNAL_METADATA, budget, inventories),
                 enrollment(roles, TrustedReleaseRole.ICEBERG_OSS_EXTERNAL_METADATA, budget, inventories),
-                enrollment(roles, TrustedReleaseRole.PAIMON_OSS_EXTERNAL_METADATA, budget, inventories));
+                enrollment(roles, TrustedReleaseRole.PAIMON_OSS_EXTERNAL_METADATA, budget, inventories),
+                planning.isEmpty() ? Optional.empty() : Optional.of(
+                        VerifiedRoleDeployment.verifiedExternalIcebergReadPlanning(
+                                key.orElseThrow(), planning.orElseThrow(), coordinator)));
     }
 
     private static Optional<Enrollment> enrollment(Map<TrustedReleaseRole, TrustedReleaseEvidence.VerifiedRole> roles,
@@ -119,7 +139,7 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
         paimon.ifPresent(value -> selected.put(ExternalMetadataReleaseCohort.PAIMON_S3, value));
         icebergOss.ifPresent(value -> selected.put(ExternalMetadataReleaseCohort.ICEBERG_OSS, value));
         paimonOss.ifPresent(value -> selected.put(ExternalMetadataReleaseCohort.PAIMON_OSS, value));
-        if (selected.isEmpty()) return new Roles("", Map.of());
+        if (selected.isEmpty()) return new Roles("", Map.of(), Optional.empty());
         var original = selected.values().iterator().next().verified();
         var qualifications = new HashMap<ExternalTableMetadataControl.Cohort,
                 ExternalTableMetadataControl.Qualification>();
@@ -135,7 +155,8 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
                     enrollment.totalObservationBytes(), enrollment.inventory()));
         });
         otherRoles.forEach(proof -> requireSameCoordinator(original, proof));
-        return new Roles(original.observedArtifacts().coordinatorSha256(), Map.copyOf(qualifications));
+        return new Roles(original.observedArtifacts().coordinatorSha256(), Map.copyOf(qualifications),
+                readPlanning.map(TrustedExternalIcebergReadPlanning::new));
     }
 
     private static void requireSameCoordinator(TrustedReleaseEvidence.VerifiedRole original,
@@ -157,7 +178,8 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
     }
 
     record Roles(String coordinatorArtifactSha256,
-            Map<ExternalTableMetadataControl.Cohort, ExternalTableMetadataControl.Qualification> formats) {
+            Map<ExternalTableMetadataControl.Cohort, ExternalTableMetadataControl.Qualification> formats,
+            Optional<TrustedExternalIcebergReadPlanning> readPlanning) {
         boolean present() { return !formats.isEmpty(); }
 
         void requireDeployment(CoordinatorBootstrapConfig config) {
@@ -176,7 +198,7 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
         }
 
         ExternalTableMetadataControl control(ExternalTableMetadataControl.Dependencies dependencies) {
-            return new ExternalTableMetadataControl(coordinatorArtifactSha256, formats, dependencies);
+            return new ExternalTableMetadataControl(coordinatorArtifactSha256, formats, dependencies, readPlanning);
         }
     }
 }

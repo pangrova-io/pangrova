@@ -101,6 +101,15 @@ public final class VerifiedRoleDeployment {
                 TrustedReleaseRole.PAIMON_EXTERNAL_METADATA, TrustedReleaseRole.PAIMON_OSS_EXTERNAL_METADATA));
     }
 
+    /** Verifies an independent V161 OSS planning role on the running Coordinator artifact. */
+    public static VerifiedRole verifiedExternalIcebergReadPlanning(Path key, Path manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.ICEBERG_V161_OSS_READ_PLANNING;
+        var proof = verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
+        if (proof == null) throw new GeneralSecurityException("Missing independent V161 OSS planning evidence");
+        return proof;
+    }
+
     /** Verifies the independent original unissued compute role; never accepts result-only evidence. */
     public static VerifiedRole verifiedOriginalAdaptiveContinuation(Path key, Path manifest, Path coordinator)
             throws IOException, GeneralSecurityException {

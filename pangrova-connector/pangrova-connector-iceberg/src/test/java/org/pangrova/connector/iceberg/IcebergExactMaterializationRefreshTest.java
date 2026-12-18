@@ -685,6 +685,8 @@ class IcebergExactMaterializationRefreshTest {
                     "registration", UUID.fromString(metadata.uuid()), root,
                     metadata.metadataFileLocation(), snapshot.snapshotId(), snapshot.sequenceNumber(), scope,
                     "2".repeat(64), List.of(new MetadataReceipt(metadata.metadataFileLocation(), revision, scope)));
+            assertThatThrownBy(() -> IcebergReadBinder.bindExternalReadOnly(frozen, handle, original, null))
+                    .isInstanceOf(NullPointerException.class).hasMessageContaining("original ACL callback");
             var selected = IcebergReadBinder.bindExternalReadOnly(frozen, handle, original,
                     identity -> assertThat(identity).isPresent());
             assertThat(selected.snapshotId()).isEqualTo(exact.snapshotId());

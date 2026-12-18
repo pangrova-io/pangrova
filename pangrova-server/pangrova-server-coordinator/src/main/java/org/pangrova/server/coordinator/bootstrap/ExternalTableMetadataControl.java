@@ -81,9 +81,16 @@ final class ExternalTableMetadataControl {
 
     private final Map<Cohort, Qualification> qualifications;
     private final Dependencies dependencies;
+    private final Optional<TrustedExternalIcebergReadPlanning> readPlanning;
 
     ExternalTableMetadataControl(String coordinatorArtifact, Map<Cohort, Qualification> qualifications,
             Dependencies dependencies) {
+        this(coordinatorArtifact, qualifications, dependencies, Optional.empty());
+    }
+
+    ExternalTableMetadataControl(String coordinatorArtifact, Map<Cohort, Qualification> qualifications,
+            Dependencies dependencies, Optional<TrustedExternalIcebergReadPlanning> readPlanning) {
+        this.readPlanning = Objects.requireNonNull(readPlanning);
         this.qualifications = Map.copyOf(qualifications);
         this.dependencies = Objects.requireNonNull(dependencies);
         this.qualifications.forEach((cohort, role) -> {
@@ -92,6 +99,22 @@ final class ExternalTableMetadataControl {
                 throw new IllegalArgumentException("External metadata role belongs to another installed release");
             }
         });
+    }
+
+    void requireReadPlanning(org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot selected, long budget) {
+        var planning = readPlanning.orElseThrow(() ->
+                new IllegalStateException("No independent external Iceberg planning release"));
+        var registered = qualifications.get(new Cohort("iceberg", StorageType.OSS));
+        if (registered == null || registered.inventory().isEmpty()) {
+            throw new IllegalStateException("External Iceberg planning needs its original signed inventory");
+        }
+        try (var lease = acquireFormat(registered.cohort().provider())) {
+            var actual = lease.requireIsolatedArtifactIdentity();
+            registered.requireArtifact(actual);
+            var fingerprint = Sha256Digests.sha256Hex((actual.serviceArtifactSha256()
+                    + ":" + actual.loaderClosureSha256()).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            planning.require(selected, fingerprint, budget);
+        }
     }
 
     /** Check all explicitly selected installed artifacts before opening any serving catalog handles. */
@@ -238,6 +261,39 @@ final class ExternalTableMetadataControl {
                     throw new UncheckedIOException(failed);
                 }
             });
+        }
+    }
+
+    ExternalIcebergPlanningLease openReadPlanning(CatalogDescriptor catalog, SourceTableKey key,
+            org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot selected, long budget,
+            Runnable requireOriginalRead) throws IOException {
+        Objects.requireNonNull(requireOriginalRead).run();
+        var deployment = new SourceCatalogDeployment(catalog.name(), catalog.incarnationId(), catalog.revision());
+        if (!selected.key().equals(key) || !selected.deployment().equals(deployment) || budget <= 0) {
+            throw new SecurityException("External Iceberg planning no longer matches its original read selection");
+        }
+        var registry = catalog(catalog).externalTableMetadata();
+        Runnable current = () -> {
+            requireOriginalRead.run();
+            try {
+                if (registry.selectReadClosure(key, selected.snapshot()).filter(selected::equals).isEmpty()) {
+                    throw new IllegalStateException("External Iceberg read registration changed before object access");
+                }
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        };
+        current.run();
+        requireReadPlanning(selected, budget);
+        current.run();
+        String root = catalog.properties().get("external_read_root");
+        var location = ossRoute(catalog, key, root, selected.metadataUri());
+        var owner = org.pangrova.filesystem.api.object.ObjectStoreProviders.openExplicit(location.profile());
+        try {
+            return new ExternalIcebergPlanningLease(selected, root, location, owner, budget, current);
+        } catch (RuntimeException | Error failure) {
+            org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, owner);
+            throw failure;
         }
     }
 

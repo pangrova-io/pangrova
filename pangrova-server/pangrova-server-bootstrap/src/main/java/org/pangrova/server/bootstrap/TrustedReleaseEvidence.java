@@ -102,7 +102,7 @@ public final class TrustedReleaseEvidence {
                         OFFICIAL_INDEX_RETAINED_CREATE_PAIR, OFFICIAL_SCALAR_INDEX_BUILD,
                         OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_SCALAR_INDEX_SELECTED_READ -> 1;
                 case PAIMON_OSS_LOGICAL_READ, PAIMON_SNAPSHOT_HISTORY, ICEBERG_RETAINED_EQUALITY_READ,
-                        ICEBERG_RETAINED_MIXED_READ -> 32;
+                        ICEBERG_RETAINED_MIXED_READ, ICEBERG_V161_OSS_READ_PLANNING -> 32;
                 case LANCE_OSS_SELECTED_PARTITION_READ, LANCE_OSS_ORDINARY_OVERWRITE -> 32;
                 case ICEBERG_EXTERNAL_METADATA, PAIMON_EXTERNAL_METADATA,
                         ICEBERG_OSS_EXTERNAL_METADATA, PAIMON_OSS_EXTERNAL_METADATA -> 1;
@@ -149,6 +149,10 @@ public final class TrustedReleaseEvidence {
             if (role == TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("PAIMON211:S3:ACCEPTED_HISTORY_V2:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Expected independent Paimon snapshot history cohorts");
+            }
+            if (role == TrustedReleaseRole.ICEBERG_V161_OSS_READ_PLANNING && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("ICEBERG112:V161_OSS_PLAN_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Expected independent V161 OSS planning cohorts");
             }
             if (role == TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("ICEBERG112:EQUALITY_READ_V1:[0-9a-f]{64}"))) {

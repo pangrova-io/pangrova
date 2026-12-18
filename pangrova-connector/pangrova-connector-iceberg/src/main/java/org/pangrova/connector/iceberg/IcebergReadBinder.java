@@ -87,6 +87,7 @@ final class IcebergReadBinder {
 
     static ConnectorReadSelection bindExternalReadOnly(Table table, IcebergTableHandle handle,
             ExternalIcebergReadSnapshot original, Consumer<Optional<TableIdentity>> check) {
+        java.util.Objects.requireNonNull(check, "External Iceberg read needs its original ACL callback");
         requireExternalSnapshot(metadata(table), handle, original);
         return bindData(table, handle.withSnapshotId(original.snapshot()), check, null,
                 original.registrationSha256(), true);
