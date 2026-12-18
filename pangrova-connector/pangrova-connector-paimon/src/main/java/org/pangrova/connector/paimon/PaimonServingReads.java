@@ -81,6 +81,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     private final Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders;
     private final PaimonSdkCatalogFormat format = new PaimonSdkCatalogFormat();
     private final PaimonSdkCatalogFormat dynamicFormat = format.withDynamicHashCompaction();
+    private final PaimonSdkCatalogFormat lookupCompactionFormat = format.withLookupMorCompaction();
     private final Optional<ExternalSourceRegistrationService> externalRegistration;
     private final Map<ConnectorQueryAuthority, Map<PaimonRetainedPublication, SnapshotPinOwner>> holds =
             new IdentityHashMap<>();
@@ -226,7 +227,9 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     private Handle handle(Selected selected, boolean timeTravel) {
-        var schema = servingFormat(selected).metadataSelection(selected.publication(), selected.seed());
+        // The independent LOOKUP role exposes the exact maintenance declaration, not a row-read grant.
+        var metadataFormat = qualifiedLookupMor(selected) ? lookupCompactionFormat : servingFormat(selected);
+        var schema = metadataFormat.metadataSelection(selected.publication(), selected.seed());
         return new Handle(selected, selected.publication().snapshot(), schema, timeTravel);
     }
 
@@ -469,7 +472,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         if (requested.timeTravel()) {
             throw new IllegalArgumentException("Paimon historical selection cannot be an insert target");
         }
-        if (isMow(requested) || isDynamicHash(requested.observed())) {
+        if (isMow(requested) || isDynamicHash(requested.observed()) || isLookupMor(requested.observed())) {
             throw new IllegalArgumentException("Paimon read-only keyed selection cannot be an insert target");
         }
         var current = currentTarget(session, requested.observed());
@@ -586,6 +589,10 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             ConnectorMetadata metadata, ConnectorReadSelection binding, DynamicFilter dynamic, Constraint constraint,
             SplitPlanningBudget budget) {
         if (metadata != this) throw new IllegalArgumentException("Paimon split belongs to another catalog");
+        if (binding.handle() instanceof Handle handle && isLookupMor(handle.observed())) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "LOOKUP MOR maintenance qualification does not authorize ordinary row reads");
+        }
         var authority = session.getQueryAuthority().orElseThrow();
         try (var operation = authority.enterOperation()) {
             validateReadBinding(session, binding);

@@ -558,7 +558,10 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     private TableSchema metadataSchema(PaimonRetainedPublication.Root root, PaimonInitialSchema seed,
             boolean acceptedRead) {
         var schema = TableSchema.fromJson(seed.json());
-        if (!acceptedRead || (!qualifiedDynamicHash(schema) && !PaimonRetainedMowScan.supports(schema))) {
+        boolean lookupMaintenance = compactionCohort == PaimonRetainedCompactionCohort.LOOKUP_MOR
+                && PaimonManifestClosure.supportsLookupMor(schema);
+        if (!acceptedRead
+                || (!lookupMaintenance && !qualifiedDynamicHash(schema) && !PaimonRetainedMowScan.supports(schema))) {
             requireIssuedSchema(schema);
         }
         String expectedUri = new org.apache.paimon.schema.FileSystemSchemaManager(null,
