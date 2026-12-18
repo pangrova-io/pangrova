@@ -28,13 +28,34 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
     private static final Set<String> IMAGE_KEYS = Set.of("image.id", "source.commit",
             "classifier", "native.sha256", "bundle.sha256", "manifest.sha256");
 
-    static LocalRuntimeArtifacts fromRequiredProperties() throws Exception {
-        Platform platform = Platform.current();
-        boolean isolatedCandidate = switch (System.getProperty(ISOLATED_CANDIDATE, "false")) {
+    /** Select the signing source for the verified packaged or explicitly isolated runtime mode. */
+    static String fixtureReleaseSourceCommit() {
+        return fixtureReleaseSourceCommit(isolatedCandidate(), System.getProperty(SOURCE_COMMIT),
+                System.getProperty("pangrova.e2e.dataset.test-source"));
+    }
+
+    static String fixtureReleaseSourceCommit(boolean isolated, String packaged, String linked) {
+        if (isolated ? packaged != null : linked != null && !linked.equals(packaged)) {
+            throw new IllegalStateException("Fixture signing source differs from the verified runtime mode");
+        }
+        String source = isolated ? linked : packaged;
+        if (source == null || !source.matches("[0-9a-f]{40}")) {
+            throw new IllegalStateException("Fixture signing requires the exact runtime source commit");
+        }
+        return source;
+    }
+
+    private static boolean isolatedCandidate() {
+        return switch (System.getProperty(ISOLATED_CANDIDATE, "false")) {
             case "true" -> true;
             case "false" -> false;
             default -> throw new IllegalStateException("Invalid local isolated connector candidate property");
         };
+    }
+
+    static LocalRuntimeArtifacts fromRequiredProperties() throws Exception {
+        Platform platform = Platform.current();
+        boolean isolatedCandidate = isolatedCandidate();
         boolean imageMode = System.getProperty(IMAGE_ID) != null
                 || System.getProperty(IMAGE_PROVENANCE) != null
                 || System.getProperty(SOURCE_COMMIT) != null;

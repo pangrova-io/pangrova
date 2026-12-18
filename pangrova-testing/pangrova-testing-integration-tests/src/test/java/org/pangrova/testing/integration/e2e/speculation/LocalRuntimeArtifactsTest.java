@@ -54,6 +54,35 @@ class LocalRuntimeArtifactsTest {
     private Path worker;
     private String nativeEntry;
 
+    @Test
+    void fixtureSigningUsesThePackagedSourceWithoutASeparateLinkedProperty() {
+        String source = "a".repeat(40);
+        assertThat(LocalRuntimeArtifacts.fixtureReleaseSourceCommit(false, source, null)).isEqualTo(source);
+        assertThat(LocalRuntimeArtifacts.fixtureReleaseSourceCommit(false, source, source)).isEqualTo(source);
+        assertThatThrownBy(() -> LocalRuntimeArtifacts.fixtureReleaseSourceCommit(false, source, "b".repeat(40)))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void onlyTheExplicitlyIsolatedRuntimeCanTakeALinkedSource() {
+        String source = "a".repeat(40);
+        assertThat(LocalRuntimeArtifacts.fixtureReleaseSourceCommit(true, null, source)).isEqualTo(source);
+        assertThatThrownBy(() -> LocalRuntimeArtifacts.fixtureReleaseSourceCommit(false, null, source))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> LocalRuntimeArtifacts.fixtureReleaseSourceCommit(true, source, source))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void refusingAMissingOrMalformedSigningSourceDoesNotAffectPackaging() {
+        assertThatThrownBy(() -> LocalRuntimeArtifacts.fixtureReleaseSourceCommit(false, null, null))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> LocalRuntimeArtifacts.fixtureReleaseSourceCommit(false, "not-a-sha", null))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> LocalRuntimeArtifacts.fixtureReleaseSourceCommit(true, null, "A".repeat(40)))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
     @BeforeEach
     void createFrozenFixture() throws Exception {
         for (String property : PROPERTY_NAMES) {

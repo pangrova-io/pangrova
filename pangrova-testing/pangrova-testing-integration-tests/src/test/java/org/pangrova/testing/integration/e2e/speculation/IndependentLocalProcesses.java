@@ -451,7 +451,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         }
         // Test trust only. Bind distinct roles to the original source independently reopened by the SDK.
         var args = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts,
-                System.getProperty("pangrova.e2e.dataset.test-source"),
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(),
                 role -> prefix + workerId(role == build ? 1 : 2),
                 Map.of(build, sourceManifest, observer, sourceManifest), inventory.toByteArray());
         restartIndexWorkers(args);
@@ -462,7 +462,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         String reader = workerId(1);
         var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(reader).request().capabilityInventory());
         var args = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts,
-                System.getProperty("pangrova.e2e.dataset.test-source"),
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(),
                 "LANCE15:S3:STABLE_ID:BTREE:EQUALITY:" + reader,
                 Map.of(TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ, report), inventory.toByteArray());
         restartIndexWorkers(args);
@@ -473,7 +473,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(reader).request().capabilityInventory());
         String prefix = searchProfile(dimensions);
         var args = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts,
-                System.getProperty("pangrova.e2e.dataset.test-source"), prefix + reader,
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), prefix + reader,
                 Map.of(TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ, report), inventory.toByteArray());
         restartIndexWorkers(args);
     }
@@ -532,7 +532,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 metadataDataSource()).getCatalogDescriptor(catalog).orElseThrow());
         var root = Files.createDirectory(workspace.resolve("indexed-lance-compact"));
         LocalReleaseEvidence.writeLanceBtreeCompactionBundles(root, artifacts,
-                System.getProperty("pangrova.e2e.dataset.test-source"), inventory.toByteArray(), roleReports);
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), inventory.toByteArray(), roleReports);
         int controlPort = availablePort();
         URI origin = URI.create("https://localhost:" + controlPort);
         var producerToken = independentCompactionToken("lance-producer");
@@ -591,7 +591,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         String id = originalOssHeldRead().workerId();
         var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(id).request().capabilityInventory());
         var args = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts,
-                System.getProperty("pangrova.e2e.dataset.test-source"), "LANCE:OSS:RETAINED_BLOB_V1:" + id,
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), "LANCE:OSS:RETAINED_BLOB_V1:" + id,
                 Map.of(TrustedReleaseRole.OSS_RETAINED_BLOB_READ, report), inventory.toByteArray());
         stopWorkers();
         originalOssHeldMedia = false;
@@ -664,7 +664,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             }
             var observedReports = new java.util.EnumMap<TrustedReleaseRole, Path>(reports);
             observedReports.put(selectedRole, cohortFile);
-            issuer.signedArguments(signing, artifacts, System.getProperty("pangrova.e2e.dataset.test-source"),
+            issuer.signedArguments(signing, artifacts, LocalRuntimeArtifacts.fixtureReleaseSourceCommit(),
                     role -> switch (role) {
                         case LANCE_OSS_SELECTED_PARTITION_READ -> selected;
                         case OSS_RETAINED_BLOB_READ -> "LANCE:OSS:RETAINED_BLOB_V1:" + id;
