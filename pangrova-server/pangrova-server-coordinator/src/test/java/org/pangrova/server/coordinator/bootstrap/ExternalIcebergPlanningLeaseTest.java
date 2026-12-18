@@ -1,10 +1,13 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -13,13 +16,31 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalTableMetadata;
+import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
+import org.pangrova.protocol.source.CanonicalConnectorSplit;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.storage.ObjectRevisionCodec;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.DeleteFileDetail;
+import org.pangrova.protocol.v2.DeleteFileType;
+import org.pangrova.protocol.v2.ExternalIcebergReadRegistration;
+import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.FileSplitDetail;
+import org.pangrova.protocol.v2.IcebergEqualityDependency;
+import org.pangrova.protocol.v2.IcebergEqualityPhysicalField;
+import org.pangrova.protocol.v2.IcebergPositionDependency;
+import org.pangrova.protocol.v2.IcebergReadMode;
+import org.pangrova.protocol.v2.IcebergSplitDetail;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -62,7 +83,8 @@ class ExternalIcebergPlanningLeaseTest {
     @Test
     void rejectsMismatchedProviderIdentityBeforeLendingAnyAccessor() {
         var location = location();
-        assertThatThrownBy(() -> receipt(location, "external/table/metadata/other.json", "original-v1"))
+        var other = receipt(location, "external/table/metadata/other.json", "original-v1");
+        assertThatThrownBy(() -> new MetadataReceipt(URI, other.revision(), other.sha256()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Invalid external metadata");
         var differentRoute = ObjectLocation.forRoot(JdbcExternalTableMetadata.PROFILE, StorageType.OSS, ROOT,
                 "https://oss-cn-shanghai.aliyuncs.com", "cn-shanghai", Map.of(), Map.of("path-style-access", "true"));
@@ -74,13 +96,80 @@ class ExternalIcebergPlanningLeaseTest {
         assertThat(fixture.accesses.get()).isZero();
     }
 
+    @Test
+    void authenticatesEverySealedOccurrenceAgainstTheOriginalInventory() {
+        var location = location();
+        var meta = receipt(location, KEY, "metadata-v1");
+        var data = receipt(location, "external/table/data.parquet", "data-v1");
+        var equality = receipt(location, "external/table/equality.parquet", "equality-v1");
+        var position = receipt(location, "external/table/position.parquet", "position-v1");
+        var original = withMembers(List.of(meta, data, equality, position));
+        var catalog = new SourceCatalogDeclaration(original.deployment(), "iceberg",
+                Map.of("external_read_root", ROOT), Set.of());
+        var file = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                "iceberg", "lake.db.table", "11", data.uri(), data.uri(), 0, BODY.length, Map.of(),
+                FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                        .setIceberg(IcebergSplitDetail.newBuilder()
+                                .setReadMode(IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)
+                                .setSnapshotId(11).setDataSequenceNumber(1)
+                                .setDataFileSizeBytes(BODY.length)).build()));
+        var binding = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setCatalogIncarnationId("original")
+                .setCatalogRevision(1).setConnectorProvider("iceberg")
+                .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(catalog));
+        var base = ExactSourceReadContract.attachIceberg(file.toBuilder().setCatalog(binding).build(),
+                data.revision(), TABLE);
+        var delete = DeleteFileDetail.newBuilder().setDeleteType(DeleteFileType.DELETE_FILE_TYPE_EQUALITY)
+                .setOpaqueLocation(equality.uri()).setFileSize(BODY.length).setDataSequenceNumber(2)
+                .addEqualityFieldIds(7).addEqualityFields("id").setEqualityDependency(
+                        IcebergEqualityDependency.newBuilder().setOriginalRevision(
+                                ObjectRevisionCodec.encode(equality.revision()))
+                                .setContentSha256(digest(equality.sha256()))
+                                .addFields(IcebergEqualityPhysicalField.newBuilder().setFieldId(7)
+                                        .setDataColumn("id").setDeleteColumn("id"))).build();
+        var positions = DeleteFileDetail.newBuilder().setDeleteType(DeleteFileType.DELETE_FILE_TYPE_POSITION)
+                .setOpaqueLocation(position.uri()).setRecordCount(1).setFileSize(BODY.length).setDataSequenceNumber(2)
+                .setPositionDependency(IcebergPositionDependency.newBuilder()
+                        .setOriginalRevision(ObjectRevisionCodec.encode(position.revision()))
+                        .setContentSha256(digest(position.sha256())).setDataRecordCount(5)).build();
+        var sealed = ExactSourceReadContract.sealExternalIcebergMixedCandidate(base, List.of(delete, positions),
+                ExternalIcebergReadRegistration.newBuilder().setExternalRoot(ROOT)
+                        .setRegistrationId(original.registrationId())
+                        .setRegistrationSha256(digest(original.registrationSha256())).build());
+        List<ConnectorSplit> plan = List.of((CanonicalConnectorSplit) () -> sealed);
+        ExternalTableMetadataControl.requireFrozenSplitReceipts(plan, original, catalog, ROOT);
+
+        var later = receipt(location, data.revision().objectKey(), "data-v2");
+        assertThatThrownBy(() -> ExternalTableMetadataControl.requireFrozenSplitReceipts(
+                plan, withMembers(List.of(meta, later, equality, position)), catalog, ROOT))
+                .hasMessageContaining("data split differs");
+        var wrongEquality = new MetadataReceipt(equality.uri(), equality.revision(), "c".repeat(64));
+        var wrongPosition = new MetadataReceipt(position.uri(), position.revision(), "c".repeat(64));
+        assertThatThrownBy(() -> ExternalTableMetadataControl.requireFrozenSplitReceipts(
+                plan, withMembers(List.of(meta, data, wrongEquality, position)), catalog, ROOT))
+                .hasMessageContaining("delete differs");
+        assertThatThrownBy(() -> ExternalTableMetadataControl.requireFrozenSplitReceipts(
+                plan, withMembers(List.of(meta, data, equality, wrongPosition)), catalog, ROOT))
+                .hasMessageContaining("delete differs");
+    }
+
+    private static ExternalIcebergReadSnapshot withMembers(List<MetadataReceipt> members) {
+        var original = selected(members.get(0));
+        return new ExternalIcebergReadSnapshot(original.deployment(), original.key(), original.registrationId(),
+                original.tableUuid(), original.tableRoot(), original.metadataUri(), original.snapshot(),
+                original.sequence(), original.storageScopeSha256(), original.registrationSha256(), members);
+    }
+
+    private static ByteString digest(String sha256) {
+        return ByteString.copyFrom(HexFormat.of().parseHex(sha256));
+    }
+
     private static ObjectLocation location() {
         return ObjectLocation.forRoot(JdbcExternalTableMetadata.PROFILE, StorageType.OSS, ROOT,
                 "https://oss-cn-hangzhou.aliyuncs.com", "cn-hangzhou", Map.of(), Map.of("path-style-access", "true"));
     }
 
     private static MetadataReceipt receipt(ObjectLocation location, String key, String version) {
-        return new MetadataReceipt(URI,
+        return new MetadataReceipt("oss://bucket/" + key,
                 new ExactObjectRevision(StorageType.OSS, location.revisionScopeSha256(), key, version, BODY.length),
                 "a".repeat(64));
     }

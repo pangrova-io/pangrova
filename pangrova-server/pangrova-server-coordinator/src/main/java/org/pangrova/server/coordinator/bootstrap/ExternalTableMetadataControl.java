@@ -3,10 +3,17 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
+import org.pangrova.connector.api.metadata.ConnectorSplit;
+import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess;
@@ -15,19 +22,27 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalTableMetadata;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
+import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.protocol.source.CanonicalConnectorSplit;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.security.secret.resolution.SecretTemplates;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /** Host-owned fixed-format external metadata registration; separate from the Native data-plane role. */
 final class ExternalTableMetadataControl {
@@ -101,20 +116,24 @@ final class ExternalTableMetadataControl {
         });
     }
 
-    void requireReadPlanning(org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot selected, long budget) {
+    void requireReadPlanning(ExternalIcebergReadSnapshot selected, long budget) {
+        try (var lease = acquireFormat("iceberg")) {
+            requireReadPlanning(selected, budget, lease.requireIsolatedArtifactIdentity());
+        }
+    }
+
+    private void requireReadPlanning(ExternalIcebergReadSnapshot selected, long budget,
+            ConnectorServiceLease.ArtifactIdentity actual) {
         var planning = readPlanning.orElseThrow(() ->
                 new IllegalStateException("No independent external Iceberg planning release"));
         var registered = qualifications.get(new Cohort("iceberg", StorageType.OSS));
         if (registered == null || registered.inventory().isEmpty()) {
             throw new IllegalStateException("External Iceberg planning needs its original signed inventory");
         }
-        try (var lease = acquireFormat(registered.cohort().provider())) {
-            var actual = lease.requireIsolatedArtifactIdentity();
-            registered.requireArtifact(actual);
-            var fingerprint = Sha256Digests.sha256Hex((actual.serviceArtifactSha256()
-                    + ":" + actual.loaderClosureSha256()).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-            planning.require(selected, fingerprint, budget);
-        }
+        registered.requireArtifact(actual);
+        var fingerprint = Sha256Digests.sha256Hex((actual.serviceArtifactSha256()
+                + ":" + actual.loaderClosureSha256()).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        planning.require(selected, fingerprint, budget);
     }
 
     /** Check all explicitly selected installed artifacts before opening any serving catalog handles. */
@@ -291,9 +310,122 @@ final class ExternalTableMetadataControl {
         return selected;
     }
 
+    /** Internal artifact-scoped planning only. The caller must separately admit the original Native Worker. */
+    ExternalTableMetadataFormat.FrozenRead planFrozenIcebergRead(CatalogDescriptor catalog, ConnectorSession session,
+            SchemaTableName table, ConnectorReadDiscovery.SelectCheck authorized, ExternalIcebergReadSnapshot selected,
+            ConnectorTableHandle selector, SplitPlanningBudget budget, int footerBytes, long readBytes)
+            throws IOException {
+        if (!"iceberg".equals(catalog.provider())) {
+            throw new SecurityException("External Iceberg planning requires its original format");
+        }
+        var name = new QualifiedTableName(catalog.name(), table.schema(), table.table());
+        Objects.requireNonNull(authorized).require(session, name);
+        var key = ExternalRegistrationQuery.sessionKey(catalog, session, table);
+        var owner = dependencies.queries().requireReadOwner(catalog, session, key);
+        Runnable current = () -> {
+            authorized.require(session, name);
+            owner.run();
+        };
+        current.run();
+        String root = catalog.properties().get("external_read_root");
+        var declaration = new SourceCatalogDeclaration(selected.deployment(), catalog.provider(),
+                catalog.properties(), catalog.allowedTenants(), catalog.storageContract());
+        var host = ConnectorServiceLease.captureHostContext();
+        try (var artifact = acquireFormat(catalog.provider());
+             var objects = openReadPlanning(catalog, key, selected, readBytes, current,
+                     artifact.requireIsolatedArtifactIdentity())) {
+            var result = artifact.call(format -> {
+                try {
+                    return format.planFrozenIcebergRead(selected, declaration, selector, root, budget, footerBytes,
+                            (receipt, offset, length) -> host.call(() -> {
+                                try {
+                                    return objects.read(receipt, offset, length);
+                                } catch (IOException failure) {
+                                    throw new UncheckedIOException(failure);
+                                }
+                            }), identity -> host.callback(current).run());
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
+            });
+            requireReadPlanning(selected, readBytes, artifact.requireIsolatedArtifactIdentity());
+            current.run();
+            if (catalog(catalog).externalTableMetadata().selectReadClosure(key, selected.snapshot())
+                    .filter(selected::equals).isEmpty()) {
+                throw new IllegalStateException("External Iceberg registration changed before returning the plan");
+            }
+            var binding = result.selection();
+            if (binding.snapshotId().orElse(0) != selected.snapshot()
+                    || binding.physicalOwner().isPresent() || binding.statisticsVersion().isPresent()) {
+                throw new IllegalStateException("Planned external Iceberg selection changed its original identity");
+            }
+            budget.check(result.splits().size());
+            requireFrozenSplitReceipts(result.splits(), selected, declaration, root);
+            return result;
+        } catch (UncheckedIOException failure) {
+            throw failure.getCause();
+        }
+    }
+
+    static void requireFrozenSplitReceipts(List<ConnectorSplit> splits, ExternalIcebergReadSnapshot selected,
+            SourceCatalogDeclaration catalog, String root) {
+        var originals = selected.members().stream().collect(Collectors.toUnmodifiableMap(
+                ExternalTableMetadataFormat.MetadataReceipt::uri, Function.identity()));
+        var deployment = selected.deployment();
+        var table = selected.key().table();
+        String source = deployment.catalog() + "." + table.schema() + "." + table.table();
+        String snapshot = Long.toString(selected.snapshot());
+        var rows = new HashSet<String>();
+        for (var split : splits) {
+            var data = CanonicalConnectorSplit.from(split);
+            var revision = ExactSourceReadContract.inspectExternalIcebergMixedCandidate(data);
+            var marker = data.getExternalIcebergRead();
+            var bound = data.getCatalog();
+            var exact = originals.get(data.getOpaqueLocation());
+            if (!root.equals(marker.getExternalRoot())
+                    || !selected.registrationId().equals(marker.getRegistrationId())
+                    || !Sha256Digests.equalSha256(selected.registrationSha256(),
+                            HexFormat.of().formatHex(marker.getRegistrationSha256().toByteArray()))
+                    || !source.equals(data.getSourceId()) || !snapshot.equals(data.getSourceSnapshot())
+                    || !selected.tableRoot().equals(data.getIcebergExactTableRoot())
+                    || !deployment.catalog().equals(bound.getCatalogName())
+                    || !deployment.incarnation().equals(bound.getCatalogIncarnationId())
+                    || deployment.revision() != bound.getCatalogRevision()
+                    || !catalog.provider().equals(bound.getConnectorProvider())
+                    || !CatalogDeploymentFingerprint.matches(bound.getConfigurationFingerprint(), catalog)
+                    || revision.provider() != StorageType.OSS
+                    || !selected.storageScopeSha256().equals(revision.scopeSha256())
+                    || exact == null || !exact.revision().equals(revision)
+                    || !rows.add(data.getOpaqueLocation())) {
+                throw new IllegalStateException("External Iceberg data split differs from its frozen registration");
+            }
+            for (var delete : data.getFileDetail().getIceberg().getDeleteFilesList()) {
+                var expected = originals.get(delete.getOpaqueLocation());
+                var original = delete.hasPositionDependency() ? delete.getPositionDependency().getOriginalRevision()
+                        : delete.getEqualityDependency().getOriginalRevision();
+                var sha = delete.hasPositionDependency() ? delete.getPositionDependency().getContentSha256()
+                        : delete.getEqualityDependency().getContentSha256();
+                if (expected == null || !expected.revision().equals(ObjectRevisionCodec.decode(original))
+                        || !Sha256Digests.equalSha256(expected.sha256(),
+                                HexFormat.of().formatHex(sha.toByteArray()))) {
+                    throw new IllegalStateException("External Iceberg delete differs from its original roster receipt");
+                }
+            }
+        }
+    }
+
     ExternalIcebergPlanningLease openReadPlanning(CatalogDescriptor catalog, SourceTableKey key,
-            org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot selected, long budget,
-            Runnable requireOriginalRead) throws IOException {
+            ExternalIcebergReadSnapshot selected, long budget, Runnable requireOriginalRead) throws IOException {
+        Objects.requireNonNull(requireOriginalRead).run();
+        try (var artifact = acquireFormat("iceberg")) {
+            return openReadPlanning(catalog, key, selected, budget, requireOriginalRead,
+                    artifact.requireIsolatedArtifactIdentity());
+        }
+    }
+
+    private ExternalIcebergPlanningLease openReadPlanning(CatalogDescriptor catalog, SourceTableKey key,
+            ExternalIcebergReadSnapshot selected, long budget, Runnable requireOriginalRead,
+            ConnectorServiceLease.ArtifactIdentity artifact) throws IOException {
         Objects.requireNonNull(requireOriginalRead).run();
         var deployment = new SourceCatalogDeployment(catalog.name(), catalog.incarnationId(), catalog.revision());
         if (!selected.key().equals(key) || !selected.deployment().equals(deployment) || budget <= 0) {
@@ -311,7 +443,7 @@ final class ExternalTableMetadataControl {
             }
         };
         current.run();
-        requireReadPlanning(selected, budget);
+        requireReadPlanning(selected, budget, artifact);
         current.run();
         String root = catalog.properties().get("external_read_root");
         var location = ossRoute(catalog, key, root, selected.metadataUri());
