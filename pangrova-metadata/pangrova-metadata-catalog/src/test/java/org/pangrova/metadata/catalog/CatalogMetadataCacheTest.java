@@ -43,6 +43,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Tests that MetadataCache is wired into the resolveTable main path,
@@ -102,6 +103,64 @@ class CatalogMetadataCacheTest {
 
         // Both calls return the same resolved table
         assertThat(second).isSameAs(first);
+    }
+
+    @Test
+    void coldMetadataReadInstallsOnlyItsDurableTenantVisibleCatalog() {
+        var store = new TestCatalogDeployments();
+        var owner = new CatalogDescriptor("cold", CatalogType.CONNECTOR, "test",
+                CatalogState.ACTIVE, Map.of(), "", Set.of("tenant-a"));
+        store.saveCatalogDescriptor(owner);
+        var opened = new java.util.ArrayList<CatalogDescriptor>();
+        var peer = new CatalogRegistry(memoryTableStores(), store, descriptor -> {
+            opened.add(descriptor);
+            return new ConnectorCatalogHandle(descriptor, new TestConnector(connectorMetadata));
+        }, null, dispatcher);
+        try {
+            var metadata = new CatalogMetadata(peer, new TieredMetadataCache(), dispatcher,
+                    new SchemaEvolutionValidator(), 10_000L, Duration.ofMinutes(5));
+            var table = new QualifiedTableRef("cold", "public", "orders");
+            assertThatThrownBy(() -> metadata.resolveTable(
+                    scopedSession("tenant-b", "bob", "other", Map.of()), table))
+                    .isInstanceOf(org.pangrova.metadata.api.exception.CatalogAccessDeniedException.class);
+            assertThat(opened).isEmpty();
+            assertThat(connectorMetadata.getTableMetadataCallCount()).isZero();
+            assertThat(metadata.resolveTable(scopedSession("tenant-a", "alice", "owner", Map.of()), table)
+                    .tableRef()).isEqualTo(table);
+            assertThat(opened).containsExactly(owner);
+            assertThat(connectorMetadata.getTableMetadataCallCount()).isOne();
+        } finally {
+            peer.shutdown();
+        }
+    }
+
+    @Test
+    void coldMetadataReadDoesNotFallThroughToAReplacementCatalog() {
+        var store = new TestCatalogDeployments();
+        var original = new CatalogDescriptor("cold", CatalogType.CONNECTOR, "test",
+                CatalogState.ACTIVE, Map.of(), "", Set.of("tenant-a"));
+        var replacement = new CatalogDescriptor("cold", CatalogType.CONNECTOR, "test",
+                CatalogState.ACTIVE, Map.of(), "", Set.of("tenant-a"));
+        store.saveCatalogDescriptor(original);
+        var opened = new java.util.ArrayList<CatalogDescriptor>();
+        var peer = new CatalogRegistry(memoryTableStores(), store, descriptor -> {
+            opened.add(descriptor);
+            store.saveCatalogDescriptor(replacement);
+            return new ConnectorCatalogHandle(descriptor, new TestConnector(connectorMetadata));
+        }, null, dispatcher);
+        try {
+            var metadata = new CatalogMetadata(peer, new TieredMetadataCache(), dispatcher,
+                    new SchemaEvolutionValidator(), 10_000L, Duration.ofMinutes(5));
+            var table = new QualifiedTableRef("cold", "public", "orders");
+            var session = scopedSession("tenant-a", "alice", "owner", Map.of());
+            assertThatThrownBy(() -> metadata.resolveTable(session, table))
+                    .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class)
+                    .hasMessageContaining("Catalog deployment changed");
+            assertThat(opened).containsExactly(original);
+            assertThat(connectorMetadata.getTableMetadataCallCount()).isZero();
+        } finally {
+            peer.shutdown();
+        }
     }
 
     @Test

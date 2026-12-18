@@ -521,6 +521,23 @@ public class CatalogRegistry implements CatalogReadAccess {
         return catalogIdentities.apply(name);
     }
 
+    /** Loads only the tenant-visible exact serving descriptor for a cold metadata lookup. */
+    public synchronized CatalogDeploymentIdentity requireCurrentMetadataReadIdentity(String name, String tenant) {
+        if (catalogs.get(name) == null) {
+            if (registering.contains(name)) {
+                throw new CatalogBackendException("Catalog registration in progress: " + name);
+            }
+            var visible = requireVisibleDescriptor(name, tenant);
+            if (visible.state() == CatalogState.SUSPENDED) {
+                throw new CatalogSuspendedException("Catalog '" + name + "' is suspended");
+            }
+            // Do not look up a second descriptor for the factory: a new owner might not be visible
+            // to this caller. The usual current-deployment check below still rejects a racing change.
+            loadCatalog(visible);
+        }
+        return requireCurrentCatalogIdentity(name);
+    }
+
     /** Ownership and write-admission authority for tables in every catalog. */
     @Override
     public TableControlService tableControl() {

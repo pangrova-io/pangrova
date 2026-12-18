@@ -86,7 +86,8 @@ public final class CatalogTableResolution {
 
     /** Resolves a table under the current catalog deployment and its admitted control record. */
     public ResolvedTable resolveTable(MetadataSessionContext session, QualifiedTableRef tableRef) {
-        CatalogDeploymentIdentity deployment = catalogRegistry.requireCurrentCatalogIdentity(tableRef.catalog());
+        CatalogDeploymentIdentity deployment = catalogRegistry.requireCurrentMetadataReadIdentity(
+                tableRef.catalog(), session.tenantId());
         TableControlView admitted = ownership(tableRef);
         MetadataResolutionCacheKey cacheKey = MetadataResolutionCacheKey.of(session, tableRef, deployment);
         ResolvedTable cached = resolvedTableCache.getIfPresent(cacheKey);
