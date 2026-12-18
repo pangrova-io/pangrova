@@ -266,8 +266,14 @@ public final class VerifiedDatasetDeployment {
         return VerifiedRoleDeployment.argument(args, option);
     }
 
+    /** Verify the signed Dataset manifest and its cross-role dependencies before startup. */
     public static Map<TrustedReleaseRole, VerifiedRole> verify(Path key, Path manifest, Path coordinator,
             Optional<Path> runningWorker) throws IOException, GeneralSecurityException {
-        return VerifiedRoleDeployment.verify(key, manifest, coordinator, runningWorker, ROLES);
+        var roles = VerifiedRoleDeployment.verify(key, manifest, coordinator, runningWorker, ROLES);
+        // Both configured processes validate the same signed cohort before installing any Dataset roles.
+        if (ossPublicBlob(roles, true).isEmpty()) {
+            ossPublicBlob(roles, false);
+        }
+        return roles;
     }
 }

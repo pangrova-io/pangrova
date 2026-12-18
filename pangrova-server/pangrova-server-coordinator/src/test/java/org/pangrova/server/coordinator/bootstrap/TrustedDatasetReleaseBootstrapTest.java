@@ -182,6 +182,32 @@ class TrustedDatasetReleaseBootstrapTest {
     }
 
     @Test
+    void configuredProcessValidatesIndependentOssBlobRolesBeforeInstalling(@TempDir Path root) throws Exception {
+        var release = new TrustedReleaseEvidence.Release("e".repeat(40), "public-oss-blob-deployment",
+                "linux-x86_64", "1", "1");
+        var fixture = new EvidenceFixture(root, release);
+        var held = fixture.verify(TrustedReleaseRole.OSS_RETAINED_BLOB_READ,
+                Set.of("LANCE:OSS:RETAINED_BLOB_V1:worker-oss"));
+        var rest = fixture.verify(TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_READ,
+                Set.of("LANCE:OSS:RETAINED_BLOB_REST_V1:worker-oss"));
+        var flight = fixture.verify(TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT,
+                Set.of("LANCE:OSS:RETAINED_BLOB_FLIGHT_V1:worker-oss"));
+        var key = Files.write(root.resolve("key.der"), fixture.keys.getPublic().getEncoded());
+        var complete = fixture.writeManifest("complete.json", java.util.List.of(held, rest, flight));
+        var withoutRest = fixture.writeManifest("without-rest.json", java.util.List.of(held, flight));
+        assertThat(DatasetReleaseDeployment.verify(key, complete, fixture.coordinator).retainedOssBlob())
+                .isPresent();
+        assertThatThrownBy(() -> DatasetReleaseDeployment.verify(key, withoutRest, fixture.coordinator))
+                .hasMessageContaining("independent evidence");
+        assertThat(org.pangrova.server.bootstrap.VerifiedDatasetDeployment
+                .verify(key, complete, fixture.coordinator, Optional.of(fixture.worker)))
+                .containsKey(TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT);
+        assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment
+                .verify(key, withoutRest, fixture.coordinator, Optional.of(fixture.worker)))
+                .hasMessageContaining("independent evidence");
+    }
+
+    @Test
     void independentlyVerifiedHistoryRoleCarriesOnlyItsOwnOriginalReadBudget(@TempDir Path location)
             throws Exception {
         var release = new TrustedReleaseEvidence.Release("c".repeat(40), "history-fixture",
@@ -615,6 +641,25 @@ class TrustedDatasetReleaseBootstrapTest {
             identities = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(worker),
                     digest(nativeArtifact), digest(inventory));
             keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        }
+
+        private Path writeManifest(String filename, java.util.List<TrustedReleaseEvidence.VerifiedRole> roles)
+                throws Exception {
+            var proofs = new java.util.ArrayList<Map<String, Object>>();
+            for (var role : roles) {
+                var accepted = role.acceptance();
+                var signer = Signature.getInstance("Ed25519");
+                signer.initSign(keys.getPrivate());
+                signer.update(accepted.canonicalPayload());
+                proofs.add(Map.of("acceptance", accepted,
+                        "signature", java.util.Base64.getEncoder().encodeToString(signer.sign()),
+                        "report", directory.resolve(accepted.role().name()).toString()));
+            }
+            var manifest = Map.of("version", 1, "release", release, "workerArtifact", worker.toString(),
+                    "nativeLibrary", nativeArtifact.toString(), "registeredWorkerInventory", inventory.toString(),
+                    "proofs", proofs);
+            return Files.write(directory.resolve(filename),
+                    org.pangrova.common.json.JsonMapperFactory.create().writeValueAsBytes(manifest));
         }
 
         private TrustedReleaseEvidence.VerifiedRole verify(TrustedReleaseRole role, Set<String> cohorts)
