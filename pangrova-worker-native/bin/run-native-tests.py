@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import contextmanager
+import importlib.util
 import json
 import os
 import re
@@ -15,11 +16,37 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
 MODULE = "pangrova-connector/pangrova-connector-lance"
 BROKER = "org.pangrova.connector.lance.LanceManagedSourceFixtureBroker"
+
+
+def load_fixture_module(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@contextmanager
+def artifact_s3_fixture(native):
+    tls = load_fixture_module(native / "test-tools/oss-range-qualification/loopback_tls.py",
+                              "artifact_loopback_tls")
+    wire = load_fixture_module(native / "bin/native-artifact-s3-fixture.py", "artifact_s3_wire")
+
+    def configure(service):
+        service.artifact_lock = threading.Lock()
+        service.artifact_originals = {}
+        service.artifact_keys = set()
+
+    with tls.server(wire.VersionedArtifactS3, configure) as (port, ca):
+        yield {
+            "PANGROVA_NATIVE_TEST_ARTIFACT_S3": f"https://127.0.0.1:{port}",
+            "PANGROVA_NATIVE_S3_CA_BUNDLE": ca,
+        }
 
 
 def stop_process_group(process, timeout):
@@ -250,7 +277,9 @@ def main():
         if sys.platform == "darwin":
             prepare_fixture_image(command, native.parent, logs / "container-image.log")
         # Honor the caller's Docker/Testcontainers endpoint and ASAN_OPTIONS.
-        with fixture(command, native.parent, logs / "broker.log") as environment:
+        with (fixture(command, native.parent, logs / "broker.log") as environment,
+              artifact_s3_fixture(native) as artifact_environment):
+            environment.update(artifact_environment)
             options = arguments.ctest_args
             if options[:1] == ["--"]:
                 options = options[1:]

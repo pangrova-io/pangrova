@@ -292,6 +292,9 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
   if (!storage_authority.empty() && !authority.ParseFromString(storage_authority)) {
     throw std::invalid_argument("Artifact requires its original storage authority");
   }
+  if (authority.require_s3_version() && object.s3_version_id().empty()) {
+    throw std::invalid_argument("Versioned S3 artifact is missing its original provider revision");
+  }
   const bool oss = resource::isQualifiedOssArtifact(authority);
   const bool versioned = !object.s3_version_id().empty() || oss;
   if (versioned && (storage_binding.empty() || storage_authority.empty() || !task_budget)) {

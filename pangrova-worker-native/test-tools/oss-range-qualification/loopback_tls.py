@@ -18,7 +18,7 @@ class TlsServer(http.server.ThreadingHTTPServer):
 
 
 @contextlib.contextmanager
-def server(handler):
+def server(handler, configure=lambda _service: None):
     with tempfile.TemporaryDirectory() as tmp:
         cert, key = (pathlib.Path(tmp) / x for x in ("ca.pem", "key.pem"))
         subprocess.run(
@@ -45,6 +45,7 @@ def server(handler):
             capture_output=True,
         )
         with TlsServer(("127.0.0.1", 0), handler) as service:
+            configure(service)
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.load_cert_chain(cert, key)
             service.socket = tls.wrap_socket(service.socket, server_side=True)

@@ -5,6 +5,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <openssl/evp.h>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -20,6 +23,7 @@
 #include "capabilities/artifact/ArtifactWorkReportState.h"
 #include "capabilities/artifact/GeneratedValueSegment.h"
 #include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/ExactObjectRoute.h"
 #include "capabilities/artifact/ImmutableArtifactWriter.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "capabilities/artifact/TabularExportWriter.h"
@@ -80,6 +84,67 @@ class ArtifactBuildExecutionTest : public ::testing::Test {
 std::shared_ptr<facebook::velox::memory::MemoryPool>
     ArtifactBuildExecutionTest::pool_;
 
+constexpr uint64_t kArtifactObjectBudget = 8U * 1024U * 1024U;
+
+void bindVersionedTestArtifact(ArtifactBuildConfig& config, const std::filesystem::path& root) {
+  const auto* endpoint = std::getenv("PANGROVA_NATIVE_TEST_ARTIFACT_S3");
+  if (!endpoint || !std::string_view(endpoint).starts_with("https://127.0.0.1:")) {
+    throw std::runtime_error("Artifact tests require bin/run-native-tests.py and its private versioned S3 fixture");
+  }
+  const std::string prefix = "warehouse/" + root.filename().string();
+  const std::string warehouse = "s3://fixture-bucket/warehouse";
+  config.output.set_staging_uri("s3://fixture-bucket/" + prefix);
+  auto* authority = config.output.mutable_storage_authority();
+  authority->set_root_uri(config.output.staging_uri());
+  authority->set_require_s3_version(true);
+  auto* catalog = authority->mutable_catalog();
+  catalog->set_catalog_name("fixture");
+  catalog->set_connector_provider("iceberg");
+  catalog->set_catalog_revision(1);
+  catalog->set_catalog_incarnation_id("fixture");
+  catalog->mutable_configuration_fingerprint()->set_algorithm(protocol::v2::Checksum::ALGORITHM_SHA256);
+  catalog->mutable_configuration_fingerprint()->set_digest(std::string(32, 'a'));
+  std::string framed;
+  const std::array<std::string_view, 11> fields{
+      "pangrova-object-route-v1", "artifact-generation-v2", "S3", "fixture-bucket", prefix,
+      endpoint, "us-east-1", prefix, "true", "", ""};
+  for (auto field : fields) {
+    const auto length = static_cast<uint32_t>(field.size());
+    for (int shift : {24, 16, 8, 0}) framed.push_back(static_cast<char>((length >> shift) & 0xff));
+    framed.append(field);
+  }
+  std::array<unsigned char, EVP_MAX_MD_SIZE> scope{};
+  unsigned int scopeSize = 0;
+  if (EVP_Digest(framed.data(), framed.size(), scope.data(), &scopeSize, EVP_sha256(), nullptr) != 1
+      || scopeSize != 32) {
+    throw std::runtime_error("Failed recording fixture's exact S3 object route scope");
+  }
+  authority->set_exact_revision_scope_sha256(std::string(reinterpret_cast<const char*>(scope.data()), scopeSize));
+  protocol::v2::ObjectStoreExecutionBinding storage;
+  *storage.mutable_catalog() = *catalog;
+  storage.set_tenant_id("tenant");
+  storage.set_warehouse_uri(warehouse);
+  auto* settings = storage.mutable_s3();
+  settings->set_endpoint(endpoint);
+  settings->set_region("us-east-1");
+  settings->set_path_style_access(true);
+  settings->set_tls_enabled(true);
+  settings->set_access_key("fixture-only");
+  settings->set_secret_key("fixture-only");
+  config.task.tenant_id = storage.tenant_id();
+  config.task.storage_binding = storage.SerializeAsString();
+  config.task.max_object_store_read_bytes = kArtifactObjectBudget;
+  config.task.read_budget = std::make_shared<resource::TaskObjectReadBudget>(
+      kArtifactObjectBudget, config.task.tenant_id);
+}
+
+resource::MaterializedArtifact reopenVersionedTestArtifact(
+    const ArtifactBuildConfig& config, const protocol::v2::ArtifactObject& output,
+    const std::shared_ptr<resource::TaskObjectReadBudget>& reader) {
+  return resource::ImmutableArtifactCache::instance().materialize(output, kArtifactObjectBudget, reader,
+      config.task.storage_binding, config.output.storage_authority().SerializeAsString());
+}
+
 TEST(ImmutableArtifactObjectTest, RetainsTheActualOriginalStorageReceipt) {
   const std::string digest(32, 'a');
   const std::string local_uri = "/warehouse/generation/output.bin";
@@ -122,7 +187,6 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableDiskAnnWorkPageAndReport) {
   config.output.set_generation("7");
   config.output.set_source_id("catalog.schema.items");
   config.output.set_source_snapshot("snapshot-7");
-  config.output.set_staging_uri((directory.path() / "objects").string());
   *config.output.mutable_format() = capability::diskAnnArtifactFormat();
   *config.output.mutable_row_locator() =
       capability::physicalRowLocatorContract();
@@ -148,6 +212,8 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableDiskAnnWorkPageAndReport) {
   config.diskann.pqSubvectors = 1;
   config.diskann.pqBitsPerCode = 2;
   config.diskann.beamWidth = 2;
+  bindVersionedTestArtifact(config, directory.path());
+  ArtifactCacheGuard cache(directory.path() / "index-cache");
 
   auto sink =
       std::make_shared<ArtifactBuildNode>("artifact-build-1", config, values);
@@ -182,17 +248,26 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableDiskAnnWorkPageAndReport) {
   EXPECT_EQ(report->outputs(0).object_role(), "DISKANN_GRAPH");
   EXPECT_EQ(report->outputs(1).object_role(), "RAW_VECTORS");
   EXPECT_EQ(report->outputs(2).object_role(), "ROW_LOCATORS");
+  auto reader = std::make_shared<resource::TaskObjectReadBudget>(kArtifactObjectBudget, config.task.tenant_id);
   for (const auto& output : report->outputs()) {
-    EXPECT_TRUE(std::filesystem::exists(output.opaque_uri()));
-    EXPECT_EQ(std::filesystem::file_size(output.opaque_uri()),
-              output.size_bytes());
     EXPECT_EQ(output.checksum().digest().size(), 32);
-    EXPECT_TRUE(output.s3_version_id().empty()); // Unversioned local object has no provider receipt.
+    ASSERT_TRUE(output.has_exact_revision());
+    EXPECT_EQ(output.exact_revision().provider(), protocol::v2::ExactObjectRevisionRef::PROVIDER_S3);
+    EXPECT_FALSE(output.s3_version_id().empty());
+    EXPECT_EQ(output.exact_revision().version_id(), output.s3_version_id());
     EXPECT_EQ(output.row_count(), 4);
+    auto physical = reopenVersionedTestArtifact(config, output, reader);
+    EXPECT_EQ(std::filesystem::file_size(physical.local_path), output.size_bytes());
+    if (output.object_role() == "ROW_LOCATORS") {
+      EXPECT_EQ(artifact::RowLocatorSidecar::readPhysicalRowPositions(physical.local_path, 4),
+                (std::vector<uint64_t>{0, 1, 2, 3}));
+    }
   }
-  EXPECT_EQ(artifact::RowLocatorSidecar::readPhysicalRowPositions(
-                report->outputs(2).opaque_uri(), 4),
-            (std::vector<uint64_t>{0, 1, 2, 3}));
+  EXPECT_GT(reader->snapshot().requested_bytes, 0);
+  auto missingVersion = report->outputs(0);
+  missingVersion.clear_exact_revision();
+  missingVersion.clear_s3_version_id();
+  EXPECT_THROW((void)reopenVersionedTestArtifact(config, missingVersion, reader), std::invalid_argument);
   EXPECT_EQ(report->report_checksum().digest().size(), 32);
   EXPECT_GT(report->usage().object_store_write_bytes(), 0);
 }
@@ -228,7 +303,6 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableHnswAndIvfPqWorkPages) {
       config.output.set_generation("7");
       config.output.set_source_id("catalog.schema.items");
       config.output.set_source_snapshot("snapshot-7");
-      config.output.set_staging_uri((directory.path() / "objects").string());
       *config.output.mutable_format() = hnsw
                                             ? capability::hnswArtifactFormat()
                                             : capability::ivfPqArtifactFormat();
@@ -253,6 +327,8 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableHnswAndIvfPqWorkPages) {
       config.hnsw = {4, 2, 4, metric};
       config.ivf_pq = {4, 4, 1, 2, 4, 4, metric};
 
+      bindVersionedTestArtifact(config, directory.path());
+      ArtifactCacheGuard cache(directory.path() / "index-cache");
       auto sink = std::make_shared<ArtifactBuildNode>(
           hnsw ? "artifact-build-hnsw" : "artifact-build-ivfpq", config,
           values);
@@ -282,17 +358,24 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableHnswAndIvfPqWorkPages) {
       EXPECT_EQ(report->outputs(2).object_role(), "ROW_LOCATORS");
       EXPECT_GE(report->usage().peak_native_memory_bytes(), 4 * 4 * sizeof(float));
       EXPECT_LE(report->usage().peak_native_memory_bytes(), config.task.max_input_bytes);
+      auto reader = std::make_shared<resource::TaskObjectReadBudget>(
+          kArtifactObjectBudget, config.task.tenant_id);
+      const auto index = reopenVersionedTestArtifact(config, report->outputs(0), reader);
+      const auto vectors = reopenVersionedTestArtifact(config, report->outputs(1), reader);
+      const auto locators = reopenVersionedTestArtifact(config, report->outputs(2), reader);
+      EXPECT_EQ(std::filesystem::file_size(vectors.local_path), report->outputs(1).size_bytes());
+      EXPECT_GT(reader->snapshot().requested_bytes, 0);
       EXPECT_EQ(artifact::RowLocatorSidecar::readPhysicalRowPositions(
-                    report->outputs(2).opaque_uri(), 4),
+                    locators.local_path, 4),
                 (std::vector<uint64_t>{10, 20, 30, 40}));
       if (hnsw) {
         vector::hnsw::HnswIndex loaded({4, 2, 2});
-        ASSERT_TRUE(loaded.load(report->outputs(0).opaque_uri(), 1024 * 1024));
+        ASSERT_TRUE(loaded.load(index.local_path, 1024 * 1024));
         EXPECT_EQ(loaded.size(), 4);
         EXPECT_EQ(loaded.metric(), metric);
       } else {
         vector::ivfpq::IvfPqIndex loaded({4, 1, 1, 1, 1, 1});
-        ASSERT_TRUE(loaded.load(report->outputs(0).opaque_uri(), 1024 * 1024));
+        ASSERT_TRUE(loaded.load(index.local_path, 1024 * 1024));
         EXPECT_EQ(loaded.size(), 4);
         EXPECT_EQ(loaded.metric(), metric);
       }
@@ -814,7 +897,6 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableBm25WorkPageAndReport) {
   config.output.set_generation("3");
   config.output.set_source_id("catalog.schema.items");
   config.output.set_source_snapshot("snapshot-3");
-  config.output.set_staging_uri((directory.path() / "objects").string());
   *config.output.mutable_format() = capability::bm25ArtifactFormat();
   *config.output.mutable_row_locator() =
       capability::physicalRowLocatorContract();
@@ -835,6 +917,8 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableBm25WorkPageAndReport) {
   config.text_channel = 1;
   config.max_rows = 100;
 
+  bindVersionedTestArtifact(config, directory.path());
+  ArtifactCacheGuard cache(directory.path() / "text-cache");
   auto sink = std::make_shared<ArtifactBuildNode>("artifact-build-bm25", config,
                                                   values);
   auto query_context = facebook::velox::core::QueryCtx::create(
@@ -859,16 +943,19 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableBm25WorkPageAndReport) {
   EXPECT_EQ(report->outputs(0).object_role(), "BM25_POSTINGS");
   EXPECT_EQ(report->outputs(1).object_role(), "ROW_LOCATORS");
   EXPECT_EQ(report->outputs(2).object_role(), "BM25_STATS_SHARD");
-  auto segment = text::bm25::Bm25Segment::load(report->outputs(0).opaque_uri(),
-                                               8 * 1024 * 1024);
-  auto corpus_stats = text::bm25::Bm25CorpusStats::load(
-      report->outputs(2).opaque_uri(), 8 * 1024 * 1024);
+  auto reader = std::make_shared<resource::TaskObjectReadBudget>(kArtifactObjectBudget, config.task.tenant_id);
+  const auto postings = reopenVersionedTestArtifact(config, report->outputs(0), reader);
+  const auto locators = reopenVersionedTestArtifact(config, report->outputs(1), reader);
+  const auto shard = reopenVersionedTestArtifact(config, report->outputs(2), reader);
+  EXPECT_GT(reader->snapshot().requested_bytes, 0);
+  auto segment = text::bm25::Bm25Segment::load(postings.local_path, kArtifactObjectBudget);
+  auto corpus_stats = text::bm25::Bm25CorpusStats::load(shard.local_path, kArtifactObjectBudget);
   auto matches = segment.search(text::bm25::Bm25Analyzer::tokenize("search"), 2,
                                 1.2, 0.75, corpus_stats);
   ASSERT_EQ(matches.size(), 2);
   EXPECT_EQ(matches[0].document, 0);
   EXPECT_EQ(artifact::RowLocatorSidecar::readPhysicalRowPositions(
-                report->outputs(1).opaque_uri(), 3),
+                locators.local_path, 3),
             (std::vector<uint64_t>{2, 5, 9}));
 }
 
@@ -957,12 +1044,6 @@ TEST_F(ArtifactBuildExecutionTest, FinalizesGlobalBm25StatisticsInNative) {
                                           {{"alpha", 2}, {"beta", 1}});
   text::bm25::Bm25CorpusStats::writeShard(second_path, 3, 9,
                                           {{"alpha", 1}, {"gamma", 3}});
-  const auto staging = (directory.path() / "objects").string();
-  const auto first = artifact::ImmutableArtifactWriter::putFile(
-      first_path, staging, "BM25_STATS_SHARD");
-  const auto second = artifact::ImmutableArtifactWriter::putFile(
-      second_path, staging, "BM25_STATS_SHARD");
-
   facebook::velox::test::VectorMaker maker(pool_.get());
   auto empty = maker.rowVector(
       {std::string(kPhysicalRowPositionColumnName), "description"},
@@ -978,7 +1059,6 @@ TEST_F(ArtifactBuildExecutionTest, FinalizesGlobalBm25StatisticsInNative) {
   config.output.set_generation("3");
   config.output.set_source_id("catalog.schema.items");
   config.output.set_source_snapshot("snapshot-3");
-  config.output.set_staging_uri(staging);
   *config.output.mutable_format() = capability::bm25ArtifactFormat();
   *config.output.mutable_row_locator() =
       capability::physicalRowLocatorContract();
@@ -991,6 +1071,12 @@ TEST_F(ArtifactBuildExecutionTest, FinalizesGlobalBm25StatisticsInNative) {
   auto* analyzer = config.output.add_properties();
   analyzer->set_name("analyzer");
   analyzer->mutable_value()->set_string_value("standard-v1");
+  bindVersionedTestArtifact(config, directory.path());
+  const auto& authority = config.output.storage_authority();
+  const auto first = artifact::ImmutableArtifactWriter::putFile(first_path,
+      authority.root_uri() + "/page-a", "BM25_STATS_SHARD", config.task.storage_binding, pool_.get());
+  const auto second = artifact::ImmutableArtifactWriter::putFile(second_path,
+      authority.root_uri() + "/page-b", "BM25_STATS_SHARD", config.task.storage_binding, pool_.get());
   for (const auto& [id, object] :
        std::vector<std::pair<std::string, artifact::ImmutableArtifactObject>>{
            {"page-a", first}, {"page-b", second}}) {
@@ -1006,6 +1092,10 @@ TEST_F(ArtifactBuildExecutionTest, FinalizesGlobalBm25StatisticsInNative) {
     input->set_row_count(id == "page-a" ? 2 : 3);
     input->set_ordinal(0);
     input->set_scope(protocol::v2::ARTIFACT_OBJECT_SCOPE_WORK_UNIT);
+    ASSERT_NE(object.revision(), nullptr);
+    resource::projectArtifactOriginalRevision(authority, *object.revision(), true, *input);
+    ASSERT_TRUE(input->has_exact_revision());
+    EXPECT_EQ(input->exact_revision().version_id(), object.revision()->version());
   }
   config.task.job_id = "job-4";
   config.task.page_id = "page-final";
@@ -1044,8 +1134,10 @@ TEST_F(ArtifactBuildExecutionTest, FinalizesGlobalBm25StatisticsInNative) {
   EXPECT_EQ(report->outputs(0).row_count(), 5);
   EXPECT_EQ(report->outputs(0).scope(),
             protocol::v2::ARTIFACT_OBJECT_SCOPE_GENERATION);
-  auto statistics = text::bm25::Bm25CorpusStats::load(
-      report->outputs(0).opaque_uri(), 8 * 1024 * 1024);
+  EXPECT_GT(config.task.read_budget->snapshot().requested_bytes, 0);
+  auto reader = std::make_shared<resource::TaskObjectReadBudget>(kArtifactObjectBudget, config.task.tenant_id);
+  const auto corpus = reopenVersionedTestArtifact(config, report->outputs(0), reader);
+  auto statistics = text::bm25::Bm25CorpusStats::load(corpus.local_path, kArtifactObjectBudget);
   EXPECT_EQ(statistics.documentCount(), 5);
   EXPECT_EQ(statistics.documentFrequency("alpha"), 3);
   EXPECT_EQ(statistics.documentFrequency("gamma"), 3);
