@@ -223,6 +223,39 @@ class JdbcQueryStateJournalIntegrationTest {
     }
 
     @Test
+    void reopensOnlyExactCommittedIssuanceUnderOriginalCurrentAnchor() {
+        String id = "private-original-lookup";
+        var store = new JdbcExecutionAnchorStore(dataSource);
+        var duration = Duration.ofMinutes(1);
+        var owner = store.tryAcquire(id, "owner", "boot", duration).orElseThrow();
+        journal.appendQueryEventSync(new QueryStateEvent(JournalEventContext.create(100, "owner"),
+                id, "SELECT 1", "{}", "RUNNING"));
+        byte[] seal = {1, 2, 3};
+        var context = JournalEventContext.create(105, owner.ownerId());
+        var issuance = new TaskIssuance("worker-host", 8081, owner.ownerIncarnation(), owner.fencingToken(),
+                seal, null, null, new TaskIssuance.DrainIdentity("d".repeat(64), false));
+        var event = new TaskStateEvent(context, id, "private-task", "worker-id", "SCHEDULED", 1, 0, issuance);
+        assertThat(journal.findCommittedTaskIssuance(owner, context.eventId(),
+                event.taskId(), event.workerId(), seal)).isEmpty();
+        journal.appendTaskIssuancesSync(List.of(event));
+        assertThat(journal.findCommittedTaskIssuance(owner, context.eventId(),
+                event.taskId(), event.workerId(), seal)).contains(event);
+        assertThat(journal.findCommittedTaskIssuance(owner, context.eventId(),
+                event.taskId(), "different-worker", seal)).isEmpty();
+        assertThat(journal.findCommittedTaskIssuance(owner, context.eventId(),
+                "different-task", event.workerId(), seal)).isEmpty();
+        assertThat(journal.findCommittedTaskIssuance(owner, context.eventId(),
+                event.taskId(), event.workerId(), new byte[] {1, 2, 4})).isEmpty();
+
+        assertTrue(store.yield(owner));
+        var successor = store.tryAcquire(id, "successor", "new-boot", duration).orElseThrow();
+        assertThat(journal.findCommittedTaskIssuance(owner, context.eventId(),
+                event.taskId(), event.workerId(), seal)).isEmpty();
+        assertThat(journal.findCommittedTaskIssuance(successor, context.eventId(),
+                event.taskId(), event.workerId(), seal)).isEmpty();
+    }
+
+    @Test
     void issuanceStatementShapesPersistOnlyActualRowsAtEveryCohortSize() throws Exception {
         var anchors = new JdbcExecutionAnchorStore(dataSource);
         var duration = Duration.ofMinutes(1);

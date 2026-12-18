@@ -11,6 +11,7 @@ import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
 import org.pangrova.query.api.journal.QueryStateEvent;
 import org.pangrova.query.api.journal.QueryTerminalOutcome;
 import org.pangrova.query.api.journal.TaskIssuance;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
@@ -24,6 +25,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 /** Single SQL encoding and exact event reconciliation for the two authoritative journal tables. */
@@ -89,6 +91,12 @@ final class JournalEventSql {
             + "AND state = 'QUEUED' ORDER BY id LIMIT 1 FOR UPDATE";
     private static final String SELECT_TASK_EVENT = "SELECT " + TASK_COLUMNS
             + " FROM task_state_journal WHERE event_id = ?";
+    private static final String SELECT_COMMITTED_TASK_ISSUANCE = LOCK_ACTIVE_GRANT
+            + "SELECT " + TASK_COLUMNS
+            + " FROM task_state_journal CROSS JOIN authorized WHERE event_id = ?"
+            + " AND query_id = ? AND task_id = ? AND worker_id = ? AND coordinator_id = ?"
+            + " AND owner_incarnation = ? AND owner_fencing_token = ? AND admission_seal = ?"
+            + " AND state = 'SCHEDULED' AND report_sequence = 0 AND canonical_drain_identity IS NOT NULL";
     private static final String SELECT_RETIRED_TERMINAL_TIMESTAMP = """
             SELECT MAX(q.timestamp_ms) FROM query_state_journal q
             WHERE q.query_id = ? AND q.state IN ('FINISHED', 'FAILED', 'CANCELLED')
@@ -326,6 +334,25 @@ final class JournalEventSql {
                 if (!exact || rows.next()) {
                     throw new JournalPayloadConflictException(new JournalEventKey(false, event.context().eventId()));
                 }
+            }
+        }
+    }
+
+    static Optional<TaskStateEvent> findCommittedTaskIssuance(Connection connection, ExecutionAnchor owner,
+            UUID eventId, String taskId, String workerId, byte[] admissionSeal) throws SQLException {
+        try (var select = connection.prepareStatement(SELECT_COMMITTED_TASK_ISSUANCE)) {
+            bindGrant(select, owner.executionId(), owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken());
+            int parameter = FENCE_PARAMETERS;
+            select.setObject(++parameter, eventId);
+            select.setString(++parameter, owner.executionId());
+            select.setString(++parameter, taskId);
+            select.setString(++parameter, workerId);
+            select.setString(++parameter, owner.ownerId());
+            select.setString(++parameter, owner.ownerIncarnation());
+            select.setLong(++parameter, owner.fencingToken());
+            select.setBytes(++parameter, admissionSeal);
+            try (var rows = select.executeQuery()) {
+                return rows.next() ? Optional.of(readTask(rows)) : Optional.empty();
             }
         }
     }

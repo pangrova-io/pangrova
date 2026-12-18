@@ -35,6 +35,7 @@ import org.pangrova.query.api.session.JournalSessionPayload;
 public final class JdbcQueryStateJournal
         implements QueryStateJournal, RecoveredTaskDrainJournal, LiveReadCheckpointJournal {
     private static final long DRAIN_MS = 5000;
+    private static final int MAX_ORIGINAL_TASK_SEAL_BYTES = 65_536;
     private static final int MAX_EXPIRED_ACCEPTANCES_PER_SWEEP = 1000;
     private final DataSource dataSource;
     private final Identity processIdentity;
@@ -384,6 +385,29 @@ public final class JdbcQueryStateJournal
             });
         } catch (SQLException failure) {
             throw JournalPendingWrites.failure("Failed to commit exact task issuance cohort", failure);
+        }
+    }
+
+    /**
+     * Looks up one exact pre-dispatch journal fact without granting new admission.
+     * The trusted caller must independently prove the peer identity, liveness and task qualification.
+     */
+    public Optional<TaskStateEvent> findCommittedTaskIssuance(ExecutionAnchor anchor, UUID eventId,
+            String taskId, String workerId, byte[] admissionSeal) {
+        Objects.requireNonNull(anchor, "current execution anchor");
+        Objects.requireNonNull(eventId, "original issuance event");
+        if (taskId == null || taskId.isBlank() || workerId == null || workerId.isBlank()
+                || admissionSeal == null || admissionSeal.length == 0
+                || admissionSeal.length > MAX_ORIGINAL_TASK_SEAL_BYTES
+                || (processIdentity != null && !processIdentity.incarnationId().equals(anchor.ownerIncarnation()))) {
+            return Optional.empty();
+        }
+        byte[] frozen = admissionSeal.clone();
+        try {
+            return pending.enterSql().perform(dataSource, connection -> JournalEventSql.findCommittedTaskIssuance(
+                    connection, anchor, eventId, taskId, workerId, frozen));
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to reopen committed exact task issuance", failure);
         }
     }
 
