@@ -7,6 +7,7 @@ import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -33,6 +34,40 @@ class JdbcNativeIndexRetirementDiscoveryTest {
                     .extracting(NativeRetiredPublication::indexId).containsExactly("older-foreign");
             assertThat(JdbcNativeIndexRetiredOutputs.poll(connection, "absent", NOW, 1)).isEmpty();
             assertThat(JdbcNativeIndexRetiredOutputs.poll(connection, "signed", NOW.minusSeconds(3), 1)).isEmpty();
+        }
+    }
+
+    @Test
+    void retryReservationUsesTheSameDatabaseClockAsDiscovery() throws Exception {
+        verifyRetryClock(MigratedPostgres.create());
+    }
+
+    static void verifyRetryClock(DataSource source) throws Exception {
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            seedRetiredPublication(connection, "signed-clock", "db-clock", NOW);
+            execute(connection, """
+                    UPDATE artifact_snapshot_pins SET cleanup_retry_at=CURRENT_TIMESTAMP - INTERVAL '1 second'
+                    WHERE tenant_id='signed-clock' AND pin_owner='db-clock-pin'
+                    """);
+            var publication = JdbcNativeIndexRetiredOutputs.poll(connection, "signed-clock", NOW, 1).get(0);
+            var ownerChecks = new java.util.concurrent.atomic.AtomicInteger();
+            assertThat(JdbcNativeIndexRetiredOutputs.reserveAttempt(
+                    connection, publication, ownerChecks::incrementAndGet)).isTrue();
+            assertThat(ownerChecks).hasValue(2);
+            try (var read = connection.createStatement(); var rows = read.executeQuery("""
+                    SELECT clock_timestamp(), cleanup_retry_at FROM artifact_snapshot_pins
+                    WHERE tenant_id='signed-clock' AND pin_owner='db-clock-pin'
+                    """)) {
+                assertThat(rows.next()).isTrue();
+                var remaining = Duration.between(rows.getTimestamp(1).toInstant(), rows.getTimestamp(2).toInstant());
+                assertThat(remaining).isPositive().isLessThanOrEqualTo(Duration.ofMinutes(1));
+                assertThat(rows.next()).isFalse();
+            }
+            assertThat(JdbcNativeIndexRetiredOutputs.reserveAttempt(
+                    connection, publication, ownerChecks::incrementAndGet)).isFalse();
+            assertThat(JdbcNativeIndexRetiredOutputs.poll(connection, "signed-clock", NOW, 1)).isEmpty();
+            connection.rollback();
         }
     }
 

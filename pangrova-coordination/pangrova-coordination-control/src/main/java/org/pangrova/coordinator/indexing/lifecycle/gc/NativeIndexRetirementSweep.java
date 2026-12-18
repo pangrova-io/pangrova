@@ -69,7 +69,7 @@ public final class NativeIndexRetirementSweep {
     }
 
     private void retirePage(NativeRetiredPublication publication, Runnable requireCurrent) {
-        if (!store.reserveNativeRetirementAttempt(publication, Instant.now(), requireCurrent)) return;
+        if (!store.reserveNativeRetirementAttempt(publication, requireCurrent)) return;
         var pending = store.readPendingNativeOutputs(publication, OUTPUTS_PER_PAGE, requireCurrent);
         if (pending.isEmpty()) return;
         var page = pending.orElseThrow();

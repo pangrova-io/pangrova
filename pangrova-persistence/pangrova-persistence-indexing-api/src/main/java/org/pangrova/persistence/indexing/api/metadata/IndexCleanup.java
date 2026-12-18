@@ -90,8 +90,7 @@ public interface IndexCleanup {
     }
 
     /** Reserve one bounded retry window on the existing source pin, without releasing it. */
-    default boolean reserveNativeRetirementAttempt(NativeRetiredPublication publication,
-            Instant now, Runnable requireCurrent) {
+    default boolean reserveNativeRetirementAttempt(NativeRetiredPublication publication, Runnable requireCurrent) {
         return false;
     }
 

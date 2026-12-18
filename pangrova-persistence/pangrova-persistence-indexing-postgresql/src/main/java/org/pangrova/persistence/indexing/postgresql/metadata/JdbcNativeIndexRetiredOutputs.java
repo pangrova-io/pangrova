@@ -122,26 +122,27 @@ final class JdbcNativeIndexRetiredOutputs {
     }
 
     static boolean reserveAttempt(Connection connection, NativeRetiredPublication publication,
-            Instant now, Runnable requireCurrent) throws SQLException {
+            Runnable requireCurrent) throws SQLException {
         requireCurrent.run();
         if (connection.getAutoCommit()
                 || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
             throw new IllegalArgumentException("Native retirement requires a current owner transaction");
         }
         if (!lockPin(connection, publication) || !matches(connection, publication)) return false;
+        // Both checks use one statement clock sampled after the original publication pin lock.
         try (var update = connection.prepareStatement("""
-                UPDATE artifact_snapshot_pins p SET cleanup_retry_at=?
+                UPDATE artifact_snapshot_pins p
+                SET cleanup_retry_at=statement_timestamp() + ? * INTERVAL '1 second'
                 WHERE p.tenant_id=? AND p.pin_owner=? AND p.job_id=?
                   AND p.owner_kind='INDEX' AND p.state='PINNED'
-                  AND (p.cleanup_retry_at IS NULL OR p.cleanup_retry_at<=?)
+                  AND (p.cleanup_retry_at IS NULL OR p.cleanup_retry_at<=statement_timestamp())
                   AND EXISTS (SELECT 1 FROM artifact_build_jobs j
                      WHERE j.tenant_id=p.tenant_id AND j.job_id=p.job_id AND j.native_index_reclaimed_at IS NULL)
                 """)) {
-            org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant(update, 1, now.plus(RETRY_WINDOW));
+            update.setLong(1, RETRY_WINDOW.toSeconds());
             update.setString(2, publication.tenantId());
             update.setString(3, publication.pinOwner());
             update.setString(4, publication.jobId());
-            org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant(update, 5, now);
             boolean reserved = update.executeUpdate() == 1;
             requireCurrent.run();
             return reserved;

@@ -577,10 +577,9 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     }
 
     @Override
-    public boolean reserveNativeRetirementAttempt(NativeRetiredPublication publication,
-            Instant now, Runnable requireCurrent) {
+    public boolean reserveNativeRetirementAttempt(NativeRetiredPublication publication, Runnable requireCurrent) {
         requireNativeRetirementLock(publication);
-        return gcStore.reserveNativeRetirementAttempt(publication, now, requireCurrent);
+        return gcStore.reserveNativeRetirementAttempt(publication, requireCurrent);
     }
 
     @Override

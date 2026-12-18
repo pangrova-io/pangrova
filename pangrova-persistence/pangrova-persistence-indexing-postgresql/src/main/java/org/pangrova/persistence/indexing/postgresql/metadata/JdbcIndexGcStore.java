@@ -79,11 +79,9 @@ final class JdbcIndexGcStore extends JdbcIndexMetadataStoreBase {
         }
     }
 
-    boolean reserveNativeRetirementAttempt(NativeRetiredPublication publication,
-            Instant now, Runnable requireCurrent) {
+    boolean reserveNativeRetirementAttempt(NativeRetiredPublication publication, Runnable requireCurrent) {
         return nativeRetirementTransaction(requireCurrent,
-                connection -> JdbcNativeIndexRetiredOutputs.reserveAttempt(
-                        connection, publication, now, requireCurrent));
+                connection -> JdbcNativeIndexRetiredOutputs.reserveAttempt(connection, publication, requireCurrent));
     }
 
     Optional<List<NativeRetiredOutput>> readPendingNativeOutputs(NativeRetiredPublication publication,
