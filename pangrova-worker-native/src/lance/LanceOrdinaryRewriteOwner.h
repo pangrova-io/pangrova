@@ -205,10 +205,12 @@ class LanceOrdinaryRewriteOwner final : public resource::OrdinaryMaintenanceRewr
       if (end == std::string_view::npos) break;
       text.remove_prefix(end + 1);
     }
-    const bool indexed = parts.size() == 23 && parts[0] == "lance-indexed-btree-sdk15-v1";
-    require((indexed || (parts.size() == 20 && parts[0] == "lance-ordinary-sdk15-v1")) &&
+    require(parts.size() == 21 && parts[0] == "lance-roster-sdk15-v2" &&
         parts[1] == hex(accepted_.manifest_sha256().digest()) && parts[2] == issued.plan_fingerprint() &&
         number(parts[3]) == group.ordinal());
+    const auto roster = parts[20];
+    const bool indexed = roster.size() == 108 && roster.starts_with("0101");
+    require(indexed || roster == "0100");
     decodeHex(parts[2], group_.plan_sha256);
     decodeHex(parts[4], group_.sdk_task_sha256);
     decodeHex(group.input_inventory_sha256(), group_.input_inventory_sha256);
@@ -230,11 +232,16 @@ class LanceOrdinaryRewriteOwner final : public resource::OrdinaryMaintenanceRewr
       // Reopen only the recorded BTree contributor carried in this exact issued group.
       require(group_.ordinal == 0);
       auto& evidence = btree_.emplace();
-      decodeUuid(parts[20], evidence.contributor_uuid);
-      auto field = number(parts[21]);
-      require(field <= static_cast<uint64_t>(INT32_MAX));
-      evidence.field_id = static_cast<int32_t>(field);
-      decodeHex(parts[22], evidence.membership_sha256);
+      evidence.roster_version = 1;
+      evidence.roster_count = 1;
+      decodeHex(roster.substr(4, 32), evidence.contributor_uuid);
+      std::array<uint8_t, 4> field{};
+      decodeHex(roster.substr(36, 8), field);
+      uint32_t value = 0;
+      for (auto byte : field) value = (value << 8) | byte;
+      require(value <= static_cast<uint32_t>(INT32_MAX));
+      evidence.field_id = static_cast<int32_t>(value);
+      decodeHex(roster.substr(44), evidence.membership_sha256);
     }
   }
 

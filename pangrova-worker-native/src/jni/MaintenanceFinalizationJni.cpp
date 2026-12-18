@@ -149,7 +149,7 @@ JNIEXPORT jlong JNICALL Java_org_pangrova_worker_catalog_LanceFinalizationNative
     auto scope = pangrova::resource::openLanceOrdinaryMaintenanceFinalization(std::move(input),
         std::move(original), std::move(digest), std::move(binding), profile(env, options),
         static_cast<uint64_t>(deadline), static_cast<uint64_t>(readBytes),
-        observe ? Finalization::Role::Observer : Finalization::Role::Producer, optionalRecordedBTree(env, recordedBTree));
+        observe ? Finalization::Role::Observer : Finalization::Role::Producer, readRecordedIndexRoster(env, recordedBTree));
     return static_cast<jlong>(reinterpret_cast<intptr_t>(scope.release()));
   });
 }

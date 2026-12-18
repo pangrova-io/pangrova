@@ -67,12 +67,7 @@ impl OrdinaryCompactionDescriptor {
     /// the original group already carries its exact input inventory digest.
     pub(crate) fn group_reference(&self, ordinal: usize) -> Result<String> {
         let group = self.groups.get(ordinal).ok_or_else(|| invalid("Absent original SDK plan group"))?;
-        let prefix = if self.indexed_contributor.is_some() {
-            "lance-indexed-btree-sdk15-v1"
-        } else {
-            "lance-ordinary-sdk15-v1"
-        };
-        Ok(format!("{prefix}:{}:{}:{}:{}",
+        Ok(format!("lance-roster-sdk15-v2:{}:{}:{}:{}",
             crate::write_identity::hex_digest(&self.source_manifest_sha256),
             crate::write_identity::hex_digest(&self.plan_sha256), group.ordinal,
             crate::write_identity::hex_digest(&group.sdk_task_sha256)))

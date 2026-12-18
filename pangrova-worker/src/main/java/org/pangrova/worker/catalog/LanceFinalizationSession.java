@@ -119,8 +119,7 @@ final class LanceFinalizationSession implements AutoCloseable {
                     original.orderedReceipts().stream().map(v -> v.toByteArray()).toArray(byte[][]::new),
                     HEX.parseHex(original.completeMembershipSha256()), run.storage().toByteArray(),
                     run.nativeProfile(), run.deadline(), run.readBytes(), run.role() == LanceFinalizationRole.OBSERVER,
-                    original.btreeContributor()
-                            .map(LanceCompactionAuthority.StageSource.BTreeContributor::nativeEvidence).orElse(null));
+                    original.nativeIndexRoster());
             if (handle == 0) throw new IllegalStateException("Original Native finalization scope is absent");
             return new LanceFinalizationSession(run, handle, requireOwned, node, arbitrator);
         } catch (RuntimeException | Error failure) {

@@ -606,6 +606,8 @@ LanceCOrdinaryRewriteTask* lance_ffi_ordinary_rewrite_open(
     const LanceCOrdinaryRewriteProfile* profile, uint64_t deadline_epoch_ms,
     uint64_t row_bound, uint64_t metadata_bytes, uint64_t decoded_bytes);
 typedef struct LanceCRecordedBTreeSource {
+  uint8_t roster_version;
+  uint8_t roster_count;
   uint8_t contributor_uuid[16];
   int32_t field_id;
   uint8_t membership_sha256[32];

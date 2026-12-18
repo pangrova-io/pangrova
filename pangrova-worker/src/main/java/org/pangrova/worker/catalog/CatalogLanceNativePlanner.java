@@ -135,8 +135,7 @@ public final class CatalogLanceNativePlanner implements AutoCloseable {
                     original.orderedReceipts().stream().map(v -> v.toByteArray()).toArray(byte[][]::new),
                     HexFormat.of().parseHex(original.completeMembershipSha256()), storage.toByteArray(),
                     profileOptions(), request.deadlineEpochMs(), request.budget().maxInputBytesPerGroup(),
-                    original.btreeContributor()
-                            .map(LanceCompactionAuthority.StageSource.BTreeContributor::nativeEvidence).orElse(null));
+                    original.nativeIndexRoster());
             if (handle == 0) throw new IllegalStateException("Original Native planning scope is absent");
             running = true;
             return handle;

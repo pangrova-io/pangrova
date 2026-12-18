@@ -7,17 +7,16 @@ import org.pangrova.protocol.v2.StageResourceGrant;
 
 import java.util.HexFormat;
 import java.util.Objects;
-import java.util.UUID;
+import java.util.Optional;
 
 /** Original SDK15 ordinary maintenance group identity in the existing immutable V300/V249 reference. */
 @Internal
 public record LanceOrdinaryRewriteGroup(String sourceManifestSha256, String planSha256, long ordinal,
         String sdkTaskSha256, String inventorySha256, int inputFiles, long inputBytes, long physicalRows,
         Profile profile, LanceCompactionAuthority.StageSource.BTreeContributor btreeContributor) {
-    private static final String FORMAT = "lance-ordinary-sdk15-v1";
-    private static final String INDEXED_FORMAT = "lance-indexed-btree-sdk15-v1";
-    private static final int REFERENCE_FIELDS = 20;
-    private static final int INDEXED_FIELDS = 23;
+    private static final String FORMAT = "lance-roster-sdk15-v2";
+    private static final int REFERENCE_FIELDS = 21;
+    private static final int ROSTER_FIELD = REFERENCE_FIELDS - 1;
     private static final int REFERENCE_LIMIT = 1024;
     private static final long RANGE_BYTES = 8L * 1024 * 1024;
     private static final long DECODED_LIMIT = 64L * 1024 * 1024;
@@ -88,11 +87,10 @@ public record LanceOrdinaryRewriteGroup(String sourceManifestSha256, String plan
 
     /** Complete canonical source and SDK options for this original durable group. */
     public String inputReference() {
-        String header = btreeContributor == null ? FORMAT : INDEXED_FORMAT;
-        String common = header + ":" + sourceManifestSha256 + ":" + planSha256 + ":" + ordinal + ":" + sdkTaskSha256
-                + ":" + physicalRows + ":" + profile.reference();
-        return btreeContributor == null ? common : common + ":" + btreeContributor.segment() + ":"
-                + btreeContributor.fieldId() + ":" + btreeContributor.membershipSha256();
+        byte[] roster = LanceCompactionAuthority.StageSource.encodeNativeIndexRoster(
+                Optional.ofNullable(btreeContributor));
+        return FORMAT + ":" + sourceManifestSha256 + ":" + planSha256 + ":" + ordinal + ":" + sdkTaskSha256
+                + ":" + physicalRows + ":" + profile.reference() + ":" + HexFormat.of().formatHex(roster);
     }
 
     /** Decode only the already frozen ordinary group and its actual original options, never current defaults. */
@@ -102,7 +100,7 @@ public record LanceOrdinaryRewriteGroup(String sourceManifestSha256, String plan
 
     /** The prefix selects a typed decoder only; the exact stage identity must still be authenticated. */
     public static boolean isRecordedBTree(CompactionStage.Attempt attempt) {
-        return attempt.group().inputReference().startsWith(INDEXED_FORMAT + ":");
+        return decode(attempt, true).btreeContributor() != null;
     }
 
     /** Recorded maintenance reopen can decode an indexed shape, without imparting Worker rights. */
@@ -117,13 +115,14 @@ public record LanceOrdinaryRewriteGroup(String sourceManifestSha256, String plan
             throw new IllegalArgumentException("Original SDK rewrite reference exceeds its bound");
         }
         String[] parts = reference.split(":", -1);
-        boolean indexed = indexedAllowed && parts.length == INDEXED_FIELDS && INDEXED_FORMAT.equals(parts[0]);
-        if (!indexed && (parts.length != REFERENCE_FIELDS || !FORMAT.equals(parts[0]))) {
+        if (parts.length != REFERENCE_FIELDS || !FORMAT.equals(parts[0])) {
             throw new IllegalArgumentException("Original ordinary SDK rewrite reference is not supported");
         }
-        var btree = indexed ? new LanceCompactionAuthority.StageSource.BTreeContributor(
-                UUID.fromString(parts[REFERENCE_FIELDS]), Integer.parseInt(parts[REFERENCE_FIELDS + 1]),
-                parts[REFERENCE_FIELDS + 2]) : null;
+        var btree = LanceCompactionAuthority.StageSource
+                .reopenNativeIndexRoster(HexFormat.of().parseHex(parts[ROSTER_FIELD])).orElse(null);
+        if (!indexedAllowed && btree != null) {
+            throw new IllegalArgumentException("Original ordinary SDK rewrite reference is not supported");
+        }
         int position = 6;
         var profile = new Profile(number(parts[position++]), number(parts[position++]), number(parts[position++]),
                 number(parts[position++]), number(parts[position++]), number(parts[position++]),

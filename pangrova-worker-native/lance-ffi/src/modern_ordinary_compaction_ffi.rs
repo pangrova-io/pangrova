@@ -81,6 +81,8 @@ impl LanceCOrdinaryRewriteProfile {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct LanceCRecordedBTreeSource {
+    pub(crate) roster_version: u8,
+    pub(crate) roster_count: u8,
     pub(crate) contributor_uuid: [u8; 16],
     pub(crate) field_id: i32,
     pub(crate) membership_sha256: [u8; 32],
@@ -90,7 +92,7 @@ impl LanceCRecordedBTreeSource {
     fn require_membership(&self, accepted: &AcceptedSourceSnapshotRef,
             source_members: &[LanceReadObjectReceipt]) -> Result<uuid::Uuid> {
         let contributor = uuid::Uuid::from_bytes(self.contributor_uuid);
-        if contributor.is_nil() || self.field_id < 0 {
+        if self.roster_version != 1 || self.roster_count != 1 || contributor.is_nil() || self.field_id < 0 {
             return Err("A recorded BTree planner requires its original contributor and stable field".into());
         }
         let prefix = format!("_indices/{contributor}/");
@@ -961,9 +963,14 @@ mod tests {
         };
         let membership_sha256 = lance_object_membership_digest(
             &accepted.dataset_uri, &accepted.exact_revision_scope_sha256, std::slice::from_ref(&member)).unwrap();
-        let proof = LanceCRecordedBTreeSource { contributor_uuid: *contributor.as_bytes(), field_id: 17,
+        let proof = LanceCRecordedBTreeSource { roster_version: 1, roster_count: 1,
+            contributor_uuid: *contributor.as_bytes(), field_id: 17,
             membership_sha256 };
         assert_eq!(proof.require_membership(&accepted, std::slice::from_ref(&member)).unwrap(), contributor);
+        let unknown = LanceCRecordedBTreeSource { roster_version: 2, ..proof };
+        let two = LanceCRecordedBTreeSource { roster_count: 2, ..proof };
+        assert!(unknown.require_membership(&accepted, std::slice::from_ref(&member)).is_err());
+        assert!(two.require_membership(&accepted, std::slice::from_ref(&member)).is_err());
         member.revision.as_mut().unwrap().version_id = "replacement".into();
         assert!(proof.require_membership(&accepted, std::slice::from_ref(&member)).is_err());
         member.relative_path = format!("_indices/{}/pages.lance", uuid::Uuid::from_bytes([2; 16]));

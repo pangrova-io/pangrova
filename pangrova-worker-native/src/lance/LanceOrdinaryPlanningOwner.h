@@ -74,6 +74,8 @@ class LanceOrdinaryPlanningOwner final : public resource::OrdinaryMaintenancePla
     std::optional<LanceCRecordedBTreeSource> evidence;
     if (btree_) {
       auto& value = evidence.emplace();
+      value.roster_version = 1;
+      value.roster_count = 1;
       std::copy(btree_->contributor.begin(), btree_->contributor.end(), value.contributor_uuid);
       value.field_id = btree_->field_id;
       std::copy(btree_->membership_sha256.begin(), btree_->membership_sha256.end(), value.membership_sha256);

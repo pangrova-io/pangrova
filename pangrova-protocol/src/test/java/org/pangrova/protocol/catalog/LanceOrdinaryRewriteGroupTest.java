@@ -34,13 +34,14 @@ class LanceOrdinaryRewriteGroupTest {
         var attempt = new CompactionStage.Attempt(plan, group, UUID.randomUUID());
         var reopened = LanceOrdinaryRewriteGroup.fromAttempt(attempt);
         assertThat(reopened).isEqualTo(binding);
-        assertThat(reopened.inputReference()).startsWith("lance-ordinary-sdk15-v1:" + source + ":" + planSha + ":0:" + task);
+        assertThat(reopened.inputReference())
+                .startsWith("lance-roster-sdk15-v2:" + source + ":" + planSha + ":0:" + task);
         assertThat(reopened.inputReference().length()).isLessThan(1024);
         assertThat(reopened.profile().nativeBytes()).isEqualTo(24 * mib + 2 * 64 * 1024);
 
         // Even byte-identical bounds and receipts cannot make an indexed plan an ordinary attempt.
         var indexed = new CompactionPlan.Group(group.ordinal(), group.scope(), group.inputInventorySha256(),
-                binding.inputReference().replace("lance-ordinary-sdk15-v1:", "lance-indexed-btree-sdk15-v1:"),
+                binding.inputReference().replace("lance-roster-sdk15-v2:", "lance-indexed-btree-sdk15-v1:"),
                 group.inputFiles(), group.inputBytes(), group.workingSetBytes());
         assertThatThrownBy(() -> LanceOrdinaryRewriteGroup.fromAttempt(
                 new CompactionStage.Attempt(plan, indexed, attempt.attemptId())))

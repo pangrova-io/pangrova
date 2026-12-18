@@ -38,9 +38,9 @@ public record LanceOrdinaryPlanResult(String planSha256, List<GroupFact> groups,
     }
 
     /** The actual bounded JNI planner returns the independently checked source evidence, if indexed. */
-    public static LanceOrdinaryPlanResult nativeResult(String planSha256, GroupFact[] groups, byte[] btree) {
+    public static LanceOrdinaryPlanResult nativeResult(String planSha256, GroupFact[] groups, byte[] indexRoster) {
         return new LanceOrdinaryPlanResult(planSha256, List.of(groups),
-                btree == null ? null : LanceCompactionAuthority.StageSource.BTreeContributor.reopenNative(btree));
+                LanceCompactionAuthority.StageSource.reopenNativeIndexRoster(indexRoster).orElse(null));
     }
 
     /** Ordinary Native plan fixtures have no contributor. */

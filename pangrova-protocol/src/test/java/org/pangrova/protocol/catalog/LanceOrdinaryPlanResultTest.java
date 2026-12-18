@@ -304,6 +304,39 @@ class LanceOrdinaryPlanResultTest {
     }
 
     @Test
+    void zeroAndSingleBtreeRosterSealTheSameOriginalMembershipAndRejectUnadmittedCounts() {
+        var entry = new LanceCompactionAuthority.StageSource.BTreeContributor(new UUID(0, 7), 17, "b".repeat(64));
+        var empty = new LanceCompactionAuthority.StageSource.IndexRoster(List.of());
+        var original = new LanceCompactionAuthority.StageSource.IndexRoster(List.of(entry));
+        var membership = "a".repeat(64);
+        assertThat(empty.digest(membership))
+                .isEqualTo("08c5a10b08416274bd626233f8ee19f0010b9d4cafddf26044b490a722a17a3c");
+        assertThat(original.digest(membership))
+                .isEqualTo("7e203a97262ca48784a6a7a60d6d63e17d778c6b4d5b9fbc7eced0e8bcdc3015");
+        assertThat(original.entries()).containsExactly(
+                LanceCompactionAuthority.StageSource.BTreeContributor.reopenNative(entry.nativeEvidence()));
+        assertThat(original.digest("c".repeat(64))).isNotEqualTo(original.digest(membership));
+        var changed = new LanceCompactionAuthority.StageSource.BTreeContributor(new UUID(0, 7), 18, "b".repeat(64));
+        assertThat(new LanceCompactionAuthority.StageSource.IndexRoster(List.of(changed)).digest(membership))
+                .isNotEqualTo(original.digest(membership));
+        assertThatThrownBy(() -> new LanceCompactionAuthority.StageSource.IndexRoster(List.of(entry, changed)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("at most one");
+    }
+
+    @Test
+    void nativeRosterAcceptsExplicitEmptyOrOneAndNeverTheLegacyEncoding() {
+        var entry = new LanceCompactionAuthority.StageSource.BTreeContributor(new UUID(0, 7), 17, "b".repeat(64));
+        var empty = LanceCompactionAuthority.StageSource.encodeNativeIndexRoster(Optional.empty());
+        var one = LanceCompactionAuthority.StageSource.encodeNativeIndexRoster(Optional.of(entry));
+        assertThat(LanceCompactionAuthority.StageSource.reopenNativeIndexRoster(empty)).isEmpty();
+        assertThat(LanceCompactionAuthority.StageSource.reopenNativeIndexRoster(one)).contains(entry);
+        assertThatThrownBy(() -> LanceCompactionAuthority.StageSource.reopenNativeIndexRoster(null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LanceCompactionAuthority.StageSource.reopenNativeIndexRoster(entry.nativeEvidence()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void recordedIndexedPlanningSurvivesAuthenticatedWireReopenWithoutReusingTheOrdinaryCommand() throws IOException {
         var contributor = UUID.randomUUID();
         var fixture = sourceFixture(Optional.of(contributor));
@@ -334,7 +367,8 @@ class LanceOrdinaryPlanResultTest {
         var groups = new LanceOrdinaryPlanResult.GroupFact[] {
             new LanceOrdinaryPlanResult.GroupFact(0, "5".repeat(64), "6".repeat(64), 1, 569, 1)
         };
-        var result = LanceOrdinaryPlanResult.nativeResult(PLAN, groups, evidence.nativeEvidence());
+        var result = LanceOrdinaryPlanResult.nativeResult(PLAN, groups,
+                LanceCompactionAuthority.StageSource.encodeNativeIndexRoster(Optional.of(evidence)));
         var prepared = result.prepare(fixture.request(), indexed, profile());
         var frame = CompactionStageFrames.encode(prepared.observation(), CompactionStageFrames.MAX_COMMAND_BYTES);
         var reopened = frame.read(LanceRecordedPlanObservation.class)
@@ -343,7 +377,7 @@ class LanceOrdinaryPlanResultTest {
         var attempt = new CompactionStage.Attempt(reopened.plan(), group, UUID.randomUUID());
         var frozen = LanceOrdinaryRewriteGroup.fromRecordedAttempt(attempt);
         assertThat(frozen.btreeContributor()).isEqualTo(evidence);
-        assertThat(frozen.inputReference()).startsWith("lance-indexed-btree-sdk15-v1:");
+        assertThat(frozen.inputReference()).startsWith("lance-roster-sdk15-v2:");
         assertThatThrownBy(() -> LanceOrdinaryRewriteGroup.fromAttempt(attempt))
                 .hasMessageContaining("reference is not supported");
         assertThatThrownBy(() -> result.prepare(fixture.request(), changedField, profile()))

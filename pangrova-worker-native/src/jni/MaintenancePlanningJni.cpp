@@ -81,7 +81,7 @@ Java_org_pangrova_worker_catalog_CatalogLanceNativePlanner_nativeOpen0(
       total += wire.size();
       members.push_back(std::move(wire));
     }
-    auto btree = optionalRecordedBTree(env, recordedBTree);
+    auto btree = readRecordedIndexRoster(env, recordedBTree);
     auto scope = pangrova::resource::openLanceOrdinaryMaintenancePlanner(bytes(env, accepted, limit), std::move(members),
         bytes(env, complete, 32), std::move(originalStorage), nativeProfile, static_cast<uint64_t>(deadline),
         static_cast<uint64_t>(readBytes), btree);
@@ -129,20 +129,21 @@ Java_org_pangrova_worker_catalog_CatalogLanceNativePlanner_nativePlan0(
     }
     auto fingerprint = env->NewStringUTF(plan.c_str());
     require(fingerprint && !env->ExceptionCheck());
-    jbyteArray evidence = nullptr;
+    std::array<uint8_t, 54> wire{};
+    wire[0] = 1;
+    wire[1] = summary.btree ? 1 : 0;
     if (summary.btree) {
       const auto& source = *summary.btree;
-      std::array<uint8_t, 52> wire{};
-      std::copy(source.contributor.begin(), source.contributor.end(), wire.begin());
+      std::copy(source.contributor.begin(), source.contributor.end(), wire.begin() + 2);
       const auto field = static_cast<uint32_t>(source.field_id);
-      for (size_t i = 0; i < 4; ++i) wire[16 + i] = static_cast<uint8_t>(field >> (8 * (3 - i)));
-      std::copy(source.membership_sha256.begin(), source.membership_sha256.end(), wire.begin() + 20);
-      evidence = env->NewByteArray(static_cast<jsize>(wire.size()));
-      require(evidence && !env->ExceptionCheck());
-      env->SetByteArrayRegion(evidence, 0, static_cast<jsize>(wire.size()),
-          reinterpret_cast<const jbyte*>(wire.data()));
-      require(!env->ExceptionCheck());
+      for (size_t i = 0; i < 4; ++i) wire[18 + i] = static_cast<uint8_t>(field >> (8 * (3 - i)));
+      std::copy(source.membership_sha256.begin(), source.membership_sha256.end(), wire.begin() + 22);
     }
+    const jsize size = summary.btree ? static_cast<jsize>(wire.size()) : 2;
+    auto evidence = env->NewByteArray(size);
+    require(evidence && !env->ExceptionCheck());
+    env->SetByteArrayRegion(evidence, 0, size, reinterpret_cast<const jbyte*>(wire.data()));
+    require(!env->ExceptionCheck());
     auto result = env->CallStaticObjectMethod(resultType, nativeResult, fingerprint, groups, evidence);
     require(result && !env->ExceptionCheck());
     return frame.popWithResult(result);
