@@ -235,6 +235,46 @@ class FeatureAcceptanceTest(unittest.TestCase):
                 self.assertNotIn("datasetBlobRest", invalid[feature])
                 self.assertNotIn("datasetBlobFlight", invalid[feature])
 
+    def test_public_oss_blob_witnesses_are_bound_to_exact_case_transport_and_version(self):
+        self.name = capture.PACKAGE + capture.OSS_BLOB_SUITE
+        self.path = self.root / f"TEST-{self.name}.xml"
+        self.method = capture.OSS_BLOB_CASE + "(Path)"
+        marker = f"12:00:01.012 [main] INFO  o.p.t.i.e.s.{capture.OSS_BLOB_SUITE} -- "
+        digests = f"datasetManifestSha256={'a' * 64} sourceManifestSha256={'b' * 64}"
+        rest = (marker + "event=retained_dataset_oss_blob_rest_observed sourceVersion=2 offset=11 bytes=32 "
+                + digests + f" windowSha256={'c' * 64}")
+        flight = (marker + "event=retained_dataset_oss_blob_native_flight_observed sourceVersion=2 "
+                  + digests + " bytes=32")
+
+        def rows(*events, **options):
+            self.write(**options)
+            tree = ET.parse(self.path)
+            tree.find("testcase/system-out").text += "\n" + "\n".join(events)
+            tree.write(self.path)
+            return {row["feature"]: row for row in capture.matrix(self.args)["features"]}
+
+        rest_feature, flight_feature = capture.OSS_BLOB_REST_FEATURE, capture.OSS_BLOB_FLIGHT_FEATURE
+        actual = rows(rest, flight)
+        self.assertEqual(actual[rest_feature]["status"], "observed-local")
+        self.assertEqual(actual[flight_feature]["status"], "observed-local")
+        self.assertEqual(actual["Lance managed Blob on OSS"]["status"], "not-run")
+        self.assertEqual(actual[rest_feature]["datasetOssBlobRest"]["windowSha256"], "c" * 64)
+        self.assertEqual(actual[flight_feature]["datasetOssBlobFlight"]["sourceManifestSha256"], "b" * 64)
+        for events in ((rest,), (rest, flight.replace("sourceVersion=2", "sourceVersion=1")),
+                       (rest, flight.replace("IndependentOss", "Independent")), (rest, flight, flight)):
+            self.assertEqual(rows(*events)[flight_feature]["status"], "unverified-assertion")
+        self.assertEqual(rows(flight)[rest_feature]["status"], "unverified-assertion")
+        for outcome, state in (("failure", "failed"), ("skipped", "skipped")):
+            not_passing = rows(rest, flight, outcome=outcome)
+            self.assertEqual(not_passing[rest_feature]["status"], state)
+            self.assertEqual(not_passing[flight_feature]["status"], state)
+
+        self.method = "privateOriginalOssHeldMediaUsesOriginalReadOwnerAndPublishesThirdGeneration(Path)"
+        private = rows(rest, flight)
+        self.assertEqual(private["Lance managed Blob on OSS"]["status"], "observed-local")
+        self.assertEqual(private[rest_feature]["status"], "not-run")
+        self.assertEqual(private[flight_feature]["status"], "not-run")
+
     def test_reports_must_be_internally_consistent(self):
         self.write(duration="NaN")
         with self.assertRaisesRegex(ValueError, "duration"):

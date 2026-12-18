@@ -246,6 +246,11 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
             assertThat(rest.sourceManifestSha256()).isEqualTo(physical.manifest());
             assertThat(rest.bytes().orElseThrow()).containsExactly(expected);
             manifestReads(wire, beforeRest, physical.path(), physical.version());
+            org.slf4j.LoggerFactory.getLogger(IndependentOssManagedBlobPublicationE2ETest.class)
+                    .info("event=retained_dataset_oss_blob_rest_observed sourceVersion=2 offset=11 bytes=32 "
+                                    + "datasetManifestSha256={} sourceManifestSha256={} windowSha256={}",
+                            published.manifestSha256(), rest.sourceManifestSha256(),
+                            org.pangrova.common.crypto.Sha256Digests.sha256Hex(rest.bytes().orElseThrow()));
             int beforeFlight = wire.requests().size();
             try (var cursor = client.openBlobFlight(published, window, Duration.ofSeconds(25))) {
                 assertThat(cursor.next()).isTrue();
@@ -263,6 +268,10 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                         cursor.readId(), original.fingerprint());
             }
             manifestReads(wire, beforeFlight, physical.path(), physical.version());
+            org.slf4j.LoggerFactory.getLogger(IndependentOssManagedBlobPublicationE2ETest.class)
+                    .info("event=retained_dataset_oss_blob_native_flight_observed sourceVersion=2 "
+                                    + "datasetManifestSha256={} sourceManifestSha256={} bytes=32",
+                            published.manifestSha256(), physical.manifest());
         }
     }
 

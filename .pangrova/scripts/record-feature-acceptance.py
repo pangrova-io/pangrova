@@ -16,6 +16,10 @@ DATASET_BLOB_REST_FEATURE = "Retained Dataset Blob REST on S3"
 DATASET_BLOB_FLIGHT_FEATURE = "Retained Dataset Blob Native Flight on S3"
 DATASET_BLOB_SUITE = "IndependentManagedBlobPublicationE2ETest"
 DATASET_BLOB_CASE = "actualOriginalArrowProducerAndOfficialSdkPublishAndReopenRetainedMediaVersions"
+OSS_BLOB_SUITE = "IndependentOssManagedBlobPublicationE2ETest"
+OSS_BLOB_CASE = "publishedHistoricalDatasetUsesExactOssOnPublicRestAndFlight"
+OSS_BLOB_REST_FEATURE = "Retained Dataset Blob REST on OSS"
+OSS_BLOB_FLIGHT_FEATURE = "Retained Dataset Blob Native Flight on OSS"
 OBSERVED = ("passed-image", "observed-linked", "observed-local")
 # Each row describes what the named client scenario actually asserts.
 FEATURES = (
@@ -62,6 +66,10 @@ FEATURES = (
     ("Lance managed Blob on OSS", "OSS wire fixture", "IndependentOssManagedBlobPublicationE2ETest",
      "privateOriginalOssHeldMediaUsesOriginalReadOwnerAndPublishesThirdGeneration",
      "Held media preserves the original read owner through three private generations"),
+    (OSS_BLOB_REST_FEATURE, "OSS wire fixture (fixture-signed)", OSS_BLOB_SUITE, OSS_BLOB_CASE,
+     "Public REST reads the exact retained OSS source and byte range"),
+    (OSS_BLOB_FLIGHT_FEATURE, "OSS wire fixture (fixture-signed)", OSS_BLOB_SUITE, OSS_BLOB_CASE,
+     "Public Native Flight verifies retained bytes, exact source and original lease terminal"),
     ("Iceberg on OSS", "OSS", None, None, "Client reads a pinned Iceberg source through independent roles"),
     ("Paimon on OSS", "OSS", None, None, "Client reads a pinned Paimon source through independent roles"),
     ("SQL COMPACT", None, None, None, "Normal role deployment rewrites data and preserves held readers"),
@@ -90,6 +98,23 @@ DATASET_BLOB_ASSERTIONS = {
                                ("datasetManifestSha256", "sourceManifestSha256", "windowSha256")),
     DATASET_BLOB_FLIGHT_FEATURE: ("datasetBlobFlight", DATASET_BLOB_FLIGHT_EVENT,
                                  ("datasetManifestSha256", "sourceManifestSha256")),
+}
+
+for name, field, pattern in (
+    (OSS_BLOB_REST_FEATURE, "datasetOssBlobRest", DATASET_BLOB_REST_EVENT),
+    (OSS_BLOB_FLIGHT_FEATURE, "datasetOssBlobFlight", DATASET_BLOB_FLIGHT_EVENT),
+):
+    oss_pattern = (pattern.pattern.replace(DATASET_BLOB_SUITE, OSS_BLOB_SUITE)
+                   .replace("retained_dataset_blob_", "retained_dataset_oss_blob_")
+                   .replace("sourceVersion=1", "sourceVersion=2"))
+    DATASET_BLOB_ASSERTIONS[name] = (
+        field, re.compile(oss_pattern, re.MULTILINE),
+        ("datasetManifestSha256", "sourceManifestSha256", "windowSha256") if name == OSS_BLOB_REST_FEATURE
+        else ("datasetManifestSha256", "sourceManifestSha256"),
+    )
+BLOB_CASE_FEATURES = {
+    (PACKAGE + DATASET_BLOB_SUITE, DATASET_BLOB_CASE): (DATASET_BLOB_REST_FEATURE, DATASET_BLOB_FLIGHT_FEATURE),
+    (PACKAGE + OSS_BLOB_SUITE, OSS_BLOB_CASE): (OSS_BLOB_REST_FEATURE, OSS_BLOB_FLIGHT_FEATURE),
 }
 
 
@@ -216,9 +241,10 @@ def matrix(args):
             if key in selected and name == key[0] and case.get("name") in (key[1], key[1] + "(Path)"):
                 if selected[key]["status"] != "not-run":
                     raise ValueError(f"Ambiguous method in {filename}")
-                if key == (PACKAGE + DATASET_BLOB_SUITE, DATASET_BLOB_CASE) and observation["status"] in OBSERVED:
+                if key in BLOB_CASE_FEATURES and observation["status"] in OBSERVED:
                     output = case.findtext("system-out", "")
-                    for field, pattern, fields in DATASET_BLOB_ASSERTIONS.values():
+                    for feature in BLOB_CASE_FEATURES[key]:
+                        field, pattern, fields = DATASET_BLOB_ASSERTIONS[feature]
                         matches = pattern.findall(output)
                         if len(matches) == 1:
                             observation[field] = dict(zip(fields, matches[0], strict=True))
