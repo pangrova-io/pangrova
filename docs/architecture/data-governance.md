@@ -279,8 +279,9 @@ SELECT * FROM system.lineage.path(
 > stream. The runner consumes the admitted endpoint as soon as it is ready,
 > including while the query is RUNNING, because Worker OUTPUT cannot finish before
 > its reader consumes the stream. After closing that stream, it requires the same
-> query to finish successfully within the original deadline; late failure or
-> cancellation rejects evaluation instead of returning counts.
+> query to finish successfully and retire its original physical ownership within
+> the original deadline before a subsequent check can acquire tenant capacity.
+> Late failure or cancellation rejects evaluation instead of returning counts.
 > Before installation the fail-closed executor rejects evaluation and
 > retains the captured table UUID. RUN, the write gate and the cron scheduler
 > use the installed runner. Execution failure propagates rather than fabricating

@@ -195,7 +195,7 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             if (monotonicNanos.getAsLong() - started >= timeout.toNanos()) {
                 throw new GovernanceQueryException(sql, "Quality query timed out after " + timeout.toMillis() + "ms");
             }
-            if (state == QueryState.FINISHED) return;
+            if (state == QueryState.FINISHED && queries.drained(queryId)) return;
             ThreadSleeper.sleepQuietly(POLL_INTERVAL_MILLIS);
             if (Thread.currentThread().isInterrupted()) {
                 throw new GovernanceQueryException(sql, "Quality query wait was interrupted");
@@ -338,6 +338,7 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             throw new UnsupportedOperationException("Scheduled quality transaction fence unavailable");
         }
         Optional<QueryState> state(String queryId);
+        boolean drained(String queryId);
         Optional<ResultEndpoint> endpoint(String queryId);
         Optional<QueryFailure> failure(String queryId);
         boolean cancel(String queryId);
@@ -352,6 +353,10 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             return manager.submitScheduledQualityQuery(queryId, sql, session, term);
         }
         @Override public Optional<QueryState> state(String queryId) { return manager.getQueryState(queryId); }
+        @Override public boolean drained(String queryId) {
+            var owner = manager.getStateMachine(queryId);
+            return owner != null && manager.observeOwnerStatus(queryId, owner).drained();
+        }
         @Override public Optional<ResultEndpoint> endpoint(String queryId) {
             return manager.getResultEndpoint(queryId);
         }

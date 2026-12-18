@@ -107,6 +107,42 @@ class CoordinatorQualityQueryRunnerTest {
     }
 
     @Test
+    void finishedStreamWaitsForItsOriginalPhysicalRetirement() {
+        gateway.state = QueryState.RUNNING;
+        gateway.streamPublished = true;
+        gateway.retired = false;
+        gateway.retireAfterChecks = 3;
+        cursor.onClose = () -> gateway.state = QueryState.FINISHED;
+
+        var result = runner.execute(request("amount > 0", QualityQueryType.COUNTS),
+                new QualityExecutionIdentity("quality-user", TENANT));
+
+        assertThat(result.totalRows()).isEqualTo(5);
+        assertThat(gateway.retirementChecks).isEqualTo(3);
+        assertThat(gateway.retired).isTrue();
+        assertThat(gateway.cancelled).isNull();
+    }
+
+    @Test
+    void finishedButUnretiredQueryCannotOutliveTheOriginalBudget() {
+        gateway.state = QueryState.RUNNING;
+        gateway.streamPublished = true;
+        gateway.retired = false;
+        cursor.onClose = () -> gateway.state = QueryState.FINISHED;
+        var ticks = new java.util.concurrent.atomic.AtomicLong();
+        runner = new CoordinatorQualityQueryRunner(gateway, tenants, new OtelExecutionTraceContextFactory(),
+                (endpoint, deadline) -> cursor, Duration.ofSeconds(1), request -> {}, Clock.systemUTC(),
+                () -> ticks.addAndGet(100_000_000L));
+
+        assertThatThrownBy(() -> runner.execute(request("amount > 0", QualityQueryType.COUNTS),
+                new QualityExecutionIdentity("quality-user", TENANT)))
+                .isInstanceOf(GovernanceQueryException.class).hasMessageContaining("timed out");
+        assertThat(cursor.closed).isTrue();
+        assertThat(gateway.retired).isFalse();
+        assertThat(gateway.cancelled).isEqualTo(gateway.queryId);
+    }
+
+    @Test
     void terminalFailureAfterStreamConsumptionCannotBecomeAQualityResult() {
         gateway.state = QueryState.RUNNING;
         gateway.streamPublished = true;
@@ -310,6 +346,9 @@ class CoordinatorQualityQueryRunnerTest {
         String cancelled;
         RuntimeException cancellationFailure;
         boolean streamPublished;
+        boolean retired = true;
+        int retireAfterChecks;
+        int retirementChecks;
         int ordinary;
         final List<org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm> terms =
                 new ArrayList<>();
@@ -336,6 +375,11 @@ class CoordinatorQualityQueryRunnerTest {
         }
 
         @Override public Optional<QueryState> state(String queryId) { return Optional.of(state); }
+        @Override public boolean drained(String queryId) {
+            retirementChecks++;
+            if (retireAfterChecks > 0 && retirementChecks >= retireAfterChecks) retired = true;
+            return retired;
+        }
         @Override public Optional<ResultEndpoint> endpoint(String queryId) {
             return streamPublished || state == QueryState.FINISHED ? Optional.of(ENDPOINT) : Optional.empty();
         }
