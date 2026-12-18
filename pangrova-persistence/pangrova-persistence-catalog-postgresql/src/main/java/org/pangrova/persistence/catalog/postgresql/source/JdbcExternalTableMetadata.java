@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -274,6 +275,57 @@ public final class JdbcExternalTableMetadata {
         // Revalidate the immutable V161 owner and canonical profile. This is metadata retirement only.
         ExternalIcebergReadClosure.decode(existing, deployment);
         return true;
+    }
+
+    /** Read only the exact external V161 identity. No managed snapshot or write authority is involved. */
+    public Optional<ExternalIcebergReadSnapshot> selectReadClosure(SourceTableKey key, long snapshot)
+            throws IOException {
+        try {
+            return selectReadClosure(key, Optional.of(snapshot));
+        } catch (java.io.UncheckedIOException failure) {
+            throw failure.getCause();
+        }
+    }
+
+    private Optional<ExternalIcebergReadSnapshot> selectReadClosure(SourceTableKey key, Optional<Long> snapshot)
+            throws IOException {
+        return transaction(c -> {
+            JdbcCatalogWriteGuard.requireCatalog(c, key.tenant(), deployment);
+            var registration = registrations.load(c, key);
+            if (registration.isEmpty()) return Optional.empty();
+            try {
+                var current = registration.orElseThrow();
+                var declaration = JdbcCatalogWriteGuard.currentDeclaration(c, deployment);
+                if (!"iceberg".equals(declaration.provider())) return Optional.empty();
+                var selected = projectReadClosure(current, deployment, snapshot);
+                if (selected.isPresent()) {
+                    var identity = selected.orElseThrow();
+                    String root = declaration.properties().get("external_read_root");
+                    if (!Sha256Digests.equalSha256(identity.storageScopeSha256(),
+                            JdbcSourceNamespace.externalMetadataRevisionScope(c, deployment, root,
+                                    identity.metadataUri()))) {
+                        throw new IllegalStateException("External Iceberg registration lost its original route");
+                    }
+                }
+                return selected;
+            } catch (IOException failure) {
+                throw new java.io.UncheckedIOException(failure);
+            }
+        });
+    }
+
+    static Optional<ExternalIcebergReadSnapshot> projectReadClosure(ExternalSourceRegistration stored,
+            SourceCatalogDeployment deployment, Optional<Long> snapshot) throws IOException {
+        var tree = JsonMapperFactory.shared().readTree(stored.payload());
+        if (!tree.has("body")) return Optional.empty();
+        var body = ExternalIcebergReadClosure.decode(stored, deployment);
+        var id = body.identity();
+        if (snapshot.filter(version -> version != id.snapshot()).isPresent()) {
+            throw new IllegalArgumentException("External Iceberg read requires its registered snapshot");
+        }
+        return Optional.of(new ExternalIcebergReadSnapshot(deployment, stored.key(), id.registrationId(),
+                id.tableUuid(), id.root(), id.metadataUri(), id.snapshot(), id.sequence(), id.scopeSha256(),
+                Sha256Digests.sha256Hex(stored.payload()), body.members()));
     }
 
     /** Retire only the original external registration, without provider I/O or deletion. */

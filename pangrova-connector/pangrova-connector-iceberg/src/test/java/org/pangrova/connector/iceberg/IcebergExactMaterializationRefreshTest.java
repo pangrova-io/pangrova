@@ -25,6 +25,8 @@ import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
@@ -48,6 +50,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
 import org.pangrova.connector.api.materialization.PartitionChange;
@@ -55,7 +59,13 @@ import org.pangrova.connector.api.materialization.PartitionValue;
 import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
+import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 
 /** Real Parquet rows and official Iceberg snapshot scans, not Native execution qualification. */
@@ -649,6 +659,56 @@ class IcebergExactMaterializationRefreshTest {
             }
         }
         return result;
+    }
+
+    @Test
+    void externalBindingDoesNotGrantPhysicalOrStatisticsOwnership() throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = catalog()) {
+            Table table = table(catalog, PartitionSpec.unpartitioned());
+            table.newAppend().appendFile(write(table, List.of(new Row(1, "eu", 4)))).commit();
+            var snapshot = table.currentSnapshot();
+            String root = "oss://frozen-fixture/table";
+            String metadataUri = root + "/metadata/v1.json";
+            var localMetadata = ((HasTableOperations) table).operations().current();
+            var scopedMetadata = TableMetadata.buildFrom(localMetadata).setLocation(root).build();
+            var metadata = TableMetadataParser.fromJson(metadataUri, TableMetadataParser.toJson(scopedMetadata));
+            // Deserialize the official frozen metadata with a canonical OSS identity; fixture Parquet stays local.
+            var frozen = new BaseTable(new StaticTableOperations(metadata, table.io()), table.name());
+            var handle = IcebergTableHandleFactory.fromTable("db", "items", frozen);
+            var exact = IcebergReadBinder.bindRetainedData(frozen, handle.withSnapshotId(snapshot.snapshotId()),
+                    "3".repeat(64));
+            String scope = "1".repeat(64);
+            var revision = new ExactObjectRevision(StorageType.OSS, scope, "table/metadata/v1.json", "fixture-v1", 10);
+            var original = new ExternalIcebergReadSnapshot(new SourceCatalogDeployment("lake", "test", 1),
+                    new SourceTableKey("fixture", new SchemaTableName("db", "items")),
+                    "registration", UUID.fromString(metadata.uuid()), root,
+                    metadata.metadataFileLocation(), snapshot.snapshotId(), snapshot.sequenceNumber(), scope,
+                    "2".repeat(64), List.of(new MetadataReceipt(metadata.metadataFileLocation(), revision, scope)));
+            var selected = IcebergReadBinder.bindExternalReadOnly(frozen, handle, original,
+                    identity -> assertThat(identity).isPresent());
+            assertThat(selected.snapshotId()).isEqualTo(exact.snapshotId());
+            assertThat(selected.schemaIdentity()).isEqualTo(exact.schemaIdentity()).isPresent();
+            assertThat(exact.physicalOwner()).isPresent();
+            assertThat(selected.physicalOwner()).isEmpty();
+            assertThat(selected.statisticsVersion()).isEmpty();
+            var bound = (IcebergTableHandle) selected.handle();
+            assertThat(bound.properties()).containsEntry(IcebergTableHandle.RETAINED_READ_ONLY_PROPERTY, "true")
+                    .containsEntry(IcebergAcceptedReads.MEMBERSHIP_PROPERTY, original.registrationSha256());
+            assertThat(selected.sourceIdentity()).isNotEqualTo(exact.sourceIdentity());
+            IcebergReadBinder.validateExternalReadOnly(frozen, bound, selected, original);
+            assertThatThrownBy(() -> IcebergReadBinder.validate(frozen, bound, selected))
+                    .isInstanceOf(IllegalStateException.class);
+            var newRegistration = new ExternalIcebergReadSnapshot(original.deployment(), original.key(),
+                    original.registrationId(), original.tableUuid(), original.tableRoot(), original.metadataUri(),
+                    original.snapshot(), original.sequence(), original.storageScopeSha256(),
+                    "4".repeat(64), original.members());
+            assertThatThrownBy(() -> IcebergReadBinder.validateExternalReadOnly(frozen, bound, selected,
+                    newRegistration)).isInstanceOf(IllegalStateException.class).hasMessageContaining("registration");
+            assertThatThrownBy(() -> IcebergReadBinder.bindExternalReadOnly(frozen,
+                    handle.withSnapshotId(snapshot.snapshotId() == 1L ? 2L : 1L), original, ignored -> {}))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("frozen registration");
+        }
     }
 
     private record Row(long id, String region, long amount) {}

@@ -66,6 +66,16 @@ final class IcebergTaskToSplit {
     DataSplit convertRetainedEqualityCandidate(FileScanTask task, String qualifiedTableName, long snapshotId,
             Schema tableSchema, List<ColumnMapping> mappings, CatalogExecutionBinding catalog, String root,
             IcebergRetainedEqualityInputs closure) {
+        var base = retainedEqualityBase(task, qualifiedTableName, snapshotId, tableSchema, mappings, catalog,
+                root, closure);
+        return closure.positions().isEmpty()
+                ? ExactSourceReadContract.sealIcebergEqualityCandidate(base, closure.dependencyDetails())
+                : ExactSourceReadContract.sealIcebergMixedCandidate(base, closure.dependencyDetails());
+    }
+
+    DataSplit retainedEqualityBase(FileScanTask task, String qualifiedTableName, long snapshotId,
+            Schema tableSchema, List<ColumnMapping> mappings, CatalogExecutionBinding catalog, String root,
+            IcebergRetainedEqualityInputs closure) {
         if (!task.file().location().equals(closure.data().uri())
                 || !java.util.Objects.equals(task.file().dataSequenceNumber(), closure.dataSequence())
                 || task.deletes().size() != closure.deletes().size() + closure.positions().size()) {
@@ -77,10 +87,7 @@ final class IcebergTaskToSplit {
                 .sorted((left, right) -> Utf8Order.compareUnsigned(left.getColumnName(), right.getColumnName()))
                 .toList();
         var ordinary = split.toBuilder().clearPartitionValues().addAllPartitionValues(partitions).build();
-        var base = ExactSourceReadContract.attachIceberg(ordinary, closure.data().revision(), root);
-        return closure.positions().isEmpty()
-                ? ExactSourceReadContract.sealIcebergEqualityCandidate(base, closure.dependencyDetails())
-                : ExactSourceReadContract.sealIcebergMixedCandidate(base, closure.dependencyDetails());
+        return ExactSourceReadContract.attachIceberg(ordinary, closure.data().revision(), root);
     }
 
     private IcebergSplit build(FileScanTask task, String qualifiedTableName, String readMode,

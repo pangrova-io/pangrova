@@ -116,6 +116,22 @@ class ExternalIcebergReadClosureTest {
                 .hasMessage("External Iceberg read closure differs from its durable owner");
     }
 
+    @Test
+    void projectsExternalReadsWithoutAcceptingLegacyRecordsOrAnotherSnapshot() throws Exception {
+        var encoded = ExternalIcebergReadClosure.encode(identity(), List.of(receipt(METADATA_PATH, 1L)));
+        var stored = row("original", encoded);
+        var selected = JdbcExternalTableMetadata.projectReadClosure(stored, DEPLOYMENT,
+                java.util.Optional.of(SNAPSHOT)).orElseThrow();
+        assertThat(selected.registrationId()).isEqualTo("original");
+        assertThat(selected.registrationSha256()).isEqualTo(Sha256Digests.sha256Hex(encoded));
+        assertThat(selected.storageScopeSha256()).isEqualTo(SHA);
+        assertThatThrownBy(() -> JdbcExternalTableMetadata.projectReadClosure(stored, DEPLOYMENT,
+                java.util.Optional.of(SNAPSHOT + 1))).hasMessage("External Iceberg read requires its registered snapshot");
+        var old = "{}".getBytes(StandardCharsets.UTF_8);
+        assertThat(JdbcExternalTableMetadata.projectReadClosure(row("original", old), DEPLOYMENT,
+                java.util.Optional.of(SNAPSHOT))).isEmpty();
+    }
+
     private static ExternalIcebergReadClosure.Identity identity() {
         return new ExternalIcebergReadClosure.Identity(DEPLOYMENT, KEY.tenant(), KEY.table().schema(),
                 KEY.table().table(), "original", ROOT, UUID.fromString("fce806b8-14bf-446a-a353-2442abfc6ba0"),
