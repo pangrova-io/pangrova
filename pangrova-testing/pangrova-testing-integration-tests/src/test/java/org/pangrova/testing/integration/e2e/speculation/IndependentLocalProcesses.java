@@ -994,16 +994,17 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var compute = org.pangrova.server.bootstrap.enums.TrustedReleaseRole.REMOTE_ORIGINAL_ADAPTIVE_CONTINUATION;
         Path captured = report.toRealPath();
         var resultArgs = LocalReleaseEvidence.ORIGINAL_RESULT.signedArguments(directory, artifacts, commit,
-                role -> role == output ? "REMOTE:ORIGINAL_OUTPUT_V1:pangrova"
-                        : "REMOTE:ORIGINAL_UNISSUED_COMPUTE_V1:pangrova",
-                adaptiveCompute ? Map.of(output, captured, compute, captured) : Map.of(output, captured), inventory);
+                "REMOTE:ORIGINAL_OUTPUT_V1:pangrova", Map.of(output, captured), inventory);
         if (!adaptiveCompute) {
             coordinatorReleaseArguments = resultArgs;
             return;
         }
-        var arguments = new java.util.ArrayList<>(resultArgs);
-        arguments.addAll(List.of("--original-adaptive-trust-key", resultArgs.get(1),
-                "--original-adaptive-release", resultArgs.get(3)));
+        var adaptiveDirectory = Files.createDirectory(workspace.resolve("original-adaptive-release"));
+        var adaptiveArgs = LocalReleaseEvidence.ORIGINAL_RESULT.signedArguments(adaptiveDirectory, artifacts, commit,
+                "REMOTE:ORIGINAL_UNISSUED_COMPUTE_V1:pangrova", Map.of(compute, captured), inventory);
+        var arguments = new ArrayList<>(resultArgs);
+        arguments.addAll(List.of("--original-adaptive-trust-key", adaptiveArgs.get(1),
+                "--original-adaptive-release", adaptiveArgs.get(3)));
         coordinatorReleaseArguments = List.copyOf(arguments);
     }
 

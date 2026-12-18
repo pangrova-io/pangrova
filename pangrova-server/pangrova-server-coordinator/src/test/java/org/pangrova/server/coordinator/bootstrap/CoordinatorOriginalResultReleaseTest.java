@@ -50,11 +50,9 @@ class CoordinatorOriginalResultReleaseTest {
         signer.update(original.canonicalPayload());
         var key = Files.write(directory.resolve("key"), keys.getPublic().getEncoded());
         var manifest = directory.resolve("deployment.json");
-        JsonMapperFactory.shared().writeValue(manifest.toFile(), Map.of("version", 1, "release", release,
-                "workerArtifact", worker.toString(), "nativeLibrary", nativeLibrary.toString(),
-                "registeredWorkerInventory", inventory.toString(), "proofs", List.of(Map.of(
-                        "acceptance", original, "report", report.toString(),
-                        "signature", Base64.getEncoder().encodeToString(signer.sign())))));
+        var originalProof = Map.of("acceptance", original, "report", report.toString(),
+                "signature", Base64.getEncoder().encodeToString(signer.sign()));
+        writeManifest(manifest, release, worker, nativeLibrary, inventory, List.of(originalProof));
         var args = new String[] {"--original-result-trust-key", key.toString(),
                 "--original-result-release", manifest.toString()};
         var installed = CoordinatorOriginalResultRelease.load(args, coordinator).orElseThrow();
@@ -74,19 +72,39 @@ class CoordinatorOriginalResultReleaseTest {
         var computeSignature = Signature.getInstance("Ed25519");
         computeSignature.initSign(keys.getPrivate());
         computeSignature.update(compute.canonicalPayload());
-        JsonMapperFactory.shared().writeValue(manifest.toFile(), Map.of("version", 1, "release", release,
-                "workerArtifact", worker.toString(), "nativeLibrary", nativeLibrary.toString(),
-                "registeredWorkerInventory", inventory.toString(), "proofs", List.of(Map.of(
-                        "acceptance", compute, "report", report.toString(),
-                        "signature", Base64.getEncoder().encodeToString(computeSignature.sign())))));
+        var computeProof = Map.of("acceptance", compute, "report", report.toString(),
+                "signature", Base64.getEncoder().encodeToString(computeSignature.sign()));
+        writeManifest(manifest, release, worker, nativeLibrary, inventory, List.of(originalProof, computeProof));
+        assertThatThrownBy(() -> CoordinatorOriginalResultRelease.load(args, coordinator))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid role deployment version or proof count");
+        assertThatThrownBy(() -> CoordinatorOriginalAdaptiveRelease.load(adaptiveArgs, coordinator, originalOutput))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid role deployment version or proof count");
+
+        var computeManifest = directory.resolve("compute-deployment.json");
+        writeManifest(manifest, release, worker, nativeLibrary, inventory, List.of(originalProof));
+        writeManifest(computeManifest, release, worker, nativeLibrary, inventory, List.of(computeProof));
+        adaptiveArgs[3] = computeManifest.toString();
+        var wrongRoleArgs = new String[] {"--original-result-trust-key", key.toString(),
+                "--original-result-release", computeManifest.toString()};
+        assertThatThrownBy(() -> CoordinatorOriginalResultRelease.load(wrongRoleArgs, coordinator))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(CoordinatorOriginalResultRelease.load(args, coordinator).orElseThrow().providerId())
+                .isEqualTo("pangrova");
         var adaptive = CoordinatorOriginalAdaptiveRelease.load(adaptiveArgs, coordinator, originalOutput).orElseThrow();
         assertThat(adaptive.output()).isSameAs(installed);
         assertThat(adaptive.proof().acceptance()).isEqualTo(compute);
-        assertThatThrownBy(() -> CoordinatorOriginalResultRelease.load(args, coordinator))
-                .isInstanceOf(IllegalArgumentException.class);
         Files.writeString(nativeLibrary, "another Native release");
         assertThatThrownBy(() -> CoordinatorOriginalAdaptiveRelease.load(adaptiveArgs, coordinator, originalOutput))
                 .isInstanceOf(GeneralSecurityException.class);
+    }
+
+    private static void writeManifest(Path path, TrustedReleaseEvidence.Release release, Path worker,
+            Path nativeLibrary, Path inventory, List<? extends Map<String, ?>> proofs) throws Exception {
+        JsonMapperFactory.shared().writeValue(path.toFile(), Map.of("version", 1, "release", release,
+                "workerArtifact", worker.toString(), "nativeLibrary", nativeLibrary.toString(),
+                "registeredWorkerInventory", inventory.toString(), "proofs", proofs));
     }
 
     private Path fixture(String role) throws Exception {
