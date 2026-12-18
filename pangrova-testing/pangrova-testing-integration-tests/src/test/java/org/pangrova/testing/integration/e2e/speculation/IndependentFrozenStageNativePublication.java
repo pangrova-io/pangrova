@@ -130,6 +130,16 @@ final class IndependentFrozenStageNativePublication {
         assertThat(updated.versionId()).isNotBlank().isNotEqualTo(uploaded.versionId());
         assertThat(storage.objects().getObjectAsBytes(builder -> builder.bucket(storage.sourceBucket())
                 .key("input/" + key)).asByteArray()).containsExactly(updatedInput);
+        assertThat(storage.objects().getObjectAsBytes(builder -> builder.bucket(storage.sourceBucket())
+                .key("input/" + key).versionId(uploaded.versionId())).asByteArray()).containsExactly(input);
+        // The newest version is a valid source in its own right, but cannot replace this import's frozen selection.
+        var changedVersionReplay = new StageImportRequest(request.importId(), request.stageId(),
+                request.destinationTableId(), StageSourceSelection.expectedExact(List.of(
+                        new StageSourceSelection.Source(key, updated.versionId(), (long) updatedInput.length))));
+        Path conflictPending = root.resolve("replay-different-version.pending");
+        JsonMapperFactory.shared().writeValue(conflictPending.toFile(), changedVersionReplay);
+        Files.move(conflictPending, root.resolve(FrozenStageCoordinatorFixtureMain.REPLAY_DIFFERENT_VERSION),
+                StandardCopyOption.ATOMIC_MOVE);
         long previousCoordinator = processes.coordinatorPid();
         processes.restartWithFrozenStageQualification(root);
         assertThat(processes.coordinatorPid()).isNotEqualTo(previousCoordinator);
