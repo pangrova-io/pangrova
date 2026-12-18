@@ -46,12 +46,12 @@ final class IcebergRetainedEqualityProjection {
 
     /** One immutable data-footer projection, reused only within the same SDK-selected task. */
     static final class DataFooter {
-        private final IcebergRetainedFileIO source;
+        private final org.apache.iceberg.io.FileIO source;
         private final FooterBudget budget;
         private final String uri;
         private final MessageType schema;
 
-        private DataFooter(IcebergRetainedFileIO source, FooterBudget budget, String uri, MessageType schema) {
+        private DataFooter(org.apache.iceberg.io.FileIO source, FooterBudget budget, String uri, MessageType schema) {
             this.source = source;
             this.budget = budget;
             this.uri = uri;
@@ -73,7 +73,7 @@ final class IcebergRetainedEqualityProjection {
         }
     }
 
-    static DataFooter readData(IcebergRetainedFileIO source, String dataUri, long dataSize, FooterBudget budget)
+    static DataFooter readData(org.apache.iceberg.io.FileIO source, String dataUri, long dataSize, FooterBudget budget)
             throws IOException {
         return new DataFooter(source, budget, dataUri, footer(source.newInputFile(dataUri, dataSize), budget));
     }

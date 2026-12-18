@@ -4,15 +4,33 @@ import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.inmemory.InMemoryInputFile;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
+import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 /** Observe an explicit immutable Iceberg metadata object using the connector's official bounded decoder. */
 public final class IcebergExternalTableMetadataFormat implements ExternalTableMetadataFormat {
+    @Override
+    public FrozenRead planFrozenIcebergRead(ExternalIcebergReadSnapshot original, SourceCatalogDeclaration catalog,
+            ConnectorTableHandle selector, String externalRoot, SplitPlanningBudget budget, int maximumFooterBytes,
+            FrozenRangeReader reader, Consumer<Optional<TableIdentity>> check) throws IOException {
+        if (!(selector instanceof IcebergTableHandle iceberg)) {
+            throw new IllegalArgumentException("External Iceberg requires an original data-table selector");
+        }
+        return IcebergExternalFrozenPlanner.plan(original, catalog, iceberg,
+                externalRoot, budget, maximumFooterBytes, reader, check);
+    }
+
     @Override
     public Observation observe(Selection selection, MetadataReader reader) throws IOException {
         var object = selection.read(reader, selection.metadataUri(), selection.maxBytes());

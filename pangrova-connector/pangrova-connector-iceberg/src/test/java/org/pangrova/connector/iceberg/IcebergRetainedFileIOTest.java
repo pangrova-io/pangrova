@@ -12,6 +12,7 @@ import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.MetricsConfig;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
@@ -36,12 +37,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
 import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.connector.iceberg.read.IcebergEqualityKeyFields;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -755,6 +758,72 @@ class IcebergRetainedFileIOTest {
         }
     }
 
+    @Test
+    @Timeout(90)
+    void externalFrozenSdkPlanUsesTheOriginalVersionedOssMixedDeleteObjects() throws Exception {
+        try (var ca = new TestTlsAuthority(directory);
+                var wire = versionedWire(TestHttpsEndpoint.serverContext(
+                        ca.root(), ca.issue("external-iceberg-plan", "localhost", false)));
+                var store = provider(TestHttpsEndpoint.trustContext(ca.root()));
+                var staging = new StagedFileIO(directory.resolve("external-plan"))) {
+            var location = ObjectLocation.forRoot("external-table-metadata-observation-v1", StorageType.OSS,
+                    ROOT, wire.endpoint(), "cn-hangzhou", Map.of(), Map.of("path-style-access", "true"));
+            var declaration = new SourceCatalogDeclaration(new SourceCatalogDeployment("lake", "original", 1),
+                    "iceberg", Map.of("external_read_root", ROOT), java.util.Set.of());
+            var accessor = store.accessor(location.profile());
+            var accepted = equalityCandidate(staging, accessor, location, declaration, 1, true, false);
+            var members = accepted.members().entrySet().stream().map(entry ->
+                    new ExternalTableMetadataFormat.MetadataReceipt(
+                            entry.getKey(), entry.getValue().revision(), entry.getValue().sha256())).toList();
+            var frozen = new ExternalIcebergReadSnapshot(declaration.deployment(), accepted.key(), "original",
+                    accepted.tableUuid(), ROOT, accepted.metadataUri(), accepted.snapshot(), accepted.sequence(),
+                    location.revisionScopeSha256(), "a".repeat(64), members);
+            var metadata = IcebergPublicationMetadata.read(staging, frozen.metadataUri());
+            var table = new BaseTable(new StaticTableOperations(metadata, staging), "lake.db.tbl");
+            var selector = IcebergTableHandleFactory.fromTable("db", "tbl", table);
+            var allowedPaths = members.stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                    member -> "/fixture-bucket/" + member.revision().objectKey(), member -> member.revision()));
+            var version = accepted.members().get(ROOT + "/" + DATA).revision().versionId();
+            assertThat(replace(accessor, location, DATA, staging.local(ROOT + "/" + DATA))).isNotEqualTo(version);
+            wire.clearRequests();
+
+            var plan = new IcebergExternalTableMetadataFormat().planFrozenIcebergRead(
+                    frozen, declaration, selector, ROOT, SplitPlanningBudget.standard(), 65_536,
+                    (member, offset, length) -> {
+                        try (var input = accessor.openRevisionRange(location, member.revision(), offset, length)) {
+                            return input.readNBytes(length);
+                        }
+                    }, identity -> assertThat(identity).isPresent());
+            assertThat(plan.selection().snapshotId()).hasValue(frozen.snapshot());
+            assertThat(plan.selection().physicalOwner()).isEmpty();
+            assertThat(plan.selection().statisticsVersion()).isEmpty();
+            assertThat(plan.splits()).singleElement().satisfies(candidate -> {
+                var split = org.pangrova.protocol.source.CanonicalConnectorSplit.from(candidate);
+                var original = org.pangrova.protocol.source.ExactSourceReadContract
+                        .inspectExternalIcebergMixedCandidate(split);
+                assertThat(original.versionId()).isEqualTo(version);
+                assertThat(split.getExternalIcebergRead().getExternalRoot()).isEqualTo(ROOT);
+                assertThat(split.getExternalIcebergRead().getRegistrationId()).isEqualTo("original");
+                assertThat(split.getExternalIcebergRead().getRegistrationSha256()).isEqualTo(
+                        com.google.protobuf.ByteString.copyFrom(java.util.HexFormat.of().parseHex(frozen.registrationSha256())));
+                assertThat(split.getFileDetail().getIceberg().getDeleteFilesList()).hasSize(2).allSatisfy(delete -> {
+                    var wireRevision = delete.hasPositionDependency()
+                            ? delete.getPositionDependency().getOriginalRevision()
+                            : delete.getEqualityDependency().getOriginalRevision();
+                    assertThat(org.pangrova.protocol.storage.ObjectRevisionCodec.decode(wireRevision))
+                            .isEqualTo(accepted.members().get(delete.getOpaqueLocation()).revision());
+                });
+            });
+            var requests = wire.requests();
+            assertThat(requests).isNotEmpty().allSatisfy(request -> {
+                assertThat(request.method()).isEqualTo("GET");
+                assertThat(allowedPaths).containsKey(request.path());
+                assertThat(request.query()).isEqualTo("versionId=" + allowedPaths.get(request.path()).versionId());
+            });
+            assertSignedRequests(requests);
+        }
+    }
+
     private static long dataGets(OssVersionedObjectFixture wire) {
         return wire.requests().stream()
                 .filter(request -> request.method().equals("GET") && request.path().endsWith(DATA)).count();
@@ -773,6 +842,12 @@ class IcebergRetainedFileIOTest {
     private static RetainedIcebergSnapshot equalityCandidate(StagedFileIO staging, ObjectStoreAccessor accessor,
             ObjectLocation location, SourceCatalogDeclaration declaration, int deleteCount, boolean includePosition)
             throws IOException {
+        return equalityCandidate(staging, accessor, location, declaration, deleteCount, includePosition, true);
+    }
+
+    private static RetainedIcebergSnapshot equalityCandidate(StagedFileIO staging, ObjectStoreAccessor accessor,
+            ObjectLocation location, SourceCatalogDeclaration declaration, int deleteCount, boolean includePosition,
+            boolean includeReplacement) throws IOException {
         var operations = new StagedOperations(staging);
         var table = new BaseTable(operations, "sdk-equality-candidate");
         String dataUri = ROOT + "/" + DATA;
@@ -780,7 +855,8 @@ class IcebergRetainedFileIOTest {
         var original = includePosition ? candidateData(staging, dataUri, 41, 42, 43)
                 : candidateData(staging, dataUri, 41);
         table.newFastAppend().appendFile(original).commit();
-        var rowDelta = table.newRowDelta().addRows(candidateData(staging, replacementUri, 41));
+        var rowDelta = table.newRowDelta();
+        if (includeReplacement) rowDelta.addRows(candidateData(staging, replacementUri, 41));
         var deleteUris = new ArrayList<String>();
         for (int ordinal = 0; ordinal < deleteCount; ordinal++) {
             String name = ordinal == 0 ? "original-equality.parquet" : "extra-equality-" + ordinal + ".parquet";
@@ -811,13 +887,18 @@ class IcebergRetainedFileIOTest {
             try (var rows = IcebergGenerics.read(table).useSnapshot(snapshot.snapshotId()).select("label").build()) {
                 var labels = new ArrayList<String>();
                 rows.forEach(row -> labels.add(row.getField("label").toString()));
-                assertThat(labels).containsExactlyInAnyOrder("row-43", "row-41");
+                if (includeReplacement) {
+                    assertThat(labels).containsExactlyInAnyOrder("row-43", "row-41");
+                } else {
+                    assertThat(labels).containsExactly("row-43");
+                }
             }
         }
         String metadata = ROOT + "/metadata/equality-candidate.metadata.json";
         TableMetadataParser.write(operations.current(), staging.newOutputFile(metadata));
 
-        var paths = new ArrayList<>(List.of(metadata, snapshot.manifestListLocation(), dataUri, replacementUri));
+        var paths = new ArrayList<>(List.of(metadata, snapshot.manifestListLocation(), dataUri));
+        if (includeReplacement) paths.add(replacementUri);
         paths.addAll(deleteUris);
         snapshot.allManifests(staging).forEach(manifest -> paths.add(manifest.path()));
         paths.sort(org.pangrova.common.text.Utf8Order::compareUnsigned);

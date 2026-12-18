@@ -305,7 +305,7 @@ public final class IcebergRetainedFileScan {
         }
     }
 
-    private record EqualitySelectedSplit(DataSplit toDataSplit, long estimatedScanRows, long estimatedScanBytes)
+    record EqualitySelectedSplit(DataSplit toDataSplit, long estimatedScanRows, long estimatedScanBytes)
             implements CanonicalConnectorSplit {
         @Override public SplitProperties typedSplitProperties() {
             return new SplitProperties(toDataSplit.getOpaqueLocation(),
@@ -315,7 +315,7 @@ public final class IcebergRetainedFileScan {
         @Override public List<String> indexPruningFilePaths() { return List.of(); }
     }
 
-    private static CatalogExecutionBinding retainedBinding(SourceCatalogDeclaration catalog) {
+    static CatalogExecutionBinding retainedBinding(SourceCatalogDeclaration catalog) {
         var deployment = catalog.deployment();
         return CatalogExecutionBinding.newBuilder().setCatalogName(deployment.catalog())
                 .setCatalogIncarnationId(deployment.incarnation()).setCatalogRevision(deployment.revision())
@@ -323,7 +323,7 @@ public final class IcebergRetainedFileScan {
                 .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(catalog)).build();
     }
 
-    private static List<ColumnMapping> retainedMappings(BaseTable table, org.apache.iceberg.Schema schema) {
+    static List<ColumnMapping> retainedMappings(BaseTable table, org.apache.iceberg.Schema schema) {
         return IcebergTaskToSplit.computeColumnMappings(table, schema).stream()
                 .sorted(Comparator.comparingInt(ColumnMapping::targetFieldId)
                         .thenComparingInt(ColumnMapping::sourceFieldId)

@@ -32,6 +32,33 @@ public interface ExternalTableMetadataFormat {
         throw new UnsupportedOperationException("External format has no verified read closure");
     }
 
+    /**
+     * Plan the fixed external Iceberg snapshot using only the host's exact range lease.
+     * A plan contains no live provider access and is not a Worker grant.
+     */
+    default FrozenRead planFrozenIcebergRead(ExternalIcebergReadSnapshot original, SourceCatalogDeclaration catalog,
+            org.pangrova.connector.api.metadata.table.ConnectorTableHandle selector, String externalRoot,
+            SplitPlanningBudget budget, int maximumFooterBytes, FrozenRangeReader reader,
+            java.util.function.Consumer<Optional<org.pangrova.connector.api.metadata.table.TableIdentity>> check)
+            throws IOException {
+        throw new UnsupportedOperationException("External format has no frozen Iceberg planning capability");
+    }
+
+    /** Detached exact read selection and its original marked splits. */
+    record FrozenRead(org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection,
+            List<ConnectorSplit> splits) {
+        public FrozenRead {
+            Objects.requireNonNull(selection);
+            splits = List.copyOf(splits);
+        }
+    }
+
+    /** Host-owned historical range callback, confined to the signed exact original inventory. */
+    @FunctionalInterface
+    interface FrozenRangeReader {
+        byte[] read(MetadataReceipt original, long offset, int length) throws IOException;
+    }
+
     /** Original host-owned bounded metadata read; there is no list or current-version discovery operation. */
     @FunctionalInterface
     interface MetadataReader {

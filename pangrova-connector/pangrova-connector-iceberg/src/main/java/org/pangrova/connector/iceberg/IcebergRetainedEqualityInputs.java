@@ -13,6 +13,8 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.function.BiConsumer;
+import java.util.function.Function;
 
 /** Private candidate closure of one SDK-selected data file and its exact v2 deletes. */
 record IcebergRetainedEqualityInputs(ExactReceipt data, long dataSequence,
@@ -39,12 +41,22 @@ record IcebergRetainedEqualityInputs(ExactReceipt data, long dataSequence,
     static IcebergRetainedEqualityInputs inspect(FileScanTask task, Schema schema,
             RetainedIcebergSnapshot retained, IcebergRetainedFileIO files,
             IcebergRetainedEqualityProjection.FooterBudget budget, boolean mixedPlanning) throws IOException {
+        return inspectExact(task, schema, retained.sequence(), uri -> {
+            var prior = retained.members().get(uri);
+            return prior == null ? null : new ExactReceipt(uri, prior.revision(), prior.sha256());
+        }, files, files::requireRevision, budget, mixedPlanning);
+    }
+
+    static IcebergRetainedEqualityInputs inspectExact(FileScanTask task, Schema schema, long snapshotSequence,
+            Function<String, ExactReceipt> members, org.apache.iceberg.io.FileIO files,
+            BiConsumer<String, org.pangrova.common.file.ExactObjectRevision> requireRevision,
+            IcebergRetainedEqualityProjection.FooterBudget budget, boolean mixedPlanning) throws IOException {
         var dataFile = task.file();
-        var data = requireMember(retained, dataFile.location(), dataFile.fileSizeInBytes());
-        files.requireRevision(data.uri(), data.revision());
+        var data = requireMember(members, dataFile.location(), dataFile.fileSizeInBytes());
+        requireRevision.accept(data.uri(), data.revision());
         Long dataSequence = dataFile.dataSequenceNumber();
         if (dataFile.format() != FileFormat.PARQUET || dataSequence == null || dataSequence <= 0
-                || dataSequence > retained.sequence()) {
+                || dataSequence > snapshotSequence) {
             throw new IllegalArgumentException("Iceberg equality candidate needs an original Parquet data sequence");
         }
         var plans = new ArrayList<PlannedDelete>();
@@ -58,12 +70,12 @@ record IcebergRetainedEqualityInputs(ExactReceipt data, long dataSequence,
                     || delete.format() != FileFormat.PARQUET || delete.contentOffset() != null
                     || delete.contentSizeInBytes() != null || sequence == null
                     || sequence < dataSequence || (!position && sequence.equals(dataSequence))
-                    || sequence > retained.sequence() || delete.recordCount() < 0
+                    || sequence > snapshotSequence || delete.recordCount() < 0
                     || data.uri().equals(delete.location()) || !seen.add(delete.location())) {
                 throw new IllegalArgumentException("Iceberg candidate dependency lacks an exact equality identity");
             }
-            var receipt = requireMember(retained, delete.location(), delete.fileSizeInBytes());
-            files.requireRevision(receipt.uri(), receipt.revision());
+            var receipt = requireMember(members, delete.location(), delete.fileSizeInBytes());
+            requireRevision.accept(receipt.uri(), receipt.revision());
             if (position) {
                 if (dataFile.recordCount() < 0 || (delete.equalityFieldIds() != null
                         && !delete.equalityFieldIds().isEmpty())) {
@@ -90,11 +102,11 @@ record IcebergRetainedEqualityInputs(ExactReceipt data, long dataSequence,
     }
 
     private static ExactReceipt requireMember(
-            RetainedIcebergSnapshot snapshot, String uri, long length) {
-        var original = snapshot.members().get(uri);
-        if (original == null || original.revision().sizeBytes() != length) {
+            Function<String, ExactReceipt> members, String uri, long length) {
+        var original = members.apply(uri);
+        if (original == null || !uri.equals(original.uri()) || original.revision().sizeBytes() != length) {
             throw new IllegalArgumentException("Iceberg dependency lacks matching original membership");
         }
-        return new ExactReceipt(uri, original.revision(), original.sha256());
+        return original;
     }
 }
