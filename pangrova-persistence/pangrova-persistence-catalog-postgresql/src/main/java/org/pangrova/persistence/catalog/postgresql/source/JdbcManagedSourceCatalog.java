@@ -3025,7 +3025,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         if (!retained.isEmpty()) {
             var prior = JdbcAcceptedLanceIndex.find(connection, proposal.source().table().key(),
                     source, Optional.empty(), "CREATE_OFFICIAL_INDEX").orElseThrow(() ->
-                    new IllegalStateException("Original INDEX members lack their prior independent observation"));
+                        new IllegalStateException("Original INDEX members lack their prior independent observation"));
             if (prior.fieldId() == proposal.fieldId() || !prior.officialMembers(source).equals(retained)) {
                 throw new IllegalStateException("Official CREATE differs from its original immutable prior index");
             }

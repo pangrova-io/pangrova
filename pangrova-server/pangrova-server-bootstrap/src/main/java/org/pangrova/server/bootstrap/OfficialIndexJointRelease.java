@@ -19,6 +19,30 @@ public final class OfficialIndexJointRelease {
     private static final String BM25 = PREFIX + "UTF8_BM25:SIMPLE_ENGLISH_15";
     private static final String JOINT = PREFIX + "RETAINED_CREATE_PAIR_V1:F32:";
     private static final String WORKER = "[A-Za-z0-9_.-]{1,64}";
+    private static final int MAX_VECTOR_DIMENSIONS = 4096;
+    private static final int PROCESS_FIELDS = 3;
+    private static final int COHORT_WIDTH = 0;
+    private static final int COHORT_PRODUCER = 2;
+    private static final int COHORT_OBSERVER = 3;
+
+    // Wire offsets in RETAINED_CREATE_PAIR_V1; the last field is the required trailing newline.
+    private static final int REPORT_COHORT = 0;
+    private static final int REPORT_PRODUCER = 1;
+    private static final int REPORT_OBSERVER = 2;
+    private static final int REPORT_SOURCE_VERSION = 3;
+    private static final int REPORT_SOURCE_MEMBERSHIP = 4;
+    private static final int REPORT_SOURCE_MANIFEST = 5;
+    private static final int REPORT_PUBLISHED_VERSION = 6;
+    private static final int REPORT_PUBLISHED_MEMBERSHIP = 7;
+    private static final int REPORT_PUBLISHED_MANIFEST = 8;
+    private static final int REPORT_RETAINED_MEMBERS = 9;
+    private static final int REPORT_JOINED_OBSERVATION = 10;
+    private static final int REPORT_TRANSACTION = 11;
+    private static final int REPORT_CAS_MEMBERSHIP = 12;
+    private static final int REPORT_CAS_COUNT = 13;
+    private static final int REPORT_TERMINATOR = 14;
+    private static final int REPORT_FIELDS = REPORT_TERMINATOR + 1;
+
     private final Trace trace;
 
     private OfficialIndexJointRelease(Trace trace) { this.trace = trace; }
@@ -47,7 +71,7 @@ public final class OfficialIndexJointRelease {
         public Trace {
             Objects.requireNonNull(producer);
             Objects.requireNonNull(observer);
-            if (dimensions < 1 || dimensions > 4096 || producer.worker().equals(observer.worker())
+            if (dimensions < 1 || dimensions > MAX_VECTOR_DIMENSIONS || producer.worker().equals(observer.worker())
                     || producer.admissionDomain().equals(observer.admissionDomain())
                     || producer.incarnation().equals(observer.incarnation())
                     || sourceVersion <= 0 || sourceVersion == Long.MAX_VALUE || publishedVersion != sourceVersion + 1
@@ -79,13 +103,18 @@ public final class OfficialIndexJointRelease {
 
     static Trace parseReport(byte[] bytes) {
         String[] lines = new String(bytes, StandardCharsets.US_ASCII).split("\n", -1);
-        if (lines.length != 15 || !lines[14].isEmpty() || !validCohort(lines[0])) {
+        if (lines.length != REPORT_FIELDS || !lines[REPORT_TERMINATOR].isEmpty()
+                || !validCohort(lines[REPORT_COHORT])) {
             throw new IllegalArgumentException("Invalid joint official CREATE release report");
         }
-        int width = Integer.parseInt(lines[0].substring(JOINT.length(), lines[0].indexOf(':', JOINT.length())));
-        var trace = new Trace(width, parseProcess(lines[1]), parseProcess(lines[2]),
-                Long.parseLong(lines[3]), lines[4], lines[5], Long.parseLong(lines[6]), lines[7], lines[8],
-                lines[9], lines[10], lines[11], lines[12], Integer.parseInt(lines[13]));
+        String cohort = lines[REPORT_COHORT];
+        int width = Integer.parseInt(cohort.substring(JOINT.length(), cohort.indexOf(':', JOINT.length())));
+        var trace = new Trace(width, parseProcess(lines[REPORT_PRODUCER]), parseProcess(lines[REPORT_OBSERVER]),
+                Long.parseLong(lines[REPORT_SOURCE_VERSION]), lines[REPORT_SOURCE_MEMBERSHIP],
+                lines[REPORT_SOURCE_MANIFEST], Long.parseLong(lines[REPORT_PUBLISHED_VERSION]),
+                lines[REPORT_PUBLISHED_MEMBERSHIP], lines[REPORT_PUBLISHED_MANIFEST], lines[REPORT_RETAINED_MEMBERS],
+                lines[REPORT_JOINED_OBSERVATION], lines[REPORT_TRANSACTION], lines[REPORT_CAS_MEMBERSHIP],
+                Integer.parseInt(lines[REPORT_CAS_COUNT]));
         if (!Arrays.equals(bytes, trace.reportBytes())) {
             throw new IllegalArgumentException("Noncanonical joint official CREATE release report");
         }
@@ -94,14 +123,15 @@ public final class OfficialIndexJointRelease {
 
     private static Process parseProcess(String value) {
         String[] fields = value.split(":", -1);
-        if (fields.length != 3) throw new IllegalArgumentException("Invalid joint release Worker");
+        if (fields.length != PROCESS_FIELDS) throw new IllegalArgumentException("Invalid joint release Worker");
         return new Process(fields[0], UUID.fromString(fields[1]), UUID.fromString(fields[2]));
     }
 
     static boolean validCohort(String cohort) {
         if (!cohort.matches(JOINT + "[1-9][0-9]{0,3}:SIMPLE_ENGLISH_15:" + WORKER + ":" + WORKER)) return false;
         String[] tail = cohort.substring(JOINT.length()).split(":");
-        return Integer.parseInt(tail[0]) <= 4096 && !tail[2].equals(tail[3]);
+        return Integer.parseInt(tail[COHORT_WIDTH]) <= MAX_VECTOR_DIMENSIONS
+                && !tail[COHORT_PRODUCER].equals(tail[COHORT_OBSERVER]);
     }
 
     /** Missing joint report always closes the role, even if both standalone profiles were signed. */
