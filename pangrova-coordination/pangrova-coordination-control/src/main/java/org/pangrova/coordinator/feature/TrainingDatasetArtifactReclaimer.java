@@ -6,6 +6,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ArtifactRec
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.object.ExactObjectReclaimVerifier;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
@@ -23,6 +24,7 @@ import java.util.Optional;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.LongSupplier;
 
 /** Exact backend-version reclaim under the immutable catalog and generation scope. */
 final class TrainingDatasetArtifactReclaimer {
@@ -72,11 +74,11 @@ final class TrainingDatasetArtifactReclaimer {
         try (var provider = ObjectStoreProviders.open(location.profile().type(), getClass().getClassLoader())) {
             var accessor = provider.accessor(location.profile());
             for (ArtifactReclaim receipt : receipts) {
-                var owner = new ReclaimOwner(version, receipt);
-                owner.requireCurrent();
+                var owner = new ReclaimOwner(() -> requireCurrent(version, receipt), System::nanoTime);
+                owner.run();
                 var completion = reclaimOriginal(authority, version.export().orElseThrow().jobId(),
-                        location, receipt, accessor, owner::checkpoint);
-                owner.requireCurrent();
+                        location, receipt, accessor, owner);
+                owner.run();
                 acknowledged.accept(completion);
             }
         }
@@ -103,34 +105,41 @@ final class TrainingDatasetArtifactReclaimer {
      * exact durable retirement before and after provider I/O and periodically
      * while streaming, rather than resolving the same PG row every 64 KiB.
      */
-    private final class ReclaimOwner {
+    static final class ReclaimOwner implements ExactObjectReclaimVerifier.ReclaimOwner {
         private static final long CHECK_INTERVAL_MILLIS = 250;
         private static final long CHECK_INTERVAL_NANOS = Duration.ofMillis(CHECK_INTERVAL_MILLIS).toNanos();
-        private final Version version;
-        private final ArtifactReclaim receipt;
+        private final Runnable verifyCurrent;
+        private final LongSupplier monotonicNanos;
         private long lastChecked;
 
-        private ReclaimOwner(Version version, ArtifactReclaim receipt) {
-            this.version = version;
-            this.receipt = receipt;
+        ReclaimOwner(Runnable verifyCurrent, LongSupplier monotonicNanos) {
+            this.verifyCurrent = Objects.requireNonNull(verifyCurrent);
+            this.monotonicNanos = Objects.requireNonNull(monotonicNanos);
         }
 
-        private void requireCurrent() {
-            if (Thread.currentThread().isInterrupted()
-                    || !lifecycle.artifactReclaimCurrent(version.definition().key(), receipt, clock.instant())) {
-                throw new IllegalStateException("Training Dataset reclaim lost its exact drained retirement owner");
-            }
-            // Current authority may have changed independently of a retired dataset row.
-            TrainingDatasetStorageAuthority.requireCurrent(catalogs, version,
-                    lifecycle.sourceHolds(version.definition().key()).size());
-            lastChecked = System.nanoTime();
+        @Override
+        public void run() {
+            verifyCurrent.run();
+            lastChecked = monotonicNanos.getAsLong();
         }
 
-        private void checkpoint() {
-            if (Thread.currentThread().isInterrupted() || System.nanoTime() - lastChecked >= CHECK_INTERVAL_NANOS) {
-                requireCurrent();
+        @Override
+        public void checkReadProgress() {
+            if (Thread.currentThread().isInterrupted() || monotonicNanos.getAsLong() - lastChecked
+                    >= CHECK_INTERVAL_NANOS) {
+                run();
             }
         }
+    }
+
+    private void requireCurrent(Version version, ArtifactReclaim receipt) {
+        if (Thread.currentThread().isInterrupted()
+                || !lifecycle.artifactReclaimCurrent(version.definition().key(), receipt, clock.instant())) {
+            throw new IllegalStateException("Training Dataset reclaim lost its exact drained retirement owner");
+        }
+        // Current authority may have changed independently of a retired dataset row.
+        TrainingDatasetStorageAuthority.requireCurrent(catalogs, version,
+                lifecycle.sourceHolds(version.definition().key()).size());
     }
 
     /** Adapt historical S3-only metadata only after requireCurrent confirms the stored deployment. */

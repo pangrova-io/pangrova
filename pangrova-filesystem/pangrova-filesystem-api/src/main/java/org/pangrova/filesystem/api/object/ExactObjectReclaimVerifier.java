@@ -22,6 +22,19 @@ public final class ExactObjectReclaimVerifier {
 
     private ExactObjectReclaimVerifier() { }
 
+    /**
+     * A reclaim owner may coalesce read-progress checks, but its Runnable always performs the
+     * immediate authority check used at provider and receipt boundaries.
+     */
+    public interface ReclaimOwner extends Runnable {
+        /** Checks authority periodically during read-only digest streaming. */
+        void checkReadProgress();
+    }
+
+    private static Runnable readProgress(Runnable owner) {
+        return owner instanceof ReclaimOwner reclaim ? reclaim::checkReadProgress : owner;
+    }
+
     /** Stops the current operation on owner loss or thread cancellation, without clearing interruption. */
     public static void checkpoint(Runnable requireOwner) {
         Objects.requireNonNull(requireOwner, "requireOwner");
@@ -96,9 +109,10 @@ public final class ExactObjectReclaimVerifier {
         if (sizeBytes <= 0 || !Sha256Digests.isSha256Hex(expectedSha256)) {
             throw new IllegalArgumentException("Invalid exact object byte receipt");
         }
+        Runnable progress = readProgress(requireOwner);
         String observed = ExactObjectRangeTransfer.streamRangesTo(sizeBytes, ExactObjectRangeTransfer.MAX_RANGE_BYTES,
                 reader, OutputStream.nullOutputStream(), ignored -> {}, ignored -> {},
-                () -> checkpoint(requireOwner));
+                () -> checkpoint(progress));
         return Sha256Digests.equalSha256(observed, expectedSha256);
     }
 
@@ -112,10 +126,11 @@ public final class ExactObjectReclaimVerifier {
         var digest = Sha256Digests.sha256();
         byte[] buffer = new byte[BUFFER_BYTES];
         long remaining = sizeBytes;
+        Runnable progress = readProgress(requireOwner);
         while (true) {
-            checkpoint(requireOwner);
+            checkpoint(progress);
             int count = source.read(buffer);
-            checkpoint(requireOwner);
+            checkpoint(progress);
             if (count == -1) {
                 if (remaining != 0) throw new EOFException("Exact object verification ended early");
                 return Sha256Digests.equalSha256(HexFormat.of().formatHex(digest.digest()), expectedSha256);

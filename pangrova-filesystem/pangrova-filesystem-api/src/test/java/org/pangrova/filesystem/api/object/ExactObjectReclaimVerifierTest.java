@@ -30,6 +30,30 @@ class ExactObjectReclaimVerifierTest {
     }
 
     @Test
+    void readProgressCannotSubstituteForImmediateDeleteAuthority() throws Exception {
+        var bytes = new byte[200_000];
+        var progress = new AtomicInteger();
+        var deletes = new AtomicInteger();
+        var observations = new AtomicInteger();
+        var revoked = new CancellationException("owner changed after digest");
+        var owner = new ExactObjectReclaimVerifier.ReclaimOwner() {
+            @Override public void run() { throw revoked; }
+            @Override public void checkReadProgress() { progress.incrementAndGet(); }
+        };
+        assertThat(ExactObjectReclaimVerifier.matches(new ByteArrayInputStream(bytes), bytes.length,
+                Sha256Digests.sha256Hex(bytes), owner)).isTrue();
+        assertThat(progress.get()).isGreaterThan(4);
+
+        assertThatThrownBy(() -> ExactObjectReclaimVerifier.deleteAndConfirmAbsence(owner,
+                deletes::incrementAndGet, failure -> ExactDeleteFailure.TERMINAL, () -> {
+                    observations.incrementAndGet();
+                    return ExactObjectAbsenceReason.NO_SUCH_VERSION;
+                })).isSameAs(revoked);
+        assertThat(deletes).hasValue(0);
+        assertThat(observations).hasValue(0);
+    }
+
+    @Test
     void refusesIncompleteAndNonProgressingVerification() {
         byte[] bytes = new byte[2];
         String expected = Sha256Digests.sha256Hex(bytes);
