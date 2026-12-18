@@ -89,8 +89,6 @@ std::string identity(const DataSplit& split, const ExactObjectRevisionRef& recei
     frame(input, split.iceberg_exact_table_root());
     frame(input, split.file_detail().iceberg().SerializeAsString());
     frame(input, split.file_detail().schema_evolution().SerializeAsString());
-    frame(input, std::to_string(split.partition_values_size()));
-    for (const auto& value : split.partition_values()) frame(input, value.SerializeAsString());
   }
   if (split.has_external_iceberg_read()) {
     const auto& external = split.external_iceberg_read();
@@ -98,6 +96,11 @@ std::string identity(const DataSplit& split, const ExactObjectRevisionRef& recei
     frame(input, external.external_root());
     frame(input, external.registration_id());
     frame(input, external.registration_sha256());
+  }
+  // Match the Java sealing order: external registration precedes partition values.
+  if (split.has_iceberg_exact_table_root()) {
+    frame(input, std::to_string(split.partition_values_size()));
+    for (const auto& value : split.partition_values()) frame(input, value.SerializeAsString());
   }
   return std::string(kExactSourceSplitIdPrefix) + hex(digest(input));
 }

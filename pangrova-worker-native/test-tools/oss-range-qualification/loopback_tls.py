@@ -20,30 +20,36 @@ class TlsServer(http.server.ThreadingHTTPServer):
 @contextlib.contextmanager
 def server(handler, configure=lambda _service: None):
     with tempfile.TemporaryDirectory() as tmp:
-        cert, key = (pathlib.Path(tmp) / x for x in ("ca.pem", "key.pem"))
-        subprocess.run(
-            [
-                "openssl",
-                "req",
-                "-new",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-x509",
-                "-days",
-                "1",
-                "-subj",
-                "/CN=oss-range-fixture",
-                "-addext",
-                "subjectAltName=IP:127.0.0.1,DNS:fixture-bucket.localhost",
-                "-keyout",
-                str(key),
-                "-out",
-                str(cert),
-            ],
-            check=True,
-            capture_output=True,
+        directory = pathlib.Path(tmp)
+        ca, ca_key, cert, key, request, extensions = (
+            directory / name for name in ("ca.pem", "ca-key.pem", "leaf.pem", "leaf-key.pem", "leaf.csr", "leaf.ext")
         )
+        # The Worker trusts a CA, while rustls requires the server to present an end-entity leaf.
+        extensions.write_text(
+            "basicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth\n"
+            "subjectAltName=IP:127.0.0.1,DNS:fixture-bucket.localhost\n",
+            encoding="ascii",
+        )
+        for command in (
+            [
+                "openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-x509", "-days", "1",
+                "-subj", "/CN=pangrova-loopback-fixture-ca",
+                "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                "-keyout", str(ca_key), "-out", str(ca),
+            ],
+            [
+                "openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+                "-subj", "/CN=pangrova-loopback-fixture", "-keyout", str(key), "-out", str(request),
+            ],
+            [
+                "openssl", "x509", "-req", "-in", str(request), "-CA", str(ca), "-CAkey", str(ca_key),
+                "-CAcreateserial", "-days", "1", "-extfile", str(extensions), "-out", str(cert),
+            ],
+        ):
+            subprocess.run(command, check=True, capture_output=True)
         with TlsServer(("127.0.0.1", 0), handler) as service:
             configure(service)
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -52,7 +58,7 @@ def server(handler, configure=lambda _service: None):
             thread = threading.Thread(target=service.serve_forever, daemon=True)
             thread.start()
             try:
-                yield str(service.server_address[1]), str(cert)
+                yield str(service.server_address[1]), str(ca)
             finally:
                 service.shutdown()
                 thread.join()
