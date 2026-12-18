@@ -347,9 +347,16 @@ public final class DatasetClient {
         }
         var request = Map.of("manifestSha256", status.manifestSha256(), "column", window.column(),
                 "rowId", window.rowId(), "offset", window.offset(), "length", window.length());
-        return open(status, null, List.of("manifest_sha256", "source_manifest_sha256", "size_bytes", "data"),
+        var cursor = open(status, null, List.of("manifest_sha256", "source_manifest_sha256", "size_bytes", "data"),
                 versionPath(status.id()) + "/blob-flight", request, node -> DatasetReadWire.snapshot(node, status),
                 new QueryObservation(timeout));
+        try {
+            DatasetBlobWire.requireFlightSchema(cursor.columns());
+            return cursor;
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeAll(failure, cursor::close);
+            throw failure;
+        }
     }
 
     /** Immutable binary result returned only after the exact one-row Worker stream reached committed EOF. */
@@ -366,7 +373,6 @@ public final class DatasetClient {
     public RetainedBlobFlightCell readBlobWindowFlight(DatasetVersionStatus status,
             org.pangrova.common.client.dataset.DatasetBlobWindow window, Duration timeout) {
         try (var cursor = openBlobFlight(status, window, timeout)) {
-            DatasetBlobWire.requireFlightSchema(cursor.columns());
             if (!cursor.next()) throw DatasetReadWire.invalid("Retained Blob Flight returned no result row");
             var cell = DatasetBlobWire.binary(cursor.value(0), cursor.value(1), cursor.value(2), cursor.value(3),
                     status.manifestSha256(), window);

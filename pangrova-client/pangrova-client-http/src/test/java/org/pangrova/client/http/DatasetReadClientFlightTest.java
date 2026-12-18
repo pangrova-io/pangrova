@@ -162,6 +162,24 @@ class DatasetReadClientFlightTest {
     }
 
     @Test
+    void openingBlobFlightRejectsANoncanonicalSchemaAndClosesTheOriginalRead() throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(true)) {
+            var datasets = rest.trainingDatasets();
+            var version = datasets.versionStatus(ID);
+            assertThatThrownBy(() -> {
+                try (var ignored = datasets.openBlobFlight(version,
+                        new DatasetBlobWindow("payload", 16, 1, 2), TIMEOUT)) {
+                    // An incompatible schema must not produce an open cursor.
+                }
+            }).isInstanceOf(org.pangrova.common.client.exception.PangrovaProtocolException.class)
+                    .hasMessageContaining("Invalid retained Blob Flight binary schema");
+            assertThat(fixture.flightCalls).hasValue(1);
+            assertThat(fixture.closeCalls).hasValue(1);
+            assertThat(fixture.alternateDatasetOrStatus).hasValue(0);
+        }
+    }
+
+    @Test
     void abortingARealBlobFlightStreamDoesNotReportSuccessfulCompletion() throws Exception {
         try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
             fixture.holdOpen = true;
@@ -1114,7 +1132,7 @@ class DatasetReadClientFlightTest {
 
             private void produceBlob(Read read, FlightProducer.ServerStreamListener listener) {
                 var bytes = new org.apache.arrow.vector.types.pojo.ArrowType.Binary();
-                var fields = List.of(ordinalField("manifest_sha256", bytes, false, "0"),
+                var fields = List.of(ordinalField("manifest_sha256", bytes, read.blob.rowId() == 16, "0"),
                         ordinalField("source_manifest_sha256", bytes, false, "1"),
                         ordinalField("size_bytes", new org.apache.arrow.vector.types.pojo.ArrowType.Int(64, true),
                                 true, "2"), ordinalField("data", bytes, true, "3"));

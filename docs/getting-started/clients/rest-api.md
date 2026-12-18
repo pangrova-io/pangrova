@@ -1048,6 +1048,7 @@ principal and current tenant, resource and publication authorization.
 | GET | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}` | Exact version metadata and state |
 | POST | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/open-snapshot` | Ordinary authorized snapshot query and Flight endpoint |
 | POST | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/blob-window` | One bounded media window from a qualified singleton Lance S3 snapshot |
+| POST | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/blob-flight` | Direct binary Flight result from an independently qualified Worker |
 | POST | `/v1/training-datasets/next-page` | Authorized bounded prefix of an immutable materialized range |
 | POST | `/v1/training-datasets/open-range` | One authorized immutable range and signed Worker endpoint |
 | DELETE | `/v1/training-datasets/reads/{readId}` | 204 close/cancel intent; not physical drain evidence |
@@ -1190,6 +1191,24 @@ size and bytes. An empty, non-NULL cell has size zero and an empty encoded
 string. Invalid ranges fail instead of returning a partial window. Combine
 windows only when both manifest identifiers agree.
 
+For a direct binary result, send the same five fields to `blob-flight`. In
+addition to the public singleton Lance S3 Blob qualifications, this route
+requires a separately qualified Worker; REST window support alone does not
+open it. The Coordinator returns `manifestSha256`, `readId`, `resultEndpoint`,
+and `admissionDeadlineEpochMs` in the same shape as a snapshot admission.
+The bytes are delivered by the Worker, not through the REST response.
+
+The Flight result is exactly one row with two required 32-byte binary values
+(`manifest_sha256` and `source_manifest_sha256`), then nullable BIGINT
+`size_bytes` and nullable binary `data`. NULL cells have null size and data;
+an empty non-NULL window has a zero-length binary value. Finish consuming the
+stream and confirm the originating Coordinator's FINISHED status and accepted
+read close before using the result. Closing early requests cancellation; it
+does not prove physical drain. Do not fall back to REST on a failed Flight read.
+
+The Java SDK validates the binary schema before returning a cursor. For one
+detached result after confirmed completion, use
+`client.trainingDatasets().readBlobWindowFlight(status, window, timeout)`.
 
 ### Ordinary snapshot read
 
