@@ -2,6 +2,7 @@ package org.pangrova.worker.task;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.worker.copy.WorkerRetainedStageFileReader;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskReport;
@@ -34,5 +35,10 @@ public final class RetainedStageFileTaskAdmission implements WorkerRetainedStage
                 .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED)
                 .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED).build();
         tasks.taskAdmissions.retainedStageFileReadJoined(seal, result);
+    }
+
+    /** Only the original JVM reader can prove its failed read and both close operations have joined. */
+    @Override public void failedAndJoined() {
+        tasks.taskAdmissions.retainedStageFileReadJoined(seal, CanonicalTaskAdmissionSeals.closedWithoutOwner(seal));
     }
 }

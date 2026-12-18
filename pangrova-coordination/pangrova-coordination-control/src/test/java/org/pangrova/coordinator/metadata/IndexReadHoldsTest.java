@@ -82,6 +82,25 @@ class IndexReadHoldsTest {
         assertThat(releases).hasValue(1);
     }
 
+    @Test
+    void unconfirmedLinkageFailurePreservesTheExactHoldUntilItsOwnerDrains() {
+        var failure = new LinkageError("Index pin acknowledgement could not be linked");
+        var acquired = new java.util.concurrent.atomic.AtomicReference<SnapshotPinOwner>();
+        assertThatThrownBy(() -> holds.acquire(owner, key, source, catalog, pin -> {
+            acquired.set(pin);
+            throw failure;
+        })).isSameAs(failure);
+        assertThat(acquired.get()).isEqualTo(new SnapshotPinOwner("index-read:" + owner.queryId(), 0, membership));
+
+        owner.closed = true;
+        assertThatThrownBy(() -> holds.cleanup(owner, deployment)).isInstanceOf(IllegalStateException.class);
+        assertThat(releases).hasValue(0);
+        owner.drained = true;
+        holds.cleanup(owner, deployment);
+        holds.cleanup(owner, deployment);
+        assertThat(releases).hasValue(1);
+    }
+
     private static final class Owner implements ConnectorQueryAuthority {
         private boolean closed;
         private boolean drained;

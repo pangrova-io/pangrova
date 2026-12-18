@@ -74,7 +74,7 @@ class WorkerRetainedStageFileReaderFixtureTest {
                             return claim(expected, joined, false);
                         }, selected -> {
                             assertThat(selected).isSameAs(admitted);
-                            return local(joined, receipt);
+                            return local(joined, receipt, new AtomicBoolean());
                         }, coordinator);
                 var observed = reader.read(peer, original);
                 observed.require(original);
@@ -84,6 +84,23 @@ class WorkerRetainedStageFileReaderFixtureTest {
                 observed.content()[0] = 0;
                 assertThat(observed.content()).containsExactly(2, 3);
             }
+            var failedClosed = new AtomicBoolean();
+            var failedDrain = new AtomicBoolean();
+            var cancelled = new IllegalStateException("Original fixture task stopped before storage");
+            var cancelledReader = new WorkerRetainedStageFileReader(worker, location, keys,
+                    () -> { throw new AssertionError("Stopped task must not open storage"); },
+                    (caller, request) -> claim(expected, failedClosed, false),
+                    selected -> new WorkerRetainedStageFileReader.LocalTask() {
+                        @Override public void requireCurrent() { throw cancelled; }
+                        @Override public void joined() { throw new AssertionError("Failed read is not success"); }
+                        @Override public void failedAndJoined() {
+                            assertThat(failedClosed).isTrue();
+                            assertThat(failedDrain.compareAndSet(false, true)).isTrue();
+                        }
+                    }, coordinator);
+            assertThatThrownBy(() -> cancelledReader.read(peer, original)).isSameAs(cancelled);
+            assertThat(failedDrain).isTrue();
+
             var other = admission(worker(), reference, revision);
             var foreignWindow = other.window(original.issuance());
             var wrongWorker = new WorkerRetainedStageFileReader.Grant(foreignWindow, other, reference, revision);
@@ -95,12 +112,28 @@ class WorkerRetainedStageFileReaderFixtureTest {
             try (var provider = storage.provider()) {
                 var notJoined = new AtomicBoolean();
                 var notReported = new AtomicBoolean();
+                var notDrained = new AtomicBoolean();
                 var uncertain = new WorkerRetainedStageFileReader(worker, location, keys, () -> provider,
                         (caller, request) -> claim(expected, notJoined, true),
-                        selected -> local(notJoined, notReported), coordinator);
+                        selected -> local(notJoined, notReported, notDrained), coordinator);
                 assertThatThrownBy(() -> uncertain.read(peer, original))
                         .isInstanceOf(IOException.class).hasMessage("Claim did not join");
                 assertThat(notReported).isFalse();
+                assertThat(notDrained).isFalse();
+            }
+            try (var provider = storage.provider()) {
+                var claimClosed = new AtomicBoolean();
+                var notReported = new AtomicBoolean();
+                var notDrained = new AtomicBoolean();
+                var closeFailure = new IllegalStateException("Fixture provider close unconfirmed");
+                var uncertain = new WorkerRetainedStageFileReader(worker, location, keys,
+                        () -> unconfirmedClose(provider, closeFailure),
+                        (caller, request) -> claim(expected, claimClosed, false),
+                        selected -> local(claimClosed, notReported, notDrained), coordinator);
+                assertThatThrownBy(() -> uncertain.read(peer, original)).isSameAs(closeFailure);
+                assertThat(claimClosed).isTrue();
+                assertThat(notReported).isFalse();
+                assertThat(notDrained).isFalse();
             }
         }
     }
@@ -138,13 +171,33 @@ class WorkerRetainedStageFileReaderFixtureTest {
                 .setCanonicalRequestChecksum(RetainedStageFileAdmission.checksum(draft, identity)).build(), identity);
     }
 
-    private static WorkerRetainedStageFileReader.LocalTask local(AtomicBoolean joined, AtomicBoolean receipt) {
+    private static WorkerRetainedStageFileReader.LocalTask local(AtomicBoolean joined, AtomicBoolean receipt,
+            AtomicBoolean failedDrain) {
         return new WorkerRetainedStageFileReader.LocalTask() {
             @Override public void requireCurrent() { assertThat(receipt).isFalse(); }
 
             @Override public void joined() {
                 assertThat(joined).isTrue();
                 receipt.set(true);
+            }
+
+            @Override public void failedAndJoined() {
+                failedDrain.set(true);
+            }
+        };
+    }
+
+    private static org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider unconfirmedClose(
+            org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider provider, RuntimeException failure) {
+        return new org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider() {
+            @Override public org.pangrova.common.enums.StorageType storageType() { return provider.storageType(); }
+            @Override public org.pangrova.filesystem.api.object.ObjectStoreAccessor accessor(
+                    org.pangrova.filesystem.api.profile.StorageProfile profile) {
+                return provider.accessor(profile);
+            }
+            @Override public void close() {
+                provider.close();
+                throw failure;
             }
         };
     }
