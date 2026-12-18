@@ -565,6 +565,11 @@ fencing. `UPDATE`, `DELETE`, `MERGE`, column DDL, views, system tables, and main
 not declared. Configuration and the full capability matrix are in
 [Lance](../getting-started/connectors/lance.md).
 
+Recorded maintenance selects storage from its original admitted table identity.
+Local `file:///` and S3 selections are not OSS requests; only canonical OSS
+selections use the qualified original OSS maintenance authority. No scheme is
+translated, and this routing does not expand the declared capability matrix.
+
 ## 5. Extension Point Design
 
 ### 5.1 Extension Point Overview

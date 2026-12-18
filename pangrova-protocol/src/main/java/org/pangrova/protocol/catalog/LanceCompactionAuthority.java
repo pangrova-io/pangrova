@@ -100,7 +100,7 @@ public interface LanceCompactionAuthority {
 
     /** Resolve the provider from the original admitted table location, not from a fresh serving lookup. */
     static boolean usesOss(TableIdentity table) {
-        return StorageObjectScope.requireRemoteProvider(table.location()) == StorageType.OSS;
+        return StorageObjectScope.remoteProvider(table.location()).filter(StorageType.OSS::equals).isPresent();
     }
 
     /** Reopen the current OSS maintenance source; not a public snapshot, file or retention grant. */

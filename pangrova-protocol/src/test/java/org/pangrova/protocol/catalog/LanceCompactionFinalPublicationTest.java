@@ -34,6 +34,19 @@ class LanceCompactionFinalPublicationTest {
     private static final Instant TIME = Instant.ofEpochSecond(1_700_000_000L, 123_456_000);
 
     @Test
+    void providerSelectionPreservesLocalAndS3WithoutTranslatingOss() {
+        for (String location : List.of("file:///warehouse/table.lance", ROOT)) {
+            assertThat(LanceCompactionAuthority.usesOss(
+                    new TableIdentity("LANCE", "original-table", location, "schema"))).isFalse();
+        }
+        assertThat(LanceCompactionAuthority.usesOss(new TableIdentity("LANCE", "original-table",
+                "oss://bucket/warehouse/table.lance", "schema"))).isTrue();
+        assertThatThrownBy(() -> LanceCompactionAuthority.usesOss(new TableIdentity("LANCE", "original-table",
+                "oss://bucket/warehouse/table.lance?version=unqualified", "schema")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void recordedOssResumeMatchesExactPhysicalSourceAndVersionBeforeReopening() {
         String root = "oss://bucket/warehouse/table.lance";
         var key = new SourceTableKey("tenant", new SchemaTableName("db", "items"));
