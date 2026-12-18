@@ -246,6 +246,8 @@ class ExactSourceReadContractTest {
                 .setRegistrationSha256(ByteString.copyFrom(new byte[32])).build();
         var external = ExactSourceReadContract.sealExternalIcebergMixedCandidate(
                 base, List.of(dependency, position.build()), externalBinding);
+        assertThat(external.getSplitId()).isEqualTo(
+                "exact-source-v1:843338c716905cd31ba3ddaed4c6a5c1783cc28ba6dc1f654028ecd7dd4450ef");
         assertThat(external.getExternalIcebergRead().getExternalRoot()).isEqualTo(root);
         var otherLiteral = ExactSourceReadContract.sealExternalIcebergMixedCandidate(
                 base, List.of(dependency, position.build()), externalBinding.toBuilder().setExternalRoot(root + "/")

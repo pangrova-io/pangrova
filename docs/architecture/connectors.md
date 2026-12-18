@@ -441,6 +441,11 @@ The Coordinator prepares one catalog deployment fingerprint per Paimon or Lance
 split enumeration. Each split checks that the deployment is still active
 and carries that exact fingerprint into Native.
 
+Java and Native frame exact source identities in the same order. For an external
+Iceberg mixed-delete descriptor, the original registration fields precede the
+partition count and values. The descriptor still requires its separately admitted
+Worker and read lease; a matching digest alone never grants a reader.
+
 ```protobuf
 /**
  * PangrovaReadExtension — table-level read extension within the Substrait Plan

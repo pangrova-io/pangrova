@@ -36,6 +36,8 @@ def server(handler, configure=lambda _service: None):
                 "/CN=oss-range-fixture",
                 "-addext",
                 "subjectAltName=IP:127.0.0.1,DNS:fixture-bucket.localhost",
+                "-addext",
+                "extendedKeyUsage=serverAuth",
                 "-keyout",
                 str(key),
                 "-out",
