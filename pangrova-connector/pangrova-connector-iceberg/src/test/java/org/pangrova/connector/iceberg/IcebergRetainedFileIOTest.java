@@ -2,21 +2,28 @@ package org.pangrova.connector.iceberg;
 
 import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import com.aliyun.sdk.service.oss2.hash.CRC64;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.ObjectOutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import javax.net.ssl.SSLContext;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
-import org.apache.iceberg.LocationProviders;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.MetadataColumns;
-import org.apache.iceberg.MetricsConfig;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.StaticTableOperations;
-import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
-import org.apache.iceberg.TableOperations;
-import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
@@ -24,20 +31,19 @@ import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.deletes.EqualityDeleteWriter;
 import org.apache.iceberg.deletes.PositionDelete;
-import org.apache.iceberg.deletes.PositionDeleteWriter;
-import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
-import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.PositionOutputStream;
-import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -46,38 +52,30 @@ import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.connector.iceberg.read.IcebergEqualityKeyFields;
-import org.pangrova.persistence.catalog.postgresql.source.ExternalIcebergInventoryFixture;
-import org.pangrova.protocol.catalog.CatalogObjectMembership;
-import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.filesystem.api.object.MultipartUpload;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
-import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
+import org.pangrova.persistence.catalog.postgresql.source.ExternalIcebergInventoryFixture;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.testfixtures.iceberg.MixedIcebergOssSdkFixture.StagedFileIO;
+import org.pangrova.testfixtures.iceberg.MixedIcebergOssSdkFixture.StagedOperations;
+import org.pangrova.testfixtures.iceberg.MixedIcebergOssSdkFixture;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture.Request;
+import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.file.ReadOnlyObjectStoreAccessor;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
-import javax.net.ssl.SSLContext;
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.io.ObjectOutputStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.List;
-import java.util.LinkedHashMap;
-import java.util.Map;
-
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.pangrova.testfixtures.iceberg.MixedIcebergOssSdkFixture.SCHEMA;
+import static org.pangrova.testfixtures.iceberg.MixedIcebergOssSdkFixture.SPEC;
+import static org.pangrova.testfixtures.iceberg.MixedIcebergOssSdkFixture.equalityWriter;
+import static org.pangrova.testfixtures.iceberg.MixedIcebergOssSdkFixture.positionWriter;
+import static org.pangrova.testfixtures.iceberg.MixedIcebergOssSdkFixture.upload;
+import static org.pangrova.testfixtures.iceberg.MixedIcebergOssSdkFixture.writeParquet;
 
 class IcebergRetainedFileIOTest {
     private static final String ROOT = "oss://fixture-bucket/root";
@@ -86,11 +84,6 @@ class IcebergRetainedFileIOTest {
     private static final String ACCESS = "fixture-access";
     private static final String TOKEN = "fixture-token";
     private static final int WINDOW = 256;
-    private static final Schema SCHEMA = new Schema(
-            Types.NestedField.required(1, "id", Types.LongType.get()),
-            Types.NestedField.optional(2, "label", Types.StringType.get()));
-    private static final PartitionSpec SPEC = PartitionSpec.builderFor(SCHEMA).build();
-
     @TempDir Path directory;
 
     @Test
@@ -299,7 +292,7 @@ class IcebergRetainedFileIOTest {
                 var wire = versionedWire(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("retained-closure", "localhost", false)));
                 var writer = provider(TestHttpsEndpoint.trustContext(ca.root()));
-                var staging = new StagedFileIO(directory.resolve("sdk-snapshot"))) {
+                var staging = new StagedFileIO(directory.resolve("sdk-snapshot"), ROOT)) {
             var location = location(wire);
             var fixture = publishSnapshot(staging, writer.accessor(location.profile()), location);
             wire.clearRequests();
@@ -483,74 +476,29 @@ class IcebergRetainedFileIOTest {
 
     private SnapshotFixture publishSnapshot(StagedFileIO staging, ObjectStoreAccessor accessor, ObjectLocation location)
             throws IOException {
-        var operations = new StagedOperations(staging);
-        var table = new BaseTable(operations, "sdk-retained-closure");
-        String dataUri = ROOT + "/" + DATA;
-        String deleteUri = ROOT + "/data/position-delete.parquet";
-        String equalityUri = ROOT + "/data/equality-delete.parquet";
-        var dataPath = staging.local(dataUri);
-        Files.createDirectories(dataPath.getParent());
-        writeParquet(dataPath, 1, 2, 3);
-        var data = DataFiles.builder(table.spec()).withPath(dataUri).withFormat("PARQUET")
-                .withFileSizeInBytes(Files.size(dataPath)).withRecordCount(3).build();
-        table.newFastAppend().appendFile(data).commit();
-        var first = table.currentSnapshot();
-
-        var deleteWriter = positionWriter(staging.newOutputFile(deleteUri), table.spec());
-        try (deleteWriter) {
-            deleteWriter.write(PositionDelete.<Record>create().set(dataUri, 1));
-        }
-        var equalityWriter = equalityWriter(staging.newOutputFile(equalityUri), table.spec());
-        try (equalityWriter) {
-            var deletion = GenericRecord.create(SCHEMA.select("id"));
-            deletion.setField("id", 3L);
-            equalityWriter.write(deletion);
-        }
-        table.newRowDelta().addDeletes(deleteWriter.toDeleteFile()).addDeletes(equalityWriter.toDeleteFile()).commit();
-        var snapshot = table.currentSnapshot();
-
-        String unretainedUri = ROOT + "/data/unretained-later.parquet";
-        var unretained = staging.local(unretainedUri);
-        writeParquet(unretained, 99);
-        table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath(unretainedUri)
-                .withFormat("PARQUET").withFileSizeInBytes(Files.size(unretained)).withRecordCount(1).build()).commit();
-        assertThat(table.currentSnapshot().snapshotId()).isNotEqualTo(snapshot.snapshotId());
-
-        String metadataUri = ROOT + "/metadata/retained.metadata.json";
-        TableMetadataParser.write(operations.current(), staging.newOutputFile(metadataUri));
-
-        Map<String, ExactObjectRevision> receipts = new LinkedHashMap<>();
-        for (String uri : List.of(metadataUri, snapshot.manifestListLocation(), dataUri, deleteUri, equalityUri)) {
-            receipts.put(uri, upload(accessor, location, relative(uri), staging.local(uri)));
-        }
-        for (var manifest : snapshot.allManifests(staging)) {
-            receipts.put(manifest.path(), upload(accessor, location, relative(manifest.path()), staging.local(manifest.path())));
-        }
-        assertThat(receipts).hasSize(7);
-        var selected = new IcebergRetainedSnapshotClosure.Selection(operations.current().uuid(), table.location(),
-                metadataUri, snapshot.snapshotId(), snapshot.sequenceNumber());
-
+        var seed = MixedIcebergOssSdkFixture.publishSnapshot(staging, accessor, location);
+        var selected = new IcebergRetainedSnapshotClosure.Selection(seed.tableUuid(), seed.tableRoot(),
+                seed.metadataUri(), seed.snapshotId(), seed.sequenceNumber());
+        var receipts = seed.receipts();
+        String dataUri = seed.dataUri();
+        String deleteUri = seed.deleteUri();
+        String equalityUri = seed.equalityUri();
         // A later provider version at the selected list key references only the first snapshot's data.
         // It must never substitute for the original list, which also references the position delete.
-        var newerList = replace(accessor, location, relative(snapshot.manifestListLocation()),
-                staging.local(first.manifestListLocation()));
-        assertThat(newerList).isNotEqualTo(receipts.get(snapshot.manifestListLocation()).versionId());
+        var newerList = replace(accessor, location, relative(seed.manifestListUri()),
+                staging.local(seed.firstManifestListUri()));
+        assertThat(newerList).isNotEqualTo(receipts.get(seed.manifestListUri()).versionId());
         Path newerData = directory.resolve("closure-newer.parquet");
         writeParquet(newerData, 7, 8, 9);
         assertThat(replace(accessor, location, relative(dataUri), newerData))
                 .isNotEqualTo(receipts.get(dataUri).versionId());
         String newerDeleteUri = ROOT + "/data/later-delete.parquet";
-        try (var later = positionWriter(staging.newOutputFile(newerDeleteUri), table.spec())) {
+        try (var later = positionWriter(staging.newOutputFile(newerDeleteUri), SPEC)) {
             later.write(PositionDelete.<Record>create().set(dataUri, 2));
         }
         assertThat(replace(accessor, location, relative(deleteUri), staging.local(newerDeleteUri)))
                 .isNotEqualTo(receipts.get(deleteUri).versionId());
-        return new SnapshotFixture(selected, Map.copyOf(receipts), deleteUri, equalityUri);
-    }
-
-    private static PositionDeleteWriter<Record> positionWriter(OutputFile output, PartitionSpec spec) throws IOException {
-        return Parquet.writeDeletes(output).metricsConfig(MetricsConfig.forPositionDelete())
-                .withSpec(spec).buildPositionWriter();
+        return new SnapshotFixture(selected, receipts, deleteUri, equalityUri);
     }
 
     @Test
@@ -622,7 +570,7 @@ class IcebergRetainedFileIOTest {
                 var wire = versionedWire(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("sdk-equality-inputs", "localhost", false)));
                 var writer = provider(TestHttpsEndpoint.trustContext(ca.root()));
-                var staging = new StagedFileIO(directory.resolve("equality-candidate"))) {
+                var staging = new StagedFileIO(directory.resolve("equality-candidate"), ROOT)) {
             var declaration = new SourceCatalogDeclaration(new SourceCatalogDeployment("lake", "original", 1),
                     "iceberg", Map.of("type", "jdbc", "warehouse", "oss://fixture-bucket/",
                             "native.storage.oss.endpoint", wire.endpoint(), "native.storage.oss.region", "cn-hangzhou",
@@ -698,7 +646,7 @@ class IcebergRetainedFileIOTest {
                 var wire = versionedWire(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("sdk-two-equality-inputs", "localhost", false)));
                 var writer = provider(TestHttpsEndpoint.trustContext(ca.root()));
-                var staging = new StagedFileIO(directory.resolve("two-equality-deletes"))) {
+                var staging = new StagedFileIO(directory.resolve("two-equality-deletes"), ROOT)) {
             var trust = TestHttpsEndpoint.trustContext(ca.root());
             var declaration = new SourceCatalogDeclaration(new SourceCatalogDeployment("lake", "original", 1),
                     "iceberg", Map.of("type", "jdbc", "warehouse", "oss://fixture-bucket/",
@@ -738,7 +686,7 @@ class IcebergRetainedFileIOTest {
                 var wire = versionedWire(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("sdk-mixed-delete-inputs", "localhost", false)));
                 var writer = provider(TestHttpsEndpoint.trustContext(ca.root()));
-                var staging = new StagedFileIO(directory.resolve("mixed-delete-inputs"))) {
+                var staging = new StagedFileIO(directory.resolve("mixed-delete-inputs"), ROOT)) {
             var trust = TestHttpsEndpoint.trustContext(ca.root());
             var declaration = new SourceCatalogDeclaration(new SourceCatalogDeployment("lake", "original", 1),
                     "iceberg", Map.of("type", "jdbc", "warehouse", "oss://fixture-bucket/",
@@ -797,7 +745,7 @@ class IcebergRetainedFileIOTest {
                 var wire = versionedWire(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("external-iceberg-plan", "localhost", false)));
                 var store = provider(TestHttpsEndpoint.trustContext(ca.root()));
-                var staging = new StagedFileIO(directory.resolve("external-plan"))) {
+                var staging = new StagedFileIO(directory.resolve("external-plan"), ROOT)) {
             var location = ObjectLocation.forRoot("external-table-metadata-observation-v1", StorageType.OSS,
                     ROOT, wire.endpoint(), "cn-hangzhou", Map.of(), Map.of("path-style-access", "true"));
             var declaration = new SourceCatalogDeclaration(new SourceCatalogDeployment("lake", "original", 1),
@@ -1023,77 +971,10 @@ class IcebergRetainedFileIOTest {
                 .withFileSizeInBytes(Files.size(path)).withRecordCount(ids.length).build();
     }
 
-    private static EqualityDeleteWriter<Record> equalityWriter(OutputFile output, PartitionSpec spec) throws IOException {
-        return Parquet.writeDeletes(output).withSpec(spec).createWriterFunc(GenericParquetWriter::create)
-                .equalityFieldIds(1).rowSchema(SCHEMA.select("id")).buildEqualityWriter();
-    }
-
     private static String relative(String uri) { return uri.substring(ROOT.length() + 1); }
 
     private record SnapshotFixture(IcebergRetainedSnapshotClosure.Selection selection,
             Map<String, ExactObjectRevision> receipts, String deleteUri, String equalityUri) {}
-
-    /** Local test staging only; SDK owns manifest/list/metadata creation, not a fabricated catalog response. */
-    private static final class StagedOperations implements TableOperations {
-        private final StagedFileIO io;
-        private TableMetadata current = TableMetadata.newTableMetadata(SCHEMA, SPEC, ROOT,
-                Map.of(TableProperties.FORMAT_VERSION, "2", TableProperties.MANIFEST_MERGE_ENABLED, "false"));
-
-        private StagedOperations(StagedFileIO io) { this.io = io; }
-        @Override public TableMetadata current() { return current; }
-        @Override public TableMetadata refresh() { return current; }
-        @Override public FileIO io() { return io; }
-        @Override public LocationProvider locationProvider() { return LocationProviders.locationsFor(ROOT, current.properties()); }
-        @Override public String metadataFileLocation(String name) { return ROOT + "/metadata/" + name; }
-        @Override public void commit(TableMetadata base, TableMetadata updated) {
-            if (base != current) throw new IllegalStateException("Staged SDK metadata advanced");
-            current = updated;
-        }
-    }
-
-    private static final class StagedFileIO implements FileIO {
-        private final Path directory;
-
-        private StagedFileIO(Path directory) { this.directory = directory; }
-        private Path local(String uri) { return directory.resolve(relative(uri)); }
-
-        @Override
-        public InputFile newInputFile(String uri) {
-            var file = org.apache.iceberg.Files.localInput(local(uri).toFile());
-            return new InputFile() {
-                @Override public long getLength() { return file.getLength(); }
-                @Override public String location() { return uri; }
-                @Override public boolean exists() { return file.exists(); }
-                @Override public SeekableInputStream newStream() { return file.newStream(); }
-            };
-        }
-
-        @Override
-        public OutputFile newOutputFile(String uri) {
-            var path = local(uri);
-            try {
-                Files.createDirectories(path.getParent());
-            } catch (IOException failure) {
-                throw new UncheckedIOException(failure);
-            }
-            var file = org.apache.iceberg.Files.localOutput(path.toFile());
-            return new OutputFile() {
-                @Override public PositionOutputStream create() { return file.create(); }
-                @Override public PositionOutputStream createOrOverwrite() { return file.createOrOverwrite(); }
-                @Override public String location() { return uri; }
-                @Override public InputFile toInputFile() { return newInputFile(uri); }
-            };
-        }
-
-        @Override
-        public void deleteFile(String uri) {
-            try {
-                Files.deleteIfExists(local(uri));
-            } catch (IOException failure) {
-                throw new UncheckedIOException(failure);
-            }
-        }
-    }
 
     private static void assertSignedRequests(List<Request> requests) {
         assertThat(requests).allSatisfy(request -> {
@@ -1111,29 +992,10 @@ class IcebergRetainedFileIOTest {
                 "cn-hangzhou", Map.of(), Map.of("path-style-access", "true"));
     }
 
-    private static ExactObjectRevision upload(ObjectStoreAccessor accessor, ObjectLocation location,
-            String path, Path local) throws IOException {
-        try (var input = Files.newInputStream(local)) {
-            return accessor.putReservedRevision(location, path, input, Files.size(local), "application/octet-stream");
-        }
-    }
-
     private static String replace(ObjectStoreAccessor accessor, ObjectLocation location, String path, Path local)
             throws IOException {
         try (var input = Files.newInputStream(local)) {
             return accessor.put(location, path, input, Files.size(local), "application/octet-stream").immutableVersionId();
-        }
-    }
-
-    private static void writeParquet(Path path, long... ids) throws IOException {
-        try (var appender = Parquet.write(org.apache.iceberg.Files.localOutput(path.toFile())).schema(SCHEMA)
-                .createWriterFunc(GenericParquetWriter::create).build()) {
-            for (long id : ids) {
-                var row = GenericRecord.create(SCHEMA);
-                row.setField("id", id);
-                row.setField("label", "row-" + id);
-                appender.add(row);
-            }
         }
     }
 
