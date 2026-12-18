@@ -8,11 +8,14 @@ from re import fullmatch
 from typing import TYPE_CHECKING
 
 from .dataset import SnapshotDatasetManifest, _check_expiry
-from .dataset_client import _dataset_deadline, _remaining_timeout, _version_path
+from .dataset_client import (
+    _dataset_deadline, _open_dataset_query_stream, _owned_read, _remaining_timeout,
+    _snapshot_expiry, _version_path,
+)
 from .errors import ProtocolError
 
 if TYPE_CHECKING:
-    from .client import Client
+    from .client import Client, QueryBatchStream
 
 _MAX_WINDOW_BYTES = 64 * 1024
 _MAX_JAVA_LONG = (1 << 63) - 1
@@ -32,23 +35,87 @@ def read_dataset_blob_window(
     offset: int, length: int, timeout: float | None = None,
 ) -> DatasetBlobCell:
     """Read bytes from a single retained source by a stable row ID, never a storage URI."""
+    path, body = _window_request(manifest, column, row_id, offset, length)
+    deadline = _dataset_deadline(timeout)
+    _check_expiry(manifest.retention_until)
+    encoded_length = 4 * ((length + 2) // 3)
+    _, response = client._request_json("POST", path + "/blob-window", body=body,
+                                      timeout=_remaining_timeout(deadline), response_limit=encoded_length + 1024)
+    _remaining_timeout(deadline)
+    _check_expiry(manifest.retention_until)
+    return _decode(response, manifest.manifest_sha256, offset, length, encoded_length)
+
+
+def read_dataset_blob_window_flight(
+    client: Client, manifest: SnapshotDatasetManifest, column: str, row_id: int, *,
+    offset: int, length: int, timeout: float | None = None,
+) -> DatasetBlobCell:
+    """Return one detached binary window only after original Flight completion and read close.
+
+    Requires the Arrow extra and a separately qualified Blob Flight Worker. No REST fallback or retry is used.
+    """
+    path, body = _window_request(manifest, column, row_id, offset, length)
+    deadline = _dataset_deadline(timeout)
+    _check_expiry(manifest.retention_until)
+    _, response = client._request_json("POST", path + "/blob-flight", body=body,
+                                      timeout=_remaining_timeout(deadline))
+    with _owned_read(client, response) as read_id:
+        expires = _snapshot_expiry(response, manifest.manifest_sha256, manifest.retention_until, deadline)
+        with _open_dataset_query_stream(client, read_id, response.get("resultEndpoint"), expires, deadline) as stream:
+            result = _consume_flight_window(stream, manifest.manifest_sha256, offset, length)
+    _check_expiry(expires)
+    _remaining_timeout(deadline)
+    return result
+
+
+def _window_request(manifest: SnapshotDatasetManifest, column: str, row_id: int,
+                    offset: int, length: int) -> tuple[str, dict]:
     if (not isinstance(manifest, SnapshotDatasetManifest) or len(manifest.source_versions) != 1
             or type(column) is not str or len(column) > 256 or column not in manifest.columns
             or type(row_id) is not int or not 0 <= row_id <= _MAX_JAVA_LONG
             or type(offset) is not int or type(length) is not int or not 0 <= length <= _MAX_WINDOW_BYTES
             or not 0 <= offset <= _MAX_JAVA_LONG - length):
         raise ValueError("Invalid bounded Dataset Blob window")
-    deadline = _dataset_deadline(timeout)
-    _check_expiry(manifest.retention_until)
-    path = _version_path(manifest.catalog, manifest.schema, manifest.name, manifest.version) + "/blob-window"
-    encoded_length = 4 * ((length + 2) // 3)
-    _, response = client._request_json("POST", path, body={
-        "manifestSha256": manifest.manifest_sha256, "column": column,
-        "rowId": row_id, "offset": offset, "length": length,
-    }, timeout=_remaining_timeout(deadline), response_limit=encoded_length + 1024)
-    _remaining_timeout(deadline)
-    _check_expiry(manifest.retention_until)
-    return _decode(response, manifest.manifest_sha256, offset, length, encoded_length)
+    path = _version_path(manifest.catalog, manifest.schema, manifest.name, manifest.version)
+    return path, {"manifestSha256": manifest.manifest_sha256, "column": column,
+                  "rowId": row_id, "offset": offset, "length": length}
+
+
+def _consume_flight_window(stream: QueryBatchStream, manifest: str, offset: int, length: int) -> DatasetBlobCell:
+    import pyarrow as pa
+
+    schema = pa.schema([
+        pa.field("manifest_sha256", pa.binary(), nullable=False),
+        pa.field("source_manifest_sha256", pa.binary(), nullable=False),
+        pa.field("size_bytes", pa.int64()), pa.field("data", pa.binary()),
+    ])
+    if stream.schema is None or not schema.equals(stream.schema):
+        raise ProtocolError("Invalid retained Blob Flight binary schema")
+    result = None
+    for batch in stream:
+        if batch.num_rows == 0:
+            continue
+        if result is not None or batch.num_rows != 1:
+            raise ProtocolError("Retained Blob Flight requires exactly one binary result")
+        digest, source, size, data = (column[0].as_py() for column in batch.columns)
+        result = _decode_flight(digest, source, size, data, manifest, offset, length)
+    if result is None or stream.terminal_status is None:
+        raise ProtocolError("Retained Blob Flight did not confirm its original binary result")
+    return result
+
+
+def _decode_flight(digest: object, source: object, size: object, data: object,
+                   manifest: str, offset: int, length: int) -> DatasetBlobCell:
+    invalid = "Retained Dataset Blob Flight response differs from the admitted window"
+    if (type(digest) is not bytes or len(digest) != 32 or digest.hex() != manifest
+            or type(source) is not bytes or len(source) != 32):
+        raise ProtocolError(invalid)
+    if size is None and data is None and offset == 0 and length == 0:
+        return DatasetBlobCell(source.hex(), None, None)
+    if (type(size) is not int or not offset + length <= size <= _MAX_JAVA_LONG
+            or type(data) is not bytes or len(data) != length):
+        raise ProtocolError(invalid)
+    return DatasetBlobCell(source.hex(), size, data)
 
 
 def _decode(response: dict, manifest: str, offset: int, length: int, encoded_length: int) -> DatasetBlobCell:

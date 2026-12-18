@@ -1213,6 +1213,8 @@ does not prove physical drain. Do not fall back to REST on a failed Flight read.
 The Java SDK validates the binary schema before returning a cursor. For one
 detached result after confirmed completion, use
 `client.trainingDatasets().readBlobWindowFlight(status, window, timeout)`.
+The Python SDK's `pangrova.dataset_blob.read_dataset_blob_window_flight`
+returns the same detached window using the optional Arrow dependency.
 
 ### Ordinary snapshot read
 
