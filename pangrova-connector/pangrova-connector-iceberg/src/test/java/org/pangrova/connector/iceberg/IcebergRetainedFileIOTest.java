@@ -775,16 +775,41 @@ class IcebergRetainedFileIOTest {
             var members = accepted.members().entrySet().stream().map(entry ->
                     new ExternalTableMetadataFormat.MetadataReceipt(
                             entry.getKey(), entry.getValue().revision(), entry.getValue().sha256())).toList();
-            var frozen = new ExternalIcebergReadSnapshot(declaration.deployment(), accepted.key(), "original",
+            // Use the measured original membership digest for this SDK-only plan, not a fictional V161 receipt.
+            // The real REGISTER path computes its own full durable payload digest and cannot reuse this marker.
+            var frozen = new ExternalIcebergReadSnapshot(declaration.deployment(), accepted.key(), "sdk-fixture",
                     accepted.tableUuid(), ROOT, accepted.metadataUri(), accepted.snapshot(), accepted.sequence(),
-                    location.revisionScopeSha256(), "a".repeat(64), members);
+                    location.revisionScopeSha256(), accepted.membershipDigest(), members);
             var metadata = IcebergPublicationMetadata.read(staging, frozen.metadataUri());
             var table = new BaseTable(new StaticTableOperations(metadata, staging), "lake.db.tbl");
             var selector = IcebergTableHandleFactory.fromTable("db", "tbl", table);
             var allowedPaths = members.stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
                     member -> "/fixture-bucket/" + member.revision().objectKey(), member -> member.revision()));
             var version = accepted.members().get(ROOT + "/" + DATA).revision().versionId();
-            assertThat(replace(accessor, location, DATA, staging.local(ROOT + "/" + DATA))).isNotEqualTo(version);
+            var physical = List.of(DATA, "data/original-equality.parquet", "data/original-position.parquet");
+            var replacement = Files.writeString(directory.resolve("external-version-replacement"), "later-object");
+            for (String key : physical) {
+                var original = accepted.members().get(ROOT + "/" + key);
+                assertThat(replace(accessor, location, key, replacement)).isNotEqualTo(original.revision().versionId());
+                assertThat(Sha256Digests.sha256Hex(Files.readAllBytes(replacement))).isNotEqualTo(original.sha256());
+            }
+            wire.clearRequests();
+            requireOfficialRowsFromFrozenMixedSeed(accepted, location, TestHttpsEndpoint.trustContext(ca.root()));
+            var executionRequests = wire.requests();
+            assertThat(executionRequests).isNotEmpty().allSatisfy(request -> {
+                assertThat(request.method()).isIn("GET", "HEAD");
+                assertThat(allowedPaths).containsKey(request.path());
+                assertThat(request.query()).isEqualTo("versionId=" + allowedPaths.get(request.path()).versionId());
+            });
+            for (String key : physical) {
+                var revision = accepted.members().get(ROOT + "/" + key).revision();
+                assertThat(executionRequests).anySatisfy(request -> {
+                    assertThat(request.method()).isEqualTo("GET");
+                    assertThat(request.path()).isEqualTo("/fixture-bucket/" + revision.objectKey());
+                    assertThat(request.query()).isEqualTo("versionId=" + revision.versionId());
+                });
+            }
+            assertSignedRequests(executionRequests);
             wire.clearRequests();
 
             var format = new IcebergExternalTableMetadataFormat();
@@ -826,7 +851,8 @@ class IcebergRetainedFileIOTest {
                         .inspectExternalIcebergMixedCandidate(split);
                 assertThat(original.versionId()).isEqualTo(version);
                 assertThat(split.getExternalIcebergRead().getExternalRoot()).isEqualTo(ROOT);
-                assertThat(split.getExternalIcebergRead().getRegistrationId()).isEqualTo("original");
+                assertThat(split.getExternalIcebergRead().getRegistrationId()).isEqualTo(frozen.registrationId());
+                assertThat(frozen.registrationSha256()).isEqualTo(accepted.membershipDigest());
                 assertThat(split.getExternalIcebergRead().getRegistrationSha256()).isEqualTo(
                         com.google.protobuf.ByteString.copyFrom(java.util.HexFormat.of().parseHex(frozen.registrationSha256())));
                 assertThat(split.getFileDetail().getIceberg().getDeleteFilesList()).hasSize(2).allSatisfy(delete -> {
@@ -844,6 +870,22 @@ class IcebergRetainedFileIOTest {
                 assertThat(request.query()).isEqualTo("versionId=" + allowedPaths.get(request.path()).versionId());
             });
             assertSignedRequests(requests);
+        }
+    }
+
+    /** Data-plane SDK readback of the original official seed; does not claim Native or registration admission. */
+    private static void requireOfficialRowsFromFrozenMixedSeed(RetainedIcebergSnapshot accepted,
+            ObjectLocation location, SSLContext trust) throws IOException {
+        var exact = new LinkedHashMap<String, ExactObjectRevision>();
+        accepted.members().forEach((uri, receipt) -> exact.put(uri, receipt.revision()));
+        try (var io = IcebergRetainedFileIO.open(accepted.tableRoot(), location, provider(trust), exact, WINDOW, 4)) {
+            var metadata = IcebergPublicationMetadata.read(io, accepted.metadataUri());
+            var table = new BaseTable(new StaticTableOperations(metadata, io), "lake.db.tbl");
+            try (var rows = IcebergGenerics.read(table).useSnapshot(accepted.snapshot()).select("label").build()) {
+                var labels = new ArrayList<String>();
+                for (var row : rows) labels.add(row.getField("label").toString());
+                assertThat(labels).containsExactly("row-43");
+            }
         }
     }
 
