@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import shutil
 from importlib.metadata import version
 from pathlib import Path
 from uuid import UUID
@@ -174,6 +175,48 @@ def generate(root: Path) -> dict:
     require_vector(both_hits, original)
     assert original_rows(both) == original and both_snapshot["objects"] == before["objects"]
 
+    # Isolate one SDK COMPACT from the separate append/history oracle.
+    compact_dir = root / "compacted"
+    shutil.copytree(directory, compact_dir)
+    lance.dataset(compact_dir).optimize.compact_files(
+        target_rows_per_fragment=ROWS, num_threads=1, compaction_mode="reencode",
+        defer_index_remap=False,
+    )
+    compacted = lance.dataset(compact_dir)
+    # The SDK first reserves fragment IDs; only the following Rewrite changes data coverage.
+    reserved = lance.dataset(compact_dir, version=both_version + 1)
+    assert compacted.version == reserved.version + 1
+    assert original_rows(reserved) == original
+    for name, prior in ((VECTOR_INDEX, vector_evidence), (TEXT_INDEX, text_evidence)):
+        assert index_evidence(reserved, compact_dir, name, complete=True) == prior
+    rewrite = compacted.read_transaction(compacted.version)
+    assert rewrite.read_version == both_version
+    assert isinstance(rewrite.operation, lance.LanceOperation.Rewrite)
+    assert len(rewrite.operation.groups) == 1 and not rewrite.operation.rewritten_indices
+    group = rewrite.operation.groups[0]
+    assert {fragment.id for fragment in group.old_fragments} == {
+        fragment.fragment_id for fragment in both.get_fragments()}
+    assert {fragment.id for fragment in group.new_fragments} == {
+        fragment.fragment_id for fragment in compacted.get_fragments()}
+    assert len(compacted.get_fragments()) == 1
+    compact_rows = original_rows(compacted)
+    assert compact_rows.keys() == original.keys()
+    assert any(compact_rows[key]["_rowaddr"] != old["_rowaddr"] for key, old in original.items())
+    for key, row in compact_rows.items():
+        assert {k: v for k, v in row.items() if k != "_rowaddr"} == {
+            k: v for k, v in original[key].items() if k != "_rowaddr"}
+    compact_snapshot = snapshot_entry(root, "compacted-vector-and-text", compacted,
+                                      compact_dir, COLUMNS, include_rows=False, include_lineage=False)
+    for name, prior in ((VECTOR_INDEX, vector_evidence), (TEXT_INDEX, text_evidence)):
+        retained = index_evidence(compacted, compact_dir, name, complete=True)
+        assert retained["fragments"] != prior["fragments"]
+        assert {k: v for k, v in retained.items() if k != "fragments"} == {
+            k: v for k, v in prior.items() if k != "fragments"}
+        compact_snapshot["objects"].extend(
+            {"base": None, "path": path, **member} for path, member in retained["members"].items())
+    require_vector(vector_search(compacted, segment=vector_evidence["segment"])[0], compact_rows)
+    require_text(text_search(compacted)[0], compact_rows)
+
     # An ordinary APPEND must not rewrite index coverage or the already
     # published immutable snapshots. This is why a qualified full-coverage
     # owner cannot blindly reuse the old segment on a newly appended version.
@@ -206,6 +249,7 @@ def generate(root: Path) -> dict:
         "versions": [before["version"], vector_version, both_version, appended.version],
         "vector": vector_evidence, "full_text": text_evidence,
         "read_snapshots": [vector_snapshot, both_snapshot],
+        "compacted_snapshot": compact_snapshot,
         "vector_hits": [{"id": row["id"], "score": row["_distance"]} for row in hits],
         "full_text_hits": [{"id": row["id"], "score": row["_score"]} for row in text],
         "vector_row_ids": [row["_rowid"] for row in hits],

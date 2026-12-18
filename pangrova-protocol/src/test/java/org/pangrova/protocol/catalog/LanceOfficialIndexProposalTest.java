@@ -36,6 +36,7 @@ import java.util.HexFormat;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LanceOfficialIndexProposalTest {
     private static final String ROOT = "s3://bucket/warehouse/table.lance";
@@ -121,6 +122,21 @@ class LanceOfficialIndexProposalTest {
                     .setPrepareResponseSha256(checksum(prepared.digest()))
                     .setObservationResponseSha256(checksum(observed.digest())).setSdkRetired(true).build());
             assertThat(observed.members()).hasSize(2 + indexMembers);
+            var retained = verified.indexMembers();
+            assertThat(LanceOfficialIndexEvidence.requireOriginalVersionedMembers(observed,
+                    retained.stream().sorted(Comparator.comparing(ExactReceipt::uri).reversed()).toList()))
+                    .containsExactlyElementsOf(retained.stream().sorted(Comparator.comparing(ExactReceipt::uri))
+                            .toList());
+            var first = retained.get(0);
+            var replacement = new ArrayList<>(retained);
+            replacement.set(0, new ExactReceipt(first.uri(),
+                    new ExactObjectRevision(first.revision().provider(), first.revision().scopeSha256(),
+                            first.revision().objectKey(), "replacement-version", first.revision().sizeBytes()),
+                    first.sha256()));
+            assertThatThrownBy(() -> LanceOfficialIndexEvidence.requireOriginalVersionedMembers(observed, replacement))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> LanceOfficialIndexEvidence.requireOriginalVersionedMembers(
+                    observed, retained.subList(1, retained.size()))).isInstanceOf(IllegalArgumentException.class);
         }
     }
 

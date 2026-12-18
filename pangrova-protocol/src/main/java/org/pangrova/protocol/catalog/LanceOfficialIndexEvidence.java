@@ -396,6 +396,26 @@ public final class LanceOfficialIndexEvidence {
         public byte[] digest() { return sha(bytes()); }
     }
 
+    /**
+     * Check one retained contributor against its independently observed CREATE evidence.
+     * The caller must supply the index members selected by an independent readback of
+     * the current manifest, not this historical observation's object list. This check
+     * confers no read, retention or publication authority.
+     */
+    public static List<ExactReceipt> requireOriginalVersionedMembers(Observed original,
+            List<ExactReceipt> currentMembers) {
+        var verified = observed(original.original(), original.wire()).original().verified();
+        var expectedMembers = verified.indexMembers();
+        if (currentMembers.size() != expectedMembers.size()) {
+            throw new IllegalArgumentException("Retained official index lacks its exact original object members");
+        }
+        var ordered = currentMembers.stream().sorted(Comparator.comparing(ExactReceipt::uri)).toList();
+        if (!ordered.equals(expectedMembers.stream().sorted(Comparator.comparing(ExactReceipt::uri)).toList())) {
+            throw new IllegalArgumentException("Retained official index differs from its original object revisions");
+        }
+        return ordered;
+    }
+
     /** Compare the actual independently joined SDK observation, not a synthetic/caller-reported visibility ACK. */
     public static Observed observed(Observe original, LanceOfficialIndexObserveResult actual) {
         var proposal = original.prepared().request().proposal();

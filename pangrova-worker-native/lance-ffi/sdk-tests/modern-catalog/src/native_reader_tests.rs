@@ -2177,6 +2177,41 @@ fn official_search_stages_reopen_original_vector_and_text_candidates() {
         let oracle: Value = serde_json::from_slice(
             &std::fs::read(root.join("official-search-evidence.json")).unwrap(),
         ).unwrap();
+        // This is a separate real two-index physical rewrite on a fixture copy.
+        // The compacted snapshot receives only exact DATA + original INDEX receipts.
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let compacted = open(input(&root, &oracle["compacted_snapshot"], &store).await).await.unwrap();
+        let compacted_sha = compacted.manifest_sha256;
+        assert_eq!(compacted.manifest.fragments.len(), 1);
+        let inventory = compacted.index_inventory_page(compacted_sha, 0, 3).await.unwrap();
+        assert_eq!(inventory.segments.len(), 2);
+        assert!(inventory.next_offset.is_none());
+        for (kind, key, query, expected) in [
+            (OfficialSearchKind::IvfFlatL2 { dimensions: 4 }, "vector",
+                OfficialSearchQuery::VectorL2 { values: vec![800.25, 0.0, 0.0, 0.0], k: 4 }, "vector_row_ids"),
+            (OfficialSearchKind::Utf8Bm25SimpleEnglishV15, "full_text",
+                OfficialSearchQuery::Bm25Match { text: "orchid".to_owned(), limit: 512 }, "full_text_row_ids"),
+        ] {
+            let proof = &oracle[key];
+            let id = uuid::Uuid::parse_str(proof["segment"].as_str().unwrap()).unwrap();
+            let field_id = i32::try_from(number(&proof["field_id"])).unwrap();
+            let segment = inventory.segments.iter().find(|segment| segment.uuid == id).unwrap();
+            assert!(segment.dataset_version < compacted.manifest.version);
+            let only_fragment = u32::try_from(compacted.manifest.fragments[0].id).unwrap();
+            assert_eq!(segment.fragment_bitmap.as_ref().unwrap().len(), 1);
+            assert!(segment.fragment_bitmap.as_ref().unwrap().contains(only_fragment));
+            let hit = compacted.query_official_search(compacted_sha, field_id, id, kind, &query).await.unwrap();
+            assert_eq!(hit.segment_uuid, id);
+            let ids = hit.batch.column_by_name(lance_core::ROW_ID).unwrap()
+                .as_any().downcast_ref::<arrow_array::UInt64Array>().unwrap();
+            let expected = oracle[expected].as_array().unwrap().iter().map(number).collect::<Vec<_>>();
+            if matches!(kind, OfficialSearchKind::IvfFlatL2 { .. }) {
+                assert_eq!(ids.values().as_ref(), expected.as_slice());
+            } else {
+                assert_eq!(ids.values().iter().copied().collect::<HashSet<_>>(),
+                    expected.into_iter().collect::<HashSet<_>>());
+            }
+        }
         for (kind, field_name, query, oracle_key) in [
             (OfficialSearchKind::IvfFlatL2 { dimensions: 4 }, "embedding",
                 OfficialSearchQuery::VectorL2 { values: vec![800.25, 0.0, 0.0, 0.0], k: 4 }, "vector_row_ids"),
@@ -2226,6 +2261,19 @@ fn official_search_stages_reopen_original_vector_and_text_candidates() {
             assert_eq!(stage.index.uuid, grant.index_uuid);
             assert!(!stage.index.results_are_row_addrs());
             assert_eq!(stage.frozen.source_manifest_sha256, source_sha);
+            assert!(source.manifest.index_section.is_none());
+            let declared = stage.index.files.as_ref().unwrap();
+            let expected_roster = declared.iter().map(|member| (
+                format!("_indices/{}/{}", grant.index_uuid, member.path), member.size_bytes,
+            )).collect::<std::collections::BTreeMap<_, _>>();
+            let actual_roster = stage.outputs().iter().map(|member| (
+                member.relative.clone(), member.size(),
+            )).collect::<std::collections::BTreeMap<_, _>>();
+            assert!(!expected_roster.is_empty());
+            assert_eq!(expected_roster.len(), declared.len());
+            assert_eq!(actual_roster.len(), stage.outputs().len());
+            assert_eq!(actual_roster, expected_roster);
+            assert_eq!(source.manifest_sha256, source_sha);
             let index_digest = official_index_details_sha256(&stage.index).unwrap();
             let mut candidates = source.objects.receipts.clone();
             for file in stage.outputs() {
