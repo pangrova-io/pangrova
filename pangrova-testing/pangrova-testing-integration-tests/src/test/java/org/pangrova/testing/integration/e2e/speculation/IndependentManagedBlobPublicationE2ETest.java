@@ -252,13 +252,27 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 assertThat(rows.next()).isFalse();
             }
         }
+        var held = gate.hold(objectPath, versionId);
+        verifyCancellationDuringVersionedMediaRead(processes, id, fingerprint, worker,
+                held, held::requireProviderResponse);
+    }
+
+    @FunctionalInterface
+    interface AwaitProviderResponse {
+        void await(Duration timeout) throws Exception;
+    }
+
+    static void verifyCancellationDuringVersionedMediaRead(IndependentLocalProcesses processes,
+            DatasetVersionId id, String fingerprint, org.pangrova.protocol.v2.WorkerExecutionIdentity worker,
+            AutoCloseable held, AwaitProviderResponse providerResponse) throws Exception {
+        var db = processes.metadataDataSource();
         var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
         var executor = java.util.concurrent.Executors.newFixedThreadPool(2);
         try {
             String readId;
             java.util.concurrent.Future<?> reader;
             java.util.concurrent.Future<Integer> closing;
-            try (var held = gate.hold(objectPath, versionId)) {
+            try (held) {
                 reader = executor.submit(() -> {
                     try (var http = processes.coordinatorClientBuilder().build()) {
                         var datasets = http.trainingDatasets();
@@ -270,7 +284,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                         return null;
                     }
                 });
-                held.requireProviderResponse(Duration.ofSeconds(15));
+                providerResponse.await(Duration.ofSeconds(15));
                 readId = outstandingBlobRead(db, id);
                 assertBlobReadRoot(db, readId, fingerprint);
                 assertThat(reader.isDone()).isFalse();
@@ -279,6 +293,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 await("cancellation entered while the immutable provider response is withheld")
                         .atMost(Duration.ofSeconds(10)).until(() -> blobReadState(db, readId).equals("CLOSING"));
                 assertThat(drainedBlobRead(db, readId)).isFalse();
+                assertThat(originalBlobReadRootDrained(db, readId, fingerprint)).isFalse();
             }
             assertThat(closing.get(20, java.util.concurrent.TimeUnit.SECONDS)).isEqualTo(204);
             reader.get(25, java.util.concurrent.TimeUnit.SECONDS);
@@ -287,6 +302,23 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                     .atMost(Duration.ofSeconds(35)).until(() -> drainedBlobRead(db, readId));
         } finally {
             executor.shutdownNow();
+        }
+    }
+
+    private static boolean originalBlobReadRootDrained(DataSource db, String readId, String fingerprint)
+            throws Exception {
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT drained_at IS NOT NULL FROM managed_source_task_read_roots
+                WHERE execution_id=? AND source_format='LANCE' AND fingerprint=?
+                """)) {
+            query.setString(1, readId);
+            query.setString(2, fingerprint);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                boolean drained = rows.getBoolean(1);
+                assertThat(rows.next()).isFalse();
+                return drained;
+            }
         }
     }
 
