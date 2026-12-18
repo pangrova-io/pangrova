@@ -3393,6 +3393,13 @@ file {
     field { name: "detail_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "detailSha256" }
     field { name: "dataset_manifest_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "datasetManifestSha256" }
     field { name: "exact_revision_scope_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "exactRevisionScopeSha256" }
+    field { name: "oss_read_scope" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceRetainedBlobResult.OssReadScope" json_name: "ossReadScope" }
+    nested_type {
+      name: "OssReadScope"
+      field { name: "server_side_encryption" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.OrdinaryOssWritePolicy.ServerSideEncryption" json_name: "serverSideEncryption" }
+      field { name: "kms_key_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "kmsKeyId" }
+      field { name: "enrolled_worker_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "enrolledWorkerId" }
+    }
   }
   message_type {
     name: "QualifiedNativeIndexRead"
