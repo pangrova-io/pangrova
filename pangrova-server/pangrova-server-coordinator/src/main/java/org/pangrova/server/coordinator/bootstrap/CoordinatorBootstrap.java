@@ -314,7 +314,10 @@ public final class CoordinatorBootstrap {
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
         query.start(processStore == null ? null : processStore.identity());
-        if (originalResultRelease != null) query.installOrdinaryQueryContinuation(originalResultRelease);
+        var resultRelease = snapshotOriginalResultRelease();
+        if (resultRelease != null) {
+            query.installOrdinaryQueryContinuation(resultRelease);
+        }
         var installedCompaction = lanceCompactionStartup == null ? compactionDeployment
                 : lanceCompactionStartup.activate(compactionDeployment, query, lanceCompactionCatalogs())
                         .withPaimonDynamicHash(compactionDeployment.paimonDynamicHash())
@@ -1066,6 +1069,10 @@ public final class CoordinatorBootstrap {
         blobFlightRole = new org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole(
                 org.pangrova.server.bootstrap.VerifiedDatasetDeployment.blobFlightWorkerId(verified),
                 verified.acceptance().acceptanceSha256(), verified.observedArtifacts().inventorySha256());
+    }
+
+    private synchronized CoordinatorOriginalResultRelease snapshotOriginalResultRelease() {
+        return originalResultRelease;
     }
 
     synchronized void configureOriginalResultContinuation(CoordinatorOriginalResultRelease release) {
