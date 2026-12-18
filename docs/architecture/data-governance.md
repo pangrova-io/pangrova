@@ -317,6 +317,23 @@ table-identity projection (`org.pangrova.metadata.governance`). V53 converges th
 CDC-prefixed tables into this authority. Rule definitions may be updated;
 execution results append history. During Coordinator assembly, the PostgreSQL provider checks that the canonical rule, identity and result relations resolve before exposing the store. The check reads no rows and creates no schema objects.
 
+Before applying V361 to an existing metadata database, check for duplicate
+rule names within the same bound table UUID. This preflight is read-only:
+
+```sql
+SELECT table_id, rule_name, COUNT(*) AS rule_count
+FROM quality_rules
+WHERE table_id IS NOT NULL
+GROUP BY table_id, rule_name
+HAVING COUNT(*) > 1;
+```
+
+If this query returns any rows, stop the upgrade. Have the rule owners
+identify the original definitions and agree on how to preserve them and
+their result history. Do not delete or rewrite rules automatically. V361
+rejects such duplicates rather than choosing a winner. This behavior was
+verified against isolated PostgreSQL fixtures, not production rule data.
+
 A producer's `resultId=0` requests a new database-issued identity, including
 across processes and store restarts. Existing explicit result IDs are preserved;
 a duplicate insert reports SQLSTATE `23505` and leaves the original result intact.
