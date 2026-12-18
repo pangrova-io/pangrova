@@ -14,6 +14,7 @@ import java.util.Optional;
 final class WorkerDatasetReleaseDeployment {
     private static final String COORDINATOR = "--dataset-coordinator-artifact";
     private static final String AWAIT = "--dataset-await-signed-release";
+    private static final String AWAIT_ICEBERG_MIXED = AWAIT + "=ICEBERG_RETAINED_MIXED_READ";
     private static final java.time.Duration STARTUP_WAIT = java.time.Duration.ofMinutes(2);
 
     private WorkerDatasetReleaseDeployment() {}
@@ -75,11 +76,8 @@ final class WorkerDatasetReleaseDeployment {
     /** An opt-in phased startup uses the same verifier and never starts a Worker before verification. */
     static Roles loadForStartup(String[] args, Runnable prepareOriginalIdentity)
             throws IOException, InterruptedException, GeneralSecurityException, URISyntaxException {
-        long flags = java.util.Arrays.stream(args).filter(AWAIT::equals).count();
-        if (flags > 1 || java.util.Arrays.stream(args).anyMatch(arg -> arg.startsWith(AWAIT + "="))) {
-            throw new IllegalArgumentException("Signed Dataset startup wait is a single flag");
-        }
-        if (flags == 0) {
+        var stagedRole = stagedRole(args);
+        if (stagedRole.isEmpty()) {
             var verified = load(args);
             if (verified.lanceSelected().isPresent()) {
                 throw new IOException("Selected OSS Dataset startup requires a freshly signed incarnation release");
@@ -101,10 +99,36 @@ final class WorkerDatasetReleaseDeployment {
         // The exact same accepted public key, artifacts and format validation as ordinary startup.
         var verified = load(args);
         requireUnchangedAnchor(trust, anchor);
-        if (verified.lanceSelected().isEmpty()) {
-            throw new IOException("Phased Dataset startup lacks the signed selected OSS role");
-        }
+        requireStagedRole(verified, stagedRole.orElseThrow());
         return verified;
+    }
+
+    static Optional<TrustedReleaseRole> stagedRole(String[] args) {
+        var flags = java.util.Arrays.stream(args).filter(arg -> arg.equals(AWAIT) || arg.startsWith(AWAIT + "="))
+                .toList();
+        if (flags.size() > 1) throw new IllegalArgumentException("Signed Dataset startup wait is a single flag");
+        if (flags.isEmpty()) return Optional.empty();
+        return Optional.of(switch (flags.get(0)) {
+            case AWAIT -> TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ;
+            case AWAIT_ICEBERG_MIXED -> TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ;
+            default -> throw new IllegalArgumentException("Unknown phased Dataset release role");
+        });
+    }
+
+    static void requireStagedRole(Roles verified, TrustedReleaseRole required) throws IOException {
+        switch (required) {
+            case LANCE_OSS_SELECTED_PARTITION_READ -> {
+                if (verified.lanceSelected().isEmpty()) {
+                    throw new IOException("Phased Dataset startup lacks the signed selected OSS role");
+                }
+            }
+            case ICEBERG_RETAINED_MIXED_READ -> {
+                if (verified.icebergMixedRead().isEmpty()) {
+                    throw new IOException("Phased Dataset startup lacks the signed Iceberg mixed READ role");
+                }
+            }
+            default -> throw new IllegalArgumentException("Unknown phased Dataset release role");
+        }
     }
 
     private static void requireUnchangedAnchor(Path trust, byte[] expected) throws IOException {

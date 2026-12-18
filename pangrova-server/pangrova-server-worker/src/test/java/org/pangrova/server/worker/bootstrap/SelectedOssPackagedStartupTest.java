@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.jar.JarEntry;
@@ -64,6 +65,33 @@ class SelectedOssPackagedStartupTest {
             throw new AssertionError("Ordinary startup must not prepare an early admission identity");
         });
         assertThat(roles.lanceSelected()).isEmpty();
+    }
+
+    @Test
+    void phasedStartupRequiresTheExplicitIndependentlySignedRole(@TempDir Path root) throws Exception {
+        String flag = "--dataset-await-signed-release";
+        String mixedFlag = flag + "=ICEBERG_RETAINED_MIXED_READ";
+        var lance = TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ;
+        var mixed = TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ;
+        assertThat(WorkerDatasetReleaseDeployment.stagedRole(new String[] {flag})).contains(lance);
+        assertThat(WorkerDatasetReleaseDeployment.stagedRole(new String[] {mixedFlag})).contains(mixed);
+        assertThatThrownBy(() -> WorkerDatasetReleaseDeployment.stagedRole(new String[] {flag, mixedFlag}))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> WorkerDatasetReleaseDeployment.stagedRole(
+                new String[] {flag + "=ICEBERG_RETAINED_EQUALITY_READ"})).isInstanceOf(IllegalArgumentException.class);
+        var signed = TrustedOfficialIndexWorkerReleaseTest.signed(root, mixed,
+                Set.of("ICEBERG112:MIXED_READ_V2:" + "a".repeat(64)));
+        var verified = new WorkerDatasetReleaseDeployment.Roles(Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), Optional.of(signed), Optional.empty(), Optional.empty());
+        WorkerDatasetReleaseDeployment.requireStagedRole(verified, mixed);
+        assertThatThrownBy(() -> WorkerDatasetReleaseDeployment.requireStagedRole(verified, lance))
+                .hasMessageContaining("lacks the signed selected OSS role");
+        var ordinary = WorkerDatasetReleaseDeployment.loadForStartup(new String[0], () -> {
+            throw new AssertionError("Ordinary startup must not prepare an admission identity");
+        });
+        assertThatThrownBy(() -> WorkerDatasetReleaseDeployment.requireStagedRole(ordinary, mixed))
+                .hasMessageContaining("lacks the signed Iceberg mixed READ role");
     }
 
     @Test
