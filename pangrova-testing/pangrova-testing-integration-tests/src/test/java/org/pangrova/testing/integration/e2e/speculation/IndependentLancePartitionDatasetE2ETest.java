@@ -188,8 +188,10 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 long before = acceptedVersion(db);
                 var expectedScores = compact ? Map.of(1L, 10L, 2L, 22L, 3L, 30L, 4L, 40L)
                         : Map.of(1L, 10L, 2L, 22L);
+                // The compaction probe is from the original second fragment, not a coincidentally unmoved row.
+                long probeId = compact ? 3L : 2L;
                 var original = PublishedLanceSchemaOracle.observeBtree(
-                        db, CATALOG, before, s3, oracle, false, expectedScores);
+                        db, CATALOG, before, s3, oracle, false, expectedScores, probeId);
                 processes.restartWithScalarIndexPair(original.manifest());
                 String ddl = "CREATE INDEX by_id ON " + SOURCE
                         + " (id) USING BTREE WITH ('storage'='format','snapshot'='" + before + "')";
@@ -198,11 +200,9 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 long selected = before + 1;
                 assertThat(acceptedVersion(db)).isEqualTo(selected);
                 var indexed = PublishedLanceSchemaOracle.observeBtree(
-                        db, CATALOG, selected, s3, oracle, true, expectedScores);
+                        db, CATALOG, selected, s3, oracle, true, expectedScores, probeId);
                 assertThat(indexed.rows()).isEqualTo(original.rows());
                 Optional<UUID> remappedSegment = Optional.empty();
-                // The compaction probe is from the original second fragment, not a coincidentally unmoved row.
-                long probeId = compact ? 3L : 2L;
                 if (compact) {
                     int originalFragments = btreeFragmentCount(oracle, selected);
                     assertThat(originalFragments).isGreaterThan(1);
@@ -210,7 +210,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     selected++;
                     assertThat(acceptedVersion(db)).isEqualTo(selected);
                     var rewritten = PublishedLanceSchemaOracle.observeBtree(
-                            db, CATALOG, selected, s3, oracle, true, expectedScores);
+                            db, CATALOG, selected, s3, oracle, true, expectedScores, probeId);
                     assertThat(rewritten.rows()).isEqualTo(indexed.rows());
                     // Verify the exact key projected by normal SQL below moved physically.
                     assertThat(rewritten.address(probeId)).isNotEqualTo(indexed.address(probeId));
@@ -218,7 +218,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     // Reopen the older index after publishing the replacement, not from a prior local cache.
                     var history = Files.createDirectory(oracle.resolve("retained"));
                     var retained = PublishedLanceSchemaOracle.observeBtree(
-                            db, CATALOG, selected - 1, s3, history, true, expectedScores);
+                            db, CATALOG, selected - 1, s3, history, true, expectedScores, probeId);
                     assertThat(retained.rows()).isEqualTo(indexed.rows());
                     assertThat(retained.address(probeId)).isEqualTo(indexed.address(probeId));
                     assertThat(btreeFragmentCount(history, selected - 1)).isEqualTo(originalFragments);

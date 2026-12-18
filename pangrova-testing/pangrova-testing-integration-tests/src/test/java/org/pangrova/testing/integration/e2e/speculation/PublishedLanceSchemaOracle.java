@@ -21,6 +21,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -57,7 +58,8 @@ final class PublishedLanceSchemaOracle {
     }
 
     static BtreeSnapshot observeBtree(DataSource database, String catalog, long version, S3Client s3,
-            Path parent, boolean indexed, Map<Long, Long> expectedScores) throws Exception {
+            Path parent, boolean indexed, Map<Long, Long> expectedScores, long probeId) throws Exception {
+        long probeScore = Objects.requireNonNull(expectedScores.get(probeId), "BTree probe must select a known row");
         var root = Files.createDirectory(parent.resolve(Long.toString(version)));
         copySnapshot(database, catalog, version, s3, root);
         var observed = LanceBtreeRowsOracle.readSnapshot(root, version, expectedScores);
@@ -77,13 +79,15 @@ final class PublishedLanceSchemaOracle {
                     index, = indices
                     assert (index["name"], index["type"], index["fields"]) == ("by_id", "BTree", ["id"]), index
                     assert set(index["fragment_ids"]) == {f.fragment_id for f in ds.get_fragments()}
-                scan = ds.scanner(columns=["score"], filter="id = 2")
+                probe_id, probe_score = int(sys.argv[4]), int(sys.argv[5])
+                scan = ds.scanner(columns=["score"], filter=f"id = {probe_id}")
                 plan = scan.explain_plan(True)
                 assert ("ScalarIndexQuery:" in plan) == indexed, plan
-                assert scan.to_table().to_pylist() == [{"score": 22}]
+                assert scan.to_table().to_pylist() == [{"score": probe_score}]
                 print("BTREE_FRAGMENT_COUNT", len(ds.get_fragments()))
                 print("Lance SDK", lance.__version__, plan)
-                """, root.toString(), Long.toString(version), Boolean.toString(indexed))
+                """, root.toString(), Long.toString(version), Boolean.toString(indexed),
+                Long.toString(probeId), Long.toString(probeScore))
                 .redirectErrorStream(true).redirectOutput(report.toFile()).start();
         return new BtreeSnapshot(checkedManifest(root, report, process, indexed), observed);
     }
