@@ -2,6 +2,8 @@ package org.pangrova.connector.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -31,6 +33,13 @@ public interface ConnectorMetadataScope extends ConnectorQueryAuthority {
 
     /** Only the actual trusted original input Query may select its private version-zero definition. */
     default Optional<OriginalInputDefinitionScope> originalInputDefinition() { return Optional.empty(); }
+
+    /** A live, policy-protected compiled selection, not a role or storage grant. */
+    default void requireProtectedExternalRead(
+            org.pangrova.connector.api.session.ConnectorSession session,
+            QualifiedTableName table, ConnectorReadSelection selection) {
+        throw new SecurityException("Missing original policy-protected external Iceberg selection");
+    }
 
     /** Releases retained metadata after physical drain; failed cleanup remains owned for retry. */
     ConnectorQueryCleanupResult cleanupMetadata();

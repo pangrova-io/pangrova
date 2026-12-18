@@ -16,6 +16,13 @@ public record ExternalIcebergReadSnapshot(SourceCatalogDeployment deployment, So
         UUID tableUuid, String tableRoot, String metadataUri, long snapshot, long sequence,
         String storageScopeSha256, String registrationSha256,
         List<ExternalTableMetadataFormat.MetadataReceipt> members) {
+    private static final String READ_IDENTITY_PREFIX = "iceberg-external-v161:";
+
+    /** Classifies an external binding for routing; this does not authorize any read. */
+    public static boolean isExternalRead(org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection) {
+        return selection.sourceIdentity().startsWith(READ_IDENTITY_PREFIX);
+    }
+
     public ExternalIcebergReadSnapshot {
         Objects.requireNonNull(deployment);
         Objects.requireNonNull(key);

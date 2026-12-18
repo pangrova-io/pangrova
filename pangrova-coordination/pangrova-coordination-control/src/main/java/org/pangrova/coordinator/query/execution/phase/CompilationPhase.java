@@ -173,9 +173,10 @@ public final class CompilationPhase implements QueryExecutionPhase {
         var selectedSession = overrides.isEmpty() ? session
                 : org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors.bind(
                         session, overrides, timeTravel == null ? Map.of() : timeTravel.discoveries());
-        if (externalSelectAuthorizer != null && timeTravel != null && ordinaryRead(timeTravel.parsedSql().statement())
-                && context.session().userIdentity() != null && !context.session().internalMaterializationExecution()
-                && session.getQueryAuthority().isPresent()) {
+        boolean hasOriginalExternalSelect = externalSelectAuthorizer != null && timeTravel != null
+                && ordinaryRead(timeTravel.parsedSql().statement()) && context.session().userIdentity() != null
+                && !context.session().internalMaterializationExecution() && session.getQueryAuthority().isPresent();
+        if (hasOriginalExternalSelect) {
             var original = session.getQueryAuthority().orElseThrow();
             selectedSession = org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors
                     .withExternalSelectCheck(selectedSession, (caller, table) -> {
@@ -205,8 +206,33 @@ public final class CompilationPhase implements QueryExecutionPhase {
                 plannedQuery, context.session());
         plannedQuery = currentCompiler.optimizeProtectedQuery(protectedPlan.plan(),
                 rewriteIsProven(protectedPlan, overrides, context.session()));
+        if (hasOriginalExternalSelect) bindProtectedExternalReads(context, plannedQuery);
         return context.withCompilation(currentCompiler, plannedQuery, preOptNames,
                 timeTravel == null ? null : timeTravel.parsedSql(), overrides, protectedPlan.policies());
+    }
+
+    private static void bindProtectedExternalReads(QueryExecutionContext context, PlannedQuery protectedPlan) {
+        var bindings = new java.util.LinkedHashMap<QualifiedTableName,
+                org.pangrova.connector.api.metadata.table.ConnectorReadSelection>();
+        for (var source : protectedPlan.splitSources()) {
+            var selected = source.readBinding();
+            if (selected.isPresent() && org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot
+                    .isExternalRead(selected.orElseThrow())) {
+                var table = source.relationAuthority().base();
+                var binding = selected.orElseThrow();
+                var previous = bindings.putIfAbsent(table, binding);
+                if (previous != null && !previous.equals(binding)) {
+                    throw new SecurityException("One external Iceberg table has unequal protected selections");
+                }
+            }
+        }
+        if (!bindings.isEmpty()) {
+            var owner = context.stateMachine();
+            if (context.session().queryAuthority().orElse(null) != owner.connectorAuthority()) {
+                throw new SecurityException("Protected external read compilation does not own the original query");
+            }
+            owner.bindProtectedExternalReads(bindings);
+        }
     }
 
     static Map<String, Long> mergeSnapshotOverrides(Map<String, Long> trusted, Map<String, Long> sql) {

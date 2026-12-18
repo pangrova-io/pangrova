@@ -339,6 +339,18 @@ public class QueryStateMachine {
         connectorAuthority.bindOriginalInputDefinition(scope);
     }
 
+    /** Freezes the authorized compilation's external read bindings on its original live query. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void bindProtectedExternalReads(java.util.Map<
+            org.pangrova.connector.api.metadata.table.QualifiedTableName,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection> reads) {
+        if (connectorAuthority == null || journalGrant == null || !hasJournalOwnership()
+                || connectorAdmissionClosed() || !connectorAuthority.queryId().equals(journalGrant.executionId())) {
+            throw new SecurityException("Protected external reads require the original durable query owner");
+        }
+        connectorAuthority.bindProtectedExternalReads(journalGrant, reads);
+    }
+
     public synchronized boolean hasConnectorAuthority() {
         return connectorAuthority != null;
     }

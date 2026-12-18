@@ -203,6 +203,18 @@ public final class SplitFetcher {
             Map<String, Long> snapshotOverrides, List<String> queryOutputColumns,
             QuerySession context, SplitSink sink, SplitPlanningBudget stage,
             Optional<MaterializationScanScope> materialization) {
+        var protectedBinding = desc.readBinding();
+        if (protectedBinding.isPresent() && org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot
+                .isExternalRead(protectedBinding.orElseThrow())) {
+            var session = SessionContextConverter.toConnectorSession(context, desc.catalogName(), desc.schemaName());
+            var owner = org.pangrova.connector.api.metadata.ConnectorMetadataScope.require(
+                    session.getQueryAuthority().orElseThrow());
+            try (var operation = owner.enterOperation()) {
+                owner.requireProtectedExternalRead(session, desc.relationAuthority().base(),
+                        protectedBinding.orElseThrow());
+                throw new UnsupportedOperationException("External Iceberg requires its qualified Native dispatch");
+            }
+        }
         var expectedCatalog = materialization.map(scope ->
                 RetainedScanEvidence.require(scope.readScope(), desc).catalogSha256())
                 .or(() -> context.snapshotReadFence().map(fence ->
