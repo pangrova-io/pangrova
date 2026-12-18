@@ -114,6 +114,44 @@ class WorkerCatalogRetirementTest {
         }
     }
 
+    @Test
+    void linkageFailureKeepsTheRetiringOwnerRetryableUntilItsOriginalDrainCompletes() throws Exception {
+        try (var fixture = new Fixture(root, -1, false)) {
+            var first = acquire(fixture, "a");
+            var active = acquire(fixture, "b");
+            try {
+                try {
+                    assertThatThrownBy(() -> fixture.registry.acquireCatalog(fixture.binding("c"), TENANT))
+                            .hasMessageContaining("active task leases");
+                    assertThat(fixture.events()).containsExactly("a:created", "b:created");
+                } finally {
+                    fixture.registry.releaseCatalog(first);
+                }
+
+                var blocked = fixture.registry.acquireCatalog(fixture.binding("c"), TENANT);
+                try {
+                    assertThatThrownBy(() -> WorkerCatalogRegistry.awaitCatalog(blocked))
+                            .isInstanceOf(LinkageError.class).hasMessage("Fixture connector shutdown linkage failure");
+                } finally {
+                    fixture.registry.releaseCatalog(blocked);
+                }
+                assertThat(fixture.events()).containsExactly("a:created", "b:created", "a:shutdown-1");
+
+                var repeated = acquire(fixture, "b");
+                try {
+                    assertThat(repeated).isSameAs(active);
+                } finally {
+                    fixture.registry.releaseCatalog(repeated);
+                }
+                fixture.registry.releaseCatalog(acquire(fixture, "c"));
+                assertThat(fixture.events()).containsExactly("a:created", "b:created",
+                        "a:shutdown-1", "a:shutdown-2", "a:closed", "c:created");
+            } finally {
+                fixture.registry.releaseCatalog(active);
+            }
+        }
+    }
+
     private static WorkerCatalogRegistry.CatalogEntry acquire(Fixture fixture, String catalog) {
         var entry = fixture.registry.acquireCatalog(fixture.binding(catalog), TENANT);
         try {

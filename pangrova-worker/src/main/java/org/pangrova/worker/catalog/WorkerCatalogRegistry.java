@@ -184,7 +184,7 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         try {
             entry.shutdown.shutdown();
             removeClosedEntry(entry);
-        } catch (RuntimeException failure) {
+        } catch (RuntimeException | LinkageError failure) {
             synchronized (catalogLock) {
                 if (retiringCatalogs.contains(entry)) entry.retirementRetryable = true;
             }

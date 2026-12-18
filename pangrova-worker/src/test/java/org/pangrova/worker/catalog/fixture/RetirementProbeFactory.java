@@ -80,6 +80,7 @@ public final class RetirementProbeFactory implements ConnectorFactory {
             int attempt = ++attempts;
             event("shutdown-" + attempt);
             if (attempt == 1 && pause != null) waitForResume(Path.of(pause));
+            if (failures == -1 && attempt == 1) throw new LinkageError("Fixture connector shutdown linkage failure");
             if (attempt <= failures) throw new IllegalStateException("Transient catalog shutdown failure");
             event("closed");
         }
