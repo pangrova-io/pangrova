@@ -17,10 +17,12 @@ import org.pangrova.connector.api.metadata.table.RetainedLogicalRowIdentity;
 
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
+import java.util.function.Function;
 
 /** Ordered logical declarations shared by V0 DDL and exact published schema intents. */
 final class LanceSchemaEvolutionPlan {
@@ -114,18 +116,35 @@ final class LanceSchemaEvolutionPlan {
             throw new UnsupportedOperationException("Published VECTOR field evolution requires its own exact contract");
         }
         var originalColumns = accepted.columns().stream().map(LanceColumn::metadata).toList();
-        var profile = NativeDatasetSchemaProfile.STANDARD;
-        var base = control.schemaFingerprint(session, originalColumns, profile);
-        if (!MessageDigest.isEqual(base, accepted.schemaFence())) {
-            // An explicit VECTOR declaration alone is not a physical profile. Legacy LIST
-            // and fixed-list storage remain distinct; resolve by the actual immutable fence.
-            profile = NativeDatasetSchemaProfile.ORDINARY_VECTOR;
-            base = control.schemaFingerprint(session, originalColumns, profile);
-            if (!MessageDigest.isEqual(base, accepted.schemaFence())) {
-                throw new IllegalArgumentException("Published VECTOR schema differs from its original physical fence");
-            }
-        }
+        var profile = originalSchemaProfile(accepted, requested ->
+                control.schemaFingerprint(session, originalColumns, requested));
         return control.schemaFingerprint(session, targetColumns, profile);
+    }
+
+    private static NativeDatasetSchemaProfile originalSchemaProfile(LanceTableHandle accepted,
+            Function<NativeDatasetSchemaProfile, byte[]> observe) {
+        var standard = NativeDatasetSchemaProfile.STANDARD;
+        if (MessageDigest.isEqual(observe.apply(standard), accepted.schemaFence())) return standard;
+        // A VECTOR declaration alone cannot select a physical profile. Match the accepted fence.
+        var vector = NativeDatasetSchemaProfile.ORDINARY_VECTOR;
+        if (accepted.columns().stream().anyMatch(column -> column.type() == PangrovaType.VECTOR)
+                && MessageDigest.isEqual(observe.apply(vector), accepted.schemaFence())) return vector;
+        throw new IllegalArgumentException("Published schema differs from its original physical fence");
+    }
+
+    static SourceSchemaEvolutionIntent observeNullableAddition(ConnectorSession session,
+            NativeDatasetControlPlane control, String executionId, LanceCatalogStore.Snapshot accepted,
+            ConnectorTableMetadata.Column column, int fieldId) {
+        var beforeColumns = accepted.table().columns().stream().map(LanceColumn::metadata).toList();
+        var target = add(accepted.table(), column, Map.of());
+        var observed = new EnumMap<NativeDatasetSchemaProfile, NativeDatasetInputSchema>(
+                NativeDatasetSchemaProfile.class);
+        var profile = originalSchemaProfile(accepted.table(), requested ->
+                observed.computeIfAbsent(requested, key -> control.inputSchema(session, beforeColumns, key))
+                        .physicalSchemaSha256());
+        var afterColumns = target.columns().stream().map(LanceColumn::metadata).toList();
+        return nullableAdditionIntent(executionId, accepted, column, fieldId,
+                observed.get(profile), control.inputSchema(session, afterColumns, profile));
     }
 
     /**

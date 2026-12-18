@@ -90,6 +90,15 @@ public interface NativeDatasetControlPlane {
         throw new UnsupportedOperationException("Native input schema observation is not available");
     }
 
+    /** Observe the same exact input and physical fence under an admitted ordinary schema profile. */
+    default NativeDatasetInputSchema inputSchema(ConnectorSession session,
+            List<ConnectorTableMetadata.Column> columns, NativeDatasetSchemaProfile profile) {
+        if (profile != NativeDatasetSchemaProfile.STANDARD) {
+            throw new UnsupportedOperationException("Native input schema profile is not qualified");
+        }
+        return inputSchema(session, columns);
+    }
+
     /** Private explicit format metadata observation. The physical fence belongs to the
      * target manifest shape, while the returned logical schema is the producer input. */
     default NativeDatasetInputSchema managedBlobInputSchema(ConnectorSession session,

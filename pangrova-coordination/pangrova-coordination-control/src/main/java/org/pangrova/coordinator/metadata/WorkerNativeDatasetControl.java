@@ -752,7 +752,18 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     @Override
     public org.pangrova.connector.api.metadata.NativeDatasetInputSchema inputSchema(
             ConnectorSession session, List<ConnectorTableMetadata.Column> columns) {
-        return inputSchema(session, columns, List.of());
+        return inputSchema(session, columns, org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD);
+    }
+
+    @Override
+    public org.pangrova.connector.api.metadata.NativeDatasetInputSchema inputSchema(
+            ConnectorSession session, List<ConnectorTableMetadata.Column> columns,
+            org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile) {
+        switch (profile) {
+            case STANDARD, ORDINARY_VECTOR -> { }
+            default -> throw new IllegalArgumentException("Published ordinary input schema profile is unsupported");
+        }
+        return inputSchema(session, columns, List.of(), profile);
     }
 
     @Override
@@ -767,12 +778,14 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .filter(selected::contains).toList().equals(names)) {
             throw new IllegalArgumentException("Managed Blob fields must follow the exact declared schema order");
         }
-        return inputSchema(session, columns, names);
+        return inputSchema(session, columns, names,
+                org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD);
     }
 
     private org.pangrova.connector.api.metadata.NativeDatasetInputSchema inputSchema(
-            ConnectorSession session, List<ConnectorTableMetadata.Column> columns, List<String> managedBlobColumns) {
-        var observed = schemaObservation(session, columns, true, managedBlobColumns);
+            ConnectorSession session, List<ConnectorTableMetadata.Column> columns, List<String> managedBlobColumns,
+            org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile) {
+        var observed = schemaObservation(session, columns, true, managedBlobColumns, profile);
         if (observed.getInputArrowSchemaIpc().isEmpty()
                 || !ProtocolChecksums.sha256(observed.getInputArrowSchemaIpc())
                         .equals(observed.getInputArrowSchemaSha256())) {

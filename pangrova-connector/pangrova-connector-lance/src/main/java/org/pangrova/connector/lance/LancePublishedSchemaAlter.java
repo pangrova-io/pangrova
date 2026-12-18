@@ -109,12 +109,9 @@ record LancePublishedSchemaAlter(LanceCatalogStore store, NativeDatasetControlPl
 
     private SourceSchemaEvolutionIntent reserve(String executionId, LanceCatalogStore.Snapshot base,
             ConnectorTableMetadata.Column column) {
-        var next = LanceSchemaEvolutionPlan.add(selected, column, Map.of());
         int id = fields(base).nextFieldId().orElseThrow(() -> new UnsupportedOperationException(
                 "Published ADD requires the SDK's non-reusable field allocation boundary"));
-        var before = control.inputSchema(session, selected.columns().stream().map(LanceColumn::metadata).toList());
-        var after = control.inputSchema(session, next.columns().stream().map(LanceColumn::metadata).toList());
-        var intent = LanceSchemaEvolutionPlan.nullableAdditionIntent(executionId, base, column, id, before, after);
+        var intent = LanceSchemaEvolutionPlan.observeNullableAddition(session, control, executionId, base, column, id);
         store.recordSchemaEvolutionIntent(intent);
         return intent;
     }
