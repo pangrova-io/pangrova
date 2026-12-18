@@ -19,9 +19,11 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.ExternalIcebergReadDiscovery;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalTableMetadata;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
@@ -446,13 +448,38 @@ final class ExternalTableMetadataControl {
      * Checks the current V161 row against the original issued task, without opening a connector or storage.
      * The key must be taken from the protected, post-policy SELECT relation, not parsed from a wire source name.
      */
-    void requireCurrentIssuedIcebergRead(CatalogDescriptor catalog, SourceTableKey originalKey, TaskRequest issued)
+    void requireCurrentIssuedIcebergRead(CatalogRegistry catalogs, ExecutionAnchor anchor, TaskRequest issued)
             throws IOException {
+        var source = IcebergMixedReadQualification.requireExternalAdmissionShape(issued);
+        var security = issued.getSecurity();
+        var marker = source.getExternalIcebergRead();
+        var catalog = source.getCatalog().getCatalogName();
+        var snapshot = source.getFileDetail().getIceberg().getSnapshotId();
+        var registrationSha256 = HexFormat.of().formatHex(marker.getRegistrationSha256().toByteArray());
+        var scope = requireOriginalIssuedTable(anchor, security, catalog, source.getSourceId(),
+                snapshot, registrationSha256);
+        var descriptor = catalogs.requireVisibleDescriptor(scope.catalog(), security.getTenantId());
+        var key = new SourceTableKey(security.getTenantId(), new SchemaTableName(scope.schema(), scope.table()));
+        requireCurrentIssuedIcebergRead(descriptor, key, issued, source);
+        if (!scope.equals(requireOriginalIssuedTable(anchor, security, catalog, source.getSourceId(),
+                snapshot, registrationSha256))) {
+            throw new SecurityException("Original policy-protected external Iceberg relation changed");
+        }
+    }
+
+    private QualifiedTableName requireOriginalIssuedTable(ExecutionAnchor anchor,
+            org.pangrova.protocol.v2.SecurityContext security, String catalog, String source,
+            long snapshot, String registrationSha256) {
+        return dependencies.queries().requireIssuedReadTable(anchor, security.getTenantId(), security.getPrincipal(),
+                catalog, source, snapshot, registrationSha256);
+    }
+
+    private void requireCurrentIssuedIcebergRead(CatalogDescriptor catalog, SourceTableKey originalKey,
+            TaskRequest issued, DataSplit source) throws IOException {
         if (!"iceberg".equals(catalog.provider()) || !catalog.allowedTenants().isEmpty()
                 && !catalog.allowedTenants().contains(originalKey.tenant())) {
             throw new SecurityException("External Iceberg issuance requires its original authorized catalog");
         }
-        var source = IcebergMixedReadQualification.requireExternalAdmissionShape(issued);
         var declaration = new SourceCatalogDeclaration(
                 new SourceCatalogDeployment(catalog.name(), catalog.incarnationId(), catalog.revision()),
                 catalog.provider(), catalog.properties(), catalog.allowedTenants(), catalog.storageContract());

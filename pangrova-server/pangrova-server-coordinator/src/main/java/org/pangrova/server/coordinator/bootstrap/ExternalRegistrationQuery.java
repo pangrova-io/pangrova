@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -110,6 +111,22 @@ final class ExternalRegistrationQuery {
         };
         current.run();
         return current;
+    }
+
+    /** Resolve only the original protected relation from the live QueryManager query. */
+    QualifiedTableName requireIssuedReadTable(ExecutionAnchor anchor, String tenant, String principal,
+            String catalog, String source, long snapshot, String registrationSha256) {
+        var state = dependencies.queries().apply(anchor.executionId());
+        if (state == null || state.getSql() == null || !ordinaryRead(parser.parse(state.getSql()))
+                || !dependencies.currentExecution().test(anchor)) {
+            throw new SecurityException("External Iceberg issuance requires the original durable SELECT");
+        }
+        var table = state.requireIssuedExternalTable(anchor, tenant, principal, catalog, source,
+                snapshot, registrationSha256);
+        if (dependencies.queries().apply(anchor.executionId()) != state) {
+            throw new SecurityException("Original external Iceberg query owner changed");
+        }
+        return table;
     }
 
     private static boolean ordinaryRead(org.pangrova.parser.api.ast.Statement statement) {

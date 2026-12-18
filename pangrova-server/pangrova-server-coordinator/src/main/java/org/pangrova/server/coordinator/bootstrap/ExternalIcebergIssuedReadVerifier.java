@@ -4,6 +4,7 @@ import org.pangrova.coordination.api.membership.WorkerRegistrationIdentity;
 import org.pangrova.coordinator.enums.ScheduledTaskState;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
@@ -13,6 +14,7 @@ import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.scheduler.api.enums.HealthState;
 
+import java.io.IOException;
 import java.security.MessageDigest;
 import java.util.List;
 import java.util.Objects;
@@ -27,23 +29,29 @@ final class ExternalIcebergIssuedReadVerifier {
     private final Supplier<List<WorkerInfo>> registeredWorkers;
     private final LongSupplier controlEpoch;
     private final IcebergMixedReadQualification qualification;
+    private final CatalogRegistry catalogs;
+    private final ExternalTableMetadataControl metadata;
 
     ExternalIcebergIssuedReadVerifier(JdbcQueryStateJournal journal, ExecutionAnchorStore anchors,
             CoordinatorTaskTracker tracker, Supplier<List<WorkerInfo>> registeredWorkers,
-            LongSupplier controlEpoch, IcebergMixedReadQualification qualification) {
+            LongSupplier controlEpoch, IcebergMixedReadQualification qualification,
+            CatalogRegistry catalogs, ExternalTableMetadataControl metadata) {
         this.journal = Objects.requireNonNull(journal);
         this.anchors = Objects.requireNonNull(anchors);
         this.tracker = Objects.requireNonNull(tracker);
         this.registeredWorkers = Objects.requireNonNull(registeredWorkers);
         this.controlEpoch = Objects.requireNonNull(controlEpoch);
         this.qualification = Objects.requireNonNull(qualification);
+        this.catalogs = Objects.requireNonNull(catalogs);
+        this.metadata = Objects.requireNonNull(metadata);
     }
 
     /**
      * The existing private transport must authenticate the peer independently. The prepared READ must already
      * have passed the original SELECT and frozen external-source policy; this verifier cannot grant either.
      */
-    void requireOriginal(WorkerRegistrationIdentity authenticated, TaskAdmissionSealRequest locator) {
+    void requireOriginal(WorkerRegistrationIdentity authenticated, TaskAdmissionSealRequest locator)
+            throws IOException {
         Objects.requireNonNull(authenticated, "authenticated registered Worker");
         Objects.requireNonNull(locator, "exact original task seal");
         var attempt = locator.getAttempt();
@@ -61,7 +69,9 @@ final class ExternalIcebergIssuedReadVerifier {
                 attempt.getTaskId(), worker.workerId(), locator.toByteArray())
                 .orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
         requireSameIssuedFact(context, committed, worker, locator);
-        // Recheck the currently enrolled Worker and exact entered attempt after the journal round trip.
+        // Only the tracker-owned full request may name the protected query and current registration.
+        metadata.requireCurrentIssuedIcebergRead(catalogs, owner, entered.request().taskRequest());
+        // Recheck the Worker and exact entered attempt after both durable lookups.
         var currentWorker = requireRegistered(authenticated);
         var current = requireEntered(locator, currentWorker);
         var latestOwner = anchors.current(attempt.getQueryOrJobId())
