@@ -1,6 +1,7 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
 import org.pangrova.filesystem.api.blob.ManagedFileRevision;
 import org.pangrova.protocol.stage.RetainedStageFileExchange;
@@ -30,17 +31,40 @@ public final class WorkerRetainedStageFileSource implements WorkerRetainedStageF
         if (!coordinator.test(peer)) throw new IOException("Retained FILE Coordinator identity is not qualified");
         var opened = control.exchange(RetainedStageFileExchange.CLAIM, command, RetainedStageFileExchange.Opened.class,
                 RetainedStageFileExchange.MAX_BYTES);
-        var admission = opened.require(command);
-        var identity = admission.identity();
-        var reference = ExactManagedFileReference.parse(opened.locator(), opened.mimeType(),
-                identity.revision().sizeBytes(), identity.contentSha256());
-        var revision = new ManagedFileRevision(identity.filePublication(), reference.object(), opened.mimeType(),
-                identity.revision());
-        var grant = new WorkerRetainedStageFileReader.Grant(command, admission, reference, revision);
+        return bindOpenedClaim(opened, command, this::acknowledge);
+    }
+
+    @FunctionalInterface
+    interface ClaimAcknowledgement {
+        void send(String path, RetainedStageFileWindow original) throws IOException;
+    }
+
+    static WorkerRetainedStageFileReader.Claim bindOpenedClaim(RetainedStageFileExchange.Opened opened,
+            RetainedStageFileWindow command, ClaimAcknowledgement acknowledgements) throws IOException {
+        if (!opened.window().equals(command)) {
+            // No proof that this request's claim was opened. Do not close a substitute invocation.
+            throw new IOException("Retained FILE reply differs from its original window");
+        }
+        final WorkerRetainedStageFileReader.Grant grant;
+        try {
+            var admission = opened.require(command);
+            var identity = admission.identity();
+            var reference = ExactManagedFileReference.parse(opened.locator(), opened.mimeType(),
+                    identity.revision().sizeBytes(), identity.contentSha256());
+            var revision = new ManagedFileRevision(identity.filePublication(), reference.object(), opened.mimeType(),
+                    identity.revision());
+            grant = new WorkerRetainedStageFileReader.Grant(command, admission, reference, revision);
+        } catch (IOException | RuntimeException | Error failure) {
+            // CLAIM was acknowledged for this exact original request. A local bind failure
+            // must close that claim even though the reader has not acquired a local task.
+            ResourceCloser.closeOnFailure(failure,
+                    () -> acknowledgements.send(RetainedStageFileExchange.CLOSE, command));
+            throw failure;
+        }
         return new WorkerRetainedStageFileReader.Claim() {
             @Override public WorkerRetainedStageFileReader.Grant current() {
                 try {
-                    acknowledge(RetainedStageFileExchange.CHECK, command);
+                    acknowledgements.send(RetainedStageFileExchange.CHECK, command);
                     return grant;
                 } catch (IOException failure) {
                     throw new java.io.UncheckedIOException(failure);
@@ -48,7 +72,7 @@ public final class WorkerRetainedStageFileSource implements WorkerRetainedStageF
             }
 
             @Override public void close() throws IOException {
-                acknowledge(RetainedStageFileExchange.CLOSE, command);
+                acknowledgements.send(RetainedStageFileExchange.CLOSE, command);
             }
         };
     }
