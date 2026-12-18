@@ -386,6 +386,43 @@ class TrainingDatasetReadServiceTest {
     }
 
     @Test
+    void ossFlightSelectsOnlyItsOwnSignedWorkerWithoutRestQualification() {
+        var restWorker = TestWorkerInfoBuilder.active("rest", "host-rest", 8080, 9090);
+        var flightWorker = TestWorkerInfoBuilder.active("flight", "host-flight", 8081, 9091);
+        String inventory = org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                flightWorker.capabilityInventory().toByteArray());
+        var flight = new TrainingDatasetReadService.BlobFlightRole("flight", "a".repeat(64), inventory);
+        var s3 = new TrainingDatasetReadService.BlobFlightRole("rest", "b".repeat(64), inventory);
+        var grantChecks = new java.util.ArrayList<WorkerInfo>();
+        var selector = new WorkerSelector() {
+            @Override public WorkerInfo select(String tenant) {
+                throw new AssertionError("Blob admission must use the independently qualified Worker");
+            }
+
+            @Override public WorkerInfo selectMatching(String tenant,
+                    java.util.function.Predicate<WorkerInfo> requirement) {
+                assertThat(tenant).isEqualTo("tenant");
+                return List.of(restWorker, flightWorker).stream().filter(requirement).findFirst().orElseThrow();
+            }
+
+            @Override public StageResourceGrant computeResourceLimit(int parallelism, int stages, WorkerInfo worker) {
+                grantChecks.add(worker);
+                return StageResourceGrant.newBuilder().setCpuSlots(1).setNativeMemoryBytes(64).setShuffleBufferBytes(4)
+                        .setObjectStoreReadBytes(
+                                org.pangrova.protocol.catalog.NativeLanceBlobCodec.MAX_OBJECT_READ_BYTES).build();
+            }
+        };
+        var admitted = TrainingDatasetReadService.requireBlobFlightRole(true, Optional.of(flight), Optional.of(s3));
+        assertThat(TrainingDatasetReadService.selectBlobFlightCandidate(selector, "tenant", admitted, ignored -> true))
+                .isSameAs(flightWorker);
+        assertThat(grantChecks).containsExactly(flightWorker);
+        assertThatThrownBy(() -> TrainingDatasetReadService.requireBlobFlightRole(true, Optional.empty(),
+                Optional.of(s3))).hasMessageContaining("own Blob Flight qualification");
+        assertThat(TrainingDatasetReadService.requireBlobFlightRole(false, Optional.empty(), Optional.of(s3)))
+                .isEqualTo(s3);
+    }
+
+    @Test
     void physicalReceiptRetainsTheExactActivatedReadAndPageScope() {
         var now = REQUEST.expiresAt();
         var lease = TrainingDatasetLifecycleStore.ReadRequest.snapshot(REQUEST.key(), MANIFEST, REQUEST.principal(),

@@ -822,27 +822,31 @@ public final class TrainingDatasetReadService {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
         var held = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
         var oss = TrainingDatasetStatementService.BlobStorage.OSS.matches(held.source().location());
-        var release = (oss ? ossBlobFlightRole : blobFlightRole).orElseThrow(
-                () -> new IllegalStateException("Original provider lacks its own Blob Flight qualification"));
-        var selected = oss ? authorizePublicBlobWindow(lease.key(), lease.manifestSha256(), window, read.session())
-                : statements.retainedBlobSource(lease.key(), read.session(), lease.manifestSha256(),
+        var release = requireBlobFlightRole(oss, ossBlobFlightRole, blobFlightRole);
+        var session = read.session();
+        var policy = statements.servingPolicy();
+        Predicate<CapabilityInventory> capability = inventory -> oss || policy.supportsPublicS3BlobRead(inventory);
+        var selector = workerPlacement.get();
+        var originalCandidate = new AtomicReference<WorkerInfo>();
+        var selected = oss
+                ? statements.publicRetainedBlobSource(lease.key(), session, lease.manifestSha256(), window.column(),
+                        TrainingDatasetStatementService.BlobStorage.OSS,
+                        authorized -> originalCandidate.set(selectBlobFlightCandidate(selector,
+                                authorized.session().tenantId(), release, capability)))
+                : statements.retainedBlobSource(lease.key(), session, lease.manifestSha256(),
                         window.column(), Optional.of(this::requirePublicPhysical));
         var context = selected.context();
         var source = context.selector().name();
-        var session = read.session();
         var binding = selected.selection();
         if (!binding.handle().supportsBlobWindow(window.column(), window.rowId())) {
             throw new IllegalArgumentException("Unsupported Dataset Blob field or stable row ID");
         }
         var identity = binding.schemaIdentity().map(field -> field.tableIdentity())
                 .or(binding.handle()::tableIdentity).orElseThrow();
-        var policy = statements.servingPolicy();
-        var selector = workerPlacement.get();
-        long required = org.pangrova.protocol.catalog.NativeLanceBlobCodec.MAX_OBJECT_READ_BYTES;
-        var candidate = selectPageCandidate(selector, session.tenantId(), required,
-                inventory -> release.supports(inventory) && (oss || policy.supportsPublicS3BlobRead(inventory)),
-                worker -> worker.workerId().equals(release.workerId()) && worker.workerExecutionIdentity() != null);
-        var placement = recheckPageWorker(selector, candidate, required);
+        var candidate = oss ? Objects.requireNonNull(originalCandidate.get())
+                : selectBlobFlightCandidate(selector, session.tenantId(), release, capability);
+        var placement = recheckPageWorker(selector, candidate,
+                org.pangrova.protocol.catalog.NativeLanceBlobCodec.MAX_OBJECT_READ_BYTES);
         var worker = placement.worker();
         var incarnation = Objects.requireNonNull(worker.workerExecutionIdentity());
         var target = new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
@@ -868,6 +872,20 @@ public final class TrainingDatasetReadService {
         pending.retainedBlobFlight = new RetainedBlobFlightRead(selected, planned, release, incarnation);
         return issuePhysicalPage(state, lease, worker, task,
                 () -> DatasetReadLineage.bindRetainedBlob(state, selected));
+    }
+
+    static BlobFlightRole requireBlobFlightRole(boolean oss, Optional<BlobFlightRole> ossFlight,
+            Optional<BlobFlightRole> s3Flight) {
+        return (oss ? ossFlight : s3Flight).orElseThrow(
+                () -> new IllegalStateException("Original provider lacks its own Blob Flight qualification"));
+    }
+
+    static WorkerInfo selectBlobFlightCandidate(WorkerSelector selector, String tenant, BlobFlightRole release,
+            Predicate<CapabilityInventory> capability) {
+        return selectPageCandidate(selector, tenant,
+                org.pangrova.protocol.catalog.NativeLanceBlobCodec.MAX_OBJECT_READ_BYTES,
+                inventory -> release.supports(inventory) && capability.test(inventory),
+                worker -> worker.workerId().equals(release.workerId()) && worker.workerExecutionIdentity() != null);
     }
 
     /** Whether this release can serve public singleton windows, independent of a caller's authorization. */
