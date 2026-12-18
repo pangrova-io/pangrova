@@ -188,17 +188,17 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 assertThat(assertMetadata(reopened, snapshots)).isEqualTo(manifest);
                 assertSealed(db, manifest, allocated);
                 String observationLog = processes.coordinatorLog();
-                String source = System.getProperty("pangrova.e2e.dataset.test-source");
+                var source = LocalRuntimeArtifacts.optionalFixtureReleaseSourceCommit();
                 String python = System.getProperty("pangrova.e2e.dataset.python");
-                if (python != null && source == null) {
+                if (python != null && source.isEmpty()) {
                     throw new IllegalArgumentException("The installed client requires the signed role fixture");
                 }
-                if (source != null) {
+                if (source.isPresent()) {
                     String plan = allocated.get(0).planSha256();
                     var formats = new java.util.TreeSet<String>();
                     formats.add("LANCE");
                     wholeCatalogs.values().forEach(format -> formats.add(format.toUpperCase(java.util.Locale.ROOT)));
-                    processes.restartWithPhysicalVectorAcceptance(source, String.join(":", formats),
+                    processes.restartWithPhysicalVectorAcceptance(source.orElseThrow(), String.join(":", formats),
                             manifest, plan, verified);
                     PhysicalVectorAcceptance.verify(processes, manifest, plan, allocated.stream()
                             .map(DatasetPhysicalSplitPlan.Checkpoint::token).toList(), expected);
@@ -307,9 +307,9 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
 
     private static void verifyPublicExport(IndependentLocalProcesses processes, Map<String, String> snapshots,
             List<Long> expected, Path terminal, Path compute) throws Exception {
-        String source = System.getProperty("pangrova.e2e.dataset.test-source");
+        var source = LocalRuntimeArtifacts.optionalFixtureReleaseSourceCommit();
         String python = System.getProperty("pangrova.e2e.dataset.python");
-        if (source == null) {
+        if (source.isEmpty()) {
             if (python != null) throw new IllegalArgumentException("Installed client requires signed role fixture");
             return;
         }
@@ -319,7 +319,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         var mapper = JsonMapperFactory.shared();
         MaterializedDatasetQualificationMain.write(ranges, Map.of("terminal", mapper.readTree(terminal.toFile()),
                 "compute", mapper.readTree(compute.toFile()), "projection", List.of("id"), "start", 1));
-        processes.restartWithMaterializedAcceptance(source, Map.of(
+        processes.restartWithMaterializedAcceptance(source.orElseThrow(), Map.of(
                 TrustedReleaseRole.DATASET_TERMINAL_EXPORT, terminal,
                 TrustedReleaseRole.DATASET_COMPUTE_EXPORT, compute,
                 TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED, ranges));

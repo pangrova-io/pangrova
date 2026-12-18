@@ -37,8 +37,9 @@ class LocalRuntimeArtifactsTest {
     private static final String IMAGE_ID = "pangrova.e2e.image-id";
     private static final String IMAGE_PROVENANCE = "pangrova.e2e.local.image-provenance";
     private static final String SOURCE_COMMIT = "pangrova.e2e.local.source-commit";
+    private static final String LINKED_SOURCE_COMMIT = "pangrova.e2e.dataset.test-source";
     private static final List<String> PROPERTY_NAMES = List.of(LIB_DIR, NATIVE_LIB, JAR_MANIFEST,
-            IMAGE_ID, IMAGE_PROVENANCE, SOURCE_COMMIT, ISOLATED);
+            IMAGE_ID, IMAGE_PROVENANCE, SOURCE_COMMIT, ISOLATED, LINKED_SOURCE_COMMIT);
     private static final byte[] NATIVE_BYTES = "release-native-bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8);
 
     @TempDir
@@ -81,6 +82,26 @@ class LocalRuntimeArtifactsTest {
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> LocalRuntimeArtifacts.fixtureReleaseSourceCommit(true, null, "A".repeat(40)))
                 .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void publicVerificationIsOptionalOnlyForUnsignedPlainLocalRuns() {
+        assertThat(LocalRuntimeArtifacts.optionalFixtureReleaseSourceCommit()).isEmpty();
+
+        String revision = "a".repeat(40);
+        System.setProperty(IMAGE_ID, "image");
+        assertThatThrownBy(LocalRuntimeArtifacts::optionalFixtureReleaseSourceCommit)
+                .isInstanceOf(IllegalStateException.class);
+        System.setProperty(SOURCE_COMMIT, revision);
+        assertThat(LocalRuntimeArtifacts.optionalFixtureReleaseSourceCommit()).contains(revision);
+
+        System.clearProperty(SOURCE_COMMIT);
+        System.clearProperty(IMAGE_ID);
+        System.setProperty(ISOLATED, "true");
+        assertThatThrownBy(LocalRuntimeArtifacts::optionalFixtureReleaseSourceCommit)
+                .isInstanceOf(IllegalStateException.class);
+        System.setProperty(LINKED_SOURCE_COMMIT, revision);
+        assertThat(LocalRuntimeArtifacts.optionalFixtureReleaseSourceCommit()).contains(revision);
     }
 
     @BeforeEach

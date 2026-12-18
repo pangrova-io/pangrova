@@ -45,6 +45,21 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
         return source;
     }
 
+    /** Plain local SDK smoke tests may omit signing. Packaged and isolated modes must not. */
+    static Optional<String> optionalFixtureReleaseSourceCommit() {
+        if (!imageMode() && !isolatedCandidate()
+                && System.getProperty("pangrova.e2e.dataset.test-source") == null) {
+            return Optional.empty();
+        }
+        return Optional.of(fixtureReleaseSourceCommit());
+    }
+
+    private static boolean imageMode() {
+        return System.getProperty(IMAGE_ID) != null
+                || System.getProperty(IMAGE_PROVENANCE) != null
+                || System.getProperty(SOURCE_COMMIT) != null;
+    }
+
     private static boolean isolatedCandidate() {
         return switch (System.getProperty(ISOLATED_CANDIDATE, "false")) {
             case "true" -> true;
@@ -56,9 +71,7 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
     static LocalRuntimeArtifacts fromRequiredProperties() throws Exception {
         Platform platform = Platform.current();
         boolean isolatedCandidate = isolatedCandidate();
-        boolean imageMode = System.getProperty(IMAGE_ID) != null
-                || System.getProperty(IMAGE_PROVENANCE) != null
-                || System.getProperty(SOURCE_COMMIT) != null;
+        boolean imageMode = imageMode();
         if (isolatedCandidate && imageMode) {
             throw new IllegalStateException("Use a local Release stage for the isolated connector candidate");
         }
