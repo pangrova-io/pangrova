@@ -495,6 +495,73 @@ class ExactSourceReadContractTest {
         return new ExactObjectRevision(provider, SCOPE, KEY, version, SIZE);
     }
 
+    @Test
+    void externallyMarkedOssMixedReadRequiresItsOwnExactWorkerAndRegistrationCohort() {
+        String root = "oss://bucket/warehouse";
+        var data = revision(StorageType.OSS, "original-data");
+        var base = ExactSourceReadContract.attachIceberg(split(root + "/file.parquet"), data, root);
+        var equalityRevision = new ExactObjectRevision(
+                StorageType.OSS, SCOPE, "warehouse/equality.parquet", "original-equality", SIZE);
+        var positionRevision = new ExactObjectRevision(
+                StorageType.OSS, SCOPE, "warehouse/position.parquet", "original-position", SIZE);
+        var equality = DeleteFileDetail.newBuilder().setDeleteType(DeleteFileType.DELETE_FILE_TYPE_EQUALITY)
+                .setOpaqueLocation(root + "/equality.parquet").setFileSize(SIZE).setDataSequenceNumber(2)
+                .addEqualityFieldIds(7).addEqualityFields("id")
+                .setEqualityDependency(IcebergEqualityDependency.newBuilder()
+                        .setOriginalRevision(ObjectRevisionCodec.encode(equalityRevision))
+                        .setContentSha256(ByteString.copyFrom(new byte[32]))
+                        .addFields(IcebergEqualityPhysicalField.newBuilder().setFieldId(7)
+                                .setDataColumn("id").setDeleteColumn("id"))).build();
+        var position = DeleteFileDetail.newBuilder().setDeleteType(DeleteFileType.DELETE_FILE_TYPE_POSITION)
+                .setOpaqueLocation(root + "/position.parquet").setFileSize(SIZE)
+                .setDataSequenceNumber(2).setRecordCount(1);
+        position.getPositionDependencyBuilder().setOriginalRevision(ObjectRevisionCodec.encode(positionRevision))
+                .setContentSha256(ByteString.copyFrom(new byte[32])).setDataRecordCount(5);
+        var deletes = List.of(equality, position.build());
+        var marker = org.pangrova.protocol.v2.ExternalIcebergReadRegistration.newBuilder()
+                .setExternalRoot(root).setRegistrationId("fixture-registration")
+                .setRegistrationSha256(ByteString.copyFrom(new byte[32]));
+        var external = ExactSourceReadContract.sealExternalIcebergMixedCandidate(base, deletes, marker.build());
+        var managed = ExactSourceReadContract.sealIcebergMixedCandidate(base, deletes);
+        var request = CanonicalTaskRequestTestFixture.builder("task", "query", TaskKind.TASK_KIND_READ, new byte[]{1})
+                .addSplits(external);
+        request.getResourceGrantBuilder().setObjectStoreReadBytes(3 * SIZE).setNativeMemoryBytes(8L * 1024 * 1024);
+        var worker = new WorkerExecutionIdentity("11111111-1111-1111-1111-111111111111",
+                "22222222-2222-2222-2222-222222222222");
+        request.getAttemptBuilder().setWorkerExecutionIdentity(worker.toProto());
+        String tenant = request.getSecurity().getTenantId();
+        var managedRole = new IcebergMixedReadQualification(
+                java.util.Set.of(IcebergMixedReadQualification.cohort(managed, tenant, worker)),
+                "a".repeat(64), "b".repeat(64));
+        var externalRole = new IcebergMixedReadQualification(
+                java.util.Set.of(IcebergMixedReadQualification.externalCohort(external, tenant, worker)),
+                "a".repeat(64), "b".repeat(64));
+
+        assertThat(externalRole.requireOriginalExternalTask(request.build(), worker)).isEqualTo(external);
+        assertThat(externalRole.supports(managed, tenant, worker)).isFalse();
+        assertThat(managedRole.supportsExternal(external, tenant, worker)).isFalse();
+        assertThat(externalRole.supportsExternal(external, "different-tenant", worker)).isFalse();
+        assertThatThrownBy(() -> managedRole.requireOriginalExternalTask(request.build(), worker))
+                .hasMessageContaining("accepted Worker cohort");
+        assertThatThrownBy(() -> CanonicalTaskRequests.requireTaskReadersSupported(request.build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        var later = new WorkerExecutionIdentity(worker.admissionDomainId(),
+                "33333333-3333-3333-3333-333333333333");
+        var restarted = request.clone();
+        restarted.getAttemptBuilder().setWorkerExecutionIdentity(later.toProto());
+        assertThatThrownBy(() -> externalRole.requireOriginalExternalTask(restarted.build(), later))
+                .hasMessageContaining("accepted Worker cohort");
+        var other = ExactSourceReadContract.sealExternalIcebergMixedCandidate(
+                base, deletes, marker.setRegistrationId("other-registration").build());
+        assertThatThrownBy(() -> externalRole.requireOriginalExternalTask(
+                request.clone().clearSplits().addSplits(other).build(), worker))
+                .hasMessageContaining("accepted Worker cohort");
+        var combined = request.clone().addSplits(managed);
+        combined.getResourceGrantBuilder().setObjectStoreReadBytes(6 * SIZE);
+        assertThatThrownBy(() -> externalRole.requireOriginalExternalTask(combined.build(), worker))
+                .hasMessageContaining("original retained source");
+    }
+
     private static DataSplit split(String location) {
         var file = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
                 "iceberg", "lake.db.records", "1", location, location, 0, SIZE, Map.of(),

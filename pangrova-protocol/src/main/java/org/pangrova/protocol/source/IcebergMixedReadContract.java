@@ -1,6 +1,7 @@
 package org.pangrova.protocol.source;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.DeleteFileDetail;
 import org.pangrova.protocol.v2.TaskKind;
@@ -21,6 +22,17 @@ public final class IcebergMixedReadContract {
 
     /** Checks the grant using policy limits supplied by the independently installed reader, not the request. */
     public static DataSplit requireTask(TaskRequest task, long maximumPositionRows, long reservedEqualityBytes) {
+        return requireTask(task, maximumPositionRows, reservedEqualityBytes, false);
+    }
+
+    /** Checks the same original grant, with every split marked for the same external OSS registration. */
+    public static DataSplit requireExternalTask(
+            TaskRequest task, long maximumPositionRows, long reservedEqualityBytes) {
+        return requireTask(task, maximumPositionRows, reservedEqualityBytes, true);
+    }
+
+    private static DataSplit requireTask(TaskRequest task, long maximumPositionRows, long reservedEqualityBytes,
+            boolean external) {
         var grant = task.getResourceGrant();
         long memory = grant.getNativeMemoryBytes();
         if (task.getTaskKind() != TaskKind.TASK_KIND_READ || task.getSplitsCount() == 0
@@ -37,7 +49,8 @@ public final class IcebergMixedReadContract {
         long rows = maximumPositionRows;
         for (var split : task.getSplitsList()) {
             IcebergEqualityReadContract.requireSameSource(source, split);
-            var revision = hasPositions(split) ? ExactSourceReadContract.inspectIcebergMixedCandidate(split)
+            var revision = external ? requireExternalSplit(split)
+                    : hasPositions(split) ? ExactSourceReadContract.inspectIcebergMixedCandidate(split)
                     : IcebergEqualityReadContract.isCandidate(split)
                             ? ExactSourceReadContract.inspectIcebergEqualityCandidate(split)
                             : ExactSourceReadContract.require(split);
@@ -53,6 +66,14 @@ public final class IcebergMixedReadContract {
             }
         }
         return source;
+    }
+
+    private static org.pangrova.common.file.ExactObjectRevision requireExternalSplit(DataSplit split) {
+        var revision = ExactSourceReadContract.inspectExternalIcebergMixedCandidate(split);
+        if (revision.provider() != StorageType.OSS) {
+            throw new IllegalArgumentException("External Iceberg mixed READ requires original OSS objects");
+        }
+        return revision;
     }
 
     private static long chargeBytes(long remaining, long bytes) {

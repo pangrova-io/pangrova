@@ -161,7 +161,8 @@ public final class TrustedReleaseEvidence {
                 throw new IllegalArgumentException("Expected independent retained Iceberg equality cohorts");
             }
             if (role == TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ && cohorts.stream()
-                    .anyMatch(cohort -> !cohort.matches("ICEBERG112:MIXED_READ_V2:[0-9a-f]{64}"))) {
+                    .anyMatch(cohort -> !cohort.matches(
+                            "ICEBERG112:(?:MIXED_READ_V2|EXTERNAL_V161_MIXED_READ_V1):[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Expected independent retained Iceberg mixed READ cohorts");
             }
             if ((role == TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON
