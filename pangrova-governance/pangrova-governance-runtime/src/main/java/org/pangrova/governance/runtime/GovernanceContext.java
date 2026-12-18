@@ -60,6 +60,7 @@ public class GovernanceContext implements AutoCloseable {
 
     /** Schedules persisted rules after the query-owned quality executor is installed. */
     public int schedulePersistedRules() {
+        if (cronScheduler.usesDiscovery()) return 0;
         var rules = ruleStore.getAllEnabledRules();
         rules.forEach(cronScheduler::scheduleRule);
         LOG.info("action=quality_rules_scheduled count={}", rules.size());

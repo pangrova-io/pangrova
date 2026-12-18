@@ -92,6 +92,27 @@ class JdbcQualityRuleStoreIntegrationTest extends ContainerTestBase {
     }
 
     @Test
+    void schedulingPageObservesDisabledIdsAndProvesGapsWithinTheOriginalPrimaryKeyRange() throws SQLException {
+        var writer = initializedStore(dataSource);
+        var reader = initializedStore(dataSource);
+        Instant now = Instant.parse("2026-01-01T00:00:00Z");
+        writer.saveRule(rule(11, "first", true, now, now));
+        writer.saveRule(rule(22, "disabled", false, now, now));
+        writer.saveRule(rule(44, "last", true, now, now));
+
+        assertThat(reader.schedulingHorizon()).isEqualTo(44L);
+        var first = reader.schedulingPage(0L, 44L, 2);
+        assertThat(first.lastVisited()).isEqualTo(22L);
+        assertThat(first.observedIds()).containsExactly(11L, 22L);
+        assertThat(first.rules()).extracting(DataQualityRule::enabled).containsExactly(true, false);
+
+        assertThat(writer.deleteRule(44L)).isTrue();
+        var retired = reader.schedulingPage(first.lastVisited(), 44L, 2);
+        assertThat(retired.lastVisited()).isEqualTo(44L);
+        assertThat(retired.observedIds()).isEmpty();
+    }
+
+    @Test
     void initializationFailureIsStructuredAndPreservesSqlCause() throws SQLException {
         // The schema exists, but the schema owner has not initialized it.
         // Opening the production provider must leave it empty and preserve PostgreSQL's cause.

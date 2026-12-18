@@ -21,6 +21,7 @@ import org.pangrova.governance.runtime.quality.CronScheduler;
 import org.pangrova.governance.runtime.quality.DataQualityAlerter;
 import org.pangrova.governance.runtime.quality.GovernanceStatementHandler;
 import org.pangrova.governance.runtime.quality.LogAlertChannel;
+import org.pangrova.governance.runtime.quality.QualityScheduleDiscovery;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.coordinator.query.statement.ControlledTableMaintenance;
 import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
@@ -285,13 +286,20 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         var audit = new JdbcGovernanceAuditTrail(dataSource);
         CronScheduler cronScheduler = scheduledTerm == null
                 ? new CronScheduler(handler, this::isMaintenanceLeader, audit)
-                : CronScheduler.forScheduledHandler(rule -> scheduledTerm.get().flatMap(term -> {
-                    var runner = scheduledQualityRunner.get();
-                    if (runner == null) return Optional.empty();
-                    return handler.handleScheduledRule(rule,
-                            new org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor(
-                                    runner.forScheduledTerm(term)));
-                }), this::isMaintenanceLeader, audit);
+                : CronScheduler.forScheduledHandler((rule, observedEpoch) -> scheduledTerm.get()
+                        .filter(term -> term.epoch() == observedEpoch).flatMap(term -> {
+                            var runner = scheduledQualityRunner.get();
+                            if (runner == null) return Optional.empty();
+                            return handler.handleScheduledRule(rule,
+                                    new org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor(
+                                            runner.forScheduledTerm(term)));
+                        }), this::isMaintenanceLeader, audit);
+        if (scheduledTerm != null) {
+            var discovery = new QualityScheduleDiscovery(ruleStore, cronScheduler, () ->
+                    isMaintenanceLeader() && scheduledQualityRunner.get() != null
+                            ? scheduledTerm.get().map(ScheduledQualityTerm::epoch).orElse(0L) : 0L);
+            catalogMaintenance.setQualityDiscovery(discovery::tick);
+        }
         governanceModule = new GovernanceContext(new GovernanceDeps(
                 lineageEmitter, handler, null, cronScheduler, ruleStore, columnTagService));
         try {
@@ -594,6 +602,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     private void closeGovernance() {
+        catalogMaintenance.setQualityDiscovery(null);
         try {
             closeModule(governanceModule, "governance");
         } finally {

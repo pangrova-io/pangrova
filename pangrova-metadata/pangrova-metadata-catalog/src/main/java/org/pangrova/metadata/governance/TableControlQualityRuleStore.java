@@ -78,6 +78,30 @@ public final class TableControlQualityRuleStore implements QualityRuleStore {
     }
 
     @Override
+    public long schedulingHorizon() {
+        return storage.schedulingHorizon();
+    }
+
+    @Override
+    public SchedulePage schedulingPage(long after, long through, int limit) {
+        var page = storage.schedulingPage(after, through, limit);
+        var resolved = new java.util.ArrayList<DataQualityRule>();
+        for (var rule : page.rules()) {
+            if (!rule.enabled() || rule.schedule() == null || rule.schedule().isBlank()) {
+                // A durable disabled/unset binding only cancels its timer and grants no read.
+                resolved.add(rule);
+            } else {
+                try {
+                    resolved.add(at(rule, current(rule.tableId(), true)));
+                } catch (AccessDeniedException notCurrent) {
+                    // Still observed in this page. Do not confuse failed authority with an absent rule.
+                }
+            }
+        }
+        return new SchedulePage(page.lastVisited(), page.observedIds(), resolved);
+    }
+
+    @Override
     public void saveResult(QualityCheckResult result) {
         if (result.tableId() == null || tables.findById(result.tableId()).isEmpty()) throw unbound();
         storage.getRule(result.ruleId()).ifPresent(rule -> {

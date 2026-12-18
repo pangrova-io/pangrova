@@ -202,6 +202,40 @@ public final class JdbcQualityRuleStore implements IdentityQualityRuleStore {
     }
 
     @Override
+    public long schedulingHorizon() {
+        try (var connection = dataSource.getConnection();
+                var statement = connection.prepareStatement(
+                        "SELECT rule_id FROM quality_rules ORDER BY rule_id DESC LIMIT 1");
+                var rows = statement.executeQuery()) {
+            return rows.next() ? rows.getLong(1) : 0L;
+        } catch (SQLException failure) {
+            throw new QualityRuleStoreException("Failed to read the quality scheduling horizon", failure);
+        }
+    }
+
+    @Override
+    public SchedulePage schedulingPage(long after, long through, int limit) {
+        if (after < 0 || through <= after || limit <= 0 || limit > MAX_SCHEDULE_PAGE) {
+            throw new IllegalArgumentException("Invalid quality scheduling page range");
+        }
+        try (var connection = dataSource.getConnection();
+                var statement = connection.prepareStatement("""
+                        SELECT * FROM quality_rules WHERE rule_id > ? AND rule_id <= ?
+                        ORDER BY rule_id LIMIT ?
+                        """)) {
+            statement.setLong(1, after);
+            statement.setLong(2, through);
+            statement.setInt(3, limit);
+            var rules = collectRules(statement);
+            var ids = rules.stream().map(DataQualityRule::ruleId).toList();
+            long visited = rules.size() == limit ? ids.get(ids.size() - 1) : through;
+            return new SchedulePage(visited, ids, rules);
+        } catch (SQLException failure) {
+            throw new QualityRuleStoreException("Failed to read the bounded quality scheduling page", failure);
+        }
+    }
+
+    @Override
     public void saveResult(QualityCheckResult result) {
         Objects.requireNonNull(result, "result must not be null");
         try (Connection conn = dataSource.getConnection()) {

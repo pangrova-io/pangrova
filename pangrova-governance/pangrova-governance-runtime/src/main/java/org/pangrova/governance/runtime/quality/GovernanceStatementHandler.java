@@ -70,10 +70,15 @@ public class GovernanceStatementHandler {
             QualityRuleExecutor scheduledExecutor) {
         Objects.requireNonNull(scheduledExecutor, "scheduledExecutor");
         return ruleStore.getRule(scheduled.ruleId()).filter(DataQualityRule::enabled)
-                .filter(current -> Objects.equals(scheduled.schedule(), current.schedule())
-                        && Objects.equals(scheduled.tableId(), current.tableId())
-                        && Objects.equals(scheduled.executionIdentity(), current.executionIdentity()))
+                .filter(current -> sameScheduledBinding(scheduled, current))
                 .map(rule -> executeAndAlert(rule, scheduledExecutor));
+    }
+
+    static boolean sameScheduledBinding(DataQualityRule first, DataQualityRule second) {
+        return first.ruleId() == second.ruleId()
+                && Objects.equals(first.schedule(), second.schedule())
+                && Objects.equals(first.tableId(), second.tableId())
+                && Objects.equals(first.executionIdentity(), second.executionIdentity());
     }
 
     /** Rejects a reloaded rule whose caller or table owner changed before execution. */
