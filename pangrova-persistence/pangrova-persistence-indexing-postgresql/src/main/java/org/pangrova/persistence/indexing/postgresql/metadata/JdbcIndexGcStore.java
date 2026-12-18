@@ -71,9 +71,9 @@ final class JdbcIndexGcStore extends JdbcIndexMetadataStoreBase {
         super(dataSource);
     }
 
-    List<NativeRetiredPublication> pollNativeRetiredPublications(Instant cutoff, int limit) {
+    List<NativeRetiredPublication> pollNativeRetiredPublications(String tenantId, Instant cutoff, int limit) {
         try (var connection = dataSource().getConnection()) {
-            return JdbcNativeIndexRetiredOutputs.poll(connection, cutoff, limit);
+            return JdbcNativeIndexRetiredOutputs.poll(connection, tenantId, cutoff, limit);
         } catch (SQLException failure) {
             throw new MetastoreException("Failed to discover retired Native index publications", failure);
         }

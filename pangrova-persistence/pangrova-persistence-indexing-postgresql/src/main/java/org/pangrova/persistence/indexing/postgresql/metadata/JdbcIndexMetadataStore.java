@@ -572,8 +572,8 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     }
 
     @Override
-    public List<NativeRetiredPublication> pollNativeRetiredPublications(Instant cutoff, int limit) {
-        return gcStore.pollNativeRetiredPublications(cutoff, limit);
+    public List<NativeRetiredPublication> pollNativeRetiredPublications(String tenantId, Instant cutoff, int limit) {
+        return gcStore.pollNativeRetiredPublications(tenantId, cutoff, limit);
     }
 
     @Override

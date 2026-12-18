@@ -170,6 +170,11 @@ class CoordinatorNativeIndexRetirementDeploymentTest {
                     resolved.incrementAndGet();
                     return Map.of("access-key-id", "fixture-only", "secret-access-key", "fixture-only");
                 });
+        assertThat(owner.tenantId()).isEqualTo(tenant);
+        var otherTenant = new NativeRetiredPublication("different-tenant", job.artifactId(), 7, "pin", jobId,
+                source, "snapshot", "b".repeat(64));
+        assertThatThrownBy(() -> owner.requireOriginal(otherTenant)).isInstanceOf(IllegalStateException.class);
+        assertThat(resolved).hasValue(0);
         var publication = new NativeRetiredPublication(tenant, job.artifactId(), 7, "pin", jobId,
                 source, "snapshot", "b".repeat(64));
         var location = owner.requireOriginal(publication);

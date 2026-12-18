@@ -51,6 +51,11 @@ final class TrustedNativeIndexRetirement implements OriginalRetirementRoute {
     }
 
     @Override
+    public String tenantId() {
+        return geometry.tenant();
+    }
+
+    @Override
     public ObjectLocation requireOriginal(NativeRetiredPublication publication) {
         if (!geometry.tenant().equals(publication.tenantId())) throw invalid();
         var job = jobs.findJob(publication.tenantId(), publication.jobId())

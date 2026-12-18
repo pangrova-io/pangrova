@@ -54,7 +54,8 @@ final class JdbcNativeIndexRetiredOutputs {
             SELECT d.tenant_id,m.index_id,m.generation,p.pin_owner,j.job_id,
                    m.source_id,m.source_snapshot,m.manifest_sha256
             """ + RETIRED_COHORT + """
-                AND m.retired_at<=? AND j.native_index_reclaimed_at IS NULL AND m.object_count>0
+                AND d.tenant_id=? AND m.retired_at<=?
+                AND j.native_index_reclaimed_at IS NULL AND m.object_count>0
                 AND (p.cleanup_retry_at IS NULL OR p.cleanup_retry_at<=CURRENT_TIMESTAMP)
                 AND EXISTS (SELECT 1 FROM artifact_build_outputs o
                     WHERE o.tenant_id=j.tenant_id AND o.job_id=j.job_id)
@@ -86,13 +87,15 @@ final class JdbcNativeIndexRetiredOutputs {
 
     private JdbcNativeIndexRetiredOutputs() {}
 
-    static List<NativeRetiredPublication> poll(Connection connection, Instant cutoff, int limit) throws SQLException {
-        if (limit < 1 || limit > MAX_PAGE_SIZE) {
+    static List<NativeRetiredPublication> poll(Connection connection, String tenantId, Instant cutoff, int limit)
+            throws SQLException {
+        if (tenantId == null || tenantId.isBlank() || limit < 1 || limit > MAX_PAGE_SIZE) {
             throw new IllegalArgumentException("Native retirement discovery requires a bounded page");
         }
         try (var query = connection.prepareStatement(POLL)) {
-            org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant(query, 1, cutoff);
-            query.setInt(2, limit);
+            query.setString(1, tenantId);
+            org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant(query, 2, cutoff);
+            query.setInt(3, limit);
             var found = new ArrayList<NativeRetiredPublication>();
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {

@@ -26,8 +26,9 @@ public final class NativeIndexRetirementSweep {
     private static final int PUBLICATIONS_PER_PASS = 8;
     private static final int OUTPUTS_PER_PAGE = 4;
 
-    @FunctionalInterface
     public interface OriginalRetirementRoute {
+        /** The tenant enrolled by the same immutable signed retirement deployment. */
+        String tenantId();
         /**
          * Resolve the currently authorized exact storage route from the original durable
          * publication and independently verified retirement role, never from an object URI.
@@ -37,16 +38,23 @@ public final class NativeIndexRetirementSweep {
 
     private final IndexMetadataStore store;
     private final OriginalRetirementRoute authority;
+    private final String tenantId;
 
+    /** Creates a sweep bounded to the tenant enrolled by the verified retirement authority. */
     public NativeIndexRetirementSweep(IndexMetadataStore store, OriginalRetirementRoute authority) {
         this.store = Objects.requireNonNull(store);
         this.authority = Objects.requireNonNull(authority);
+        this.tenantId = Objects.requireNonNull(authority.tenantId());
+        if (tenantId.isBlank()) throw new IllegalArgumentException("Native retirement requires a qualified tenant");
     }
 
     void run(Instant cutoff, Runnable requireCurrent) {
         requireCurrent.run();
-        for (var publication : store.pollNativeRetiredPublications(cutoff, PUBLICATIONS_PER_PASS)) {
+        for (var publication : store.pollNativeRetiredPublications(tenantId, cutoff, PUBLICATIONS_PER_PASS)) {
             requireCurrent.run();
+            if (!tenantId.equals(publication.tenantId())) {
+                throw new SecurityException("Native retirement discovery crossed its qualified tenant");
+            }
             try {
                 store.withIndexLifecycleLock(publication.indexId(), () -> retirePage(publication, requireCurrent));
             } catch (CancellationException lostOwner) {

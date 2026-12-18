@@ -73,8 +73,8 @@ public interface IndexCleanup {
         return true; // A store without a Native retirement authority cannot admit purge.
     }
 
-    /** Bounded read-only discovery; the original owner must claim and recheck before object I/O. */
-    default List<NativeRetiredPublication> pollNativeRetiredPublications(Instant cutoff, int limit) {
+    /** Bounded discovery within the installed tenant; the original owner must claim and recheck before I/O. */
+    default List<NativeRetiredPublication> pollNativeRetiredPublications(String tenantId, Instant cutoff, int limit) {
         return List.of();
     }
 
