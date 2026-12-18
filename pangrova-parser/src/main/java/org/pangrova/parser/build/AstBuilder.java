@@ -490,6 +490,28 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override public Statement visitMergeIntoStatement(PangrovaSqlParser.MergeIntoStatementContext ctx) {
         return withLocation((MergeStatement) dml.visitMergeInto(ctx.mergeInto()), ctx);
     }
+    @Override
+    public Statement visitCreateDataQualityRuleStatement(PangrovaSqlParser.CreateDataQualityRuleStatementContext ctx) {
+        var rule = ctx.createDataQualityRule();
+        return new org.pangrova.parser.api.ast.statement.DataQualityStatement.Create(
+                extractIdentifierText(rule.ruleName), visitQualifiedName(rule.qualifiedName()),
+                (Expression) visit(rule.expression()), extractIdentifierText(rule.severity),
+                Optional.ofNullable(rule.message).map(token -> stripQuotes(token.getText())),
+                Optional.ofNullable(rule.schedule).map(token -> stripQuotes(token.getText())));
+    }
+
+    @Override
+    public Statement visitShowDataQualityRulesStatement(PangrovaSqlParser.ShowDataQualityRulesStatementContext ctx) {
+        return new org.pangrova.parser.api.ast.statement.DataQualityStatement.Show(
+                visitQualifiedName(ctx.showDataQualityRules().qualifiedName()));
+    }
+
+    @Override
+    public Statement visitRunDataQualityCheckStatement(PangrovaSqlParser.RunDataQualityCheckStatementContext ctx) {
+        return new org.pangrova.parser.api.ast.statement.DataQualityStatement.Run(
+                visitQualifiedName(ctx.runDataQualityCheck().qualifiedName()));
+    }
+
     @Override public Statement visitCreateIndexStatement(PangrovaSqlParser.CreateIndexStatementContext ctx) {
         return (CreateIndexStatement) extDdl.visitCreateIndex(ctx.createIndex());
     }

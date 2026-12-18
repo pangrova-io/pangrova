@@ -70,16 +70,12 @@ class SqlQualityRuleExecutorTest {
     }
 
     @Test
-    void AdapterValidationFailureBecomesFailedCheckWithoutFabricatedCounts() {
+    void adapterValidationFailurePropagatesWithoutFabricatedCounts() {
         var executor = new SqlQualityRuleExecutor((request, subject) -> {
             throw new GovernanceQueryException(request.expression(), "invalid scalar expression");
         });
-        var result = executor.execute(rule("col IN (SELECT col FROM other)", true));
-        assertThat(result.tableId()).isEqualTo(rule("unused", true).tableId());
-        assertThat(result.passed()).isFalse();
-        assertThat(result.totalRows()).isZero();
-        assertThat(result.failedRows()).isZero();
-        assertThat(result.errorMessage()).isEqualTo("invalid scalar expression");
+        assertThatThrownBy(() -> executor.execute(rule("col IN (SELECT col FROM other)", true)))
+                .isInstanceOf(GovernanceQueryException.class).hasMessage("invalid scalar expression");
     }
 
     @Test

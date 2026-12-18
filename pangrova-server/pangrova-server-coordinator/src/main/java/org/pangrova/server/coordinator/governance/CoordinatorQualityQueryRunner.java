@@ -21,7 +21,7 @@ import org.pangrova.transport.client.FlightResultFetcher;
 import org.pangrova.transport.client.ResultCursor;
 import org.pangrova.transport.client.schema.ColumnDescriptor;
 
-import java.math.BigDecimal;
+import org.pangrova.types.value.ColumnValue;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -43,7 +43,6 @@ import java.util.function.LongSupplier;
 public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunner {
 
     private static final long POLL_INTERVAL_MILLIS = 10L;
-    private static final long MIN_RESULT_WINDOW_MILLIS = 1_000L;
 
     private final QueryGateway queries;
     private final TenantResolver tenants;
@@ -109,15 +108,17 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             QuerySubmissionResult submission = queries.submit(queryId, sql, session);
             ResultEndpoint endpoint = awaitResult(queryId, sql, submission, started);
             long elapsedNanos = Math.max(0L, monotonicNanos.getAsLong() - started);
-            long remainingMillis = TimeUnit.NANOSECONDS.toMillis(
-                    Math.max(0L, timeout.toNanos() - elapsedNanos));
-            long deadlineEpochMs = clock.millis() + Math.max(MIN_RESULT_WINDOW_MILLIS, remainingMillis);
+            long remainingNanos = timeout.toNanos() - elapsedNanos;
+            if (remainingNanos <= 0L) {
+                throw cancelForFailure(queryId, new GovernanceQueryException(sql, "Quality query timed out"));
+            }
+            long deadlineEpochMs = clock.millis() + TimeUnit.NANOSECONDS.toMillis(remainingNanos);
             return read(request, sql, endpoint, deadlineEpochMs);
         } catch (GovernanceQueryException failure) {
             throw failure;
         } catch (RuntimeException failure) {
-            cancelQuietly(queryId);
-            throw new GovernanceQueryException(sql, "Quality query failed: " + failure.getMessage(), failure);
+            throw cancelForFailure(queryId, new GovernanceQueryException(sql,
+                    "Quality query failed: " + failure.getMessage(), failure));
         }
     }
 
@@ -135,8 +136,8 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
                 if (submission.state() == QueryState.CANCELLED) {
                     throw new GovernanceQueryException(sql, "Quality query was cancelled");
                 }
-                cancelQuietly(queryId);
-                throw new GovernanceQueryException(sql, "Quality query observer lost the issued query");
+                throw cancelForFailure(queryId,
+                        new GovernanceQueryException(sql, "Quality query observer lost the issued query"));
             }
             if (state == QueryState.FINISHED) {
                 ResultEndpoint endpoint = queries.endpoint(queryId).orElse(submission.resultEndpoint());
@@ -155,14 +156,13 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
                 throw new GovernanceQueryException(sql, "Quality query was cancelled");
             }
             if (monotonicNanos.getAsLong() - started >= budget) {
-                cancelQuietly(queryId);
-                throw new GovernanceQueryException(sql,
-                        "Quality query timed out after " + timeout.toMillis() + "ms");
+                throw cancelForFailure(queryId, new GovernanceQueryException(sql,
+                        "Quality query timed out after " + timeout.toMillis() + "ms"));
             }
             ThreadSleeper.sleepQuietly(POLL_INTERVAL_MILLIS);
             if (Thread.currentThread().isInterrupted()) {
-                cancelQuietly(queryId);
-                throw new GovernanceQueryException(sql, "Quality query wait was interrupted");
+                throw cancelForFailure(queryId,
+                        new GovernanceQueryException(sql, "Quality query wait was interrupted"));
             }
         }
     }
@@ -171,12 +171,13 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
         return new GovernanceQueryException(sql, "Quality query failed: " + detail);
     }
 
-    private void cancelQuietly(String queryId) {
+    private GovernanceQueryException cancelForFailure(String queryId, GovernanceQueryException failure) {
         try {
             queries.cancel(queryId);
-        } catch (RuntimeException ignored) {
-            // The original execution failure is the actionable error.
+        } catch (RuntimeException cancellationFailure) {
+            failure.addSuppressed(cancellationFailure);
         }
+        return failure;
     }
 
     private QualityQueryResult read(QualityReadRequest request, String sql,
@@ -199,8 +200,8 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
         if (!cursor.next()) {
             throw new GovernanceQueryException(sql, "Quality count query returned no rows");
         }
-        long totalRows = requireCount(cursor.value(totalIndex), "total_rows", sql);
-        long failedRows = requireCount(cursor.value(failedIndex), "failed_rows", sql);
+        long totalRows = requireCount(ColumnValue.of(cursor.value(totalIndex)), "total_rows", sql);
+        long failedRows = requireCount(ColumnValue.of(cursor.value(failedIndex)), "failed_rows", sql);
         if (cursor.next()) {
             throw new GovernanceQueryException(sql, "Quality count query returned more than one row");
         }
@@ -220,8 +221,8 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             }
             List<String> row = new ArrayList<>(width);
             for (int column = 0; column < width; column++) {
-                Object value = cursor.value(column);
-                row.add(value == null ? null : value.toString());
+                ColumnValue value = ColumnValue.of(cursor.value(column));
+                row.add(value instanceof ColumnValue.NullValue ? null : ColumnValue.toRaw(value).toString());
             }
             samples.add(row);
         }
@@ -245,26 +246,29 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
         return found;
     }
 
-    private static long requireCount(Object value, String column, String sql) {
-        Long parsed = null;
-        if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
-            parsed = ((Number) value).longValue();
-        } else if (value instanceof BigDecimal decimal) {
+    private static long requireCount(ColumnValue value, String column, String sql) {
+        long parsed;
+        if (value instanceof ColumnValue.LongValue integer) {
+            parsed = integer.value();
+        } else if (value instanceof ColumnValue.IntValue integer) {
+            parsed = integer.value();
+        } else if (value instanceof ColumnValue.DecimalValue decimal) {
             try {
-                parsed = decimal.longValueExact();
+                parsed = decimal.value().longValueExact();
             } catch (ArithmeticException overflow) {
                 throw new GovernanceQueryException(sql, "Quality count column " + column + " is out of range");
             }
-        } else if (value instanceof String text) {
+        } else if (value instanceof ColumnValue.StringValue text) {
             try {
-                parsed = Long.parseLong(text);
+                parsed = Long.parseLong(text.value());
             } catch (NumberFormatException malformed) {
                 throw new GovernanceQueryException(sql, "Quality count column " + column + " is not an integer");
             }
+        } else {
+            throw new GovernanceQueryException(sql, "Quality count column " + column + " is missing or not an integer");
         }
-        if (parsed == null || parsed < 0L) {
-            throw new GovernanceQueryException(sql, "Quality count column " + column
-                    + " is missing or negative");
+        if (parsed < 0L) {
+            throw new GovernanceQueryException(sql, "Quality count column " + column + " is negative");
         }
         return parsed;
     }

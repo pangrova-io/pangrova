@@ -75,6 +75,18 @@ public final class PermissionChecker {
             checkGeneratedBackfill(stmt, context, accessControl, user);
             return;
         }
+        if (stmt instanceof org.pangrova.parser.api.ast.statement.DataQualityStatement) {
+            if (accessControl == null || user == null || context.tenantId() == null || context.tenantId().isBlank()) {
+                throw new AccessDeniedException("Quality SQL requires an authenticated tenant and access control");
+            }
+            var target = StatementTableTargets.resolve(stmt, context);
+            checkReservedDynamicTableGeneration(stmt, target);
+            accessControl.checkCanSelectFromTable(user, target.catalog(), target.schema(), target.table());
+            if (stmt instanceof org.pangrova.parser.api.ast.statement.DataQualityStatement.Create) {
+                accessControl.checkCanAlterTable(user, target.catalog(), target.schema(), target.table());
+            }
+            return;
+        }
         if (stmt instanceof DescribeTableStatement describe) {
             checkDescribe(describe, context, accessControl, user);
             return;

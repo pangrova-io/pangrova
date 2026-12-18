@@ -78,6 +78,12 @@ public final class StatementTableTargets {
         put(map, DeleteStatement.class, DeleteStatement::tableName);
         put(map, UpdateStatement.class, UpdateStatement::tableName);
         put(map, MergeStatement.class, MergeStatement::targetTable);
+        put(map, org.pangrova.parser.api.ast.statement.DataQualityStatement.Create.class,
+                org.pangrova.parser.api.ast.statement.DataQualityStatement.Create::tableName);
+        put(map, org.pangrova.parser.api.ast.statement.DataQualityStatement.Show.class,
+                org.pangrova.parser.api.ast.statement.DataQualityStatement.Show::tableName);
+        put(map, org.pangrova.parser.api.ast.statement.DataQualityStatement.Run.class,
+                org.pangrova.parser.api.ast.statement.DataQualityStatement.Run::tableName);
         put(map, CreateIndexStatement.class, CreateIndexStatement::tableName);
         put(map, DropIndexStatement.class, DropIndexStatement::tableName);
         put(map, AlterIndexStatement.class, AlterIndexStatement::tableName);

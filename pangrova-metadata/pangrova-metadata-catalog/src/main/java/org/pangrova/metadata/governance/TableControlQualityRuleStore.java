@@ -35,6 +35,15 @@ public final class TableControlQualityRuleStore implements QualityRuleStore {
     }
 
     @Override
+    public void createRule(DataQualityRule rule) {
+        var current = tables.requireAssignableTable(rule.catalogName(), rule.schemaName(), rule.tableName());
+        if (rule.tableId() == null || !current.tableId().equals(rule.tableId())) {
+            throw new AccessDeniedException("Quality rule belongs to a replaced table identity");
+        }
+        storage.createRule(at(rule, current));
+    }
+
+    @Override
     public Optional<DataQualityRule> getRule(long ruleId) {
         return storage.getRule(ruleId).map(rule -> {
             if (rule.tableId() == null && !rule.enabled()) return rule;

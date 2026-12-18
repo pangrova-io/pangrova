@@ -255,10 +255,16 @@ SELECT * FROM system.lineage.path(
 
 
 
-> **Parser status:** `GovernanceStatementHandler` and the underlying quality-rule
-> services are implemented, but `CREATE/SHOW/RUN DATA QUALITY` AST nodes are not
-> present in the parser and are not wired into SQL statement dispatch. The syntax
-> below is therefore target design rather than an available SQL surface.
+> **SQL surface:** `CREATE DATA QUALITY RULE`, `SHOW DATA QUALITY RULES ON`
+> and `RUN DATA QUALITY CHECK ON` are parsed and registered in the ordinary
+> Coordinator statement dispatcher. Governance requires the durable metadata
+> datasource. Every command requires current active tenant membership and SELECT
+> permission; CREATE also requires ALTER TABLE. SHOW and RUN expose only rules
+> owned by the caller's principal and tenant, not another principal's evaluation.
+> CREATE uses strict insertion and a unique name per stable table UUID; a duplicate
+> cannot overwrite the existing rule. A schedule must be a valid five-field UNIX
+> cron expression. Predicates are row-level scalar expressions; aggregates and
+> windows are rejected before persistence. Unbound parameters cannot be persisted.
 >
 > Rule definitions fail closed at construction: a non-positive rule ID, blank
 > name/catalog/schema/table/expression, or missing severity is rejected before
@@ -271,9 +277,12 @@ SELECT * FROM system.lineage.path(
 > principal and tenant, the active tenant membership check, current access
 > controls and Worker execution; counts and samples arrive from the result
 > stream. Before installation the fail-closed executor rejects evaluation and
-> records the captured table UUID. The SQL statement surface above remains
-> absent until the parser and dispatch nodes exist; the write gate and cron
-> scheduler use the installed runner.
+> retains the captured table UUID. RUN, the write gate and the cron scheduler
+> use the installed runner. Execution failure propagates rather than fabricating
+> zero counts: RUN fails, writes are rejected regardless of rule severity, and
+> scheduled failures are recorded by the existing governance audit trail.
+> Measured WARNING/INFO violations remain non-blocking. Actual Worker/client acceptance must be recorded
+> separately from parser or dispatch tests.
 >
 > `CronScheduler` invokes the governance handler from a leader-gated callback. The handler reloads the rule by ID before evaluating it. Persisted rule schedules are armed only after the query-owned runner is installed, so a restart never dispatches a scheduled check through the fail-closed placeholder; scheduled checks use the same configured executor as the write gate.
 
@@ -285,34 +294,12 @@ CHECK (amount > 0)
 SEVERITY ERROR
 MESSAGE 'Order amount must be positive';
 
-CREATE DATA QUALITY RULE customer_email_format
-ON TABLE iceberg.crm.customers
-CHECK (email RLIKE '^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$')
-SEVERITY WARNING
-MESSAGE 'Invalid email format';
-
-CREATE DATA QUALITY RULE order_customer_exists
-ON TABLE iceberg.sales.orders
-CHECK (customer_id IN (SELECT id FROM iceberg.crm.customers))
+CREATE DATA QUALITY RULE order_customer_present
+ON iceberg.sales.orders
+CHECK (customer_id IS NOT NULL)
 SEVERITY ERROR
-MESSAGE 'Customer does not exist';
-
--- Completeness rule
-CREATE DATA QUALITY RULE orders_completeness
-ON TABLE iceberg.sales.orders
-CHECK (
-    COUNT(*) > 0 AND
-    COUNT(CASE WHEN order_id IS NULL THEN 1 END) = 0 AND
-    COUNT(CASE WHEN customer_id IS NULL THEN 1 END) = 0
-)
-SEVERITY ERROR;
-
--- Freshness rule
-CREATE DATA QUALITY RULE orders_freshness
-ON TABLE iceberg.sales.orders
-CHECK (MAX(updated_at) > CURRENT_TIMESTAMP - INTERVAL '1' HOUR)
-SEVERITY WARNING
-MESSAGE 'Orders data is stale';
+MESSAGE 'Customer ID is required'
+SCHEDULE '*/5 * * * *';
 
 -- View rules
 SHOW DATA QUALITY RULES ON iceberg.sales.orders;
@@ -383,22 +370,22 @@ evaluates every enabled rule for the target table:
 - An `ERROR`-severity failure fails the query with error code
   `GOVERNANCE-0002`; the catalog is never asked to commit, and no durable write
   intent is recorded.
-- `WARNING` and `INFO` failures are recorded but do not block.
+- Measured `WARNING` and `INFO` violations are recorded but do not block.
 - A gate that cannot evaluate its rules (store unavailable, no recoverable
-  target table) also blocks: the write is never admitted on missing evidence.
-- Every rule result is appended to `quality_check_results`, giving a durable
-  record of the decision.
+  target table, runner failure) rejects the write regardless of severity.
+- Measured rule results are appended to `quality_check_results`. An execution
+  error propagates without creating a result containing fabricated zero counts.
 
 The gate uses the coordinator's configured `QualityRuleExecutor`. After query
 bootstrap installs `CoordinatorQualityQueryRunner`, the executor evaluates the
 rule through ordinary query admission with the persisted principal and tenant
 and the current tenant membership; before that installation point it rejects
 evaluation with an explicit missing-runner error. A nonblank expression is never
-evidence that table data passed a rule. The handler and write gate append the
-failed result with its captured table UUID; an enabled `ERROR` rule blocks the
-write before durable commit intent or connector publication. Tables with no
-enabled rules continue through the gate, and `WARNING`/`INFO` keep their documented
-nonblocking severity while recording failure.
+evidence that table data passed a rule. The handler and write gate append measured
+results with their captured table UUIDs; a measured `ERROR` violation blocks the
+write before durable commit intent or connector publication. An executor failure
+rejects evaluation without manufacturing row counts, even for `WARNING`/`INFO`.
+Tables with no enabled rules continue through the gate.
 
 The pre-commit callback currently receives only catalog, schema and table name.
 The connector has yet to publish the attempt's files. The installed runner

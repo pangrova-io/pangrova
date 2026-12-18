@@ -78,12 +78,9 @@ public final class SqlQualityRuleExecutor implements QualityRuleExecutor {
                     elapsedMs, passed ? null : buildErrorMessage(rule, queryResult, samples), rule.tableId());
         } catch (GovernanceQueryException e) {
             long elapsedMs = (System.nanoTime() - startNanos) / NANOS_PER_MILLI;
-            LOG.error("event=quality_rule_sql_failed ruleId={} ruleName={} sql={} error={}",
-                    rule.ruleId(), rule.ruleName(), e.sql(), e.getMessage());
-            return new QualityCheckResult(
-                    0, rule.ruleId(), rule.ruleName(), rule.tableName(),
-                    rule.severity(), Instant.now(), false, 0, 0, elapsedMs,
-                    e.getMessage(), rule.tableId());
+            LOG.error("event=quality_rule_sql_failed ruleId={} ruleName={} sql={} executionTimeMs={}",
+                    rule.ruleId(), rule.ruleName(), e.sql(), elapsedMs, e);
+            throw e;
         }
     }
 

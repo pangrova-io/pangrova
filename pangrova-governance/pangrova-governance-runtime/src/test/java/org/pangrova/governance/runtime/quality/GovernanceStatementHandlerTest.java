@@ -39,17 +39,10 @@ class GovernanceStatementHandlerTest {
         DataQualityRule rule = rule(1, "null_check", "col IS NOT NULL");
         ruleStore.saveRule(rule);
 
-        List<QualityCheckResult> results = handler.handleRunCheck(
-                "catalog", "schema", "table");
-
-        assertEquals(1, results.size());
-        QualityCheckResult result = results.get(0);
-        assertEquals("null_check", result.ruleName());
-        assertFalse(result.passed());
-        assertTrue(result.errorMessage().contains("was not evaluated"));
-        assertEquals(0, result.totalRows());
-        assertEquals(0, result.failedRows());
-        assertEquals(List.of(result), ruleStore.getRecentResults());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> handler.handleRunCheck("catalog", "schema", "table"))
+                .isInstanceOf(org.pangrova.governance.api.exception.GovernanceQueryException.class)
+                .hasMessageContaining("was not evaluated");
+        assertTrue(ruleStore.getRecentResults().isEmpty());
     }
 
     @Test
@@ -81,6 +74,8 @@ class GovernanceStatementHandlerTest {
                 new QualityExecutionIdentity("quality-test-user", "quality-test-tenant"), null);
         ruleStore.saveRule(enabled);
         ruleStore.saveRule(disabled);
+        handler = new GovernanceStatementHandler(ruleStore, new FailingRuleExecutor(),
+                new DataQualityAlerter(new AlertChannelRegistry()));
 
         List<QualityCheckResult> results = handler.handleRunCheck(
                 "catalog", "schema", "table");
@@ -98,12 +93,9 @@ class GovernanceStatementHandlerTest {
 
         ruleStore.saveRule(rule(1, "crash_rule", "col > 0"));
 
-        List<QualityCheckResult> results = exHandler.handleRunCheck(
-                "catalog", "schema", "table");
-
-        assertEquals(1, results.size());
-        assertFalse(results.get(0).passed());
-        assertEquals("executor crash", results.get(0).errorMessage());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> exHandler.handleRunCheck("catalog", "schema", "table"))
+                .isInstanceOf(RuntimeException.class).hasMessage("executor crash");
+        assertTrue(ruleStore.getRecentResults().isEmpty());
     }
 
     @Test

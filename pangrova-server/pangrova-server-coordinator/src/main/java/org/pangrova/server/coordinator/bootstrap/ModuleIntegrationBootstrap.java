@@ -288,6 +288,10 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                 ruleStore.getClass().getSimpleName(), writeQualityGate != null);
     }
 
+    GovernanceContext getGovernanceContext() {
+        return governanceModule;
+    }
+
     /** Pre-commit quality gate; null when governance is disabled or the gate is turned off. */
     org.pangrova.governance.api.quality.WriteQualityGate getWriteQualityGate() {
         return writeQualityGate;

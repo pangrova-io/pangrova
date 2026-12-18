@@ -72,6 +72,9 @@ statement
     | showMaterializationRefreshHistory #showMaterializationRefreshHistoryStatement
     | showMaterializationDependencies #showMaterializationDependenciesStatement
     | showMaterializationGcHistory   #showMaterializationGcHistoryStatement
+    | createDataQualityRule          #createDataQualityRuleStatement
+    | showDataQualityRules           #showDataQualityRulesStatement
+    | runDataQualityCheck            #runDataQualityCheckStatement
     | createIndex                    #createIndexStatement
     | dropIndex                      #dropIndexStatement
     | showIndexes                    #showIndexesStatement
@@ -815,6 +818,20 @@ showMaterializationGcHistory
 
 // --- Index DDL ---
 
+createDataQualityRule
+    : CREATE DATA QUALITY RULE ruleName=identifier ON TABLE? qualifiedName
+      CHECK LPAREN expression RPAREN SEVERITY severity=identifier
+      (MESSAGE message=STRING_LITERAL)? (SCHEDULE schedule=STRING_LITERAL)?
+    ;
+
+showDataQualityRules
+    : SHOW DATA QUALITY RULES ON qualifiedName
+    ;
+
+runDataQualityCheck
+    : RUN DATA QUALITY CHECK ON qualifiedName
+    ;
+
 createIndex
     : CREATE INDEX (IF NOT EXISTS)? indexName=identifier ON qualifiedName
       LPAREN columnNameList RPAREN USING indexTypeName=identifier
@@ -1495,6 +1512,15 @@ MATCHED     : M A T C H E D;
 THEN        : T H E N;
 IS          : I S;
 
+QUALITY     : Q U A L I T Y;
+RULE        : R U L E;
+RULES       : R U L E S;
+CHECK       : C H E C K;
+SEVERITY    : S E V E R I T Y;
+MESSAGE     : M E S S A G E;
+SCHEDULE    : S C H E D U L E;
+RUN         : R U N;
+
 // Index DDL keywords
 INDEX       : I N D E X;
 INDEXES     : I N D E X E S;
@@ -1794,6 +1820,7 @@ nonReservedKeyword
     | EXPLAIN | SPEC
     | GROUPING_KW | SETS | CUBE | ROLLUP
     | LATERAL | EXPLODE | POSEXPLODE | GENERATE_SERIES
+    | QUALITY | RULE | RULES | CHECK | SEVERITY | MESSAGE | SCHEDULE | RUN
     | INDEX | INDEXES | REBUILD | FORCE
     | CLUSTERING | RECLUSTER | INTERLEAVE | LINEAR | MODE | STATUS | FOR
     | STREAM | STREAMS | KAFKA | FORMAT

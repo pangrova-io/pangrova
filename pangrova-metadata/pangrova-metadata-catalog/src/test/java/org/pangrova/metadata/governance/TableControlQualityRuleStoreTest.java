@@ -54,6 +54,23 @@ class TableControlQualityRuleStoreTest {
     }
 
     @Test
+    void strictCreationRejectsDuplicateNamesWithoutOverwritingOriginalDefinition() {
+        var table = control.find("cat", "db", "orders").orElseThrow();
+        var original = rule(1, "orders");
+        var admitted = new DataQualityRule(original.ruleId(), original.ruleName(), original.catalogName(),
+                original.schemaName(), original.tableName(), original.checkExpression(), original.severity(),
+                original.message(), original.enabled(), original.schedule(), original.createdAt(), original.updatedAt(),
+                original.executionIdentity(), table.tableId());
+        rules.createRule(admitted);
+        var replacement = new DataQualityRule(2, admitted.ruleName(), "cat", "db", "orders", "id > 100",
+                Severity.WARNING, "changed", true, null, Instant.EPOCH, Instant.EPOCH,
+                admitted.executionIdentity(), table.tableId());
+        assertThatThrownBy(() -> rules.createRule(replacement)).hasMessageContaining("Failed to save quality rule");
+        assertThat(rules.getRule(1)).contains(admitted);
+        assertThat(rules.getRule(2)).isEmpty();
+    }
+
+    @Test
     void renameAndNameReuseKeepIndependentPoliciesWithoutRewritingRuleNames() {
         rules.saveRule(rule(1, "orders"));
         var original = rules.getRule(1).orElseThrow();

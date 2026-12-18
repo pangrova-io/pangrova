@@ -230,6 +230,10 @@ public class CronScheduler implements AutoCloseable {
      * @return a positive delay to the next requested occurrence
      * @throws IllegalArgumentException if the schedule is invalid or has no next occurrence
      */
+    public void validateSchedule(String expression) {
+        computeNextDelayMs(expression);
+    }
+
     long computeNextDelayMs(String cronExpression) {
         Cron cron = cronParser.parse(cronExpression.trim());
         cron.validate();

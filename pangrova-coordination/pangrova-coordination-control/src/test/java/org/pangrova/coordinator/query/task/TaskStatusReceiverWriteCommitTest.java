@@ -450,10 +450,7 @@ class TaskStatusReceiverWriteCommitTest {
         assertThat(recordingMetadata.finishCalls).isEmpty();
         assertThat(writeCommitJournal.getEntry(QUERY_ID)).isEmpty();
         assertThat(queryManager.getQueryState(QUERY_ID)).contains(QueryState.FAILED);
-        assertThat(rules.getRecentResults()).singleElement().satisfies(result -> {
-            assertThat(result.passed()).isFalse();
-            assertThat(result.errorMessage()).contains("was not evaluated");
-        });
+        assertThat(rules.getRecentResults()).isEmpty();
     }
 
     @Test

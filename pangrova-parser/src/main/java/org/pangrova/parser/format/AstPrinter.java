@@ -282,6 +282,10 @@ public final class AstPrinter {
         );
     }
 
+    public String print(Expression expression) {
+        return printExpr(expression);
+    }
+
     String printExpr(Expression expr) {
         var handler = exprDispatch.get(expr.getClass());
         if (handler != null) return handler.apply(expr);

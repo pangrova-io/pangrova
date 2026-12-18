@@ -11,6 +11,7 @@ import java.util.Optional;
 @Experimental
 public interface QualityRuleStore {
     void saveRule(DataQualityRule rule);
+    void createRule(DataQualityRule rule);
     Optional<DataQualityRule> getRule(long ruleId);
     List<DataQualityRule> getRulesForTable(String catalogName, String schemaName, String tableName);
     List<DataQualityRule> getAllEnabledRules();

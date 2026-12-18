@@ -32,7 +32,7 @@ public class GovernanceStatementHandler {
     }
 
     public void handleCreateRule(DataQualityRule rule) {
-        ruleStore.saveRule(rule);
+        ruleStore.createRule(rule);
         LOG.info("event=quality_rule_created ruleName={} tableName={}",
                 rule.ruleName(), rule.tableName());
     }
@@ -56,6 +56,18 @@ public class GovernanceStatementHandler {
     /** Re-read the current rule so scheduled callbacks never execute a stale definition or a sibling rule. */
     public Optional<QualityCheckResult> handleRunRule(long ruleId) {
         return ruleStore.getRule(ruleId).filter(DataQualityRule::enabled).map(this::executeAndAlert);
+    }
+
+    /** Rejects a reloaded rule whose caller or table owner changed before execution. */
+    public Optional<QualityCheckResult> handleRunRule(long ruleId,
+            org.pangrova.governance.api.quality.QualityExecutionIdentity identity, java.util.UUID tableId) {
+        return ruleStore.getRule(ruleId).filter(DataQualityRule::enabled).map(rule -> {
+            if (!identity.equals(rule.executionIdentity()) || !tableId.equals(rule.tableId())) {
+                throw new org.pangrova.security.api.exception.AccessDeniedException(
+                        "Quality rule execution owner changed before the requested check");
+            }
+            return executeAndAlert(rule);
+        });
     }
 
     private QualityCheckResult executeAndAlert(DataQualityRule rule) {

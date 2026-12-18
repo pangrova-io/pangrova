@@ -29,7 +29,7 @@ class WriteQualityGateTest {
     }
 
     @Test
-    void unconfiguredEvaluationBlocksErrorRulesAndPersistsTheCapturedOwner() {
+    void unconfiguredEvaluationRejectsWithoutFabricatingMeasuredResults() {
         var tableId = java.util.UUID.randomUUID();
         ruleStore.saveRule(new DataQualityRule(1, "required_positive", "catalog", "schema", "test_table",
                 "amount > 0", Severity.ERROR, "msg", true, null, Instant.now(), Instant.now(),
@@ -37,16 +37,10 @@ class WriteQualityGateTest {
         var gate = new RuleBasedWriteQualityGate(ruleStore,
                 new org.pangrova.governance.runtime.quality.TestQualityRuleExecutor());
 
-        var result = gate.validate("catalog", "schema", "test_table");
-
-        assertThat(result.allowed()).isFalse();
-        assertThat(result.blockReason()).contains("was not evaluated");
-        assertThat(ruleStore.getRecentResults()).singleElement().satisfies(audit -> {
-            assertThat(audit.passed()).isFalse();
-            assertThat(audit.tableId()).isEqualTo(tableId);
-            assertThat(audit.totalRows()).isZero();
-            assertThat(audit.failedRows()).isZero();
-        });
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.validate("catalog", "schema", "test_table"))
+                .isInstanceOf(org.pangrova.governance.api.exception.GovernanceQueryException.class)
+                .hasMessageContaining("was not evaluated");
+        assertThat(ruleStore.getRecentResults()).isEmpty();
     }
 
     @Test
@@ -186,11 +180,9 @@ class WriteQualityGateTest {
 
         RuleBasedWriteQualityGate gate = new RuleBasedWriteQualityGate(ruleStore, crashingExecutor);
 
-        WriteValidationResult result = gate.validate("catalog", "schema", "test_table");
-
-        assertThat(result.allowed()).isFalse();
-        assertThat(result.blockReason()).contains("crash_rule");
-        assertThat(result.ruleResults().get(0).errorMessage()).contains("executor crashed");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.validate("catalog", "schema", "test_table"))
+                .isInstanceOf(RuntimeException.class).hasMessage("executor crashed");
+        assertThat(ruleStore.getRecentResults()).isEmpty();
     }
 
     @Test
@@ -204,15 +196,26 @@ class WriteQualityGateTest {
                         Instant.now(), true, 5, 0, 1, null, r.tableId()),
                 r -> new QualityCheckResult(0, r.ruleId(), r.ruleName(), r.tableName(), r.severity(),
                         Instant.now(), true, 5, 1, 1, null, r.tableId()))) {
-            var result = new RuleBasedWriteQualityGate(ruleStore, invalid).validate("catalog", "schema", "test_table");
-            assertThat(result.allowed()).isFalse();
-            assertThat(result.ruleResults()).singleElement().satisfies(captured -> {
-                assertThat(captured.ruleId()).isEqualTo(rule.ruleId());
-                assertThat(captured.severity()).isEqualTo(Severity.ERROR);
-                assertThat(captured.passed()).isFalse();
-            });
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    new RuleBasedWriteQualityGate(ruleStore, invalid).validate("catalog", "schema", "test_table"))
+                    .isInstanceOf(IllegalStateException.class);
         }
-        assertThat(ruleStore.getRecentResults()).hasSize(3);
+        assertThat(ruleStore.getRecentResults()).isEmpty();
+    }
+
+    @Test
+    void executionFailureCannotBeDowngradedByWarningOrInfoSeverity() {
+        for (Severity severity : Severity.values()) {
+            var unmeasured = new InMemoryQualityRuleStore();
+            unmeasured.saveRule(rule(1, "unmeasured", "col > 0", severity));
+            var gate = new RuleBasedWriteQualityGate(unmeasured, r -> {
+                throw new org.pangrova.governance.api.exception.GovernanceQueryException("", "runner unavailable");
+            });
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.validate("catalog", "schema", "test_table"))
+                    .isInstanceOf(org.pangrova.governance.api.exception.GovernanceQueryException.class)
+                    .hasMessage("runner unavailable");
+            assertThat(unmeasured.getRecentResults()).isEmpty();
+        }
     }
 
     private static DataQualityRule rule(long id, String name, String expression, Severity severity) {

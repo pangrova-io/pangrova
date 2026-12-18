@@ -44,6 +44,12 @@ public final class JdbcQualityRuleStore implements IdentityQualityRuleStore {
 
     // ── SQL Constants ────────────────────────────────────────────────
 
+    private static final String SQL_CREATE_RULE =
+            "INSERT INTO quality_rules (rule_id, rule_name, catalog_name, schema_name, "
+                    + "table_name, check_expression, severity, message, enabled, schedule, "
+                    + "created_at, updated_at, execution_principal, execution_tenant, table_id) "
+                    + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+
     private static final String SQL_MERGE_RULE =
             "INSERT INTO quality_rules (rule_id, rule_name, catalog_name, schema_name, "
                     + "table_name, check_expression, severity, message, enabled, schedule, "
@@ -90,12 +96,21 @@ public final class JdbcQualityRuleStore implements IdentityQualityRuleStore {
 
     @Override
     public void saveRule(DataQualityRule rule) {
+        writeRule(rule, SQL_MERGE_RULE);
+    }
+
+    @Override
+    public void createRule(DataQualityRule rule) {
+        writeRule(rule, SQL_CREATE_RULE);
+    }
+
+    private void writeRule(DataQualityRule rule, String sql) {
         Objects.requireNonNull(rule, "rule must not be null");
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
                 requireRuleOwner(connection, rule);
-                try (var statement = connection.prepareStatement(SQL_MERGE_RULE)) {
+                try (var statement = connection.prepareStatement(sql)) {
                     bindRule(statement, rule);
                     if (statement.executeUpdate() != 1) throw changedOwner();
                 }

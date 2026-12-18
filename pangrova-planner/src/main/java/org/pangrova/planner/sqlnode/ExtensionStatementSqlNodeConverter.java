@@ -110,6 +110,19 @@ final class ExtensionStatementSqlNodeConverter {
         map.put(AlterCatalogStatement.class,
                 s -> ext(PangrovaOperatorTable.ALTER_CATALOG, str(((AlterCatalogStatement) s).name())));
         map.put(CallStatement.class, s -> convertCall((CallStatement) s));
+        map.put(org.pangrova.parser.api.ast.statement.DataQualityStatement.Create.class, s -> {
+            var rule = (org.pangrova.parser.api.ast.statement.DataQualityStatement.Create) s;
+            return ext(PangrovaOperatorTable.CREATE_DATA_QUALITY_RULE, str(rule.ruleName()), id(rule.tableName()),
+                    converter.convertExpression(rule.predicate()), str(rule.severity()),
+                    rule.message().isPresent() ? str(rule.message().orElseThrow()) : SqlLiteral.createNull(POS),
+                    rule.schedule().isPresent() ? str(rule.schedule().orElseThrow()) : SqlLiteral.createNull(POS));
+        });
+        map.put(org.pangrova.parser.api.ast.statement.DataQualityStatement.Show.class, s ->
+                ext(PangrovaOperatorTable.SHOW_DATA_QUALITY_RULES,
+                        id(((org.pangrova.parser.api.ast.statement.DataQualityStatement.Show) s).tableName())));
+        map.put(org.pangrova.parser.api.ast.statement.DataQualityStatement.Run.class, s ->
+                ext(PangrovaOperatorTable.RUN_DATA_QUALITY_CHECK,
+                        id(((org.pangrova.parser.api.ast.statement.DataQualityStatement.Run) s).tableName())));
     }
 
     private void addDdlHandlers(Map<Class<? extends Statement>, Function<Statement, SqlNode>> map) {

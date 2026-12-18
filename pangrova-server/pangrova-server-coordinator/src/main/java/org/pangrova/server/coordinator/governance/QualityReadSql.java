@@ -102,6 +102,14 @@ final class QualityReadSql {
 
     private static final class ScalarPredicate extends SqlBasicVisitor<Void> {
         @Override
+        public Void visit(org.apache.calcite.sql.SqlCall call) {
+            if (call.getOperator().isAggregator() || call.getKind() == org.apache.calcite.sql.SqlKind.OVER) {
+                throw new GovernanceQueryException(call.toString(), "Quality rules require a row-level predicate");
+            }
+            return super.visit(call);
+        }
+
+        @Override
         public Void visit(SqlDynamicParam parameter) {
             throw new GovernanceQueryException("?", "Persisted quality expressions cannot contain unbound parameters");
         }

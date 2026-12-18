@@ -107,6 +107,19 @@ class CoordinatorQualityQueryRunnerTest {
     }
 
     @Test
+    void countDecodingRejectsFractionOverflowNegativeAndFloatingPointValues() {
+        for (Number invalid : List.of(new java.math.BigDecimal("1.5"),
+                new java.math.BigDecimal("9223372036854775808"), -1L, 5.0)) {
+            cursor = new FakeCursor(List.of(countColumn("total_rows"), countColumn("failed_rows")),
+                    List.of(List.of(invalid, 0L)));
+            assertThatThrownBy(() -> runner.execute(request("amount > 0", QualityQueryType.COUNTS),
+                    new QualityExecutionIdentity("quality-user", TENANT)))
+                    .isInstanceOf(GovernanceQueryException.class);
+            assertThat(cursor.closed).isTrue();
+        }
+    }
+
+    @Test
     void replacedTargetTableIdentityIsRejectedBeforeAnyQueryIsSubmitted() {
         runner = new CoordinatorQualityQueryRunner(gateway, tenants,
                 new OtelExecutionTraceContextFactory(), (endpoint, deadline) -> cursor,
@@ -159,6 +172,32 @@ class CoordinatorQualityQueryRunnerTest {
     }
 
     @Test
+    void finishedQueryCannotExtendAnExpiredResultReadBudget() {
+        var ticks = new java.util.concurrent.atomic.AtomicLong();
+        runner = new CoordinatorQualityQueryRunner(gateway, tenants, new OtelExecutionTraceContextFactory(),
+                (endpoint, deadline) -> { throw new AssertionError("Expired budget reached the result transport"); },
+                Duration.ofNanos(1L), request -> {}, Clock.systemUTC(), ticks::incrementAndGet);
+        assertThatThrownBy(() -> runner.execute(request("amount > 0", QualityQueryType.COUNTS),
+                new QualityExecutionIdentity("quality-user", TENANT)))
+                .isInstanceOf(GovernanceQueryException.class).hasMessageContaining("timed out");
+        assertThat(gateway.cancelled).isEqualTo(gateway.queryId);
+    }
+
+    @Test
+    void cancellationFailureRemainsVisibleBesideTheOriginalTimeout() {
+        gateway.state = QueryState.RUNNING;
+        gateway.cancellationFailure = new IllegalStateException("Cancellation unavailable");
+        var ticks = new java.util.concurrent.atomic.AtomicLong();
+        runner = new CoordinatorQualityQueryRunner(gateway, tenants,
+                new OtelExecutionTraceContextFactory(), (endpoint, deadline) -> cursor,
+                Duration.ofNanos(1L), request -> {}, Clock.systemUTC(), ticks::incrementAndGet);
+        var failure = org.assertj.core.api.Assertions.catchThrowable(() -> runner.execute(
+                request("amount > 0", QualityQueryType.COUNTS), new QualityExecutionIdentity("quality-user", TENANT)));
+        assertThat(failure).isInstanceOf(GovernanceQueryException.class).hasMessageContaining("timed out");
+        assertThat(failure.getSuppressed()).containsExactly(gateway.cancellationFailure);
+    }
+
+    @Test
     void installableExecutorFailsClosedUntilInstalledAndDelegatesAfterwards() {
         var executor = new CoordinatorQualityRuleExecutor();
         var rule = new DataQualityRule(7L, "positive", "catalog", "schema", "orders", "amount > 0",
@@ -200,6 +239,7 @@ class CoordinatorQualityQueryRunnerTest {
         String queryId;
         QuerySession session;
         String cancelled;
+        RuntimeException cancellationFailure;
 
         @Override
         public QuerySubmissionResult submit(String queryId, String sql, QuerySession session) {
@@ -217,6 +257,7 @@ class CoordinatorQualityQueryRunnerTest {
         @Override public Optional<QueryFailure> failure(String queryId) { return failure; }
         @Override public boolean cancel(String queryId) {
             cancelled = queryId;
+            if (cancellationFailure != null) throw cancellationFailure;
             return true;
         }
     }

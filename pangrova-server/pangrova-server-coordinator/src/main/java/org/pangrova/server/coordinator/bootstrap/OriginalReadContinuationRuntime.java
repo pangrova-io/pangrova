@@ -6,6 +6,7 @@ import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.shuffle.api.ShuffleCommitReceipt;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal;
 import org.pangrova.query.runtime.QueryManager;
@@ -89,7 +90,7 @@ record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dis
                 : ContinuationOutcome.TEMPORARILY_UNAVAILABLE;
     }
 
-    private java.util.concurrent.CompletionStage<?> dispatchResult(QueryStateMachine state,
+    private java.util.concurrent.CompletionStage<DispatchResult> dispatchResult(QueryStateMachine state,
             RetainedQueryRecoveryPlanner.Prepared plan, Runnable committed, Consumer<ResultEndpoint> result) {
         return dispatcher.continueOriginalResult(state, plan, release::supports, committed, endpoint -> {
             var secure = org.pangrova.common.client.enums.ResultProtocol.GRPC_TLS;
@@ -100,16 +101,17 @@ record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dis
         });
     }
 
-    private CompletableFuture<Object> continueAfterCompute(ExecutionAnchor claim, QueryManager.OrdinaryQueryRetry retry,
+    private CompletableFuture<DispatchResult> continueAfterCompute(
+            ExecutionAnchor claim, QueryManager.OrdinaryQueryRetry retry,
             QueryStateMachine state, ShuffleCommitReceipt receipt, Consumer<ResultEndpoint> result) {
-        var handoff = new CompletableFuture<Object>();
+        var handoff = new CompletableFuture<DispatchResult>();
         long waitThrough = System.nanoTime() + TimeUnit.SECONDS.toNanos(MAX_EXIT_WAIT_SECONDS);
         advance(claim, retry, state, receipt, result, handoff, waitThrough, 0);
         return handoff;
     }
 
     private void advance(ExecutionAnchor claim, QueryManager.OrdinaryQueryRetry retry, QueryStateMachine state,
-            ShuffleCommitReceipt receipt, Consumer<ResultEndpoint> result, CompletableFuture<Object> handoff,
+            ShuffleCommitReceipt receipt, Consumer<ResultEndpoint> result, CompletableFuture<DispatchResult> handoff,
             long waitThrough, long delayMs) {
         try {
             deadlines.schedule(() -> {
@@ -126,7 +128,7 @@ record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dis
 
     private void checkOriginalExit(ExecutionAnchor claim, QueryManager.OrdinaryQueryRetry retry,
             QueryStateMachine state, ShuffleCommitReceipt receipt, Consumer<ResultEndpoint> result,
-            CompletableFuture<Object> handoff,
+            CompletableFuture<DispatchResult> handoff,
             long waitThrough) {
         if (handoff.isDone()) return;
         if (state.isTerminal() || !claim.expiresAt().isAfter(Instant.now())

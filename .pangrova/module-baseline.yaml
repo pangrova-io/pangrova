@@ -4627,6 +4627,7 @@ artifacts:
         - pangrova-generation-codec
         - pangrova-generation-workflow
         - pangrova-governance-api
+        - pangrova-governance-quality-sql
         - pangrova-governance-runtime
         - pangrova-indexing-api
         - pangrova-materialization-api

@@ -223,6 +223,14 @@ final class StatementPrinter {
                 Map.entry(DescribeTableStatement.class, s -> printDescribeTable((DescribeTableStatement) s)),
                 Map.entry(ShowSemanticViewsStatement.class,
                         s -> semanticFeaturePrinter.printShowSemanticViews((ShowSemanticViewsStatement) s)),
+                Map.entry(org.pangrova.parser.api.ast.statement.DataQualityStatement.Create.class,
+                        s -> printQualityRule((org.pangrova.parser.api.ast.statement.DataQualityStatement.Create) s)),
+                Map.entry(org.pangrova.parser.api.ast.statement.DataQualityStatement.Show.class,
+                        s -> "SHOW DATA QUALITY RULES ON " + printer.printId(
+                                ((org.pangrova.parser.api.ast.statement.DataQualityStatement.Show) s).tableName())),
+                Map.entry(org.pangrova.parser.api.ast.statement.DataQualityStatement.Run.class,
+                        s -> "RUN DATA QUALITY CHECK ON " + printer.printId(
+                                ((org.pangrova.parser.api.ast.statement.DataQualityStatement.Run) s).tableName())),
                 // Index DDL
                 Map.entry(CreateIndexStatement.class, s -> indexPrinter.printCreateIndex((CreateIndexStatement) s)),
                 Map.entry(DropIndexStatement.class, s -> indexPrinter.printDropIndex((DropIndexStatement) s)),
@@ -677,6 +685,15 @@ final class StatementPrinter {
         String relation = statement.systemTableRef().map(printer::printSystemTableReference)
                 .orElseGet(() -> printer.printId(statement.tableName()));
         return "DESCRIBE " + relation + (statement.extended() ? " EXTENDED" : "");
+    }
+
+    private String printQualityRule(org.pangrova.parser.api.ast.statement.DataQualityStatement.Create rule) {
+        String sql = "CREATE DATA QUALITY RULE " + printer.quote(rule.ruleName()) + " ON "
+                + printer.printId(rule.tableName()) + " CHECK (" + printer.print(rule.predicate())
+                + ") SEVERITY " + rule.severity();
+        if (rule.message().isPresent()) sql += " MESSAGE '" + rule.message().orElseThrow().replace("'", "''") + "'";
+        if (rule.schedule().isPresent()) sql += " SCHEDULE '" + rule.schedule().orElseThrow().replace("'", "''") + "'";
+        return sql;
     }
 
     private String printShowIndexes(ShowIndexesStatement statement) {
