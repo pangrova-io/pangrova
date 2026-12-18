@@ -33,6 +33,17 @@ public interface ExternalTableMetadataFormat {
     }
 
     /**
+     * Bind just the authenticated original Iceberg table declaration before column and row policies.
+     * The reader may supply only the accepted primary metadata object, never a data or manifest range.
+     */
+    default org.pangrova.connector.api.metadata.table.ConnectorReadSelection bindFrozenIcebergDeclaration(
+            ExternalIcebergReadSnapshot original, MetadataReader reader,
+            java.util.function.Consumer<Optional<org.pangrova.connector.api.metadata.table.TableIdentity>> check)
+            throws IOException {
+        throw new UnsupportedOperationException("External format has no frozen Iceberg declaration capability");
+    }
+
+    /**
      * Plan the fixed external Iceberg snapshot using only the host's exact range lease.
      * A plan contains no live provider access and is not a Worker grant.
      */

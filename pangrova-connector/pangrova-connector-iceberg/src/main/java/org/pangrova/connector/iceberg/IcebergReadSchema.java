@@ -32,6 +32,22 @@ record IcebergReadSchema(Schema schema, String schemaJson, Optional<Map<String, 
                 captured, null);
     }
 
+    static IcebergReadSchema fromExternalRegistration(IcebergTableHandle handle, Table table, TableMetadata captured,
+            Snapshot snapshot) {
+        requireLocation(handle, table);
+        if (snapshot == null) throw new IllegalStateException("Missing original external Iceberg snapshot");
+        var schema = selectedSchema(handle, captured, snapshot);
+        if (captured.currentSnapshot() != null && captured.currentSnapshot().snapshotId() == snapshot.snapshotId()) {
+            return selected(schema, Optional.of(Map.copyOf(captured.properties())), captured, null);
+        }
+        var summary = snapshot.summary();
+        if (summary.containsKey(GeneratedColumnMetadataCodec.PAYLOAD_PROPERTY)
+                || summary.containsKey(GeneratedColumnMetadataCodec.SHA256_PROPERTY)) {
+            return selected(schema, Optional.of(IcebergSnapshotDeclarations.properties(summary)), captured, null);
+        }
+        throw new IllegalStateException("Historical external Iceberg has no exact frozen column declaration");
+    }
+
     static IcebergReadSchema resolve(IcebergTableHandle handle, Table table) {
         return resolve(handle, table, currentMetadata(table), null);
     }

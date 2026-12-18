@@ -151,7 +151,9 @@ public final class TrustedReleaseEvidence {
                 throw new IllegalArgumentException("Expected independent Paimon snapshot history cohorts");
             }
             if (role == TrustedReleaseRole.ICEBERG_V161_OSS_READ_PLANNING && cohorts.stream()
-                    .anyMatch(cohort -> !cohort.matches("ICEBERG112:V161_OSS_PLAN_V1:[0-9a-f]{64}"))) {
+                    .anyMatch(cohort -> !cohort.matches(
+                            "ICEBERG112:V161_OSS_PLAN_V2:[1-9][0-9]{0,7}:[1-9][0-9]{0,7}:"
+                                    + "[1-9][0-9]{0,7}:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Expected independent V161 OSS planning cohorts");
             }
             if (role == TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ && cohorts.stream()

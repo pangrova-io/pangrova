@@ -176,18 +176,40 @@ class TrustedExternalTableMetadataReleaseTest {
         String artifact = planningArtifact(qualification.serviceArtifactSha256(), qualification.loaderClosureSha256());
         var planningReport = file("independent-planning-report");
         var planningManifest = directory.resolve("planning-release.json");
-        long readBudget = 4096;
+        var signedBudget = new TrustedExternalIcebergReadPlanning.Budget(1024, 3072, 2048);
+        long readBudget = signedBudget.planningBytes();
         var planningAcceptance = new TrustedReleaseEvidence.Acceptance(
                 TrustedReleaseRole.ICEBERG_V161_OSS_READ_PLANNING, release, metadata.observedArtifacts(),
                 "v161-planning-fixture", digest(planningReport),
-                Set.of(TrustedExternalIcebergReadPlanning.cohort(original, artifact, readBudget)));
+                Set.of(TrustedExternalIcebergReadPlanning.cohort(original, artifact, signedBudget)));
         writeDeployment(planningManifest, key, planningAcceptance, worker, nativeArtifact, inventory, planningReport);
         String[] withPlanning = java.util.Arrays.copyOf(installed, installed.length + 2);
         withPlanning[installed.length] = "--external-iceberg-planning-release";
         withPlanning[installed.length + 1] = planningManifest.toString();
         var planning = PangrovaCoordinatorMain.loadRelease(withPlanning, coordinator).externalMetadata()
                 .resolve(Stream.empty()).readPlanning().orElseThrow();
+        assertThat(planning.resolve(original, artifact)).isEqualTo(signedBudget);
         planning.require(original, artifact, readBudget);
+        assertThatThrownBy(() -> new TrustedExternalIcebergReadPlanning.Budget(1, Long.MAX_VALUE, 1))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new TrustedExternalIcebergReadPlanning.Budget(1, 2, 3))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new TrustedReleaseEvidence.Acceptance(
+                TrustedReleaseRole.ICEBERG_V161_OSS_READ_PLANNING, release, metadata.observedArtifacts(),
+                "old-planning-fixture", digest(planningReport),
+                Set.of("ICEBERG112:V161_OSS_PLAN_V1:" + "0".repeat(64))))
+                .isInstanceOf(IllegalArgumentException.class);
+        var extraBudget = new TrustedExternalIcebergReadPlanning.Budget(1025, 3071, 2048);
+        var ambiguous = new TrustedReleaseEvidence.Acceptance(
+                TrustedReleaseRole.ICEBERG_V161_OSS_READ_PLANNING, release, metadata.observedArtifacts(),
+                "v161-ambiguous-fixture", digest(planningReport), Set.of(
+                        TrustedExternalIcebergReadPlanning.cohort(original, artifact, signedBudget),
+                        TrustedExternalIcebergReadPlanning.cohort(original, artifact, extraBudget)));
+        writeDeployment(planningManifest, key, ambiguous, worker, nativeArtifact, inventory, planningReport);
+        var ambiguousPlanning = PangrovaCoordinatorMain.loadRelease(withPlanning, coordinator).externalMetadata()
+                .resolve(Stream.empty()).readPlanning().orElseThrow();
+        assertThatThrownBy(() -> ambiguousPlanning.resolve(original, artifact))
+                .hasMessageContaining("ambiguous signed V161 budgets");
         assertThatThrownBy(() -> planning.require(
                 planningSnapshot("f".repeat(64), original.storageScopeSha256()), artifact, readBudget))
                 .isInstanceOf(SecurityException.class);

@@ -389,9 +389,27 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         var key = authority.display();
         var metadataRelation = authority.relation().metadataKind().isPresent();
         var check = externalSelectCheck;
-        if (!metadataRelation && check.isPresent()
-                && catalogs.externalIcebergHint(authority.base(), session, check.orElseThrow()).isPresent()) {
-            throw new UnsupportedOperationException("External Iceberg requires its qualified original planning route");
+        if (!metadataRelation && check.isPresent()) {
+            var acl = check.orElseThrow();
+            var frozen = catalogs.externalIcebergHint(authority.base(), session, acl);
+            if (frozen.isPresent()) {
+                var original = frozen.orElseThrow();
+                var override = PlanningSnapshotSelectors.snapshot(session, key.catalog(), key.schema(), key.table());
+                if (!exactSelections.isEmpty() || pinnedPublications.apply(key).isPresent()
+                        || PlanningIncrementalSelectors.range(session, key.catalog(), key.schema(), key.table())
+                                .isPresent()
+                        || (override.isPresent() && override.getAsLong() != original.snapshot())) {
+                    throw new IllegalArgumentException("External Iceberg SELECT differs from the frozen V161 source");
+                }
+                acl.require(session, authority.base());
+                requireCurrentOwnership(authority.base(), Optional.empty());
+                var binding = catalogs.bindExternalIcebergDeclaration(authority.base(), session, acl, original);
+                if (binding.snapshotId().orElse(0) != original.snapshot()
+                        || binding.physicalOwner().isPresent() || binding.statisticsVersion().isPresent()) {
+                    throw new IllegalStateException("External Iceberg declaration differs from the frozen V161 source");
+                }
+                return new AdmittedRead(Optional.of(binding), Optional.empty(), false);
+            }
         }
         var control = tableAuthority(authority.base());
         var controlled = control.enabled() ? control.findForRead(authority.base(), "SQL read binding")

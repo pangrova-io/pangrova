@@ -138,7 +138,7 @@ final class IcebergReadBinder {
             beforeSnapshotBinding.accept(Optional.of(IcebergReadSchema.identity(capturedMetadata, currentSchemaJson)));
         }
         Snapshot snapshot = selectedSnapshot(capturedMetadata, handle);
-        IcebergManifestCompatibility.requireSelected(table, snapshot);
+        if (!externalReadOnly) IcebergManifestCompatibility.requireSelected(table, snapshot);
         String physicalIdentity = identity(capturedMetadata, snapshot);
         String identity = externalReadOnly ? externalIdentity(membership, physicalIdentity) : physicalIdentity;
         var properties = new LinkedHashMap<>(table.properties());
@@ -149,9 +149,11 @@ final class IcebergReadBinder {
             properties.put(IcebergAcceptedReads.MEMBERSHIP_PROPERTY, membership);
             properties.put(IcebergTableHandle.RETAINED_READ_ONLY_PROPERTY, "true");
         }
-        var readSchema = membership == null
-                ? IcebergReadSchema.resolve(handle, table, capturedMetadata, currentSchemaJson)
-                : IcebergReadSchema.fromAcceptedPublication(handle, table, capturedMetadata, snapshot);
+        var readSchema = externalReadOnly
+                ? IcebergReadSchema.fromExternalRegistration(handle, table, capturedMetadata, snapshot)
+                : membership == null
+                        ? IcebergReadSchema.resolve(handle, table, capturedMetadata, currentSchemaJson)
+                        : IcebergReadSchema.fromAcceptedPublication(handle, table, capturedMetadata, snapshot);
         var declaration = IcebergCatalogTables.readDeclaration(handle, readSchema);
         var schema = readSchema.schema();
         var schemaIdentity = declaration.declarationEvidence() == TableDeclarationEvidence.EXACT
@@ -168,7 +170,8 @@ final class IcebergReadBinder {
                 capturedMetadata.formatVersion(), properties, handle.readMode(), handle.fromSnapshotId(),
                 handle.toSnapshotId(), handle.pushedLimit(), capturedMetadata.metadataFileLocation(),
                 TableMetadataParser.toJson(capturedMetadata));
-        TableStatistics statistics = snapshot == null ? new TableStatistics(0, 0, 0, Map.of())
+        TableStatistics statistics = externalReadOnly ? TableStatistics.UNKNOWN
+                : snapshot == null ? new TableStatistics(0, 0, 0, Map.of())
                 : IcebergStatisticsCollector.planningStatistics(snapshot, table, bound, schema);
         var physicalOwner = externalReadOnly ? Optional.<PhysicalSourceOwner>empty()
                 : physicalOwner(capturedMetadata, bound, schemaIdentity.isPresent());

@@ -787,13 +787,36 @@ class IcebergRetainedFileIOTest {
             assertThat(replace(accessor, location, DATA, staging.local(ROOT + "/" + DATA))).isNotEqualTo(version);
             wire.clearRequests();
 
-            var plan = new IcebergExternalTableMetadataFormat().planFrozenIcebergRead(
+            var format = new IcebergExternalTableMetadataFormat();
+            assertThatThrownBy(() -> format.bindFrozenIcebergDeclaration(frozen, (uri, limit) -> {
+                throw new AssertionError("read without a SELECT authority");
+            }, null)).isInstanceOf(NullPointerException.class);
+            var primary = members.stream().filter(member -> member.uri().equals(frozen.metadataUri()))
+                    .findFirst().orElseThrow();
+            var selected = format.bindFrozenIcebergDeclaration(frozen, (uri, limit) -> {
+                assertThat(uri).isEqualTo(primary.uri());
+                assertThat(limit).isEqualTo(primary.revision().sizeBytes());
+                try (var input = accessor.openRevisionRange(location, primary.revision(), 0, limit)) {
+                    return new ExternalTableMetadataFormat.MetadataObject(
+                            primary, input.readNBytes(Math.toIntExact(limit)));
+                }
+            }, identity -> assertThat(identity).isPresent());
+            assertThat(selected.snapshotId()).hasValue(frozen.snapshot());
+            assertThat(selected.physicalOwner()).isEmpty();
+            assertThat(wire.requests()).singleElement().satisfies(request -> {
+                assertThat(request.path()).isEqualTo("/fixture-bucket/" + primary.revision().objectKey());
+                assertThat(request.query()).isEqualTo("versionId=" + primary.revision().versionId());
+            });
+            wire.clearRequests();
+
+            var plan = format.planFrozenIcebergRead(
                     frozen, declaration, selector, ROOT, SplitPlanningBudget.standard(), 65_536,
                     (member, offset, length) -> {
                         try (var input = accessor.openRevisionRange(location, member.revision(), offset, length)) {
                             return input.readNBytes(length);
                         }
                     }, identity -> assertThat(identity).isPresent());
+            assertThat(plan.selection().sourceIdentity()).isEqualTo(selected.sourceIdentity());
             assertThat(plan.selection().snapshotId()).hasValue(frozen.snapshot());
             assertThat(plan.selection().physicalOwner()).isEmpty();
             assertThat(plan.selection().statisticsVersion()).isEmpty();

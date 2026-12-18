@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
@@ -94,6 +95,30 @@ class ExternalIcebergPlanningLeaseTest {
                 selected(mismatched), ROOT, location, fixture, 4, () -> {}))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("original OSS route");
         assertThat(fixture.accesses.get()).isZero();
+    }
+
+    @Test
+    void declarationReadsOnlyOneCompleteOriginalMetadataObject() throws IOException {
+        var location = location();
+        var receipt = receipt(location, KEY, "original-v1");
+        var original = new MetadataReceipt(receipt.uri(), receipt.revision(), Sha256Digests.sha256Hex(BODY));
+        var fixture = new Provider(original.revision());
+        try (var lease = new ExternalIcebergPlanningLease(selected(original), ROOT, location, fixture,
+                BODY.length, () -> {})) {
+            assertThatThrownBy(() -> lease.readDeclaration(URI + ".other", BODY.length))
+                    .isInstanceOf(IOException.class);
+            assertThatThrownBy(() -> lease.readDeclaration(URI, BODY.length - 1)).isInstanceOf(IOException.class);
+            assertThat(fixture.reads.get()).isZero();
+            assertThat(lease.readDeclaration(URI, BODY.length).bytes()).containsExactly(BODY);
+            assertThatThrownBy(() -> lease.readDeclaration(URI, BODY.length)).isInstanceOf(IOException.class);
+            assertThat(fixture.reads.get()).isEqualTo(1);
+        }
+        var smaller = new Provider(original.revision());
+        try (var lease = new ExternalIcebergPlanningLease(selected(original), ROOT, location, smaller,
+                BODY.length - 1, () -> {})) {
+            assertThatThrownBy(() -> lease.readDeclaration(URI, BODY.length)).isInstanceOf(IOException.class);
+            assertThat(smaller.reads.get()).isZero();
+        }
     }
 
     @Test

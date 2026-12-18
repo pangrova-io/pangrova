@@ -208,6 +208,23 @@ public class CatalogRegistry implements CatalogReadAccess {
                 check));
     }
 
+    @Override
+    public org.pangrova.connector.api.metadata.table.ConnectorReadSelection bindExternalIcebergDeclaration(
+            org.pangrova.connector.api.metadata.table.QualifiedTableName key,
+            org.pangrova.connector.api.session.ConnectorSession session,
+            org.pangrova.connector.api.metadata.ConnectorReadDiscovery.SelectCheck check,
+            org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot selected) {
+        var descriptor = requireVisibleDescriptor(key.catalog(), session.getProperties().get("tenant_id"));
+        if (connectorHandleFactory == null) {
+            throw new IllegalStateException("External Iceberg requires its qualified original planning route");
+        }
+        var discovery = connectorHandleFactory.externalIcebergReadDiscovery(descriptor).orElseThrow(
+                () -> new IllegalStateException("Selected Iceberg catalog no longer exposes its original role"));
+        return discovery.bindDeclaration(session,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName(key.schema(), key.table()),
+                check, selected);
+    }
+
     /** Only the trusted selected-source qualifier may inspect a verified nonserving declaration. */
     @Internal
     public CatalogDescriptor requireRetainedSourceDescriptor(String name, String tenant) {

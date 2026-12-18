@@ -44,7 +44,7 @@ class PlanningExternalIcebergDiscoveryTest {
         assertThatThrownBy(() -> resolver.resolve("lake", "db", "table"))
                 .isInstanceOf(MetadataResolutionException.class)
                 .hasRootCauseMessage("External Iceberg requires its qualified original planning route");
-        assertThat(fixture.calls).containsExactly("select", "hint");
+        assertThat(fixture.calls).containsExactly("select", "hint", "select", "table-control");
     }
 
     @Test

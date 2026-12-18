@@ -3,14 +3,19 @@ package org.pangrova.connector.iceberg;
 import com.google.protobuf.ByteString;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.StaticTableOperations;
+import org.apache.iceberg.inmemory.InMemoryInputFile;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.FrozenRangeReader;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.FrozenRead;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReader;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
+import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.pangrova.connector.iceberg.read.IcebergExpressionToSubstrait;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.v2.ExternalIcebergReadRegistration;
@@ -29,6 +34,28 @@ final class IcebergExternalFrozenPlanner {
     private static final int MAXIMUM_OBJECT_OCCURRENCES = 1024;
 
     private IcebergExternalFrozenPlanner() {}
+
+    static ConnectorReadSelection bindDeclaration(ExternalIcebergReadSnapshot original, MetadataReader reader,
+            Consumer<Optional<TableIdentity>> check) throws IOException {
+        java.util.Objects.requireNonNull(check, "External Iceberg requires the original SELECT ACL");
+        var expected = original.members().stream().filter(member -> original.metadataUri().equals(member.uri()))
+                .findFirst().orElseThrow();
+        var object = reader.read(original.metadataUri(), expected.revision().sizeBytes());
+        if (!expected.equals(object.receipt())) {
+            throw new IOException("External Iceberg declaration differs from its fixed primary metadata receipt");
+        }
+        var metadata = IcebergPublicationMetadata.read(new InMemoryInputFile(expected.uri(), object.bytes()));
+        var name = original.key().table();
+        try (var metadataOnly = new IcebergExternalPlanningFileIO(original, (member, offset, length) -> {
+            throw new IOException("A frozen Iceberg declaration may read only the original primary metadata");
+        })) {
+            var table = new BaseTable(new StaticTableOperations(metadata, metadataOnly),
+                    name.schema() + "." + name.table());
+            var selector = IcebergTableHandleFactory.fromTableWithSnapshot(
+                    name.schema(), name.table(), table, original.snapshot());
+            return IcebergReadBinder.bindExternalReadOnly(table, selector, original, check);
+        }
+    }
 
     static FrozenRead plan(ExternalIcebergReadSnapshot original, SourceCatalogDeclaration catalog,
             IcebergTableHandle selector, String externalRoot, SplitPlanningBudget budget,
@@ -54,6 +81,7 @@ final class IcebergExternalFrozenPlanner {
             var bound = (IcebergTableHandle) selected.handle();
             IcebergReadBinder.validateExternalReadOnly(table, bound, selected, original);
             var snapshot = metadata.snapshot(original.snapshot());
+            IcebergManifestCompatibility.requireSelected(table, snapshot);
             var schema = snapshot.schemaId() == null ? null : metadata.schemasById().get(snapshot.schemaId());
             if (schema == null) throw new IOException("Original external Iceberg snapshot has no exact schema");
             var binding = IcebergRetainedFileScan.retainedBinding(catalog);

@@ -7,6 +7,7 @@ import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
@@ -20,6 +21,13 @@ import java.util.function.Consumer;
 
 /** Observe an explicit immutable Iceberg metadata object using the connector's official bounded decoder. */
 public final class IcebergExternalTableMetadataFormat implements ExternalTableMetadataFormat {
+    @Override
+    public ConnectorReadSelection bindFrozenIcebergDeclaration(
+            ExternalIcebergReadSnapshot original, MetadataReader reader, Consumer<Optional<TableIdentity>> check)
+            throws IOException {
+        return IcebergExternalFrozenPlanner.bindDeclaration(original, reader, check);
+    }
+
     @Override
     public FrozenRead planFrozenIcebergRead(ExternalIcebergReadSnapshot original, SourceCatalogDeclaration catalog,
             ConnectorTableHandle selector, String externalRoot, SplitPlanningBudget budget, int maximumFooterBytes,
