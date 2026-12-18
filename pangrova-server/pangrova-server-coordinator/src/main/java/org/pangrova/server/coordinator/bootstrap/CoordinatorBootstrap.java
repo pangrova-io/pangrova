@@ -1411,6 +1411,7 @@ public final class CoordinatorBootstrap {
                 ? new org.pangrova.coordinator.query.task.write.RealtimeEventCustodyExchange(
                         query.taskTracker()::getTaskRequest, eventAuthority, eventAuthority::retainAcknowledgement)
                 : null;
+        var blobReads = snapshotBlobReadRoles();
         return new org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange(
                 query.taskTracker()::getTaskRequest, query.writeCommitTracker(),
                 nativeDatasetControl::catalogAuthority, (owner, candidate) -> {
@@ -1424,7 +1425,7 @@ public final class CoordinatorBootstrap {
                         config.realtimeEventIoBudget().enabled()
                                 ? nativeDatasetControl::requireRealtimeEventProof : null,
                         query::proveOriginalHistoryRead,
-                        blobFlightRole == null && ossBlobFlightRole == null
+                        blobReads.flight() == null && blobReads.ossFlight() == null
                                 ? null : query::proveOriginalRetainedBlobResult,
                         nativeDatasetControl::requireJointOfficialIndexReceipt);
     }

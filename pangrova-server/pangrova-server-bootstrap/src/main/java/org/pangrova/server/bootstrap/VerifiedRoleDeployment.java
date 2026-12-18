@@ -93,6 +93,14 @@ public final class VerifiedRoleDeployment {
         return Map.copyOf(roles);
     }
 
+    /** Verify only the original independently signed external metadata roles for this Coordinator. */
+    public static Map<TrustedReleaseRole, VerifiedRole> verifiedExternalTableMetadata(
+            Path key, Path manifest, Path coordinator) throws IOException, GeneralSecurityException {
+        return verify(key, manifest, coordinator, Optional.empty(), Set.of(
+                TrustedReleaseRole.ICEBERG_EXTERNAL_METADATA, TrustedReleaseRole.ICEBERG_OSS_EXTERNAL_METADATA,
+                TrustedReleaseRole.PAIMON_EXTERNAL_METADATA, TrustedReleaseRole.PAIMON_OSS_EXTERNAL_METADATA));
+    }
+
     /** Verifies the independent original unissued compute role; never accepts result-only evidence. */
     public static VerifiedRole verifiedOriginalAdaptiveContinuation(Path key, Path manifest, Path coordinator)
             throws IOException, GeneralSecurityException {

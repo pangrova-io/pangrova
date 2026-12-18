@@ -59,7 +59,7 @@ public final class PangrovaCoordinatorMain {
         return new TrustedCoordinatorRelease(java.util.Optional.empty(), datasets,
                 java.util.Optional.ofNullable(roles.get(TrustedReleaseRole.REALTIME_HISTORY_READ)), events,
                 java.util.Optional.empty(), TrustedExternalLanceRegistration.unavailable(),
-                TrustedExternalTableMetadataRelease.unavailable(), exactStage);
+                TrustedExternalTableMetadataRelease.load(args, coordinator), exactStage);
     }
 
     /** Starts the coordinator from its command-line configuration. */

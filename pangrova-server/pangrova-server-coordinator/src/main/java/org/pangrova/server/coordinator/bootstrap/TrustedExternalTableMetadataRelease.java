@@ -5,8 +5,15 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.pangrova.server.bootstrap.enums.ExternalMetadataReleaseCohort;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.Map;
@@ -35,6 +42,44 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
 
     public static TrustedExternalTableMetadataRelease unavailable() {
         return new TrustedExternalTableMetadataRelease(Optional.empty(), Optional.empty());
+    }
+
+    private static final int MAX_BUDGET_FILE_BYTES = 32;
+
+    /** The original bounded metadata roles are absent by default and cannot authorize a data closure. */
+    static TrustedExternalTableMetadataRelease load(String[] args, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var key = VerifiedRoleDeployment.argument(args, "--external-metadata-trust-key");
+        var manifest = VerifiedRoleDeployment.argument(args, "--external-metadata-release");
+        var settings = VerifiedRoleDeployment.argument(args, "--external-metadata-observation-budget");
+        if (key.isEmpty() && manifest.isEmpty() && settings.isEmpty()) return unavailable();
+        if (key.isEmpty() || manifest.isEmpty() || settings.isEmpty()) {
+            throw new IllegalArgumentException("External metadata needs its trust key, release and observation budget");
+        }
+        var roles = VerifiedRoleDeployment.verifiedExternalTableMetadata(
+                key.orElseThrow(), manifest.orElseThrow(), coordinator);
+        long budget = readObservationBudget(settings.orElseThrow());
+        return new TrustedExternalTableMetadataRelease(
+                enrollment(roles, TrustedReleaseRole.ICEBERG_EXTERNAL_METADATA, budget),
+                enrollment(roles, TrustedReleaseRole.PAIMON_EXTERNAL_METADATA, budget),
+                enrollment(roles, TrustedReleaseRole.ICEBERG_OSS_EXTERNAL_METADATA, budget),
+                enrollment(roles, TrustedReleaseRole.PAIMON_OSS_EXTERNAL_METADATA, budget));
+    }
+
+    private static Optional<Enrollment> enrollment(Map<TrustedReleaseRole, TrustedReleaseEvidence.VerifiedRole> roles,
+            TrustedReleaseRole role, long budget) {
+        return Optional.ofNullable(roles.get(role)).map(verified -> new Enrollment(verified, budget));
+    }
+
+    private static long readObservationBudget(Path file) throws IOException {
+        if (!Files.isRegularFile(file)) throw new IOException("Missing external metadata observation budget");
+        try (var input = Files.newInputStream(file)) {
+            var bytes = input.readNBytes(MAX_BUDGET_FILE_BYTES + 1);
+            if (bytes.length > MAX_BUDGET_FILE_BYTES) throw new IOException("Invalid external observation budget size");
+            String text = new String(bytes, StandardCharsets.US_ASCII).strip();
+            if (!text.matches("[1-9][0-9]*")) throw new IOException("Invalid external observation budget");
+            return Long.parseLong(text);
+        }
     }
 
     /** Explicit host observation budget supplied by the trusted role owner, not inferred from JVM heap. */

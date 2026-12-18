@@ -80,6 +80,20 @@ class ExternalIcebergReadClosureTest {
                 .hasMessage("Invalid bounded external Iceberg read closure");
     }
 
+    @Test
+    void bindsTheExactInventoryDocumentToTheExpectedSignedDigest() throws Exception {
+        var encoded = ExternalIcebergReadClosure.encode(identity(), List.of(receipt(METADATA_PATH, 1L)));
+        String digest = Sha256Digests.sha256Hex(encoded);
+        var verified = ExternalIcebergReadClosure.authenticate(encoded, digest);
+        assertThat(verified.body().identity()).isEqualTo(identity());
+        encoded[0] = 0;
+        assertThat(verified.encoded()[0]).isEqualTo((byte) '{');
+        assertThatThrownBy(() -> ExternalIcebergReadClosure.authenticate(encoded, digest))
+                .hasMessage("External Iceberg inventory differs from its signed document");
+        assertThatThrownBy(() -> ExternalIcebergReadClosure.authenticate(verified.encoded(), null))
+                .hasMessage("External Iceberg inventory differs from its signed document");
+    }
+
     private static ExternalIcebergReadClosure.Identity identity() {
         return new ExternalIcebergReadClosure.Identity(DEPLOYMENT, KEY.tenant(), KEY.table().schema(),
                 KEY.table().table(), "original", ROOT, UUID.fromString("fce806b8-14bf-446a-a353-2442abfc6ba0"),

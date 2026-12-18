@@ -74,23 +74,46 @@ final class ExternalIcebergReadClosure {
         return bytes;
     }
 
+    /** Verified bytes from the signed report owner, not from an HTTP or SQL parameter. */
+    static final class SignedInventory {
+        private final Body body;
+        private final byte[] encoded;
+
+        private SignedInventory(Body body, byte[] encoded) {
+            this.body = body;
+            this.encoded = encoded;
+        }
+
+        Body body() { return body; }
+        byte[] encoded() { return encoded.clone(); }
+
+        void requireIntent(JdbcExternalTableMetadata.Intent intent, SourceCatalogDeployment deployment) {
+            var id = body.identity();
+            var key = intent.key();
+            if (!"iceberg".equals(intent.formatProvider()) || !deployment.equals(id.deployment())
+                    || !key.tenant().equals(id.tenant()) || !key.table().schema().equals(id.schema())
+                    || !key.table().table().equals(id.table()) || !intent.registrationId().equals(id.registrationId())
+                    || !intent.metadataUri().equals(id.metadataUri()) || intent.version() != id.snapshot()
+                    || !Sha256Digests.equalSha256(intent.location().revisionScopeSha256(), id.scopeSha256())) {
+                throw new IllegalArgumentException("External Iceberg inventory differs from its authorized intent");
+            }
+        }
+    }
+
+    static SignedInventory authenticate(byte[] document, String signedDocumentSha256) throws IOException {
+        requireSize(document);
+        byte[] original = document.clone();
+        if (!Sha256Digests.equalSha256(signedDocumentSha256, Sha256Digests.sha256Hex(original))) {
+            throw new IllegalArgumentException("External Iceberg inventory differs from its signed document");
+        }
+        return new SignedInventory(decodeBody(original), original);
+    }
+
     /** Decode only against the original owner; old OBSERVED metadata is not this profile. */
     static Body decode(ExternalSourceRegistration stored, SourceCatalogDeployment deployment) throws IOException {
         byte[] bytes = stored.payload();
         requireSize(bytes);
-        var mapper = JsonMapperFactory.shared();
-        var payload = mapper.readValue(bytes, Payload.class);
-        if (payload == null || payload.body() == null
-                || !Sha256Digests.equalSha256(payload.digest(), Sha256Digests.sha256Hex(
-                        mapper.writeValueAsBytes(payload.body())))) {
-            throw new IllegalArgumentException("External Iceberg read closure digest differs");
-        }
-        // Checksum binds the complete accepted Body; neither a caller-supplied checksum nor this
-        // codec establishes observation. One canonical encoding also excludes ambiguous JSON.
-        if (!Arrays.equals(bytes, mapper.writeValueAsBytes(payload))) {
-            throw new IllegalArgumentException("External Iceberg read closure must use canonical encoding");
-        }
-        var body = payload.body();
+        var body = decodeBody(bytes);
         var id = body.identity();
         var key = stored.key();
         var metadata = body.members().stream().filter(member -> member.uri().equals(id.metadataUri()))
@@ -105,6 +128,22 @@ final class ExternalIcebergReadClosure {
             throw new IllegalArgumentException("External Iceberg read closure differs from its durable owner");
         }
         return body;
+    }
+
+    private static Body decodeBody(byte[] bytes) throws IOException {
+        var mapper = JsonMapperFactory.shared();
+        var payload = mapper.readValue(bytes, Payload.class);
+        if (payload == null || payload.body() == null
+                || !Sha256Digests.equalSha256(payload.digest(), Sha256Digests.sha256Hex(
+                        mapper.writeValueAsBytes(payload.body())))) {
+            throw new IllegalArgumentException("External Iceberg read closure digest differs");
+        }
+        // Checksum binds the complete accepted Body; neither a caller-supplied checksum nor this
+        // codec establishes observation. One canonical encoding also excludes ambiguous JSON.
+        if (!Arrays.equals(bytes, mapper.writeValueAsBytes(payload))) {
+            throw new IllegalArgumentException("External Iceberg read closure must use canonical encoding");
+        }
+        return payload.body();
     }
 
     private static void requireSize(byte[] bytes) {
