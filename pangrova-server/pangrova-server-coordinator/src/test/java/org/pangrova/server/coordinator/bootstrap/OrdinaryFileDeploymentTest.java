@@ -1,6 +1,8 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.junit.jupiter.api.Test;
+import com.google.protobuf.ByteString;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -15,11 +17,16 @@ import org.pangrova.coordinator.transport.ShuffleTlsConfig;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
 import org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.http.TaskFileCustodyRequest;
 import org.pangrova.protocol.rest.task.TaskStatusWire;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.server.coordinator.http.CoordinatorHttpServer;
 import org.pangrova.server.coordinator.http.CoordinatorHttpServerContext;
+import org.pangrova.server.coordinator.http.endpoint.ExternalIcebergIssuedReadProofResource;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.transport.http.tls.PemMutualTls;
 
@@ -46,8 +53,9 @@ class OrdinaryFileDeploymentTest {
     @TempDir
     Path workspace;
 
-    @Test
-    void existingPkiAndLiveRegistryDeliverToOriginalTaskLookupOnIsolatedPort() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void existingPkiAndLiveRegistryDeliverToOriginalTaskLookupOnIsolatedPort(boolean enableProof) throws Exception {
         var registered = new InMemoryWorkerRegistry();
         var tasks = new CoordinatorTaskTracker();
         var workers = new WorkerManager(20_000, 60_000, registered);
@@ -93,10 +101,17 @@ class OrdinaryFileDeploymentTest {
             var control = OrdinaryFileDeployment.control(OrdinaryFileDeployment.readRoster(file), endpoint, registered,
                     new CoordinatorBootstrapConfig.WorkerHealthConfig(60_000, 120_000, 1_000), exchange,
                     Optional.empty(), Optional.empty(), Optional.of(multipart));
+            var delivered = new AtomicReference<TaskAdmissionSealRequest>();
+            ExternalIcebergIssuedReadProofResource.OriginalRead proof = (peer, seal) -> {
+                assertThat(peer).isEqualTo(worker.registrationIdentity());
+                delivered.set(seal); // Fixture proves routing only, not original task/role/registry qualification.
+            };
+            var selectedControl = enableProof ? new CoordinatorHttpServer.FileControl(
+                    control.port(), control.tls(), control.custody(), Optional.of(proof)) : control;
             var context = new CoordinatorHttpServerContext(receiver, null, null, auth, null, null,
                     null, null, null, null, token, null, null, null, null, null, null, null, null, null, null, null, null);
             var server = new CoordinatorHttpServer(new InetSocketAddress("localhost", 0), context,
-                    null, null, Optional.of(control));
+                    null, null, Optional.of(selectedControl));
             try {
                 server.start();
                 var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
@@ -126,7 +141,33 @@ class OrdinaryFileDeploymentTest {
                         .build();
                 assertThat(http.send(callback, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(409);
                 assertThat(originalAttempt.getAndSet(null)).isEqualTo(attempt);
+                var originalSeal = TaskAdmissionSealRequest.newBuilder()
+                        .setProtocol(CanonicalProtocolIdentity.current())
+                        .setAttempt(attempt.toBuilder().setQueryOrJobId("query").setPlanEpoch(1).setFencingToken(1)
+                                .setControlEpoch(1).setExecutionOwner(ExecutionOwnerIdentity.newBuilder()
+                                        .setOwnerId("coordinator").setOwnerIncarnation("boot").setFencingToken(1)))
+                        .setDeadlineEpochMs(now + Duration.ofSeconds(60).toMillis())
+                        .setCanonicalRequestChecksum(Checksum.newBuilder()
+                                .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                                .setDigest(ByteString.copyFrom(new byte[32]))).build();
+                String route = ExternalIcebergIssuedReadProofResource.PATH;
+                var publicProof = proofRequest("http://localhost:" + server.getPort() + route, token, originalSeal);
+                assertThat(http.send(publicProof, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(404);
+                assertThat(delivered.get()).isNull();
+                var privateProof = proofRequest("https://localhost:" + port + route, token, originalSeal);
+                var response = http.send(privateProof, HttpResponse.BodyHandlers.ofByteArray());
+                assertThat(response.statusCode()).isEqualTo(enableProof ? 204 : 404);
+                if (enableProof) {
+                    assertThat(response.body()).isEmpty();
+                    assertThat(delivered.getAndSet(null)).isEqualTo(originalSeal);
+                } else {
+                    assertThat(delivered.get()).isNull();
+                }
+
                 registered.unregister(worker.registrationIdentity());
+                assertThat(http.send(privateProof, HttpResponse.BodyHandlers.discarding()).statusCode())
+                        .isEqualTo(enableProof ? 403 : 404);
+                assertThat(delivered.get()).isNull();
                 assertThat(http.send(callback, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(403);
                 assertThat(originalAttempt.get()).isNull();
                 assertThat(control.custody().verifiedPeers().apply(client)).isEmpty();
@@ -134,5 +175,11 @@ class OrdinaryFileDeploymentTest {
                 server.stop();
             }
         }
+    }
+
+    private static HttpRequest proofRequest(String uri, String token, TaskAdmissionSealRequest seal) {
+        return HttpRequest.newBuilder(URI.create(uri)).timeout(Duration.ofSeconds(10))
+                .header("Content-Type", TaskStatusWire.MEDIA_TYPE).header("Authorization", "Bearer " + token)
+                .POST(HttpRequest.BodyPublishers.ofByteArray(seal.toByteArray())).build();
     }
 }

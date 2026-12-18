@@ -9,7 +9,6 @@ import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.Response;
 import org.pangrova.coordination.api.membership.WorkerRegistrationIdentity;
-import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.rest.task.TaskStatusWire;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
@@ -18,8 +17,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
-import java.time.Duration;
-import java.util.Map;
 import java.util.Objects;
 
 /** Optional Worker-only preflight. Instantiating this component cannot install a listener or dispatch a task. */
@@ -39,13 +36,15 @@ public final class ExternalIcebergIssuedReadProofResource {
         void requireOriginal(WorkerRegistrationIdentity peer, TaskAdmissionSealRequest seal) throws IOException;
     }
 
-    /** An explicit existing private listener, enrollment and verifier are mandatory. */
-    public ExternalIcebergIssuedReadProofResource(int privatePort,
-            Map<String, WorkerRegistrationIdentity> enrollment, WorkerRegistry workers, Duration maxHeartbeatAge,
+    /** Borrows the one already installed live certificate verifier; never creates an alternate peer roster. */
+    public ExternalIcebergIssuedReadProofResource(int privatePort, CoordinatorTaskResource.FileCustody custody,
             OriginalRead verifier) {
-        org.pangrova.common.validation.Preconditions.checkPort(privatePort, "Invalid private proof port");
-        this.privatePort = privatePort;
-        this.enrollment = new RegisteredWorkerCertificates(enrollment, workers, maxHeartbeatAge);
+        this.privatePort = org.pangrova.common.validation.Preconditions.checkPort(privatePort,
+                "Invalid private proof port");
+        if (!(Objects.requireNonNull(custody).verifiedPeers() instanceof RegisteredWorkerCertificates registered)) {
+            throw new IllegalArgumentException("External Iceberg proof requires the original registered Worker PKI");
+        }
+        this.enrollment = registered;
         this.verifier = Objects.requireNonNull(verifier);
     }
 

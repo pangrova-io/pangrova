@@ -17,6 +17,7 @@ import org.pangrova.server.coordinator.http.endpoint.CoordinatorExceptionMapper;
 import org.pangrova.server.coordinator.http.request.QueryStatusWaits;
 import org.pangrova.server.coordinator.http.endpoint.CoordinatorHealthResource;
 import org.pangrova.server.coordinator.http.endpoint.CoordinatorTaskResource;
+import org.pangrova.server.coordinator.http.endpoint.ExternalIcebergIssuedReadProofResource;
 import org.pangrova.server.coordinator.http.endpoint.QueryResource;
 import org.pangrova.server.coordinator.http.endpoint.QueryPeerResource;
 import org.pangrova.server.coordinator.http.endpoint.QueryPeerRouting;
@@ -104,6 +105,7 @@ public final class CoordinatorHttpServer {
         var statusWaits = new QueryStatusWaits(server.getThreadPool(), deps.metricsProvider());
         ResourceConfig config = buildResourceConfig(deps, statusWaits,
                 () -> getQueryOwnerEndpoint(ownerEndpointFactory), queryPeers, fileControl.map(FileControl::custody));
+        fileControl.flatMap(FileControl::externalProofResource).ifPresent(config::register);
         handler.addServlet(new ServletHolder(new ServletContainer(config)), "/*");
     }
 
@@ -165,11 +167,23 @@ public final class CoordinatorHttpServer {
     }
 
     /** Uses the existing server, resource, token check and PKI. The public connector keeps its prior behavior. */
-    public record FileControl(int port, javax.net.ssl.SSLContext tls, CoordinatorTaskResource.FileCustody custody) {
+    public record FileControl(int port, javax.net.ssl.SSLContext tls, CoordinatorTaskResource.FileCustody custody,
+            java.util.Optional<ExternalIcebergIssuedReadProofResource.OriginalRead> externalIcebergProof) {
+        /** Existing production callers leave the optional private proof absent. */
+        public FileControl(int port, javax.net.ssl.SSLContext tls, CoordinatorTaskResource.FileCustody custody) {
+            this(port, tls, custody, java.util.Optional.empty());
+        }
+
         public FileControl {
             org.pangrova.common.validation.Preconditions.checkPort(port, "Invalid mTLS task port");
             java.util.Objects.requireNonNull(tls);
             java.util.Objects.requireNonNull(custody);
+            java.util.Objects.requireNonNull(externalIcebergProof);
+        }
+
+        private java.util.Optional<ExternalIcebergIssuedReadProofResource> externalProofResource() {
+            return externalIcebergProof.map(verifier -> new ExternalIcebergIssuedReadProofResource(
+                    port, custody, verifier));
         }
 
         private void install(Server server, InetSocketAddress address, ServletContextHandler handler) {
@@ -197,6 +211,8 @@ public final class CoordinatorHttpServer {
                             || "/v1/task/realtime-event/proof".equals(http.getRequestURI())
                             || "/v1/task/paimon-original-read".equals(http.getRequestURI())
                             || "/v1/task/iceberg-original-read".equals(http.getRequestURI())
+                            || (externalIcebergProof.isPresent()
+                                    && ExternalIcebergIssuedReadProofResource.PATH.equals(http.getRequestURI()))
                             || org.pangrova.protocol.rest.task.GenerationMultipartWire.PATH
                                     .equals(http.getRequestURI()));
                 if ((privatePort != receipt) || (privatePort && (!request.isSecure()
