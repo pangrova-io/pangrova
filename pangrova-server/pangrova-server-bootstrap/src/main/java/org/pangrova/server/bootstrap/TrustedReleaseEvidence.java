@@ -88,6 +88,7 @@ public final class TrustedReleaseEvidence {
                         DATASET_PUBLIC_MATERIALIZED -> MAX_DATASET_COHORTS;
                 case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
                         OSS_RETAINED_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT,
+                        DATASET_PUBLIC_LANCE_OSS_BLOB_READ, DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT,
                         LANCE_GENERATED_SOURCE,
                         LANCE_EXTERNAL_REGISTRATION,
                         LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION, FILE_FROZEN_STAGE_READ,
@@ -165,6 +166,16 @@ public final class TrustedReleaseEvidence {
                     && (cohorts.size() != 1 || cohorts.stream().anyMatch(
                             cohort -> !cohort.matches("LANCE:S3:RETAINED_BLOB_FLIGHT_V1:[A-Za-z0-9._-]{1,128}")))) {
                 throw new IllegalArgumentException("Public S3 Blob Flight requires its independently verified Worker");
+            }
+            if (role == TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_READ
+                    && cohorts.stream().anyMatch(
+                            cohort -> !cohort.matches("LANCE:OSS:RETAINED_BLOB_REST_V1:[A-Za-z0-9._-]{1,128}"))) {
+                throw new IllegalArgumentException("Public OSS Blob REST requires its independently verified Worker");
+            }
+            if (role == TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT
+                    && cohorts.stream().anyMatch(
+                            cohort -> !cohort.matches("LANCE:OSS:RETAINED_BLOB_FLIGHT_V1:[A-Za-z0-9._-]{1,128}"))) {
+                throw new IllegalArgumentException("Public OSS Blob Flight requires its independently verified Worker");
             }
             if (role == TrustedReleaseRole.FILE_FROZEN_STAGE_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("FILE:FROZEN_READ_V1:[0-9a-f]{64}"))) {

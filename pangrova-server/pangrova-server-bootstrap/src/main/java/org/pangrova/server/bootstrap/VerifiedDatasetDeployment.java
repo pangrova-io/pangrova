@@ -25,6 +25,8 @@ public final class VerifiedDatasetDeployment {
             TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ, TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ,
             TrustedReleaseRole.OSS_RETAINED_BLOB_READ, TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ,
             TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT,
+            TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_READ,
+            TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT,
             TrustedReleaseRole.OFFICIAL_INDEX_BUILD, TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE,
             TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ,
             TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
@@ -81,6 +83,31 @@ public final class VerifiedDatasetDeployment {
         }
         String cohort = proof.acceptance().cohorts().iterator().next();
         return cohort.substring("LANCE:S3:RETAINED_BLOB_FLIGHT_V1:".length());
+    }
+
+    /** OSS public exposure requires independent REST/Flight evidence and cannot borrow S3 qualification. */
+    public static Optional<VerifiedRole> ossPublicBlob(
+            Map<TrustedReleaseRole, VerifiedRole> roles, boolean flight) {
+        var role = flight ? TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT
+                : TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_READ;
+        var proved = roles.get(role);
+        if (proved == null) return Optional.empty();
+        var retained = roles.get(TrustedReleaseRole.OSS_RETAINED_BLOB_READ);
+        var rest = flight ? ossPublicBlob(roles, false).orElse(null) : null;
+        if (retained == null || proved.acceptance().role() != role
+                || !searchWorkerId(proved).equals(retainedBlobWorkerId(retained))
+                || !sameIndependentOssBlobRole(proved, retained)
+                || flight && (rest == null || !sameIndependentOssBlobRole(proved, rest))) {
+            throw new IllegalArgumentException("Public OSS Blob requires independent evidence on the retained Worker");
+        }
+        return Optional.of(proved);
+    }
+
+    private static boolean sameIndependentOssBlobRole(VerifiedRole selected, VerifiedRole baseline) {
+        return selected.acceptance().release().equals(baseline.acceptance().release())
+                && selected.observedArtifacts().equals(baseline.observedArtifacts())
+                && !selected.acceptance().acceptanceSha256().equals(baseline.acceptance().acceptanceSha256())
+                && searchWorkerId(selected).equals(searchWorkerId(baseline));
     }
 
     /** Every profile in one signed search role must name the same Worker. */

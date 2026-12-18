@@ -147,6 +147,41 @@ class TrustedDatasetReleaseBootstrapTest {
     }
 
     @Test
+    void publicOssBlobFlightCannotBorrowS3OrAnotherWorker(@TempDir Path root) throws Exception {
+        var release = new TrustedReleaseEvidence.Release("a".repeat(40), "oss-blob-flight-fixture",
+                "linux-x86_64", "3", "1");
+        var fixture = new EvidenceFixture(root, release);
+        var held = TrustedReleaseRole.OSS_RETAINED_BLOB_READ;
+        var rest = TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_READ;
+        var flight = TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT;
+        var s3 = TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT;
+        var retained = fixture.verify(held, Set.of("LANCE:OSS:RETAINED_BLOB_V1:worker-oss"));
+        var rested = fixture.verify(rest, Set.of("LANCE:OSS:RETAINED_BLOB_REST_V1:worker-oss"));
+        var streamed = fixture.verify(flight, Set.of("LANCE:OSS:RETAINED_BLOB_FLIGHT_V1:worker-oss"));
+        var s3Stream = fixture.verify(s3, Set.of("LANCE:S3:RETAINED_BLOB_FLIGHT_V1:worker-oss"));
+        assertThat(org.pangrova.server.bootstrap.VerifiedDatasetDeployment
+                .ossPublicBlob(Map.of(held, retained, s3, s3Stream), true)).isEmpty();
+        assertThat(org.pangrova.server.bootstrap.VerifiedDatasetDeployment
+                .ossPublicBlob(Map.of(held, retained, rest, rested), false)).containsSame(rested);
+        assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment
+                .ossPublicBlob(Map.of(held, retained, flight, streamed), true))
+                .hasMessageContaining("independent evidence");
+        assertThat(org.pangrova.server.bootstrap.VerifiedDatasetDeployment
+                .ossPublicBlob(Map.of(held, retained, rest, rested, flight, streamed), true)).containsSame(streamed);
+        var nonIndependentRest = fixture.verify(rest, Set.of("LANCE:OSS:RETAINED_BLOB_REST_V1:worker-oss"),
+                "fixture positive " + held);
+        assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment
+                .ossPublicBlob(Map.of(held, retained, rest, nonIndependentRest, flight, streamed), true))
+                .hasMessageContaining("independent evidence");
+        var wrongWorker = fixture.verify(flight, Set.of("LANCE:OSS:RETAINED_BLOB_FLIGHT_V1:other-worker"));
+        assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment
+                .ossPublicBlob(Map.of(held, retained, rest, rested, flight, wrongWorker), true))
+                .hasMessageContaining("retained Worker");
+        assertThatThrownBy(() -> fixture.verify(flight, Set.of("LANCE:S3:RETAINED_BLOB_FLIGHT_V1:worker-oss")))
+                .hasMessageContaining("independently verified Worker");
+    }
+
+    @Test
     void independentlyVerifiedHistoryRoleCarriesOnlyItsOwnOriginalReadBudget(@TempDir Path location)
             throws Exception {
         var release = new TrustedReleaseEvidence.Release("c".repeat(40), "history-fixture",
@@ -584,7 +619,12 @@ class TrustedDatasetReleaseBootstrapTest {
 
         private TrustedReleaseEvidence.VerifiedRole verify(TrustedReleaseRole role, Set<String> cohorts)
                 throws Exception {
-            Path report = Files.writeString(directory.resolve(role.name()), "fixture positive " + role);
+            return verify(role, cohorts, "fixture positive " + role);
+        }
+
+        private TrustedReleaseEvidence.VerifiedRole verify(TrustedReleaseRole role, Set<String> cohorts,
+                String reportContents) throws Exception {
+            Path report = Files.writeString(directory.resolve(role.name()), reportContents);
             var accepted = new TrustedReleaseEvidence.Acceptance(role, release, identities, "fixture-" + role.name(),
                     digest(report), cohorts);
             var signer = Signature.getInstance("Ed25519");
