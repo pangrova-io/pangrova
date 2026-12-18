@@ -3,6 +3,8 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionPlan;
@@ -73,9 +75,36 @@ public interface LanceCompactionAuthority {
         }
     }
 
+    /** Immutable original recorded OSS selection; the caller still needs its live maintenance owner. */
+    record OssMaintenanceSource(SourceTableKey key, TableIdentity table, String versionToken) {
+        public OssMaintenanceSource {
+            Objects.requireNonNull(key);
+            Objects.requireNonNull(table);
+            if (!"LANCE".equals(table.format()) || !table.hasFormatUuid()
+                    || !usesOss(table)
+                    || versionToken == null || versionToken.isBlank()) {
+                throw new IllegalArgumentException("Expected an admitted original OSS maintenance source");
+            }
+        }
+
+        /** Match only the current exact catalog head locked by the existing maintenance catalog. */
+        public void requireCurrent(SourceTableState head) {
+            if (head == null || head.version() <= 0 || !key.equals(head.key())
+                    || !table.formatTableUuid().equals(head.tableId()) || !table.location().equals(head.datasetUri())
+                    || !table.schemaFingerprint().equals(HexFormat.of().formatHex(head.schemaSha256()))
+                    || !versionToken.equals(version(head.tableId(), head.version(), head.revision()).token())) {
+                throw new IllegalStateException("Original OSS maintenance selection is no longer current");
+            }
+        }
+    }
+
+    /** Resolve the provider from the original admitted table location, not from a fresh serving lookup. */
+    static boolean usesOss(TableIdentity table) {
+        return StorageObjectScope.requireRemoteProvider(table.location()) == StorageType.OSS;
+    }
+
     /** Reopen the current OSS maintenance source; not a public snapshot, file or retention grant. */
-    default SourceSnapshot reopenOriginalOssMaintenanceSource(
-            org.pangrova.connector.api.metadata.SourceTableState requested) {
+    default SourceSnapshot reopenOriginalOssMaintenanceSource(OssMaintenanceSource requested) {
         throw new UnsupportedOperationException("Original OSS maintenance source is not installed");
     }
 

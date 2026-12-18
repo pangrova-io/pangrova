@@ -606,16 +606,16 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
-    public SourceSnapshot reopenOriginalOssMaintenanceSource(SourceTableState requested) {
+    public SourceSnapshot reopenOriginalOssMaintenanceSource(LanceCompactionAuthority.OssMaintenanceSource requested) {
         return transaction(c -> {
             guard.requireCatalog(c, requested.key().tenant());
-            requireBase(head(c, requested.key(), true), requested);
-            if (!requested.datasetUri().startsWith("oss://") || requested.version() <= 0
-                    || !"lance".equals(guard.currentDeclaration(c).provider())) {
+            var current = head(c, requested.key(), true);
+            requested.requireCurrent(current);
+            if (!"lance".equals(guard.currentDeclaration(c).provider())) {
                 throw new IllegalArgumentException("Original OSS maintenance requires its positive managed Lance head");
             }
             // The ordinary OSS projection below checks the independently declared versioned warehouse.
-            var accepted = retainedSnapshot(c, requested);
+            var accepted = retainedSnapshot(c, current);
             originalCompactionScope(c, accepted);
             JdbcSourceExactClosures.accepted(c, accepted.reference()).orElseThrow(
                     () -> new IllegalStateException("Original OSS maintenance requires its sealed exact closure"));

@@ -75,10 +75,12 @@ public final class LanceWorkerStageOperations implements AutoCloseable {
         if (!(catalog instanceof LanceCompactionAuthority.Provider provider)) {
             throw new IllegalStateException("The original Lance stage catalog is not installed");
         }
-        var head = catalog.load(original.key()).orElseThrow();
         var authority = provider.lanceCompactionAuthority();
-        var source = head.datasetUri().startsWith("oss://")
-                ? authority.reopenOriginalOssMaintenanceSource(head) : catalog.snapshot(head);
+        var plan = original.attempt().plan();
+        var source = LanceCompactionAuthority.usesOss(plan.table())
+                ? authority.reopenOriginalOssMaintenanceSource(new LanceCompactionAuthority.OssMaintenanceSource(
+                        original.key(), plan.table(), plan.source().token()))
+                : catalog.snapshot(catalog.load(original.key()).orElseThrow());
         var admission = new LanceCompactionAuthority.Admission(original.principal(), original.attempt().plan(), source);
         var stage = Objects.requireNonNull(authority.openStage(admission, original));
         int bytes = Math.addExact(ENTRY_OVERHEAD_BYTES, Math.addExact(requestBytes, stage.source().accepted()

@@ -9,6 +9,8 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 
 import java.lang.reflect.Proxy;
@@ -30,6 +32,31 @@ class LanceCompactionFinalPublicationTest {
     private static final String TRANSACTION = "e".repeat(64);
     private static final UUID RUN = UUID.fromString("12345678-90ab-4cde-8f01-23456789abcd");
     private static final Instant TIME = Instant.ofEpochSecond(1_700_000_000L, 123_456_000);
+
+    @Test
+    void recordedOssResumeMatchesExactPhysicalSourceAndVersionBeforeReopening() {
+        String root = "oss://bucket/warehouse/table.lance";
+        var key = new SourceTableKey("tenant", new SchemaTableName("db", "items"));
+        byte[] schema = new byte[32];
+        var physical = new TableIdentity("LANCE", "original-table", root, java.util.HexFormat.of().formatHex(schema));
+        var source = new LanceCompactionAuthority.OssMaintenanceSource(key, physical,
+                LanceCompactionAuthority.version("original-table", 7, 8).token());
+        var original = new SourceTableState(key, "original-table", root, 1, 8, 7, 11, schema, new byte[] {1});
+        source.requireCurrent(original);
+        var newRevision = new SourceTableState(key, "original-table", root, 1, 9, 7, 11, schema, new byte[] {1});
+        assertThatThrownBy(() -> source.requireCurrent(newRevision)).isInstanceOf(IllegalStateException.class);
+        var otherKey = new SourceTableKey("other-tenant", key.table());
+        var other = new SourceTableState(otherKey, "original-table", root, 1, 8, 7, 11, schema, new byte[] {1});
+        assertThatThrownBy(() -> source.requireCurrent(other)).isInstanceOf(IllegalStateException.class);
+        var replacement = new SourceTableState(key, "replacement-table", root, 1, 8, 7, 11, schema, new byte[] {1});
+        assertThatThrownBy(() -> source.requireCurrent(replacement)).isInstanceOf(IllegalStateException.class);
+        var changedSchema = new SourceTableState(key, "original-table", root, 1, 8, 7, 11,
+                Sha256Digests.sha256().digest(schema), new byte[] {1});
+        assertThatThrownBy(() -> source.requireCurrent(changedSchema)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> new LanceCompactionAuthority.OssMaintenanceSource(key,
+                new TableIdentity("LANCE", "original-table", ROOT, physical.schemaFingerprint()), source.versionToken()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 
     @Test
     void preparationAndObservationShareTheSameOriginalReservationAfterReopen() {
