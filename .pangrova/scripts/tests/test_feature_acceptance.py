@@ -143,6 +143,25 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write()
         self.assertEqual(compute_status(), "observed-local")
 
+    def test_lance_btree_publication_requires_its_own_native_case(self):
+        self.name = capture.PACKAGE + "IndependentLancePartitionDatasetE2ETest"
+        self.path = self.root / f"TEST-{self.name}.xml"
+
+        def publication():
+            return next(row for row in capture.matrix(self.args)["features"]
+                        if row["feature"] == "Lance BTree publication and SQL")
+
+        self.method = "formatBtreeSurvivesIndependentNativeCompactionAndServesSql(Path)"
+        self.write()
+        self.assertEqual(publication()["status"], "not-run")
+        self.method = "formatBtreePublishesOnlyAfterIndependentWorkerObservation(Path)"
+        for outcome, status in (("skipped", "skipped"), ("failure", "failed")):
+            self.write(outcome=outcome)
+            self.assertEqual(publication()["status"], status)
+        self.write()
+        self.assertEqual(publication()["status"], "observed-local")
+        self.assertIn("fixture-signed", publication()["storage"])
+
     def test_lance_btree_compact_requires_its_own_native_case(self):
         self.name = capture.PACKAGE + "IndependentLancePartitionDatasetE2ETest"
         self.path = self.root / f"TEST-{self.name}.xml"
