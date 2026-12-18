@@ -3730,6 +3730,7 @@ artifacts:
         - pangrova-generation-codec
         - pangrova-governance-api
         - pangrova-indexing-api
+        - pangrova-metadata-api
         - pangrova-parser
         - pangrova-persistence-security-api
         - pangrova-protocol
@@ -3737,6 +3738,7 @@ artifacts:
         - pangrova-security-api
         - pangrova-security-policy-builtin
         - pangrova-shuffle-api
+        - pangrova-table
         - pangrova-testing-kit
         - pangrova-types
     exportedPackages:
