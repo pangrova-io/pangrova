@@ -2,10 +2,19 @@ package org.pangrova.server.coordinator.http.endpoint.catalog;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.hadoop.HadoopCatalog;
+import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.client.constants.ApiVersion;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -21,12 +30,15 @@ import org.pangrova.connector.api.metadata.table.DeclaredPartitionField;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
+import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.coordinator.query.task.TaskStatusReceiverContext;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.testinfra.SignedOidcIssuer;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.api.exception.CatalogAccessDeniedException;
@@ -40,6 +52,12 @@ import org.pangrova.metadata.api.resolution.MetadataService;
 import org.pangrova.metadata.api.resolution.ResolvedTable;
 import org.pangrova.metadata.api.schema.SchemaChange;
 import org.pangrova.metadata.api.session.MetadataSessionContext;
+import org.pangrova.metadata.cache.TieredMetadataCache;
+import org.pangrova.metadata.catalog.CatalogMetadata;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.metadata.event.MetadataEventDispatcher;
+import org.pangrova.metadata.schema.SchemaEvolutionValidator;
+import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
 import org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal;
 import org.pangrova.persistence.security.memory.tenant.InMemoryTenantStore;
@@ -57,6 +75,7 @@ import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
+import org.pangrova.security.secret.resolution.SecretResolverRegistry;
 import org.pangrova.security.tenant.TenantResolver;
 import org.pangrova.server.coordinator.http.CoordinatorHttpServer;
 import org.pangrova.server.coordinator.http.CoordinatorHttpServerContext;
@@ -71,6 +90,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -83,8 +103,10 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
 /**
  * REST catalog contract over a real Coordinator HTTP server with real OAuth2 authentication,
@@ -144,17 +166,7 @@ class CatalogRestResourceTest {
             daveToken = issuer.token(AUDIENCE, true, DAVE);
 
             seedMetadata();
-            var taskTracker = new CoordinatorTaskTracker();
-            var workerManager = new WorkerManager(20_000, 60_000, new InMemoryWorkerRegistry());
-            var queryManager = org.pangrova.coordinator.testinfra.StatusOnlyQueryManagerFixture.create(
-                    workerManager, taskTracker);
-            var receiver = new TaskStatusReceiver(TaskStatusReceiverContext.withoutSpeculation(
-                    queryManager, taskTracker, workerManager, new InMemoryWriteCommitJournal()));
-
-            var context = new CoordinatorHttpServerContext(receiver, null, null, authenticationManager,
-                    null, null, null, null, null, metadata, null, () -> 1L, null, null, null, null, null,
-                    null, null, new TenantResolver(tenantStore()), accessControl(), null, null);
-            httpServer = new CoordinatorHttpServer(0, context);
+            httpServer = catalogServer(metadata);
             httpServer.start();
             baseUrl = "http://127.0.0.1:" + httpServer.getPort();
             httpClient = HttpClient.newHttpClient();
@@ -166,6 +178,20 @@ class CatalogRestResourceTest {
             }
             throw failure;
         }
+    }
+
+    private CoordinatorHttpServer catalogServer(MetadataService service) {
+        var taskTracker = new CoordinatorTaskTracker();
+        var workerManager = new WorkerManager(20_000, 60_000, new InMemoryWorkerRegistry());
+        var queryManager = org.pangrova.coordinator.testinfra.StatusOnlyQueryManagerFixture.create(
+                workerManager, taskTracker);
+        var receiver = new TaskStatusReceiver(TaskStatusReceiverContext.withoutSpeculation(
+                queryManager, taskTracker, workerManager, new InMemoryWriteCommitJournal()));
+
+        var context = new CoordinatorHttpServerContext(receiver, null, null, authenticationManager,
+                null, null, null, null, null, service, null, () -> 1L, null, null, null, null, null,
+                null, null, new TenantResolver(tenantStore()), accessControl(), null, null);
+        return new CoordinatorHttpServer(0, context);
     }
 
     @AfterAll
@@ -618,6 +644,110 @@ class CatalogRestResourceTest {
     }
 
     @Test
+    void originalRouterReadsTwoColdCatalogsThroughTheirExactIcebergOwners(@TempDir Path warehouse)
+            throws Exception {
+        String headCatalog = "cold_head";
+        String getCatalog = "cold_get";
+        Path headWarehouse = warehouse.resolve(headCatalog);
+        Path getWarehouse = warehouse.resolve(getCatalog);
+        seedColdIcebergTable(headWarehouse);
+        var expected = seedColdIcebergTable(getWarehouse);
+        var headOwner = coldIcebergOwner(headCatalog, headWarehouse);
+        var getOwner = coldIcebergOwner(getCatalog, getWarehouse);
+        var deploymentStore = frozenCatalogs(Map.of(headCatalog, headOwner, getCatalog, getOwner));
+        var opened = new CopyOnWriteArrayList<CatalogDescriptor>();
+        var plugins = new PluginConnectorHandleFactory(ConnectorFactory.class.getClassLoader(),
+                new SecretResolverRegistry(), ignored -> Optional.empty());
+        try (AutoCloseable closePlugins = plugins::shutdown; var events = new MetadataEventDispatcher()) {
+            var registry = new CatalogRegistry(memoryTableStores(), deploymentStore, descriptor -> {
+                var handle = plugins.create(descriptor);
+                opened.add(handle.getDescriptor());
+                return handle;
+            }, null, events);
+            try (AutoCloseable closeRegistry = registry::shutdown) {
+                var service = new CatalogMetadata(registry, new TieredMetadataCache(), events,
+                        new SchemaEvolutionValidator());
+                var coldServer = catalogServer(service);
+                try (AutoCloseable closeServer = coldServer::stop) {
+                    coldServer.start();
+                    String endpoint = "http://127.0.0.1:" + coldServer.getPort();
+                    String headPath = coldTablePath(headCatalog);
+                    String getPath = coldTablePath(getCatalog);
+                    assertThat(registry.listCatalogNames()).isEmpty();
+                    assertThat(sendTo(endpoint, "HEAD", headPath, null, carolToken).statusCode()).isEqualTo(403);
+                    assertThat(sendTo(endpoint, "GET", getPath, null, carolToken).statusCode()).isEqualTo(403);
+                    assertThat(opened).isEmpty();
+                    assertThat(registry.listCatalogNames()).isEmpty();
+
+                    assertThat(sendTo(endpoint, "HEAD", headPath, null, aliceToken).statusCode()).isEqualTo(204);
+                    assertThat(opened).containsExactly(headOwner);
+                    assertThat(registry.listCatalogNames()).containsExactly(headCatalog);
+
+                    var response = sendTo(endpoint, "GET", getPath, null, aliceToken);
+                    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+                    var body = mapper.readTree(response.body());
+                    assertThat(body.path("metadata").path("table-uuid").asText())
+                            .isEqualTo(expected.uuid().toString());
+                    assertThat(body.path("metadata-location").asText()).isEqualTo(expected.metadataFileLocation());
+                    assertThat(opened).containsExactly(headOwner, getOwner);
+                    assertThat(registry.listCatalogNames()).containsExactlyInAnyOrder(headCatalog, getCatalog);
+                }
+            }
+        }
+    }
+
+    private static String coldTablePath(String catalog) {
+        return "/v1/namespaces/" + catalog + UNIT_SEPARATOR + "analytics/tables/events";
+    }
+
+    private static org.apache.iceberg.TableMetadata seedColdIcebergTable(Path warehouse) throws Exception {
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            var namespace = Namespace.of("analytics");
+            catalog.createNamespace(namespace);
+            var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+            var table = catalog.createTable(TableIdentifier.of(namespace, "events"), schema,
+                    PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+            return ((HasTableOperations) table).operations().current();
+        }
+    }
+
+    private static CatalogDescriptor coldIcebergOwner(String name, Path warehouse) {
+        return new CatalogDescriptor(name, CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                Map.of("type", "hadoop", "warehouse", warehouse.toString()), "", Set.of(TENANT_ID));
+    }
+
+    private static CatalogDeploymentRepository frozenCatalogs(Map<String, CatalogDescriptor> source) {
+        var descriptors = Map.copyOf(source);
+        return new CatalogDeploymentRepository() {
+            @Override
+            public void saveCatalogDescriptor(CatalogDescriptor descriptor) {
+                throw new UnsupportedOperationException("Read-only fixture");
+            }
+
+            @Override
+            public Optional<CatalogDescriptor> getCatalogDescriptor(String name) {
+                return Optional.ofNullable(descriptors.get(name));
+            }
+
+            @Override
+            public Optional<CatalogDescriptor> findCatalogDescriptorRevision(String name, String id, long revision) {
+                return getCatalogDescriptor(name).filter(owner -> owner.incarnationId().equals(id)
+                        && owner.revision() == revision);
+            }
+
+            @Override
+            public boolean deleteCatalogDescriptor(CatalogDeploymentIdentity expected) {
+                throw new UnsupportedOperationException("Read-only fixture");
+            }
+
+            @Override
+            public List<CatalogDescriptor> listAllCatalogDescriptors() {
+                return List.copyOf(descriptors.values());
+            }
+        };
+    }
+
+    @Test
     void tableLookupsOnlyReportTypedAbsence() throws Exception {
         for (String method : List.of("GET", "HEAD")) {
             assertThat(lookupTable(method, "test_catalog", "missing").statusCode()).isEqualTo(404);
@@ -823,7 +953,12 @@ class CatalogRestResourceTest {
     }
 
     private HttpResponse<String> send(String method, String path, String body, String token) throws Exception {
-        var builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
+        return sendTo(baseUrl, method, path, body, token);
+    }
+
+    private HttpResponse<String> sendTo(String endpoint, String method, String path, String body, String token)
+            throws Exception {
+        var builder = HttpRequest.newBuilder(URI.create(endpoint + path))
                 .method(method, body == null
                         ? HttpRequest.BodyPublishers.noBody()
                         : HttpRequest.BodyPublishers.ofString(body))
