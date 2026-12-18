@@ -280,18 +280,20 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         var deployment = selected.declaration().deployment();
         ConnectorFactory factory = selected.factory();
         Map<String, String> resolved = selected.resolved();
+        var declaration = selected.declaration();
+        // Project the frozen scan authority before opening an SDK catalog. The private
+        // output owner still resolves its route only for the issued output location.
+        boolean nativeStorage = !ordinaryFileOutput && CatalogStorageRoutingContract.requiresNativeExecutionBinding(
+                selected.storageContract(), declaration.properties());
+        var storage = nativeStorage ? NativeStorageScopeResolver.create(binding, tenantId, resolved) : null;
         factory.validateConfiguration(resolved);
         Connector connector =
                 factory.create(deployment.catalog(), resolved, new WorkerConnectorContext());
         entry.shutdown.attach(connector);
-        var declaration = selected.declaration();
         if (ordinaryFileOutput) {
             return new CatalogRuntime(connector, null, dataset -> NativeStorageScopeResolver.ordinaryWrite(
                     binding, tenantId, dataset, declaration.properties(), resolved));
         }
-        boolean nativeStorage = CatalogStorageRoutingContract.requiresNativeExecutionBinding(
-                selected.storageContract(), declaration.properties());
-        var storage = nativeStorage ? NativeStorageScopeResolver.create(binding, tenantId, resolved) : null;
         return new CatalogRuntime(connector, storage, null);
     }
 

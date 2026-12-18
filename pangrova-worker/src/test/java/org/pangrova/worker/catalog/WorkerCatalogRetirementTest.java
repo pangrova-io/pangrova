@@ -152,6 +152,48 @@ class WorkerCatalogRetirementTest {
         }
     }
 
+    @Test
+    void frozenScanValidationPrecedesFactoryAndLeavesOrdinaryOutputIndependent() throws Exception {
+        try (var fixture = new Fixture(root, 0, false, true)) {
+            var unqualified = fixture.registry.acquireCatalog(fixture.binding("b"), TENANT);
+            try {
+                assertThatThrownBy(() -> WorkerCatalogRegistry.awaitCatalog(unqualified))
+                        .hasMessageContaining("Native OSS storage execution is not qualified");
+            } finally {
+                fixture.registry.releaseCatalog(unqualified);
+            }
+            var malformed = fixture.registry.acquireCatalog(fixture.binding("c"), TENANT);
+            try {
+                assertThatThrownBy(() -> WorkerCatalogRegistry.awaitCatalog(malformed))
+                        .hasMessageContaining("native.storage.s3.secret-key");
+            } finally {
+                fixture.registry.releaseCatalog(malformed);
+            }
+            assertThat(Files.notExists(root.resolve("events.txt"))).isTrue();
+
+            var s3 = acquire(fixture, "a");
+            try {
+                var binding = WorkerCatalogRegistry.awaitCatalog(s3).storage();
+                assertThat(binding.hasS3()).isTrue();
+                assertThat(binding.getCatalog()).isEqualTo(fixture.binding("a"));
+                assertThat(binding.getTenantId()).isEqualTo(TENANT);
+            } finally {
+                fixture.registry.releaseCatalog(s3);
+            }
+            var output = fixture.registry.acquireCatalog(fixture.binding("b"), TENANT, true);
+            try {
+                var runtime = WorkerCatalogRegistry.awaitCatalog(output);
+                assertThat(runtime.storage()).isNull();
+                assertThat(runtime.ordinaryFile()).isNotNull();
+            } finally {
+                fixture.registry.releaseCatalog(output);
+            }
+            assertThat(fixture.events()).containsExactly("validated:s3://bucket/warehouse", "a:created",
+                    "validated:oss://bucket/warehouse", "b:created");
+        }
+        assertThat(Files.readAllLines(root.resolve("events.txt"))).contains("a:closed", "b:closed");
+    }
+
     private static WorkerCatalogRegistry.CatalogEntry acquire(Fixture fixture, String catalog) {
         var entry = fixture.registry.acquireCatalog(fixture.binding(catalog), TENANT);
         try {
@@ -172,6 +214,10 @@ class WorkerCatalogRetirementTest {
         private final WorkerCatalogRegistry registry;
 
         Fixture(Path root, int failures, boolean pause) throws IOException {
+            this(root, failures, pause, false);
+        }
+
+        Fixture(Path root, int failures, boolean pause, boolean routed) throws IOException {
             events = root.resolve("events.txt");
             resume = root.resolve("resume");
             var candidates = new HashMap<String, CatalogDeploymentResponse>();
@@ -179,8 +225,11 @@ class WorkerCatalogRetirementTest {
                 var config = new HashMap<>(Map.of("events", events.toString(),
                         "shutdown-failures", name.equals("a") ? Integer.toString(failures) : "0"));
                 if (pause && name.equals("a")) config.put("shutdown-pause", resume.toString());
-                candidates.put(name, new CatalogDeploymentResponse(name, PROVIDER, name + "-incarnation",
-                        1, config, Set.of(TENANT), ConnectorStorageContract.unscoped(PROVIDER)));
+                if (routed) configureRoute(name, config);
+                var contract = routed ? RetirementProbeFactory.Routed.STORAGE
+                        : ConnectorStorageContract.unscoped(PROVIDER);
+                candidates.put(name, new CatalogDeploymentResponse(name, contract.provider(), name + "-incarnation",
+                        1, config, Set.of(TENANT), contract));
             }
             deployments = Map.copyOf(candidates);
             var mapper = JsonMapperFactory.create();
@@ -203,9 +252,10 @@ class WorkerCatalogRetirementTest {
             coordinator.start();
             ConnectorPluginInventory opened = null;
             try {
-                Path pluginRoot = installPlugin(root);
-                opened = ConnectorPluginInventory.open(RetirementProbeFactory.class.getClassLoader(),
-                        ConnectorRole.WORKER, Optional.of(pluginRoot), ConnectorServiceContracts.INSTANCE);
+                Path pluginRoot = installPlugin(root, routed);
+                var parent = routed ? routedTestParent() : RetirementProbeFactory.class.getClassLoader();
+                opened = ConnectorPluginInventory.open(parent, ConnectorRole.WORKER, Optional.of(pluginRoot),
+                        ConnectorServiceContracts.INSTANCE);
                 registry = new WorkerCatalogRegistry(new CatalogDeploymentClient(
                         "http://127.0.0.1:" + coordinator.getAddress().getPort(), SECRET), opened,
                         reference -> { throw new IllegalStateException("Unexpected secret reference"); }, 2);
@@ -225,7 +275,8 @@ class WorkerCatalogRetirementTest {
 
         CatalogExecutionBinding binding(String name) {
             var deployment = deployments.get(name);
-            return CatalogExecutionBinding.newBuilder().setCatalogName(name).setConnectorProvider(PROVIDER)
+            return CatalogExecutionBinding.newBuilder().setCatalogName(name)
+                    .setConnectorProvider(deployment.connectorProvider())
                     .setCatalogIncarnationId(deployment.catalogIncarnationId()).setCatalogRevision(1)
                     .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(deployment)).build();
         }
@@ -248,14 +299,43 @@ class WorkerCatalogRetirementTest {
             }
         }
 
-        private static Path installPlugin(Path root) throws IOException {
+        private static void configureRoute(String name, Map<String, String> config) {
+            boolean oss = name.equals("b");
+            String provider = oss ? "oss" : "s3";
+            String prefix = "native.storage." + provider + ".";
+            config.put("warehouse", provider + "://bucket/warehouse");
+            config.put(prefix + "endpoint", oss ? "https://oss-cn-hangzhou.invalid" : "https://s3.invalid");
+            config.put(prefix + "region", oss ? "cn-hangzhou" : "test-region");
+            config.put(prefix + "path-style-access", Boolean.toString(!oss));
+            config.put(prefix + "tls-enabled", "true");
+            config.put(prefix + "access-key", "fixture-access");
+            if (!name.equals("c")) config.put(prefix + "secret-key", "fixture-secret");
+            if (oss) config.put(prefix + "sse-type", "AES256");
+        }
+
+        private static ClassLoader routedTestParent() {
+            // The fixture substitutes the Lance factory but keeps all API classes in the real parent.
+            return new ClassLoader(RetirementProbeFactory.class.getClassLoader()) {
+                @Override
+                public java.util.Enumeration<java.net.URL> getResources(String name) throws IOException {
+                    if (name.equals("META-INF/services/" + ConnectorFactory.class.getName())) {
+                        return java.util.Collections.emptyEnumeration();
+                    }
+                    return super.getResources(name);
+                }
+            };
+        }
+
+        private static Path installPlugin(Path root, boolean routed) throws IOException {
             Path pluginRoot = root.resolve("plugins");
             Path installation = Files.createDirectories(pluginRoot.resolve("retirement"));
             try (var jar = new JarOutputStream(Files.newOutputStream(installation.resolve("retirement-probe.jar")))) {
                 jar.putNextEntry(new JarEntry("META-INF/services/" + ConnectorFactory.class.getName()));
-                jar.write(RetirementProbeFactory.class.getName().getBytes(StandardCharsets.UTF_8));
+                var provider = routed ? RetirementProbeFactory.Routed.class : RetirementProbeFactory.class;
+                jar.write(provider.getName().getBytes(StandardCharsets.UTF_8));
                 jar.closeEntry();
                 writeClass(jar, RetirementProbeFactory.class);
+                writeClass(jar, RetirementProbeFactory.Routed.class);
                 writeClass(jar, RetirementProbeFactory.ProbeConnector.class);
             }
             return pluginRoot;

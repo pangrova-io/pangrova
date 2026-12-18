@@ -24,7 +24,8 @@ import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.connector.api.session.ConnectorSession;
 
 /** Trusted ordinary test plugin, installed in a real isolated directory rather than the host classpath. */
-public final class RetirementProbeFactory implements ConnectorFactory {
+public sealed class RetirementProbeFactory implements ConnectorFactory
+        permits RetirementProbeFactory.Routed {
     public static final String PROVIDER = "retirement-probe";
 
     @Override public String getName() { return PROVIDER; }
@@ -40,6 +41,31 @@ public final class RetirementProbeFactory implements ConnectorFactory {
                 Integer.parseInt(config.get("shutdown-failures")), config.get("shutdown-pause"));
         connector.event("created");
         return connector;
+    }
+
+    /** Declares the existing Lance storage matrix without using an actual SDK or contacting object storage. */
+    public static final class Routed extends RetirementProbeFactory {
+        public static final String ROUTED_PROVIDER = "lance";
+        public static final ConnectorStorageContract STORAGE = new ConnectorStorageContract(ROUTED_PROVIDER, 1, Map.of(
+                org.pangrova.connector.api.enums.WarehouseRoute.S3,
+                org.pangrova.connector.api.enums.RoutePolicy.REQUIRE_STANDARD_BINDING,
+                org.pangrova.connector.api.enums.WarehouseRoute.OSS,
+                org.pangrova.connector.api.enums.RoutePolicy.REQUIRE_STANDARD_BINDING,
+                org.pangrova.connector.api.enums.WarehouseRoute.OTHER,
+                org.pangrova.connector.api.enums.RoutePolicy.REQUIRE_STANDARD_BINDING));
+
+        @Override public String getName() { return ROUTED_PROVIDER; }
+        @Override public ConnectorStorageContract storageContract() { return STORAGE; }
+
+        @Override public void validateConfiguration(Map<String, String> config) {
+            requireOwnContext();
+            try {
+                Files.writeString(Path.of(config.get("events")), "validated:" + config.get("warehouse") + "\n",
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        }
     }
 
     private static void requireOwnContext() {
