@@ -29,6 +29,7 @@ public final class VerifiedDatasetDeployment {
             TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT,
             TrustedReleaseRole.OFFICIAL_INDEX_BUILD, TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE,
             TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ,
+            TrustedReleaseRole.OFFICIAL_INDEX_RETAINED_CREATE_PAIR,
             TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
             TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE,
             TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ);
@@ -130,8 +131,14 @@ public final class VerifiedDatasetDeployment {
                 .collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
 
-    public record SearchPublication(VerifiedRole producer, VerifiedRole observer) {
-        public SearchPublication {
+    /** Original independent search deployment pair and, when verified, its additional joint capability. */
+    public static final class SearchPublication {
+        private final VerifiedRole producer;
+        private final VerifiedRole observer;
+        private final Optional<OfficialIndexJointRelease> joint;
+
+        private SearchPublication(VerifiedRole producer, VerifiedRole observer,
+                Optional<OfficialIndexJointRelease> joint) {
             if (producer.acceptance().role() != TrustedReleaseRole.OFFICIAL_INDEX_BUILD
                     || observer.acceptance().role() != TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE
                     || searchWorkerId(producer).equals(searchWorkerId(observer))
@@ -141,18 +148,36 @@ public final class VerifiedDatasetDeployment {
                     || !producer.observedArtifacts().equals(observer.observedArtifacts())) {
                 throw new IllegalArgumentException("Expected independent Workers for the same search profiles");
             }
+            this.producer = producer;
+            this.observer = observer;
+            this.joint = joint;
+        }
+
+        public VerifiedRole producer() { return producer; }
+
+        public VerifiedRole observer() { return observer; }
+
+        /** The current local registered process must match this exact signed joint role. */
+        public boolean matchesJointProcess(TrustedReleaseRole role, OfficialIndexJointRelease.Process current) {
+            return joint.filter(proof -> proof.matchesProcess(role, current)).isPresent();
         }
     }
 
     /** Resolve both signed search roles atomically before any Worker is admitted. */
     public static Optional<SearchPublication> searchPublication(Map<TrustedReleaseRole, VerifiedRole> grants) {
+        var pair = signedSearchPair(grants);
+        var joint = OfficialIndexJointRelease.resolve(grants);
+        return pair.map(value -> new SearchPublication(value.producer(), value.observer(), joint));
+    }
+
+    static Optional<SearchPublication> signedSearchPair(Map<TrustedReleaseRole, VerifiedRole> grants) {
         var build = grants.get(TrustedReleaseRole.OFFICIAL_INDEX_BUILD);
         var observe = grants.get(TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE);
         if (build == null && observe == null) return Optional.empty();
         if (build == null || observe == null) {
             throw new IllegalArgumentException("Incomplete official search publication pair");
         }
-        return Optional.of(new SearchPublication(build, observe));
+        return Optional.of(new SearchPublication(build, observe, Optional.empty()));
     }
 
     /** Producer and observer are separately signed, with distinct Worker IDs in the same manifest. */

@@ -122,6 +122,7 @@ class LanceOfficialIndexProposalTest {
                     .setPrepareResponseSha256(checksum(prepared.digest()))
                     .setObservationResponseSha256(checksum(observed.digest())).setSdkRetired(true).build());
             assertThat(observed.members()).hasSize(2 + indexMembers);
+            requireDirectAcceptedObservation(proposal, observe, observed);
             var retained = verified.indexMembers();
             assertThat(LanceOfficialIndexEvidence.requireOriginalVersionedMembers(observed,
                     retained.stream().sorted(Comparator.comparing(ExactReceipt::uri).reversed()).toList()))
@@ -138,6 +139,50 @@ class LanceOfficialIndexProposalTest {
             assertThatThrownBy(() -> LanceOfficialIndexEvidence.requireOriginalVersionedMembers(
                     observed, retained.subList(1, retained.size()))).isInstanceOf(IllegalArgumentException.class);
         }
+    }
+
+    private static void requireDirectAcceptedObservation(LanceOfficialIndexProposal proposal,
+            LanceOfficialIndexEvidence.Observe observe, LanceOfficialIndexEvidence.Observed observed) {
+        var original = proposal.source().reference();
+        var target = proposal.target();
+        var manifest = observe.verified().manifest();
+        byte[] manifestSha256 = HexFormat.of().parseHex(manifest.sha256());
+        var fingerprint = proposal.reservation().fingerprint();
+        var accepted = adoptedIndex(proposal, fingerprint, manifestSha256, manifest.revision().sizeBytes());
+        assertThat(LanceOfficialIndexEvidence.acceptedOriginalMembers(accepted, proposal.fieldId(),
+                proposal.fieldName(), observe.bytes(), observed.bytes()))
+                .containsExactlyElementsOf(observe.verified().indexMembers().stream()
+                        .sorted(Comparator.comparing(ExactReceipt::uri)).toList());
+        assertThat(accepted.version()).isEqualTo(original.version() + 1).isEqualTo(target.version());
+
+        var wrongManifest = manifestSha256.clone();
+        wrongManifest[0] ^= 1;
+        var otherManifest = adoptedIndex(proposal, fingerprint, wrongManifest, manifest.revision().sizeBytes());
+        var otherPublication = adoptedIndex(proposal, "0".repeat(64), manifestSha256, manifest.revision().sizeBytes());
+        for (var different : List.of(otherManifest, otherPublication)) {
+            assertThatThrownBy(() -> LanceOfficialIndexEvidence.acceptedOriginalMembers(different,
+                    proposal.fieldId(), proposal.fieldName(), observe.bytes(), observed.bytes()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> LanceOfficialIndexEvidence.acceptedOriginalMembers(accepted, proposal.fieldId() + 1,
+                proposal.fieldName(), observe.bytes(), observed.bytes())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LanceOfficialIndexEvidence.acceptedOriginalMembers(accepted, proposal.fieldId(),
+                "other_field", observe.bytes(), observed.bytes())).isInstanceOf(IllegalArgumentException.class);
+        var resultWithoutJoinedWorker = observed.wire().toBuilder().setSdkJoined(false).build().toByteArray();
+        assertThatThrownBy(() -> LanceOfficialIndexEvidence.acceptedOriginalMembers(accepted, proposal.fieldId(),
+                proposal.fieldName(), observe.bytes(), resultWithoutJoinedWorker))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static AcceptedSourceSnapshot adoptedIndex(LanceOfficialIndexProposal proposal, String fingerprint,
+            byte[] manifestSha256, long manifestSize) {
+        var original = proposal.source().reference();
+        var target = proposal.target();
+        return new AcceptedSourceSnapshot(original.deployment(), target.key().tenant(), target.tableId(),
+                target.generation(), target.datasetUri(), target.version(),
+                "_pangrova/prepared/" + fingerprint + ".manifest", manifestSha256, target.schemaSha256(), manifestSize,
+                original.namingScheme(), fingerprint, original.acceptedOriginRevision(),
+                proposal.reservation().exactRevisionScopeSha256());
     }
 
     @Test

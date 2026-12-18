@@ -316,6 +316,11 @@ public final class NativeOfficialIndexControl implements AutoCloseable {
         if (!profile.test(original.getSpec())) {
             throw new IllegalStateException("Original official index role is not independently qualified");
         }
+        if (original.getExactReceipts().getObjectsList().stream().anyMatch(
+                receipt -> receipt.getRelativePath().startsWith("_indices/"))) {
+            // Existing exact single-index role proofs cannot open a retained-index publication.
+            throw new IllegalStateException("Retained official index CREATE has no joint release qualification");
+        }
         requireFence(original.getExecutionId(), owner, epoch, deadline);
         authority.requireOriginal(command, deadline);
         requireFence(original.getExecutionId(), owner, epoch, deadline);

@@ -4,10 +4,12 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionIndexCandidate;
+import org.pangrova.protocol.catalog.LanceOfficialIndexEvidence;
 import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
 
 import java.io.IOException;
@@ -38,6 +40,16 @@ final class JdbcAcceptedLanceIndex {
         return residual
                 ? LanceScalarIndexEvidence.acceptedResidualCoverage(source, fieldId, field, request, observation)
                 : LanceScalarIndexEvidence.acceptedCompleteCoverage(source, fieldId, field, request, observation);
+    }
+
+    java.util.List<CatalogObjectMembership.ExactReceipt> officialMembers(AcceptedSourceSnapshot source) {
+        return LanceOfficialIndexEvidence.acceptedOriginalMembers(source, fieldId, field, request, observation);
+    }
+
+    void requireOfficialRetention(AcceptedSourceSnapshot current, AcceptedSourceSnapshot parent,
+            AcceptedSourceClosure closure, java.util.List<CatalogObjectMembership.ExactReceipt> originals) {
+        LanceOfficialIndexEvidence.requireAcceptedRetainedMembers(current, parent, closure, fieldId, field,
+                request, observation, originals);
     }
 
     /** A rewrite picks the one observed field of the original publication, never a user-supplied index name. */

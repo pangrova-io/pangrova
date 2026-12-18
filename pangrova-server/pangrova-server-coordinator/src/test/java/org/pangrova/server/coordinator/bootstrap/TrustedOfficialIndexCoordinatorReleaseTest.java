@@ -8,6 +8,7 @@ import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarg
 import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.server.bootstrap.OfficialIndexJointRelease;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -16,8 +17,10 @@ import java.nio.file.Path;
 import java.security.KeyPairGenerator;
 import java.security.Signature;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -134,15 +137,85 @@ class TrustedOfficialIndexCoordinatorReleaseTest {
                 (query, key, snapshot, predicate) -> Optional.empty())).isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void retainedCreateRequiresAnIndependentSignedExactJointReport(@TempDir Path root) throws Exception {
+        var producer = TestWorkerInfoBuilder.active("producer", "worker-a", 8080, 9090);
+        var observer = TestWorkerInfoBuilder.active("observer", "worker-b", 8081, 9091);
+        var buildRole = TrustedReleaseRole.OFFICIAL_INDEX_BUILD;
+        var observeRole = TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE;
+        var jointRole = TrustedReleaseRole.OFFICIAL_INDEX_RETAINED_CREATE_PAIR;
+        var build = signed(root, producer, buildRole, Set.of(VECTOR + ":producer", TEXT + ":producer"));
+        var observe = signed(root, observer, observeRole, Set.of(VECTOR + ":observer", TEXT + ":observer"));
+        var first = new OfficialIndexJointRelease.Process("producer", new UUID(0, 1), new UUID(0, 2));
+        var second = new OfficialIndexJointRelease.Process("observer", new UUID(0, 3), new UUID(0, 4));
+        var report = jointTrace(first, second, "d", 1);
+        assertThat(OfficialIndexJointRelease.resolve(Map.of(buildRole, build, observeRole, observe))).isEmpty();
+
+        var joint = signed(root, producer, jointRole, Set.of(report.cohort()), report.reportBytes());
+        var grants = Map.of(buildRole, build, observeRole, observe, jointRole, joint);
+        var accepted = OfficialIndexJointRelease.resolve(grants).orElseThrow();
+        assertThat(accepted.matchesProcess(buildRole, first)).isTrue();
+        assertThat(accepted.matchesProcess(observeRole, second)).isTrue();
+        var restarted = new OfficialIndexJointRelease.Process("producer", first.admissionDomain(), new UUID(0, 5));
+        assertThat(accepted.matchesProcess(buildRole, restarted)).isFalse();
+        var boot = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.searchPublication(grants).orElseThrow();
+        assertThat(boot.matchesJointProcess(buildRole, first)).isTrue();
+        assertThat(boot.matchesJointProcess(observeRole, second)).isTrue();
+        assertThat(boot.matchesJointProcess(buildRole, restarted)).isFalse();
+        assertThat(boot.matchesJointProcess(observeRole, first)).isFalse();
+        // The joined receipt rejects mismatched identities; per-role startup remains independently valid.
+        var enrollments = new TrustedOfficialIndexCoordinatorRelease(List.of(
+                new TrustedOfficialIndexCoordinatorRelease.WorkerRole(producer, boot.producer()),
+                new TrustedOfficialIndexCoordinatorRelease.WorkerRole(observer, boot.observer())),
+                Optional.empty()).enrollments();
+        assertThat(enrollments).hasSize(2);
+        assertThat(enrollments.get(0).qualifies(producer, enrollments.get(0).qualification().profiles()
+                .iterator().next(), LanceIndexQualificationRole.BUILD)).isTrue();
+        assertThat(enrollments.get(1).qualifies(observer, enrollments.get(1).qualification().profiles()
+                .iterator().next(), LanceIndexQualificationRole.INDEPENDENT_OBSERVE)).isTrue();
+        var standalone = org.pangrova.server.bootstrap.VerifiedDatasetDeployment
+                .searchPublication(Map.of(buildRole, build, observeRole, observe)).orElseThrow();
+        assertThat(standalone.matchesJointProcess(buildRole, first)).isFalse();
+        var wrongCohort = jointTrace(second, first, "e", 1);
+        assertThatThrownBy(() -> signed(root, producer, jointRole, Set.of(report.cohort()), wrongCohort.reportBytes()))
+                .isInstanceOf(java.security.GeneralSecurityException.class);
+        assertThatThrownBy(() -> signed(root, producer, jointRole, Set.of(report.cohort()), new byte[2049]))
+                .isInstanceOf(java.security.GeneralSecurityException.class);
+        byte[] noncanonical = new String(report.reportBytes(), java.nio.charset.StandardCharsets.US_ASCII)
+                .replace("\n3\n", "\n03\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        assertThatThrownBy(() -> signed(root, producer, jointRole, Set.of(report.cohort()), noncanonical))
+                .isInstanceOf(java.security.GeneralSecurityException.class);
+        assertThatThrownBy(() -> jointTrace(first, second, "d", 2)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> jointTrace(first, first, "d", 1)).isInstanceOf(IllegalArgumentException.class);
+
+        var vectorOnly = signed(root, producer, buildRole, Set.of(VECTOR + ":producer"));
+        assertThatThrownBy(() -> OfficialIndexJointRelease.resolve(
+                Map.of(buildRole, vectorOnly, observeRole, observe, jointRole, joint)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static OfficialIndexJointRelease.Trace jointTrace(OfficialIndexJointRelease.Process first,
+            OfficialIndexJointRelease.Process second, String membership, int successfulCas) {
+        return new OfficialIndexJointRelease.Trace(4, first, second, 3, "a".repeat(64), "b".repeat(64),
+                4, membership.repeat(64), "f".repeat(64), "1".repeat(64), "2".repeat(64), "3".repeat(64),
+                membership.repeat(64), successfulCas);
+    }
+
     private static TrustedReleaseEvidence.VerifiedRole signed(Path root, WorkerInfo worker,
             TrustedReleaseRole role, Set<String> cohorts) throws Exception {
+        return signed(root, worker, role, cohorts,
+                ("fixture independent " + role).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    }
+
+    private static TrustedReleaseEvidence.VerifiedRole signed(Path root, WorkerInfo worker,
+            TrustedReleaseRole role, Set<String> cohorts, byte[] reportBytes) throws Exception {
         var release = new TrustedReleaseEvidence.Release("a".repeat(40), "index-fixture",
                 "linux-x86_64", "7", "1");
         Path coordinator = Files.writeString(root.resolve("coordinator"), "fixture coordinator");
         Path workerArtifact = Files.writeString(root.resolve("worker"), "fixture worker");
         Path nativeArtifact = Files.writeString(root.resolve("native"), "fixture native");
         Path inventory = Files.write(root.resolve(role.name() + "-inventory"), worker.capabilityInventory().toByteArray());
-        Path report = Files.writeString(root.resolve(role.name()), "fixture independent " + role);
+        Path report = Files.write(root.resolve(role.name()), reportBytes);
         var artifacts = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(workerArtifact),
                 digest(nativeArtifact), digest(inventory));
         var acceptance = new TrustedReleaseEvidence.Acceptance(role, release, artifacts, "fixture-" + role,

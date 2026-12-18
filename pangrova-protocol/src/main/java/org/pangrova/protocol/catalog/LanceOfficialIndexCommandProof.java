@@ -91,6 +91,18 @@ public final class LanceOfficialIndexCommandProof {
         return result;
     }
 
+    /** Independently retained original INDEX members, not the newly written index outputs. */
+    public boolean retainsIndex() {
+        return original.getExactReceipts().getObjectsList().stream()
+                .anyMatch(receipt -> receipt.getRelativePath().startsWith("_indices/"));
+    }
+
+    /** The original durable producer, distinct from the authenticated observer when observing. */
+    public Worker producer() {
+        return new Worker(original.getTargetWorkerId(), original.getTargetWorker().getAdmissionDomainId(),
+                original.getTargetWorker().getIncarnationId());
+    }
+
     public LanceIndexCommandOperation operation() { return operation; }
     public Lease lease() { return lease; }
     public Worker worker() { return worker; }

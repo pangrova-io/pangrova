@@ -1425,7 +1425,8 @@ public final class CoordinatorBootstrap {
                                 ? nativeDatasetControl::requireRealtimeEventProof : null,
                         query::proveOriginalHistoryRead,
                         blobFlightRole == null && ossBlobFlightRole == null
-                                ? null : query::proveOriginalRetainedBlobResult);
+                                ? null : query::proveOriginalRetainedBlobResult,
+                        nativeDatasetControl::requireJointOfficialIndexReceipt);
     }
 
     java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange>

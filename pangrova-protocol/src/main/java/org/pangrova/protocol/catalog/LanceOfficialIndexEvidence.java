@@ -5,7 +5,9 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceOfficialIndexCandidate.IndexMember;
 import org.pangrova.protocol.catalog.LanceOfficialIndexCandidate.Output;
@@ -115,7 +117,7 @@ public final class LanceOfficialIndexEvidence {
                 .setSelectedMembershipSha256(checksum(closure.dataMembershipSha256()))
                 .setCompleteDataObjects(closure.dataObjects())
                 .setCompleteMembershipSha256(checksum(closure.dataMembershipSha256()));
-        proposal.sourceData().forEach(data -> receipts.addObjects(
+        proposal.sourceMembers().forEach(data -> receipts.addObjects(
                 NativeDatasetReadReceiptCodec.encodeObject(root, data)));
         var wire = LanceOfficialIndexPrepareRequest.newBuilder().setCatalog(catalog).setSecurity(security)
                 .setExecutionId(proposal.executionId()).setExecutionOwner(lease.wire())
@@ -345,7 +347,7 @@ public final class LanceOfficialIndexEvidence {
         var canonical = requireVerified(prepared, outputs);
         var proposal = prepared.request().proposal();
         long required = proposal.closure().manifest().revision().sizeBytes();
-        for (var data : proposal.sourceData()) required = Math.addExact(required, data.revision().sizeBytes());
+        for (var data : proposal.sourceMembers()) required = Math.addExact(required, data.revision().sizeBytes());
         for (var output : outputs) required = Math.addExact(required, output.revision().sizeBytes());
         var grant = proposal.budget();
         long maximum = Math.addExact(Math.addExact(grant.sourceReadBytes(), grant.indexBytes()),
@@ -416,12 +418,115 @@ public final class LanceOfficialIndexEvidence {
         return ordered;
     }
 
+    /** Reopen only the directly accepted, independently observed official CREATE publication. */
+    public static List<ExactReceipt> acceptedOriginalMembers(AcceptedSourceSnapshot accepted, int fieldId,
+            String field, byte[] requestBytes, byte[] responseBytes) {
+        if (requestBytes == null || responseBytes == null
+                || requestBytes.length > LanceOfficialIndexCommandProof.MAX_BODY_BYTES
+                || responseBytes.length > LanceOfficialIndexCommandProof.MAX_BODY_BYTES) {
+            throw new IllegalArgumentException("Official index lacks its original bounded observation");
+        }
+        try {
+            var request = LanceOfficialIndexObserveRequest.parseFrom(requestBytes);
+            var result = LanceOfficialIndexObserveResult.parseFrom(responseBytes);
+            var original = request.getOriginal();
+            var base = SourceSnapshotCodec.decode(original.getAcceptedSource(), original.getCatalog());
+            var manifest = request.getManifest();
+            if (!java.util.Arrays.equals(requestBytes, request.toByteArray())
+                    || !java.util.Arrays.equals(responseBytes, result.toByteArray())
+                    || !base.deployment().catalog().equals(accepted.deployment().catalog())
+                    || !base.deployment().incarnation().equals(accepted.deployment().incarnation())
+                    || base.deployment().revision() != accepted.acceptedOriginRevision()
+                    || !base.tenant().equals(accepted.tenant()) || !base.tableId().equals(accepted.tableId())
+                    || base.generation() != accepted.generation() || !base.datasetUri().equals(accepted.datasetUri())
+                    || !base.exactRevisionScopeSha256().equals(accepted.exactRevisionScopeSha256())
+                    || !java.security.MessageDigest.isEqual(base.schemaSha256(), accepted.schemaSha256())
+                    || base.version() != accepted.version() - 1
+                    || !original.getProposalFingerprint().equals(accepted.membershipId())
+                    || !result.getProposalFingerprint().equals(accepted.membershipId())
+                    || !manifest.getRelativePath().equals(accepted.manifestRelativePath())
+                    || manifest.getRevision().getSizeBytes() != accepted.manifestSize()
+                    || !manifest.getContentSha256().equals(checksum(accepted.manifestSha256()))
+                    || !result.getManifestSha256().equals(manifest.getContentSha256())
+                    || !result.getTransactionSha256().equals(request.getTransaction().getContentSha256())
+                    || !result.getObserveRequestSha256().equals(checksum(sha(requestBytes)))
+                    || !result.getPrepareResponseSha256().equals(request.getPrepareResponseSha256())
+                    || !result.getIndexUuid().equals(original.getIndexUuid())
+                    || !result.getTransactionUuid().equals(original.getTransactionUuid())
+                    || original.getStableFieldId() != fieldId || result.getStableFieldId() != fieldId
+                    || !original.getFieldName().equals(field) || !result.getFieldName().equals(field)
+                    || !original.getIndexName().equals(result.getIndexName())
+                    || !original.getSpec().equals(result.getSpec()) || !result.getSdkJoined()
+                    || !result.getCompleteCoverage() || result.getIndexedRows() <= 0
+                    || result.getIndexedRows() != original.getExpectedRows()
+                    || !result.getIndexMembersList().equals(request.getIndexMembersList())
+                    || result.getIndexMembersCount() == 0
+                    || result.getIndexMembersCount() > LanceOfficialIndexProposal.MAX_MEMBERS) {
+                throw new IllegalArgumentException("Official index observation does not own this publication");
+            }
+            LanceOfficialIndexProposal.requireSpec(result.getSpec());
+            requireDigest(result.getIndexDetailsSha256());
+            String prefix = "_indices/" + UUID.fromString(result.getIndexUuid()) + "/";
+            var scope = new CatalogObjectMembership.Scope(accepted.exactRevisionScopeSha256(), accepted.datasetUri());
+            var members = new ArrayList<ExactReceipt>();
+            long bytes = 0;
+            for (var receipt : result.getIndexMembersList()) {
+                if (!receipt.getRelativePath().startsWith(prefix)) {
+                    throw new IllegalArgumentException("Official index member belongs to a different segment");
+                }
+                var exact = NativeDatasetReadReceiptCodec.decodeObject(accepted.datasetUri(), receipt);
+                var known = exact.toMembershipReceipt(scope);
+                bytes = Math.addExact(known.bytes(), bytes);
+                if (known.bytes() <= 0 || bytes > LanceOfficialIndexProposal.MAX_INDEX_BYTES) {
+                    throw new IllegalArgumentException("Official index member exceeds its immutable byte grant");
+                }
+                members.add(exact);
+            }
+            members.sort(Comparator.comparing(ExactReceipt::uri));
+            if (members.stream().map(ExactReceipt::uri).distinct().count() != members.size()) {
+                throw new IllegalArgumentException("Official index repeats an immutable member");
+            }
+            return List.copyOf(members);
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Stored original official index observation is malformed", malformed);
+        }
+    }
+
+    /** Prove a retained segment using this CREATE's independently joined complete closure. */
+    public static void requireAcceptedRetainedMembers(AcceptedSourceSnapshot current,
+            AcceptedSourceSnapshot parent, AcceptedSourceClosure closure, int currentFieldId,
+            String currentField, byte[] requestBytes, byte[] responseBytes, List<ExactReceipt> originals) {
+        acceptedOriginalMembers(current, currentFieldId, currentField, requestBytes, responseBytes);
+        try {
+            var request = LanceOfficialIndexObserveRequest.parseFrom(requestBytes);
+            var observed = LanceOfficialIndexObserveResult.parseFrom(responseBytes);
+            var original = request.getOriginal();
+            var base = SourceSnapshotCodec.decode(original.getAcceptedSource(), original.getCatalog());
+            if (originals.isEmpty() || !SourceRetentionIdentity.from(base)
+                    .equals(SourceRetentionIdentity.from(parent))
+                    || !closure.publication().equals(
+                            SourceRetentionIdentity.from(current))
+                    || !observed.getCompleteMembershipSha256().equals(checksum(closure.dataMembershipSha256()))) {
+                throw new IllegalArgumentException("Official index retention differs from its original CAS lineage");
+            }
+            var retained = original.getExactReceipts().getObjectsList().stream()
+                    .filter(member -> member.getRelativePath().startsWith("_indices/"))
+                    .map(member -> NativeDatasetReadReceiptCodec.decodeObject(current.datasetUri(), member)).toList();
+            if (!retained.equals(originals)) {
+                throw new IllegalArgumentException(
+                        "Official CREATE did not independently retain these INDEX revisions");
+            }
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Stored retained official index lineage is malformed", malformed);
+        }
+    }
+
     /** Compare the actual independently joined SDK observation, not a synthetic/caller-reported visibility ACK. */
     public static Observed observed(Observe original, LanceOfficialIndexObserveResult actual) {
         var proposal = original.prepared().request().proposal();
         var root = proposal.source().table().datasetUri();
         var verified = original.verified();
-        var members = new ArrayList<>(proposal.sourceData());
+        var members = new ArrayList<>(proposal.sourceMembers());
         members.addAll(verified.indexMembers());
         members.sort(Comparator.comparing(ExactReceipt::uri));
         var scope = new CatalogObjectMembership.Scope(proposal.source().reference().exactRevisionScopeSha256(), root);

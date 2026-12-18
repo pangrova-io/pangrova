@@ -2933,6 +2933,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             }
             var sources = readReceiptAuthority.orElseThrow();
             var proposal = officialIndexProposal(intent, principal.getPrincipal(), sources);
+            if (!proposal.retainedIndexMembers().isEmpty()) {
+                throw new UnsupportedOperationException(
+                        "Retained official index CREATE has no independently qualified joint release");
+            }
             var existing = authority.reopenIndex(proposal);
             LanceOfficialIndexAuthority.Issued issued;
             if (existing.isPresent()) {

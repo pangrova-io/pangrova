@@ -496,7 +496,7 @@ final class JdbcSourceExactClosures {
         var actual = observation.joined().orElseThrow();
         var verified = observation.request().verified();
         adoptIndexClosure(connection, prepared, new IndexAdoption(issued.request().reservation(),
-                proposal.source().reference(), proposal.closure(), proposal.sourceData(), issued.invocation(),
+                proposal.source().reference(), proposal.closure(), proposal.sourceMembers(), issued.invocation(),
                 issued.joined().orElseThrow().digest(), observation.invocation(), actual.digest(),
                 verified.manifest(), verified.indexMembers(), actual.members(), actual.membershipSha256()));
     }
@@ -532,6 +532,7 @@ final class JdbcSourceExactClosures {
                 evidence.observationDigest());
         var scope = scope(reservation);
         var members = evidence.members();
+        requireIndexObservationProjection(scope.tableRoot(), evidence.data(), evidence.index(), members);
         var required = members.stream().map(member -> new Required(member.uri(), member.revision().sizeBytes()))
                 .toList();
         verifyClosure(reservation, required.iterator(), members.iterator(), members.size(),
@@ -565,6 +566,36 @@ final class JdbcSourceExactClosures {
         }
         insertSeal(connection, reservation, evidence.preparation(), evidence.preparationDigest(), members.size(),
                 evidence.membershipDigest(), evidence.observationDigest());
+    }
+
+    /**
+     * The CAS persists exactly the disjoint union of inherited and newly
+     * verified objects. A digest over a different independent readback alone
+     * is not evidence for the slots that the CAS is about to address.
+     */
+    static void requireIndexObservationProjection(String root, List<ExactReceipt> inherited,
+            List<ExactReceipt> written, List<ExactReceipt> observed) {
+        if (inherited.isEmpty() || written.isEmpty()
+                || observed.size() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS
+                || Math.addExact(inherited.size(), written.size()) != observed.size()) {
+            throw new IllegalArgumentException("Observed index closure lacks its exact inherited and written slots");
+        }
+        var expected = new java.util.TreeMap<String, ExactReceipt>();
+        for (var inheritedMember : inherited) {
+            if (!isDataPath(root, inheritedMember.uri()) || expected.putIfAbsent(
+                    inheritedMember.uri(), inheritedMember) != null) {
+                throw new IllegalArgumentException("Index closure repeats or changes an original inherited member");
+            }
+        }
+        for (var writtenMember : written) {
+            if (!writtenMember.uri().startsWith(root + "/_indices/")
+                    || expected.putIfAbsent(writtenMember.uri(), writtenMember) != null) {
+                throw new IllegalArgumentException("Index closure reuses a member as a newly written index");
+            }
+        }
+        if (!List.copyOf(expected.values()).equals(observed)) {
+            throw new IllegalArgumentException("Observed index closure differs from the exact objects to publish");
+        }
     }
 
     private static void verifyClosure(SourcePublicationReservation reservation, Iterator<Required> selected,

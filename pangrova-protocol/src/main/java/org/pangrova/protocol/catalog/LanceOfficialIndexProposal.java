@@ -26,7 +26,8 @@ import java.util.UUID;
  */
 @Internal
 public record LanceOfficialIndexProposal(String executionId, String principal, SourceSnapshot source,
-        SourceTableState target, AcceptedSourceClosure closure, List<CatalogObjectMembership.ExactReceipt> sourceData,
+        SourceTableState target, AcceptedSourceClosure closure,
+            List<CatalogObjectMembership.ExactReceipt> sourceMembers,
         int fieldId, String fieldName, String indexName, LanceOfficialIndexSpec spec, Budget budget) {
     public static final int MAX_MEMBERS = SourceExactClosureAuthority.MAX_SELECTED_MEMBERS;
     public static final long MAX_METADATA_BYTES = 8L * 1024 * 1024;
@@ -68,9 +69,9 @@ public record LanceOfficialIndexProposal(String executionId, String principal, S
         }
         requireOriginalSource(source, closure);
         requireTarget(source.table(), target);
-        sourceData = List.copyOf(sourceData).stream()
+        sourceMembers = List.copyOf(sourceMembers).stream()
                 .sorted(Comparator.comparing(CatalogObjectMembership.ExactReceipt::uri)).toList();
-        requireCompleteData(source, closure, sourceData, budget);
+        requireCompleteInput(source, closure, sourceMembers, budget);
     }
 
     private static void requireText(String value) {
@@ -118,21 +119,43 @@ public record LanceOfficialIndexProposal(String executionId, String principal, S
         }
     }
 
-    private static void requireCompleteData(SourceSnapshot source, AcceptedSourceClosure closure,
+    private static void requireCompleteInput(SourceSnapshot source, AcceptedSourceClosure closure,
             List<CatalogObjectMembership.ExactReceipt> data, Budget budget) {
         if (data.isEmpty() || data.size() > MAX_MEMBERS || data.size() != closure.dataObjects()) {
             throw new IllegalArgumentException("Official index requires a bounded complete original data cohort");
         }
         long readBytes = closure.manifest().revision().sizeBytes();
+        String root = source.table().datasetUri() + "/";
+        String originalSegment = null;
+        boolean hasData = false;
         for (var object : data) {
-            if (!object.uri().startsWith(source.table().datasetUri() + "/data/")
-                    || object.revision().sizeBytes() <= 0) {
-                throw new IllegalArgumentException(
-                        "The first official index cohort contains only original DATA objects");
+            if (object.revision().sizeBytes() <= 0) {
+                throw new IllegalArgumentException("Official CREATE requires positive original object extents");
+            }
+            if (object.uri().startsWith(root + "data/")) {
+                hasData = true;
+            } else {
+                String prefix = root + "_indices/";
+                if (!object.uri().startsWith(prefix)) {
+                    throw new IllegalArgumentException("Official CREATE contains a non-DATA/INDEX source object");
+                }
+                String suffix = object.uri().substring(prefix.length());
+                int separator = suffix.indexOf('/');
+                if (separator < 0 || separator == suffix.length() - 1
+                        || suffix.indexOf('/', separator + 1) >= 0) {
+                    throw new IllegalArgumentException("Official CREATE requires a canonical original INDEX path");
+                }
+                String segment = suffix.substring(0, separator);
+                var id = UUID.fromString(segment);
+                if (!id.toString().equals(segment) || id.equals(new UUID(0, 0))
+                        || (originalSegment != null && !originalSegment.equals(segment))) {
+                    throw new IllegalArgumentException("Official CREATE admits one independently observed prior index");
+                }
+                originalSegment = segment;
             }
             readBytes = Math.addExact(readBytes, object.revision().sizeBytes());
         }
-        if (readBytes > budget.sourceReadBytes()) {
+        if (!hasData || readBytes > budget.sourceReadBytes()) {
             throw new IllegalArgumentException("Original official index source exceeds its actual read budget");
         }
         var scope = scope(source);
@@ -142,6 +165,17 @@ public record LanceOfficialIndexProposal(String executionId, String principal, S
         if (!Sha256Digests.equalSha256(actual.digest(scope), closure.dataMembershipSha256())) {
             throw new IllegalArgumentException("Official index source differs from its original complete exact seal");
         }
+    }
+
+    /** DATA facts and original INDEX facts travel in separately interpreted exact receipt roles. */
+    public List<CatalogObjectMembership.ExactReceipt> sourceData() {
+        String prefix = source.table().datasetUri() + "/data/";
+        return sourceMembers.stream().filter(member -> member.uri().startsWith(prefix)).toList();
+    }
+
+    public List<CatalogObjectMembership.ExactReceipt> retainedIndexMembers() {
+        String prefix = source.table().datasetUri() + "/_indices/";
+        return sourceMembers.stream().filter(member -> member.uri().startsWith(prefix)).toList();
     }
 
     /**

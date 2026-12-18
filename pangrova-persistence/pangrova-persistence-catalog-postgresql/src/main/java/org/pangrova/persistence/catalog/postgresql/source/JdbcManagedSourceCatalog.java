@@ -3020,12 +3020,22 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     private static void requireIndexSource(Connection connection, LanceOfficialIndexProposal proposal)
             throws SQLException {
-        var selected = proposal.sourceData().stream()
+        var source = proposal.source().reference();
+        var retained = proposal.retainedIndexMembers();
+        if (!retained.isEmpty()) {
+            var prior = JdbcAcceptedLanceIndex.find(connection, proposal.source().table().key(),
+                    source, Optional.empty(), "CREATE_OFFICIAL_INDEX").orElseThrow(() ->
+                    new IllegalStateException("Original INDEX members lack their prior independent observation"));
+            if (prior.fieldId() == proposal.fieldId() || !prior.officialMembers(source).equals(retained)) {
+                throw new IllegalStateException("Official CREATE differs from its original immutable prior index");
+            }
+        }
+        var selected = proposal.sourceMembers().stream()
                 .map(receipt -> new CatalogObjectMembership.Required(receipt.uri(), receipt.revision().sizeBytes()))
                 .toList();
         var durable = JdbcSourceExactClosures.selectAcceptedMembers(connection, proposal.source().reference(),
                 selected);
-        if (!durable.closure().equals(proposal.closure()) || !durable.receipts().equals(proposal.sourceData())
+        if (!durable.closure().equals(proposal.closure()) || !durable.receipts().equals(proposal.sourceMembers())
                 || !org.pangrova.common.crypto.Sha256Digests.equalSha256(durable.selectedMembershipSha256(),
                         proposal.closure().dataMembershipSha256())) {
             throw new IllegalStateException("Index preparation differs from the original complete accepted source");
@@ -4025,6 +4035,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             guard.requireCatalog(connection, key.tenant());
             var observed = JdbcAcceptedLanceIndex.find(connection, key, source, Optional.of(field), operation);
             if (observed.isEmpty()) {
+                if (scalarSegments == 0) {
+                    return pinRetainedOfficialIndex(connection, key, source, field, owner);
+                }
                 if (scalarSegments != 1 || residual) return Optional.empty();
                 var remapped = JdbcAcceptedLanceIndex.selectRemappedField(connection, key, source, field);
                 if (remapped.isEmpty()) return Optional.empty();
@@ -4033,7 +4046,16 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             }
             var index = observed.orElseThrow();
             String residualSha = "";
-            if (scalarSegments != 0) {
+            if (scalarSegments == 0) {
+                var originalMembers = index.officialMembers(source);
+                var required = originalMembers.stream().map(receipt -> new CatalogObjectMembership.Required(
+                        receipt.uri(), receipt.revision().sizeBytes())).toList();
+                var retained = JdbcSourceExactClosures.selectAcceptedMembers(connection, source, required);
+                if (!originalMembers.equals(retained.receipts())) {
+                    throw new IllegalStateException(
+                            "Accepted official index differs from its original object versions");
+                }
+            } else {
                 if (index.isResidual() != residual) return Optional.empty();
                 var coverage = index.coverage(source, residual);
                 if (coverage.segments().size() != scalarSegments) return Optional.empty();
@@ -4047,6 +4069,50 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             pinQualifiedIndex(connection, key, source, owner);
             return Optional.of(new ObservedIndexAdmission(index.fieldId(), residualSha));
         });
+    }
+
+    private Optional<ObservedIndexAdmission> pinRetainedOfficialIndex(Connection connection, SourceTableKey key,
+            AcceptedSourceSnapshot source, String field, SnapshotPinOwner owner) throws SQLException {
+        var current = JdbcAcceptedLanceIndex.find(connection, key, source, Optional.empty(), "CREATE_OFFICIAL_INDEX");
+        if (current.isEmpty()) return Optional.empty();
+        try (var statement = connection.prepareStatement("""
+                SELECT parent.* FROM managed_source_publications child
+                JOIN managed_source_publications parent ON parent.fingerprint=child.inherited_membership
+                    AND parent.catalog_name=child.catalog_name AND parent.catalog_incarnation=child.catalog_incarnation
+                    AND parent.tenant_id=child.tenant_id AND parent.table_id=child.table_id
+                    AND parent.schema_name=child.schema_name AND parent.table_name=child.table_name
+                    AND parent.generation=child.generation AND parent.dataset_uri=child.dataset_uri
+                    AND parent.exact_revision_scope_sha256=child.exact_revision_scope_sha256
+                    AND parent.published_version=child.base_version AND parent.state='ACCEPTED'
+                WHERE child.fingerprint=? AND child.catalog_name=? AND child.catalog_incarnation=?
+                    AND child.tenant_id=? AND child.table_id=? AND child.published_version=?
+                    AND child.state='ACCEPTED' AND child.base_version=child.published_version-1
+                """)) {
+            statement.setString(1, source.membershipId());
+            statement.setString(2, source.deployment().catalog());
+            statement.setString(3, source.deployment().incarnation());
+            statement.setString(4, key.tenant());
+            statement.setString(5, source.tableId());
+            statement.setLong(6, source.version());
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                var parent = mapSnapshot(rows).reference();
+                var historical = JdbcAcceptedLanceIndex.find(connection, key, parent,
+                        Optional.of(field), "CREATE_OFFICIAL_INDEX");
+                if (historical.isEmpty()) return Optional.empty();
+                var previous = historical.orElseThrow();
+                var originals = previous.officialMembers(parent);
+                var required = originals.stream().map(receipt -> new CatalogObjectMembership.Required(
+                        receipt.uri(), receipt.revision().sizeBytes())).toList();
+                var retained = JdbcSourceExactClosures.selectAcceptedMembers(connection, source, required);
+                current.orElseThrow().requireOfficialRetention(source, parent, retained.closure(), originals);
+                if (current.orElseThrow().fieldId() == previous.fieldId() || !originals.equals(retained.receipts())) {
+                    throw new IllegalStateException("Current official index hold changes retained object identity");
+                }
+                pinQualifiedIndex(connection, key, source, owner);
+                return Optional.of(new ObservedIndexAdmission(previous.fieldId(), ""));
+            }
+        }
     }
 
     private void pinQualifiedIndex(Connection connection, SourceTableKey key, AcceptedSourceSnapshot source,

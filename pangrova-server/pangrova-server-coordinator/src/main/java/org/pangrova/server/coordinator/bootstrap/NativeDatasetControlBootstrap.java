@@ -368,7 +368,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     /** Existing trusted owner installs independently accepted roles for exact live registered processes. */
     synchronized void installOfficialIndex(TrustedOfficialIndexCoordinatorRelease release,
             org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts receiptPorts) {
-        if (closed || !officialIndexRoles.isEmpty() || !searchEnrollment.isEmpty()) {
+        if (closed || !officialIndexRoles.isEmpty() || searchEnrollment.isPresent()) {
             throw new IllegalStateException("Original official index release cannot be replaced");
         }
         var enrolled = release.enrollments();
@@ -386,28 +386,77 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         officialIndexRoles = enrolled;
     }
 
-    private java.util.List<EnrolledWorker> searchEnrollment = java.util.List.of();
+    private record SearchEnrollment(
+            org.pangrova.server.bootstrap.VerifiedDatasetDeployment.SearchPublication publication,
+            java.util.List<EnrolledWorker> workers) {}
+
+    private Optional<SearchEnrollment> searchEnrollment = Optional.empty();
 
     synchronized void enrollSearch(org.pangrova.server.bootstrap.VerifiedDatasetDeployment.SearchPublication pair,
             OrdinaryFileDeployment.Roster roster) {
-        if (closed || !officialIndexRoles.isEmpty() || !searchEnrollment.isEmpty()) {
+        if (closed || !officialIndexRoles.isEmpty() || searchEnrollment.isPresent()) {
             throw new IllegalStateException("Official index deployment cannot be replaced");
         }
-        searchEnrollment = java.util.stream.Stream.of(pair.producer(), pair.observer())
+        var workers = java.util.stream.Stream.of(pair.producer(), pair.observer())
                 .map(proof -> new EnrolledWorker(proof, roster.requirePeer(
                         org.pangrova.server.bootstrap.VerifiedDatasetDeployment.searchWorkerId(proof))))
                 .toList();
+        searchEnrollment = Optional.of(new SearchEnrollment(pair, workers));
     }
 
     private void resolveSearchWorkers() {
         if (!officialIndexRoles.isEmpty() || searchEnrollment.isEmpty()) return;
         var live = dependencies.workers().get();
-        var roles = searchEnrollment.stream().map(role -> {
+        var enrollment = searchEnrollment.orElseThrow();
+        var roles = enrollment.workers().stream().map(role -> {
             var worker = live.stream().filter(role::matches).findFirst()
                     .orElseThrow(() -> new IllegalStateException("Enrolled official index Worker is absent"));
             return new TrustedOfficialIndexCoordinatorRelease.WorkerRole(worker, role.verified());
         }).toList();
         officialIndexRoles = new TrustedOfficialIndexCoordinatorRelease(roles, Optional.empty()).enrollments();
+    }
+
+    /** At receipt time use one live roster snapshot, not the startup cache or request-supplied identities. */
+    synchronized void requireJointOfficialIndexReceipt(
+            org.pangrova.protocol.catalog.LanceOfficialIndexCommandProof proof) {
+        var enrollment = searchEnrollment.orElseThrow(() ->
+                new IllegalStateException("No independently enrolled joint official index release"));
+        var live = dependencies.workers().get();
+        var build = requireLiveSearchPeer(enrollment.workers().get(0), live);
+        var observe = requireLiveSearchPeer(enrollment.workers().get(1), live);
+        var publication = enrollment.publication();
+        var buildRole = org.pangrova.server.bootstrap.enums.TrustedReleaseRole.OFFICIAL_INDEX_BUILD;
+        var observerRole = org.pangrova.server.bootstrap.enums.TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE;
+        var actor = proof.operation() == org.pangrova.protocol.catalog.enums.LanceIndexCommandOperation.OBSERVE
+                ? observe : build;
+        if (!publication.matchesJointProcess(buildRole, jointProcess(build))
+                || !publication.matchesJointProcess(observerRole, jointProcess(observe))
+                || !matchesReceiptWorker(build, proof.producer()) || !matchesReceiptWorker(actor, proof.worker())) {
+            throw new IllegalStateException("Official index receipt differs from its jointly enrolled live pair");
+        }
+    }
+
+    private static org.pangrova.coordinator.worker.WorkerInfo requireLiveSearchPeer(EnrolledWorker role,
+            java.util.List<org.pangrova.coordinator.worker.WorkerInfo> live) {
+        return live.stream().filter(role::matches)
+                .filter(worker -> worker.healthState() == org.pangrova.scheduler.api.enums.HealthState.ACTIVE)
+                .findFirst().orElseThrow(() -> new IllegalStateException("Enrolled official index Worker is absent"));
+    }
+
+    private static boolean matchesReceiptWorker(org.pangrova.coordinator.worker.WorkerInfo actual,
+            org.pangrova.protocol.catalog.LanceOfficialIndexEvidence.Worker expected) {
+        var registered = actual.workerExecutionIdentity();
+        return actual.workerId().equals(expected.id())
+                && registered.admissionDomainId().equals(expected.admissionDomainId())
+                && registered.incarnationId().equals(expected.incarnationId());
+    }
+
+    private static org.pangrova.server.bootstrap.OfficialIndexJointRelease.Process jointProcess(
+            org.pangrova.coordinator.worker.WorkerInfo worker) {
+        var identity = worker.workerExecutionIdentity();
+        return new org.pangrova.server.bootstrap.OfficialIndexJointRelease.Process(worker.workerId(),
+                java.util.UUID.fromString(identity.admissionDomainId()),
+                java.util.UUID.fromString(identity.incarnationId()));
     }
 
     private record ScalarEnrollment(EnrolledWorker build, EnrolledWorker observe) {

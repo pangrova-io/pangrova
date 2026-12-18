@@ -57,6 +57,7 @@ public final class OrdinaryFileCustodyExchange {
     private final RealtimeEventProof eventProof;
     private final RealtimeHistoryReadProof historyReadProof;
     private final RetainedBlobReadProof retainedBlobReadProof;
+    private final java.util.function.Consumer<LanceOfficialIndexCommandProof> jointOfficialIndexProof;
 
     @FunctionalInterface
     public interface Completion {
@@ -117,6 +118,18 @@ public final class OrdinaryFileCustodyExchange {
             Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
             RealtimeEventCustodyExchange eventExchange, RealtimeEventProof eventProof,
             RealtimeHistoryReadProof historyReadProof, RetainedBlobReadProof retainedBlobReadProof) {
+        this(tasks, writes, authorities, completion, acknowledgementRetention, eventExchange, eventProof,
+                historyReadProof, retainedBlobReadProof, null);
+    }
+
+    /** Add the already enrolled joint role check to the original private receipt exchange. */
+    public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
+            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
+            Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
+            RealtimeEventCustodyExchange eventExchange, RealtimeEventProof eventProof,
+            RealtimeHistoryReadProof historyReadProof, RetainedBlobReadProof retainedBlobReadProof,
+            java.util.function.Consumer<LanceOfficialIndexCommandProof> jointOfficialIndexProof) {
+        this.jointOfficialIndexProof = jointOfficialIndexProof;
         this.eventProof = eventProof;
         this.historyReadProof = historyReadProof;
         this.retainedBlobReadProof = retainedBlobReadProof;
@@ -172,6 +185,12 @@ public final class OrdinaryFileCustodyExchange {
             throw new IllegalStateException("Original official index authority is not installed");
         }
         original.requireIndexCommandProof(proof);
+        if (proof.retainsIndex()) {
+            if (jointOfficialIndexProof == null) {
+                throw new IllegalStateException("No independently enrolled joint official index release");
+            }
+            jointOfficialIndexProof.accept(proof);
+        }
         return command;
     }
 

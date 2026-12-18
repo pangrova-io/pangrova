@@ -1,5 +1,6 @@
 package org.pangrova.server.bootstrap;
 
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.server.bootstrap.enums.ExternalMetadataReleaseCohort;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -98,7 +99,7 @@ public final class TrustedReleaseEvidence {
                         REMOTE_ORIGINAL_ADAPTIVE_CONTINUATION -> 1;
                 case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
                 case NATIVE_INDEX_VERSIONED_OUTPUT, NATIVE_INDEX_VERSIONED_READ, NATIVE_INDEX_EXACT_RETIREMENT,
-                        OFFICIAL_SCALAR_INDEX_BUILD,
+                        OFFICIAL_INDEX_RETAINED_CREATE_PAIR, OFFICIAL_SCALAR_INDEX_BUILD,
                         OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_SCALAR_INDEX_SELECTED_READ -> 1;
                 case PAIMON_OSS_LOGICAL_READ, PAIMON_SNAPSHOT_HISTORY, ICEBERG_RETAINED_EQUALITY_READ,
                         ICEBERG_RETAINED_MIXED_READ -> 32;
@@ -119,6 +120,10 @@ public final class TrustedReleaseEvidence {
                     && cohorts.stream().anyMatch(cohort ->
                             !cohort.matches("REMOTE:ORIGINAL_UNISSUED_COMPUTE_V1:[a-z][a-z0-9-]*"))) {
                 throw new IllegalArgumentException("Expected the independent Remote original unissued compute cohort");
+            }
+            if (role == TrustedReleaseRole.OFFICIAL_INDEX_RETAINED_CREATE_PAIR
+                    && cohorts.stream().anyMatch(cohort -> !OfficialIndexJointRelease.validCohort(cohort))) {
+                throw new IllegalArgumentException("Expected the exact joint retained official CREATE cohort");
             }
             if (role == TrustedReleaseRole.NATIVE_INDEX_VERSIONED_OUTPUT && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("NATIVE_INDEX:VERSIONED_OUTPUT_V1:[0-9a-f]{64}"))) {
@@ -258,13 +263,23 @@ public final class TrustedReleaseEvidence {
         private final Acceptance acceptance;
         private final Artifacts observed;
         private final Optional<ExternalMetadataArtifact> externalMetadataArtifact;
+        private final Optional<OfficialIndexJointRelease.Trace> officialIndexJointTrace;
 
         private VerifiedRole(Acceptance acceptance, Artifacts observed,
                 Optional<ExternalMetadataArtifact> externalMetadataArtifact) {
+            this(acceptance, observed, externalMetadataArtifact, Optional.empty());
+        }
+
+        private VerifiedRole(Acceptance acceptance, Artifacts observed,
+                Optional<ExternalMetadataArtifact> externalMetadataArtifact,
+                Optional<OfficialIndexJointRelease.Trace> officialIndexJointTrace) {
             this.acceptance = acceptance;
             this.observed = observed;
             this.externalMetadataArtifact = externalMetadataArtifact;
+            this.officialIndexJointTrace = officialIndexJointTrace;
         }
+
+        Optional<OfficialIndexJointRelease.Trace> officialIndexJointTrace() { return officialIndexJointTrace; }
 
         public Acceptance acceptance() { return acceptance; }
 
@@ -381,6 +396,9 @@ public final class TrustedReleaseEvidence {
                 || !equalDigest(observed.inventorySha256(), expected.inventorySha256())) {
             throw new GeneralSecurityException("Independent role acceptance does not match observed evidence");
         }
+        if (acceptance.role() == TrustedReleaseRole.OFFICIAL_INDEX_RETAINED_CREATE_PAIR) {
+            return verifyOfficialIndexJointReport(acceptance, observed, observation.acceptanceReport());
+        }
         var externalCohort = ExternalMetadataReleaseCohort.forRole(acceptance.role());
         if (externalCohort.isEmpty()) {
             if (!equalDigest(digest(observation.acceptanceReport()), acceptance.acceptanceSha256())) {
@@ -393,6 +411,28 @@ public final class TrustedReleaseEvidence {
         return new VerifiedRole(acceptance, observed, Optional.of(new ExternalMetadataArtifact(
                 report.cohort(), report.serviceArtifactSha256(), report.loaderClosureSha256(),
                 report.qualificationEvidenceSha256())));
+    }
+
+    private static VerifiedRole verifyOfficialIndexJointReport(Acceptance acceptance, Artifacts observed,
+            Path report) throws IOException, GeneralSecurityException {
+        final int maxCanonicalReportBytes = 2048;
+        if (!Files.isRegularFile(report)) {
+            throw new IOException("Expected regular joint official CREATE acceptance report");
+        }
+        try (var input = Files.newInputStream(report)) {
+            byte[] bytes = input.readNBytes(maxCanonicalReportBytes + 1);
+            if (bytes.length > maxCanonicalReportBytes
+                    || !equalDigest(Sha256Digests.sha256Hex(bytes), acceptance.acceptanceSha256())) {
+                throw new GeneralSecurityException("Joint official CREATE acceptance report does not match signature");
+            }
+            var trace = OfficialIndexJointRelease.parseReport(bytes);
+            if (!acceptance.cohorts().equals(Set.of(trace.cohort()))) {
+                throw new GeneralSecurityException("Joint official CREATE report differs from the signed cohort");
+            }
+            return new VerifiedRole(acceptance, observed, Optional.empty(), Optional.of(trace));
+        } catch (IllegalArgumentException e) {
+            throw new GeneralSecurityException("Invalid joint official CREATE acceptance report", e);
+        }
     }
 
     private static String digest(Path artifact) throws IOException, GeneralSecurityException {
