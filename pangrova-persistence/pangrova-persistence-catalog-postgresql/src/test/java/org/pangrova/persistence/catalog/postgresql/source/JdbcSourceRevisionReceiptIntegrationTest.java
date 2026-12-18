@@ -8,6 +8,9 @@ import org.pangrova.common.enums.ExactObjectAbsenceReason;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourceCleanupAbsenceProof;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -30,6 +33,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -50,6 +54,74 @@ class JdbcSourceRevisionReceiptIntegrationTest {
     static void exercise(DataSource source) throws Exception {
         var deployment = new SourceCatalogDeployment("source-scope", "source-instance", 1);
         var key = new SourceTableKey("tenant", new SchemaTableName("db", "records"));
+        seedFrozenScope(source, deployment, key);
+        var reader = authority(source, deployment);
+        var accepted = reader.load(key).orElseThrow();
+        assertThat(reader.snapshot(accepted).reference().exactRevisionScopeSha256()).isEqualTo(SCOPE);
+        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+            statement.executeUpdate("UPDATE catalog_definitions SET revision=2,properties=jsonb_set(properties,"
+                    + "'{native.storage.s3.endpoint}',to_jsonb('https://other:9000'::text)) WHERE name='source-scope'");
+        }
+        var changed = authority(source, new SourceCatalogDeployment(deployment.catalog(), deployment.incarnation(), 2));
+        assertThatThrownBy(() -> changed.snapshot(changed.load(key).orElseThrow()))
+                .hasMessageContaining("original scope");
+    }
+
+    @Test
+    void originalGenerationRetirementRequiresExactV168Tombstone() throws Exception {
+        exerciseGenerationRetirement(MigratedPostgres.create());
+    }
+
+    static void exerciseGenerationRetirement(DataSource source) throws Exception {
+        var deployment = new SourceCatalogDeployment("source-scope", "source-instance", 1);
+        var key = new SourceTableKey("tenant", new SchemaTableName("db", "records"));
+        seedFrozenScope(source, deployment, key);
+        var reader = authority(source, deployment);
+        var original = reader.load(key).orElseThrow();
+        var identity = SourceRetentionIdentity.from(reader.snapshot(original).reference());
+        var owner = SnapshotPinOwner.forMaterializationGeneration(UUID.randomUUID(), UUID.randomUUID());
+        var receipt = new RetainedGenerationOutput.Receipt(key.table(), original.version(), FINGERPRINT,
+                HexFormat.of().formatHex(SHA), owner);
+
+        reader.pinRetainedSnapshot(key, identity, owner);
+        assertThat(reader.generationOutputRetirement(key, receipt)).isEmpty();
+        reader.drop(original);
+        var active = reader.generationOutputRetirement(key, receipt).orElseThrow();
+        assertThat(active.released()).isFalse();
+        assertThat(active.snapshot().table().tableId()).isEqualTo(original.tableId());
+
+        // Release commits independently: simulate losing the outer GC acknowledgement by reopening the DAO.
+        reader.unpinRetainedSnapshot(key, identity, owner);
+        var replay = authority(source, deployment);
+        assertThat(replay.retainedGenerationOutput(key, receipt)).isEmpty();
+        var tombstone = replay.generationOutputRetirement(key, receipt).orElseThrow();
+        assertThat(tombstone.released()).isTrue();
+        assertThat(SourceRetentionIdentity.from(tombstone.snapshot().reference())).isEqualTo(identity);
+        var otherOwner = new RetainedGenerationOutput.Receipt(key.table(), receipt.version(), receipt.fingerprint(),
+                receipt.manifestSha256(), SnapshotPinOwner.forMaterializationGeneration(
+                        UUID.randomUUID(), UUID.randomUUID()));
+        assertThat(replay.generationOutputRetirement(key, otherOwner)).isEmpty();
+
+        var replacement = new SourceTableState(key, "replacement-id", ROOT + "-recreated",
+                1, 1, 0, 0, SHA, new byte[]{1});
+        replay.create(replacement);
+        assertThat(replay.generationOutputRetirement(key, receipt)).isEmpty();
+        var replacementHead = replay.load(key).orElseThrow();
+        assertThat(replacementHead.tableId()).isEqualTo(replacement.tableId());
+        replay.drop(replacementHead);
+        assertThat(replay.generationOutputRetirement(key, receipt)).isPresent();
+
+        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+            statement.executeUpdate("UPDATE catalog_definitions SET revision=2 WHERE name='source-scope'");
+        }
+        assertThatThrownBy(() -> replay.generationOutputRetirement(key, receipt))
+                .isInstanceOf(SecurityException.class);
+        var revisedDeployment = new SourceCatalogDeployment(deployment.catalog(), deployment.incarnation(), 2);
+        assertThat(authority(source, revisedDeployment).generationOutputRetirement(key, receipt)).isEmpty();
+    }
+
+    private static void seedFrozenScope(DataSource source, SourceCatalogDeployment deployment, SourceTableKey key)
+            throws Exception {
         var base = new SourceTableState(key, "table-id", ROOT, 1, 1, 0, 0, SHA, new byte[]{1});
         try (var connection = source.getConnection()) {
             connection.setAutoCommit(false);
@@ -98,16 +170,6 @@ class JdbcSourceRevisionReceiptIntegrationTest {
             }
             connection.commit();
         }
-        var reader = authority(source, deployment);
-        var accepted = reader.load(key).orElseThrow();
-        assertThat(reader.snapshot(accepted).reference().exactRevisionScopeSha256()).isEqualTo(SCOPE);
-        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
-            statement.executeUpdate("UPDATE catalog_definitions SET revision=2,properties=jsonb_set(properties,"
-                    + "'{native.storage.s3.endpoint}',to_jsonb('https://other:9000'::text)) WHERE name='source-scope'");
-        }
-        var changed = authority(source, new SourceCatalogDeployment(deployment.catalog(), deployment.incarnation(), 2));
-        assertThatThrownBy(() -> changed.snapshot(changed.load(key).orElseThrow()))
-                .hasMessageContaining("original scope");
     }
 
     @Test

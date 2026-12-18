@@ -3,6 +3,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import org.pangrova.persistence.catalog.postgresql.enums.PublicationSelection;
 import org.pangrova.persistence.catalog.postgresql.enums.RetainedSourceSnapshotOperation;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog.GenerationOutputRetirement;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
@@ -73,17 +74,34 @@ final class JdbcRetainedSourceSnapshotAuthority {
     /** Locate a generation-specific active owner before any public selection or metadata-only release. */
     static Optional<SourceSnapshot> generationOutput(Connection c, SourceCatalogDeployment deployment,
             SourceTableKey key, RetainedGenerationOutput.Receipt receipt, ReadAccess reads) throws SQLException {
+        return generationOwner(c, deployment, key, receipt, reads, false)
+                .map(GenerationOutputRetirement::snapshot);
+    }
+
+    /** The same immutable owner lookup accepts a tombstone only for the absent-head retirement. */
+    static Optional<GenerationOutputRetirement> generationRetirement(Connection c,
+            SourceCatalogDeployment deployment, SourceTableKey key, RetainedGenerationOutput.Receipt receipt,
+            ReadAccess reads) throws SQLException {
+        return generationOwner(c, deployment, key, receipt, reads, true);
+    }
+
+    private static Optional<GenerationOutputRetirement> generationOwner(Connection c,
+            SourceCatalogDeployment deployment, SourceTableKey key, RetainedGenerationOutput.Receipt receipt,
+            ReadAccess reads, boolean retiring) throws SQLException {
+        if (retiring && reads.head().read(c, key) != null) return Optional.empty();
         var owner = receipt.owner().requireMaterializationGeneration();
         try (var statement = c.prepareStatement("""
-                SELECT p.* FROM managed_source_retained_snapshot_pins h
+                SELECT p.*, h.released_at AS generation_released_at
+                  FROM managed_source_retained_snapshot_pins h
                 JOIN managed_source_publications p
                   ON (p.catalog_name,p.catalog_incarnation,p.tenant_id,p.table_id,p.published_version,p.fingerprint)
                    = (h.catalog_name,h.catalog_incarnation,h.tenant_id,h.table_id,h.published_version,h.fingerprint)
                 WHERE h.catalog_name=? AND h.catalog_incarnation=? AND h.tenant_id=?
                   AND h.fingerprint=? AND h.published_version=?
-                  AND h.owner_namespace=? AND h.owner_generation=? AND h.owner_attempt=? AND h.released_at IS NULL
-                FOR SHARE OF h,p
-                """)) {
+                  AND h.owner_namespace=? AND h.owner_generation=? AND h.owner_attempt=?
+                """
+                + (retiring ? "" : " AND h.released_at IS NULL")
+                + " FOR SHARE OF h,p")) {
             statement.setString(1, deployment.catalog());
             statement.setString(2, deployment.incarnation());
             statement.setString(3, key.tenant());
@@ -95,6 +113,9 @@ final class JdbcRetainedSourceSnapshotAuthority {
             statement.setString(8, owner.attemptId());
             try (var row = statement.executeQuery()) {
                 if (!row.next()) return Optional.empty();
+                if (retiring && row.getLong("catalog_revision") != deployment.revision()) {
+                    return Optional.empty();
+                }
                 if (!"ACCEPTED".equals(row.getString("state"))
                         || !key.table().schema().equals(row.getString("schema_name"))
                         || !key.table().table().equals(row.getString("table_name"))
@@ -104,7 +125,8 @@ final class JdbcRetainedSourceSnapshotAuthority {
                                 HexFormat.of().formatHex(row.getBytes("manifest_sha256")))) {
                     throw new IllegalStateException("Retained generation owner differs from its original receipt");
                 }
-                var result = reads.snapshot().read(row);
+                var result = new GenerationOutputRetirement(
+                        reads.snapshot().read(row), row.getTimestamp("generation_released_at") != null);
                 if (row.next()) throw new IllegalStateException("Generation owner has multiple retained publications");
                 return Optional.of(result);
             }

@@ -42,6 +42,14 @@ public interface RetainedGenerationOutput {
     /** The owning format validates the actual planner binding against its original retained proof. */
     void requireSelection(Receipt receipt, ConnectorReadSelection selected);
 
+    /**
+     * Complete an interrupted retirement only when the original owner proves the absent head and
+     * the exact released hold. Connectors without an authoritative tombstone must decline.
+     */
+    default boolean finishRetirementWithoutHead(Receipt receipt) {
+        return false;
+    }
+
     /** Metadata-only release of the exact original hold, after durable no-reader retirement. */
     void release(Receipt receipt);
 }

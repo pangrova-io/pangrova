@@ -192,10 +192,25 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
                 org.pangrova.connector.api.index.SnapshotPinOwner.forMaterializationGeneration(
                         java.util.UUID.randomUUID(), java.util.UUID.randomUUID()));
         retention.acquire(retirement);
+        assertThat(retention.finishRetirementWithoutHead(retirement)).isFalse();
+        assertThat(fixture.authority().retainedGenerationOutput(key, retirement)).isPresent();
         metadata.dropTable(actor, current); // existing Lance metadata-only retirement, no object deletion
         assertThat(fixture.authority().retainedGenerationOutput(key, retirement)).isPresent();
-        retention.release(retirement);
+        assertThat(retention.finishRetirementWithoutHead(retirement)).isTrue();
         assertThat(fixture.authority().retainedGenerationOutput(key, retirement)).isEmpty();
+        assertThat(retention.finishRetirementWithoutHead(retirement)).isTrue();
+        var unknown = new org.pangrova.connector.api.metadata.RetainedGenerationOutput.Receipt(
+                retirement.table(), retirement.version(), retirement.fingerprint(), retirement.manifestSha256(),
+                org.pangrova.connector.api.index.SnapshotPinOwner.forMaterializationGeneration(
+                        java.util.UUID.randomUUID(), java.util.UUID.randomUUID()));
+        assertThat(retention.finishRetirementWithoutHead(unknown)).isFalse();
+        var replacement = new LanceTableHandle(current.catalog(), current.tenantId(), current.table(),
+                java.util.UUID.randomUUID().toString(), current.datasetUri() + "-replacement",
+                current.columns(), current.properties(), current.schemaFence(), 0, 1, 0);
+        fixture.store().create(replacement);
+        assertThat(retention.finishRetirementWithoutHead(retirement)).isFalse();
+        assertThat(fixture.store().load(current.catalog(), current.tenantId(), current.table()).tableId())
+                .isEqualTo(replacement.tableId());
     }
 
     static ConnectorSession session(String tenant) {

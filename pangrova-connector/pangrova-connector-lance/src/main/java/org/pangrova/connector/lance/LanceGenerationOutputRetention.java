@@ -98,6 +98,23 @@ final class LanceGenerationOutputRetention implements RetainedGenerationOutput {
         });
     }
 
+    @Override
+    public boolean finishRetirementWithoutHead(Receipt receipt) {
+        var authority = store.get().retentionAuthority();
+        var originalKey = key(receipt);
+        var proof = authority.generationOutputRetirement(originalKey, receipt).orElse(null);
+        if (proof == null) return false;
+        var original = proof.snapshot().reference();
+        requireReceipt(receipt, original);
+        if (proof.released()) return true;
+        authority.unpinRetainedSnapshot(originalKey, SourceRetentionIdentity.from(original), receipt.owner());
+        return authority.generationOutputRetirement(originalKey, receipt)
+                .filter(state -> state.released()
+                        && SourceRetentionIdentity.from(original).equals(
+                                SourceRetentionIdentity.from(state.snapshot().reference())))
+                .isPresent();
+    }
+
     private Optional<SourceSnapshot> find(Receipt receipt) {
         return store.get().retentionAuthority().retainedGenerationOutput(key(receipt), receipt);
     }

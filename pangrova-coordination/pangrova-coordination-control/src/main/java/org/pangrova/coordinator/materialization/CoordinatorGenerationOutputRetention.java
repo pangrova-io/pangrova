@@ -79,16 +79,44 @@ final class CoordinatorGenerationOutputRetention {
         return result;
     }
 
-    void release(Generation generation, GenerationOutput output) {
+    void retire(Generation generation, GenerationOutput output) {
         var table = generation.physicalTable();
         var tenant = generation.object().tenant().value();
         var scope = RetainedCatalogDeployment.open(catalogs, table.catalog(), tenant);
+        requireConnector(scope, output.connectorId());
         var session = scopedSession(table, tenant, "system:materialization-gc");
         var metadata = scope.serving().getMetadata(session);
-        metadata.generationOutputRetention(session).ifPresent(retention -> {
-            requireConnector(scope, output.connectorId());
-            retention.release(output.receipt(generation.id(), table));
-        });
+        var receipt = output.receipt(generation.id(), table);
+        var retention = metadata.generationOutputRetention(session);
+        var handle = metadata.getTableHandle(session, receipt.table());
+        if (retention.isPresent()) {
+            var owner = retention.orElseThrow();
+            if (handle == null) {
+                scope.verifyCurrent();
+                if (!owner.finishRetirementWithoutHead(receipt)) {
+                    throw MaterializationException.evidenceMismatch(
+                            "Original generation head is absent; retirement acknowledgement is unproven");
+                }
+                scope.verifyCurrent();
+                return;
+            }
+            var original = owner.restore(receipt).orElseThrow(() ->
+                    MaterializationException.evidenceMismatch("Original generation retirement is not proven"));
+            if (original.version() != receipt.version()) {
+                throw MaterializationException.evidenceMismatch("Original generation receipt changed");
+            }
+            var live = metadata.bindRead(session, handle);
+            if (live.snapshotId().orElse(-1L) != receipt.version()
+                    || !original.readIdentity().equals(live.sourceIdentity())) {
+                throw MaterializationException.evidenceMismatch("Live table is not the captured generation");
+            }
+            owner.requireSelection(receipt, live);
+        }
+        // A captured ordinary output, e.g. Iceberg, keeps its existing format's ordinary lifecycle.
+        scope.verifyCurrent();
+        if (handle != null) metadata.dropTable(session, handle);
+        scope.verifyCurrent();
+        retention.ifPresent(owner -> owner.release(receipt));
         scope.verifyCurrent();
     }
 

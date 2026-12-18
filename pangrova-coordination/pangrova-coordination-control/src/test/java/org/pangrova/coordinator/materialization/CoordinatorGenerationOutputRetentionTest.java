@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
+import org.pangrova.connector.api.materialization.CommitEvidence;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
@@ -26,7 +27,10 @@ import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.task.TestConnectorQuery;
 import org.pangrova.materialization.api.domain.ColumnDefinition;
+import org.pangrova.materialization.api.domain.AttemptId;
+import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.GenerationId;
+import org.pangrova.materialization.api.domain.IncarnationId;
 import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.OutputSchema;
@@ -110,6 +114,74 @@ class CoordinatorGenerationOutputRetentionTest {
         }
     }
 
+    @Test
+    void checksExactLiveReceiptBeforeDropAndReleasesOnlyAfterDrop() {
+        var owner = new HeldOutput(Optional.of(new RetainedGenerationOutput.Selection(41, "version-41")));
+        try (var fixture = new Fixture(Optional.of(owner))) {
+            fixture.metadata.live = 41;
+            fixture.retire(CAPTURE);
+            assertThat(owner.trace).containsExactly("restore", "verify", "drop", "release");
+            assertThat(fixture.metadata.dropped).containsExactly(41L);
+        }
+    }
+
+    @Test
+    void preservesReplacementsEvenWhenTheirNumericVersionMatches() {
+        var owner = new HeldOutput(Optional.of(new RetainedGenerationOutput.Selection(41, "version-41")));
+        try (var fixture = new Fixture(Optional.of(owner))) {
+            fixture.metadata.live = 41;
+            fixture.metadata.identityPrefix = "replacement-";
+            assertThatThrownBy(() -> fixture.retire(CAPTURE)).isInstanceOf(MaterializationException.class);
+            assertThat(owner.trace).containsExactly("restore");
+            assertThat(fixture.metadata.dropped).isEmpty();
+            var wrongConnector = new GenerationOutput(CAPTURE.attemptId(), "iceberg", CAPTURE.version(),
+                    CAPTURE.fingerprint(), CAPTURE.manifestSha256());
+            assertThatThrownBy(() -> fixture.retire(wrongConnector)).isInstanceOf(MaterializationException.class);
+            assertThat(owner.trace).containsExactly("restore");
+            assertThat(fixture.metadata.dropped).isEmpty();
+        }
+    }
+
+    @Test
+    void missingRetainedHeadRequiresOriginalRetirementAcknowledgement() {
+        var owner = new HeldOutput(Optional.of(new RetainedGenerationOutput.Selection(41, "version-41")));
+        try (var fixture = new Fixture(Optional.of(owner))) {
+            fixture.metadata.live = null;
+            assertThatThrownBy(() -> fixture.retire(CAPTURE)).isInstanceOf(MaterializationException.class);
+            assertThat(owner.trace).containsExactly("finish");
+            assertThat(fixture.metadata.dropped).isEmpty();
+        }
+        var absent = new HeldOutput(Optional.empty());
+        try (var fixture = new Fixture(Optional.of(absent))) {
+            fixture.metadata.live = null;
+            assertThatThrownBy(() -> fixture.retire(CAPTURE)).isInstanceOf(MaterializationException.class);
+            assertThat(absent.trace).containsExactly("finish");
+            assertThat(fixture.metadata.dropped).isEmpty();
+        }
+    }
+
+    @Test
+    void missingRetainedHeadUsesOnlyOriginalOwnerAcknowledgement() {
+        var owner = new HeldOutput(Optional.empty());
+        owner.retirementAcknowledged = true;
+        try (var fixture = new Fixture(Optional.of(owner))) {
+            fixture.metadata.live = null;
+            fixture.retire(CAPTURE);
+            assertThat(owner.trace).containsExactly("finish");
+            assertThat(fixture.metadata.dropped).isEmpty();
+        }
+    }
+
+    @Test
+    void ordinaryCapturedFormatKeepsItsExistingDropWhenConnectorMatches() {
+        try (var fixture = new Fixture(Optional.empty(), "iceberg")) {
+            var ordinary = new GenerationOutput(CAPTURE.attemptId(), "iceberg", CAPTURE.version(),
+                    CAPTURE.fingerprint(), CAPTURE.manifestSha256());
+            fixture.retire(ordinary);
+            assertThat(fixture.metadata.dropped).containsExactly(44L);
+        }
+    }
+
     private static final class Fixture implements AutoCloseable {
         private final TestConnectorQuery query = new TestConnectorQuery("generation-reader", "reader", "tenant",
                 Map.of("catalog", "lake", "schema", "raw"));
@@ -117,11 +189,25 @@ class CoordinatorGenerationOutputRetentionTest {
         private final CatalogRegistry catalog;
 
         private Fixture(Optional<RetainedGenerationOutput> retention) {
+            this(retention, "lance");
+        }
+
+        private Fixture(Optional<RetainedGenerationOutput> retention, String connector) {
             metadata = new VersionedMetadata(retention);
             catalog = new CatalogRegistry(memoryTableStores(), new CatalogDeclaration(),
                     descriptor -> new ConnectorCatalogHandle(descriptor, new ReadConnector(metadata)), null, null);
-            catalog.register(new CatalogDescriptor("lake", CatalogType.CONNECTOR, "lance",
+            catalog.register(new CatalogDescriptor("lake", CatalogType.CONNECTOR, connector,
                     CatalogState.ACTIVE, Map.of(), "", Set.of("tenant")));
+        }
+
+        void retire(GenerationOutput output) {
+            var generation = Generation.candidate(PUBLICATION.generation(), PUBLICATION.object(),
+                    new IncarnationId(UUID.randomUUID()), 1, new AttemptId(output.attemptId()), Optional.empty(),
+                    PHYSICAL, RefreshKind.FULL, new SourceVector(Map.of(), 1), Instant.EPOCH)
+                    .commit(new CommitEvidence(output.connectorId(), output.fingerprint(), output.manifestSha256(),
+                            "fixture", Instant.EPOCH), Instant.EPOCH)
+                    .publish(Instant.EPOCH).retire();
+            new CoordinatorGenerationOutputRetention(catalog).retire(generation, output);
         }
 
         ConnectorSession session() {
@@ -153,24 +239,37 @@ class CoordinatorGenerationOutputRetentionTest {
     private static final class HeldOutput implements RetainedGenerationOutput {
         private final Optional<Selection> original;
         private Receipt receipt;
+        private final List<String> trace = new java.util.ArrayList<>();
         private ConnectorReadSelection verified;
+        private boolean retirementAcknowledged;
 
         private HeldOutput(Optional<Selection> original) {
             this.original = original;
         }
 
         @Override public Optional<Selection> restore(Receipt request) {
+            trace.add("restore");
             receipt = request;
             return original;
         }
 
         @Override public void requireSelection(Receipt request, ConnectorReadSelection selected) {
             assertThat(request).isEqualTo(receipt);
+            trace.add("verify");
             verified = selected;
         }
 
+        @Override public boolean finishRetirementWithoutHead(Receipt request) {
+            assertThat(request).isEqualTo(CAPTURE.receipt(PUBLICATION.generation(), PHYSICAL));
+            trace.add("finish");
+            return retirementAcknowledged;
+        }
+
         @Override public void acquire(Receipt request) { throw new UnsupportedOperationException(); }
-        @Override public void release(Receipt request) { throw new UnsupportedOperationException(); }
+        @Override public void release(Receipt request) {
+            assertThat(request).isEqualTo(receipt);
+            trace.add("release");
+        }
     }
 
     private record Version(long snapshot) implements ConnectorTableHandle {
@@ -182,6 +281,9 @@ class CoordinatorGenerationOutputRetentionTest {
     private static final class VersionedMetadata implements ConnectorMetadata {
         private final Optional<RetainedGenerationOutput> retention;
         private final List<Long> bound = new java.util.ArrayList<>();
+        private final List<Long> dropped = new java.util.ArrayList<>();
+        private Integer live = 44;
+        private String identityPrefix = "version-";
 
         private VersionedMetadata(Optional<RetainedGenerationOutput> retention) {
             this.retention = retention;
@@ -196,12 +298,19 @@ class CoordinatorGenerationOutputRetentionTest {
             bound.add(version);
             return new ConnectorReadSelection(handle, new ConnectorTableReadMetadata(
                     getTableMetadata(session, handle), TableDeclarationEvidence.EXACT),
-                    TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(version), "version-" + version,
+                    TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(version),
+                    identityPrefix + version,
                     Optional.empty(), Optional.empty(), Optional.empty());
         }
 
         @Override public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName table) {
-            return table.equals(TABLE) ? new Version(44) : null;
+            return table.equals(TABLE) && live != null ? new Version(live) : null;
+        }
+
+        @Override public void dropTable(ConnectorSession session, ConnectorTableHandle handle) {
+            dropped.add(((Version) handle).snapshot());
+            retention.filter(HeldOutput.class::isInstance).map(HeldOutput.class::cast)
+                    .ifPresent(owner -> owner.trace.add("drop"));
         }
 
         @Override public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {

@@ -55,12 +55,12 @@ public final class CoordinatorPhysicalGenerationStore implements PhysicalGenerat
 
     @Override
     public void drop(Generation generation) {
-        // The locked no-reader GC recheck precedes the existing connector retirement.
-        // Only after logical retirement succeeds may the immutable output owner release;
-        // failure of DROP must leave its existing retained publication held.
         var output = commits.flatMap(store -> store.generationOutput(generation));
-        drop(generation.object(), generation.physicalTable());
-        output.ifPresent(receipt -> new CoordinatorGenerationOutputRetention(catalogs).release(generation, receipt));
+        if (output.isPresent()) {
+            new CoordinatorGenerationOutputRetention(catalogs).retire(generation, output.orElseThrow());
+        } else {
+            drop(generation.object(), generation.physicalTable());
+        }
     }
 
     @Override

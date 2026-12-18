@@ -183,6 +183,19 @@ public interface ManagedSourceCatalog {
         throw new UnsupportedOperationException("Original retained generation lookup is unsupported");
     }
 
+    /** Exact V168 retirement evidence, available only while the original name has no live head. */
+    default Optional<GenerationOutputRetirement> generationOutputRetirement(SourceTableKey key,
+            RetainedGenerationOutput.Receipt receipt) {
+        return Optional.empty();
+    }
+
+    /** Original accepted publication and the release status of its exact durable owner. */
+    record GenerationOutputRetirement(SourceSnapshot snapshot, boolean released) {
+        public GenerationOutputRetirement {
+            java.util.Objects.requireNonNull(snapshot);
+        }
+    }
+
     /** Holds a positive accepted publication, independently of the lifetime of its SQL head. */
     default SourceSnapshot pinRetainedSnapshot(SourceTableKey key, long version,
             org.pangrova.connector.api.metadata.table.TableIdentity identity,

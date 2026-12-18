@@ -3865,6 +3865,19 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override
+    public Optional<GenerationOutputRetirement> generationOutputRetirement(SourceTableKey key,
+            org.pangrova.connector.api.metadata.RetainedGenerationOutput.Receipt receipt) {
+        if (!key.table().equals(receipt.table())) {
+            throw new IllegalArgumentException("Generation retirement lookup differs from its original table");
+        }
+        return transaction(connection -> {
+            guard.requireCatalog(connection, key.tenant());
+            return JdbcRetainedSourceSnapshotAuthority.generationRetirement(
+                    connection, deployment, key, receipt, retainedReads());
+        });
+    }
+
     @Override public SourceSnapshot pinRetainedSnapshot(SourceTableKey key, long version,
             TableIdentity identity,
             SnapshotPinOwner owner) {
