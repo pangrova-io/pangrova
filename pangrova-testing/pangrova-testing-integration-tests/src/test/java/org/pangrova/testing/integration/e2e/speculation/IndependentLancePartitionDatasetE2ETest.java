@@ -202,7 +202,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 var indexed = PublishedLanceSchemaOracle.observeBtree(
                         db, CATALOG, selected, s3, oracle, true, expectedScores, probeId);
                 assertThat(indexed.rows()).isEqualTo(original.rows());
-                Optional<UUID> remappedSegment = Optional.empty();
+                Optional<AcceptedBtreeRemap> remappedSegment = Optional.empty();
                 if (compact) {
                     int originalFragments = btreeFragmentCount(oracle, selected);
                     assertThat(originalFragments).isGreaterThan(1);
@@ -254,7 +254,9 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         }
     }
 
-    private static UUID compactIndexedBtree(IndependentLocalProcesses processes, Path manifest,
+    private record AcceptedBtreeRemap(UUID segment, String membersSha256) {}
+
+    private static AcceptedBtreeRemap compactIndexedBtree(IndependentLocalProcesses processes, Path manifest,
             long indexedVersion, Path root) throws Exception {
         var directory = Files.createDirectory(root.resolve("compaction-evidence"));
         var reports = new EnumMap<TrustedReleaseRole, Path>(TrustedReleaseRole.class);
@@ -270,7 +272,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         return verifyOriginalBtreeCompactionReceipt(processes.metadataDataSource(), indexedVersion + 1, ports);
     }
 
-    private static UUID verifyOriginalBtreeCompactionReceipt(DataSource database, long version,
+    private static AcceptedBtreeRemap verifyOriginalBtreeCompactionReceipt(DataSource database, long version,
             IndependentLocalProcesses.CompactionPorts ports) throws Exception {
         try (var connection = database.getConnection(); var query = connection.prepareStatement("""
                 SELECT p.worker_endpoint AS producer_endpoint, o.worker_endpoint AS observer_endpoint,
@@ -298,9 +300,10 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 assertThat(URI.create(row.getString("producer_endpoint")).getPort()).isEqualTo(ports.producer());
                 assertThat(URI.create(row.getString("observer_endpoint")).getPort()).isEqualTo(ports.observer());
                 var successor = UUID.fromString(row.getString("successor"));
-                assertThat(row.getString("index_members")).matches("[0-9a-f]{64}");
+                String membersSha256 = row.getString("index_members");
+                assertThat(membersSha256).matches("[0-9a-f]{64}");
                 assertThat(row.next()).isFalse();
-                return successor;
+                return new AcceptedBtreeRemap(successor, membersSha256);
             }
         }
     }
@@ -851,7 +854,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     }
 
     private static void verifySelectedIndex(ProcessWorkerHttpRelay reader, ProcessWorkerHttpRelay peer,
-            DataSource db, long version, String field, List<String> clients, Optional<UUID> remappedSegment, long probeId)
+            DataSource db, long version, String field, List<String> clients, Optional<AcceptedBtreeRemap> remappedSegment, long probeId)
             throws Exception {
         var selected = new ArrayList<String>();
         var transfers = new ArrayList<>(reader.transfers());
@@ -875,7 +878,8 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     remappedSegment.ifPresent(expected -> {
                         var bytes = ByteBuffer.wrap(index.getSegmentUuid().toByteArray());
                         assertThat(bytes.remaining()).isEqualTo(2 * Long.BYTES);
-                        assertThat(new UUID(bytes.getLong(), bytes.getLong())).isEqualTo(expected);
+                        assertThat(new UUID(bytes.getLong(), bytes.getLong())).isEqualTo(expected.segment());
+                        requireRemappedTaskMembers(index, expected);
                     });
                     org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.requireOriginalPredicate(plan, SOURCE, index);
                 } else {
@@ -892,6 +896,30 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         }
         assertThat(selected).hasSize(1 + clients.size()).doesNotHaveDuplicates().containsAll(clients);
         for (var queryId : selected) verifyIndexRelease(db, version, queryId);
+    }
+
+    private static void requireRemappedTaskMembers(
+            org.pangrova.protocol.v2.LanceScalarIndexReadSelection index, AcceptedBtreeRemap remap) {
+        var reference = index.getAcceptedSnapshot();
+        var receipts = org.pangrova.protocol.catalog.NativeScalarIndexReadCodec
+                .requireSelection(index, reference.getCatalog());
+        String root = reference.getDatasetUri();
+        String prefix = root + "/_indices/" + remap.segment() + "/";
+        var members = receipts.objects().stream()
+                .filter(receipt -> receipt.uri().startsWith(root + "/_indices/"))
+                .sorted(java.util.Comparator.comparing(org.pangrova.protocol.catalog.CatalogObjectMembership
+                        .ExactReceipt::uri))
+                .toList();
+        assertThat(members).isNotEmpty().allSatisfy(member -> assertThat(member.uri()).startsWith(prefix));
+        var required = members.stream().map(member ->
+                new org.pangrova.protocol.catalog.CatalogObjectMembership.Required(
+                        member.uri(), member.revision().sizeBytes())).toList();
+        var scope = new org.pangrova.protocol.catalog.CatalogObjectMembership.Scope(
+                java.util.HexFormat.of().formatHex(reference.getExactRevisionScopeSha256().toByteArray()), root);
+        var actual = org.pangrova.protocol.catalog.CatalogObjectMembership
+                .verifyExact(scope, required.iterator(), members.iterator()).digest(scope);
+        assertThat(actual).as("exact successor index URI, provider revision, length and content digest")
+                .isEqualTo(remap.membersSha256());
     }
 
     private static void verifyIndexRelease(DataSource db, long version, String queryId) {
