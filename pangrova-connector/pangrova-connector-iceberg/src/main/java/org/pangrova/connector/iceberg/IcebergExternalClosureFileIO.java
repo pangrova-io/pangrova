@@ -9,6 +9,10 @@ import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataR
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.Selection;
 
 import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.NotSerializableException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.io.Serial;
 import java.io.UncheckedIOException;
 import java.util.Map;
@@ -68,5 +72,15 @@ final class IcebergExternalClosureFileIO implements IcebergOriginalFileIO {
 
     @Override public void deleteFile(String path) {
         throw new UnsupportedOperationException("External Iceberg closure is read-only");
+    }
+
+    @Serial
+    private void writeObject(ObjectOutputStream ignored) throws IOException {
+        throw new NotSerializableException("External Iceberg transport authority is local only");
+    }
+
+    @Serial
+    private void readObject(ObjectInputStream ignored) throws IOException {
+        throw new InvalidObjectException("External Iceberg transport authority is local only");
     }
 }

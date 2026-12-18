@@ -986,4 +986,13 @@ class IcebergRetainedFileIOTest {
             return crc.getValue();
         });
     }
+
+    @Test
+    void externalClosureTransportAuthorityCannotBeSerialized() throws IOException {
+        var closure = new IcebergExternalClosureFileIO(null, Map.of(), null);
+        try (var output = new java.io.ObjectOutputStream(new java.io.ByteArrayOutputStream())) {
+            assertThatThrownBy(() -> output.writeObject(closure)).isInstanceOf(java.io.NotSerializableException.class)
+                    .hasMessage("External Iceberg transport authority is local only");
+        }
+    }
 }
