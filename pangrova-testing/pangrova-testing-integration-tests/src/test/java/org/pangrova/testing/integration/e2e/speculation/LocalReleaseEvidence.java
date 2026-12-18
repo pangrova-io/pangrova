@@ -2,12 +2,17 @@ package org.pangrova.testing.integration.e2e.speculation;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
+import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease.ArtifactIdentity;
 import org.pangrova.protocol.catalog.LanceFinalizationQualification;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.ExternalMetadataReleaseCohort;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.KeyPairGenerator;
 import java.security.Signature;
 import java.util.ArrayList;
@@ -19,13 +24,47 @@ import java.util.Set;
 /** Test-only signer over completed private checks. No deployment key or production release is created. */
 enum LocalReleaseEvidence {
     DATASET("dataset"),
+    EXTERNAL_METADATA("external-metadata"),
     REALTIME("realtime"),
     ORIGINAL_RESULT("original-result");
 
+    private static final int MAX_EXTERNAL_INVENTORY_BYTES = 4 * 1024 * 1024;
     private final String domain;
 
     LocalReleaseEvidence(String domain) {
         this.domain = domain;
+    }
+
+    /** Install registration evidence only; this does not qualify a planning or Native role. */
+    static List<String> signedExternalIcebergRegistration(Path root, LocalRuntimeArtifacts artifacts,
+            String source, byte[] inventory, byte[] canonicalInventory, Path measuredReport,
+            ArtifactIdentity artifact, int observationBytes) throws Exception {
+        if (observationBytes < 2 || observationBytes > 2 * ExternalTableMetadataFormat.MAX_OBSERVATION_BYTES
+                || canonicalInventory.length == 0
+                || canonicalInventory.length > MAX_EXTERNAL_INVENTORY_BYTES) {
+            throw new IllegalArgumentException("Invalid bounded external Iceberg fixture evidence");
+        }
+        Path protectedRoot = Files.createDirectory(root.resolve("protected-inventory"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))).toRealPath();
+        String inventorySha = Sha256Digests.sha256Hex(canonicalInventory);
+        Files.write(protectedRoot.resolve(inventorySha + ".json"), canonicalInventory,
+                StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+        var cohort = ExternalMetadataReleaseCohort.ICEBERG_OSS;
+        Path report = Files.writeString(root.resolve("iceberg-oss-registration-report"), """
+                pangrova-external-iceberg-read-closure-acceptance-v1
+                cohort=%s
+                plugin_artifact_sha256=%s
+                plugin_closure_sha256=%s
+                qualification_evidence_sha256=%s
+                immutable_inventory_sha256=%s
+                """.formatted(cohort.name(), artifact.serviceArtifactSha256(), artifact.loaderClosureSha256(),
+                LocalRuntimeArtifacts.hash(measuredReport), inventorySha));
+        Path budget = Files.writeString(root.resolve("observation-budget"), Integer.toString(observationBytes));
+        var arguments = new ArrayList<>(EXTERNAL_METADATA.signedArguments(root, artifacts, source, cohort.name(),
+                Map.of(cohort.role(), report), inventory));
+        arguments.addAll(List.of("--external-metadata-observation-budget", budget.toString(),
+                "--external-iceberg-inventory-directory", protectedRoot.toString()));
+        return List.copyOf(arguments);
     }
 
     /** Issue the isolated Stage test's two exact bundles using one signer and the same observed package. */

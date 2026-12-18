@@ -10,6 +10,7 @@ import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.config.constants.ConnectorOptions;
+import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease.ArtifactIdentity;
 import org.pangrova.config.enums.ShuffleMode;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.query.statement.LanceCompactionPeerIdentity;
@@ -105,6 +106,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private Path lanceCompactionManifest;
     private String artifactRoot;
     private Path ossQualificationCa;
+    private Path externalRegistrationTrustStore;
+    private Map<String, String> externalRegistrationEnvironment = Map.of();
     private Path originalOssBlobTrustCa;
     private boolean originalOssHeldMedia;
     private int originalOssHeldCustodyPort;
@@ -1067,6 +1070,37 @@ final class IndependentLocalProcesses implements AutoCloseable {
         }
     }
 
+    void configureExternalRegistrationTls(Path fixtureTrustStore, Map<String, String> environment)
+            throws IOException {
+        if (coordinator != null || externalRegistrationTrustStore != null || stageStorage != null) {
+            throw new IllegalStateException("Configure the external fixture trust once before Coordinator startup");
+        }
+        if (environment.keySet().stream().anyMatch(key -> !key.startsWith("PANGROVA_TEST_V161_OSS_"))) {
+            throw new IllegalArgumentException("Only external registration fixture variables are allowed");
+        }
+        externalRegistrationTrustStore = fixtureTrustStore.toRealPath();
+        externalRegistrationEnvironment = Map.copyOf(environment);
+    }
+
+    void restartForExternalIcebergRegistration(byte[] canonicalInventory, Path measuredReport,
+            ArtifactIdentity artifact, int observationBytes) throws Exception {
+        var registration = stageWorkerRegistration();
+        var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
+        String source = System.getProperty("pangrova.e2e.local.source-commit");
+        if (coordinatorReleaseArguments.contains("--external-metadata-release")) {
+            throw new IllegalStateException("Fixture already has an external metadata release");
+        }
+        var directory = Files.createDirectory(workspace.resolve("external-iceberg-registration-release"));
+        var args = LocalReleaseEvidence.signedExternalIcebergRegistration(
+                directory, artifacts, source, inventory, canonicalInventory, measuredReport, artifact,
+                observationBytes);
+        restartStageCoordinatorKeepingWorkers(() -> {
+            var existing = new ArrayList<>(coordinatorReleaseArguments);
+            existing.addAll(args);
+            coordinatorReleaseArguments = List.copyOf(existing);
+        });
+    }
+
     void writeFrozenStageBundles(Path root, Path preparedEvidence, Path readEvidence, Path childEvidence,
             String backend, String nativeCohort) throws Exception {
         var registration = stageWorkerRegistration();
@@ -1845,6 +1879,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 command.add("-Dpangrova.stage-import.managed-backend-sha256=" + stageStorage.backendSha256());
             }
         }
+        if ("coordinator".equals(name) && externalRegistrationTrustStore != null) {
+            command.addAll(List.of("-Djavax.net.ssl.trustStore=" + externalRegistrationTrustStore,
+                    "-Djavax.net.ssl.trustStorePassword=test-fixture", "-Djavax.net.ssl.trustStoreType=JKS"));
+        }
         Path loggingConfig = TestProjectPaths.findProjectRoot()
                 .resolve("etc/logback.xml").toRealPath();
         Path logDirectory = Files.createDirectories(workspace.resolve("logs"));
@@ -1868,6 +1906,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var lance = lanceCompactionWorkers.get(name);
         if (lance != null) command.addAll(lance.arguments());
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
+        if ("coordinator".equals(name)) {
+            builder.environment().putAll(externalRegistrationEnvironment);
+        }
         if (stageStorage != null) {
             stageStorage.configureEnvironment(builder.environment());
             if (name.startsWith(nodeName + "-worker-")) {
