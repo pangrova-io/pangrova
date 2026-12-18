@@ -123,12 +123,14 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             long elapsedNanos = Math.max(0L, monotonicNanos.getAsLong() - started);
             long remainingNanos = timeout.toNanos() - elapsedNanos;
             if (remainingNanos <= 0L) {
-                throw cancelForFailure(queryId, new GovernanceQueryException(sql, "Quality query timed out"));
+                throw new GovernanceQueryException(sql, "Quality query timed out");
             }
             long deadlineEpochMs = clock.millis() + TimeUnit.NANOSECONDS.toMillis(remainingNanos);
-            return read(request, sql, endpoint, deadlineEpochMs);
+            var result = read(request, sql, endpoint, deadlineEpochMs);
+            awaitCompletion(queryId, sql, submission, started);
+            return result;
         } catch (GovernanceQueryException failure) {
-            throw failure;
+            throw cancelForFailure(queryId, failure);
         } catch (RuntimeException failure) {
             throw cancelForFailure(queryId, new GovernanceQueryException(sql,
                     "Quality query failed: " + failure.getMessage(), failure));
@@ -149,15 +151,7 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
                 if (submission.state() == QueryState.CANCELLED) {
                     throw new GovernanceQueryException(sql, "Quality query was cancelled");
                 }
-                throw cancelForFailure(queryId,
-                        new GovernanceQueryException(sql, "Quality query observer lost the issued query"));
-            }
-            if (state == QueryState.FINISHED) {
-                ResultEndpoint endpoint = queries.endpoint(queryId).orElse(submission.resultEndpoint());
-                if (endpoint == null) {
-                    throw new GovernanceQueryException(sql, "Quality query finished without a result endpoint");
-                }
-                return endpoint;
+                throw new GovernanceQueryException(sql, "Quality query observer lost the issued query");
             }
             if (state == QueryState.FAILED) {
                 String detail = queries.failure(queryId)
@@ -168,14 +162,43 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             if (state == QueryState.CANCELLED) {
                 throw new GovernanceQueryException(sql, "Quality query was cancelled");
             }
+            ResultEndpoint endpoint = queries.endpoint(queryId).orElse(submission.resultEndpoint());
+            if (endpoint != null) return endpoint;
+            if (state == QueryState.FINISHED) {
+                throw new GovernanceQueryException(sql, "Quality query finished without a result endpoint");
+            }
             if (monotonicNanos.getAsLong() - started >= budget) {
-                throw cancelForFailure(queryId, new GovernanceQueryException(sql,
-                        "Quality query timed out after " + timeout.toMillis() + "ms"));
+                throw new GovernanceQueryException(sql, "Quality query timed out after " + timeout.toMillis() + "ms");
             }
             ThreadSleeper.sleepQuietly(POLL_INTERVAL_MILLIS);
             if (Thread.currentThread().isInterrupted()) {
-                throw cancelForFailure(queryId,
-                        new GovernanceQueryException(sql, "Quality query wait was interrupted"));
+                throw new GovernanceQueryException(sql, "Quality query wait was interrupted");
+            }
+        }
+    }
+
+    private void awaitCompletion(String queryId, String sql, QuerySubmissionResult submission, long started) {
+        while (true) {
+            QueryState state = queries.state(queryId).orElse(
+                    submission.state() == QueryState.FINISHED ? QueryState.FINISHED : null);
+            if (state == null) {
+                throw new GovernanceQueryException(sql, "Quality query observer lost the issued query");
+            }
+            if (state == QueryState.FAILED) {
+                String detail = queries.failure(queryId)
+                        .map(f -> f.errorCode() + ": " + f.message()).orElse("unknown failure");
+                throw failed(sql, queryId, detail);
+            }
+            if (state == QueryState.CANCELLED) {
+                throw new GovernanceQueryException(sql, "Quality query was cancelled");
+            }
+            if (monotonicNanos.getAsLong() - started >= timeout.toNanos()) {
+                throw new GovernanceQueryException(sql, "Quality query timed out after " + timeout.toMillis() + "ms");
+            }
+            if (state == QueryState.FINISHED) return;
+            ThreadSleeper.sleepQuietly(POLL_INTERVAL_MILLIS);
+            if (Thread.currentThread().isInterrupted()) {
+                throw new GovernanceQueryException(sql, "Quality query wait was interrupted");
             }
         }
     }
@@ -329,7 +352,9 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             return manager.submitScheduledQualityQuery(queryId, sql, session, term);
         }
         @Override public Optional<QueryState> state(String queryId) { return manager.getQueryState(queryId); }
-        @Override public Optional<ResultEndpoint> endpoint(String queryId) { return manager.getResultEndpoint(queryId); }
+        @Override public Optional<ResultEndpoint> endpoint(String queryId) {
+            return manager.getResultEndpoint(queryId);
+        }
         @Override public Optional<QueryFailure> failure(String queryId) { return manager.getQueryError(queryId); }
         @Override public boolean cancel(String queryId) { return manager.cancelQuery(queryId); }
     }

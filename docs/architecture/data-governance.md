@@ -276,7 +276,12 @@ SELECT * FROM system.lineage.path(
 > control record, then runs through normal query admission with the persisted
 > principal and tenant, the active tenant membership check, current access
 > controls and Worker execution; counts and samples arrive from the result
-> stream. Before installation the fail-closed executor rejects evaluation and
+> stream. The runner consumes the admitted endpoint as soon as it is ready,
+> including while the query is RUNNING, because Worker OUTPUT cannot finish before
+> its reader consumes the stream. After closing that stream, it requires the same
+> query to finish successfully within the original deadline; late failure or
+> cancellation rejects evaluation instead of returning counts.
+> Before installation the fail-closed executor rejects evaluation and
 > retains the captured table UUID. RUN, the write gate and the cron scheduler
 > use the installed runner. Execution failure propagates rather than fabricating
 > zero counts: RUN fails, writes are rejected regardless of rule severity, and

@@ -88,6 +88,56 @@ class CoordinatorQualityQueryRunnerTest {
     }
 
     @Test
+    void readyRunningStreamIsConsumedBeforeWaitingForFinished() {
+        gateway.state = QueryState.RUNNING;
+        gateway.streamPublished = true;
+        cursor.onClose = () -> gateway.state = QueryState.FINISHED;
+        var ticks = new java.util.concurrent.atomic.AtomicLong();
+        runner = new CoordinatorQualityQueryRunner(gateway, tenants, new OtelExecutionTraceContextFactory(),
+                (endpoint, deadline) -> cursor, Duration.ofSeconds(1), request -> {}, Clock.systemUTC(),
+                () -> ticks.addAndGet(100_000_000L));
+
+        var result = runner.execute(request("amount > 0", QualityQueryType.COUNTS),
+                new QualityExecutionIdentity("quality-user", TENANT));
+
+        assertThat(result.totalRows()).isEqualTo(5);
+        assertThat(cursor.closed).isTrue();
+        assertThat(gateway.state).isEqualTo(QueryState.FINISHED);
+        assertThat(gateway.cancelled).isNull();
+    }
+
+    @Test
+    void terminalFailureAfterStreamConsumptionCannotBecomeAQualityResult() {
+        gateway.state = QueryState.RUNNING;
+        gateway.streamPublished = true;
+        cursor.onClose = () -> {
+            gateway.state = QueryState.FAILED;
+            gateway.failure = Optional.of(new QueryFailure("QUERY-0001", "INTERNAL_ERROR", "native drain failed", null));
+        };
+
+        assertThatThrownBy(() -> runner.execute(request("amount > 0", QualityQueryType.COUNTS),
+                new QualityExecutionIdentity("quality-user", TENANT)))
+                .isInstanceOf(GovernanceQueryException.class).hasMessageContaining("native drain failed");
+        assertThat(cursor.closed).isTrue();
+    }
+
+    @Test
+    void consumedStreamStillNeedsTerminalSuccessWithinTheOriginalBudget() {
+        gateway.state = QueryState.RUNNING;
+        gateway.streamPublished = true;
+        var ticks = new java.util.concurrent.atomic.AtomicLong();
+        runner = new CoordinatorQualityQueryRunner(gateway, tenants, new OtelExecutionTraceContextFactory(),
+                (endpoint, deadline) -> cursor, Duration.ofSeconds(1), request -> {}, Clock.systemUTC(),
+                () -> ticks.addAndGet(100_000_000L));
+
+        assertThatThrownBy(() -> runner.execute(request("amount > 0", QualityQueryType.COUNTS),
+                new QualityExecutionIdentity("quality-user", TENANT)))
+                .isInstanceOf(GovernanceQueryException.class).hasMessageContaining("timed out");
+        assertThat(cursor.closed).isTrue();
+        assertThat(gateway.cancelled).isEqualTo(gateway.queryId);
+    }
+
+    @Test
     void scheduledOccurrenceCarriesTheSameTermForCountAndSampleWhileOrdinaryStaysUnfenced() {
         var term = new org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm("leader-boot", 2L);
         var identity = new QualityExecutionIdentity("quality-user", TENANT);
@@ -259,6 +309,7 @@ class CoordinatorQualityQueryRunnerTest {
         QuerySession session;
         String cancelled;
         RuntimeException cancellationFailure;
+        boolean streamPublished;
         int ordinary;
         final List<org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm> terms =
                 new ArrayList<>();
@@ -286,7 +337,7 @@ class CoordinatorQualityQueryRunnerTest {
 
         @Override public Optional<QueryState> state(String queryId) { return Optional.of(state); }
         @Override public Optional<ResultEndpoint> endpoint(String queryId) {
-            return state == QueryState.FINISHED ? Optional.of(ENDPOINT) : Optional.empty();
+            return streamPublished || state == QueryState.FINISHED ? Optional.of(ENDPOINT) : Optional.empty();
         }
         @Override public Optional<QueryFailure> failure(String queryId) { return failure; }
         @Override public boolean cancel(String queryId) {
@@ -301,6 +352,7 @@ class CoordinatorQualityQueryRunnerTest {
         private final List<List<Object>> rows;
         private int index = -1;
         private boolean closed;
+        private Runnable onClose = () -> { };
 
         FakeCursor(List<ColumnDescriptor> columns, List<List<Object>> rows) {
             this.columns = columns;
@@ -320,6 +372,9 @@ class CoordinatorQualityQueryRunnerTest {
         }
 
         @Override public Object value(int column) { return rows.get(index).get(column); }
-        @Override public void close() { closed = true; }
+        @Override public void close() {
+            closed = true;
+            onClose.run();
+        }
     }
 }

@@ -56,6 +56,107 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void qualitySqlUsesIndependentNativeWorkersAndReopensRulesAgainstTheSdkOracle() throws Exception {
+        String name = "quality_rows_" + UUID.randomUUID().toString().replace("-", "");
+        String tableName = "spec_catalog.default." + name;
+        try {
+            processes.command("CREATE TABLE " + tableName + " (id BIGINT, amount BIGINT)", ResultProtocol.GRPC_TLS);
+            processes.command("INSERT INTO " + tableName + " VALUES (1,1),(2,2),(3,3),(4,-1),(5,NULL)",
+                    ResultProtocol.GRPC_TLS);
+            long snapshotId;
+            String snapshotDigest;
+            long total = 0;
+            long failed = 0;
+            try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
+                var table = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+                var snapshot = table.currentSnapshot();
+                snapshotId = snapshot.snapshotId();
+                try (var input = table.io().newInputFile(snapshot.manifestListLocation()).newStream()) {
+                    snapshotDigest = java.util.HexFormat.of().formatHex(
+                            java.security.MessageDigest.getInstance("SHA-256").digest(input.readAllBytes()));
+                }
+                try (var rows = org.apache.iceberg.data.IcebergGenerics.read(table).useSnapshot(snapshotId).build()) {
+                    for (var row : rows) {
+                        Long amount = row.get(1, Long.class);
+                        total++;
+                        if (amount == null || amount <= 0) failed++;
+                    }
+                }
+            }
+            assertThat(total).isEqualTo(5);
+            assertThat(failed).isEqualTo(2);
+            long ruleId;
+            String tableId;
+            String firstQuery;
+            try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                try (var rule = sql.executeQuery("CREATE DATA QUALITY RULE positive ON " + tableName
+                        + " CHECK (amount > 0) SEVERITY ERROR")) {
+                    assertThat(rule.next()).isTrue();
+                    ruleId = rule.getLong("rule_id");
+                    tableId = rule.getString("table_id");
+                    assertThat(ruleId).isPositive();
+                    assertThat(UUID.fromString(tableId)).isNotNull();
+                    assertThat(rule.next()).isFalse();
+                }
+                firstQuery = verifyQualityClient(sql, tableName, ruleId, tableId, total, failed);
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> sql.executeQuery(
+                        "CREATE DATA QUALITY RULE positive ON " + tableName
+                                + " CHECK (amount > 100) SEVERITY WARNING"))
+                        .isInstanceOf(java.sql.SQLException.class);
+            }
+            processes.restartQueryCoordinator();
+            processes.restartWorker("local-worker-1");
+            String resumedQuery;
+            try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                resumedQuery = verifyQualityClient(sql, tableName, ruleId, tableId, total, failed);
+            }
+            assertThat(resumedQuery).isNotEqualTo(firstQuery);
+            try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
+                var snapshot = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name))
+                        .currentSnapshot();
+                assertThat(snapshot.snapshotId()).isEqualTo(snapshotId);
+                try (var input = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name))
+                        .io().newInputFile(snapshot.manifestListLocation()).newStream()) {
+                    assertThat(java.util.HexFormat.of().formatHex(
+                            java.security.MessageDigest.getInstance("SHA-256").digest(input.readAllBytes())))
+                            .isEqualTo(snapshotDigest);
+                }
+            }
+            org.slf4j.LoggerFactory.getLogger(IndependentLocalProcessesE2ETest.class).info(
+                    "event=quality_client_verified queryId={} resumedQueryId={} ruleId={} tableId={} "
+                            + "snapshot={} manifestSha256={} totalRows={} failedRows={}",
+                    firstQuery, resumedQuery, ruleId, tableId, snapshotId, snapshotDigest, total, failed);
+        } catch (Exception | Error failure) {
+            failure.addSuppressed(new IllegalStateException("Quality diagnostics: " + processes.retainDiagnostics()));
+            throw failure;
+        }
+    }
+
+    private static String verifyQualityClient(java.sql.Statement sql, String table,
+            long ruleId, String tableId, long total, long failed) throws Exception {
+        try (var rules = sql.executeQuery("SHOW DATA QUALITY RULES ON " + table)) {
+            assertThat(rules.next()).isTrue();
+            assertThat(rules.getLong("rule_id")).isEqualTo(ruleId);
+            assertThat(rules.getString("table_id")).isEqualTo(tableId);
+            assertThat(rules.getString("severity")).isEqualTo("ERROR");
+            assertThat(rules.next()).isFalse();
+        }
+        try (var checked = sql.executeQuery("RUN DATA QUALITY CHECK ON " + table)) {
+            assertThat(checked.next()).isTrue();
+            assertThat(checked.getLong("rule_id")).isEqualTo(ruleId);
+            assertThat(checked.getString("table_id")).isEqualTo(tableId);
+            assertThat(checked.getBoolean("passed")).isFalse();
+            assertThat(checked.getLong("total_rows")).isEqualTo(total);
+            assertThat(checked.getLong("failed_rows")).isEqualTo(failed);
+            assertThat(checked.next()).isFalse();
+        }
+        String queryId = sql.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class)
+                .lastAcceptedSubmission().orElseThrow().queryId();
+        assertThat(processes.status(queryId).state()).isEqualTo("FINISHED");
+        return queryId;
+    }
+
+    @Test
     void clientsDiscoverThePackagedCoordinatorBuildAndApiRange() throws Exception {
         var version = processes.coordinatorBuildVersion();
         assertThat(version).isNotBlank();
