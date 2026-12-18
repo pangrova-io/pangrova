@@ -106,7 +106,7 @@ final class JournalRecoveredResultDrainSql {
         var attempt = seal.getAttempt();
         int partition = attempt.getPartitionId();
         if (!Arrays.equals(encoded, compact.toByteArray()) || !report.getAttempt().equals(attempt)
-                || !Sha256Digests.sha256Hex(attempt.toByteArray()).equals(attemptSha256)
+                || !Sha256Digests.matchesSha256(attempt.toByteArray(), attemptSha256)
                 || partition < 0 || partition >= intent.partitions().size()) return false;
         var member = intent.partitions().get(partition);
         return seal.getDeadlineEpochMs() == member.deadlineEpochMs()
