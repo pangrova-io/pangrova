@@ -287,6 +287,15 @@ public final class JdbcExternalTableMetadata {
         }
     }
 
+    /** Returns only the frozen external registry row; performs no object discovery or SDK access. */
+    public Optional<ExternalIcebergReadSnapshot> selectReadClosure(SourceTableKey key) throws IOException {
+        try {
+            return selectReadClosure(key, Optional.empty());
+        } catch (java.io.UncheckedIOException failure) {
+            throw failure.getCause();
+        }
+    }
+
     private Optional<ExternalIcebergReadSnapshot> selectReadClosure(SourceTableKey key, Optional<Long> snapshot)
             throws IOException {
         return transaction(c -> {

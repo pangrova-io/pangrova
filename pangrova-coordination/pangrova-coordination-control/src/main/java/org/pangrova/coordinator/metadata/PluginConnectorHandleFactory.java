@@ -41,6 +41,8 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
     private final SecretResolver secretResolver;
     private final Function<CatalogDescriptor, Optional<NativeDatasetControlPlane>> nativeControl;
     private final Function<CatalogDescriptor, Optional<ExternalSourceRegistrationService>> externalRegistration;
+    private final Function<CatalogDescriptor, Optional<org.pangrova.metadata.api.catalog.ExternalIcebergReadDiscovery>>
+            externalReadDiscovery;
     private final Function<CatalogDescriptor, Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog>>
             sourceCatalog;
 
@@ -75,12 +77,31 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
             Function<CatalogDescriptor, Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog>>
                     sourceCatalog, Optional<Path> pluginDirectory,
             Function<CatalogDescriptor, Optional<ExternalSourceRegistrationService>> externalRegistration) {
+        this(spiClassLoader, secretResolver, nativeControl, sourceCatalog, pluginDirectory, externalRegistration,
+                descriptor -> Optional.empty());
+    }
+
+    /** Supplies catalog read discovery without conferring registration or plugin privileges. */
+    public PluginConnectorHandleFactory(ClassLoader spiClassLoader, SecretResolver secretResolver,
+            Function<CatalogDescriptor, Optional<NativeDatasetControlPlane>> nativeControl,
+            Function<CatalogDescriptor, Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog>>
+                    sourceCatalog, Optional<Path> pluginDirectory,
+            Function<CatalogDescriptor, Optional<ExternalSourceRegistrationService>> externalRegistration,
+            Function<CatalogDescriptor, Optional<org.pangrova.metadata.api.catalog.ExternalIcebergReadDiscovery>>
+                    externalReadDiscovery) {
+        this.externalReadDiscovery = java.util.Objects.requireNonNull(externalReadDiscovery);
         this.secretResolver = secretResolver;
         this.nativeControl = java.util.Objects.requireNonNull(nativeControl, "nativeControl");
         this.sourceCatalog = java.util.Objects.requireNonNull(sourceCatalog);
         this.externalRegistration = java.util.Objects.requireNonNull(externalRegistration);
         this.plugins = ConnectorPluginInventory.open(spiClassLoader, ConnectorRole.COORDINATOR, pluginDirectory,
                 ConnectorServiceContracts.INSTANCE);
+    }
+
+    @Override
+    public Optional<org.pangrova.metadata.api.catalog.ExternalIcebergReadDiscovery> externalIcebergReadDiscovery(
+            CatalogDescriptor descriptor) {
+        return externalReadDiscovery.apply(descriptor);
     }
 
     @Override

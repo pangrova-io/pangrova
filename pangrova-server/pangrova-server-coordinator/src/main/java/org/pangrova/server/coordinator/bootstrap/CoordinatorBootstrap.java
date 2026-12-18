@@ -613,7 +613,6 @@ public final class CoordinatorBootstrap {
 
     private java.util.Optional<ExternalTableMetadataControl> externalMetadataControl() {
         var roles = releasePolicies.externalMetadata();
-        if (!roles.present()) return java.util.Optional.empty();
         var originalQueries = new ExternalRegistrationQuery(externalRegistrationQueryDependencies(),
                 java.time.Duration.ofSeconds(config.queryTimeoutSeconds()), java.time.Clock.systemUTC());
         var dependencies = new ExternalTableMetadataControl.Dependencies(
@@ -686,7 +685,8 @@ public final class CoordinatorBootstrap {
             connectorHandleFactory = new PluginConnectorHandleFactory(
                     cl, secretResolver, nativeDatasetControl::forCatalog, nativeDatasetControl::sourceForCatalog,
                     config.core().pluginDirectory(),
-                    catalog -> externalMetadata.flatMap(role -> role.forCatalog(catalog)));
+                    catalog -> externalMetadata.flatMap(role -> role.forCatalog(catalog)),
+                    catalog -> externalMetadata.flatMap(role -> role.forReadDiscovery(catalog)));
             externalMetadata.ifPresent(ExternalTableMetadataControl::requireInstalledArtifacts);
             if (compactionDeployment != null && !compactionDeployment.ordinaryIceberg().isEmpty()) {
                 icebergCompactionCatalogs = java.util.Optional.of(new IcebergCompactionCatalogs(

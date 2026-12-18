@@ -18,6 +18,12 @@ public interface CatalogReadAccess {
 
     TableReadAuthority tableControl();
 
+    default java.util.Optional<org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot> externalIcebergHint(
+            QualifiedTableName key, ConnectorSession session,
+            org.pangrova.connector.api.metadata.ConnectorReadDiscovery.SelectCheck check) {
+        return java.util.Optional.empty();
+    }
+
     /** Exact metadata-only catalog proof is a separate read scope, never an ordinary serving fallback. */
     default TableReadAuthority retainedMetadataTableControl(QualifiedTableName table,
             SourceCatalogDeployment deployment, String tenant) {

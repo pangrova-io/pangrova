@@ -110,7 +110,9 @@ final class QueryPipelineExecutor {
                     var observed = securityPolicyApplier.applyPoliciesObserved(plan, session);
                     return new CompilationPhase.ProtectedPlan(observed.plan(), observed.policies());
                 },
-                this::extractTimeTravelFromSql, lineageCapture, ignored -> securityPolicyApplier.getCompiler());
+                this::extractTimeTravelFromSql, lineageCapture, ignored -> securityPolicyApplier.getCompiler(),
+                (table, original) -> securityPolicyApplier.requireBranchRead(
+                        table.catalog(), table.schema(), table.table(), original));
         this.pipelinePhases = buildPipeline();
     }
 
@@ -861,7 +863,11 @@ final class QueryPipelineExecutor {
 
     private CompilationPhase.TimeTravelResult extractTimeTravelFromSql(
             Analysis parsed, QuerySession context) {
-        var expanded = viewExpander.expand(parsed, context);
+        var expanded = viewExpander.expand(parsed, context, (reference, name) -> {
+            if (TimeTravelExtractor.hasNamedSelection(reference.table(), name, context)) {
+                rejectExternalNamedReference(context, name);
+            }
+        });
         return TimeTravelExtractor.extract(expanded, context,
                 (catalog, schema, table, refType, refName) -> resolveRefSnapshot(
                         context, catalog, schema, table, refType, refName));
@@ -882,6 +888,7 @@ final class QueryPipelineExecutor {
         catalogRegistry.requireVisibleDescriptor(selectedCatalog, context.tenantId());
         var session = org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(
                 context, selectedCatalog, schema);
+        rejectExternalNamedReference(context, new QualifiedTableName(selectedCatalog, schema, table));
         var metadata = catalogRegistry.metadataForQuery(selectedCatalog, session);
         boolean exactLookup = metadata.supportsExactTableNameLookup()
                 && schema.indexOf('.') < 0 && table.indexOf('$') < 0;
@@ -908,6 +915,26 @@ final class QueryPipelineExecutor {
         var snapshot = metadata.resolveRefSnapshotId(session, tableName, refType, refName);
         return snapshot.isEmpty() ? Optional.empty() : Optional.of(
                 new TimeTravelExtractor.ResolvedReference(snapshot.getAsLong(), qualified, Optional.empty()));
+    }
+
+    private void rejectExternalNamedReference(QuerySession context, QualifiedTableName name) {
+        if (catalogRegistry == null) return;
+        String catalog = canonicalName(name.catalog(), catalogRegistry.listCatalogNames());
+        if (catalog == null) return;
+        var exact = new QualifiedTableName(catalog, name.schema(), name.table());
+        var original = org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(
+                context, catalog, exact.schema());
+        if (catalogRegistry.externalIcebergHint(exact, original,
+                (caller, target) -> {
+                    if (!exact.equals(target) || caller.getQueryAuthority().orElse(null)
+                            != original.getQueryAuthority().orElse(null)) {
+                        throw new SecurityException("External reference differs from its original SELECT");
+                    }
+                    securityPolicyApplier.requireBranchRead(catalog, exact.schema(), exact.table(), context);
+                }).isPresent()) {
+            throw new PlannerException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
+                    "External Iceberg does not support named references; use its frozen snapshot ID");
+        }
     }
 
     private static Optional<TimeTravelExtractor.ResolvedReference> selectReference(

@@ -146,6 +146,22 @@ class ConnectorPluginInventoryTest {
                         assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller));
                 assertThat(read.handle()).isSameAs(discovery.handle());
 
+                var external = metadata.discoverRead(null, new SchemaTableName("schema", "external"));
+                assertThatThrownBy(() -> external.referenceSnapshot().apply("TAG", "original"))
+                        .isInstanceOf(UnsupportedOperationException.class);
+                var externalBinder = external.externalBinder().orElseThrow();
+                assertThatThrownBy(() -> externalBinder.bind(null, external.handle(), (session, table) -> {
+                    assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+                    throw new SecurityException("Original SELECT denied");
+                }, identity -> {
+                    throw new AssertionError("External identity read before SELECT approval");
+                })).isInstanceOf(SecurityException.class).hasMessage("Original SELECT denied");
+                var authorized = externalBinder.bind(null, external.handle(), (session, table) -> {
+                    assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+                    assertThat(table.table()).isEqualTo("external");
+                }, identity -> assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller));
+                assertThat(authorized.handle()).isSameAs(external.handle());
+
                 var manager = connector.getSplitManager();
                 var splits = manager.getBoundSplits(null, null, metadata, read, null, null, null);
                 assertThat(splits.getNextBatch(1)).isEmpty();

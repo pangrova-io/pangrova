@@ -87,6 +87,38 @@ final class ExternalRegistrationQuery {
         return new Original(anchor, statement, deadline, current, local);
     }
 
+    /** Couples an already authorized SELECT to its actual current durable query owner. */
+    Runnable requireReadOwner(CatalogDescriptor catalog, ConnectorSession session, SourceTableKey key) {
+        var authority = session.getQueryAuthority().orElseThrow();
+        var state = dependencies.queries().apply(authority.queryId());
+        if (state == null || !state.hasConnectorAuthority() || state.connectorAuthority() != authority
+                || !state.hasJournalOwnership() || state.journalGrant() == null
+                || !authority.queryId().equals(state.journalGrant().executionId())
+                || !key.tenant().equals(state.getTenantId()) || !state.isOwnedBy(session.getUser())
+                || state.getSql() == null || !ordinaryRead(parser.parse(state.getSql()))) {
+            throw new SecurityException("External Iceberg requires the original durable SELECT");
+        }
+        var anchor = state.journalGrant();
+        long deadline = Math.min(anchor.expiresAt().toEpochMilli(),
+                state.getCreatedAt().plus(timeout).toEpochMilli());
+        Runnable current = () -> {
+            requireLocal(authority, state, anchor, deadline);
+            if (!dependencies.currentExecution().test(anchor)) {
+                throw new IllegalStateException("Original external SELECT lost its execution owner");
+            }
+            dependencies.currentCatalog().accept(catalog, key.tenant());
+        };
+        current.run();
+        return current;
+    }
+
+    private static boolean ordinaryRead(org.pangrova.parser.api.ast.Statement statement) {
+        return statement instanceof org.pangrova.parser.api.ast.Query
+                || statement instanceof org.pangrova.parser.api.ast.SetQuery
+                || statement instanceof org.pangrova.parser.api.ast.CteQuery cte
+                        && !cte.recursive() && ordinaryRead(cte.body());
+    }
+
     private void requireLocal(ConnectorQueryAuthority authority, QueryStateMachine state, ExecutionAnchor admitted,
             long deadline) {
         var anchor = state.journalGrant();

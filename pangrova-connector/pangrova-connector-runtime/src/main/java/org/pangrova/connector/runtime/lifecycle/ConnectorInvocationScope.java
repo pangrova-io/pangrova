@@ -185,7 +185,13 @@ final class ConnectorInvocationScope {
             // Reuse the same scoped metadata identity, not the raw plugin reference.
             return new ConnectorReadDiscovery((ConnectorMetadata) service(discovery.metadata()), discovery.handle(),
                     (session, selector, check) -> bindDiscovery(discovery, session, selector, check),
-                    (type, name) -> invokeDeferred(() -> discovery.referenceSnapshot().apply(type, name)));
+                    (type, name) -> {
+                        if (discovery.externalBinder().isPresent()) {
+                            throw new UnsupportedOperationException(
+                                    "External read requires its explicit frozen version");
+                        }
+                        return invokeDeferred(() -> discovery.referenceSnapshot().apply(type, name));
+                    }, discovery.externalBinder().map(this::scopedExternalBinder));
         }
         if (value instanceof InputStream stream && method.getReturnType() == InputStream.class) {
             return ConnectorStreams.input(loader, stream, lifetime.own(stream));
@@ -225,6 +231,17 @@ final class ConnectorInvocationScope {
         Consumer<Optional<TableIdentity>> scopedCheck = check == null ? null : identity ->
                 invokeCallback(caller, () -> check.accept(identity));
         return invokeDeferred(() -> discovery.binder().bind(session, selector, scopedCheck));
+    }
+
+    private ConnectorReadDiscovery.ExternalBinder scopedExternalBinder(ConnectorReadDiscovery.ExternalBinder binder) {
+        return (session, selector, authorized, check) -> {
+            var caller = Thread.currentThread().getContextClassLoader();
+            java.util.Objects.requireNonNull(authorized, "External read requires its original SELECT check");
+            java.util.Objects.requireNonNull(check, "External read requires its original identity check");
+            return invokeDeferred(() -> binder.bind(session, selector,
+                    (current, table) -> invokeCallback(caller, () -> authorized.require(current, table)),
+                    identity -> invokeCallback(caller, () -> check.accept(identity))));
+        };
     }
 
     private CommitListener commitListener(CommitListener listener, ClassLoader caller) {

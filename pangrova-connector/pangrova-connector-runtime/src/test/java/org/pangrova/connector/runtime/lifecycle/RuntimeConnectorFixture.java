@@ -40,6 +40,8 @@ import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
@@ -328,6 +330,23 @@ final class RuntimeConnectorFixture implements Connector {
         public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName table) {
             requireOwner();
             return new Handle();
+        }
+
+        @Override
+        public ConnectorReadDiscovery discoverRead(ConnectorSession session, SchemaTableName table) {
+            var ordinary = ConnectorMetadata.super.discoverRead(session, table);
+            if (!"external".equals(table.table())) return ordinary;
+            var key = new QualifiedTableName("runtime", table.schema(), table.table());
+            return new ConnectorReadDiscovery(this, ordinary.handle(), (caller, selector, check) -> {
+                throw new AssertionError("Unexpected ordinary binding");
+            }, (kind, ref) -> {
+                throw new AssertionError("Unexpected external reference lookup");
+            }, Optional.of((caller, selector, authorize, check) -> {
+                requireOwner();
+                authorize.require(caller, key);
+                requireOwner();
+                return ordinary.binder().bind(caller, selector, check);
+            }));
         }
 
         @Override

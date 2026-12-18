@@ -83,6 +83,13 @@ public final class CompilationPhase implements QueryExecutionPhase {
         }
     }
 
+    /** The same authenticated table SELECT check used before resolving branch/time-travel selectors. */
+    @FunctionalInterface
+    public interface ExternalSelectAuthorizer {
+        void require(QualifiedTableName table, QuerySession session);
+    }
+
+    private final ExternalSelectAuthorizer externalSelectAuthorizer;
     private final SecurityPolicyEnforcer securityPolicyEnforcer;
     private final TimeTravelExtractor timeTravelExtractor;
     private final QueryLineageCapture lineageCapture;
@@ -94,6 +101,14 @@ public final class CompilationPhase implements QueryExecutionPhase {
             TimeTravelExtractor timeTravelExtractor,
             QueryLineageCapture lineageCapture,
             Function<SqlCompiler, SqlCompiler> compilerSnapshotFn) {
+        this(securityPolicyEnforcer, timeTravelExtractor, lineageCapture, compilerSnapshotFn, null);
+    }
+
+    /** Installs the optional pre-I/O SELECT check for independently qualified external planning. */
+    public CompilationPhase(SecurityPolicyEnforcer securityPolicyEnforcer, TimeTravelExtractor timeTravelExtractor,
+            QueryLineageCapture lineageCapture, Function<SqlCompiler, SqlCompiler> compilerSnapshotFn,
+            ExternalSelectAuthorizer externalSelectAuthorizer) {
+        this.externalSelectAuthorizer = externalSelectAuthorizer;
         this.securityPolicyEnforcer = checkNotNull(securityPolicyEnforcer, "securityPolicyEnforcer");
         this.timeTravelExtractor = checkNotNull(timeTravelExtractor, "timeTravelExtractor");
         this.lineageCapture = checkNotNull(lineageCapture, "lineageCapture");
@@ -155,10 +170,27 @@ public final class CompilationPhase implements QueryExecutionPhase {
                 ? timeTravelExtractor.extract(context.parsedSql(), context.session()) : null;
         Map<String, Long> overrides = mergeSnapshotOverrides(context.session().sourceSnapshots(),
                 timeTravel == null ? Map.of() : timeTravel.snapshotOverrides());
-        SqlCompiler currentCompiler = snapshot.forSession(overrides.isEmpty() ? session
+        var selectedSession = overrides.isEmpty() ? session
                 : org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors.bind(
-                        session, overrides, timeTravel == null ? Map.of() : timeTravel.discoveries()),
-                context.session().publicationRevision());
+                        session, overrides, timeTravel == null ? Map.of() : timeTravel.discoveries());
+        if (externalSelectAuthorizer != null && timeTravel != null && ordinaryRead(timeTravel.parsedSql().statement())
+                && context.session().userIdentity() != null && !context.session().internalMaterializationExecution()
+                && session.getQueryAuthority().isPresent()) {
+            var original = session.getQueryAuthority().orElseThrow();
+            selectedSession = org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors
+                    .withExternalSelectCheck(selectedSession, (caller, table) -> {
+                        if (caller.getQueryAuthority().orElse(null) != original || original.isClosed()
+                                || !context.stateMachine().hasConnectorAuthority()
+                                || context.stateMachine().connectorAuthority() != original
+                                || !session.getUser().equals(caller.getUser())
+                                || !java.util.Objects.equals(session.getProperties().get("tenant_id"),
+                                        caller.getProperties().get("tenant_id"))) {
+                            throw new SecurityException("External SELECT lost its original live query");
+                        }
+                        externalSelectAuthorizer.require(table, context.session());
+                    });
+        }
+        SqlCompiler currentCompiler = snapshot.forSession(selectedSession, context.session().publicationRevision());
 
         // Schema, name caches and statistics belong to this authenticated query.
         // Authorize and transform expressions before optimization; policy results must never be cached.

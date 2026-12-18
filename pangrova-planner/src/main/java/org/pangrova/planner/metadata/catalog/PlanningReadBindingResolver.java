@@ -63,6 +63,8 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
     private final ConcurrentHashMap<PlanningRelationAuthority, CompletableFuture<AdmittedRead>> bindings =
             new ConcurrentHashMap<>();
 
+    private final Optional<ConnectorReadDiscovery.SelectCheck> externalSelectCheck;
+
     /** Creates one binding owner for an authenticated compilation, not a cross-query live cache. */
     public PlanningReadBindingResolver(CatalogReadAccess catalogs, ConnectorSession session) {
         this(catalogs, session, null);
@@ -78,6 +80,7 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
     public PlanningReadBindingResolver(CatalogReadAccess catalogs, ConnectorSession session,
             CurrentTableStatistics persistedStatistics,
             Function<QualifiedTableName, Optional<PinnedPublication>> pinnedPublications) {
+        this.externalSelectCheck = PlanningSnapshotSelectors.selectCheck(session);
         this.catalogs = java.util.Objects.requireNonNull(catalogs, "catalogs");
         this.pinnedPublications = java.util.Objects.requireNonNull(pinnedPublications, "pinnedPublications");
         this.authenticatedSession = PlanningConnectorSession.bind(session,
@@ -385,6 +388,11 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
             ConnectorSession session, ConnectorReadDiscovery discovery) {
         var key = authority.display();
         var metadataRelation = authority.relation().metadataKind().isPresent();
+        var check = externalSelectCheck;
+        if (!metadataRelation && check.isPresent()
+                && catalogs.externalIcebergHint(authority.base(), session, check.orElseThrow()).isPresent()) {
+            throw new UnsupportedOperationException("External Iceberg requires its qualified original planning route");
+        }
         var control = tableAuthority(authority.base());
         var controlled = control.enabled() ? control.findForRead(authority.base(), "SQL read binding")
                 : Optional.<TableControlRecord>empty();
@@ -416,7 +424,25 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         if (snapshot.isPresent()) handle = handle.withTimeTravelSnapshot(Long.toString(snapshot.getAsLong()));
         if (range.isPresent()) handle = handle.withIncrementalRange(range.orElseThrow());
         ConnectorReadSelection binding;
-        if (controlled.isPresent()) {
+        if (discovered.externalBinder().isPresent()) {
+            if (metadataRelation || range.isPresent() || controlled.isEmpty()) {
+                throw new IllegalStateException("External SQL read lacks its exact original table owner");
+            }
+            var record = controlled.orElseThrow();
+            var original = externalSelectCheck.orElseThrow(() ->
+                    new IllegalStateException("External SQL read requires authenticated SELECT before object access"));
+            var base = authority.base();
+            original.require(session, base);
+            binding = discovered.externalBinder().orElseThrow().bind(session, handle, (caller, table) -> {
+                if (!base.equals(table)) {
+                    throw new SecurityException("External SELECT is confined to its original table");
+                }
+                original.require(caller, base);
+            }, identity -> control.requireReadIdentity(record, identity, "External SQL read binding"));
+            control.requireReadIdentity(record,
+                    binding.schemaIdentity().map(ConnectorReadSchemaIdentity::tableIdentity),
+                    "External SQL read binding");
+        } else if (controlled.isPresent()) {
             var record = controlled.orElseThrow();
             binding = discovered.binder().bind(session, handle,
                     identity -> control.requireReadIdentity(record, identity, "SQL read binding"));

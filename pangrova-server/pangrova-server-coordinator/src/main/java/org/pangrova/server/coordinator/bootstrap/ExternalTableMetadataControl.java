@@ -131,6 +131,19 @@ final class ExternalTableMetadataControl {
                 () -> new IllegalStateException("The selected external metadata role has no installed format service"));
     }
 
+    Optional<org.pangrova.metadata.api.catalog.ExternalIcebergReadDiscovery> forReadDiscovery(
+            CatalogDescriptor catalog) {
+        if (!"iceberg".equals(catalog.provider())
+                || !catalog.properties().containsKey("external_read_root")) return Optional.empty();
+        return Optional.of((session, table, check) -> {
+            try {
+                return readIcebergHint(catalog, session, table, check);
+            } catch (IOException failure) {
+                throw new UncheckedIOException("Cannot reselect the original external Iceberg registry", failure);
+            }
+        });
+    }
+
     Optional<ExternalSourceRegistrationService> forCatalog(CatalogDescriptor catalog) {
         if (qualifications.keySet().stream().noneMatch(cohort -> cohort.provider().equals(catalog.provider()))) {
             return Optional.empty();
@@ -262,6 +275,20 @@ final class ExternalTableMetadataControl {
                 }
             });
         }
+    }
+
+    Optional<org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot> readIcebergHint(
+            CatalogDescriptor catalog, ConnectorSession session, SchemaTableName table,
+            org.pangrova.connector.api.metadata.ConnectorReadDiscovery.SelectCheck authorized) throws IOException {
+        if (!"iceberg".equals(catalog.provider())) return Optional.empty();
+        var key = ExternalRegistrationQuery.sessionKey(catalog, session, table);
+        var resolved = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                catalog.name(), table.schema(), table.table());
+        Objects.requireNonNull(authorized).require(session, resolved);
+        var original = dependencies.queries().requireReadOwner(catalog, session, key);
+        var selected = catalog(catalog).externalTableMetadata().selectReadClosure(key);
+        original.run();
+        return selected;
     }
 
     ExternalIcebergPlanningLease openReadPlanning(CatalogDescriptor catalog, SourceTableKey key,

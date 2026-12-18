@@ -43,6 +43,20 @@ class TimeTravelExtractorTest {
     }
 
     @Test
+    void distinguishesExternalNamedReferencesFromExactNumericVersions() {
+        var table = new QualifiedTableName("Catalog", "Schema", "rows");
+        for (String selection : java.util.List.of("VERSION AS OF TAG 'pin'", "VERSION AS OF BRANCH 'work'")) {
+            var parsed = org.pangrova.parser.syntax.TimeTravelSqlClauses.extract(
+                    "SELECT id FROM Catalog.Schema.rows " + selection);
+            assertThat(TimeTravelExtractor.hasNamedSelection(parsed.references().get(0).table(), table, SESSION))
+                    .isTrue();
+        }
+        var exact = org.pangrova.parser.syntax.TimeTravelSqlClauses.extract(
+                "SELECT id FROM Catalog.Schema.rows FOR VERSION AS OF 12");
+        assertThat(TimeTravelExtractor.hasNamedSelection(exact.references().get(0).table(), table, SESSION)).isFalse();
+    }
+
+    @Test
     void repeatedNamedReferenceUsesOneSnapshotObservation() {
         var lookups = new AtomicInteger();
         var result = TimeTravelExtractor.extract("SELECT a.id FROM rows VERSION AS OF TAG 'pinned' a "
