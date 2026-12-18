@@ -54,7 +54,7 @@ public final class IndexReadHolds {
                     held.releaseNeeded().set(true);
                     return new QualifiedSelection<>(identity, pin, id);
                 });
-            } catch (RuntimeException unconfirmed) {
+            } catch (RuntimeException | LinkageError unconfirmed) {
                 // The exact acquisition may have committed before its acknowledgement was lost.
                 // Use the existing idempotent release only after this query's physical drain.
                 held.releaseNeeded().set(true);
