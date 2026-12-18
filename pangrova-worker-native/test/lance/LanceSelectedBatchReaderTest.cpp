@@ -23,8 +23,10 @@
 #include <arrow/flight/client.h>
 #include <arrow/io/memory.h>
 #include <arrow/ipc/reader.h>
+#include <arrow/util/align_util.h>
 
 #include <atomic>
+#include <cstdint>
 #include <map>
 #include <span>
 #include <thread>
@@ -595,22 +597,36 @@ void LanceSelectedBatchReaderTest::verifySelectedDelivery(bool projectOutput) {
     ASSERT_TRUE(chunk.ok()) << chunk.status().ToString();
     if (!chunk->data) break;
     ++clientBatches;
-    ASSERT_EQ(chunk->data->num_columns(), projectOutput ? 2 : 3);
+    // The direct C++ Flight client can reuse unaligned gRPC slices. Normalize
+    // the received batch before using typed Arrow offsets, as the exchange receiver does.
+    auto aligned = arrow::util::EnsureAlignment(
+        std::move(chunk->data), arrow::util::kValueAlignment, arrow::default_memory_pool());
+    ASSERT_TRUE(aligned.ok()) << aligned.status().ToString();
+    const auto& batch = *aligned;
+    ASSERT_EQ(batch->num_columns(), projectOutput ? 2 : 3);
     const int idIndex = projectOutput ? 0 : 1;
     const int nameIndex = projectOutput ? 1 : 0;
-    EXPECT_EQ(chunk->data->schema()->field(idIndex)->name(), "id");
-    EXPECT_EQ(chunk->data->schema()->field(nameIndex)->name(), "name");
-    ASSERT_EQ(chunk->data->column(idIndex)->type_id(), arrow::Type::INT64);
-    ASSERT_EQ(chunk->data->column(nameIndex)->type_id(), arrow::Type::STRING);
-    auto ids = std::static_pointer_cast<arrow::Int64Array>(chunk->data->column(idIndex));
-    auto name = std::static_pointer_cast<arrow::StringArray>(chunk->data->column(nameIndex));
+    EXPECT_EQ(batch->schema()->field(idIndex)->name(), "id");
+    EXPECT_EQ(batch->schema()->field(nameIndex)->name(), "name");
+    ASSERT_EQ(batch->column(idIndex)->type_id(), arrow::Type::INT64);
+    ASSERT_EQ(batch->column(nameIndex)->type_id(), arrow::Type::STRING);
+    auto ids = std::static_pointer_cast<arrow::Int64Array>(batch->column(idIndex));
+    auto name = std::static_pointer_cast<arrow::StringArray>(batch->column(nameIndex));
+    const auto requireAlignment = [](const std::shared_ptr<arrow::Array>& array, size_t elementAlignment) {
+      const auto& values = array->data()->buffers.at(1);
+      ASSERT_NE(values, nullptr);
+      ASSERT_EQ(reinterpret_cast<uintptr_t>(values->data()) % elementAlignment, 0);
+    };
+    ASSERT_NO_FATAL_FAILURE(requireAlignment(name, alignof(int32_t)));
+    ASSERT_NO_FATAL_FAILURE(requireAlignment(ids, alignof(int64_t)));
     std::shared_ptr<arrow::Int64Array> offsets;
     if (!projectOutput) {
-      EXPECT_EQ(chunk->data->schema()->field(2)->name(), "position");
-      ASSERT_EQ(chunk->data->column(2)->type_id(), arrow::Type::INT64);
-      offsets = std::static_pointer_cast<arrow::Int64Array>(chunk->data->column(2));
+      EXPECT_EQ(batch->schema()->field(2)->name(), "position");
+      ASSERT_EQ(batch->column(2)->type_id(), arrow::Type::INT64);
+      offsets = std::static_pointer_cast<arrow::Int64Array>(batch->column(2));
+      ASSERT_NO_FATAL_FAILURE(requireAlignment(offsets, alignof(int64_t)));
     }
-    for (int64_t i = 0; i < chunk->data->num_rows(); ++i, ++expected) {
+    for (int64_t i = 0; i < batch->num_rows(); ++i, ++expected) {
       EXPECT_EQ(name->GetString(i), "row_" + std::to_string(expected));
       EXPECT_EQ(ids->Value(i), expected);
       if (offsets) EXPECT_EQ(offsets->Value(i), expected - 1);
