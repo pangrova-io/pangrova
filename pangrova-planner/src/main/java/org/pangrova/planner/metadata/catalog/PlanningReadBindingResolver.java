@@ -1,6 +1,7 @@
 package org.pangrova.planner.metadata.catalog;
 
 import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
+import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
 import org.pangrova.table.api.ownership.TableReadAuthority;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.metadata.api.catalog.CatalogReadAccess;
@@ -384,6 +385,14 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         return action.apply(session);
     }
 
+    static void requireFrozenExternalSelection(ConnectorReadSelection binding, ExternalIcebergReadSnapshot original) {
+        if (binding.snapshotId().orElse(0) != original.snapshot()
+                || !ExternalIcebergReadSnapshot.hasRegistration(binding, original.registrationSha256())
+                || binding.physicalOwner().isPresent() || binding.statisticsVersion().isPresent()) {
+            throw new IllegalStateException("External Iceberg declaration differs from the frozen V161 source");
+        }
+    }
+
     private AdmittedRead loadAdmitted(PlanningRelationAuthority authority,
             ConnectorSession session, ConnectorReadDiscovery discovery) {
         var key = authority.display();
@@ -404,10 +413,7 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
                 acl.require(session, authority.base());
                 requireCurrentOwnership(authority.base(), Optional.empty());
                 var binding = catalogs.bindExternalIcebergDeclaration(authority.base(), session, acl, original);
-                if (binding.snapshotId().orElse(0) != original.snapshot()
-                        || binding.physicalOwner().isPresent() || binding.statisticsVersion().isPresent()) {
-                    throw new IllegalStateException("External Iceberg declaration differs from the frozen V161 source");
-                }
+                requireFrozenExternalSelection(binding, original);
                 return new AdmittedRead(Optional.of(binding), Optional.empty(), false);
             }
         }

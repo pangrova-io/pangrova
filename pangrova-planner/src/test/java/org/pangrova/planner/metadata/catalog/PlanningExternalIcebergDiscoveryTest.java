@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -66,6 +67,29 @@ class PlanningExternalIcebergDiscoveryTest {
                 .resolve("lake", "db", "table")).isEmpty();
         assertThat(fixture.calls).containsExactly("select", "hint", "table-control", "metadata",
                 "ordinary-discovery", "table-control");
+    }
+
+    @Test
+    void frozenDeclarationRetainsTheOriginalRegistrationEvenAtTheSameSnapshotNumber() {
+        var original = frozen();
+        var table = new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata(
+                original.key().table(), List.of(), List.of(), Map.of());
+        var declaration = new org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata(
+                table, org.pangrova.connector.api.enums.TableDeclarationEvidence.EXACT);
+        var selected = new org.pangrova.connector.api.metadata.table.ConnectorReadSelection(
+                new org.pangrova.connector.api.metadata.table.ConnectorTableHandle() { },
+                declaration, org.pangrova.connector.api.metadata.table.TableStatistics.UNKNOWN,
+                org.pangrova.connector.api.enums.ReadSnapshotState.SNAPSHOT, OptionalLong.of(original.snapshot()),
+                "iceberg-external-v161:" + original.registrationSha256() + ":physical",
+                Optional.empty(), Optional.empty(), Optional.empty());
+        PlanningReadBindingResolver.requireFrozenExternalSelection(selected, original);
+        var replacement = new ExternalIcebergReadSnapshot(original.deployment(), original.key(),
+                "new-registration", original.tableUuid(), original.tableRoot(), original.metadataUri(),
+                original.snapshot(), original.sequence(), original.storageScopeSha256(), "d".repeat(64),
+                original.members());
+        assertThatThrownBy(() -> PlanningReadBindingResolver.requireFrozenExternalSelection(selected, replacement))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("External Iceberg declaration differs from the frozen V161 source");
     }
 
     private static PlanningReadBindingResolver resolver(CatalogLookup catalogs, SelectCheck authorize) {
