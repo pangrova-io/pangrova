@@ -163,6 +163,17 @@ class ExternalIcebergPlanningLeaseTest {
         List<ConnectorSplit> plan = List.of((CanonicalConnectorSplit) () -> sealed);
         ExternalTableMetadataControl.requireFrozenSplitReceipts(plan, original, catalog, ROOT);
 
+        ExternalTableMetadataControl.requireIssuedIcebergReceipts(List.of(sealed), original.key(), original, catalog);
+        var otherTenant = new SourceTableKey("other-tenant", original.key().table());
+        assertThatThrownBy(() -> ExternalTableMetadataControl.requireIssuedIcebergReceipts(
+                List.of(sealed), otherTenant, original, catalog)).hasMessageContaining("current registration");
+        var replacement = new ExternalIcebergReadSnapshot(original.deployment(), original.key(),
+                original.registrationId(), original.tableUuid(), original.tableRoot(), original.metadataUri(),
+                original.snapshot(), original.sequence(), original.storageScopeSha256(), "d".repeat(64),
+                original.members());
+        assertThatThrownBy(() -> ExternalTableMetadataControl.requireIssuedIcebergReceipts(
+                List.of(sealed), original.key(), replacement, catalog)).hasMessageContaining("data split differs");
+
         var later = receipt(location, data.revision().objectKey(), "data-v2");
         assertThatThrownBy(() -> ExternalTableMetadataControl.requireFrozenSplitReceipts(
                 plan, withMembers(List.of(meta, later, equality, position)), catalog, ROOT))

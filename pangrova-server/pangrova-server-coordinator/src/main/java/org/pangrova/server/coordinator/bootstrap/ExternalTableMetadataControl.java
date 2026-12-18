@@ -26,9 +26,12 @@ import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalTableMetad
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.protocol.catalog.IcebergMixedReadQualification;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.security.secret.resolution.SecretTemplates;
 
@@ -439,7 +442,62 @@ final class ExternalTableMetadataControl {
         T get() throws IOException;
     }
 
+    /**
+     * Checks the current V161 row against the original issued task, without opening a connector or storage.
+     * The key must be taken from the protected, post-policy SELECT relation, not parsed from a wire source name.
+     */
+    void requireCurrentIssuedIcebergRead(CatalogDescriptor catalog, SourceTableKey originalKey, TaskRequest issued)
+            throws IOException {
+        if (!"iceberg".equals(catalog.provider()) || !catalog.allowedTenants().isEmpty()
+                && !catalog.allowedTenants().contains(originalKey.tenant())) {
+            throw new SecurityException("External Iceberg issuance requires its original authorized catalog");
+        }
+        var source = IcebergMixedReadQualification.requireExternalAdmissionShape(issued);
+        var declaration = new SourceCatalogDeclaration(
+                new SourceCatalogDeployment(catalog.name(), catalog.incarnationId(), catalog.revision()),
+                catalog.provider(), catalog.properties(), catalog.allowedTenants(), catalog.storageContract());
+        long snapshot = requireOriginalExternalSelection(originalKey, declaration, issued, source);
+        var current = catalog(catalog).externalTableMetadata().selectReadClosure(originalKey, snapshot)
+                .orElseThrow(() -> new IllegalStateException("Original external Iceberg registration is unavailable"));
+        requireIssuedIcebergReceipts(issued.getSplitsList(), originalKey, current, declaration);
+    }
+
+    private static long requireOriginalExternalSelection(SourceTableKey originalKey,
+            SourceCatalogDeclaration catalog, TaskRequest issued, DataSplit source) {
+        var deployment = catalog.deployment();
+        var key = originalKey.table();
+        var bound = source.getCatalog();
+        long snapshot = source.getFileDetail().getIceberg().getSnapshotId();
+        if (!originalKey.tenant().equals(issued.getSecurity().getTenantId())
+                || !(deployment.catalog() + "." + key.schema() + "." + key.table()).equals(source.getSourceId())
+                || snapshot <= 0 || !Long.toString(snapshot).equals(source.getSourceSnapshot())
+                || !deployment.catalog().equals(bound.getCatalogName())
+                || !deployment.incarnation().equals(bound.getCatalogIncarnationId())
+                || deployment.revision() != bound.getCatalogRevision()
+                || !catalog.provider().equals(bound.getConnectorProvider())
+                || !CatalogDeploymentFingerprint.matches(bound.getConfigurationFingerprint(), catalog)) {
+            throw new SecurityException("External Iceberg issuance differs from its original authorized relation");
+        }
+        return snapshot;
+    }
+
+    static void requireIssuedIcebergReceipts(List<DataSplit> splits, SourceTableKey originalKey,
+            ExternalIcebergReadSnapshot stored, SourceCatalogDeclaration catalog) {
+        var root = catalog.properties().get("external_read_root");
+        if (splits.isEmpty() || !"iceberg".equals(catalog.provider()) || root == null || root.isBlank()
+                || !originalKey.equals(stored.key()) || !catalog.deployment().equals(stored.deployment())) {
+            throw new IllegalStateException("External Iceberg issuance differs from its current registration");
+        }
+        requireFrozenDataSplitReceipts(splits, stored, catalog, root);
+    }
+
     static void requireFrozenSplitReceipts(List<ConnectorSplit> splits, ExternalIcebergReadSnapshot selected,
+            SourceCatalogDeclaration catalog, String root) {
+        requireFrozenDataSplitReceipts(splits.stream().map(CanonicalConnectorSplit::from).toList(),
+                selected, catalog, root);
+    }
+
+    private static void requireFrozenDataSplitReceipts(List<DataSplit> splits, ExternalIcebergReadSnapshot selected,
             SourceCatalogDeclaration catalog, String root) {
         var originals = selected.members().stream().collect(Collectors.toUnmodifiableMap(
                 ExternalTableMetadataFormat.MetadataReceipt::uri, Function.identity()));
@@ -448,8 +506,7 @@ final class ExternalTableMetadataControl {
         String source = deployment.catalog() + "." + table.schema() + "." + table.table();
         String snapshot = Long.toString(selected.snapshot());
         var rows = new HashSet<String>();
-        for (var split : splits) {
-            var data = CanonicalConnectorSplit.from(split);
+        for (var data : splits) {
             var revision = ExactSourceReadContract.inspectExternalIcebergMixedCandidate(data);
             var marker = data.getExternalIcebergRead();
             var bound = data.getCatalog();

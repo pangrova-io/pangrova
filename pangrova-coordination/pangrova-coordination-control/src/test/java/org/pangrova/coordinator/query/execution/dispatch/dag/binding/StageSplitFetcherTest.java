@@ -126,7 +126,22 @@ class StageSplitFetcherTest {
         try {
             assertThatThrownBy(() -> fetchExternal(registry, query, table, frozen))
                     .hasMessageContaining("Missing original policy-protected external Iceberg selection");
-            state.bindProtectedExternalReads(Map.of(table, frozen));
+            var collisionA = new QualifiedTableName("lake", "one.two", "three");
+            var collisionB = new QualifiedTableName("lake", "one", "two.three");
+            state.bindProtectedExternalReads(Map.of(
+                    table, frozen, collisionA, frozen, collisionB, externalSelection(17, "d".repeat(64))));
+            String membership = "c".repeat(64);
+            String principal = initial.userIdentity().principal();
+            assertThat(state.requireIssuedExternalTable(original, initial.tenantId(), principal,
+                    "lake", table.toString(), 17, membership)).isEqualTo(table);
+            assertThatThrownBy(() -> state.requireIssuedExternalTable(original, initial.tenantId(), principal,
+                    "lake", collisionA.toString(), 17, membership)).hasMessageContaining("absent or ambiguous");
+            assertThatThrownBy(() -> state.requireIssuedExternalTable(original, initial.tenantId(), principal,
+                    "lake", table.toString(), 17, "d".repeat(64))).hasMessageContaining("changed its snapshot");
+            assertThatThrownBy(() -> state.requireIssuedExternalTable(original, "wrong-tenant", principal,
+                    "lake", table.toString(), 17, membership)).hasMessageContaining("Missing original");
+            assertThatThrownBy(() -> state.requireIssuedExternalTable(original, initial.tenantId(), "wrong-principal",
+                    "lake", table.toString(), 17, membership)).hasMessageContaining("Missing original");
             assertThatThrownBy(() -> fetchExternal(registry, query, table, frozen))
                     .hasMessageContaining("qualified Native dispatch");
             assertThatThrownBy(() -> fetchExternal(registry, query, table, externalSelection(18)))
@@ -148,6 +163,8 @@ class StageSplitFetcherTest {
             var next = anchors.tryAcquire(query.queryId(), "coordinator", "next", Duration.ofMinutes(1)).orElseThrow();
             assertThat(next.fencingToken()).isGreaterThan(original.fencingToken());
             state.bindJournalGrant(next);
+            assertThatThrownBy(() -> state.requireIssuedExternalTable(next, initial.tenantId(), principal,
+                    "lake", table.toString(), 17, membership)).hasMessageContaining("Missing original");
             assertThatThrownBy(() -> fetchExternal(registry, query, table, frozen))
                     .hasMessageContaining("Missing original policy-protected external Iceberg selection");
         } finally {
@@ -167,6 +184,10 @@ class StageSplitFetcherTest {
     }
 
     private static ConnectorReadSelection externalSelection(long snapshot) {
+        return externalSelection(snapshot, "c".repeat(64));
+    }
+
+    private static ConnectorReadSelection externalSelection(long snapshot, String membership) {
         var declaration = new ConnectorTableMetadata(new SchemaTableName("public", "items"),
                 List.of(), List.of(), Map.of());
         var identity = new ConnectorReadSchemaIdentity(
@@ -175,7 +196,8 @@ class StageSplitFetcherTest {
         return new ConnectorReadSelection(new ConnectorTableHandle() {},
                 new ConnectorTableReadMetadata(declaration, TableDeclarationEvidence.EXACT),
                 TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(snapshot),
-                "iceberg-external-v161:fixture", Optional.of(identity), Optional.empty(), Optional.empty());
+                "iceberg-external-v161:" + membership + ":fixture", Optional.of(identity),
+                Optional.empty(), Optional.empty());
     }
 
     private static ConnectorReadSelection snapshotBinding(long snapshot) {

@@ -23,6 +23,14 @@ public record ExternalIcebergReadSnapshot(SourceCatalogDeployment deployment, So
         return selection.sourceIdentity().startsWith(READ_IDENTITY_PREFIX);
     }
 
+    /** Matches the registration carried by an already authorized frozen selection. */
+    public static boolean hasRegistration(
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection, String registrationSha256) {
+        if (!Sha256Digests.isSha256Hex(registrationSha256)) return false;
+        var prefix = READ_IDENTITY_PREFIX + registrationSha256 + ":";
+        return selection.sourceIdentity().startsWith(prefix) && selection.sourceIdentity().length() > prefix.length();
+    }
+
     public ExternalIcebergReadSnapshot {
         Objects.requireNonNull(deployment);
         Objects.requireNonNull(key);

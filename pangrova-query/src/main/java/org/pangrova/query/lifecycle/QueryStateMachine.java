@@ -351,6 +351,20 @@ public class QueryStateMachine {
         connectorAuthority.bindProtectedExternalReads(journalGrant, reads);
     }
 
+    /**
+     * Resolves the typed protected table for a verified original issued task. The caller must supply fields
+     * from the same tracker-owned task already checked against the durable admission seal, not request fields.
+     */
+    public synchronized org.pangrova.connector.api.metadata.table.QualifiedTableName requireIssuedExternalTable(
+            ExecutionAnchor current, String tenant, String principal,
+            String catalog, String source, long snapshot, String registrationSha256) {
+        if (connectorAuthority == null || connectorAdmissionClosed()) {
+            throw new SecurityException("Missing original policy-protected external Iceberg selection");
+        }
+        return connectorAuthority.requireIssuedExternalTable(java.util.Objects.requireNonNull(current),
+                tenant, principal, catalog, source, snapshot, registrationSha256);
+    }
+
     public synchronized boolean hasConnectorAuthority() {
         return connectorAuthority != null;
     }

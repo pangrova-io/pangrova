@@ -76,6 +76,31 @@ final class QueryConnectorAuthority implements ConnectorMetadataScope {
         }
     }
 
+    QualifiedTableName requireIssuedExternalTable(ExecutionAnchor current, String tenant, String principal,
+            String catalog, String source, long snapshot, String registrationSha256) {
+        var reads = protectedExternalReads;
+        var original = reads == null ? null : reads.journalAnchor();
+        if (original == null || state.journalGrant() != original || !state.hasJournalOwnership() || isClosed()
+                || !queryId().equals(current.executionId()) || !original.ownerId().equals(current.ownerId())
+                || !original.ownerIncarnation().equals(current.ownerIncarnation())
+                || original.fencingToken() != current.fencingToken()
+                || tenant == null || !tenant.equals(state.getTenantId()) || !state.isOwnedBy(principal)) {
+            throw new SecurityException("Missing original policy-protected external Iceberg selection");
+        }
+        var matches = reads.bindings().entrySet().stream()
+                .filter(entry -> entry.getKey().catalog().equals(catalog) && entry.getKey().toString().equals(source))
+                .limit(2).toList();
+        if (matches.size() != 1) {
+            throw new SecurityException("Issued external Iceberg source is absent or ambiguous");
+        }
+        var match = matches.get(0);
+        if (snapshot <= 0 || match.getValue().snapshotId().orElse(0) != snapshot
+                || !ExternalIcebergReadSnapshot.hasRegistration(match.getValue(), registrationSha256)) {
+            throw new SecurityException("Issued external Iceberg source changed its snapshot or registration");
+        }
+        return match.getKey();
+    }
+
     @Override public String queryId() {
         return issued.queryId();
     }
