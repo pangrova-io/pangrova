@@ -287,10 +287,17 @@ message ObjectStoreExecutionBinding {
 }
 
 message QualifiedLanceRetainedBlobResult {
+  // Worker-local read policy; not a write grant or a private Blob role.
+  message OssReadScope {
+    OrdinaryOssWritePolicy.ServerSideEncryption server_side_encryption = 1;
+    string kms_key_id = 2;
+    string enrolled_worker_id = 3;
+  }
   bytes task_sha256 = 1;
   bytes detail_sha256 = 2;
   bytes dataset_manifest_sha256 = 3;
   bytes exact_revision_scope_sha256 = 4;
+  OssReadScope oss_read_scope = 5;
 }
 
 message QualifiedNativeIndexRead {

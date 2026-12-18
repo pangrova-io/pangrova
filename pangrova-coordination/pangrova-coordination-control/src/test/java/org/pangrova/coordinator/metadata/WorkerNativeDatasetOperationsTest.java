@@ -100,22 +100,27 @@ class WorkerNativeDatasetOperationsTest {
         }));
         try (var client = new NativeDatasetControlClient("unused-test-credential")) {
             var control = new WorkerNativeDatasetControl(descriptor, dependencies, client, authority);
-            assertThat(control.supportsRetainedPartitionDeclaration(caller, snapshot)).isFalse();
+            assertThat(control.retainedPartitionDeclarationWorker(caller, snapshot)).isEmpty();
             control.installQualifiedOssSelectedRead(role::get);
-            assertThat(control.supportsRetainedPartitionDeclaration(caller, snapshot)).isFalse();
+            assertThat(control.retainedPartitionDeclarationWorker(caller, snapshot)).isEmpty();
             var binding = CatalogExecutionBindingFactory.from(descriptor);
             var cohort = LanceOssSelectedReadQualification.cohort(snapshot, binding,
                     enrolled.workerExecutionIdentity());
             role.set(Optional.of(new LanceOssSelectedReadQualification(Set.of(cohort), "c".repeat(64),
                     Sha256Digests.sha256Hex(enrolled.capabilityInventory().toByteArray()))));
-            assertThat(control.supportsRetainedPartitionDeclaration(caller, snapshot)).isTrue();
-            assertThatThrownBy(() -> control.supportsRetainedPartitionDeclaration(session("another-tenant"), snapshot))
+            var target = control.retainedPartitionDeclarationWorker(caller, snapshot).orElseThrow();
+            assertThat(target.workerId()).isEqualTo(enrolled.workerId());
+            assertThat(target.admissionDomainId()).isEqualTo(enrolled.workerExecutionIdentity().admissionDomainId());
+            assertThat(target.incarnationId()).isEqualTo(enrolled.workerExecutionIdentity().incarnationId());
+            assertThat(target.inventorySha256())
+                    .isEqualTo(Sha256Digests.sha256Hex(enrolled.capabilityInventory().toByteArray()));
+            assertThatThrownBy(() -> control.retainedPartitionDeclarationWorker(session("another-tenant"), snapshot))
                     .isInstanceOf(SecurityException.class)
                     .hasMessageContaining("catalog tenant is unauthorized");
             registered.set(List.of());
-            assertThat(control.supportsRetainedPartitionDeclaration(caller, snapshot)).isFalse();
+            assertThat(control.retainedPartitionDeclarationWorker(caller, snapshot)).isEmpty();
             closed.set(true);
-            assertThatThrownBy(() -> control.supportsRetainedPartitionDeclaration(caller, snapshot))
+            assertThatThrownBy(() -> control.retainedPartitionDeclarationWorker(caller, snapshot))
                     .hasMessageContaining("Original enrollment closed");
             assertThat(exits).hasValue(3);
         }

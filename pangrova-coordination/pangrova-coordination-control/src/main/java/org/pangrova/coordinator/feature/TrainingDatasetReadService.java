@@ -101,6 +101,8 @@ public final class TrainingDatasetReadService {
     private final Clock clock;
     private final Optional<HistoryReadRole> historyRole;
     private final Optional<BlobFlightRole> blobFlightRole;
+    private final Optional<BlobFlightRole> ossBlobFlightRole;
+    private final Optional<OssBlobRestRole> ossBlobRestRole;
     private final Function<String, Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>>
             originalHistoryReceipts;
     private final ConcurrentSkipListMap<String, PendingRead> localReads = new ConcurrentSkipListMap<>();
@@ -223,7 +225,29 @@ public final class TrainingDatasetReadService {
             Optional<HistoryReadRole> historyRole,
             Function<String, Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>>
                     originalHistoryReceipts, Optional<BlobFlightRole> blobFlightRole) {
+        this(statements, queries, execution, tracker, journal, timeout, clock, historyRole,
+                originalHistoryReceipts, blobFlightRole, Optional.empty(), Optional.empty());
+    }
+
+    /** Installs separately signed Blob transport roles on the original Dataset query owner. */
+    public TrainingDatasetReadService(TrainingDatasetStatementService statements, QueryManager queries,
+            QueryDispatcher execution, CoordinatorTaskTracker tracker,
+            Consumer<List<TaskStateEvent>> journal, Duration timeout, Clock clock,
+            Optional<HistoryReadRole> historyRole,
+            Function<String, Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>>
+                    originalHistoryReceipts, Optional<BlobFlightRole> blobFlightRole,
+            Optional<OssBlobRestRole> ossBlobRestRole, Optional<BlobFlightRole> ossBlobFlightRole) {
         this.blobFlightRole = Objects.requireNonNull(blobFlightRole);
+        this.ossBlobRestRole = Objects.requireNonNull(ossBlobRestRole);
+        this.ossBlobFlightRole = Objects.requireNonNull(ossBlobFlightRole);
+        this.ossBlobFlightRole.ifPresent(flight -> {
+            var rest = this.ossBlobRestRole.orElseThrow();
+            if (!rest.workerId().equals(flight.workerId())
+                    || !rest.nativeInventorySha256().equals(flight.nativeInventorySha256())
+                    || rest.acceptanceSha256().equals(flight.acceptanceEvidenceSha256())) {
+                throw new IllegalArgumentException("OSS Blob Flight requires its own same-Worker qualification");
+            }
+        });
         this.statements = Objects.requireNonNull(statements);
         this.historyRole = Objects.requireNonNull(historyRole);
         this.originalHistoryReceipts = Objects.requireNonNull(originalHistoryReceipts);
@@ -753,30 +777,56 @@ public final class TrainingDatasetReadService {
         }
     }
 
+    public record OssBlobRestRole(String workerId, String acceptanceSha256, String nativeInventorySha256) {
+        public OssBlobRestRole {
+            new BlobFlightRole(workerId, acceptanceSha256, nativeInventorySha256);
+        }
+
+        void requireDeclaredWorker(
+                org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker declared) {
+            if (!workerId.equals(declared.workerId()) || !nativeInventorySha256.equals(declared.inventorySha256())) {
+                throw new IllegalStateException("OSS Blob declaration differs from the signed public REST Worker");
+            }
+        }
+
+        boolean supports(WorkerInfo worker) {
+            return workerId.equals(worker.workerId()) && worker.workerExecutionIdentity() != null
+                    && new BlobFlightRole(workerId, acceptanceSha256, nativeInventorySha256)
+                            .supports(worker.capabilityInventory());
+        }
+    }
+
     /** The independent transport role cannot be inferred from the public REST window. */
     public boolean publicBlobFlightEnabled() {
-        return blobFlightRole.isPresent() && publicBlobWindowEnabled();
+        return ossBlobFlightRole.isPresent()
+                || (blobFlightRole.isPresent() && statements.servingPolicy().publicS3BlobReadEnabled());
     }
 
     /** Uses the exact original Dataset read lifetime; REST readiness does not advertise this result path. */
     public CompletionStage<OpenedSnapshot> openPublicBlobFlight(Key key, String manifestSha256,
             NativeDatasetReadReceiptPort.BlobWindow window, QuerySession caller) {
-        var release = blobFlightRole.orElseThrow(
-                () -> new IllegalStateException("Public Dataset Blob Flight is not independently qualified"));
-        if (!publicBlobWindowEnabled()) {
-            throw new IllegalStateException("Public Dataset Blob source is not independently qualified");
+        if (!publicBlobFlightEnabled()) {
+            throw new IllegalStateException("Public Dataset Blob Flight is not independently qualified");
         }
         return openRetainedSnapshot(key, manifestSha256, caller, "DATASET RETAINED BLOB FLIGHT",
-                (state, read, lease) -> dispatchRetainedBlobFlight(state, read, lease, window, release),
+                session -> ossBlobFlightRole.isPresent()
+                        ? statements.publicOssBlobSnapshotRead(key, session, manifestSha256)
+                        : statements.snapshotRead(key, session, manifestSha256),
+                (state, read, lease) -> dispatchRetainedBlobFlight(state, read, lease, window),
                 (opened, request) -> opened);
     }
 
     private CompletionStage<QueryDispatchOutcome> dispatchRetainedBlobFlight(QueryStateMachine state,
             TrainingDatasetStatementService.SnapshotRead read, ReadRequest lease,
-            NativeDatasetReadReceiptPort.BlobWindow window, BlobFlightRole release) {
+            NativeDatasetReadReceiptPort.BlobWindow window) {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
-        var selected = statements.retainedBlobSource(lease.key(), read.session(), lease.manifestSha256(),
-                window.column(), Optional.of(this::requirePublicPhysical));
+        var held = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
+        var oss = TrainingDatasetStatementService.BlobStorage.OSS.matches(held.source().location());
+        var release = (oss ? ossBlobFlightRole : blobFlightRole).orElseThrow(
+                () -> new IllegalStateException("Original provider lacks its own Blob Flight qualification"));
+        var selected = oss ? authorizePublicBlobWindow(lease.key(), lease.manifestSha256(), window, read.session())
+                : statements.retainedBlobSource(lease.key(), read.session(), lease.manifestSha256(),
+                        window.column(), Optional.of(this::requirePublicPhysical));
         var context = selected.context();
         var source = context.selector().name();
         var session = read.session();
@@ -790,7 +840,7 @@ public final class TrainingDatasetReadService {
         var selector = workerPlacement.get();
         long required = org.pangrova.protocol.catalog.NativeLanceBlobCodec.MAX_OBJECT_READ_BYTES;
         var candidate = selectPageCandidate(selector, session.tenantId(), required,
-                inventory -> release.supports(inventory) && policy.supportsPublicS3BlobRead(inventory),
+                inventory -> release.supports(inventory) && (oss || policy.supportsPublicS3BlobRead(inventory)),
                 worker -> worker.workerId().equals(release.workerId()) && worker.workerExecutionIdentity() != null);
         var placement = recheckPageWorker(selector, candidate, required);
         var worker = placement.worker();
@@ -802,25 +852,27 @@ public final class TrainingDatasetReadService {
         var metadata = context.deployment().queryCatalog(context.connector()).metadata();
         state.bindOriginalInputDefinition(new OriginalInputDefinitionScope(session.queryId(),
                 session.tenantId(), source));
-        var planned = org.pangrova.coordinator.metadata.RetainedBlobReads.planPinnedS3(port, metadata,
-                context.connector(), source, new SourceTableKey(session.tenantId(),
-                        new SchemaTableName(source.schema(), source.table())),
-                selected.publication(), window, identity, target,
-                com.google.protobuf.ByteString.copyFrom(java.util.HexFormat.of().parseHex(lease.manifestSha256())));
+        var key = new SourceTableKey(session.tenantId(), new SchemaTableName(source.schema(), source.table()));
+        var digest = com.google.protobuf.ByteString.copyFrom(java.util.HexFormat.of().parseHex(lease.manifestSha256()));
+        var planned = oss
+                ? port.planRetainedOssBlobResult(context.connector(), key, selected.publication(), window, identity,
+                        target, digest, org.pangrova.connector.api.index.SnapshotPinOwner.fromId(held.owner()))
+                : org.pangrova.coordinator.metadata.RetainedBlobReads.planPinnedS3(port, metadata,
+                        context.connector(), source, key, selected.publication(), window, identity, target, digest);
         selected.requireReadableAt(clock.instant());
         var task = DatasetReadPageTasks.retainedBlob(session, planned, placement.grant(), lease, clock.instant());
         var pending = Objects.requireNonNull(localReads.get(lease.readId()));
         if (!pending.request.equals(lease) || pending.retainedBlobFlight != null) {
             throw new IllegalStateException("Original retained Blob read was already prepared");
         }
-        pending.retainedBlobFlight = new RetainedBlobFlightRead(selected, planned, release.nativeInventorySha256());
+        pending.retainedBlobFlight = new RetainedBlobFlightRead(selected, planned, release, incarnation);
         return issuePhysicalPage(state, lease, worker, task,
                 () -> DatasetReadLineage.bindRetainedBlob(state, selected));
     }
 
     /** Whether this release can serve public singleton windows, independent of a caller's authorization. */
     public boolean publicBlobWindowEnabled() {
-        return statements.servingPolicy().publicS3BlobReadEnabled();
+        return statements.servingPolicy().publicS3BlobReadEnabled() || ossBlobRestRole.isPresent();
     }
 
     /** Public bounded Blob reads use only the approved singleton snapshot, not private qualification. */
@@ -839,8 +891,10 @@ public final class TrainingDatasetReadService {
         return runAdmittedDatasetOperation(caller, "DATASET RETAINED BLOB",
                 (id, label, session, operation) -> submitRead.submit(id, label, session, operation::dispatch),
                 (session, state) -> {
-                    var selected = statements.retainedBlobSource(key, session, manifestSha256, window.column(),
-                            publicAdmission);
+                    var selected = publicAdmission.isPresent()
+                            ? authorizePublicBlobWindow(key, manifestSha256, window, session)
+                            : statements.retainedBlobSource(key, session, manifestSha256, window.column(),
+                                    Optional.empty());
                     var context = selected.context();
                     var source = context.selector().name();
                     var target = new SourceTableKey(session.tenantId(), new SchemaTableName(source.schema(),
@@ -865,6 +919,22 @@ public final class TrainingDatasetReadService {
                 });
     }
 
+    private TrainingDatasetSourceRetention.RetainedBlobSource authorizePublicBlobWindow(Key key,
+            String manifestSha256, NativeDatasetReadReceiptPort.BlobWindow window, QuerySession session) {
+        var read = statements.publicOssBlobSnapshotRead(key, session, manifestSha256);
+        var hold = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
+        if (TrainingDatasetStatementService.BlobStorage.OSS.matches(hold.source().location())) {
+            var role = ossBlobRestRole.orElseThrow(
+                    () -> new IllegalStateException("Public OSS Blob has no independently signed REST role"));
+            return statements.publicRetainedBlobSource(key, session, manifestSha256, window.column(),
+                    TrainingDatasetStatementService.BlobStorage.OSS,
+                    authorized -> workerPlacement.get().selectMatching(authorized.session().tenantId(),
+                            role::supports));
+        }
+        return statements.publicRetainedBlobSource(key, session, manifestSha256, window.column(),
+                TrainingDatasetStatementService.BlobStorage.S3, this::requirePublicPhysical);
+    }
+
     private Optional<NativeDatasetReadReceiptPort.BlobPage> readPublicBlobPage(
             NativeDatasetReadReceiptPort port, TrainingDatasetSourceRetention.RetainedBlobSource selected,
             SourceTableKey target, NativeDatasetReadReceiptPort.BlobWindow window,
@@ -873,6 +943,15 @@ public final class TrainingDatasetReadService {
         var connector = context.connector();
         var source = context.selector();
         var metadata = context.deployment().queryCatalog(connector).metadata();
+        if (TrainingDatasetStatementService.BlobStorage.OSS.matches(selected.publication().datasetUri())) {
+            var role = ossBlobRestRole.orElseThrow();
+            var worker = workerPlacement.get().selectMatching(target.tenant(), role::supports);
+            var incarnation = worker.workerExecutionIdentity();
+            var exact = new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
+                    worker.workerId(), incarnation.admissionDomainId(), incarnation.incarnationId(),
+                    role.nativeInventorySha256());
+            return port.readPublicOssBlobWindow(connector, target, selected.publication(), window, identity, exact);
+        }
         var policy = statements.servingPolicy();
         var worker = workerPlacement.get().selectMatching(target.tenant(),
                 candidate -> candidate.workerExecutionIdentity() != null
@@ -1052,12 +1131,17 @@ public final class TrainingDatasetReadService {
         if (binding == null || entered == null || !entered.request().taskRequest().equals(retained)
                 || !peer.equals(entered.worker().workerExecutionIdentity())
                 || !peer.toProto().equals(retained.getAttempt().getWorkerExecutionIdentity())
-                || blobFlightRole.filter(role -> role.workerId().equals(entered.worker().workerId())).isEmpty()
-                || !binding.supports(entered.worker().capabilityInventory())
+                || blobFlightProofRole(binding).filter(role -> binding.supports(role, entered.worker().workerId(),
+                        entered.worker().workerExecutionIdentity(), entered.worker().capabilityInventory())).isEmpty()
                 || retained.getDeadlineEpochMs() <= clock.millis()) {
             throw new IllegalStateException("Original Blob result proof has no exact entered live task");
         }
         return binding;
+    }
+
+    private Optional<BlobFlightRole> blobFlightProofRole(RetainedBlobFlightRead binding) {
+        return TrainingDatasetStatementService.BlobStorage.OSS.matches(binding.source().publication().datasetUri())
+                ? ossBlobFlightRole : blobFlightRole;
     }
 
     private org.pangrova.protocol.v2.TaskRequest requireEnteredHistoryTask(

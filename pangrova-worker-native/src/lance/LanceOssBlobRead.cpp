@@ -37,7 +37,9 @@ static std::string runOriginalJoinedOssRead(
     std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
     const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs,
     uint64_t readBytes, std::string_view canonicalRequest, std::string_view requestSha256,
-    const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes, bool selected) {
+    const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes, bool selected,
+    const std::shared_ptr<resource::TaskObjectReadBudget>& originalTaskBudget = {},
+    bool retainedResult = false) {
 #if !defined(PANGROVA_LINK_OSS_READER)
   (void)accepted;
   (void)members;
@@ -50,12 +52,17 @@ static std::string runOriginalJoinedOssRead(
   (void)call;
   (void)requestedBytes;
   (void)selected;
+  (void)originalTaskBudget;
+  (void)retainedResult;
   throw std::invalid_argument("Original OSS Blob requires the explicitly linked V4 read owner");
 #else
   pb::ObjectStoreExecutionBinding storage;
   require(storage.ParseFromString(localStorage) && storage.GetReflection()->GetUnknownFields(storage).empty()
       && selected == storage.has_qualified_lance_oss_selected_read()
-      && selected != storage.has_qualified_lance_oss_blob_read() && !storage.has_ordinary_oss_write_policy()
+      && (!selected && !retainedResult) == storage.has_qualified_lance_oss_blob_read()
+      && retainedResult == storage.has_qualified_lance_retained_blob_result()
+      && (!retainedResult || (originalTaskBudget && !selected))
+      && !storage.has_ordinary_oss_write_policy()
       && storage.has_oss() && !storage.has_s3() && accepted.has_catalog()
       && security.tenant_id() == accepted.tenant_id() && !security.principal().empty()
       && !members.empty() && members.size() <= 5 && members.front()
@@ -63,23 +70,37 @@ static std::string runOriginalJoinedOssRead(
       && !canonicalRequest.empty() && canonicalRequest.size() <= kMaxResponseBytes && call);
   const auto& blob = storage.qualified_lance_oss_blob_read();
   const auto& selection = storage.qualified_lance_oss_selected_read();
+  const auto& result = storage.qualified_lance_retained_blob_result();
   const auto& admitted = selected ? selection.metadata_request_sha256() : blob.request_sha256();
-  const auto& scope = selected ? selection.scope_sha256() : blob.scope_sha256();
-  require(admitted.size() == 32
-      && CRYPTO_memcmp(admitted.data(), requestSha256.data(), 32) == 0
+  const auto& scope = retainedResult ? result.exact_revision_scope_sha256()
+      : (selected ? selection.scope_sha256() : blob.scope_sha256());
+  require((retainedResult || (admitted.size() == 32
+          && CRYPTO_memcmp(admitted.data(), requestSha256.data(), 32) == 0))
       && scope == accepted.exact_revision_scope_sha256());
   const auto root = accepted.dataset_uri();
   const auto path = root + "/" + members.front()->relative_path();
   const auto route = selected
       ? requireQualifiedOssSelectedReadRoute(members.front()->revision(), path, accepted.catalog(), root,
             storage, security.tenant_id(), requestSha256, true)
-      : requireQualifiedOssBlobReadRoute(members.front()->revision(), path, accepted.catalog(), root,
-            storage, security.tenant_id());
-  const auto mode = selected ? selection.server_side_encryption() : blob.server_side_encryption();
+      : retainedResult
+          ? requireQualifiedOssBlobResultRoute(members.front()->revision(), path, accepted.catalog(), root,
+                storage, security.tenant_id())
+          : requireQualifiedOssBlobReadRoute(members.front()->revision(), path, accepted.catalog(), root,
+                storage, security.tenant_id());
+  const auto mode = retainedResult ? result.oss_read_scope().server_side_encryption()
+      : (selected ? selection.server_side_encryption() : blob.server_side_encryption());
   const auto algorithm = mode == pb::OrdinaryOssWritePolicy::AES256 ? "AES256" : "KMS";
-  const OssEncryptionPolicy encryption(algorithm, selected ? selection.kms_key_id() : blob.kms_key_id());
+  const OssEncryptionPolicy encryption(algorithm, retainedResult ? result.oss_read_scope().kms_key_id()
+      : (selected ? selection.kms_key_id() : blob.kms_key_id()));
   const auto session = std::make_shared<const OssProviderSession>(route, storage);
-  const auto budget = std::make_shared<TaskObjectReadBudget>(readBytes);
+  const bool ownsBudget = !originalTaskBudget;
+  auto budget = originalTaskBudget;
+  if (ownsBudget) {
+    budget = std::make_shared<TaskObjectReadBudget>(readBytes);
+  } else {
+    require(!budget->stopped() && budget->tenantId() == accepted.tenant_id()
+        && budget->admittedReadBytes() == readBytes);
+  }
   const auto calls = std::make_shared<std::atomic_uint32_t>(kMaxOriginalBackendCalls);
   const auto lease = std::make_shared<StorageReadLease>(budget, StorageReadLease::Deadline::max(),
       1, kExactReadRangeBytes);
@@ -95,7 +116,11 @@ static std::string runOriginalJoinedOssRead(
         ? std::make_unique<LanceOriginalReadOwners>(LanceOriginalReadOwners::OssSelectedReadTag{}, accepted,
               members, storage, security.tenant_id(), lease, deadlineEpochMs, StorageReadLease::Deadline::max(),
               factory, requestSha256, true)
-        : std::make_unique<LanceOriginalReadOwners>(LanceOriginalReadOwners::OssBlobReadTag{}, accepted,
+        : retainedResult
+          ? std::make_unique<LanceOriginalReadOwners>(LanceOriginalReadOwners::OssBlobResultTag{}, accepted,
+                members, storage, security.tenant_id(), lease, deadlineEpochMs, StorageReadLease::Deadline::max(),
+                factory)
+          : std::make_unique<LanceOriginalReadOwners>(LanceOriginalReadOwners::OssBlobReadTag{}, accepted,
               members, storage, security.tenant_id(), lease, deadlineEpochMs, StorageReadLease::Deadline::max(),
               factory);
     auto slots = owners->slots();
@@ -104,11 +129,12 @@ static std::string runOriginalJoinedOssRead(
     require(result == 0 && buffer.value.data && buffer.value.len > 0 && buffer.value.len <= kMaxResponseBytes);
   } catch (...) {
     lease->revokeAndDrain();
-    budget->stopAndDrain();
+    if (ownsBudget) budget->stopAndDrain();
     throw;
   }
   lease->revokeAndDrain();
-  budget->stopAndDrain();
+  if (ownsBudget) budget->stopAndDrain();
+  require(ownsBudget || !budget->stopped());
   if (requestedBytes) *requestedBytes = budget->requestedBytes();
   return {reinterpret_cast<const char*>(buffer.value.data), buffer.value.len};
 #endif
@@ -119,9 +145,20 @@ std::string runQualifiedOssBlobRead(
     std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
     const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs,
     uint64_t readBytes, std::string_view canonicalRequest, std::string_view requestSha256,
-    const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes) {
+    const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes,
+    const std::shared_ptr<resource::TaskObjectReadBudget>& originalTaskBudget) {
   return runOriginalJoinedOssRead(accepted, members, security, deadlineEpochMs, readBytes, canonicalRequest,
-      requestSha256, localStorage, call, requestedBytes, false);
+      requestSha256, localStorage, call, requestedBytes, false, originalTaskBudget);
+}
+
+std::string runQualifiedOssBlobResultRead(
+    const protocol::v2::AcceptedSourceSnapshotRef& accepted,
+    std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
+    const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs, uint64_t readBytes,
+    std::string_view canonicalRequest, std::string_view requestSha256, const std::string& localStorage,
+    const OssBlobJoinedCall& call, const std::shared_ptr<resource::TaskObjectReadBudget>& originalTaskBudget) {
+  return runOriginalJoinedOssRead(accepted, members, security, deadlineEpochMs, readBytes, canonicalRequest,
+      requestSha256, localStorage, call, nullptr, false, originalTaskBudget, true);
 }
 
 std::string runQualifiedOssSelectedMetadata(

@@ -42,6 +42,31 @@ class SelectedOssPackagedStartupTest {
     }
 
     @Test
+    void stagedReleaseTimesOutAndNeverAcceptsAnAliasedManifest(@TempDir Path directory) throws Exception {
+        var trust = Files.write(directory.resolve("trust.der"), new byte[] {1});
+        var manifest = directory.resolve("release.json");
+        var home = WorkerDatasetReleaseDeployment.requireProtectedInputDirectory(trust, manifest);
+        assertThatThrownBy(() -> WorkerDatasetReleaseDeployment.awaitManifest(manifest, home,
+                java.time.Duration.ZERO)).hasMessageContaining("Timed out");
+        var staging = Files.writeString(directory.resolve("pending"), "not authorization");
+        Files.createSymbolicLink(manifest, staging);
+        assertThatThrownBy(() -> WorkerDatasetReleaseDeployment.awaitManifest(manifest, home,
+                java.time.Duration.ZERO)).hasMessageContaining("non-owner-controlled");
+        Files.delete(manifest);
+        Files.move(staging, manifest, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        // File appearance only unblocks the wait. It has not passed signed-role verification.
+        WorkerDatasetReleaseDeployment.awaitManifest(manifest, home, java.time.Duration.ZERO);
+    }
+
+    @Test
+    void noStagedFlagDoesNotTouchTheAdmissionOwner() throws Exception {
+        var roles = WorkerDatasetReleaseDeployment.loadForStartup(new String[0], () -> {
+            throw new AssertionError("Ordinary startup must not prepare an early admission identity");
+        });
+        assertThat(roles.lanceSelected()).isEmpty();
+    }
+
+    @Test
     void partialFinalizerFlagsRemainClosed() throws Exception {
         var config = org.pangrova.config.PangrovaConfiguration.fromYaml(java.util.Map.of());
         assertThat(LanceFinalizationReleaseDeployment.loadConfigured(new String[0], config)).isEmpty();
@@ -254,7 +279,13 @@ class SelectedOssPackagedStartupTest {
                 verified.add(role.release().verified().acceptance().role().name());
             });
             var roles = WorkerDatasetReleaseDeployment.load(args);
-            roles.lanceSelected().ifPresent(proof -> verified.add(proof.acceptance().role().name()));
+            if (roles.lanceSelected().isPresent()) {
+                // A valid signed proof alone is not enough to enable the actual startup path.
+                assertThatThrownBy(() -> WorkerDatasetReleaseDeployment.loadForStartup(args, () -> {
+                    throw new AssertionError("A pre-existing release must not reserve an incarnation");
+                })).isInstanceOf(IOException.class).hasMessageContaining("freshly signed incarnation release");
+                verified.add(roles.lanceSelected().orElseThrow().acceptance().role().name());
+            }
             roles.paimonLogical().ifPresent(proof -> verified.add(proof.acceptance().role().name()));
             roles.icebergEqualityRead().ifPresent(proof -> {
                 PangrovaWorkerMain.icebergEqualityReadQualification(proof);

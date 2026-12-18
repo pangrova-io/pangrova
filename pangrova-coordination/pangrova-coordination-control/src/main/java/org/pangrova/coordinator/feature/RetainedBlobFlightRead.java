@@ -2,12 +2,11 @@ package org.pangrova.coordinator.feature;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.protocol.catalog.RetainedBlobReadContract;
-import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.http.RetainedBlobResultProof;
 import org.pangrova.protocol.rest.task.RetainedBlobResultProofWire;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
@@ -19,19 +18,21 @@ import org.pangrova.protocol.v2.TaskRequest;
 
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.Objects;
 
 /** One server-prepared Blob selection, held by the existing Dataset snapshot read owner. */
 record RetainedBlobFlightRead(TrainingDatasetSourceRetention.RetainedBlobSource source,
-        RetainedBlobReadDetail prepared, String nativeInventorySha256) {
+        RetainedBlobReadDetail prepared, TrainingDatasetReadService.BlobFlightRole admittedRelease,
+        WorkerExecutionIdentity admittedWorker) {
     RetainedBlobFlightRead {
-        if (!Sha256Digests.isSha256Hex(nativeInventorySha256)) {
-            throw new IllegalArgumentException("Retained Blob result requires its independent Native inventory digest");
-        }
+        Objects.requireNonNull(admittedRelease);
+        Objects.requireNonNull(admittedWorker);
     }
 
-    boolean supports(CapabilityInventory worker) {
-        return worker != null && CanonicalProtocolIdentity.current().equals(worker.getProtocol())
-                && Sha256Digests.matchesSha256(worker.toByteArray(), nativeInventorySha256);
+    boolean supports(TrainingDatasetReadService.BlobFlightRole currentRelease, String workerId,
+            WorkerExecutionIdentity worker, CapabilityInventory inventory) {
+        return admittedRelease.equals(currentRelease) && admittedRelease.workerId().equals(workerId)
+                && admittedWorker.equals(worker) && admittedRelease.supports(inventory);
     }
 
     RetainedBlobResultProof requireProof(TaskRequest original, ReadRequest lease, Instant now) {

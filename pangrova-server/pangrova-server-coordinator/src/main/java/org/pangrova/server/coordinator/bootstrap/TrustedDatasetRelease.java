@@ -36,12 +36,27 @@ public record TrustedDatasetRelease(
         Optional<TrustedReleaseEvidence.VerifiedRole> icebergMixedRead,
         Optional<TrustedReleaseEvidence.VerifiedRole> physicalSingleton,
         Optional<TrustedReleaseEvidence.VerifiedRole> singletonTerminalExport,
-        Optional<TrustedReleaseEvidence.VerifiedRole> publicS3BlobRead) {
+        Optional<TrustedReleaseEvidence.VerifiedRole> publicS3BlobRead,
+        Optional<TrustedReleaseEvidence.VerifiedRole> publicOssBlobRead,
+        Optional<TrustedReleaseEvidence.VerifiedRole> publicOssBlobFlight) {
     public TrustedDatasetRelease {
         Objects.requireNonNull(physicalVector);
         Objects.requireNonNull(physicalSingleton);
         Objects.requireNonNull(singletonTerminalExport);
         Objects.requireNonNull(publicS3BlobRead);
+        Objects.requireNonNull(publicOssBlobRead);
+        Objects.requireNonNull(publicOssBlobFlight);
+        // Carry signed evidence in the boot result; policy() still grants only the installed S3 transport.
+        var ossBlobRoles = new java.util.EnumMap<TrustedReleaseRole, TrustedReleaseEvidence.VerifiedRole>(
+                TrustedReleaseRole.class);
+        retainedOssBlob.ifPresent(role -> ossBlobRoles.put(TrustedReleaseRole.OSS_RETAINED_BLOB_READ, role));
+        publicOssBlobRead.ifPresent(role -> ossBlobRoles.put(TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_READ,
+                role));
+        publicOssBlobFlight.ifPresent(role -> ossBlobRoles.put(TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT,
+                role));
+        if (org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ossPublicBlob(ossBlobRoles, true).isEmpty()) {
+            org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ossPublicBlob(ossBlobRoles, false);
+        }
         Objects.requireNonNull(terminalExport);
         Objects.requireNonNull(computeExport);
         Objects.requireNonNull(publicMaterialized);
@@ -76,7 +91,7 @@ public record TrustedDatasetRelease(
         this(physicalVector, terminalExport, computeExport, publicMaterialized, selectedOssPartition,
                 paimonOssLogicalRead, retainedOssBlob, scalarPublication, scalarRead, searchPublication, searchRead,
                 paimonSnapshotHistory, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
-                Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     Optional<org.pangrova.protocol.catalog.IcebergEqualityReadQualification> icebergEqualityPolicy(

@@ -102,7 +102,13 @@ final class TrainingDatasetSourceRetention {
     }
 
     record DeclaredPartitionContext(SourceContext source,
-            ConnectorSnapshotMetadata.RetainedPartitionDeclaration declaration, DatasetSourceHold member) {
+            ConnectorSnapshotMetadata.RetainedPartitionDeclaration declaration, DatasetSourceHold member,
+            Optional<org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker> worker) {
+        DeclaredPartitionContext(SourceContext source,
+                ConnectorSnapshotMetadata.RetainedPartitionDeclaration declaration, DatasetSourceHold member) {
+            this(source, declaration, member, Optional.empty());
+        }
+
         SourceRetentionIdentity publication() {
             return SourceRetentionIdentity.from(declaration.publication());
         }
@@ -152,10 +158,47 @@ final class TrainingDatasetSourceRetention {
                 new SourceContext(selector, connector, deployment, Optional.empty(), false), declared, member);
     }
 
+    /** Observe one eligible OSS definition without acquiring a hold, starting a task or reading an object. */
+    Optional<DeclaredPartitionContext> declarePublicOssBlobEnrollment(SourceContext context, String owner,
+            TrainingDatasetReadService.OssBlobRestRole release) {
+        var selector = context.selector();
+        var name = selector.name();
+        var connector = context.connector();
+        var deployment = context.deployment();
+        var metadata = deployment.queryCatalog(connector).metadata();
+        var table = metadata.getTableHandle(connector, new SchemaTableName(name.schema(), name.table()));
+        if (table == null || table.tableIdentity().filter(id -> id.location().startsWith("oss://")).isEmpty()) {
+            return Optional.empty();
+        }
+        var witness = metadata.retainedPartitionEnrollment(connector, table.withTimeTravelSnapshot(selector.snapshot()),
+                SplitPlanningBudget.standard()).orElseThrow(
+                        () -> new IllegalStateException(
+                                "Original OSS enrollment lacks signed selected-source evidence"));
+        release.requireDeclaredWorker(witness.worker());
+        var declared = witness.declaration();
+        var descriptor = deployment.descriptor();
+        var accepted = declared.publication();
+        if (descriptor.deploymentUse() != org.pangrova.metadata.api.enums.CatalogDeploymentUse.SERVING
+                || !accepted.datasetUri().startsWith("oss://") || accepted.exactRevisionScopeSha256().isEmpty()) {
+            throw new IllegalStateException("OSS Blob enrollment requires its original exact serving publication");
+        }
+        var identity = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
+                descriptor.revision());
+        var member = declaredPartitionHold(selector, connector.getProperties().get("tenant_id"), identity,
+                deployment.fingerprint(), owner, declared);
+        if (!ConnectorFormat.LANCE.formatName().equals(member.source().format())) {
+            throw new IllegalStateException("Public OSS Blob enrollment requires a Lance publication");
+        }
+        requireRetainedSnapshotUse(metadata, connector, declared.selection(), TrainingDatasetReadStrategy.SNAPSHOT);
+        deployment.verifyCurrent();
+        return Optional.of(new DeclaredPartitionContext(context, declared, member, Optional.of(witness.worker())));
+    }
+
     /** Reopen the sealed catalog declaration under the enrolled Dataset owner, without reading any media. */
     RetainedBlobSource retainedBlobSource(Version version, QuerySession session, DatasetSourceHold hold) {
-        if (!version.definition().key().id().tenantId().equals(session.tenantId())
-                || !hold.source().location().startsWith("oss://")) {
+        requireOriginalBlobSource(version.definition().source(), hold.source(),
+                version.definition().key().id().tenantId(), session.tenantId());
+        if (!hold.source().location().startsWith("oss://")) {
             throw new IllegalArgumentException("Dataset Blob requires its original retained OSS source");
         }
         validateDeclaredHold(version, hold);
@@ -166,13 +209,16 @@ final class TrainingDatasetSourceRetention {
             throw new IllegalStateException("Dataset Blob declaration differs from the original held source");
         }
         return new RetainedBlobSource(declared.source(), declared.declaration().publication(),
-                declared.declaration().selection(), version.definition().retentionUntil());
+                declared.declaration().selection(), version.definition().retentionUntil())
+                .withOriginalHold(() -> validateDeclaredHold(version, hold));
     }
 
     /** Bind a public singleton to its original S3 source and immutable selected publication. */
     RetainedBlobSource publicBlobSource(Version version, QuerySession session, DatasetSourceHold hold) {
         var source = hold.source();
-        if (!source.location().startsWith("s3://") || !ConnectorFormat.LANCE.formatName().equals(source.format())) {
+        requireOriginalBlobSource(version.definition().source(), source,
+                version.definition().key().id().tenantId(), session.tenantId());
+        if (!source.location().startsWith("s3://")) {
             throw new IllegalArgumentException("Public Dataset Blob requires its original managed Lance S3 source");
         }
         var name = name(source);
@@ -206,6 +252,13 @@ final class TrainingDatasetSourceRetention {
                 deployment, Optional.empty(), false), publication, selection, version.definition().retentionUntil());
     }
 
+    static void requireOriginalBlobSource(Source original, Source held, String datasetTenant, String callerTenant) {
+        if (!datasetTenant.equals(callerTenant) || !original.equals(held)
+                || !ConnectorFormat.LANCE.formatName().equals(held.format())) {
+            throw new IllegalArgumentException("Dataset Blob must use its original same-tenant Lance source version");
+        }
+    }
+
     record RetainedBlobSource(SourceContext context, org.pangrova.connector.api.metadata.AcceptedSourceSnapshot
             publication, ConnectorReadSelection selection, java.time.Instant expiresAt, Runnable requireOriginalHold) {
         RetainedBlobSource(SourceContext context, org.pangrova.connector.api.metadata.AcceptedSourceSnapshot
@@ -235,9 +288,15 @@ final class TrainingDatasetSourceRetention {
         var deployment = source.deployment();
         deployment.requireExpected(member.catalogSha256()).verifyCurrent();
         var metadata = deployment.queryCatalog(source.connector()).metadata();
-        provider(metadata, source.connector()).pinDeclaredPartition(name.catalog(), name.schema(), name.table(),
-                SnapshotPinOwner.fromId(member.owner()).requireTrainingDataset(), expected(member.source()),
-                context.publication());
+        var retained = provider(metadata, source.connector());
+        var owner = SnapshotPinOwner.fromId(member.owner()).requireTrainingDataset();
+        if (context.worker().isPresent()) {
+            retained.pinDeclaredPartitionForWorker(name.catalog(), name.schema(), name.table(), owner,
+                    expected(member.source()), context.publication(), context.worker().orElseThrow());
+        } else {
+            retained.pinDeclaredPartition(name.catalog(), name.schema(), name.table(), owner,
+                    expected(member.source()), context.publication());
+        }
         deployment.verifyCurrent();
     }
 

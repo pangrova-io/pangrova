@@ -118,12 +118,21 @@ public interface NativeDatasetControlPlane {
     /** Continues the exact retained source on the same read Worker, not a general source scan. */
     interface RetainedPartitionCursor {
         RetainedReadWorker worker();
+
+        /** Joining two independently accepted roles must not start a second physical read. */
+        default void requireWorker(RetainedReadWorker expected) {
+            if (!java.util.Objects.requireNonNull(expected).equals(worker())) {
+                throw new IllegalStateException("Retained cursor differs from the independently admitted Worker");
+            }
+        }
+
         NativeDatasetScanPage page(OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget);
     }
 
-    /** Readless eligibility check for the exact accepted publication; does not issue a lease or an RPC. */
-    default boolean supportsRetainedPartitionDeclaration(ConnectorSession session, AcceptedSourceSnapshot snapshot) {
-        return false;
+    /** Observes the signed current Worker before a hold exists, without a lease, object IO, or an RPC. */
+    default Optional<RetainedReadWorker> retainedPartitionDeclarationWorker(
+            ConnectorSession session, AcceptedSourceSnapshot snapshot) {
+        return Optional.empty();
     }
 
     /** Optional private metadata lane for an already validated durable version hold. */

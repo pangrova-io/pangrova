@@ -71,7 +71,7 @@ public final class RetainedBlobReads {
         return joinedPinnedActivity(read, release);
     }
 
-    private static <T> T joinedPinnedActivity(Supplier<T> read, Runnable release) {
+    static <T> T joinedPinnedActivity(Supplier<T> read, Runnable release) {
         T page;
         try {
             page = read.get();

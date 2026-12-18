@@ -13,6 +13,8 @@ import java.util.Optional;
 /** The standalone Worker installs independently qualified Dataset roles. */
 final class WorkerDatasetReleaseDeployment {
     private static final String COORDINATOR = "--dataset-coordinator-artifact";
+    private static final String AWAIT = "--dataset-await-signed-release";
+    private static final java.time.Duration STARTUP_WAIT = java.time.Duration.ofMinutes(2);
 
     private WorkerDatasetReleaseDeployment() {}
 
@@ -21,12 +23,14 @@ final class WorkerDatasetReleaseDeployment {
             Optional<VerifiedRole> scalarRead,
             Optional<VerifiedDatasetDeployment.SearchPublication> search, Optional<VerifiedRole> searchRead,
             Optional<VerifiedRole> paimonSnapshotHistory, Optional<VerifiedRole> icebergEqualityRead,
-            Optional<VerifiedRole> icebergMixedRead, Optional<VerifiedRole> publicBlobFlight) {
+            Optional<VerifiedRole> icebergMixedRead, Optional<VerifiedRole> publicBlobFlight,
+            Optional<VerifiedRole> publicOssBlobFlight) {
         Roles {
             java.util.Objects.requireNonNull(paimonSnapshotHistory);
             java.util.Objects.requireNonNull(icebergEqualityRead);
             java.util.Objects.requireNonNull(icebergMixedRead);
             java.util.Objects.requireNonNull(publicBlobFlight);
+            java.util.Objects.requireNonNull(publicOssBlobFlight);
             scalarRead.ifPresent(VerifiedDatasetDeployment::scalarReadWorkerId);
         }
 
@@ -35,7 +39,25 @@ final class WorkerDatasetReleaseDeployment {
                 Optional<VerifiedRole> scalarRead, Optional<VerifiedDatasetDeployment.SearchPublication> search,
                 Optional<VerifiedRole> searchRead) {
             this(lanceSelected, paimonLogical, retainedBlob, scalar, scalarRead, search, searchRead,
-                    Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+                    Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+        }
+
+        Optional<org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment>
+                blobFlightEnrollment(String workerId) {
+            var s3 = publicBlobFlight.filter(role ->
+                    workerId.equals(VerifiedDatasetDeployment.blobFlightWorkerId(role)));
+            var oss = publicOssBlobFlight.filter(role ->
+                    workerId.equals(VerifiedDatasetDeployment.searchWorkerId(role)));
+            if (s3.isPresent() && oss.isPresent()
+                    && (!s3.get().acceptance().release().equals(oss.get().acceptance().release())
+                    || !s3.get().observedArtifacts().equals(oss.get().observedArtifacts()))) {
+                throw new IllegalArgumentException("Blob Flight grants differ on the enrolled Worker artifacts");
+            }
+            return s3.or(() -> oss).map(role ->
+                    new org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment(workerId,
+                            role.observedArtifacts().inventorySha256(),
+                            s3.map(proof -> proof.acceptance().acceptanceSha256()),
+                            oss.map(proof -> proof.acceptance().acceptanceSha256())));
         }
 
         TrustedOfficialIndexWorkerRelease indexRoles(String workerId) {
@@ -47,6 +69,98 @@ final class WorkerDatasetReleaseDeployment {
                     searchRead.filter(role -> VerifiedDatasetDeployment.searchWorkerId(role).equals(workerId)),
                     scalar.map(pair -> pair.forWorker(workerId)),
                     scalarRead.filter(proof -> VerifiedDatasetDeployment.scalarReadWorkerId(proof).equals(workerId)));
+        }
+    }
+
+    /** An opt-in phased startup uses the same verifier and never starts a Worker before verification. */
+    static Roles loadForStartup(String[] args, Runnable prepareOriginalIdentity)
+            throws IOException, InterruptedException, GeneralSecurityException, URISyntaxException {
+        long flags = java.util.Arrays.stream(args).filter(AWAIT::equals).count();
+        if (flags > 1 || java.util.Arrays.stream(args).anyMatch(arg -> arg.startsWith(AWAIT + "="))) {
+            throw new IllegalArgumentException("Signed Dataset startup wait is a single flag");
+        }
+        if (flags == 0) {
+            var verified = load(args);
+            if (verified.lanceSelected().isPresent()) {
+                throw new IOException("Selected OSS Dataset startup requires a freshly signed incarnation release");
+            }
+            return verified;
+        }
+        Path trust = VerifiedDatasetDeployment.argument(args, VerifiedDatasetDeployment.KEY).orElseThrow();
+        Path manifest = VerifiedDatasetDeployment.argument(args, VerifiedDatasetDeployment.MANIFEST).orElseThrow();
+        VerifiedDatasetDeployment.argument(args, COORDINATOR).orElseThrow();
+        var home = requireProtectedInputDirectory(trust, manifest);
+        if (java.nio.file.Files.exists(manifest, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Phased Dataset startup requires a new release manifest for this incarnation");
+        }
+        byte[] anchor = java.nio.file.Files.readAllBytes(trust);
+        prepareOriginalIdentity.run();
+        awaitManifest(manifest, home, STARTUP_WAIT);
+        requireProtectedInputDirectory(trust, manifest);
+        requireUnchangedAnchor(trust, anchor);
+        // The exact same accepted public key, artifacts and format validation as ordinary startup.
+        var verified = load(args);
+        requireUnchangedAnchor(trust, anchor);
+        if (verified.lanceSelected().isEmpty()) {
+            throw new IOException("Phased Dataset startup lacks the signed selected OSS role");
+        }
+        return verified;
+    }
+
+    private static void requireUnchangedAnchor(Path trust, byte[] expected) throws IOException {
+        if (!java.security.MessageDigest.isEqual(expected, java.nio.file.Files.readAllBytes(trust))) {
+            throw new IOException("Dataset trust anchor changed while preparing the current Worker");
+        }
+    }
+
+    static Path requireProtectedInputDirectory(Path trust, Path manifest) throws IOException {
+        Path parent = manifest.getParent();
+        if (parent == null || !parent.equals(trust.getParent()) || !parent.toRealPath().equals(parent)) {
+            throw new IOException("Phased Dataset trust key and release need one local protected directory");
+        }
+        requireNonWritableByOthers(parent);
+        if (!java.nio.file.Files.isRegularFile(trust, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                || !java.nio.file.Files.getOwner(parent).equals(java.nio.file.Files.getOwner(trust))) {
+            throw new IOException("Phased Dataset trust key must be an owner-controlled local file");
+        }
+        requireNonWritableByOthers(trust);
+        return parent;
+    }
+
+    static void awaitManifest(Path manifest, Path home, java.time.Duration wait)
+            throws IOException, InterruptedException {
+        long start = System.nanoTime();
+        long budget = wait.toNanos();
+        try (var watcher = home.getFileSystem().newWatchService()) {
+            home.register(watcher, java.nio.file.StandardWatchEventKinds.ENTRY_CREATE);
+            do {
+                var opts = java.nio.file.LinkOption.NOFOLLOW_LINKS;
+                if (java.nio.file.Files.exists(manifest, opts)) {
+                    if (!java.nio.file.Files.isRegularFile(manifest, opts)
+                            || !java.nio.file.Files.getOwner(home).equals(java.nio.file.Files.getOwner(manifest))) {
+                        throw new IOException("Waiting Worker refused a non-owner-controlled Dataset release");
+                    }
+                    requireNonWritableByOthers(manifest);
+                    return;
+                }
+                long remaining = budget - (System.nanoTime() - start);
+                if (remaining <= 0) break;
+                var key = watcher.poll(remaining, java.util.concurrent.TimeUnit.NANOSECONDS);
+                if (key == null) break;
+                key.pollEvents();
+                if (!key.reset()) {
+                    throw new IOException("Dataset release directory is no longer watchable");
+                }
+            } while (System.nanoTime() - start < budget);
+        }
+        throw new IOException("Timed out waiting for the independently signed Dataset release");
+    }
+
+    private static void requireNonWritableByOthers(Path path) throws IOException {
+        var mode = java.nio.file.Files.getPosixFilePermissions(path, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        if (mode.contains(java.nio.file.attribute.PosixFilePermission.GROUP_WRITE)
+                || mode.contains(java.nio.file.attribute.PosixFilePermission.OTHERS_WRITE)) {
+            throw new IOException("Phased Dataset role files must not be writable by group or other users");
         }
     }
 
@@ -79,6 +193,6 @@ final class WorkerDatasetReleaseDeployment {
                 Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ)),
-                VerifiedDatasetDeployment.blobFlight(roles));
+                VerifiedDatasetDeployment.blobFlight(roles), VerifiedDatasetDeployment.ossPublicBlob(roles, true));
     }
 }

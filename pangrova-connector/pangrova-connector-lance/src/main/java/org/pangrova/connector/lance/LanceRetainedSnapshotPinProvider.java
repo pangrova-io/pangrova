@@ -14,6 +14,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 
 import java.security.MessageDigest;
 import java.util.List;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.function.Supplier;
 
@@ -46,6 +47,19 @@ final class LanceRetainedSnapshotPinProvider implements SnapshotPinProvider {
 
     @Override public void pinDeclaredPartition(String catalogName, String schema, String table, SnapshotPinOwner owner,
             TableIdentity expected, SourceRetentionIdentity publication) {
+        pinDeclaredPartition(catalogName, schema, table, owner, expected, publication, Optional.empty());
+    }
+
+    @Override
+    public void pinDeclaredPartitionForWorker(String catalogName, String schema, String table, SnapshotPinOwner owner,
+            TableIdentity expected, SourceRetentionIdentity publication,
+            NativeDatasetControlPlane.RetainedReadWorker worker) {
+        pinDeclaredPartition(catalogName, schema, table, owner, expected, publication, Optional.of(worker));
+    }
+
+    private void pinDeclaredPartition(String catalogName, String schema, String table, SnapshotPinOwner owner,
+            TableIdentity expected, SourceRetentionIdentity publication,
+            Optional<NativeDatasetControlPlane.RetainedReadWorker> worker) {
         var key = key(catalogName, schema, table, expected);
         owner.requireTrainingDataset();
         if (!expected.location().startsWith("oss://")
@@ -62,6 +76,7 @@ final class LanceRetainedSnapshotPinProvider implements SnapshotPinProvider {
         var cursor = control.openRetainedPartitionCursor(session, key, owner, accepted.reference()).orElseThrow(
                 () -> new IllegalStateException("The original Native Lance partition authority is unavailable"));
         var budget = SplitPlanningBudget.standard();
+        worker.ifPresent(cursor::requireWorker);
         var page = cursor.page(OptionalLong.empty(), 1, budget);
         verifyPage(accepted, page);
         budget.check(0);

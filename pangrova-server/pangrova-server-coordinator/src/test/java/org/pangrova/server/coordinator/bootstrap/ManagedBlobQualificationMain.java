@@ -56,7 +56,12 @@ public final class ManagedBlobQualificationMain {
     private static final NativeOriginalInputLimits LIMITS = new NativeOriginalInputLimits(4, MIB, 4 * MIB, 4);
 
     public record Input(UserIdentity actor, String tenant, boolean initialOssOnly, boolean ossAppend,
-            OssHeldReadFixture ossHeldRead) {
+            OssHeldReadFixture ossHeldRead, boolean stagePublicOss) {
+        public Input(UserIdentity actor, String tenant, boolean initialOssOnly, boolean ossAppend,
+                OssHeldReadFixture ossHeldRead) {
+            this(actor, tenant, initialOssOnly, ossAppend, ossHeldRead, false);
+        }
+
         public Input(UserIdentity actor, String tenant) { this(actor, tenant, false, false, null); }
         public Input(UserIdentity actor, String tenant, boolean initialOssOnly) {
             this(actor, tenant, initialOssOnly, false, null);
@@ -66,7 +71,7 @@ public final class ManagedBlobQualificationMain {
         }
         public Input {
             if (actor == null || tenant == null || tenant.isBlank() || (ossAppend && !initialOssOnly)
-                    || (ossHeldRead != null && !ossAppend)) {
+                    || (ossHeldRead != null && !ossAppend) || (stagePublicOss && ossHeldRead == null)) {
                 throw new IllegalArgumentException("Managed Blob fixture requires its authenticated tenant");
             }
         }
@@ -166,7 +171,20 @@ public final class ManagedBlobQualificationMain {
             } else {
                 JsonMapperFactory.shared().writeValue(staging.toFile(), first);
             }
+            Path ledger = input.stagePublicOss()
+                    ? directory.getParent().resolve("admission-" + input.ossHeldRead().workerId()) : null;
+            var before = ledger == null ? null
+                    : org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(ledger);
             Files.move(staging, directory.resolve("receipt.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            if (ledger != null) {
+                var accepted = JsonMapperFactory.shared().readValue(directory.resolve("receipt.json").toFile(),
+                        OssHeldGenerations.class).appended();
+                var observed = awaitReplacementAdmission(ledger, before);
+                var selectedCohort = selectedOssCohort(bootstrap, caller, accepted.fingerprint(), 2, observed);
+                var prepared = Files.writeString(directory.resolve("selected-cohort.staging"), selectedCohort);
+                Files.move(prepared, directory.resolve("selected-cohort.txt"),
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            }
             return;
         }
         var appended = submitWrite(bootstrap, caller, input.tenant(), 2, Optional.empty());
@@ -185,6 +203,27 @@ public final class ManagedBlobQualificationMain {
         Path staging = directory.resolve("receipt.staging");
         JsonMapperFactory.shared().writeValue(staging.toFile(), new Generations(historical, next, inherited, copied));
         Files.move(staging, directory.resolve("receipt.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    private static org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity awaitReplacementAdmission(
+            Path ledger, org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity previous)
+            throws InterruptedException {
+        var once = new java.util.concurrent.atomic.AtomicReference<
+                org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity>();
+        await(() -> {
+            try {
+                var observed = org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(ledger);
+                if (previous.ownershipDomainId().equals(observed.ownershipDomainId())
+                        && !previous.incarnationId().equals(observed.incarnationId())) {
+                    once.set(observed);
+                    return true;
+                }
+                return false;
+            } catch (java.io.IOException unavailable) {
+                return false;
+            }
+        }, "replacement Worker admission identity");
+        return once.get();
     }
 
     /** Original local custody route starts only after the actual enrolled Worker is registered. */
@@ -308,6 +347,25 @@ public final class ManagedBlobQualificationMain {
             throw new IllegalStateException("Retained Blob qualification did not finish");
         }
         return result.get();
+    }
+
+    private static String selectedOssCohort(CoordinatorBootstrap bootstrap, QuerySession session,
+            String fingerprint, int version, org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity observed) {
+        var catalog = bootstrap.getMetadataBootstrap().catalogRegistry().getCatalog(CATALOG);
+        var connector = SessionContextConverter.toConnectorSession(session, CATALOG, SCHEMA);
+        var metadata = catalog.getMetadata(connector);
+        var table = new SchemaTableName(SCHEMA, TABLE);
+        var selected = metadata.bindRead(connector, metadata.getTableHandle(connector, table)
+                .withTimeTravelSnapshot(Integer.toString(version)));
+        var snapshot = metadata.retainedPublication(connector, selected).orElseThrow();
+        if (snapshot.version() != version || !snapshot.membershipId().equals(fingerprint)
+                || !snapshot.tenant().equals(session.tenantId())) {
+            throw new IllegalStateException("Selected OSS evidence differs from the original accepted publication");
+        }
+        var identity = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                observed.ownershipDomainId(), observed.incarnationId());
+        var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(catalog.getDescriptor());
+        return org.pangrova.protocol.catalog.LanceOssSelectedReadQualification.cohort(snapshot, binding, identity);
     }
 
     private static RetainedRead readWithHold(CoordinatorBootstrap bootstrap, QuerySession session, String select,

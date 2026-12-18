@@ -95,6 +95,12 @@ ExactObjectRoute requireQualifiedOssBlobReadRoute(
     const protocol::v2::CatalogExecutionBinding& catalog, std::string_view root,
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
 
+// Read-only route for Worker-admitted retained Blob result; never a private or write grant.
+ExactObjectRoute requireQualifiedOssBlobResultRoute(
+    const protocol::v2::ExactObjectRevisionRef& original, std::string_view uri,
+    const protocol::v2::CatalogExecutionBinding& catalog, std::string_view root,
+    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
+
 // Independently qualified Dataset READ. The caller supplies the original
 // canonical metadata or task digest, not a Blob or ordinary provider lease.
 ExactObjectRoute requireQualifiedOssSelectedReadRoute(

@@ -80,6 +80,7 @@ public final class TrainingDatasetStatementService {
     private final DatasetRetainedSourceAuthority.QualificationPlanner qualification;
     private final StorageAuthorityResolver storageAuthority;
     private final DatasetPhysicalServingPolicy servingPolicy;
+    private final Optional<TrainingDatasetReadService.OssBlobRestRole> publicOssBlobRest;
     private final PhysicalManifestPlanner physicalManifestPlanner;
     private final PartitionManifestPlanner partitionManifestPlanner;
     private final VectorManifestPlanner vectorManifestPlanner;
@@ -139,7 +140,8 @@ public final class TrainingDatasetStatementService {
 
     /** Export configuration and its metadata-only current profile lookup, never provider credentials. */
     public record ExportStorage(String artifactUri, CurrentStorageProfile profiles,
-            DatasetPhysicalServingPolicy servingPolicy, long sourceReadBytesPerComputeTask) {
+            DatasetPhysicalServingPolicy servingPolicy, long sourceReadBytesPerComputeTask,
+            Optional<TrainingDatasetReadService.OssBlobRestRole> publicOssBlobRest) {
         public ExportStorage(String artifactUri, CurrentStorageProfile profiles) {
             this(artifactUri, profiles, DatasetPhysicalServingPolicy.unavailable(), 0);
         }
@@ -153,7 +155,14 @@ public final class TrainingDatasetStatementService {
             this(artifactUri, profiles, servingPolicy, 0);
         }
 
+        /** Existing deployments remain closed for OSS Blob enrollment without independent evidence. */
+        public ExportStorage(String artifactUri, CurrentStorageProfile profiles,
+                DatasetPhysicalServingPolicy servingPolicy, long sourceReadBytesPerComputeTask) {
+            this(artifactUri, profiles, servingPolicy, sourceReadBytesPerComputeTask, Optional.empty());
+        }
+
         public ExportStorage {
+            Objects.requireNonNull(publicOssBlobRest);
             Objects.requireNonNull(artifactUri);
             Objects.requireNonNull(profiles);
             Objects.requireNonNull(servingPolicy);
@@ -205,6 +214,7 @@ public final class TrainingDatasetStatementService {
         this.access = Objects.requireNonNull(access);
         this.compiler = Objects.requireNonNull(compiler);
         servingPolicy = storage.servingPolicy();
+        publicOssBlobRest = storage.publicOssBlobRest();
         planner = new DurableTabularExportPlanner(splitPlanner, storage.artifactUri(), catalogs, storage.profiles(),
                 storage.sourceReadBytesPerComputeTask());
         retention = new TrainingDatasetSourceRetention(catalogs, paimonSourceAuthority);
@@ -430,11 +440,19 @@ public final class TrainingDatasetStatementService {
         boolean privateSingleton = mode.metadataQualification() && contexts.size() == 1;
         if (privateSingleton) requirePrivateSingleton(contexts);
         checkOwner.run();
-        var compiled = compileSelected(definition.query(), sourceSession, contexts, mode);
+        String versionOwner = SnapshotPinOwner.forTrainingDataset(keyDigest(key)).id();
+        var originalOss = mode == DatasetCreationMode.PUBLIC && contexts.size() == 1
+                && definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT
+                ? publicOssBlobRest.flatMap(role ->
+                        retention.declarePublicOssBlobEnrollment(contexts.get(0), versionOwner, role))
+                : Optional.<TrainingDatasetSourceRetention.DeclaredPartitionContext>empty();
+        var compiled = originalOss.map(original -> compileDeclaredPartition(definition, sourceSession, original))
+                .orElseGet(() -> compileSelected(definition.query(), sourceSession, contexts, mode));
+        originalOss.ifPresent(original -> requirePublicOssBlobProjection(definition, compiled, original));
         checkOwner.run();
         var output = validator.verifyCompiled(definition, compiled);
-        String versionOwner = SnapshotPinOwner.forTrainingDataset(keyDigest(key)).id();
-        var members = enrollMembers(definition.strategy(), compiled, contexts, versionOwner, checkOwner);
+        var members = originalOss.map(original -> List.of(original.member()))
+                .orElseGet(() -> enrollMembers(definition.strategy(), compiled, contexts, versionOwner, checkOwner));
         if (mode == DatasetCreationMode.PUBLIC && members.size() > 1
                 && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED) {
             requirePublicMaterializedSources(members.stream().map(DatasetSourceHold::source).toList());
@@ -451,12 +469,21 @@ public final class TrainingDatasetStatementService {
         var durable = new Definition(key, primary.source(), compiled.outputNames(), output.base64(), output.sha256(),
                 definition.retentionUntil(), versionOwner, definition.strategy(), primary.catalogSha256(),
                 privateSingleton, mode == DatasetCreationMode.PUBLIC && members.size() > 1);
-        if (mode.requiresLiveOwner() && session.queryAuthority().orElseThrow().isClosed()) {
-            throw invalid("Private Dataset enrollment lost its query owner");
+        if ((mode.requiresLiveOwner() || originalOss.isPresent())
+                && session.queryAuthority().orElseThrow().isClosed()) {
+            throw invalid("Dataset enrollment lost its original query owner");
         }
         checkOwner.run();
         return lifecycle.createWithSources(candidate, durable, members, statement.ifNotExists(),
                 clock.instant());
+    }
+
+    private static void requirePublicOssBlobProjection(TrainingDatasetDefinitionValidator.Definition definition,
+            AuthorizedRelation compiled, TrainingDatasetSourceRetention.DeclaredPartitionContext original) {
+        var handle = original.declaration().selection().handle();
+        String column = compiled.outputNames().stream().filter(name -> handle.supportsBlobWindow(name, 0))
+                .findFirst().orElseThrow(() -> invalid("Public OSS enrollment requires a managed Blob projection"));
+        DatasetBlobSourceAdmission.requireRawProjection(compiled, definition.primary().name(), column);
     }
 
     private static Version withPublicMaterializedOwner(QuerySession session,
@@ -518,7 +545,8 @@ public final class TrainingDatasetStatementService {
         var candidate = requireOwner(key, session);
         Version version = requireVersion(key);
         var stored = authorizePublicSources(version, candidate, session);
-        if (version.definition().publicMaterializedVector(stored.size())) {
+        if (version.definition().publicMaterializedVector(stored.size())
+                || isPublicOssBlobPublication(version, stored)) {
             return withPublicMaterializedOwner(session, checkOwner ->
                     publishVersion(key, candidate, version, stored, session, checkOwner));
         }
@@ -529,7 +557,8 @@ public final class TrainingDatasetStatementService {
             List<SourceHoldStatus> stored, QuerySession session, Runnable checkOwner) {
         checkOwner.run();
         requireSourceDeployment(version);
-        if (version.definition().strategy() == TrainingDatasetReadStrategy.SNAPSHOT
+        boolean oss = isPublicOssBlobPublication(version, stored);
+        if (!oss && version.definition().strategy() == TrainingDatasetReadStrategy.SNAPSHOT
                 && version.state() == TrainingDatasetState.PUBLISHED) {
             // A logical publication has no physical export to refresh.
             validateRetainedSource(version);
@@ -542,15 +571,27 @@ public final class TrainingDatasetStatementService {
             checkOwner.run();
             return refresh(version);
         }
-        if (version.state() != TrainingDatasetState.DEFINED && version.state() != TrainingDatasetState.PUBLISHING) {
+        boolean published = version.state() == TrainingDatasetState.PUBLISHED;
+        if (version.state() != TrainingDatasetState.DEFINED && version.state() != TrainingDatasetState.PUBLISHING
+                && !(oss && published)) {
             throw invalid("Training Dataset version cannot enter publication from " + version.state());
         }
-        var publication = compileVersion(candidate, version, stored, session, checkOwner);
+        var publication = compileVersion(candidate, version, stored, session, checkOwner, false, oss);
+        if (oss && published) {
+            return requirePublicOssBlobPublished(candidate, version, publication, checkOwner);
+        }
         var definition = publication.definition();
         var compiled = publication.relation();
         var intent = publication.intent();
         var selectedAtPublication = exactSelection(compiled, definition.primary());
         version = confirmPublicationHolds(version, publication, checkOwner);
+        if (oss) {
+            validatePublicOssBlobPublication(version, publication, checkOwner);
+            return lifecycle.markSnapshotPublished(key, new SnapshotPublication(
+                    snapshotFingerprint(version.definition(), candidate, intent,
+                            publication.members().get(0).readIdentity()),
+                    publication.members().get(0).readIdentity(), clock.instant()), intent, clock.instant());
+        }
         if (version.export().isPresent()) {
             checkOwner.run();
             return refresh(version);
@@ -577,6 +618,43 @@ public final class TrainingDatasetStatementService {
         return lifecycle.markSnapshotPublished(key,
                 new SnapshotPublication(snapshotFingerprint(version.definition(), candidate, intent,
                         sourceReadIdentity), sourceReadIdentity, clock.instant()), intent, clock.instant());
+    }
+
+    static boolean isPublicOssBlobPublication(Version version, List<SourceHoldStatus> stored) {
+        return version.definition().strategy() == TrainingDatasetReadStrategy.SNAPSHOT && stored.size() == 1
+                && !version.definition().privateSingletonQualification() && !version.definition().publicSnapshotVector()
+                && ConnectorFormat.LANCE.formatName().equals(stored.get(0).hold().source().format())
+                && BlobStorage.OSS.matches(stored.get(0).hold().source().location());
+    }
+
+    private Version requirePublicOssBlobPublished(TrainingDatasetVersion logical, Version version,
+            CompiledVersion compiled, Runnable checkOwner) {
+        validatePublicOssBlobPublication(version, compiled, checkOwner);
+        var source = compiled.members().get(0);
+        var snapshot = version.snapshot().orElseThrow();
+        if (!version.intent().orElseThrow().equals(compiled.intent())
+                || !snapshot.sourceReadIdentity().equals(source.readIdentity())
+                || !Sha256Digests.equalSha256(snapshot.manifestSha256(),
+                        snapshotFingerprint(version.definition(), logical, compiled.intent(), source.readIdentity()))) {
+            throw invalid("Original public OSS Blob publication changed during replay");
+        }
+        return version;
+    }
+
+    private void validatePublicOssBlobPublication(Version version, CompiledVersion compiled, Runnable checkOwner) {
+        checkOwner.run();
+        var expected = compiled.originalOss().orElseThrow();
+        var hold = DatasetRetainedSourceAuthority.requireSinglePinned(version,
+                lifecycle.sourceHolds(version.definition().key()));
+        if (!expected.member().equals(hold)) throw invalid("Original public OSS Blob hold changed");
+        retention.validateDeclaredHold(version, hold);
+        var current = retention.declarePublicOssBlobEnrollment(expected.source(), hold.owner(),
+                publicOssBlobRest.orElseThrow()).orElseThrow();
+        if (!expected.member().equals(current.member()) || !expected.publication().equals(current.publication())
+                || !expected.worker().equals(current.worker())) {
+            throw invalid("Original public OSS Blob source or registered Worker changed");
+        }
+        checkOwner.run();
     }
 
     private Version submitRetainedExport(Version version, TrainingDatasetVersion logical, CompiledVersion publication,
@@ -939,7 +1017,8 @@ public final class TrainingDatasetStatementService {
     private record CompiledVersion(TrainingDatasetDefinitionValidator.Definition definition,
             QuerySession selectedSession, List<SourceContext> contexts, AuthorizedRelation relation,
             DurableTabularExportPlanner.ExportDefinition exportDefinition, Intent intent,
-            List<DatasetSourceHold> members) {}
+            List<DatasetSourceHold> members,
+            Optional<TrainingDatasetSourceRetention.DeclaredPartitionContext> originalOss) {}
 
     /** Publication and read preparation share the exact immutable definition, compilation and source vector. */
     private CompiledVersion compileVersion(TrainingDatasetVersion candidate, Version version,
@@ -954,6 +1033,12 @@ public final class TrainingDatasetStatementService {
 
     private CompiledVersion compileVersion(TrainingDatasetVersion candidate, Version version,
             List<SourceHoldStatus> stored, QuerySession session, Runnable checkOwner, boolean heldOss) {
+        return compileVersion(candidate, version, stored, session, checkOwner, heldOss, false);
+    }
+
+    private CompiledVersion compileVersion(TrainingDatasetVersion candidate, Version version,
+            List<SourceHoldStatus> stored, QuerySession session, Runnable checkOwner,
+            boolean heldOss, boolean publicOssPublication) {
         checkOwner.run();
         var mode = storedCreationMode(version.definition(), stored.size());
         var definition = mode == DatasetCreationMode.MATERIALIZED_QUALIFICATION
@@ -984,7 +1069,12 @@ public final class TrainingDatasetStatementService {
             }
         }
         checkOwner.run();
-        var compiled = compileSelected(definition.query(), selectedSession, contexts, mode);
+        var originalOss = publicOssPublication ? Optional.of(retention.declarePublicOssBlobEnrollment(contexts.get(0),
+                version.definition().pinOwner(), publicOssBlobRest.orElseThrow()).orElseThrow())
+                : Optional.<TrainingDatasetSourceRetention.DeclaredPartitionContext>empty();
+        var compiled = originalOss.map(original -> compileDeclaredPartition(definition, selectedSession, original))
+                .orElseGet(() -> compileSelected(definition.query(), selectedSession, contexts, mode));
+        originalOss.ifPresent(original -> requirePublicOssBlobProjection(definition, compiled, original));
         checkOwner.run();
         var output = validator.verifyCompiled(definition, compiled);
         if (!output.sha256().equals(version.definition().outputSchemaSha256())
@@ -992,8 +1082,9 @@ public final class TrainingDatasetStatementService {
                 || !Sha256Digests.matchesSha256(compiled.planBytes(), candidate.normalizedPlanSha256())) {
             throw invalid("Training Dataset compilation differs from immutable version");
         }
-        var members = enrollMembers(definition.strategy(), compiled, contexts, version.definition().pinOwner(),
-                checkOwner);
+        var members = originalOss.map(original -> List.of(original.member()))
+                .orElseGet(() -> enrollMembers(definition.strategy(), compiled, contexts,
+                        version.definition().pinOwner(), checkOwner));
         if (!members.equals(stored.stream().map(SourceHoldStatus::hold).toList())) {
             throw invalid("Dataset selected source membership changed");
         }
@@ -1005,7 +1096,8 @@ public final class TrainingDatasetStatementService {
                 definition.sha256(), "training-dataset/" + keyDigest(key));
         var intent = new Intent(principal(session),
                 DurableTabularExportPlanner.authorizationScope(exportDefinition, compiled));
-        return new CompiledVersion(definition, selectedSession, contexts, compiled, exportDefinition, intent, members);
+        return new CompiledVersion(definition, selectedSession, contexts, compiled, exportDefinition, intent,
+                members, originalOss);
     }
 
     private static DatasetCreationMode storedCreationMode(Definition definition, int memberCount) {
@@ -1391,7 +1483,11 @@ public final class TrainingDatasetStatementService {
             reserved = lifecycle.confirmSourceHold(key, intent, hold,
                     member -> {
                         checkOwner.run();
-                        retention.pin(member, context);
+                        if (publication.originalOss().isPresent()) {
+                            retention.pinDeclaredPartition(publication.originalOss().orElseThrow(), member);
+                        } else {
+                            retention.pin(member, context);
+                        }
                     }, clock.instant());
             checkOwner.run();
         }
@@ -1511,19 +1607,50 @@ public final class TrainingDatasetStatementService {
     }
 
     SnapshotRead snapshotRead(Key key, QuerySession caller, String manifestSha256) {
-        return snapshotRead(key, caller, manifestSha256, false);
+        return snapshotRead(key, caller, manifestSha256, false, false);
     }
 
     TrainingDatasetSourceRetention.RetainedBlobSource retainedBlobSource(Key key, QuerySession caller,
             String manifestSha256, String column, Optional<Consumer<SnapshotRead>> publicAdmission) {
-        var read = publicAdmission.isPresent() ? snapshotRead(key, caller, manifestSha256)
-                : heldPhysicalSnapshotRead(key, caller, manifestSha256);
-        publicAdmission.ifPresent(admit -> admit.accept(read));
+        return selectRetainedBlobSource(key, caller, manifestSha256, column,
+                publicAdmission.map(admit -> new PublicBlobAdmission(BlobStorage.S3, admit)));
+    }
+
+    enum BlobStorage {
+        S3("s3://"), OSS("oss://");
+
+        private final String prefix;
+
+        BlobStorage(String prefix) { this.prefix = prefix; }
+
+        boolean matches(String location) { return location.startsWith(prefix); }
+    }
+
+    private record PublicBlobAdmission(BlobStorage storage, Consumer<SnapshotRead> authorize) {}
+
+    TrainingDatasetSourceRetention.RetainedBlobSource publicRetainedBlobSource(Key key, QuerySession caller,
+            String manifestSha256, String column, BlobStorage storage, Consumer<SnapshotRead> authorize) {
+        return selectRetainedBlobSource(key, caller, manifestSha256, column,
+                Optional.of(new PublicBlobAdmission(Objects.requireNonNull(storage),
+                        Objects.requireNonNull(authorize))));
+    }
+
+    private TrainingDatasetSourceRetention.RetainedBlobSource selectRetainedBlobSource(Key key, QuerySession caller,
+            String manifestSha256, String column, Optional<PublicBlobAdmission> admission) {
+        var read = admission.map(value -> value.storage() == BlobStorage.OSS
+                ? publicOssBlobSnapshotRead(key, caller, manifestSha256)
+                : snapshotRead(key, caller, manifestSha256))
+                .orElseGet(() -> heldPhysicalSnapshotRead(key, caller, manifestSha256));
+        admission.ifPresent(value -> value.authorize().accept(read));
         var hold = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
         var source = TrainingDatasetSourceRetention.name(hold.source());
         DatasetBlobSourceAdmission.requireRawProjection(read.relation(), source, column);
         read.validateOwner().accept(hold);
-        var retained = publicAdmission.isPresent() ? retention.publicBlobSource(read.version(), read.session(), hold)
+        var storage = admission.map(PublicBlobAdmission::storage).orElse(BlobStorage.OSS);
+        if (!storage.matches(hold.source().location())) {
+            throw invalid("Dataset Blob provider differs from its authorized original source");
+        }
+        var retained = storage == BlobStorage.S3 ? retention.publicBlobSource(read.version(), read.session(), hold)
                 : retention.retainedBlobSource(read.version(), read.session(), hold);
         return retained.withOriginalHold(() -> {
             var current = requireVersion(key);
@@ -1538,10 +1665,16 @@ public final class TrainingDatasetStatementService {
 
     /** Private physical read only; ordinary SQL and public physical eligibility are unchanged. */
     SnapshotRead heldPhysicalSnapshotRead(Key key, QuerySession caller, String manifestSha256) {
-        return snapshotRead(key, caller, manifestSha256, true);
+        return snapshotRead(key, caller, manifestSha256, true, true);
     }
 
-    private SnapshotRead snapshotRead(Key key, QuerySession caller, String manifestSha256, boolean privatePhysical) {
+    /** Public permits only the sealed OSS source reopen, never the private declared-partition entry. */
+    SnapshotRead publicOssBlobSnapshotRead(Key key, QuerySession caller, String manifestSha256) {
+        return snapshotRead(key, caller, manifestSha256, false, true);
+    }
+
+    private SnapshotRead snapshotRead(Key key, QuerySession caller, String manifestSha256,
+            boolean privatePhysical, boolean reopenHeldOss) {
         var candidate = requireOwner(key, caller);
         var version = requireVersion(key);
         if (privatePhysical && TrainingDatasetDefinitionValidator.isDeclaredPartition(candidate)) {
@@ -1556,7 +1689,7 @@ public final class TrainingDatasetStatementService {
             throw invalid("Dataset snapshot publication is not readable");
         }
         var source = version.definition().source();
-        boolean heldOss = privatePhysical && members.size() == 1
+        boolean heldOss = reopenHeldOss && members.size() == 1
                 && ConnectorFormat.LANCE.formatName().equals(source.format())
                 && source.location().startsWith("oss://");
         Consumer<DatasetSourceHold> validateOwner;
@@ -1698,7 +1831,7 @@ public final class TrainingDatasetStatementService {
     DatasetPhysicalManifestCursor qualificationManifest(Key key, String manifestSha256, QuerySession caller,
             Optional<String> expectedPlanSha256, Consumer<SnapshotRead> requireCohort, boolean privatePhysical) {
         try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
-            var read = snapshotRead(key, caller, manifestSha256, privatePhysical);
+            var read = snapshotRead(key, caller, manifestSha256, privatePhysical, privatePhysical);
             requireCohort.accept(read);
             if (caller.queryAuthority().orElseThrow().isClosed()) {
                 throw invalid("Dataset physical metadata query closed during compilation");

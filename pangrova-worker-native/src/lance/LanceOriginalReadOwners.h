@@ -84,6 +84,36 @@ class LanceOriginalReadOwners final {
         });
   }
 
+  // Public retained result uses the same callbacks but its own exact read-only proof.
+  struct OssBlobResultTag {};
+  LanceOriginalReadOwners(OssBlobResultTag, const protocol::v2::AcceptedSourceSnapshotRef& accepted,
+      std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
+      const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
+      std::shared_ptr<Lease> originalLease, uint64_t originalDeadlineEpochMs, Lease::Deadline until,
+      Factory originalFactory) {
+    using namespace protocol::v2;
+    if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.empty()
+        || members.size() > 5 || std::any_of(members.begin(), members.end(), [](auto* receipt) { return !receipt; })
+        || accepted.tenant_id() != originalTenant || !accepted.has_catalog()
+        || !accepted.dataset_uri().starts_with("oss://") || accepted.exact_revision_scope_sha256().size() != 32
+        || members.front()->relative_path() != accepted.manifest_relative_path()
+        || !members.front()->has_revision() || members.front()->revision().size_bytes() != accepted.size_bytes()
+        || !storage.has_qualified_lance_retained_blob_result() || storage.has_ordinary_oss_write_policy()
+        || storage.qualified_lance_retained_blob_result().exact_revision_scope_sha256() != accepted.exact_revision_scope_sha256()) {
+      throw std::invalid_argument("Original OSS Blob read requires its own admitted accepted source");
+    }
+    initialize(members, originalLease, originalDeadlineEpochMs, until, std::move(originalFactory),
+        [&](const LanceReadObjectReceipt& receipt) {
+          if (!receipt.has_revision() || receipt.revision().provider() != ExactObjectRevisionRef::PROVIDER_OSS
+              || receipt.revision().scope_sha256() != accepted.exact_revision_scope_sha256()) {
+            throw std::invalid_argument("Original OSS Blob member differs from its accepted scope");
+          }
+          (void)resource::requireQualifiedOssBlobResultRoute(receipt.revision(),
+              accepted.dataset_uri() + "/" + receipt.relative_path(), accepted.catalog(), accepted.dataset_uri(),
+              storage, originalTenant);
+        });
+  }
+
   // Separate selected Dataset read owner; metadata can contain only the manifest.
   struct OssSelectedReadTag {};
   LanceOriginalReadOwners(OssSelectedReadTag, const protocol::v2::AcceptedSourceSnapshotRef& accepted,

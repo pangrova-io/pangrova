@@ -604,6 +604,85 @@ final class IndependentLocalProcesses implements AutoCloseable {
         enrollOrdinaryWorkers();
     }
 
+    /** Signs distinct test-only observations for the selected OSS cohort of the starting Worker. */
+    org.pangrova.protocol.v2.WorkerExecutionIdentity restartWithStagedPublicOssBlobFixture(
+            Path directory, Map<TrustedReleaseRole, Path> reports) throws Exception {
+        var selectedRole = TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ;
+        var roles = java.util.Set.of(TrustedReleaseRole.OSS_RETAINED_BLOB_READ,
+                TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_READ,
+                TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT);
+        if (!roles.equals(reports.keySet())) {
+            throw new IllegalArgumentException("Expected three pre-admission OSS observations");
+        }
+        var digests = new java.util.HashSet<String>();
+        for (Path report : reports.values()) {
+            if (!digests.add(LocalRuntimeArtifacts.hash(report.toRealPath()))) {
+                throw new IllegalArgumentException("OSS test roles require distinct observation digests");
+            }
+        }
+        String id = originalOssHeldRead().workerId();
+        var original = acceptedWorkers.get(id).request();
+        var inventory = CapabilityInventoryCodec.decode(original.capabilityInventory()).toByteArray();
+        var ledger = workspace.resolve("admission-" + id);
+        var releaseRoot = Files.createDirectory(workspace.resolve("public-oss-release"),
+                java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))).toRealPath();
+        var issuer = LocalReleaseEvidence.DATASET;
+        var signing = issuer.prepare(releaseRoot);
+        var args = issuer.arguments(signing);
+        stopWorkers();
+        originalOssHeldMedia = false;
+        originalOssHeldRead = null;
+        ordinaryReceiptPort = availablePort();
+        var workerArgs = new ArrayList<>(args);
+        workerArgs.addAll(List.of("--dataset-coordinator-artifact", artifacts.roleArtifact("coordinator").toString(),
+                "--dataset-await-signed-release"));
+        workerReleaseArguments = List.copyOf(workerArgs);
+        var observed = new java.util.concurrent.atomic.AtomicReference<
+                org.pangrova.protocol.execution.identity.WorkerExecutionIdentity>();
+        startWorker(id, process -> {
+            Path cohortFile = directory.resolve("selected-cohort.txt");
+            org.awaitility.Awaitility.await("Coordinator selected OSS observation").atMost(Duration.ofSeconds(60))
+                    .until(() -> {
+                        requireAlive(process);
+                        return coordinatorReceiptReady(cohortFile);
+                    });
+            var identity = org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(ledger);
+            var staged = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                    identity.ownershipDomainId(), identity.incarnationId());
+            if (!staged.admissionDomainId().equals(original.workerExecutionIdentity().admissionDomainId())
+                    || staged.incarnationId().equals(original.workerExecutionIdentity().incarnationId())) {
+                throw new IllegalStateException("Staged OSS fixture did not start a new original Worker incarnation");
+            }
+            observed.set(staged);
+            String selected = Files.readString(cohortFile);
+            if (!digests.add(LocalRuntimeArtifacts.hash(cohortFile))) {
+                throw new IllegalStateException("Selected OSS evidence must be its own observed artifact");
+            }
+            var observedReports = new java.util.EnumMap<TrustedReleaseRole, Path>(reports);
+            observedReports.put(selectedRole, cohortFile);
+            issuer.signedArguments(signing, artifacts, System.getProperty("pangrova.e2e.dataset.test-source"),
+                    role -> switch (role) {
+                        case LANCE_OSS_SELECTED_PARTITION_READ -> selected;
+                        case OSS_RETAINED_BLOB_READ -> "LANCE:OSS:RETAINED_BLOB_V1:" + id;
+                        case DATASET_PUBLIC_LANCE_OSS_BLOB_READ -> "LANCE:OSS:RETAINED_BLOB_REST_V1:" + id;
+                        case DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT -> "LANCE:OSS:RETAINED_BLOB_FLIGHT_V1:" + id;
+                        default -> throw new IllegalArgumentException("Unexpected OSS test role: " + role);
+                    }, observedReports, inventory);
+        });
+        var registered = acceptedWorkers.get(id).request();
+        if (!registered.workerExecutionIdentity().equals(observed.get())
+                || !Arrays.equals(inventory, CapabilityInventoryCodec.decode(registered.capabilityInventory())
+                        .toByteArray())) {
+            throw new IllegalStateException(
+                            "Packaged Worker registration differs from its staged identity or inventory");
+        }
+        coordinatorReleaseArguments = args;
+        coordinatorQualification = null;
+        enrollOrdinaryWorkers();
+        return observed.get().toProto();
+    }
+
     org.pangrova.security.api.identity.UserIdentity authenticatedFixtureActor() {
         try (var directory = new org.pangrova.security.auth.ldap.LdapAuthenticator()) {
             directory.init(Map.of("ldapUrl", security.hostLdapUrl(), "baseDn", "dc=pangrova,dc=org",
@@ -1143,7 +1222,16 @@ final class IndependentLocalProcesses implements AutoCloseable {
         awaitClusterReady();
     }
 
+    @FunctionalInterface
+    private interface AfterWorkerLaunch {
+        void run(OwnedProcess process) throws Exception;
+    }
+
     private void startWorker(String id) throws Exception {
+        startWorker(id, process -> {});
+    }
+
+    private void startWorker(String id, AfterWorkerLaunch afterLaunch) throws Exception {
         long after = System.nanoTime();
         Path spill = Files.createDirectories(workspace.resolve(id + "-spill"));
         Path shuffleSpill = Files.createDirectories(workspace.resolve(id + "-shuffle-spill"));
@@ -1179,6 +1267,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 artifacts.workerPlugins(), workerYaml(id, spill, shuffleSpill), "-Xms128m", "-Xmx384m",
                 "-XX:MaxDirectMemorySize=128m", "-Dio.netty.maxDirectMemory=0");
         workers.put(id, process);
+        afterLaunch.run(process);
         RegisteredWorker accepted = awaitRegistration(id, after, process);
         WorkerRegistrationRequest registration = accepted.request();
         if (!advertisedAddress.getHostAddress().equals(registration.httpHost())

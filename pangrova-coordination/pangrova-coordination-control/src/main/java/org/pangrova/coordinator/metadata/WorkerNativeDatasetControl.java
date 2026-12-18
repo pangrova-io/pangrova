@@ -1214,9 +1214,29 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     public Optional<BlobPage> readOriginalBlobWindow(ConnectorSession session, SourceTableKey key,
             AcceptedSourceSnapshot snapshot, BlobWindow window,
             org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+        return readExactOssBlobWindow(session, key, snapshot, window, identity,
+                currentOriginalOssBlobReadWorker());
+    }
+
+    @Override
+    public Optional<BlobPage> readPublicOssBlobWindow(ConnectorSession session, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot, BlobWindow window,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity, RetainedReadWorker target) {
+        var worker = resolveRetainedReadWorker(target);
+        var retained = currentOriginalOssBlobReadWorker();
+        if (!worker.workerId().equals(retained.workerId())
+                || !worker.workerExecutionIdentity().equals(retained.workerExecutionIdentity())
+                || !worker.capabilityInventory().equals(retained.capabilityInventory())) {
+            throw new IllegalArgumentException("Public OSS Blob target differs from the enrolled retained Worker");
+        }
+        return readExactOssBlobWindow(session, key, snapshot, window, identity, worker);
+    }
+
+    private Optional<BlobPage> readExactOssBlobWindow(ConnectorSession session, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot, BlobWindow window,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity, WorkerInfo qualified) {
         var query = session.getQueryAuthority().orElseThrow();
         var scope = requireOriginalOssSelection(session, key, snapshot, identity);
-        var qualified = currentOriginalOssBlobReadWorker();
         var authority = (org.pangrova.protocol.catalog.LanceBlobStageAuthority) sourceCatalog;
         var pin = SnapshotPinOwner.forBlobRead(query.queryId());
         var publication = SourceRetentionIdentity.from(snapshot);
@@ -1235,6 +1255,44 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         window.rowId(), field.id(), window.column(), Optional.of(qualified));
                 var result = cell.window(session, window);
                 currentOriginalReadWorker(qualified);
+                requireOwner(owner.fencer(), owner.anchor(), query.queryId());
+                return result;
+            }, () -> sourceCatalog.unpinRetainedSnapshot(key, publication, pin));
+        }
+    }
+
+    @Override
+    public org.pangrova.protocol.v2.RetainedBlobReadDetail planRetainedOssBlobResult(
+            ConnectorSession session, SourceTableKey key, AcceptedSourceSnapshot snapshot, BlobWindow window,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity, RetainedReadWorker target,
+            ByteString datasetManifest, SnapshotPinOwner heldSourceOwner) {
+        var query = session.getQueryAuthority().orElseThrow();
+        var scope = requireOriginalOssSelection(session, key, snapshot, identity);
+        var worker = resolveRetainedReadWorker(target);
+        var original = currentOriginalOssBlobReadWorker();
+        if (datasetManifest.size() != 32 || !worker.workerId().equals(original.workerId())
+                || !worker.workerExecutionIdentity().equals(original.workerExecutionIdentity())
+                || !worker.capabilityInventory().equals(original.capabilityInventory())
+                || !(sourceCatalog instanceof org.pangrova.protocol.catalog.LanceBlobStageAuthority authority)) {
+            throw new IllegalArgumentException("Retained OSS Blob must use the same enrolled exact read Worker");
+        }
+        openRetainedPartitionCursor(session, key, heldSourceOwner.requireTrainingDataset(), snapshot)
+                .orElseThrow(() -> new IllegalStateException("Original signed OSS partition read is unavailable"))
+                .requireWorker(target);
+        var pin = SnapshotPinOwner.forBlobRead(query.queryId());
+        var publication = SourceRetentionIdentity.from(snapshot);
+        try (var operation = query.enterOperation()) {
+            var field = authority.pinOriginalOssBlobWindow(scope, publication);
+            return RetainedBlobReads.joinedPinnedActivity(() -> {
+                if (window.rowId() >= field.rows()) throw new RetainedBlobAbsentException();
+                var owner = retainedReadOwner(session, key, pin, snapshot);
+                var located = locateOriginalOssBlob(snapshot, window.rowId(), field.rows(),
+                        SplitPlanningBudget.standard(), query.queryId(), owner, worker);
+                var descriptor = blobPartition(snapshot, located.page(), located.partition());
+                var cell = openRetainedBlobCell(session, key, pin, snapshot, descriptor, located.offset(),
+                        window.rowId(), field.id(), window.column(), Optional.of(worker));
+                var result = cell.freezeResult(window, datasetManifest);
+                currentOriginalReadWorker(worker);
                 requireOwner(owner.fencer(), owner.anchor(), query.queryId());
                 return result;
             }, () -> sourceCatalog.unpinRetainedSnapshot(key, publication, pin));
@@ -1402,18 +1460,19 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     @Override
-    public boolean supportsRetainedPartitionDeclaration(ConnectorSession session, AcceptedSourceSnapshot snapshot) {
+    public Optional<RetainedReadWorker> retainedPartitionDeclarationWorker(
+            ConnectorSession session, AcceptedSourceSnapshot snapshot) {
         var role = ossSelectedRead;
         if (role == null || !snapshot.datasetUri().startsWith("oss://")
                 || !security(session).getTenantId().equals(snapshot.tenant())) {
-            return false;
+            return Optional.empty();
         }
         var authority = session.getQueryAuthority().orElseThrow();
         try (var operation = authority.enterOperation()) {
             var admitted = role.get();
-            return admitted.isPresent()
-                    && eligibleOriginalOssSelectedWorker(snapshot, admitted.orElseThrow()).isPresent()
-                    && role.get().equals(admitted) && !authority.isClosed();
+            var worker = admitted.flatMap(proof -> eligibleOriginalOssSelectedWorker(snapshot, proof));
+            return role.get().equals(admitted) && !authority.isClosed()
+                    ? worker.map(WorkerNativeDatasetControl::retainedReadWorker) : Optional.empty();
         }
     }
 

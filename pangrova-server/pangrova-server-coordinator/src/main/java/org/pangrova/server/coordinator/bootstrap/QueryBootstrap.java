@@ -111,6 +111,24 @@ final class QueryBootstrap {
         blobFlightRole = java.util.Objects.requireNonNull(verified);
     }
 
+    private org.pangrova.coordinator.feature.TrainingDatasetReadService.OssBlobRestRole ossBlobRestRole;
+
+    void configureOssBlobRest(org.pangrova.coordinator.feature.TrainingDatasetReadService.OssBlobRestRole role) {
+        if (ossBlobRestRole != null || trainingDatasetReads != null) {
+            throw new IllegalStateException("Public OSS Blob must bind before Dataset query startup");
+        }
+        ossBlobRestRole = java.util.Objects.requireNonNull(role);
+    }
+
+    private org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole ossBlobFlightRole;
+
+    void configureOssBlobFlight(org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole role) {
+        if (ossBlobRestRole == null || ossBlobFlightRole != null || trainingDatasetReads != null) {
+            throw new IllegalStateException("OSS Blob Flight must bind its own evidence before Dataset query startup");
+        }
+        ossBlobFlightRole = java.util.Objects.requireNonNull(role);
+    }
+
     private final CoordinatorQueryReleasePolicies releasePolicies;
     private final PostgresGenerationStores artifactStores;
 
@@ -577,7 +595,8 @@ final class QueryBootstrap {
                     java.time.Duration.ofSeconds(config.effectiveTaskTimeoutSeconds()), java.time.Clock.systemUTC(),
                     releasePolicies.retainedRealtimeHistory(), executionId -> writeCommitJournal == null
                             ? java.util.Optional.empty() : writeCommitJournal.getReceipt(executionId),
-                    java.util.Optional.ofNullable(blobFlightRole));
+                    java.util.Optional.ofNullable(blobFlightRole), java.util.Optional.ofNullable(ossBlobRestRole),
+                    java.util.Optional.ofNullable(ossBlobFlightRole));
         }
         startTimeoutScheduler();
         terminalCleanupExecutor = ManagedExecutorFactory.newBoundedThreadPool(
@@ -642,7 +661,8 @@ final class QueryBootstrap {
                         config, moduleBootstrap, metadataDataSource, artifactBuildStore,
                         workerManager, taskScheduler, cacheAffinityAssigner,
                         dataCatalogStores, accessControl, embeddingModelRegistry, modelAuthority, secretResolver,
-                        paimonSourceAuthority, releasePolicies));
+                        paimonSourceAuthority, releasePolicies),
+                java.util.Optional.ofNullable(ossBlobRestRole));
         generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog);
         var generatedValueReads = materializationFactory.createGeneratedValueReads(
                 this::validateArtifactSnapshot, catalog);
@@ -1195,7 +1215,7 @@ final class QueryBootstrap {
             org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
             org.pangrova.protocol.http.TaskFileCustodyRequest proof,
             org.pangrova.protocol.v2.TaskRequest retained) {
-        if (trainingDatasetReads == null || blobFlightRole == null) {
+        if (trainingDatasetReads == null || (blobFlightRole == null && ossBlobFlightRole == null)) {
             throw new IllegalStateException("Original retained Blob query owner is not installed");
         }
         return trainingDatasetReads.proveOriginalRetainedBlobResult(peer, proof, retained);

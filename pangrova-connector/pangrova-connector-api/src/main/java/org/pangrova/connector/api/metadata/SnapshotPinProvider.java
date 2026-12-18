@@ -73,6 +73,13 @@ public interface SnapshotPinProvider {
         throw new UnsupportedOperationException("Connector does not support declared partition retention");
     }
 
+    /** Same original hold, with an independently observed Worker pinned before physical verification. */
+    default void pinDeclaredPartitionForWorker(String catalog, String schema, String table, SnapshotPinOwner owner,
+            org.pangrova.connector.api.metadata.table.TableIdentity expected, SourceRetentionIdentity publication,
+            org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker worker) {
+        throw new UnsupportedOperationException("Connector does not support Worker-bound declared retention");
+    }
+
     default void validateRetainedSnapshot(String catalog, String schema, String table, String snapshot,
             SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity expected) {
         throw new UnsupportedOperationException("Connector does not support incarnation-fenced retained snapshots");

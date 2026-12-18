@@ -121,13 +121,14 @@ public final class WorkerTaskBootstrap {
                     new org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification(
                             tm.currentAdmissionOwner(), historyOwner));
         }
-        if (refs.retainedBlobEnrollment().isPresent()) {
+        var blobEnrollment = refs.retainedBlobEnrollment();
+        if (blobEnrollment.isPresent()) {
             if (ordinaryFileOwner == null) throw new IllegalStateException("No original Native Blob result owner");
             var owner = reporter.retainedBlobResultOwner().orElseThrow(() ->
                     new IllegalStateException("No enrolled private retained Blob proof client"));
             ordinaryFileOwner.installRetainedBlobResultQualification(
                     new org.pangrova.worker.catalog.NativeRetainedBlobResultQualification(
-                            tm.currentAdmissionOwner(), owner));
+                            tm.currentAdmissionOwner(), owner, blobEnrollment.orElseThrow()));
         }
         ownership.publish(tm);
         refs.setTaskManager(tm);

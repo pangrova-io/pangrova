@@ -46,7 +46,6 @@ public final class PangrovaWorkerMain {
             validateProductionConfig(config);
             var history = VerifiedRealtimeDeployment.workerHistory(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaWorkerMain.class));
-            var datasets = WorkerDatasetReleaseDeployment.load(args);
             var lancePlanner = LancePlanningReleaseDeployment.load(args);
             var lanceFinalizer = LanceFinalizationReleaseDeployment.loadConfigured(args, pangrovaConfig);
             var exactStage = FrozenStageWorkerReleaseDeployment.load(args, pangrovaConfig, config.fileStorageConfig());
@@ -56,18 +55,16 @@ public final class PangrovaWorkerMain {
             var nativeIndexRead = WorkerNativeIndexReadDeployment.load(args, config.workerId());
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
             try {
+                var datasets = WorkerDatasetReleaseDeployment.loadForStartup(args,
+                        bootstrap::prepareLocalAdmissionIdentity);
                 installConfiguredRoles(pangrovaConfig, bootstrap, java.util.Optional.empty(),
                         java.util.Optional.empty(), history, datasets.retainedBlob(),
                         datasets.indexRoles(config.workerId()), datasets.paimonLogical(),
                         exactStage.map(TrustedFrozenStageReadWorkerRelease.Enrollment::preparation),
                         new QualifiedLanceCatalogRoles(datasets.lanceSelected(),
                                 lancePlanner.map(deployment -> deployment.bind(bootstrap)), lanceFinalizer));
-                datasets.publicBlobFlight().filter(role -> config.workerId().equals(
-                                org.pangrova.server.bootstrap.VerifiedDatasetDeployment.blobFlightWorkerId(role)))
-                        .ifPresent(role -> bootstrap.installQualifiedRetainedBlobFlight(
-                                new org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment(
-                                        config.workerId(), role.acceptance().acceptanceSha256(),
-                                        role.observedArtifacts().inventorySha256())));
+                datasets.blobFlightEnrollment(config.workerId())
+                        .ifPresent(bootstrap::installQualifiedRetainedBlobFlight);
                 exactStage.ifPresent(role -> role.install(bootstrap));
                 retainedStageFile.ifPresent(bootstrap::installQualifiedRetainedStageFileRead);
                 datasets.paimonSnapshotHistory().map(PangrovaWorkerMain::paimonSnapshotHistoryQualification)
@@ -80,7 +77,7 @@ public final class PangrovaWorkerMain {
                 nativeIndexRead.ifPresent(bootstrap::installQualifiedNativeIndexRead);
                 Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
                 bootstrap.start();
-            } catch (RuntimeException | Error failure) {
+            } catch (Exception | Error failure) {
                 org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, bootstrap::shutdown);
                 throw failure;
             }

@@ -173,6 +173,20 @@ class NativeStorageScopeResolverTest {
             assertEquals(request, read.getRequestSha256());
             assertEquals(encryption, read.getServerSideEncryption().name());
             assertEquals(key, read.getKmsKeyId());
+            var proof = org.pangrova.protocol.v2.QualifiedLanceRetainedBlobResult.newBuilder()
+                    .setTaskSha256(request).setDetailSha256(request).setDatasetManifestSha256(request)
+                    .setExactRevisionScopeSha256(scope).build();
+            var qualified = NativeStorageScopeResolver.retainedOssBlobResult(
+                    CATALOG, "tenant-a", dataset, proof, "signed-worker", raw, resolved);
+            var result = ObjectStoreExecutionBinding.parseFrom(qualified.toByteArray());
+            assertTrue(result.hasOss());
+            assertFalse(result.hasOrdinaryOssWritePolicy());
+            assertFalse(result.hasQualifiedLanceOssBlobRead());
+            var resultProof = result.getQualifiedLanceRetainedBlobResult();
+            assertEquals(encryption, resultProof.getOssReadScope().getServerSideEncryption().name());
+            assertEquals(key, resultProof.getOssReadScope().getKmsKeyId());
+            assertEquals("signed-worker", resultProof.getOssReadScope().getEnrolledWorkerId());
+            assertEquals(proof, resultProof.toBuilder().clearOssReadScope().build());
             var selected = NativeStorageScopeResolver.originalOssSelectedRead(
                     CATALOG, "tenant-a", dataset, scope, request, true, raw, resolved);
             assertTrue(selected.hasOss());

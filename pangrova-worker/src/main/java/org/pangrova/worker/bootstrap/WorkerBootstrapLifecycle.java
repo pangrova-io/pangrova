@@ -36,6 +36,7 @@ final class WorkerBootstrapLifecycle {
     synchronized boolean beginShutdown(WorkerComponentRefs refs) {
         if (state == WorkerBootstrapState.STOPPED) return false;
         if (state == WorkerBootstrapState.NEW
+                && refs.admissionIncarnation() == null
                 && refs.cdcConsumer() == null
                 && refs.workerExecutedTaskBackends().isEmpty()
                 && !(refs.catalogResourceResolver() instanceof AutoCloseable)) return false;

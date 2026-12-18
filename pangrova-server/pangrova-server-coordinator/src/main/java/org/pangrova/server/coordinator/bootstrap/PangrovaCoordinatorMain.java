@@ -76,6 +76,8 @@ public final class PangrovaCoordinatorMain {
             DatasetReleaseDeployment.loadBlobFlight(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class), release.datasets())
                     .ifPresent(bootstrap::configureBlobFlight);
+            release.datasets().publicOssBlobRead().ifPresent(bootstrap::configureOssBlobRest);
+            release.datasets().publicOssBlobFlight().ifPresent(bootstrap::configureOssBlobFlight);
             CoordinatorRetainedStageFileDeployment.load(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
                     .ifPresent(bootstrap::configureRetainedStageFileRead);

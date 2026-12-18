@@ -56,6 +56,28 @@ to the [enrolled mTLS port](security.md#private-native-file-receipts).
 Startup rejects a proof naming a different Worker. A replacement process
 needs fresh certificate and process enrollment on the Coordinator.
 
+For the selected Lance OSS Dataset role, use the phased Worker startup instead
+of a pre-existing signed manifest. Add `--dataset-await-signed-release` to the
+three options above. The absolute trust-key and release paths must be in the
+same real POSIX directory, without symlink aliases or group/other write access.
+Use a regular trust key owned by the directory owner and a fresh, initially
+absent release path.
+
+The Worker first holds its existing process admission lock and publishes its
+new incarnation to the configured admission ledger, without registering or
+starting task listeners. Have the independent release signer verify the actual
+Worker incarnation, exact source/catalog cohort, artifacts and Native inventory,
+then atomically move the signed manifest into the protected directory. The
+manifest must be a regular file with the same owner and write restrictions as
+the trust key. The Worker verifies it using the existing release verifier and
+fails startup if it is missing after two minutes or verification fails. A
+restart requires a new manifest for the new incarnation.
+
+The signed selected role is independent of the retained Blob role and the
+public REST and Flight grants. No selected OSS public read is admitted until
+its own evidence and the live Worker match. Ordinary startup without the
+selected OSS role still uses the three-option form above.
+
 For an S3 B-tree, BM25 or IVF_FLAT build, install the [signed pair](coordinator.md#signed-dataset-deployment)
 on the producer and observer using the same three arguments. Each Worker
 installs only the role matching its own `worker.id`. Both require the Native

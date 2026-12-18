@@ -11,12 +11,36 @@ import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.worker.task.admission.WorkerAdmissionFences;
 
 import java.nio.file.Path;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class NativeRetainedBlobResultQualificationTest {
+    @Test
+    void existingS3EnrollmentNeverImpliesOssQualification() {
+        var enrollment = new NativeRetainedBlobResultQualification.Enrollment(
+                "worker-1", "a".repeat(64), "b".repeat(64));
+        org.assertj.core.api.Assertions.assertThat(enrollment.ossResultQualified()).isFalse();
+    }
+
+    @Test
+    void providerEnrollmentRetainsIndependentEvidence() {
+        var s3 = Optional.of("a".repeat(64));
+        var oss = Optional.of("b".repeat(64));
+        String inventory = "c".repeat(64);
+        var enrollment = new NativeRetainedBlobResultQualification.Enrollment("worker-1", inventory, s3, oss);
+        assertThat(enrollment.s3AcceptanceSha256()).isEqualTo(s3);
+        assertThat(enrollment.ossAcceptanceSha256()).isEqualTo(oss);
+        var ossOnly = new NativeRetainedBlobResultQualification.Enrollment(
+                "worker-1", inventory, Optional.empty(), oss);
+        assertThat(ossOnly.s3ResultQualified()).isFalse();
+        assertThat(ossOnly.ossResultQualified()).isTrue();
+        assertThatThrownBy(() -> new NativeRetainedBlobResultQualification.Enrollment(
+                "worker-1", inventory, s3, s3)).isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test
     void rejectsAnOriginalOwnerReplacedWhileItsProofWasInFlight(@TempDir Path directory) throws Exception {
         var process = ProcessIncarnationStore.open(directory);

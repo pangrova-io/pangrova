@@ -40,8 +40,17 @@ final class QueryMaterializationFactory {
     private final Dependencies dependencies;
     private final PostgresGenerationStores artifactStores;
 
+    private final java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.OssBlobRestRole>
+            publicOssBlobRest;
+
     QueryMaterializationFactory(Dependencies dependencies) {
+        this(dependencies, java.util.Optional.empty());
+    }
+
+    QueryMaterializationFactory(Dependencies dependencies,
+            java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.OssBlobRestRole> publicOss) {
         this.dependencies = dependencies;
+        publicOssBlobRest = java.util.Objects.requireNonNull(publicOss);
         artifactStores = new PostgresGenerationStores(dependencies.modelAuthority(),
                 CoordinatorTableWriteAuthority.create());
     }
@@ -124,7 +133,7 @@ final class QueryMaterializationFactory {
                 new JdbcStorageProfileRegistry(database),
                 dependencies.releasePolicies().datasetPhysicalServing()
                         .orElseGet(DatasetPhysicalServingPolicy::unavailable),
-                dependencies.config().trainingDatasetSourceReadBytesPerTask());
+                dependencies.config().trainingDatasetSourceReadBytesPerTask(), publicOssBlobRest);
         return compiler -> new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
                 lifecycle, dependencies.artifactBuildStore(), dependencies.accessControl(), compiler,
                 new SnapshotGenerationSplitPlanner(catalog), storage, catalog, dependencies.secretResolver(),

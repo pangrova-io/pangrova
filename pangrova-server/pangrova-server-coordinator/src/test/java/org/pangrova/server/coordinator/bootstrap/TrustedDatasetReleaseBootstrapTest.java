@@ -163,6 +163,8 @@ class TrustedDatasetReleaseBootstrapTest {
                 .ossPublicBlob(Map.of(held, retained, s3, s3Stream), true)).isEmpty();
         assertThat(org.pangrova.server.bootstrap.VerifiedDatasetDeployment
                 .ossPublicBlob(Map.of(held, retained, rest, rested), false)).containsSame(rested);
+        assertThat(org.pangrova.server.bootstrap.VerifiedDatasetDeployment
+                .ossPublicBlob(Map.of(held, retained, rest, rested), true)).isEmpty();
         assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment
                 .ossPublicBlob(Map.of(held, retained, flight, streamed), true))
                 .hasMessageContaining("independent evidence");
@@ -195,8 +197,11 @@ class TrustedDatasetReleaseBootstrapTest {
         var key = Files.write(root.resolve("key.der"), fixture.keys.getPublic().getEncoded());
         var complete = fixture.writeManifest("complete.json", java.util.List.of(held, rest, flight));
         var withoutRest = fixture.writeManifest("without-rest.json", java.util.List.of(held, flight));
-        assertThat(DatasetReleaseDeployment.verify(key, complete, fixture.coordinator).retainedOssBlob())
-                .isPresent();
+        var configured = DatasetReleaseDeployment.verify(key, complete, fixture.coordinator);
+        assertThat(configured.retainedOssBlob()).isPresent();
+        assertThat(configured.publicOssBlobRead().orElseThrow().acceptance()).isEqualTo(rest.acceptance());
+        assertThat(configured.publicOssBlobFlight().orElseThrow().acceptance()).isEqualTo(flight.acceptance());
+        assertThat(configured.policy(Optional.empty())).isEmpty();
         assertThatThrownBy(() -> DatasetReleaseDeployment.verify(key, withoutRest, fixture.coordinator))
                 .hasMessageContaining("independent evidence");
         assertThat(org.pangrova.server.bootstrap.VerifiedDatasetDeployment

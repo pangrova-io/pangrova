@@ -258,11 +258,28 @@ public interface NativeDatasetReadReceiptPort {
         throw new UnsupportedOperationException("No retained Blob result planner");
     }
 
+    /** Freeze the exact held OSS cell on the independently selected public Flight Worker. */
+    default org.pangrova.protocol.v2.RetainedBlobReadDetail planRetainedOssBlobResult(ConnectorSession session,
+            SourceTableKey key, AcceptedSourceSnapshot snapshot, BlobWindow window,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity,
+            org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker target,
+            com.google.protobuf.ByteString datasetManifest, SnapshotPinOwner heldSourceOwner) {
+        throw new UnsupportedOperationException("No qualified retained OSS Blob result planner");
+    }
+
     /** Pin and read the explicitly selected sealed publication through its independently enrolled Worker. */
     default Optional<BlobPage> readOriginalBlobWindow(ConnectorSession session, SourceTableKey key,
             AcceptedSourceSnapshot snapshot, BlobWindow window,
             org.pangrova.connector.api.metadata.table.TableIdentity identity) {
         throw new UnsupportedOperationException("No qualified original Blob window reader");
+    }
+
+    /** The authorized public REST caller also pins the independently enrolled execution Worker. */
+    default Optional<BlobPage> readPublicOssBlobWindow(ConnectorSession session, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot, BlobWindow window,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity,
+            org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker target) {
+        throw new UnsupportedOperationException("No qualified public OSS Blob window reader");
     }
 
     /** Only an already-authorized raw read owner and its original live pin can supply this private input. */

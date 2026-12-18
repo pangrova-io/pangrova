@@ -140,6 +140,24 @@ final class NativeStorageScopeResolver {
         return route.storage().toBuilder().setQualifiedLanceOssSelectedRead(owner).build();
     }
 
+    /** Project the independently admitted public result's original OSS scope without lending a writer. */
+    static ObjectStoreExecutionBinding retainedOssBlobResult(CatalogExecutionBinding catalog, String tenant,
+            String datasetUri, org.pangrova.protocol.v2.QualifiedLanceRetainedBlobResult proof,
+            String enrolledWorkerId, Map<String, String> raw, Map<String, String> resolved) {
+        if (enrolledWorkerId == null || !enrolledWorkerId.matches("[A-Za-z0-9._-]{1,128}")
+                || proof.hasOssReadScope() || !proof.getUnknownFields().asMap().isEmpty()
+                || proof.getTaskSha256().size() != 32 || proof.getDatasetManifestSha256().size() != 32) {
+            throw new IllegalArgumentException("OSS retained Blob result requires the original unprojected proof");
+        }
+        var route = originalOssReadRoute(catalog, tenant, datasetUri, proof.getExactRevisionScopeSha256(),
+                proof.getDetailSha256(), raw, resolved);
+        var scope = org.pangrova.protocol.v2.QualifiedLanceRetainedBlobResult.OssReadScope.newBuilder()
+                .setServerSideEncryption(route.encryption()).setKmsKeyId(route.kmsKeyId())
+                .setEnrolledWorkerId(enrolledWorkerId);
+        return route.storage().toBuilder()
+                .setQualifiedLanceRetainedBlobResult(proof.toBuilder().setOssReadScope(scope)).build();
+    }
+
     private record OriginalOssReadRoute(ObjectStoreExecutionBinding storage,
             org.pangrova.protocol.v2.OrdinaryOssWritePolicy.ServerSideEncryption encryption, String kmsKeyId) {}
 

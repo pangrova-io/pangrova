@@ -424,6 +424,15 @@ public final class CoordinatorBootstrap {
             }
             result.configureBlobFlight(blobFlightRole);
         }
+        if (ossBlobRestRole != null) {
+            if (metadataDataSource == null || ha.haService() == null) {
+                throw new IllegalStateException("Public OSS Blob requires the durable Dataset query owner");
+            }
+            result.configureOssBlobRest(ossBlobRestRole);
+        }
+        if (ossBlobFlightRole != null) {
+            result.configureOssBlobFlight(ossBlobFlightRole);
+        }
         var originalRoles = new java.util.ArrayList<
                 org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime>();
         if (originalSdkWriteDeployment != null) {
@@ -1072,6 +1081,41 @@ public final class CoordinatorBootstrap {
                 verified.acceptance().acceptanceSha256(), verified.observedArtifacts().inventorySha256());
     }
 
+    private org.pangrova.coordinator.feature.TrainingDatasetReadService.OssBlobRestRole ossBlobRestRole;
+
+    synchronized void configureOssBlobRest(TrustedReleaseEvidence.VerifiedRole verified) {
+        if (ossBlobRestRole != null || !lifecycle.canConfigureStartup() || !config.role().isQuery()
+                || !config.metadataEnabled() || config.transport().fileCustodyPeerRoster().isEmpty()
+                || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()
+                || verified.acceptance().role() != org.pangrova.server.bootstrap.enums.TrustedReleaseRole
+                        .DATASET_PUBLIC_LANCE_OSS_BLOB_READ) {
+            throw new IllegalStateException("Public OSS Blob requires independently authenticated ownership");
+        }
+        config.requireAuthenticatedTenancy();
+        ossBlobRestRole = new org.pangrova.coordinator.feature.TrainingDatasetReadService.OssBlobRestRole(
+                org.pangrova.server.bootstrap.VerifiedDatasetDeployment.searchWorkerId(verified),
+                verified.acceptance().acceptanceSha256(), verified.observedArtifacts().inventorySha256());
+    }
+
+    private org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole ossBlobFlightRole;
+
+    synchronized void configureOssBlobFlight(TrustedReleaseEvidence.VerifiedRole verified) {
+        if (ossBlobRestRole == null || ossBlobFlightRole != null || !lifecycle.canConfigureStartup()
+                || verified.acceptance().role() != org.pangrova.server.bootstrap.enums.TrustedReleaseRole
+                        .DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT) {
+            throw new IllegalStateException("Public OSS Blob Flight requires independent signed evidence");
+        }
+        var worker = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.searchWorkerId(verified);
+        var acceptance = verified.acceptance().acceptanceSha256();
+        var inventory = verified.observedArtifacts().inventorySha256();
+        if (!ossBlobRestRole.workerId().equals(worker) || !ossBlobRestRole.nativeInventorySha256().equals(inventory)
+                || ossBlobRestRole.acceptanceSha256().equals(acceptance)) {
+            throw new IllegalArgumentException("OSS Blob Flight and REST must earn distinct evidence on one Worker");
+        }
+        ossBlobFlightRole = new org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole(
+                worker, acceptance, inventory);
+    }
+
     private record OriginalReadRelease(CoordinatorOriginalResultRelease result,
             java.util.Optional<CoordinatorOriginalAdaptiveRelease> compute) { }
 
@@ -1371,7 +1415,8 @@ public final class CoordinatorBootstrap {
                         config.realtimeEventIoBudget().enabled()
                                 ? nativeDatasetControl::requireRealtimeEventProof : null,
                         query::proveOriginalHistoryRead,
-                        blobFlightRole == null ? null : query::proveOriginalRetainedBlobResult);
+                        blobFlightRole == null && ossBlobFlightRole == null
+                                ? null : query::proveOriginalRetainedBlobResult);
     }
 
     java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange>

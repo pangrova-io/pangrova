@@ -371,6 +371,38 @@ ExactObjectRoute requireQualifiedOssBlobReadRoute(const ExactObjectRevisionRef& 
       encryption, policy.kms_key_id());
 }
 
+ExactObjectRoute requireQualifiedOssBlobResultRoute(const ExactObjectRevisionRef& original, std::string_view uri,
+    const CatalogExecutionBinding& catalog, std::string_view root, const ObjectStoreExecutionBinding& storage,
+    const std::string& tenant) {
+  const auto& fingerprint = catalog.configuration_fingerprint();
+  if (!storage.has_qualified_lance_retained_blob_result() || storage.has_qualified_lance_oss_blob_read()
+      || storage.has_ordinary_oss_write_policy()
+      || storage.has_qualified_lance_oss_blob_write() || storage.has_qualified_lance_oss_selected_read()
+      || !storage.has_oss() || storage.has_s3() || original.provider() != ExactObjectRevisionRef::PROVIDER_OSS
+      || !validExactObjectRevisionEnvelope(original)
+      || !boundedExactObjectField(catalog.catalog_name(), 4096)
+      || !boundedExactObjectField(catalog.connector_provider(), 4096)
+      || !boundedExactObjectField(catalog.catalog_incarnation_id(), 4096)
+      || catalog.catalog_revision() == 0 || catalog.catalog_revision() > INT64_MAX
+      || fingerprint.algorithm() != Checksum::ALGORITHM_SHA256 || fingerprint.digest().size() != 32
+      || !known(fingerprint) || root.empty() || root.size() > 8192) {
+    throw std::invalid_argument("Retained OSS Blob result requires its independent exact accepted read scope");
+  }
+  const auto& marker = storage.qualified_lance_retained_blob_result();
+  const auto& policy = marker.oss_read_scope();
+  if (!marker.has_oss_read_scope() || !known(marker) || !known(policy)
+      || marker.task_sha256().size() != 32 || marker.detail_sha256().size() != 32
+      || marker.dataset_manifest_sha256().size() != 32
+      || marker.exact_revision_scope_sha256() != original.scope_sha256()) {
+    throw std::invalid_argument("Retained OSS Blob result local read policy differs from its accepted member");
+  }
+  const auto encryption = originalOssEncryption(policy);
+  const auto catalogBytes = catalog.SerializeAsString();
+  return requireExactObjectRouteImpl({original.provider(), uri, original.object_key(), original.scope_sha256(),
+      catalogBytes, root, ExactObjectRouteProfile::ManagedSource}, storage, tenant,
+      encryption, policy.kms_key_id());
+}
+
 ExactObjectRoute requireQualifiedOssSelectedReadRoute(const ExactObjectRevisionRef& original, std::string_view uri,
     const CatalogExecutionBinding& catalog, std::string_view root, const ObjectStoreExecutionBinding& storage,
     const std::string& tenant, std::string_view admissionSha256, bool metadataRequest) {

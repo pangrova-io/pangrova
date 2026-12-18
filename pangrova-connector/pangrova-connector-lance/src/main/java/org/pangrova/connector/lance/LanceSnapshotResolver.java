@@ -143,20 +143,20 @@ final class LanceSnapshotResolver {
         return new Selection(historical, selection.publication(), Optional.of(page));
     }
 
-    Optional<Selection> declareRetainedPartition(ConnectorSession session, LanceTableHandle selector,
+    record DeclaredSelection(Selection selection, NativeDatasetControlPlane.RetainedReadWorker worker) {}
+
+    Optional<DeclaredSelection> declareRetainedPartition(ConnectorSession session, LanceTableHandle selector,
             SplitPlanningBudget budget) {
         if (selector.version() <= 0 || !selector.datasetUri().startsWith("oss://") || control.isEmpty()) {
             return Optional.empty();
         }
         budget.check(0);
         var exact = exactCatalogSelection(session, selector);
-        if (LanceRealtimeTableDeclaration.declared(exact.table().properties())
-                || exact.publication().filter(publication -> control.orElseThrow()
-                        .supportsRetainedPartitionDeclaration(session, publication)).isEmpty()) {
-            return Optional.empty();
-        }
+        if (LanceRealtimeTableDeclaration.declared(exact.table().properties())) return Optional.empty();
+        var worker = exact.publication()
+                .flatMap(publication -> control.orElseThrow().retainedPartitionDeclarationWorker(session, publication));
         budget.check(0);
-        return Optional.of(exact);
+        return worker.map(target -> new DeclaredSelection(exact, target));
     }
 
     record HeldSelection(Selection selected, NativeDatasetControlPlane.RetainedPartitionCursor cursor) {}

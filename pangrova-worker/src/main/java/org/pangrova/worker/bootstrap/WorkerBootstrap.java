@@ -390,6 +390,28 @@ public final class WorkerBootstrap {
         }
     }
 
+    /**
+     * Publishes the real local process identity before verified startup roles are installed.
+     * No listeners, registration, or execution are started by this operation.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity prepareLocalAdmissionIdentity() {
+        lifecycle.beginConfiguration();
+        try {
+            return ensureAdmissionIncarnation().identity();
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    private org.pangrova.common.lifecycle.ProcessIncarnationStore ensureAdmissionIncarnation() {
+        if (refs.admissionIncarnation() == null) {
+            refs.setAdmissionIncarnation(org.pangrova.common.lifecycle.ProcessIncarnationStore.open(
+                    java.nio.file.Path.of(config.admissionStateDirectory())));
+        }
+        return refs.admissionIncarnation();
+    }
+
     /** Executes the ordered startup sequence. */
     public void start() {
         lifecycle.beginStart();
@@ -404,8 +426,7 @@ public final class WorkerBootstrap {
     }
 
     private void startPhases() {
-        refs.setAdmissionIncarnation(org.pangrova.common.lifecycle.ProcessIncarnationStore.open(
-                java.nio.file.Path.of(config.admissionStateDirectory())));
+        ensureAdmissionIncarnation();
         observability.initialize(config);
         NativeCacheConfig nativeCacheConfig = buildNativeCacheConfig(config.cacheConfig());
         // Create the node pool before installing the Native callback, so every

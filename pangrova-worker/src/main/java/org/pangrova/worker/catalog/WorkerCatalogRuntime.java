@@ -772,6 +772,29 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
+    /** Lease the original catalog for a public retained result after its read owner confirms admission. */
+    @Internal
+    public CatalogControlLease leaseQualifiedRetainedOssBlobResult(
+            org.pangrova.protocol.v2.AcceptedSourceSnapshotRef accepted, SecurityContext security,
+            org.pangrova.protocol.v2.QualifiedLanceRetainedBlobResult proof, String enrolledWorkerId) {
+        if (!accepted.hasCatalog() || !accepted.getDatasetUri().startsWith("oss://")
+                || !accepted.getTenantId().equals(security.getTenantId()) || security.getPrincipal().isBlank()
+                || !accepted.getExactRevisionScopeSha256().equals(proof.getExactRevisionScopeSha256())) {
+            throw new IllegalArgumentException("Original retained OSS Blob result differs from its accepted scope");
+        }
+        var lease = catalogs.acquirePrivateDeclaration(accepted.getCatalog(), security.getTenantId());
+        try {
+            var declaration = lease.declaration();
+            var storage = NativeStorageScopeResolver.retainedOssBlobResult(accepted.getCatalog(),
+                    security.getTenantId(), accepted.getDatasetUri(), proof, enrolledWorkerId,
+                    declaration.declaration().properties(), declaration.resolved());
+            return new CatalogControlLease(lease::close, storage);
+        } catch (RuntimeException | Error failure) {
+            lease.close();
+            throw failure;
+        }
+    }
+
     /** Private read-only lease; the independently qualified control supplies the original admission digest. */
     @Internal
     public CatalogControlLease leaseQualifiedOssSelectedMetadata(

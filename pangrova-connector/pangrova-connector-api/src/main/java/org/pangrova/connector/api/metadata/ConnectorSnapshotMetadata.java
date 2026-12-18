@@ -70,6 +70,21 @@ public interface ConnectorSnapshotMetadata {
         return Optional.empty();
     }
 
+    /** Readless preserved declaration and independently observed Native Worker, not a read or hold grant. */
+    record RetainedPartitionEnrollment(RetainedPartitionDeclaration declaration,
+            NativeDatasetControlPlane.RetainedReadWorker worker) {
+        public RetainedPartitionEnrollment {
+            java.util.Objects.requireNonNull(declaration);
+            java.util.Objects.requireNonNull(worker);
+        }
+    }
+
+    /** Absence of a currently qualified Worker cannot authorize a new Dataset definition. */
+    default Optional<RetainedPartitionEnrollment> retainedPartitionEnrollment(ConnectorSession session,
+            ConnectorTableHandle table, SplitPlanningBudget budget) {
+        return Optional.empty();
+    }
+
     /** Exact historical declaration observed through a private durable hold, not a new ordinary selection. */
     default Optional<ConnectorReadSelection> heldPartitionSelection(ConnectorSession session,
             ConnectorTableHandle table, org.pangrova.connector.api.index.SnapshotPinOwner owner,

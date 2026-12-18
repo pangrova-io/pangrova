@@ -42,6 +42,17 @@ class TrainingDatasetSourceRetentionCapabilityTest {
             (proxy, method, args) -> { throw new AssertionError(method); }));
 
     @Test
+    void versionBindingAcceptsTheExactOssSource() {
+        var original = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source(
+                "lake.db.records", "7", "LANCE", "table-id", "oss://bucket/records", "a".repeat(64));
+        var held = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source(
+                original.id(), original.snapshot(), original.format(), original.uuid(), original.location(),
+                original.schemaFingerprint());
+        assertThatCode(() -> TrainingDatasetSourceRetention.requireOriginalBlobSource(
+                original, held, "tenant", "tenant")).doesNotThrowAnyException();
+    }
+
+    @Test
     void ordinarySnapshotEnrollmentRequiresBothTableIsolationAndDurableRetention() {
         var unsupported = metadata(TableCapabilities.UNSUPPORTED, true);
         assertThatThrownBy(() -> TrainingDatasetSourceRetention.requireOrdinaryRetentionCapability(
@@ -121,6 +132,33 @@ class TrainingDatasetSourceRetentionCapabilityTest {
         var changed = new RetainedPartitionDeclaration(selection.withHandle(incorrect), source);
         assertThatThrownBy(() -> TrainingDatasetSourceRetention.declaredPartitionHold(selector, "tenant",
                 deployment, fingerprint, owner, changed)).hasMessageContaining("exact publication");
+    }
+
+    @Test
+    void ordinaryS3SnapshotDoesNotEnterPublicOssBlobPublication() {
+        assertThat(isOssPublication("s3://bucket/records")).isFalse();
+        assertThat(isOssPublication("oss://bucket/records")).isTrue();
+    }
+
+    private static boolean isOssPublication(String uri) {
+        var id = new org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId(
+                "tenant", "lake", "db", "dataset");
+        var source = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source(
+                "lake.db.records", "7", "LANCE", "table-id", uri, "a".repeat(64));
+        String owner = SnapshotPinOwner.forTrainingDataset("b".repeat(64)).id();
+        var digest = org.pangrova.common.crypto.Sha256Digests.sha256Hex(new byte[] {1});
+        var definition = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition(
+                new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key(id, 1),
+                source, List.of("payload"), "AQ==", digest, java.time.Instant.now().plusSeconds(60), owner,
+                org.pangrova.ai.control.enums.TrainingDatasetReadStrategy.SNAPSHOT, "c".repeat(64));
+        var unpinned = org.pangrova.ai.control.enums.TrainingDatasetPinState.ABSENT;
+        var version = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version(
+                definition, org.pangrova.ai.control.enums.TrainingDatasetState.DEFINED, unpinned,
+                Optional.empty(), Optional.empty(), Optional.empty());
+        var status = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus(
+                new org.pangrova.ai.control.feature.DatasetSourceHold(source, "c".repeat(64), "original", owner),
+                unpinned);
+        return TrainingDatasetStatementService.isPublicOssBlobPublication(version, List.of(status));
     }
 
     private ConnectorMetadata metadata(TableCapabilities capabilities, boolean providesHold) {

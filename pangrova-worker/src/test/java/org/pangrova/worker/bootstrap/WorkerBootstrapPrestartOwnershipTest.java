@@ -37,6 +37,31 @@ class WorkerBootstrapPrestartOwnershipTest {
         }
     }
 
+    @Test
+    void preparingAdmissionReservesTheSameRealIncarnationUntilShutdown() throws Exception {
+        var config = org.pangrova.testing.nativefixture.TestShuffleServiceConfig.config(
+                WorkerBootstrapConfig.withDefaults("reserved-admission"));
+        var original = new WorkerBootstrap(config, event -> {});
+        var replacement = new WorkerBootstrap(config, event -> {});
+        try {
+            var identity = original.prepareLocalAdmissionIdentity();
+            assertThat(original.prepareLocalAdmissionIdentity()).isEqualTo(identity);
+            assertThat(original.isStarted()).isFalse();
+            assertThat(org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(
+                    java.nio.file.Path.of(config.admissionStateDirectory()))).isEqualTo(identity);
+            assertThatThrownBy(replacement::prepareLocalAdmissionIdentity)
+                    .hasMessageContaining("already owned");
+            original.shutdown();
+            assertShutdownCompleted(original);
+            var next = replacement.prepareLocalAdmissionIdentity();
+            assertThat(next.ownershipDomainId()).isEqualTo(identity.ownershipDomainId());
+            assertThat(next.incarnationId()).isNotEqualTo(identity.incarnationId());
+        } finally {
+            original.shutdown();
+            replacement.shutdown();
+        }
+    }
+
     @Test void failedPrestartOwnerRemainsOpenUntilActualCloseSucceedsOnRetry() throws Exception {
         var bootstrap = new WorkerBootstrap(WorkerBootstrapConfig.withDefaults("prestart-retry-owner"), event -> {});
         var pipe = Pipe.open();

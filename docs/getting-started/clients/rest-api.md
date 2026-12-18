@@ -1185,8 +1185,11 @@ the current caller's authorization. It reads at most 65,536 bytes without
 exposing a storage path or credential. Declare the projected field as
 `ROW(data VARBINARY, uri VARCHAR)` in the singleton snapshot's `schema` object.
 The planner checks the child names and types, not just the outer ROW.
-The route requires both public singleton and public S3 Blob qualification;
-the private qualification switch does not open it.
+The S3 route requires both public singleton and public S3 Blob qualification.
+OSS is not a production-qualified Dataset Blob route. OSS implementation
+testing requires an independently signed public REST role, the original retained
+OSS source, and the matching enrolled Worker. Private qualification and
+table-level media reads do not grant public Dataset access.
 
 The JSON result echoes `manifestSha256` and includes `sourceManifestSha256`,
 `isNull`, `sizeBytes`, and `dataBase64`. Use offset and length zero to check
@@ -1197,8 +1200,9 @@ windows only when both manifest identifiers agree.
 
 For a direct binary result, send the same five fields to `blob-flight`. In
 addition to the public singleton Lance S3 Blob qualifications, this route
-requires a separately qualified Worker; REST window support alone does not
-open it. The Coordinator returns `manifestSha256`, `readId`, `resultEndpoint`,
+requires a separately qualified Worker. An OSS test deployment also needs
+its own signed public Flight role; neither OSS REST nor S3 Flight qualification
+opens it. The Coordinator returns `manifestSha256`, `readId`, `resultEndpoint`,
 and `admissionDeadlineEpochMs` in the same shape as a snapshot admission.
 The bytes are delivered by the Worker, not through the REST response.
 

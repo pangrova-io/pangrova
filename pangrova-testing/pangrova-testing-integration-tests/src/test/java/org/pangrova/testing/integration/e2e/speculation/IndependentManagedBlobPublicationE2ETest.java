@@ -320,7 +320,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void awaitBlobFlightTerminal(IndependentLocalProcesses processes, String readId,
+    static void awaitBlobFlightTerminal(IndependentLocalProcesses processes, String readId,
             org.pangrova.protocol.v2.WorkerExecutionIdentity worker, boolean success) {
         await("exact Blob Flight Worker terminal proof").atMost(Duration.ofSeconds(35)).until(() ->
                 processes.reports().deliveries().stream()
@@ -339,7 +339,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                                         : !report.hasNativeResultDelivery())));
     }
 
-    private static void assertBlobReadRoot(DataSource db, String readId, String fingerprint) throws Exception {
+    static void assertBlobReadRoot(DataSource db, String readId, String fingerprint) throws Exception {
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
                 SELECT source_format,fingerprint FROM managed_source_task_read_roots WHERE execution_id=?
                 """)) {

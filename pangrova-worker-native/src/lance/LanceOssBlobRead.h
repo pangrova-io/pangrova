@@ -2,12 +2,17 @@
 
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 
 #include "lance_c_ffi.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
+
+namespace pangrova::resource {
+class TaskObjectReadBudget;
+}
 
 namespace pangrova::lance {
 
@@ -21,7 +26,16 @@ std::string runQualifiedOssBlobRead(
     std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
     const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs,
     uint64_t readBytes, std::string_view canonicalRequest, std::string_view requestSha256,
-    const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes = nullptr);
+    const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes = nullptr,
+    const std::shared_ptr<resource::TaskObjectReadBudget>& originalTaskBudget = {});
+
+// Only the admitted direct Native result task may supply its own original cumulative budget.
+std::string runQualifiedOssBlobResultRead(
+    const protocol::v2::AcceptedSourceSnapshotRef& accepted,
+    std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
+    const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs, uint64_t readBytes,
+    std::string_view canonicalRequest, std::string_view requestSha256, const std::string& localStorage,
+    const OssBlobJoinedCall& call, const std::shared_ptr<resource::TaskObjectReadBudget>& originalTaskBudget);
 
 std::string runQualifiedOssSelectedMetadata(
     const protocol::v2::AcceptedSourceSnapshotRef& accepted,

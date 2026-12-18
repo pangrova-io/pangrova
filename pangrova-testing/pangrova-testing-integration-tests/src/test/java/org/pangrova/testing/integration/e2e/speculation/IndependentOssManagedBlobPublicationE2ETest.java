@@ -51,7 +51,17 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
         qualify(workspace, true, true);
     }
 
+    @Test
+    void publishedHistoricalDatasetUsesExactOssOnPublicRestAndFlight(@TempDir Path workspace) throws Exception {
+        qualify(workspace, true, true, true);
+    }
+
     private static void qualify(Path workspace, boolean append, boolean held) throws Exception {
+        qualify(workspace, append, held, false);
+    }
+
+    private static void qualify(Path workspace, boolean append, boolean held, boolean stagePublicOss)
+            throws Exception {
         try (var ca = new TestTlsAuthority(workspace);
                 var wire = OssVersionedObjectFixture.nativeOrdinary(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("original-blob", "localhost", false)), bytes -> {
@@ -75,7 +85,8 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                         + "'native.storage.oss.sse-type'='AES256')", ResultProtocol.GRPC_TLS);
                 processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", ResultProtocol.GRPC_TLS);
                 var input = new ManagedBlobQualificationMain.Input(processes.authenticatedFixtureActor(),
-                        ProcessSecurityAuthority.TENANT, true, append, held ? processes.originalOssHeldRead() : null);
+                        ProcessSecurityAuthority.TENANT, true, append,
+                        held ? processes.originalOssHeldRead() : null, stagePublicOss);
                 OriginalBlobAdmissionEvidence.install(processes.metadataDataSource());
                 var staging = directory.resolve("input.staging");
                 JsonMapperFactory.shared().writeValue(staging.toFile(), input);
@@ -97,11 +108,23 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                     verifyPublicWindows(processes, workspace, generations.referenced(), wire);
                     verifyHistoricalWindows(processes, Files.createDirectory(workspace.resolve("historical")),
                             generations.appended(), wire);
-                    processes.restartWithRetainedBlobAcceptance(receipt);
-                    verifyPublicWindows(processes, Files.createDirectory(workspace.resolve("signed")),
-                            generations.referenced(), wire);
-                    verifyHistoricalWindows(processes, Files.createDirectory(workspace.resolve("signed-historical")),
-                            generations.appended(), wire);
+                    if (stagePublicOss) {
+                        var observations = Files.createDirectory(directory.resolve("pre-admission"));
+                        var retained = observeHistoricalWindow(processes, generations.appended(), observations, wire);
+                        var publicGates = assertPublicDatasetBlobUnavailable(processes, wire, observations);
+                        var roles = org.pangrova.server.bootstrap.enums.TrustedReleaseRole.OSS_RETAINED_BLOB_READ;
+                        publicGates.put(roles, retained);
+                        verifyPublicHistoricalDataset(processes, directory, generations.appended(), wire, publicGates);
+                    } else {
+                        assertPublicDatasetBlobUnavailable(processes, wire, null);
+                        processes.restartWithRetainedBlobAcceptance(receipt);
+                        assertPublicDatasetBlobUnavailable(processes, wire, null);
+                        verifyPublicWindows(processes, Files.createDirectory(workspace.resolve("signed")),
+                                generations.referenced(), wire);
+                        verifyHistoricalWindows(processes,
+                                Files.createDirectory(workspace.resolve("signed-historical")),
+                                generations.appended(), wire);
+                    }
                 } else if (append) {
                     var generations = JsonMapperFactory.shared().readValue(receipt.toFile(),
                             ManagedBlobQualificationMain.OssGenerations.class);
@@ -119,6 +142,127 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                         "Original OSS Blob diagnostics retained at " + processes.retainDiagnostics()));
                 throw failure;
             }
+        }
+    }
+
+    private static java.util.EnumMap<org.pangrova.server.bootstrap.enums.TrustedReleaseRole, Path>
+            assertPublicDatasetBlobUnavailable(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
+                    Path reportDirectory) throws Exception {
+        String route = "/v1/training-datasets/spec_catalog/default/oss_historical_blob/versions/1";
+        var request = JsonMapperFactory.shared().createObjectNode().put("manifestSha256", "a".repeat(64))
+                .put("column", "payload").put("rowId", 0).put("offset", 0).put("length", 1);
+        var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+        int before = wire.requests().size();
+        var rest = api.request("POST", route + "/blob-window", request);
+        var flight = api.request("POST", route + "/blob-flight", request);
+        assertThat(rest.statusCode()).isEqualTo(404);
+        assertThat(rest.body()).contains("Public Dataset Blob window is unavailable");
+        assertThat(flight.statusCode()).isEqualTo(404);
+        assertThat(flight.body()).contains("Public Dataset Blob Flight is unavailable");
+        assertThat(wire.requests()).hasSize(before);
+        var reports = new java.util.EnumMap<org.pangrova.server.bootstrap.enums.TrustedReleaseRole, Path>(
+                org.pangrova.server.bootstrap.enums.TrustedReleaseRole.class);
+        if (reportDirectory != null) {
+            // These are observed pre-admission denials, not successful REST/Flight or production acceptance.
+            reports.put(org.pangrova.server.bootstrap.enums.TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_READ,
+                    Files.writeString(reportDirectory.resolve("rest-denial.txt"),
+                            rest.statusCode() + ":" + rest.body()));
+            reports.put(org.pangrova.server.bootstrap.enums.TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT,
+                    Files.writeString(reportDirectory.resolve("flight-denial.txt"),
+                            flight.statusCode() + ":" + flight.body()));
+        }
+        return reports;
+    }
+
+    private record HistoricalObject(String manifest, String path, String version) {}
+
+    private static HistoricalObject historicalObject(DataSource db, String fingerprint) throws Exception {
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
+                SELECT encode(p.manifest_sha256, 'hex'), r.object_key, r.version_id
+                FROM managed_source_publications p
+                JOIN managed_source_exact_closure_receipts r
+                    ON r.fingerprint=p.fingerprint AND r.relative_path=p.manifest_relative_path
+                WHERE p.fingerprint=? AND p.state='ACCEPTED' AND p.published_version=2 AND r.provider='OSS'
+                """)) {
+            statement.setString(1, fingerprint);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                var physical = new HistoricalObject(rows.getString(1), "/" + BUCKET + "/" + rows.getString(2),
+                        rows.getString(3));
+                assertThat(rows.next()).isFalse();
+                return physical;
+            }
+        }
+    }
+
+    private static Path observeHistoricalWindow(IndependentLocalProcesses processes,
+            ManagedBlobQualificationMain.InitialOss original, Path directory, OssVersionedObjectFixture wire)
+            throws Exception {
+        var physical = historicalObject(processes.metadataDataSource(), original.fingerprint());
+        int start = wire.requests().size();
+        try (var client = processes.coordinatorClientBuilder().build()) {
+            var media = client.mediaRef(CATALOG, "default", ManagedBlobQualificationMain.TABLE,
+                    "payload", 2, 0, java.util.Map.of(), Duration.ofSeconds(45)).orElseThrow();
+            assertThat(media.manifestSha256()).isEqualTo(physical.manifest());
+            var bytes = media.readAt(11, 32);
+            assertThat(bytes).containsExactly(java.util.Arrays.copyOfRange(
+                    ManagedBlobQualificationMain.mediaBytes(0), 11, 43));
+            var reads = manifestReads(wire, start, physical.path(), physical.version());
+            return Files.writeString(directory.resolve("retained-observation.txt"), physical.manifest() + ":"
+                    + physical.version() + ":" + Sha256Digests.sha256Hex(bytes) + ":" + reads.gets());
+        }
+    }
+
+    private static void verifyPublicHistoricalDataset(IndependentLocalProcesses processes, Path directory,
+            ManagedBlobQualificationMain.InitialOss original, OssVersionedObjectFixture wire,
+            java.util.Map<org.pangrova.server.bootstrap.enums.TrustedReleaseRole, Path> observedReports)
+            throws Exception {
+        var worker = processes.restartWithStagedPublicOssBlobFixture(directory, observedReports);
+        var source = CATALOG + ".default." + ManagedBlobQualificationMain.TABLE;
+        var dataset = "spec_catalog.default.oss_historical_blob";
+        var definition = JsonMapperFactory.shared().writeValueAsString(java.util.Map.of(
+                "source_snapshots", java.util.Map.of(source, "2"),
+                "source_query", "SELECT payload FROM " + source,
+                "schema", java.util.Map.of("payload", "ROW(data VARBINARY, uri VARCHAR)"),
+                "lineage", java.util.List.of(source),
+                "retention_until_epoch_ms", java.time.Instant.now().plus(Duration.ofMinutes(15)).toEpochMilli(),
+                "read_strategy", "SNAPSHOT"));
+        processes.query("CREATE TRAINING DATASET " + dataset + " VERSION 1 AS '"
+                + definition.replace("'", "''") + "'", ResultProtocol.GRPC_TLS);
+        processes.query("ALTER TRAINING DATASET " + dataset + " PUBLISH VERSION 1", ResultProtocol.GRPC_TLS);
+        var physical = historicalObject(processes.metadataDataSource(), original.fingerprint());
+        var id = new org.pangrova.common.client.dataset.DatasetVersionId("spec_catalog", "default",
+                "oss_historical_blob", 1);
+        var window = new org.pangrova.common.client.dataset.DatasetBlobWindow("payload", 0, 11, 32);
+        var all = ManagedBlobQualificationMain.mediaBytes(0);
+        var expected = java.util.Arrays.copyOfRange(all, 11, 43);
+        try (var connection = processes.coordinatorClientBuilder().build()) {
+            var client = connection.trainingDatasets();
+            var published = client.versionStatus(id);
+            assertThat(published.sourceVersions()).singleElement()
+                    .satisfies(member -> assertThat(member.snapshot()).isEqualTo("2"));
+            int beforeRest = wire.requests().size();
+            var rest = client.readBlobWindow(published, window, Duration.ofSeconds(25));
+            assertThat(rest.sourceManifestSha256()).isEqualTo(physical.manifest());
+            assertThat(rest.bytes().orElseThrow()).containsExactly(expected);
+            manifestReads(wire, beforeRest, physical.path(), physical.version());
+            int beforeFlight = wire.requests().size();
+            try (var cursor = client.openBlobFlight(published, window, Duration.ofSeconds(25))) {
+                assertThat(cursor.next()).isTrue();
+                assertThat((byte[]) cursor.value(0))
+                        .containsExactly(java.util.HexFormat.of().parseHex(published.manifestSha256()));
+                assertThat((byte[]) cursor.value(1))
+                        .containsExactly(java.util.HexFormat.of().parseHex(physical.manifest()));
+                assertThat(cursor.value(2)).isEqualTo(Long.valueOf(all.length));
+                assertThat((byte[]) cursor.value(3)).containsExactly(expected);
+                assertThat(cursor.next()).isFalse();
+                assertThat(cursor.completion()).isPresent();
+                IndependentManagedBlobPublicationE2ETest.awaitBlobFlightTerminal(processes, cursor.readId(),
+                        worker, true);
+                IndependentManagedBlobPublicationE2ETest.assertBlobReadRoot(processes.metadataDataSource(),
+                        cursor.readId(), original.fingerprint());
+            }
+            manifestReads(wire, beforeFlight, physical.path(), physical.version());
         }
     }
 

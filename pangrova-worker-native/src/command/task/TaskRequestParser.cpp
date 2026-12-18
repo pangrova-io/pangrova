@@ -2980,13 +2980,15 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       const auto& snapshot = selection.accepted_snapshot();
       const auto& task_grant = request.resource_grant();
       const auto& expected = lance::retainedBlobResultSchema();
+      const bool oss = snapshot.dataset_uri().starts_with("oss://");
       if (envelope.schema_version() != 1 || root.input().extension_leaf().has_common() ||
           root.names_size() != expected.names_size() ||
           !std::equal(root.names().begin(), root.names().end(), expected.names().begin()) ||
           read.output_schema().SerializeAsString() != expected.SerializeAsString() ||
           request.result_column_types_size() != 0 || attempt.stage_id() != 0 || attempt.partition_id() != 0 ||
           !attempt.has_worker_execution_identity() || !snapshot.has_catalog() ||
-          !snapshot.dataset_uri().starts_with("s3://") || snapshot.tenant_id() != request.security().tenant_id() ||
+          (!oss && !snapshot.dataset_uri().starts_with("s3://")) ||
+          snapshot.tenant_id() != request.security().tenant_id() ||
           selection.object_read_budget_bytes() != task_grant.object_store_read_bytes() ||
           task_grant.object_store_write_bytes() != 0 || task_grant.shuffle_send_bytes() != 0 ||
           task_grant.shuffle_receive_bytes() != 0 || task_grant.native_memory_bytes() <= read.range_length() ||
@@ -2998,14 +3000,17 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       const auto& marker = local.qualified_lance_retained_blob_result();
       const auto wire = read.SerializeAsString();
       const auto detailDigest = sha256(wire.data(), wire.size());
-      if (!local.has_qualified_lance_retained_blob_result() || !local.has_s3() || local.has_oss() ||
+      if (!local.has_qualified_lance_retained_blob_result() || local.has_oss() != oss || local.has_s3() == oss ||
           local.has_ordinary_oss_write_policy() || local.has_qualified_lance_oss_blob_write() ||
           local.has_qualified_lance_oss_blob_read() || local.has_qualified_lance_oss_selected_read() ||
           local.has_qualified_lance_realtime_history_read() || local.has_qualified_lance_scalar_read() ||
           local.has_qualified_lance_official_index_read() || local.has_qualified_paimon_oss_logical_read() ||
           local.has_qualified_iceberg_equality_read() || local.has_qualified_native_index_output() ||
           local.qualified_native_index_reads_size() != 0 ||
-          !marker.GetReflection()->GetUnknownFields(marker).empty() ||
+          marker.has_oss_read_scope() != oss || !marker.GetReflection()->GetUnknownFields(marker).empty() ||
+          (oss && (marker.oss_read_scope().enrolled_worker_id().empty() ||
+              marker.oss_read_scope().enrolled_worker_id().size() > 128 ||
+              !marker.oss_read_scope().GetReflection()->GetUnknownFields(marker.oss_read_scope()).empty())) ||
           originalAdmissionDigest.size() != 32 ||
           !constantTimeEqual(marker.task_sha256(), std::string(originalAdmissionDigest)) ||
           !constantTimeEqual(marker.detail_sha256(), detailDigest) ||

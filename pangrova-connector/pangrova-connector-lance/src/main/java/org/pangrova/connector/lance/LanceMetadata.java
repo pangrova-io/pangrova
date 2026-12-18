@@ -191,9 +191,16 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     @Override
     public Optional<RetainedPartitionDeclaration> retainedPartitionDeclaration(ConnectorSession session,
             ConnectorTableHandle table, org.pangrova.connector.api.metadata.SplitPlanningBudget budget) {
+        return retainedPartitionEnrollment(session, table, budget).map(RetainedPartitionEnrollment::declaration);
+    }
+
+    @Override
+    public Optional<RetainedPartitionEnrollment> retainedPartitionEnrollment(ConnectorSession session,
+            ConnectorTableHandle table, org.pangrova.connector.api.metadata.SplitPlanningBudget budget) {
         return snapshots.declareRetainedPartition(session, requireTable(session, table), budget)
-                .map(original -> new RetainedPartitionDeclaration(LanceReadSelection.capture(original),
-                        original.publication().orElseThrow()));
+                .map(original -> new RetainedPartitionEnrollment(new RetainedPartitionDeclaration(
+                        LanceReadSelection.capture(original.selection()),
+                        original.selection().publication().orElseThrow()), original.worker()));
     }
 
     @Override

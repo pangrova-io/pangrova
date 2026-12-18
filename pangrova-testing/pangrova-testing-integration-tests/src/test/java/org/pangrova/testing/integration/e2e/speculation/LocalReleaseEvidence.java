@@ -121,9 +121,27 @@ enum LocalReleaseEvidence {
     List<String> signedArguments(Path root, LocalRuntimeArtifacts artifacts, String source,
             java.util.function.Function<TrustedReleaseRole, String> cohorts,
             Map<TrustedReleaseRole, Path> reports, byte[] inventory) throws Exception {
-        var mapper = JsonMapperFactory.shared();
+        return signedArguments(prepare(root), artifacts, source, cohorts, reports, inventory);
+    }
+
+    PreparedSigner prepare(Path root) throws Exception {
         var keypair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
-        var key = Files.write(root.resolve("fixture.der"), keypair.getPublic().getEncoded());
+        Path key = Files.write(root.resolve("fixture.der"), keypair.getPublic().getEncoded());
+        return new PreparedSigner(keypair, key, root.resolve(domain + "-release.json"));
+    }
+
+    record PreparedSigner(java.security.KeyPair keypair, Path key, Path deployment) {}
+
+    List<String> arguments(PreparedSigner prepared) {
+        return List.of("--" + domain + "-trust-key", prepared.key().toString(),
+                "--" + domain + "-release", prepared.deployment().toString());
+    }
+
+    List<String> signedArguments(PreparedSigner prepared, LocalRuntimeArtifacts artifacts, String source,
+            java.util.function.Function<TrustedReleaseRole, String> cohorts,
+            Map<TrustedReleaseRole, Path> reports, byte[] inventory) throws Exception {
+        var mapper = JsonMapperFactory.shared();
+        Path root = prepared.key().getParent();
         var observed = Files.write(root.resolve("worker-inventory.pb"), inventory);
         var worker = artifacts.roleArtifact("worker");
         var nativeLibrary = Path.of(System.getProperty("pangrova.e2e.local.native-lib")).toRealPath();
@@ -139,7 +157,7 @@ enum LocalReleaseEvidence {
             var accepted = new TrustedReleaseEvidence.Acceptance(item.getKey(), release, hashes, "private-replay",
                     LocalRuntimeArtifacts.hash(report), Set.of(cohort));
             var signer = Signature.getInstance("Ed25519");
-            signer.initSign(keypair.getPrivate());
+            signer.initSign(prepared.keypair().getPrivate());
             signer.update(accepted.canonicalPayload());
             proofs.add(Map.of("acceptance", accepted, "signature", Base64.getEncoder().encodeToString(signer.sign()),
                     "report", report.toString()));
@@ -147,11 +165,17 @@ enum LocalReleaseEvidence {
                     .info("Private replay role={} cohort={} report={} inventory={}", item.getKey(), cohort,
                             accepted.acceptanceSha256(), hashes.inventorySha256());
         }
-        var deployment = Files.write(root.resolve(domain + "-release.json"), mapper.writeValueAsBytes(Map.of(
-                "version", 1, "release", release, "workerArtifact", worker.toString(),
-                "nativeLibrary", nativeLibrary.toString(), "registeredWorkerInventory", observed.toString(),
-                "proofs", proofs)));
-        return List.of("--" + domain + "-trust-key", key.toString(),
-                "--" + domain + "-release", deployment.toString());
+        Path staging = Files.createTempFile(root, domain + "-release-", ".json");
+        try {
+            Files.write(staging, mapper.writeValueAsBytes(Map.of(
+                    "version", 1, "release", release, "workerArtifact", worker.toString(),
+                    "nativeLibrary", nativeLibrary.toString(), "registeredWorkerInventory", observed.toString(),
+                    "proofs", proofs)));
+            Files.move(staging, prepared.deployment(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(staging);
+        }
+        return arguments(prepared);
     }
 }
