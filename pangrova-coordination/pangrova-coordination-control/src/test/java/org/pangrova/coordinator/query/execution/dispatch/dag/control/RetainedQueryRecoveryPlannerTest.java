@@ -27,7 +27,7 @@ class RetainedQueryRecoveryPlannerTest {
         var votes = new AtomicInteger();
         var journal = (LiveReadCheckpointJournal) Proxy.newProxyInstance(getClass().getClassLoader(),
                 new Class<?>[] {LiveReadCheckpointJournal.class}, (proxy, method, values) -> {
-                    assertThat(method.getName()).isEqualTo("observeLiveReadCheckpoint");
+                    assertThat(method.getName()).isEqualTo("observeOriginalResultFrontier");
                     assertThat(values[1]).isEqualTo("tenant");
                     votes.incrementAndGet();
                     return Optional.of(new Checkpoint(UUID.randomUUID(), new byte[] {1}, Map.of(), List.of(),

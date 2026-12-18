@@ -15,7 +15,6 @@ import org.pangrova.shuffle.api.coordinator.RecoverableShuffleControl;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.Optional;
-import java.time.Instant;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
@@ -131,15 +130,10 @@ record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dis
             CompletableFuture<DispatchResult> handoff,
             long waitThrough) {
         if (handoff.isDone()) return;
-        if (state.isTerminal() || !claim.expiresAt().isAfter(Instant.now())
-                || System.nanoTime() - waitThrough >= 0) {
-            handoff.completeExceptionally(new IllegalStateException(
-                    "Original adaptive exit was not confirmed in time"));
-            return;
-        }
         try {
-            var next = dispatcher.prepareResultAfterRecoveredCompute(
-                    claim, retry, journal, catalogs, provider, receipt);
+            var next = prepareOriginalExit(claim, state.isTerminal(), System.nanoTime(), waitThrough,
+                    original -> dispatcher.prepareResultAfterRecoveredCompute(
+                            original, retry, journal, catalogs, provider, receipt));
             if (next.isEmpty()) {
                 // Native terminal report publication can persist the drain after the stage completion callback returns.
                 advance(claim, retry, state, receipt, result, handoff, waitThrough, EXIT_RETRY_DELAY_MS);
@@ -155,4 +149,17 @@ record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dis
         }
     }
 
+    @FunctionalInterface
+    interface OriginalOutputPreparation<T> {
+        Optional<T> prepare(ExecutionAnchor original) throws IOException;
+    }
+
+    // The initial claim supplies identity, not a lease clock. Output preparation owns the live durable check.
+    static <T> Optional<T> prepareOriginalExit(ExecutionAnchor original, boolean terminal,
+            long nowNanos, long waitThrough, OriginalOutputPreparation<T> prepare) throws IOException {
+        if (terminal || nowNanos - waitThrough >= 0) {
+            throw new IllegalStateException("Original adaptive exit was not confirmed in time");
+        }
+        return prepare.prepare(original);
+    }
 }
