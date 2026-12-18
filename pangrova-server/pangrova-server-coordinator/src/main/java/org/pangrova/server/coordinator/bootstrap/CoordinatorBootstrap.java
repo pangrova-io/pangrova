@@ -703,7 +703,8 @@ public final class CoordinatorBootstrap {
                     modelAuthority, java.util.Optional.ofNullable(paimonFormatLease).map(
                             org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease::scopedService),
                     tableStores.control(), new PaimonMowPlacement(compactionDeployment == null ? java.util.List.of()
-                            : compactionDeployment.paimonMow()).catalogPolicy(), dynamicHashPlacement);
+                            : compactionDeployment.paimonMow()).catalogPolicy(), dynamicHashPlacement,
+                    lookupMorPlacement);
             jdbc.catalogSeedDirectory().ifPresent(directory ->
                     StartupCatalogs.install(directory, deployments, connectorHandleFactory));
             var cache = jdbc.cache().open(cl);

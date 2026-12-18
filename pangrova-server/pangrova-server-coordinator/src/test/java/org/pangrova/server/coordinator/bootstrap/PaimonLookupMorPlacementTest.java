@@ -3,20 +3,29 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
+import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
+import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority;
+import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.ConnectorServiceContracts;
+import org.pangrova.protocol.catalog.PaimonCatalogFormat;
+import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.StageResourceGrant;
+import org.postgresql.ds.PGSimpleDataSource;
 
 import java.util.List;
 import java.util.Map;
@@ -29,7 +38,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class PaimonLookupMorPlacementTest {
     @Test
-    void onlyTheOriginalRootAndWorkerIncarnationMayBorrowTheOriginalGrant() {
+    void onlyTheOriginalRootAndWorkerIncarnationMayBorrowTheOriginalGrant() throws Exception {
         var deployment = new SourceCatalogDeployment("lake", UUID.randomUUID().toString(), 1);
         var declaration = new SourceCatalogDeclaration(deployment, "paimon", Map.of("metastore", "pangrova"),
                 Set.of("tenant"));
@@ -52,6 +61,8 @@ class PaimonLookupMorPlacementTest {
         var changed = new SourceCatalogDeclaration(deployment, "paimon",
                 Map.of("metastore", "pangrova", "warehouse", "s3://other"), Set.of("tenant"));
         assertThat(placement.catalogPolicy().qualifies(changed, publication(root))).isFalse();
+        assertRecoveryAuthority(declaration, publication(root), publication(otherRoot), changed,
+                placement.catalogPolicy());
 
         var secured = SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("actor").build();
         var grant = StageResourceGrant.newBuilder().setGrantId("original").setCpuSlots(2)
@@ -73,6 +84,37 @@ class PaimonLookupMorPlacementTest {
         assertThat(grants.grant(unrelated, secured, work(catalog, root, false))).containsSame(grant);
         var disabled = new PaimonLookupMorPlacement(List.of()).grants((who, security, original) -> Optional.of(grant));
         assertThat(disabled.grant(worker, secured, lookup)).isEmpty();
+    }
+
+    private static void assertRecoveryAuthority(SourceCatalogDeclaration original,
+            PaimonRetainedPublication publication, PaimonRetainedPublication unrelated,
+            SourceCatalogDeclaration changed, PaimonCompactionAuthority.LookupMorQualification policy)
+            throws Exception {
+        var data = new PGSimpleDataSource();
+        try (var inventory = ConnectorPluginInventory.open(PaimonLookupMorPlacementTest.class.getClassLoader(),
+                ConnectorRole.COORDINATOR, Optional.empty(), ConnectorServiceContracts.INSTANCE)) {
+            var format = inventory.bundledService("paimon", PaimonCatalogFormat.class);
+            var store = new JdbcTableControlStore(data);
+            var active = PaimonAuthoritativeCatalogFactory.create(data, ignored -> {
+                throw new AssertionError("Constructing HA authority must not resolve a credential");
+            }, new JdbcCurrentModelAuthority(), format, store, PaimonCompactionAuthority.MowQualification.NONE,
+                    PaimonCompactionAuthority.DynamicHashQualification.NONE, policy).orElseThrow();
+            var field = JdbcPaimonCompactionAuthority.class.getDeclaredField("lookupMor");
+            field.setAccessible(true);
+            var installed = (PaimonCompactionAuthority.LookupMorQualification)
+                    field.get(active.recoveryAuthority(original.deployment()));
+            assertThat(installed).isSameAs(policy);
+            assertThat(installed.qualifies(original, publication)).isTrue();
+            assertThat(installed.qualifies(original, unrelated)).isFalse();
+            assertThat(installed.qualifies(changed, publication)).isFalse();
+            var inactive = PaimonAuthoritativeCatalogFactory.create(data, ignored -> {
+                throw new AssertionError("Constructing HA authority must not resolve a credential");
+            }, new JdbcCurrentModelAuthority(), format, store).orElseThrow();
+            var withheld = (PaimonCompactionAuthority.LookupMorQualification)
+                    field.get(inactive.recoveryAuthority(original.deployment()));
+            assertThat(withheld).isSameAs(PaimonCompactionAuthority.LookupMorQualification.NONE);
+            assertThat(withheld.qualifies(original, publication)).isFalse();
+        }
     }
 
     private static PaimonRetainedPublication.Root root(SourceCatalogDeployment deployment, String tenant,

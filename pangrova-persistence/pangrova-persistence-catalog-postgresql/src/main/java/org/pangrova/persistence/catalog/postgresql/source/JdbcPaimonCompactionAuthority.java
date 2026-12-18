@@ -14,6 +14,7 @@ import org.pangrova.protocol.catalog.PaimonHostCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference;
 import org.pangrova.protocol.catalog.PaimonCompactionStageRequest;
 
 import javax.sql.DataSource;
@@ -179,12 +180,15 @@ public final class JdbcPaimonCompactionAuthority implements PaimonHostCompaction
         boolean qualifiedDynamic = dynamicHash.qualifies(declaration, recorded.admission().publication());
         // Dynamic qualification is bound to an exact root; a catalog-wide MOW grant
         // may cover other tables and does not select the dynamic original's recovery route.
-        boolean qualifiedLookup = lookupMor.qualifies(declaration, recorded.admission().publication());
-        if (qualifiedDynamic && qualifiedLookup) {
+        boolean recordedLookup = candidate.lookupMor();
+        if (recordedLookup && !lookupMor.qualifies(declaration, recorded.admission().publication())) {
+            return Optional.empty();
+        }
+        if (qualifiedDynamic && recordedLookup) {
             throw new IllegalStateException("One retained Paimon source cannot use two independent compaction roles");
         }
-        boolean qualifiedMow = !qualifiedDynamic && !qualifiedLookup && mow.qualifies(declaration, key.tenant());
-        var admittedFormat = qualifiedLookup ? format.withLookupMorCompaction()
+        boolean qualifiedMow = !qualifiedDynamic && !recordedLookup && mow.qualifies(declaration, key.tenant());
+        var admittedFormat = recordedLookup ? format.withLookupMorCompaction()
                 : qualifiedDynamic ? format.withDynamicHashCompaction() : format;
         var preparation = new JdbcPaimonCompactionPreparation(this,
                 new JdbcPaimonCompletedStages(this, recorded, grant), admittedFormat, grant);
@@ -242,12 +246,32 @@ public final class JdbcPaimonCompactionAuthority implements PaimonHostCompaction
                         || !page.cursor().equals(CompactionPlanPage.Cursor.start(plan))) {
                     throw new IllegalStateException("Paimon recovery plan differs from its original admitted work");
                 }
-                return Optional.of(new RecoveryPlan(recorded, plan));
+                var accepted = recorded.admission().publication();
+                return Optional.of(new RecoveryPlan(recorded, plan,
+                        recordedLookupMor(page, accepted.snapshot(), accepted.revision())));
             }
         }
     }
 
-    private record RecoveryPlan(Recorded recorded, CompactionPlan plan) {}
+    /** Identifies the selected cohort from original bounded, settled physical work, not current deployment defaults. */
+    static boolean recordedLookupMor(CompactionPlanPage page, long originalSnapshot, UUID originalRevision) {
+        int lookupGroups = 0;
+        for (var group : page.groups()) {
+            var reference = PaimonLookupMorCompactionReference.fromOriginalGroup(group);
+            if (reference.isEmpty()) continue;
+            var lookup = reference.orElseThrow();
+            if (lookup.snapshot() != originalSnapshot || !lookup.publicationRevision().equals(originalRevision)) {
+                throw new IllegalStateException("LOOKUP MOR group differs from the retained source snapshot");
+            }
+            lookupGroups++;
+        }
+        if (lookupGroups != 0 && lookupGroups != page.groups().size()) {
+            throw new IllegalStateException("Original Paimon page combines independent compaction contracts");
+        }
+        return lookupGroups != 0;
+    }
+
+    private record RecoveryPlan(Recorded recorded, CompactionPlan plan, boolean lookupMor) {}
 
     private OriginalSource recoverySource(Recorded recorded, PublicationRecoveryGrant grant) {
         return new OriginalSource() {
