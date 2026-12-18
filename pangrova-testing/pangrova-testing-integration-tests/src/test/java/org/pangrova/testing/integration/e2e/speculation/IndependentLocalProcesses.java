@@ -826,11 +826,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
         requireAlive(coordinator);
     }
 
-    void restartWithMaterializedAcceptance(String source, Map<TrustedReleaseRole, Path> reports) throws Exception {
+    void restartWithMaterializedAcceptance(String source, Map<TrustedReleaseRole, Path> roleReports) throws Exception {
         var registration = acceptedWorkers.get(workerId(2)).request();
         var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
         coordinatorReleaseArguments = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts, source,
-                "ICEBERG:LANCE:PAIMON", reports, inventory);
+                "ICEBERG:LANCE:PAIMON", roleReports, inventory);
         coordinatorQualification = null;
         restartQueryCoordinator();
         startSecondWorker();
@@ -892,6 +892,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     void qualifyOriginalResultForIsolatedRestart(Path report) throws Exception {
+        qualifyOriginalResultForIsolatedRestart(report, false);
+    }
+
+    void qualifyOriginalResultForIsolatedRestart(Path report, boolean adaptiveCompute) throws Exception {
         byte[] inventory = CapabilityInventoryCodec.decode(
                 acceptedWorkers.get(workerId(1)).request().capabilityInventory()).toByteArray();
         byte[] second = CapabilityInventoryCodec.decode(
@@ -904,10 +908,21 @@ final class IndependentLocalProcesses implements AutoCloseable {
             throw new IllegalStateException("Original-result fixture needs the exact packaged source commit");
         }
         var directory = Files.createDirectory(workspace.resolve("original-result-release"));
-        coordinatorReleaseArguments = LocalReleaseEvidence.ORIGINAL_RESULT.signedArguments(
-                directory, artifacts, commit, "REMOTE:ORIGINAL_OUTPUT_V1:pangrova",
-                Map.of(org.pangrova.server.bootstrap.enums.TrustedReleaseRole.REMOTE_ORIGINAL_RESULT_CONTINUATION,
-                        report.toRealPath()), inventory);
+        var output = org.pangrova.server.bootstrap.enums.TrustedReleaseRole.REMOTE_ORIGINAL_RESULT_CONTINUATION;
+        var compute = org.pangrova.server.bootstrap.enums.TrustedReleaseRole.REMOTE_ORIGINAL_ADAPTIVE_CONTINUATION;
+        Path captured = report.toRealPath();
+        var resultArgs = LocalReleaseEvidence.ORIGINAL_RESULT.signedArguments(directory, artifacts, commit,
+                role -> role == output ? "REMOTE:ORIGINAL_OUTPUT_V1:pangrova"
+                        : "REMOTE:ORIGINAL_UNISSUED_COMPUTE_V1:pangrova",
+                adaptiveCompute ? Map.of(output, captured, compute, captured) : Map.of(output, captured), inventory);
+        if (!adaptiveCompute) {
+            coordinatorReleaseArguments = resultArgs;
+            return;
+        }
+        var arguments = new java.util.ArrayList<>(resultArgs);
+        arguments.addAll(List.of("--original-adaptive-trust-key", resultArgs.get(1),
+                "--original-adaptive-release", resultArgs.get(3)));
+        coordinatorReleaseArguments = List.copyOf(arguments);
     }
 
     Path originalResultFixtureReport(Map<String, Object> observed) throws IOException {
@@ -1471,9 +1486,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     void verifyRgbdObservations() throws Exception {
-        var workers = stageWorkers().stream().map(IndependentStagePilot.Worker::endpoint).toList();
+        var workerEndpoints = stageWorkers().stream().map(IndependentStagePilot.Worker::endpoint).toList();
         String evidence = "RGB-D manifest=[a-f0-9]{64} digest=[a-f0-9]{64} frames=12 nearest=7 query=.+";
-        var arguments = new ArrayList<>(List.of(String.join(",", workers)));
+        var arguments = new ArrayList<>(List.of(String.join(",", workerEndpoints)));
         String robot = System.getProperty("pangrova.e2e.lerobot.python");
         if (robot != null) {
             arguments.add(Path.of(robot).toAbsolutePath().toString());
@@ -1484,8 +1499,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
         String ray = System.getProperty("pangrova.e2e.ray.python");
         if (ray != null) {
             String expected = java.util.regex.Pattern.quote(direct.substring(0, direct.indexOf(" query=")));
-            verifyInstalledClient(Path.of(ray), "ray_rgbd.py", "Ray " + expected + " query=.+ workers=.+ version=.+",
-                    String.join(",", workers));
+            verifyInstalledClient(Path.of(ray), "ray_rgbd.py", "Ray " + expected + " query=.+ workerEndpoints=.+ version=.+",
+                    String.join(",", workerEndpoints));
         }
     }
 

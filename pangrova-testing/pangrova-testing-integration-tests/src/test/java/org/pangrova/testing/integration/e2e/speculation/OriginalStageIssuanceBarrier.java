@@ -23,10 +23,11 @@ final class OriginalStageIssuanceBarrier implements AutoCloseable {
     private final int stageId;
     private final long ownerFence;
     private final String orderedOriginal;
+    private final String table;
     private boolean installed;
 
     private OriginalStageIssuanceBarrier(DataSource isolatedTestDatabase, Connection holder, int lockKey,
-            String queryId, int stageId, long ownerFence, String orderedOriginal) {
+            String queryId, int stageId, long ownerFence, String table, String orderedOriginal) {
         this.isolatedTestDatabase = isolatedTestDatabase;
         this.holder = holder;
         this.lockKey = lockKey;
@@ -35,6 +36,7 @@ final class OriginalStageIssuanceBarrier implements AutoCloseable {
         this.stageId = stageId;
         this.ownerFence = ownerFence;
         this.orderedOriginal = orderedOriginal;
+        this.table = table;
     }
 
     static OriginalStageIssuanceBarrier install(DataSource isolatedTestDatabase,
@@ -43,8 +45,10 @@ final class OriginalStageIssuanceBarrier implements AutoCloseable {
             throw new IllegalArgumentException("The barrier needs one exact original fixture issuance");
         }
         return install(isolatedTestDatabase, queryId, stageId, ownerFence,
-                "NEW.query_id='%s' AND NEW.stage_id=%d AND NEW.owner_fencing_token=%d"
-                        .formatted(queryId, stageId, ownerFence));
+                "task_state_journal", """
+                    NEW.admission_seal IS NOT NULL AND NEW.query_id='%s'
+                        AND NEW.stage_id=%d AND NEW.owner_fencing_token=%d
+                    """.formatted(queryId, stageId, ownerFence));
     }
 
     /** Blocks only the source-free terminal identified by one explicit accepted fixture request. */
@@ -52,21 +56,38 @@ final class OriginalStageIssuanceBarrier implements AutoCloseable {
             throws SQLException {
         Sha256Digests.requireSha256(keyDigest, "fixture acceptance key");
         String predicate = """
-                EXISTS (SELECT 1 FROM query_state_journal q JOIN execution_anchor a ON a.execution_id=q.query_id
+                NEW.admission_seal IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM query_state_journal q JOIN execution_anchor a ON a.execution_id=q.query_id
                     WHERE q.query_id=NEW.query_id AND q.state='QUEUED' AND q.idempotency_key_digest='%s'
                       AND q.live_read_checkpoint IS NOT NULL AND a.recovery_drain_state=0
                       AND a.fencing_token=NEW.owner_fencing_token
                       AND (convert_from(q.live_read_checkpoint, 'UTF8')::jsonb->>'resultStage')::integer=NEW.stage_id)
                 """.formatted(keyDigest);
-        return install(database, null, -1, 0, predicate);
+        return install(database, null, -1, 0, "task_state_journal", predicate);
+    }
+
+    /** Pauses the untouched compute before its old owner can allocate an output or seal a task. */
+    static OriginalStageIssuanceBarrier installForOriginalCompute(DataSource database, String keyDigest)
+            throws SQLException {
+        Sha256Digests.requireSha256(keyDigest, "fixture acceptance key");
+        String predicate = """
+                EXISTS (SELECT 1 FROM public.query_state_journal q
+                    JOIN public.execution_anchor a ON a.execution_id=q.query_id
+                    WHERE q.query_id=NEW.query_id AND q.state='QUEUED' AND q.idempotency_key_digest='%s'
+                      AND q.live_read_checkpoint IS NOT NULL AND a.recovery_drain_state=0
+                      AND jsonb_array_length(convert_from(q.live_read_checkpoint, 'UTF8')::jsonb->'resultProducers')=1
+                      AND (convert_from(q.live_read_checkpoint, 'UTF8')::jsonb->'resultProducers'->>0)::integer
+                          =NEW.stage_id)
+                """.formatted(keyDigest);
+        return install(database, null, -1, 0, "shuffle.shuffle_allocation", predicate);
     }
 
     private static OriginalStageIssuanceBarrier install(DataSource isolatedTestDatabase,
-            String queryId, int stageId, long ownerFence, String orderedOriginal) throws SQLException {
+            String queryId, int stageId, long ownerFence, String table, String orderedOriginal) throws SQLException {
         var holder = isolatedTestDatabase.getConnection();
         var barrier = new OriginalStageIssuanceBarrier(isolatedTestDatabase, holder,
                 ThreadLocalRandom.current().nextInt(1, Integer.MAX_VALUE), queryId, stageId, ownerFence,
-                orderedOriginal);
+                table, orderedOriginal);
         try {
             barrier.acquireAndInstall();
             return barrier;
@@ -96,15 +117,15 @@ final class OriginalStageIssuanceBarrier implements AutoCloseable {
             ddl.execute("""
                     CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$
                     BEGIN
-                      IF NEW.admission_seal IS NOT NULL AND (%s) THEN
+                      IF (%s) THEN
                         PERFORM pg_advisory_xact_lock(%d, %d);
                       END IF;
                       RETURN NEW;
                     END;
                     $$;
                     """.formatted(name, orderedOriginal, LOCK_DOMAIN, lockKey));
-            ddl.execute("CREATE TRIGGER " + name + " BEFORE INSERT ON task_state_journal "
-                    + "FOR EACH ROW EXECUTE FUNCTION " + name + "()");
+            ddl.execute("CREATE TRIGGER " + name + " BEFORE INSERT ON " + table
+                    + " FOR EACH ROW EXECUTE FUNCTION " + name + "()");
             connection.commit();
             installed = true;
         }
@@ -233,7 +254,7 @@ final class OriginalStageIssuanceBarrier implements AutoCloseable {
         try (var connection = isolatedTestDatabase.getConnection(); var ddl = connection.createStatement()) {
             connection.setAutoCommit(false);
             ddl.execute("SET LOCAL lock_timeout = '5s'");
-            ddl.execute("DROP TRIGGER IF EXISTS " + name + " ON task_state_journal");
+            ddl.execute("DROP TRIGGER IF EXISTS " + name + " ON " + table);
             ddl.execute("DROP FUNCTION IF EXISTS " + name + "()");
             connection.commit();
             installed = false;

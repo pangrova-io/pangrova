@@ -48,6 +48,30 @@ class DAGLifecycleCancellationTest {
     }
 
     @Test
+    void retiringComputeKeepsTheOriginalQueryTerminalObserversForTheResult() {
+        try (var remote = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), TestObservability.TRACING)) {
+            var lifecycle = lifecycle(remote);
+            var compute = state();
+            lifecycle.registerQuery(compute.queryId(), compute.dag(), null);
+            lifecycle.registerLiveExecution(compute);
+            var outcomes = new CopyOnWriteArrayList<Boolean>();
+            lifecycle.onQueryTerminal(compute.queryId(), outcomes::add);
+
+            assertThat(lifecycle.retireRecoveredCompute(compute)).isTrue();
+            compute.completion().complete(null);
+            assertThat(lifecycle.liveExecution(compute.queryId())).isNull();
+            assertThat(outcomes).isEmpty();
+
+            var result = compute.dag().withStages(compute.queryId());
+            lifecycle.registerQuery(compute.queryId(), result, null);
+            assertThat(lifecycle.retireRecoveredCompute(compute)).isFalse();
+            lifecycle.completeDurable(compute.queryId(), result, new CompletableFuture<>());
+            assertThat(outcomes).containsExactly(true);
+            lifecycle.clearQuery(compute.queryId());
+        }
+    }
+
+    @Test
     void failureAndCancellationReleasePendingTerminalObservers() {
         try (var remote = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), TestObservability.TRACING)) {
             var lifecycle = lifecycle(remote);

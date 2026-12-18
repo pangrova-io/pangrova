@@ -356,6 +356,27 @@ class PangrovaShuffleCoordinatorTest {
         }
     }
 
+    @Test
+    void reattachedObserverReceivesTheSameCachedAllocationWithoutAnotherRegistration() throws Exception {
+        var service = new RecordingShuffleService();
+        var request = registration("reuse-observed-allocation", 2, 2, 3, 1L);
+        var first = new AtomicInteger();
+        var second = new AtomicInteger();
+        var original = countingEvidence(first);
+        try (var running = RunningService.start(service); var manager = manager(running.port())) {
+            manager.bindDurableEvidence(request.queryId(), original);
+            var handle = manager.registerShuffle(request);
+            manager.releaseEvidence(request.queryId(), original);
+            manager.bindDurableEvidence(request.queryId(), countingEvidence(second));
+
+            assertThat(manager.registerShuffle(request).shuffleId()).isEqualTo(handle.shuffleId());
+            assertThat(manager.registerShuffle(request).shuffleId()).isEqualTo(handle.shuffleId());
+            assertThat(first.get()).isEqualTo(1);
+            assertThat(second.get()).isEqualTo(1);
+            assertThat(service.registrations).hasSize(1);
+        }
+    }
+
     private static ShuffleLifecycleEvidence countingEvidence(AtomicInteger observed) {
         return new ShuffleLifecycleEvidence() {
             @Override

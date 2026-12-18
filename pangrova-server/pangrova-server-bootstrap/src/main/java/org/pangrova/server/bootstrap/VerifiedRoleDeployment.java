@@ -93,6 +93,17 @@ public final class VerifiedRoleDeployment {
         return Map.copyOf(roles);
     }
 
+    /** Verifies the independent original unissued compute role; never accepts result-only evidence. */
+    public static VerifiedRole verifiedOriginalAdaptiveContinuation(Path key, Path manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.REMOTE_ORIGINAL_ADAPTIVE_CONTINUATION;
+        var proof = verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
+        if (proof == null) {
+            throw new GeneralSecurityException("Missing independent original unissued compute acceptance");
+        }
+        return proof;
+    }
+
     /** Verifies only the separate original result continuation role on the running Coordinator. */
     public static VerifiedRole verifiedOriginalResultContinuation(Path key, Path manifest, Path coordinator)
             throws IOException, GeneralSecurityException {

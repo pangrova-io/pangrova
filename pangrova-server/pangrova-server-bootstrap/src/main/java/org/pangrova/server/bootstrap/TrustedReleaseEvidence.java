@@ -93,7 +93,8 @@ public final class TrustedReleaseEvidence {
                         LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION, FILE_FROZEN_STAGE_READ,
                         FILE_RETAINED_STAGE_QUERY_READ, FILE_STAGE_DISPLACED_RETIREMENT,
                         FILE_FROZEN_NATIVE_CHILD, LANCE_COMPACT_RECORDED_PLANNER, LANCE_COMPACT_FINAL_PRODUCER,
-                        LANCE_COMPACT_FINAL_OBSERVER, REMOTE_ORIGINAL_RESULT_CONTINUATION -> 1;
+                        LANCE_COMPACT_FINAL_OBSERVER, REMOTE_ORIGINAL_RESULT_CONTINUATION,
+                        REMOTE_ORIGINAL_ADAPTIVE_CONTINUATION -> 1;
                 case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
                 case NATIVE_INDEX_VERSIONED_OUTPUT, NATIVE_INDEX_VERSIONED_READ, NATIVE_INDEX_EXACT_RETIREMENT,
                         OFFICIAL_SCALAR_INDEX_BUILD,
@@ -112,6 +113,11 @@ public final class TrustedReleaseEvidence {
                     && cohorts.stream().anyMatch(cohort ->
                             !cohort.matches("REMOTE:ORIGINAL_OUTPUT_V1:[a-z][a-z0-9-]*"))) {
                 throw new IllegalArgumentException("Expected the independent Remote original output cohort");
+            }
+            if (role == TrustedReleaseRole.REMOTE_ORIGINAL_ADAPTIVE_CONTINUATION
+                    && cohorts.stream().anyMatch(cohort ->
+                            !cohort.matches("REMOTE:ORIGINAL_UNISSUED_COMPUTE_V1:[a-z][a-z0-9-]*"))) {
+                throw new IllegalArgumentException("Expected the independent Remote original unissued compute cohort");
             }
             if (role == TrustedReleaseRole.NATIVE_INDEX_VERSIONED_OUTPUT && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("NATIVE_INDEX:VERSIONED_OUTPUT_V1:[0-9a-f]{64}"))) {

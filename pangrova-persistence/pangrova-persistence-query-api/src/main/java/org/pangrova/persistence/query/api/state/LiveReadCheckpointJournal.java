@@ -35,12 +35,55 @@ public interface LiveReadCheckpointJournal {
      */
     Optional<Checkpoint> observeLiveReadCheckpoint(ExecutionAnchor claim, String tenant, QueryAcceptanceRequest retry);
 
+    /** Observes the exact result frontier, including a completed adaptive cohort where supported. */
+    default Optional<Checkpoint> observeOriginalResultFrontier(
+            ExecutionAnchor claim, String tenant, QueryAcceptanceRequest retry) {
+        return observeLiveReadCheckpoint(claim, tenant, retry);
+    }
+
     /** Reports only whether waiting briefly for an authenticated retry is worthwhile; grants nothing. */
     boolean mayAwaitOriginalReadRetry(ExecutionAnchor claim);
 
     /** Persists one exact capability-free read intent under the same live recovery claim and original admission. */
     boolean prepareRecoveredReadIntent(ExecutionAnchor claim, String tenant, QueryAcceptanceRequest retry,
             Checkpoint witnessed, byte[] canonicalIntent);
+
+    /** Reserves a capability-free compute layout only. It may not issue or reopen a stage. */
+    default boolean reserveOriginalAdaptiveLayout(ExecutionAnchor claim, String tenant,
+            QueryAcceptanceRequest retry, Checkpoint witnessed, byte[] canonicalLayout) {
+        return false;
+    }
+
+    /** Reopens a reserved layout under a fresh authenticated recovery claim; grants no execution authority. */
+    default Optional<byte[]> reopenOriginalAdaptiveLayout(ExecutionAnchor claim, String tenant,
+            QueryAcceptanceRequest retry) {
+        return Optional.empty();
+    }
+
+    /** Reports whether an exact reserved layout is awaiting an authenticated retry; grants nothing. */
+    default boolean mayAwaitOriginalAdaptiveRetry(ExecutionAnchor claim) {
+        return false;
+    }
+
+    /** Persists the original bounded physical Shuffle grant scope before binding Worker capabilities. */
+    default boolean reserveOriginalAdaptiveShuffleIntent(ExecutionAnchor claim, String tenant,
+            QueryAcceptanceRequest retry, Checkpoint witnessed, byte[] canonicalLayout, byte[] registration,
+            byte[] canonicalIntent) {
+        return false;
+    }
+
+    /** Atomically attaches the exact outgoing allocation and a complete, previously untouched compute cohort. */
+    default boolean issueOriginalAdaptiveCompute(ExecutionAnchor claim, String tenant, QueryAcceptanceRequest retry,
+            Checkpoint witnessed, byte[] canonicalLayout, long generation, byte[] registration,
+            List<TaskStateEvent> cohort) {
+        return false;
+    }
+
+    /** Records a verified publication for the adaptive cohort's exact allocation under its issuing claim. */
+    default boolean publishOriginalAdaptiveCompute(ExecutionAnchor claim, String tenant, QueryAcceptanceRequest retry,
+            byte[] canonicalLayout, long generation, byte[] registration, byte[] verifiedPublication) {
+        return false;
+    }
 
     /** Atomically records only the previously untouched result cohort on the exact authenticated original read. */
     boolean issueRecoveredResult(ExecutionAnchor claim, String tenant, QueryAcceptanceRequest retry,

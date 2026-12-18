@@ -102,6 +102,51 @@ class LiveQueryResultRecoveryPreparationTest {
                 .hasMessageContaining("content differs");
     }
 
+    @Test
+    void coalescedProducerRosterAndLogicalShuffleWidthAreIndependentlyFrozen() throws Exception {
+        var graph = UnissuedQueryResultFrontierTest.frozenResult();
+        var retry = UnissuedQueryResultFrontierTest.admission();
+        int stage = graph.transfers().get(0).upstreamStageId();
+        String source = "lake.raw.source";
+        var selected = new SnapshotReadFence(source, 17, "original", "1".repeat(64), "2".repeat(64));
+        var original = LiveQueryRecoveryCheckpoint.capture(
+                UUID.randomUUID(), selected, graph, Map.of(source, PolicySnapshot.empty()));
+        var issued = OriginalQueryIssuedProducersTest.issued(retry.queryId(), stage, "coalesced", 0, 3, true);
+        var originalOwner = new ShuffleExecutionOwner("leader", "incarnation", 4);
+        byte[] roster = ShuffleProducerSetChecksum.forContiguousPartitions(retry.queryId(), stage, 3, 1);
+        var registration = new ShuffleRegistration(retry.queryId(), stage, 4, 0, false, 3, 1, roster);
+        var allocation = new Allocation("original-coalesced", ShuffleProviderDescriptor.of("pangrova", 1,
+                new byte[] {1}));
+        var witness = LiveQueryShuffleWitness.registered(graph.sha256(), registration, allocation, originalOwner);
+        var receipt = adaptiveReceipt(witness, "a".repeat(64));
+        var slot = new AtomicReference<ShuffleEvidence>();
+        new OriginalQueryShuffleJournal((s, epoch, registered, committed) -> {
+            slot.set(new ShuffleEvidence(registered, committed));
+            return true;
+        }).recordPublication(witness.finalized(originalOwner, receipt, new byte[] {1}));
+        var checkpoint = new Checkpoint(original.admissionEvent(), original.encode(),
+                Map.of(new ShuffleAttempt(stage, 3), slot.get()), List.of(issued), RecoveredTaskDrainOutcome.CONFIRMED);
+        var cohort = OriginalQueryIssuedProducers.require(retry.queryId(), stage, checkpoint.originalIssuances());
+        assertThat(cohort.count()).isEqualTo(1);
+
+        var stored = OriginalQueryShuffleReplay.require(checkpoint, original, retry.queryId(), cohort, 4);
+        assertThat(stored.registration().partitionCount()).isEqualTo(4);
+        stored.requireRecoveredReceipt(receipt);
+        assertThatThrownBy(() -> OriginalQueryShuffleReplay.require(
+                checkpoint, original, retry.queryId(), cohort, 1)).hasMessageContaining("original producer attempt");
+        assertThatThrownBy(() -> stored.requireRecoveredReceipt(adaptiveReceipt(witness, "e".repeat(64))))
+                .hasMessageContaining("content differs");
+    }
+
+    private static ShuffleCommitReceipt adaptiveReceipt(LiveQueryShuffleWitness witness, String firstRange) {
+        var split = new ShuffleCommitReceipt.Partition(1, 16, 2, "c".repeat(64), List.of(
+                new ShuffleCommitReceipt.ReadRange(0, 1, 8, 1, firstRange),
+                new ShuffleCommitReceipt.ReadRange(1, 2, 8, 1, "b".repeat(64))));
+        var empty = new ShuffleCommitReceipt.Partition(-1, 0, 0, "d".repeat(64));
+        return new ShuffleCommitReceipt(witness.publication(), 1, witness.producerSetSha256(),
+                Map.of(0, split, 1, empty, 2, empty, 3, empty));
+    }
+
     private static void requireBoundOriginalOutput(LiveQueryRecoveryAdmission retry, Checkpoint checkpoint,
             LiveQueryResultRecoveryPreparation.VerifiedInputs verified, ShuffleCommitReceipt finalized,
             ShuffleExecutionOwner successor) {

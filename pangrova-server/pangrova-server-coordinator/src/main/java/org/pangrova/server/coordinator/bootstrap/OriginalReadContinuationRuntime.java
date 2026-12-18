@@ -1,6 +1,10 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.RetainedQueryRecoveryPlanner;
+import org.pangrova.common.client.result.ResultEndpoint;
+import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.shuffle.api.ShuffleCommitReceipt;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal;
@@ -10,14 +14,24 @@ import org.pangrova.shuffle.api.coordinator.RecoverableShuffleControl;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.Optional;
+import java.time.Instant;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import static org.pangrova.server.coordinator.bootstrap.RecoveredTaskDrainPoll.ContinuationOutcome;
 
 record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dispatcher,
         QueryDurableRecovery cleanup, LiveReadCheckpointJournal journal,
-        CatalogRegistry catalogs, RecoverableShuffleControl provider, CoordinatorOriginalResultRelease release)
+        CatalogRegistry catalogs, RecoverableShuffleControl provider, CoordinatorOriginalResultRelease release,
+        Optional<CoordinatorOriginalAdaptiveRelease> adaptive, ScheduledExecutorService deadlines, Executor submit)
         implements RecoveredTaskDrainPoll.OrdinaryReadContinuation {
+    private static final long EXIT_RETRY_DELAY_MS = 50;
+    private static final long MAX_EXIT_WAIT_SECONDS = 10;
+
     OriginalReadContinuationRuntime {
         Objects.requireNonNull(manager);
         Objects.requireNonNull(dispatcher);
@@ -26,38 +40,117 @@ record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dis
         Objects.requireNonNull(catalogs);
         Objects.requireNonNull(provider);
         Objects.requireNonNull(release);
+        Objects.requireNonNull(adaptive);
+        Objects.requireNonNull(deadlines);
+        Objects.requireNonNull(submit);
+        adaptive.ifPresent(qualified -> {
+            if (!release.equals(qualified.output())) {
+                throw new IllegalArgumentException("Adaptive handoff must use the same deployed output role");
+            }
+        });
     }
 
     @Override public boolean mayAwaitRetry(ExecutionAnchor claim) {
-        return journal.mayAwaitOriginalReadRetry(claim);
+        return journal.mayAwaitOriginalReadRetry(claim)
+                || adaptive.isPresent() && journal.mayAwaitOriginalAdaptiveRetry(claim);
     }
 
     @Override public ContinuationOutcome visit(ExecutionAnchor claim, QueryManager.OrdinaryQueryRetry retry) {
-        final Optional<org.pangrova.coordinator.query.execution.dispatch.dag.control
-                .RetainedQueryRecoveryPlanner.Prepared> plan;
         try {
-            plan = dispatcher.prepareRecoveredOrdinaryOutput(claim, retry, journal, catalogs, provider);
+            if (adaptive.isPresent()) {
+                var candidate = dispatcher.prepareRecoveredAdaptiveCompute(claim, retry, journal, catalogs, provider);
+                if (candidate.isPresent()) {
+                    var exact = candidate.orElseThrow();
+                    var role = adaptive.orElseThrow();
+                    return attach(claim, retry, (state, committed, result) ->
+                            dispatcher.continueOriginalCompute(state, exact, provider, role::supports, committed)
+                                    .thenCompose(receipt -> continueAfterCompute(
+                                            claim, retry, state, receipt, result)));
+                }
+            }
+            var plan = dispatcher.prepareRecoveredOrdinaryOutput(claim, retry, journal, catalogs, provider);
+            if (plan.isEmpty()) return ContinuationOutcome.UNSUPPORTED;
+            return attach(claim, retry, (state, committed, result) ->
+                    dispatchResult(state, plan.orElseThrow(), committed, result));
         } catch (IOException waitingOnWitness) {
             return ContinuationOutcome.TEMPORARILY_UNAVAILABLE;
-        }
-        if (plan.isEmpty()) return ContinuationOutcome.UNSUPPORTED;
-        var exact = plan.orElseThrow();
-        try {
-            var issued = manager.continueRecoveredRead(claim, retry, (state, committed, result) ->
-                    dispatcher.continueOriginalResult(state, exact, release::supports, committed, endpoint -> {
-                        var secure = org.pangrova.common.client.enums.ResultProtocol.GRPC_TLS;
-                        if (!secure.value().equals(endpoint.protocol())) {
-                            throw new IllegalStateException("Original result requires the qualified mutual-TLS stream");
-                        }
-                        result.accept(endpoint);
-                    }),
-                    owner -> cleanup.cleanupJoinedResult(owner, journal));
-            // Entry uses the synchronous commit boundary, not the Worker ACK or end of the user stream.
-            return issued.toCompletableFuture().getNow(false) ? ContinuationOutcome.STARTED
-                    : ContinuationOutcome.TEMPORARILY_UNAVAILABLE;
         } catch (CompletionException unavailableOrUncertain) {
             // A transient or ambiguous admission may still own its journaled attempt. Never terminalize it here.
             return ContinuationOutcome.TEMPORARILY_UNAVAILABLE;
         }
     }
+
+    private ContinuationOutcome attach(ExecutionAnchor claim, QueryManager.OrdinaryQueryRetry retry,
+            QueryManager.RecoveredReadDispatch dispatch) {
+        var issued = manager.continueRecoveredRead(claim, retry, dispatch,
+                owner -> cleanup.cleanupJoinedResult(owner, journal));
+        // This synchronous boundary is durable issuance, not Worker ACK or end of the user stream.
+        return issued.toCompletableFuture().getNow(false) ? ContinuationOutcome.STARTED
+                : ContinuationOutcome.TEMPORARILY_UNAVAILABLE;
+    }
+
+    private java.util.concurrent.CompletionStage<?> dispatchResult(QueryStateMachine state,
+            RetainedQueryRecoveryPlanner.Prepared plan, Runnable committed, Consumer<ResultEndpoint> result) {
+        return dispatcher.continueOriginalResult(state, plan, release::supports, committed, endpoint -> {
+            var secure = org.pangrova.common.client.enums.ResultProtocol.GRPC_TLS;
+            if (!secure.value().equals(endpoint.protocol())) {
+                throw new IllegalStateException("Original result requires the qualified mutual-TLS stream");
+            }
+            result.accept(endpoint);
+        });
+    }
+
+    private CompletableFuture<Object> continueAfterCompute(ExecutionAnchor claim, QueryManager.OrdinaryQueryRetry retry,
+            QueryStateMachine state, ShuffleCommitReceipt receipt, Consumer<ResultEndpoint> result) {
+        var handoff = new CompletableFuture<Object>();
+        long waitThrough = System.nanoTime() + TimeUnit.SECONDS.toNanos(MAX_EXIT_WAIT_SECONDS);
+        advance(claim, retry, state, receipt, result, handoff, waitThrough, 0);
+        return handoff;
+    }
+
+    private void advance(ExecutionAnchor claim, QueryManager.OrdinaryQueryRetry retry, QueryStateMachine state,
+            ShuffleCommitReceipt receipt, Consumer<ResultEndpoint> result, CompletableFuture<Object> handoff,
+            long waitThrough, long delayMs) {
+        try {
+            deadlines.schedule(() -> {
+                try {
+                    submit.execute(() -> checkOriginalExit(claim, retry, state, receipt, result, handoff, waitThrough));
+                } catch (RuntimeException rejected) {
+                    handoff.completeExceptionally(rejected);
+                }
+            }, delayMs, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException rejected) {
+            handoff.completeExceptionally(rejected);
+        }
+    }
+
+    private void checkOriginalExit(ExecutionAnchor claim, QueryManager.OrdinaryQueryRetry retry,
+            QueryStateMachine state, ShuffleCommitReceipt receipt, Consumer<ResultEndpoint> result,
+            CompletableFuture<Object> handoff,
+            long waitThrough) {
+        if (handoff.isDone()) return;
+        if (state.isTerminal() || !claim.expiresAt().isAfter(Instant.now())
+                || System.nanoTime() - waitThrough >= 0) {
+            handoff.completeExceptionally(new IllegalStateException(
+                    "Original adaptive exit was not confirmed in time"));
+            return;
+        }
+        try {
+            var next = dispatcher.prepareResultAfterRecoveredCompute(
+                    claim, retry, journal, catalogs, provider, receipt);
+            if (next.isEmpty()) {
+                // Native terminal report publication can persist the drain after the stage completion callback returns.
+                advance(claim, retry, state, receipt, result, handoff, waitThrough, EXIT_RETRY_DELAY_MS);
+                return;
+            }
+            // The same QueryStateMachine was registered by COMPUTE. Only the result issuance is newly journaled.
+            dispatchResult(state, next.orElseThrow(), () -> { }, result).whenComplete((value, failure) -> {
+                if (failure == null) handoff.complete(value);
+                else handoff.completeExceptionally(failure);
+            });
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            handoff.completeExceptionally(failure);
+        }
+    }
+
 }

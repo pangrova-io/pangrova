@@ -79,9 +79,11 @@ public final class PangrovaCoordinatorMain {
             CoordinatorRetainedStageFileDeployment.load(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
                     .ifPresent(bootstrap::configureRetainedStageFileRead);
-            CoordinatorOriginalResultRelease.load(args,
-                    VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
-                    .ifPresent(bootstrap::configureOriginalResultContinuation);
+            var coordinatorArtifact = VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class);
+            var originalResult = CoordinatorOriginalResultRelease.load(args, coordinatorArtifact);
+            originalResult.ifPresent(bootstrap::configureOriginalResultContinuation);
+            CoordinatorOriginalAdaptiveRelease.load(args, coordinatorArtifact, originalResult)
+                    .ifPresent(bootstrap::configureOriginalAdaptiveContinuation);
             configureLanceOssOverwrite(args, bootstrap,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class));
             CoordinatorNativeIndexOutputDeployment.load(args,
@@ -102,7 +104,8 @@ public final class PangrovaCoordinatorMain {
                 Thread.currentThread().interrupt();
                 bootstrap.shutdown();
             }
-        } catch (Exception e) {
+        } catch (java.io.IOException | java.net.URISyntaxException | java.security.GeneralSecurityException
+                | RuntimeException e) {
             LOG.error("event=coordinator_startup_failed error={}", e.getMessage(), e);
             System.exit(1);
         }

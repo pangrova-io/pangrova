@@ -4,6 +4,8 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal.Checkpoint;
+import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal.DrainReceipt;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
@@ -20,6 +22,7 @@ import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 import javax.sql.DataSource;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -280,6 +283,323 @@ class JournalLiveReadCheckpointIntegrationTest {
         }
     }
 
+    @Test
+    void adaptiveLayoutReservationCommitsOneImmutableProposalWithoutIssuingTasks() throws Exception {
+        var db = SharedPostgresContainer.isolatedDataSource("adaptive_compute_election");
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").load().migrate();
+        String url;
+        try (var connection = db.getConnection()) {
+            url = connection.getMetaData().getURL();
+        }
+        var anchors = new JdbcExecutionAnchorStore(db);
+        var owner = anchors.tryAcquire("adaptive-election", "coordinator", "first", LEASE).orElseThrow();
+        var retry = new QueryAcceptanceRequest("reader", "1".repeat(64), "e".repeat(64));
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", url, 50, 20, 24, 50_000))) {
+            var event = accept(journal, owner, retry.idempotencyKeyDigest());
+            primeAdaptivePredecessor(journal, owner, event);
+            assertThat(anchors.yield(owner)).isTrue();
+            var next = anchors.tryAcquire(owner.executionId(), "coordinator", "next", LEASE).orElseThrow();
+            var beforeDrain = journal.observeLiveReadCheckpoint(next, "tenant", retry).orElseThrow();
+            byte[] candidate = adaptiveProposal(event, retry, "7".repeat(64));
+            byte[] alternative = adaptiveProposal(event, retry, "8".repeat(64));
+            assertThat(journal.reserveOriginalAdaptiveLayout(next, "tenant", retry, beforeDrain, candidate)).isFalse();
+            var pending = journal.pendingTaskDrains(next, 0).get(0);
+            assertThat(journal.retainTaskDrains(next, List.of(new DrainReceipt(pending.rowId(), new byte[] {1}))))
+                    .isTrue();
+            var observed = journal.observeLiveReadCheckpoint(next, "tenant", retry).orElseThrow();
+            assertThat(journal.reserveOriginalAdaptiveLayout(owner, "tenant", retry, observed, candidate)).isFalse();
+            assertThat(journal.reserveOriginalAdaptiveLayout(next, "wrong-tenant", retry, observed, candidate))
+                    .isFalse();
+            assertThat(journal.reserveOriginalAdaptiveLayout(next, "tenant", retry, beforeDrain, candidate)).isFalse();
+            byte[] winner = electAdaptiveProposal(journal, next, retry, observed, candidate, alternative);
+            assertThat(journal.mayAwaitOriginalReadRetry(next)).isFalse();
+            assertThat(journal.mayAwaitOriginalAdaptiveRetry(next)).isTrue();
+            assertThat(journal.mayAwaitOriginalAdaptiveRetry(owner)).isFalse();
+            var retained = adaptiveReservationBytes(db, next, event);
+            assertThat(retained).containsExactly(winner);
+            assertThat(journal.reopenOriginalAdaptiveLayout(next, "tenant", retry).orElseThrow())
+                    .containsExactly(winner);
+            assertThat(journal.reopenOriginalAdaptiveLayout(next, "wrong-tenant", retry)).isEmpty();
+            assertThat(journal.reopenOriginalAdaptiveLayout(next, "tenant",
+                    new QueryAcceptanceRequest("another-reader", retry.idempotencyKeyDigest(),
+                            retry.requestFingerprint()))).isEmpty();
+            assertThat(journal.reopenOriginalAdaptiveLayout(owner, "tenant", retry)).isEmpty();
+            assertThat(journal.reserveOriginalAdaptiveLayout(next, "tenant", retry, observed, winner)).isTrue();
+            assertThat(journal.observeLiveReadCheckpoint(next, "tenant", retry).orElseThrow().originalIssuances())
+                    .containsExactlyElementsOf(observed.originalIssuances());
+            assertThat(anchors.yield(next)).isTrue();
+            var third = anchors.tryAcquire(owner.executionId(), "coordinator", "third", LEASE).orElseThrow();
+            assertThat(journal.reopenOriginalAdaptiveLayout(next, "tenant", retry)).isEmpty();
+            assertThat(journal.mayAwaitOriginalAdaptiveRetry(next)).isFalse();
+            assertThat(journal.mayAwaitOriginalAdaptiveRetry(third)).isTrue();
+            assertThat(journal.reopenOriginalAdaptiveLayout(third, "tenant", retry).orElseThrow())
+                    .containsExactly(winner);
+            assertExactProspectiveComputeIssuance(third, winner);
+            assertDurableComputeIssuanceStopsReplan(anchors, journal, third, retry, winner);
+        }
+    }
+
+    @Test
+    void adaptiveComputeIssuanceCommitsTheReservedAllocationAndExactTasksTogether() throws Exception {
+        verifyAdaptiveComputeHandoff(false);
+    }
+
+    @Test
+    void completedAdaptiveComputeOnlyHandsOffToTheOriginalReadOnlyResultAndRetiresBothCohorts() throws Exception {
+        verifyAdaptiveComputeHandoff(true);
+    }
+
+    private static void verifyAdaptiveComputeHandoff(boolean finishResult) throws Exception {
+        var db = SharedPostgresContainer.isolatedDataSource(
+                finishResult ? "adaptive_result_handoff" : "adaptive_compute_issuance");
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").load().migrate();
+        String url;
+        try (var connection = db.getConnection()) {
+            url = connection.getMetaData().getURL();
+        }
+        var anchors = new JdbcExecutionAnchorStore(db);
+        var first = anchors.tryAcquire(
+                finishResult ? "adaptive-cohort-with-result" : "adaptive-cohort", "coordinator", "first", LEASE)
+                .orElseThrow();
+        var retry = new QueryAcceptanceRequest("reader", finishResult ? "ab".repeat(32) : "2".repeat(64), "e".repeat(64));
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", url, 50, 20, 24, 50_000))) {
+            var event = accept(journal, first, retry.idempotencyKeyDigest());
+            primeAdaptivePredecessor(journal, first, event);
+            assertThat(anchors.yield(first)).isTrue();
+            var second = anchors.tryAcquire(first.executionId(), "coordinator", "second", LEASE).orElseThrow();
+            var pending = journal.pendingTaskDrains(second, 0).get(0);
+            assertThat(journal.retainTaskDrains(second, List.of(new DrainReceipt(pending.rowId(), new byte[] {1}))))
+                    .isTrue();
+            var observed = journal.observeLiveReadCheckpoint(second, "tenant", retry).orElseThrow();
+            assertThat(journal.mayAwaitOriginalAdaptiveRetry(second)).isTrue();
+            assertThat(journal.mayAwaitOriginalAdaptiveRetry(first)).isFalse();
+            var selected = adaptiveProposal(event, retry, "7".repeat(64));
+            var other = adaptiveProposal(event, retry, "8".repeat(64));
+            var registration = assertExactProspectiveComputeIssuance(second, selected);
+            var task = resultAttempt(second, 1, "single-compute-task");
+            var cohort = List.of(task);
+            byte[] publication = CanonicalJsonMapper.writeValueAsBytes(
+                    Map.of("contentSha256", "9".repeat(64), "wireSha256", "a".repeat(64)));
+            assertThat(journal.publishOriginalAdaptiveCompute(second, "tenant", retry,
+                    selected, 1, registration, publication)).isFalse();
+            assertThat(journal.issueOriginalAdaptiveCompute(second, "tenant", retry, observed,
+                    selected, 1, registration, cohort)).isFalse();
+            assertThat(journal.reserveOriginalAdaptiveLayout(second, "tenant", retry, observed, selected)).isTrue();
+            assertThat(journal.issueOriginalAdaptiveCompute(second, "tenant", retry, observed,
+                    selected, 1, registration, cohort)).isFalse();
+            var seal = org.pangrova.protocol.v2.TaskAdmissionSealRequest.parseFrom(task.issuance().admissionSeal());
+            var part = new org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent.PartitionIntent(
+                    0, task.issuance().drainIdentity().attemptSha256(), seal.getDeadlineEpochMs(), List.of("frozen-input"));
+            var intent = new org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent(second.executionId(),
+                    second.ownerId(), second.ownerIncarnation(), second.fencingToken(), 1, 1,
+                    "same-original-compute-output", List.of(part)).encode();
+            assertThat(journal.reserveOriginalAdaptiveShuffleIntent(second, "tenant", retry, observed,
+                    other, registration, intent)).isFalse();
+            assertThat(journal.reserveOriginalAdaptiveShuffleIntent(second, "tenant", retry, observed,
+                    selected, registration, intent)).isTrue();
+            assertThat(journal.issueOriginalAdaptiveCompute(second, "tenant", retry, observed,
+                    selected, 1, registration, cohort)).isTrue();
+            assertThat(journal.issueOriginalAdaptiveCompute(second, "tenant", retry, observed,
+                    selected, 1, registration, cohort)).isFalse();
+            var exactIntent = org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent.decode(intent);
+            assertAdaptiveExitCohort(db, second, exactIntent, false);
+            assertThat(journal.observeOriginalResultFrontier(second, "tenant", retry)).isEmpty();
+            verifyCurrentResultExit(db, journal, second, task);
+            assertAdaptiveExitCohort(db, second, exactIntent, true);
+            assertAdaptiveExitCohort(db, first, exactIntent, false);
+            assertThat(journal.observeOriginalResultFrontier(second, "tenant", retry)).isEmpty();
+            assertThat(journal.publishOriginalAdaptiveCompute(second, "wrong-tenant", retry,
+                    selected, 1, registration, publication)).isFalse();
+            assertThat(journal.publishOriginalAdaptiveCompute(second, "tenant", retry,
+                    selected, 2, registration, publication)).isFalse();
+            assertThat(journal.publishOriginalAdaptiveCompute(second, "tenant", retry,
+                    selected, 1, registration, publication)).isTrue();
+            assertThat(journal.publishOriginalAdaptiveCompute(second, "tenant", retry,
+                    selected, 1, registration, publication)).isTrue();
+            assertThat(journal.observeOriginalResultFrontier(second, "wrong-tenant", retry)).isEmpty();
+            assertThat(journal.observeOriginalResultFrontier(second, "tenant", retry)).hasValueSatisfying(frontier ->
+                    assertThat(frontier.originalIssuances()).contains(task));
+            byte[] different = CanonicalJsonMapper.writeValueAsBytes(
+                    Map.of("contentSha256", "8".repeat(64), "wireSha256", "a".repeat(64)));
+            assertThat(journal.publishOriginalAdaptiveCompute(second, "tenant", retry,
+                    selected, 1, registration, different)).isFalse();
+            if (finishResult) {
+                verifyAdaptiveResultFinish(db, journal, second, retry);
+                return;
+            }
+            var beforeLoss = journal.observeOriginalResultFrontier(second, "tenant", retry).orElseThrow();
+            var oldOutput = resultAttempt(second, 2, "unissued-before-next-owner");
+            assertThat(journal.prepareRecoveredReadIntent(second, "tenant", retry, beforeLoss,
+                    adaptiveResultIntent(second, oldOutput))).isTrue();
+            assertThat(anchors.yield(second)).isTrue();
+            var third = anchors.tryAcquire(first.executionId(), "coordinator", "third", LEASE).orElseThrow();
+            assertThat(journal.issueRecoveredResult(second, "tenant", retry, beforeLoss, 2, List.of(oldOutput))).isFalse();
+            assertThat(journal.publishOriginalAdaptiveCompute(third, "tenant", retry,
+                    selected, 1, registration, publication)).isFalse();
+            var reopened = journal.observeLiveReadCheckpoint(third, "tenant", retry).orElseThrow();
+            assertThat(reopened.originalIssuances()).contains(task).noneMatch(t -> t.stageId() == 2);
+            var slot = new org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal.ShuffleAttempt(1, 1);
+            assertThat(reopened.shuffle().get(slot).registration()).containsExactly(registration);
+            assertThat(reopened.shuffle().get(slot).publication()).containsExactly(publication);
+            assertThat(journal.mayAwaitOriginalAdaptiveRetry(third)).isTrue();
+            assertThat(journal.observeOriginalResultFrontier(third, "other-tenant", retry)).isEmpty();
+            assertThat(journal.observeOriginalResultFrontier(third, "tenant", retry)).hasValueSatisfying(frontier ->
+                    assertThat(frontier.originalIssuances()).contains(task));
+            verifyAdaptiveResultFinish(db, journal, third, retry);
+        }
+    }
+
+    private static void verifyAdaptiveResultFinish(DataSource db, JdbcQueryStateJournal journal,
+            ExecutionAnchor owner, QueryAcceptanceRequest retry) throws Exception {
+        var frontier = journal.observeOriginalResultFrontier(owner, "tenant", retry).orElseThrow();
+        var result = resultAttempt(owner, 2, "only-original-output");
+        byte[] intent = adaptiveResultIntent(owner, result);
+        assertThat(journal.issueRecoveredResult(owner, "tenant", retry, frontier, 2, List.of(result))).isFalse();
+        assertThat(journal.prepareRecoveredReadIntent(owner, "tenant", retry, frontier, intent)).isTrue();
+        assertThat(journal.issueRecoveredResult(owner, "tenant", retry, frontier, 2, List.of(result))).isTrue();
+        assertThat(journal.issueRecoveredResult(owner, "tenant", retry, frontier, 2, List.of(result))).isFalse();
+        verifyCurrentResultExit(db, journal, owner, result);
+        var terminal = new org.pangrova.query.api.journal.QueryStateEvent(
+                JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()), owner.executionId(),
+                null, null, "FINISHED", null, null,
+                new org.pangrova.query.api.journal.QueryTerminalOutcome(
+                        org.pangrova.common.enums.ResultDisposition.UNAVAILABLE, null, null));
+        journal.appendOwnedTerminalSync(terminal, owner);
+        assertThat(journal.confirmJoinedResultDrains(owner)).isEqualTo(RecoveredTaskDrainOutcome.CONFIRMED);
+    }
+
+    private static byte[] adaptiveResultIntent(ExecutionAnchor owner, TaskStateEvent result) throws Exception {
+        var seal = org.pangrova.protocol.v2.TaskAdmissionSealRequest.parseFrom(result.issuance().admissionSeal());
+        var part = new org.pangrova.protocol.catalog.OriginalResultReadIntent.PartitionIntent(
+                0, result.issuance().drainIdentity().attemptSha256(), seal.getDeadlineEpochMs(),
+                List.of("same-original-compute-output"));
+        return new org.pangrova.protocol.catalog.OriginalResultReadIntent(
+                owner.executionId(), owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(),
+                2, List.of(part)).encode();
+    }
+
+    private static void assertAdaptiveExitCohort(DataSource db, ExecutionAnchor claim,
+            org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent intent, boolean complete) throws Exception {
+        try (var connection = db.getConnection()) {
+            connection.setAutoCommit(false);
+            assertThat(!JournalRecoveredResultDrainSql.successfulAdaptiveExitRows(connection, claim, intent).isEmpty())
+                    .isEqualTo(complete);
+            connection.rollback();
+        }
+    }
+
+    private static byte[] assertExactProspectiveComputeIssuance(ExecutionAnchor owner, byte[] layoutBytes)
+            throws Exception {
+        var layout = org.pangrova.protocol.catalog.OriginalAdaptiveLayoutHeader.inspect(layoutBytes);
+        var producers = org.pangrova.protocol.shuffle.codec.ShuffleProducerSetChecksum.forContiguousPartitions(
+                owner.executionId(), layout.computeStage(), 1, 1);
+        String allocation = "same-original-compute-output";
+        byte[] registration = CanonicalJsonMapper.writeValueAsBytes(Map.of("graphSha256", layout.graphSha256(),
+                "publication", Map.of("queryId", owner.executionId(), "stageId", layout.computeStage(),
+                        "generation", 1, "allocationId", allocation),
+                "allocation", Map.of("shuffleId", allocation), "issuingOwner", Map.of("ownerId", owner.ownerId(),
+                        "ownerIncarnation", owner.ownerIncarnation(), "fencingToken", owner.fencingToken()),
+                "partitionCount", 1, "producerCount", 1,
+                "producerSetSha256", java.util.HexFormat.of().formatHex(producers)));
+        var positive = List.of(resultAttempt(owner, layout.computeStage(), "prospective-compute-part", 0));
+        assertThat(JournalOriginalAdaptiveLayoutEvidence.matchesIssuance(owner, layout, 1, registration, positive))
+                .isTrue();
+        assertThat(JournalOriginalAdaptiveLayoutEvidence.matchesIssuance(owner, layout, 2, registration, positive))
+                .isFalse();
+        var wrongPartition = List.of(resultAttempt(owner, layout.computeStage(), "wrong-ordinal", 1));
+        assertThat(JournalOriginalAdaptiveLayoutEvidence.matchesIssuance(
+                owner, layout, 1, registration, wrongPartition)).isFalse();
+        return registration;
+    }
+
+    private static void assertDurableComputeIssuanceStopsReplan(JdbcExecutionAnchorStore anchors,
+            JdbcQueryStateJournal journal, ExecutionAnchor owner, QueryAcceptanceRequest retry, byte[] saved) {
+        // Persist the first ordinary cohort without sending any Worker requests. One later partition is untouched.
+        int capacity = org.pangrova.persistence.query.api.state.QueryStateJournal.MAX_TASK_ISSUANCE_BATCH;
+        var stageCandidates = java.util.stream.IntStream.range(0, capacity + 1)
+                .mapToObj(i -> resultAttempt(owner, 1, "adaptive-part-" + i, i)).toList();
+        var committed = stageCandidates.subList(0, capacity);
+        journal.appendTaskIssuancesSync(committed);
+        assertThat(journal.reopenOriginalAdaptiveLayout(owner, "tenant", retry)).isEmpty();
+        assertThat(anchors.yield(owner)).isTrue();
+        var takeover = anchors.tryAcquire(owner.executionId(), "coordinator", "fourth", LEASE).orElseThrow();
+        var toDrain = journal.pendingTaskDrains(takeover, 0);
+        assertThat(toDrain).extracting(attempt -> attempt.event().taskId())
+                .containsExactlyElementsOf(committed.stream().map(TaskStateEvent::taskId).toList());
+        assertThat(journal.retainTaskDrains(takeover, toDrain.stream()
+                .map(attempt -> new DrainReceipt(attempt.rowId(), new byte[] {1})).toList())).isTrue();
+        var observed = journal.observeLiveReadCheckpoint(takeover, "tenant", retry).orElseThrow();
+        assertThat(observed.observedDrain()).isEqualTo(RecoveredTaskDrainOutcome.CONFIRMED);
+        assertThat(journal.mayAwaitOriginalAdaptiveRetry(takeover)).isFalse();
+        assertThat(journal.reopenOriginalAdaptiveLayout(takeover, "tenant", retry)).isEmpty();
+        assertThat(journal.reserveOriginalAdaptiveLayout(takeover, "tenant", retry, observed, saved)).isFalse();
+    }
+
+    private static void primeAdaptivePredecessor(JdbcQueryStateJournal journal, ExecutionAnchor owner, UUID event)
+            throws Exception {
+        String graph = "b".repeat(64);
+        var checkpoint = CanonicalJsonMapper.writeValueAsBytes(Map.of(
+                "graphSha256", graph, "resultStage", 2, "resultPartitions", 1, "resultProducers", List.of(1),
+                "adaptivePolicy", Map.of("enabled", true)));
+        var registered = CanonicalJsonMapper.writeValueAsBytes(Map.of("graphSha256", graph, "publication",
+                Map.of("queryId", owner.executionId(), "stageId", 0, "generation", 1, "allocationId", "frozen-input")));
+        var committed = CanonicalJsonMapper.writeValueAsBytes(Map.of(
+                "contentSha256", "c".repeat(64), "wireSha256", "d".repeat(64)));
+        assertThat(journal.freezeLiveReadCheckpoint(owner, event, checkpoint)).isTrue();
+        assertThat(journal.recordOriginalShuffle(owner, event, 0, 1, registered, null)).isTrue();
+        issue(journal, owner);
+        assertThat(journal.recordOriginalShuffle(owner, event, 0, 1, registered, committed)).isTrue();
+    }
+
+    private static byte[] adaptiveProposal(UUID event, QueryAcceptanceRequest retry, String compute) throws Exception {
+        return CanonicalJsonMapper.writeValueAsBytes(Map.of(
+                "admission", event.toString(), "graphSha256", "b".repeat(64), "requestSha256", retry.requestFingerprint(),
+                "computeStage", 1, "computeSha256", compute, "terminalStage", 2, "originalPartitions", 4,
+                "optimizer", Map.of("enabled", true), "consumers", List.of(Map.of(
+                        "partitions", Map.of("startInclusive", 0, "endExclusive", 4, "totalBytes", 10),
+                        "ranges", List.of())),
+                "inputs", List.of(Map.of("exchange", "hash-input", "producerStage", 0, "generation", 1,
+                        "allocation", "frozen-input", "receiptSha256", "f".repeat(64),
+                        "originalContentSha256", "c".repeat(64), "originalWireSha256", "d".repeat(64)))));
+    }
+
+    private static byte[] electAdaptiveProposal(JdbcQueryStateJournal journal, ExecutionAnchor next,
+            QueryAcceptanceRequest retry, Checkpoint observed, byte[] first, byte[] second) throws Exception {
+        var executor = Executors.newFixedThreadPool(2);
+        var start = new java.util.concurrent.CountDownLatch(1);
+        try {
+            var one = executor.submit(() -> {
+                start.await();
+                return journal.reserveOriginalAdaptiveLayout(next, "tenant", retry, observed, first);
+            });
+            var two = executor.submit(() -> {
+                start.await();
+                return journal.reserveOriginalAdaptiveLayout(next, "tenant", retry, observed, second);
+            });
+            start.countDown();
+            boolean won = one.get(10, TimeUnit.SECONDS);
+            assertThat(two.get(10, TimeUnit.SECONDS)).isNotEqualTo(won);
+            return won ? first : second;
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private static byte[] adaptiveReservationBytes(DataSource db, ExecutionAnchor claim, UUID event) throws Exception {
+        try (var connection = db.getConnection(); var read = connection.prepareStatement("""
+                SELECT original_adaptive_compute_layout, original_result_read_intent FROM query_state_journal
+                WHERE query_id = ? AND event_id = ? AND state = 'QUEUED'
+                """)) {
+            read.setString(1, claim.executionId());
+            read.setObject(2, event);
+            try (var row = read.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getBytes(2)).isNull();
+                return row.getBytes(1);
+            }
+        }
+    }
+
     private static void verifyResultRetirement(DataSource db, JdbcQueryStateJournal journal,
             ExecutionAnchor predecessor, ExecutionAnchor claim, TaskStateEvent result) throws Exception {
         assertThat(journal.confirmJoinedResultDrains(claim)).isEqualTo(RecoveredTaskDrainOutcome.PENDING_RECEIPTS);
@@ -366,12 +686,16 @@ class JournalLiveReadCheckpointIntegrationTest {
     }
 
     private static TaskStateEvent resultAttempt(ExecutionAnchor owner, int stage, String task) {
+        return resultAttempt(owner, stage, task, 0);
+    }
+
+    private static TaskStateEvent resultAttempt(ExecutionAnchor owner, int stage, String task, int partition) {
         var context = JournalEventContext.create(105, owner.ownerId());
         var execution = org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder()
                 .setOwnerId(owner.ownerId()).setOwnerIncarnation(owner.ownerIncarnation())
                 .setFencingToken(owner.fencingToken()).build();
         var attempt = org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setQueryOrJobId(owner.executionId())
-                .setStageId(stage).setPartitionId(0).setTaskId(task).setPlanEpoch(1).setFencingToken(1)
+                .setStageId(stage).setPartitionId(partition).setTaskId(task).setPlanEpoch(1).setFencingToken(1)
                 .setControlEpoch(1).setExecutionOwner(execution)
                 .setWorkerExecutionIdentity(org.pangrova.protocol.v2.WorkerExecutionIdentity.newBuilder()
                         .setAdmissionDomainId("00000000-0000-0000-0000-000000000001")

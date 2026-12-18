@@ -29,7 +29,8 @@ public final class LiveQueryCheckpointCapture {
     public static Optional<ShuffleLifecycleEvidence> retain(QueryStateMachine state, QuerySession session,
             PlannedQuery protectedQuery,
             FragmentedPlan fragments, SqlCompiler compiler, List<String> preOptNames,
-            Map<String, PolicySnapshot> observations, CatalogRegistry catalogs) {
+            Map<String, PolicySnapshot> observations, CatalogRegistry catalogs,
+            org.pangrova.planner.adaptivequery.AdaptiveQueryConfig optimizer) {
         var admitted = state.liveReadCheckpointPermit();
         var owner = state.journalGrant();
         if (admitted.isEmpty() || owner == null || !owner.executionId().equals(session.queryId())
@@ -46,7 +47,8 @@ public final class LiveQueryCheckpointCapture {
                             name -> RetainedCatalogDeployment.open(catalogs, name, session.tenantId())).fingerprint());
             var graph = AuthorizedStageGraph.compile(
                     fragments, compiler, preOptNames, StageTerminalPurpose.QUERY_RESULT);
-            var checkpoint = LiveQueryRecoveryCheckpoint.capture(permit.eventId(), inputs, graph, observations);
+            var checkpoint = LiveQueryRecoveryCheckpoint.capture(permit.eventId(), inputs, graph, observations,
+                    optimizer);
             var partitions = new HashMap<Integer, Integer>();
             for (var transfer : graph.transfers()) {
                 if (partitions.putIfAbsent(transfer.upstreamStageId(), transfer.partitionCount()) != null) {

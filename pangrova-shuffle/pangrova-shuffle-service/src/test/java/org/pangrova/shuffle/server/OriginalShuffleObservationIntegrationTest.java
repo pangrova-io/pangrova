@@ -112,6 +112,166 @@ class OriginalShuffleObservationIntegrationTest {
         assertThatThrownBy(() -> store.observeFinalized(exact)).hasMessageContaining("retention expired");
     }
 
+    @Test
+    void retriesExactRegistrationAfterLostReplyWithoutAllocatingASecondGeneration(@TempDir Path work)
+            throws Exception {
+        var admin = SharedPostgresContainer.dataSource().unwrap(PGSimpleDataSource.class);
+        var db = PostgresTestDatabases.createProductionTopology(admin, "shuffle_lost_registration");
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").load().migrate();
+        Flyway.configure().dataSource(db).schemas("shuffle").defaultSchema("shuffle")
+                .locations("classpath:org/pangrova/shuffle/migration").load().migrate();
+        exec(db, """
+                INSERT INTO execution_anchor
+                    (execution_id, owner_id, owner_incarnation, fencing_token, acquired_at, expires_at)
+                VALUES ('lost-register', 'original', 'old', 5, clock_timestamp(), clock_timestamp() + INTERVAL '1 hour')
+                """);
+        var previous = owner("original", "old", 5);
+        var successor = owner("successor", "next", 6);
+        long expiry = Clock.systemUTC().millis() + 60_000;
+        var shape = new AllocationShape(1, 2, java.util.HexFormat.of().parseHex("12".repeat(32)));
+        var password = work.resolve("lost-registration-db-password");
+        Files.writeString(password, db.getPassword() == null ? "fixture-only" : db.getPassword());
+        var config = new ShuffleServiceConfig.Database(db.getURL(), db.getUser(), password, 2);
+        var original = new ShuffleServiceModel.RegisterCommand("", "lost-register", 2, 1, previous, shape, expiry);
+        try (var store = PostgresShuffleStore.create(config)) {
+            store.register(original); // Intentionally discard the returned allocation ID.
+        }
+        db.setCurrentSchema("shuffle");
+        var before = readRegistration(db);
+        exec(db, """
+                UPDATE public.execution_anchor SET owner_id='successor', owner_incarnation='next', fencing_token=6,
+                    recovery_drain_state=1 WHERE execution_id='lost-register'
+                """);
+        try (var newStore = PostgresShuffleStore.create(config)) {
+            var mismatch = new AllocationShape(1, 2, java.util.HexFormat.of().parseHex("34".repeat(32)));
+            assertThatThrownBy(() -> newStore.register(new ShuffleServiceModel.RegisterCommand(
+                    "", "lost-register", 2, 1, successor, mismatch, expiry + 1000)))
+                    .hasMessageContaining("conflicts with the existing generation");
+            assertThat(readRegistration(db)).isEqualTo(before);
+            assertThatThrownBy(() -> newStore.register(original)).isInstanceOf(SecurityException.class);
+            assertThat(readRegistration(db)).isEqualTo(before);
+            var joined = newStore.register(new ShuffleServiceModel.RegisterCommand(
+                    "", "lost-register", 2, 1, successor, shape, expiry + 1000));
+            assertThat(joined.identity().shuffleId()).isEqualTo(before.id());
+            assertThat(joined.owner()).isEqualTo(successor);
+            assertThat(readRegistration(db).id()).isEqualTo(before.id());
+            assertThat(readRegistration(db).ownerFence()).isEqualTo(6);
+            assertAdaptiveGrantScope(db, newStore, successor, before.id(), expiry);
+        }
+    }
+
+    private static void assertAdaptiveGrantScope(PGSimpleDataSource db, PostgresShuffleStore store,
+            ExecutionOwnerIdentity owner, String output, long expiry) throws Exception {
+        exec(db, """
+                INSERT INTO shuffle_allocation
+                    (shuffle_id, query_id, stage_id, plan_epoch, partition_count, expected_producer_count,
+                     producer_set_checksum, capability_expires_at_ms, state)
+                VALUES ('adaptive-prior', 'lost-register', 0, 1, 2, 1, decode(repeat('34', 32), 'hex'),
+                        9999999999999, 'FINALIZED')
+                """);
+        var attempt = org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setQueryOrJobId("lost-register")
+                .setTaskId("original-compute").setStageId(2).setPartitionId(0).setPlanEpoch(1)
+                .setFencingToken(1).setControlEpoch(1).setExecutionOwner(owner)
+                .setWorkerExecutionIdentity(org.pangrova.protocol.v2.WorkerExecutionIdentity.newBuilder()
+                        .setAdmissionDomainId("00000000-0000-0000-0000-000000000001")
+                        .setIncarnationId("00000000-0000-0000-0000-000000000002")).build();
+        var event = java.util.UUID.randomUUID();
+        var input = java.util.Map.of("exchange", "source", "producerStage", 0, "generation", 1,
+                "allocation", "adaptive-prior", "receiptSha256", "1".repeat(64),
+                "originalContentSha256", "2".repeat(64), "originalWireSha256", "3".repeat(64));
+        byte[] layout = org.pangrova.common.json.CanonicalJsonMapper.writeValueAsBytes(java.util.Map.of(
+                "admission", event.toString(), "graphSha256", "4".repeat(64), "requestSha256", "5".repeat(64),
+                "computeStage", 2, "computeSha256", "6".repeat(64), "terminalStage", 3, "originalPartitions", 2,
+                "optimizer", java.util.Map.of("enabled", true), "inputs", List.of(input),
+                "consumers", List.of(java.util.Map.of("partitions", java.util.Map.of(
+                                "startInclusive", 0, "endExclusive", 1), "ranges", List.of()),
+                        java.util.Map.of("partitions", java.util.Map.of(
+                                "startInclusive", 1, "endExclusive", 2), "ranges", List.of()))));
+        long deadline = expiry - 1_000;
+        var slot = new org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent.PartitionIntent(0,
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(attempt.toByteArray()), deadline,
+                List.of("adaptive-prior"));
+        var second = attempt.toBuilder().setTaskId("original-compute-second").setPartitionId(1).build();
+        var slot2 = new org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent.PartitionIntent(1,
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(second.toByteArray()), deadline,
+                List.of("adaptive-prior"));
+        var intent = new org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent("lost-register",
+                owner.getOwnerId(), owner.getOwnerIncarnation(), owner.getFencingToken(), 2, 1, output,
+                List.of(slot, slot2));
+        try (var c = db.getConnection(); var put = c.prepareStatement("""
+                INSERT INTO public.query_state_journal (query_id,state,timestamp_ms,event_id,coordinator_id,principal,
+                   idempotency_key_digest,request_fingerprint,acceptance_receipt_json,retention_ms,
+                   live_read_checkpoint, original_adaptive_compute_layout, original_adaptive_shuffle_intent)
+                VALUES ('lost-register','QUEUED',0,?,'original','reader',repeat('1',64),repeat('5',64),
+                    '{}',60000,?,?,?)
+                """)) {
+            put.setObject(1, event);
+            put.setBytes(2, new byte[] {1});
+            put.setBytes(3, layout);
+            put.setBytes(4, intent.encode());
+            put.executeUpdate();
+        }
+        var read = org.pangrova.shuffle.security.enums.CapabilityOperation.READ;
+        var write = org.pangrova.shuffle.security.enums.CapabilityOperation.WRITE;
+        var prior = readRegistration(db);
+        assertThat(store.renewTaskAccess(output, owner, expiry, attempt, write, true)).isEqualTo(deadline);
+        assertThat(store.renewTaskAccess("adaptive-prior", owner, expiry, attempt, read, true)).isEqualTo(deadline);
+        assertThatThrownBy(() -> store.renewTaskAccess(output, owner, expiry, attempt, write, false))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> store.renewTaskAccess(output, owner, expiry, attempt, read, true))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> store.renewTaskAccess(output, owner, expiry,
+                attempt.toBuilder().setTaskId("different-compute").build(), write, true))
+                .isInstanceOf(SecurityException.class);
+        assertThat(readRegistration(db)).isEqualTo(prior);
+        assertThatThrownBy(() -> store.batchStore().openWriteWindow(output, attempt, 1_000))
+                .hasMessageContaining("not been durably issued");
+        assertThatThrownBy(() -> store.openTaskRead(attempt, "adaptive-prior", 0, 0, null, deadline, 1_000))
+                .hasMessageContaining("not been durably issued");
+        var seal = org.pangrova.protocol.v2.TaskAdmissionSealRequest.newBuilder()
+                .setProtocol(org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current())
+                .setAttempt(attempt).setDeadlineEpochMs(deadline)
+                .setCanonicalRequestChecksum(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[] {1}))
+                .build();
+        try (var c = db.getConnection(); var put = c.prepareStatement("""
+                INSERT INTO public.task_state_journal
+                  (query_id,task_id,stage_id,state,timestamp_ms,event_id,worker_id,worker_host,worker_http_port,
+                   coordinator_id,owner_incarnation,owner_fencing_token,admission_seal)
+                VALUES ('lost-register','original-compute',2,'SCHEDULED',0,?,'worker','worker.test',8080,
+                    'successor','next',6,?)
+                """)) {
+            put.setObject(1, java.util.UUID.randomUUID());
+            put.setBytes(2, seal.toByteArray());
+            c.setSchema("public");
+            put.executeUpdate();
+        }
+        assertThatThrownBy(() -> store.openTaskRead(attempt, "adaptive-prior", 1, 0, null, deadline, 1_000))
+                .hasMessageContaining("outside the frozen physical partition");
+        exec(db, """
+                INSERT INTO shuffle_finalized_partition
+                    (shuffle_id,partition_id,total_bytes,total_rows,committed_last_sequence,output_checksum,manifest_root)
+                VALUES ('adaptive-prior',0,0,0,-1,decode(repeat('ab',32),'hex'),''::bytea)
+                """);
+        var admitted = store.openTaskRead(attempt, "adaptive-prior", 0, 0, null, deadline, 1_000);
+        store.releaseRead(admitted.pin().id());
+        assertThat(store.batchStore().openWriteWindow(output, attempt, 1_000)).isNotNull();
+    }
+
+    private record RegisteredAllocation(String id, long ownerFence, long allocationExpiry, long scopeExpiry) {}
+
+    private static RegisteredAllocation readRegistration(PGSimpleDataSource db) throws Exception {
+        try (var c = db.getConnection(); var s = c.createStatement(); var row = s.executeQuery("""
+                SELECT a.shuffle_id, q.owner_fencing_token, a.capability_expires_at_ms, q.cleanup_expires_at_ms
+                FROM shuffle_allocation a JOIN shuffle_query_scope q USING(query_id)
+                WHERE a.query_id = 'lost-register' AND a.stage_id = 2 AND a.plan_epoch = 1
+                """)) {
+            assertThat(row.next()).isTrue();
+            var registration = new RegisteredAllocation(row.getString(1), row.getLong(2), row.getLong(3), row.getLong(4));
+            assertThat(row.next()).isFalse();
+            return registration;
+        }
+    }
+
     private static void assertReservedReadGrant(PGSimpleDataSource db, Path work, ExecutionOwnerIdentity claimant)
             throws Exception {
         var attempt = org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setQueryOrJobId("ordinary")

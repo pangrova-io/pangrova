@@ -77,6 +77,7 @@ public final class CoordinatorBootstrap {
     private final IcebergOriginalSdkWriteDeployment originalIcebergWriteDeployment;
     private final CoordinatorQueryReleasePolicies releasePolicies;
     private CoordinatorOriginalResultRelease originalResultRelease;
+    private CoordinatorOriginalAdaptiveRelease originalAdaptiveRelease;
     private IcebergOriginalSdkWriteRuntime originalIcebergRuntime;
     private final CurrentModelAuthority modelAuthority = new JdbcCurrentModelAuthority();
     private final PostgresGenerationStores artifactStores = new PostgresGenerationStores(modelAuthority,
@@ -314,9 +315,9 @@ public final class CoordinatorBootstrap {
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
         query.start(processStore == null ? null : processStore.identity());
-        var resultRelease = snapshotOriginalResultRelease();
-        if (resultRelease != null) {
-            query.installOrdinaryQueryContinuation(resultRelease);
+        var originalRead = snapshotOriginalReadRelease();
+        if (originalRead.result() != null) {
+            query.installOrdinaryQueryContinuation(originalRead.result(), originalRead.compute());
         }
         var installedCompaction = lanceCompactionStartup == null ? compactionDeployment
                 : lanceCompactionStartup.activate(compactionDeployment, query, lanceCompactionCatalogs())
@@ -1071,8 +1072,21 @@ public final class CoordinatorBootstrap {
                 verified.acceptance().acceptanceSha256(), verified.observedArtifacts().inventorySha256());
     }
 
-    private synchronized CoordinatorOriginalResultRelease snapshotOriginalResultRelease() {
-        return originalResultRelease;
+    private record OriginalReadRelease(CoordinatorOriginalResultRelease result,
+            java.util.Optional<CoordinatorOriginalAdaptiveRelease> compute) { }
+
+    private synchronized OriginalReadRelease snapshotOriginalReadRelease() {
+        return new OriginalReadRelease(originalResultRelease, java.util.Optional.ofNullable(originalAdaptiveRelease));
+    }
+
+    synchronized void configureOriginalAdaptiveContinuation(CoordinatorOriginalAdaptiveRelease release) {
+        if (originalAdaptiveRelease != null || !lifecycle.canConfigureStartup()) {
+            throw new IllegalStateException("Original compute qualification must be installed once before startup");
+        }
+        if (!java.util.Objects.requireNonNull(release).output().equals(originalResultRelease)) {
+            throw new IllegalArgumentException("Original compute qualification requires the installed result role");
+        }
+        originalAdaptiveRelease = release;
     }
 
     synchronized void configureOriginalResultContinuation(CoordinatorOriginalResultRelease release) {

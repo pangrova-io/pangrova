@@ -60,8 +60,32 @@ class CoordinatorOriginalResultReleaseTest {
         var installed = CoordinatorOriginalResultRelease.load(args, coordinator).orElseThrow();
         assertThat(installed.providerId()).isEqualTo("pangrova");
         assertThat(installed.proof().observedArtifacts()).isEqualTo(artifacts);
-        Files.writeString(nativeLibrary, "another Native release");
+        var originalOutput = java.util.Optional.of(installed);
+        assertThat(CoordinatorOriginalAdaptiveRelease.load(new String[0], coordinator, originalOutput)).isEmpty();
+        var adaptiveArgs = new String[] {"--original-adaptive-trust-key", key.toString(),
+                "--original-adaptive-release", manifest.toString()};
+        assertThatThrownBy(() -> CoordinatorOriginalAdaptiveRelease.load(adaptiveArgs, coordinator, originalOutput))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> CoordinatorOriginalAdaptiveRelease.load(
+                adaptiveArgs, coordinator, java.util.Optional.empty())).isInstanceOf(IllegalArgumentException.class);
+        var compute = new TrustedReleaseEvidence.Acceptance(TrustedReleaseRole.REMOTE_ORIGINAL_ADAPTIVE_CONTINUATION,
+                release, artifacts, "fixture-compute-recovery", digest(report),
+                Set.of("REMOTE:ORIGINAL_UNISSUED_COMPUTE_V1:pangrova"));
+        var computeSignature = Signature.getInstance("Ed25519");
+        computeSignature.initSign(keys.getPrivate());
+        computeSignature.update(compute.canonicalPayload());
+        JsonMapperFactory.shared().writeValue(manifest.toFile(), Map.of("version", 1, "release", release,
+                "workerArtifact", worker.toString(), "nativeLibrary", nativeLibrary.toString(),
+                "registeredWorkerInventory", inventory.toString(), "proofs", List.of(Map.of(
+                        "acceptance", compute, "report", report.toString(),
+                        "signature", Base64.getEncoder().encodeToString(computeSignature.sign())))));
+        var adaptive = CoordinatorOriginalAdaptiveRelease.load(adaptiveArgs, coordinator, originalOutput).orElseThrow();
+        assertThat(adaptive.output()).isSameAs(installed);
+        assertThat(adaptive.proof().acceptance()).isEqualTo(compute);
         assertThatThrownBy(() -> CoordinatorOriginalResultRelease.load(args, coordinator))
+                .isInstanceOf(IllegalArgumentException.class);
+        Files.writeString(nativeLibrary, "another Native release");
+        assertThatThrownBy(() -> CoordinatorOriginalAdaptiveRelease.load(adaptiveArgs, coordinator, originalOutput))
                 .isInstanceOf(GeneralSecurityException.class);
     }
 

@@ -2,9 +2,12 @@ package org.pangrova.persistence.query.postgresql.state;
 
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
+import org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent;
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal;
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal.Checkpoint;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
+import org.pangrova.protocol.catalog.OriginalAdaptiveLayoutHeader;
 import org.pangrova.protocol.catalog.OriginalResultReadIntent;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.session.JournalSessionPayload;
@@ -37,7 +40,8 @@ final class JournalLiveReadCheckpointSql {
             """;
 
     private static final String OBSERVE = """
-            SELECT q.event_id, q.session_json, q.live_read_checkpoint, q.live_read_shuffle_evidence::text
+            SELECT q.event_id, q.session_json, q.live_read_checkpoint, q.live_read_shuffle_evidence::text,
+                   q.original_adaptive_compute_layout, q.original_adaptive_shuffle_intent
             FROM execution_anchor anchor
             JOIN query_state_journal q ON q.query_id = anchor.execution_id
             WHERE anchor.execution_id = ? AND anchor.owner_id = ? AND anchor.owner_incarnation = ?
@@ -76,8 +80,24 @@ final class JournalLiveReadCheckpointSql {
         }
     }
 
+    static Optional<Checkpoint> observeResult(Connection connection, ExecutionAnchor claim, String tenant,
+            QueryAcceptanceRequest retry) throws SQLException {
+        if (tenant == null || tenant.isBlank() || !retry.explicitKey()) return Optional.empty();
+        connection.setAutoCommit(false);
+        try {
+            return observeLocked(connection, claim, tenant, retry, true);
+        } finally {
+            connection.rollback();
+        }
+    }
+
     private static Optional<Checkpoint> observeLocked(Connection connection, ExecutionAnchor claim, String tenant,
             QueryAcceptanceRequest retry) throws SQLException {
+        return observeLocked(connection, claim, tenant, retry, false);
+    }
+
+    private static Optional<Checkpoint> observeLocked(Connection connection, ExecutionAnchor claim, String tenant,
+            QueryAcceptanceRequest retry, boolean forResult) throws SQLException {
         try (var statement = connection.prepareStatement(OBSERVE)) {
             statement.setString(1, claim.executionId());
             statement.setString(2, claim.ownerId());
@@ -92,16 +112,78 @@ final class JournalLiveReadCheckpointSql {
                     return Optional.empty();
                 }
                 var originals = originalIssuances(connection, claim);
-                if (originals.size() > LiveReadCheckpointJournal.MAX_ORIGINAL_ISSUANCES
-                        || originals.stream().anyMatch(t -> t.issuance().fencingToken() >= claim.fencingToken())) {
-                    return Optional.empty();
-                }
-                return Optional.of(new Checkpoint(rows.getObject("event_id", UUID.class),
+                if (originals.size() > LiveReadCheckpointJournal.MAX_ORIGINAL_ISSUANCES) return Optional.empty();
+                var layout = rows.getBytes("original_adaptive_compute_layout");
+                var checkpoint = new Checkpoint(rows.getObject("event_id", UUID.class),
                         rows.getBytes("live_read_checkpoint"),
                         JournalLiveShuffleEvidenceSql.decode(rows.getString("live_read_shuffle_evidence")),
-                        originals, JournalTaskDrainSql.observeUnderClaim(connection, claim)));
+                        originals, JournalTaskDrainSql.observeUnderClaim(connection, claim));
+                if (forResult && layout != null) {
+                    return observeAdaptiveResult(connection, claim, retry.requestFingerprint(), checkpoint, layout,
+                            rows.getBytes("original_adaptive_shuffle_intent"));
+                }
+                return originals.stream().anyMatch(task -> task.issuance().fencingToken() >= claim.fencingToken())
+                        ? Optional.empty() : Optional.of(checkpoint);
             }
         }
+    }
+
+    private static Optional<Checkpoint> observeAdaptiveResult(Connection connection, ExecutionAnchor claim,
+            String requestFingerprint, Checkpoint observed, byte[] layoutBytes, byte[] intentBytes)
+            throws SQLException {
+        if (intentBytes == null) return Optional.empty();
+        try {
+            var layout = OriginalAdaptiveLayoutHeader.inspect(layoutBytes);
+            var intent = OriginalAdaptiveShuffleIntent.decode(intentBytes);
+            var issuing = adaptiveIssuingEvidence(claim, intent);
+            if (issuing == null || !layout.admission().equals(observed.eventId())
+                    || !org.pangrova.common.crypto.Sha256Digests.equalSha256(layout.requestSha256(),
+                            requestFingerprint)
+                    || !matchesResultTopology(observed, layout.terminalStage(), 1)) return Optional.empty();
+            var slot = new LiveReadCheckpointJournal.ShuffleAttempt(layout.computeStage(), intent.generation());
+            var output = observed.shuffle().get(slot);
+            var compute = new ArrayList<TaskStateEvent>();
+            for (var task : observed.originalIssuances()) {
+                if (task.stageId() == layout.terminalStage()) return Optional.empty();
+                if (task.stageId() == layout.computeStage()) {
+                    compute.add(task);
+                } else if (task.issuance().fencingToken() >= claim.fencingToken()) {
+                    return Optional.empty();
+                }
+            }
+            if (output == null || output.publication() == null
+                    || !JournalOriginalAdaptiveLayoutEvidence.validPublication(output.publication())
+                    || !JournalOriginalAdaptiveLayoutEvidence.matchesIssuance(
+                            issuing, layout, intent.generation(), output.registration(), compute)
+                    || !JournalOriginalAdaptiveLayoutEvidence.matchesReservedGrant(
+                            issuing, layout, intent.generation(), output.registration(), intent, compute)) {
+                return Optional.empty();
+            }
+            var exits = JournalRecoveredResultDrainSql.successfulAdaptiveExitRows(connection, issuing, intent);
+            // An earlier compute cohort is never passed as a current authority exemption.
+            var currentExits = issuing.fencingToken() == claim.fencingToken() ? exits : List.<Long>of();
+            if (exits.isEmpty() || JournalTaskDrainSql.observeUnderClaim(connection, claim, currentExits)
+                    != RecoveredTaskDrainOutcome.CONFIRMED) {
+                return Optional.empty();
+            }
+            return Optional.of(new Checkpoint(observed.eventId(), observed.bytes(), observed.shuffle(),
+                    observed.originalIssuances(), RecoveredTaskDrainOutcome.CONFIRMED));
+        } catch (java.io.IOException | IllegalArgumentException malformed) {
+            throw new SQLException("Invalid original adaptive result handoff", malformed);
+        }
+    }
+
+    /** Historical identity used only for verifying already signed and journaled attempts, never for writes. */
+    static ExecutionAnchor adaptiveIssuingEvidence(ExecutionAnchor claim, OriginalAdaptiveShuffleIntent intent) {
+        if (!claim.executionId().equals(intent.queryId()) || intent.fence() > claim.fencingToken()) return null;
+        if (intent.fence() == claim.fencingToken()) {
+            return claim.ownerId().equals(intent.ownerId()) && claim.ownerIncarnation().equals(intent.incarnation())
+                    ? claim : null;
+        }
+        long issuedDeadline = intent.partitions().stream()
+                .mapToLong(OriginalAdaptiveShuffleIntent.PartitionIntent::deadlineEpochMs).max().orElseThrow();
+        return new ExecutionAnchor(intent.queryId(), intent.ownerId(), intent.incarnation(), intent.fence(),
+                java.time.Instant.EPOCH, java.time.Instant.ofEpochMilli(issuedDeadline));
     }
 
     private static List<TaskStateEvent> originalIssuances(Connection connection, ExecutionAnchor claim)
@@ -127,6 +209,7 @@ final class JournalLiveReadCheckpointSql {
                       AND q.state = 'QUEUED' AND q.idempotency_key_digest IS NOT NULL
                       AND q.live_read_checkpoint IS NOT NULL AND q.live_read_shuffle_evidence IS NOT NULL
                       AND q.original_result_read_intent IS NULL
+                      AND q.original_adaptive_compute_layout IS NULL
                       AND NOT jsonb_exists(q.session_json::jsonb, 'sqlSession')
                       AND NOT EXISTS (SELECT 1 FROM write_commit_journal w WHERE w.query_id = q.query_id)
                       AND NOT EXISTS (SELECT 1 FROM query_state_journal t WHERE t.query_id = q.query_id
@@ -171,6 +254,271 @@ final class JournalLiveReadCheckpointSql {
         }
     }
 
+    static boolean reserveAdaptiveLayout(Connection connection, ExecutionAnchor claim, String tenant,
+            QueryAcceptanceRequest retry, Checkpoint witnessed, byte[] bytes) throws SQLException {
+        if (tenant == null || tenant.isBlank() || !retry.explicitKey()) return false;
+        final OriginalAdaptiveLayoutHeader candidate;
+        try {
+            candidate = OriginalAdaptiveLayoutHeader.inspect(bytes);
+        } catch (java.io.IOException malformed) {
+            throw new IllegalArgumentException("Invalid original adaptive compute layout", malformed);
+        }
+        return commitOriginalEvidence(connection, () -> {
+            if (!lockRecoveryClaim(connection, claim)) return false;
+            var observed = observeLocked(connection, claim, tenant, retry).orElse(null);
+            if (!witnessed.sameConfirmedEvidence(observed)) return false;
+            try {
+                if (!JournalOriginalAdaptiveLayoutEvidence.matches(
+                        observed, claim.executionId(), retry.requestFingerprint(), candidate)) {
+                    return false;
+                }
+            } catch (java.io.IOException malformed) {
+                throw new SQLException("Invalid original adaptive predecessor evidence", malformed);
+            }
+            try (var write = connection.prepareStatement("""
+                    UPDATE query_state_journal q SET original_adaptive_compute_layout = ?
+                    FROM execution_anchor a
+                    WHERE q.query_id = a.execution_id AND q.event_id = ? AND q.query_id = ? AND q.state = 'QUEUED'
+                        AND a.expires_at > clock_timestamp() AND q.original_result_read_intent IS NULL
+                        AND (q.original_adaptive_compute_layout IS NULL OR q.original_adaptive_compute_layout = ?)
+                    """)) {
+                write.setBytes(1, bytes);
+                write.setObject(2, witnessed.eventId());
+                write.setString(3, claim.executionId());
+                write.setBytes(4, bytes);
+                return write.executeUpdate() == 1;
+            }
+        });
+    }
+
+    static Optional<byte[]> reopenAdaptiveLayout(Connection connection, ExecutionAnchor claim, String tenant,
+            QueryAcceptanceRequest retry) throws SQLException {
+        if (tenant == null || tenant.isBlank() || !retry.explicitKey()) {
+            return Optional.empty();
+        }
+        connection.setAutoCommit(false);
+        try {
+            if (!lockRecoveryClaim(connection, claim)) {
+                return Optional.empty();
+            }
+            var observed = observeLocked(connection, claim, tenant, retry).orElse(null);
+            if (observed == null) {
+                return Optional.empty();
+            }
+            try (var read = connection.prepareStatement("""
+                    SELECT q.original_adaptive_compute_layout
+                    FROM query_state_journal q JOIN execution_anchor a ON a.execution_id = q.query_id
+                    WHERE q.event_id = ? AND q.query_id = ? AND q.state = 'QUEUED'
+                        AND a.expires_at > clock_timestamp() AND q.original_result_read_intent IS NULL
+                    """)) {
+                read.setObject(1, observed.eventId());
+                read.setString(2, claim.executionId());
+                try (var row = read.executeQuery()) {
+                    var bytes = row.next() ? row.getBytes(1) : null;
+                    if (bytes == null || !JournalOriginalAdaptiveLayoutEvidence.matches(observed, claim.executionId(),
+                            retry.requestFingerprint(), OriginalAdaptiveLayoutHeader.inspect(bytes))) {
+                        return Optional.empty();
+                    }
+                    return Optional.of(bytes);
+                }
+            } catch (java.io.IOException malformed) {
+                throw new SQLException("Invalid reserved adaptive compute layout", malformed);
+            }
+        } finally {
+            connection.rollback();
+        }
+    }
+
+    static boolean mayAwaitAdaptiveRetry(Connection connection, ExecutionAnchor claim) throws SQLException {
+        connection.setAutoCommit(false);
+        try (var read = connection.prepareStatement("""
+                SELECT q.event_id, q.request_fingerprint, q.live_read_checkpoint,
+                    q.live_read_shuffle_evidence::text, q.original_adaptive_compute_layout,
+                    q.original_adaptive_shuffle_intent
+                FROM execution_anchor a JOIN query_state_journal q ON q.query_id = a.execution_id
+                WHERE a.execution_id = ? AND a.owner_id = ? AND a.owner_incarnation = ?
+                    AND a.fencing_token = ? AND a.recovery_drain_state = 1 AND a.expires_at > clock_timestamp()
+                    AND q.state = 'QUEUED' AND q.idempotency_key_digest IS NOT NULL
+                    AND q.live_read_checkpoint IS NOT NULL AND q.live_read_shuffle_evidence IS NOT NULL
+                    AND (q.original_result_read_intent IS NULL OR q.original_adaptive_compute_layout IS NOT NULL)
+                    AND NOT jsonb_exists(q.session_json::jsonb, 'sqlSession')
+                    AND NOT EXISTS (SELECT 1 FROM write_commit_journal w WHERE w.query_id = q.query_id)
+                    AND NOT EXISTS (SELECT 1 FROM query_state_journal terminal
+                        WHERE terminal.query_id = q.query_id AND terminal.state IN ('FINISHED', 'FAILED', 'CANCELLED'))
+                FOR SHARE OF a
+                """)) {
+            read.setString(1, claim.executionId());
+            read.setString(2, claim.ownerId());
+            read.setString(3, claim.ownerIncarnation());
+            read.setLong(4, claim.fencingToken());
+            try (var row = read.executeQuery()) {
+                if (!row.next()) {
+                    return false;
+                }
+                var parents = originalIssuances(connection, claim);
+                if (parents.size() > LiveReadCheckpointJournal.MAX_ORIGINAL_ISSUANCES
+                        || parents.stream().anyMatch(t -> t.issuance().fencingToken() >= claim.fencingToken())) {
+                    return false;
+                }
+                var observation = new Checkpoint(row.getObject("event_id", UUID.class),
+                        row.getBytes("live_read_checkpoint"),
+                        JournalLiveShuffleEvidenceSql.decode(row.getString("live_read_shuffle_evidence")),
+                        parents, JournalTaskDrainSql.observeUnderClaim(connection, claim));
+                var layout = row.getBytes("original_adaptive_compute_layout");
+                if (layout == null) return mayAwaitInitialAdaptiveRetry(observation);
+                String fingerprint = row.getString("request_fingerprint");
+                return JournalOriginalAdaptiveLayoutEvidence.matches(observation, claim.executionId(),
+                                fingerprint, OriginalAdaptiveLayoutHeader.inspect(layout))
+                        || observeAdaptiveResult(connection, claim, fingerprint, observation, layout,
+                                row.getBytes("original_adaptive_shuffle_intent")).isPresent();
+            }
+        } catch (java.io.IOException malformed) {
+            throw new SQLException("Invalid reserved adaptive readiness evidence", malformed);
+        } finally {
+            connection.rollback();
+        }
+    }
+
+    /** Non-authorizing hint only; the protected compiler still proves the exact unissued suffix. */
+    private static boolean mayAwaitInitialAdaptiveRetry(Checkpoint observed) throws java.io.IOException {
+        if (observed.observedDrain() != RecoveredTaskDrainOutcome.CONFIRMED) return false;
+        var graph = CanonicalJsonMapper.readValue(observed.bytes(), com.fasterxml.jackson.databind.JsonNode.class);
+        var producers = graph.path("resultProducers");
+        if (!graph.path("adaptivePolicy").path("enabled").isBoolean()
+                || !graph.path("adaptivePolicy").path("enabled").booleanValue()
+                || !exactInteger(graph.path("resultPartitions"), 1) || !graph.path("resultStage").isIntegralNumber()
+                || !producers.isArray() || producers.size() != 1 || !producers.get(0).isIntegralNumber()) return false;
+        int result = graph.path("resultStage").asInt();
+        int compute = producers.get(0).asInt();
+        boolean outputAlreadyAllocated = observed.shuffle().keySet().stream()
+                .anyMatch(key -> key.stage() == result || key.stage() == compute);
+        if (result < 0 || compute < 0 || result == compute || outputAlreadyAllocated) {
+            return false;
+        }
+        var parentStages = observed.originalIssuances().stream().map(TaskStateEvent::stageId).distinct().toList();
+        return !parentStages.isEmpty() && parentStages.size() <= 2 && parentStages.stream().allMatch(parent ->
+                parent != result && parent != compute && hasUniqueFinalizedInput(observed, parent));
+    }
+
+    static boolean reserveAdaptiveShuffleIntent(Connection connection, ExecutionAnchor claim, String tenant,
+            QueryAcceptanceRequest retry, Checkpoint witnessed, byte[] saved, byte[] registration, byte[] bytes)
+            throws SQLException {
+        if (tenant == null || tenant.isBlank() || !retry.explicitKey()) {
+            return false;
+        }
+        return commitOriginalEvidence(connection, () -> {
+            if (!lockRecoveryClaim(connection, claim)) {
+                return false;
+            }
+            var observed = observeLocked(connection, claim, tenant, retry).orElse(null);
+            if (!witnessed.sameConfirmedEvidence(observed)) {
+                return false;
+            }
+            try {
+                var layout = OriginalAdaptiveLayoutHeader.inspect(saved);
+                var intent = org.pangrova.protocol.catalog.OriginalAdaptiveShuffleIntent.decode(bytes);
+                return JournalOriginalAdaptiveLayoutEvidence.matches(
+                        observed, claim.executionId(), retry.requestFingerprint(), layout)
+                        && JournalOriginalAdaptiveLayoutEvidence.matchesGrantIntent(claim, layout, registration, intent)
+                        && JournalAdaptiveGrantIntentSql.reserve(connection, claim, observed.eventId(), saved, bytes);
+            } catch (java.io.IOException malformed) {
+                throw new SQLException("Invalid original adaptive grant reservation", malformed);
+            }
+        });
+    }
+
+    static boolean issueAdaptiveCompute(Connection connection, ExecutionAnchor claim, String tenant,
+            QueryAcceptanceRequest retry, Checkpoint witnessed, byte[] saved, long generation, byte[] registration,
+            List<TaskStateEvent> cohort) throws SQLException {
+        if (tenant == null || tenant.isBlank() || !retry.explicitKey()) {
+            return false;
+        }
+        return commitOriginalEvidence(connection, () -> {
+            if (!lockRecoveryClaim(connection, claim)) {
+                return false;
+            }
+            var observed = observeLocked(connection, claim, tenant, retry).orElse(null);
+            if (!witnessed.sameConfirmedEvidence(observed)) {
+                return false;
+            }
+            try {
+                var layout = OriginalAdaptiveLayoutHeader.inspect(saved);
+                if (!JournalOriginalAdaptiveLayoutEvidence.matches(
+                        observed, claim.executionId(), retry.requestFingerprint(), layout)
+                        || !JournalOriginalAdaptiveLayoutEvidence.matchesIssuance(
+                                claim, layout, generation, registration, cohort)
+                        || !JournalOriginalAdaptiveLayoutEvidence.matchesReservedGrant(claim, layout, generation,
+                                registration, JournalAdaptiveGrantIntentSql.read(
+                                        connection, claim, observed.eventId(), saved), cohort)
+                        || !registerAdaptiveAllocation(connection, claim, observed.eventId(),
+                                saved, layout.computeStage(), generation, registration)) {
+                    return false;
+                }
+                JournalTaskIssuanceSql.insert(connection, cohort);
+                return true;
+            } catch (java.io.IOException malformed) {
+                throw new SQLException("Invalid original adaptive issuance", malformed);
+            }
+        });
+    }
+
+    private static boolean registerAdaptiveAllocation(Connection connection, ExecutionAnchor claim, UUID event,
+            byte[] saved, int stage, long generation, byte[] registration) throws SQLException {
+        try (var write = connection.prepareStatement("""
+                WITH proposed AS (
+                    SELECT q.event_id, q.query_id, q.live_read_shuffle_evidence || jsonb_build_object(?::text,
+                        jsonb_build_object('registration', ?::text, 'publication', NULL)) AS evidence
+                    FROM query_state_journal q JOIN execution_anchor a ON a.execution_id = q.query_id
+                    WHERE q.event_id = ? AND q.query_id = ? AND q.state = 'QUEUED'
+                        AND q.original_adaptive_compute_layout = ? AND q.original_result_read_intent IS NULL
+                        AND a.expires_at > clock_timestamp() AND a.recovery_drain_state = 1
+                )
+                UPDATE query_state_journal q SET live_read_shuffle_evidence = p.evidence
+                FROM proposed p WHERE q.event_id = p.event_id AND q.query_id = p.query_id AND q.state = 'QUEUED'
+                    AND octet_length(p.evidence::text) <= 262144
+                """)) {
+            write.setString(1, stage + ":" + generation);
+            write.setString(2, java.util.HexFormat.of().formatHex(registration));
+            write.setObject(3, event);
+            write.setString(4, claim.executionId());
+            write.setBytes(5, saved);
+            return write.executeUpdate() == 1;
+        }
+    }
+
+    static boolean publishAdaptiveCompute(Connection connection, ExecutionAnchor claim, String tenant,
+            QueryAcceptanceRequest retry, byte[] saved, long generation, byte[] registration, byte[] publication)
+            throws SQLException {
+        if (tenant == null || tenant.isBlank() || !retry.explicitKey()) {
+            return false;
+        }
+        return commitOriginalEvidence(connection, () -> {
+            if (!lockRecoveryClaim(connection, claim)) {
+                return false;
+            }
+            try {
+                var layout = OriginalAdaptiveLayoutHeader.inspect(saved);
+                if (!org.pangrova.common.crypto.Sha256Digests.equalSha256(
+                        layout.requestSha256(), retry.requestFingerprint())
+                        || !JournalOriginalAdaptiveLayoutEvidence.validPublication(publication)) {
+                    return false;
+                }
+                var originals = originalIssuances(connection, claim);
+                if (originals.size() > LiveReadCheckpointJournal.MAX_ORIGINAL_ISSUANCES
+                        || originals.stream().anyMatch(task -> task.stageId() == layout.terminalStage())) {
+                    return false;
+                }
+                var compute = originals.stream().filter(task -> task.stageId() == layout.computeStage()).toList();
+                return JournalOriginalAdaptiveLayoutEvidence.matchesIssuance(
+                        claim, layout, generation, registration, compute)
+                        && JournalAdaptivePublicationSql.publish(
+                                connection, claim, tenant, retry, layout, saved, generation, registration, publication);
+            } catch (java.io.IOException malformed) {
+                throw new SQLException("Invalid original adaptive publication evidence", malformed);
+            }
+        });
+    }
+
     static boolean prepareReadIntent(Connection connection, ExecutionAnchor claim, String tenant,
             QueryAcceptanceRequest retry, Checkpoint witnessed, byte[] bytes) throws SQLException {
         if (tenant == null || tenant.isBlank() || !retry.explicitKey()) return false;
@@ -186,13 +534,14 @@ final class JournalLiveReadCheckpointSql {
         }
         return commitOriginalEvidence(connection, () -> {
             if (!lockRecoveryClaim(connection, claim)) return false;
-            var observed = observeLocked(connection, claim, tenant, retry).orElse(null);
+            var observed = observeLocked(connection, claim, tenant, retry, true).orElse(null);
             if (!witnessed.sameConfirmedEvidence(observed)
                     || !matchesResultTopology(observed, intent.stageId(), intent.partitions().size())
                     || observed.originalIssuances().stream().anyMatch(t -> t.stageId() == intent.stageId())
                     || !matchesOriginalAllocations(observed, intent)) {
                 return false;
             }
+            var previous = replaceableAdaptiveResultIntent(connection, claim, observed, intent.stageId());
             long soonest = intent.partitions().stream().mapToLong(partition -> partition.deadlineEpochMs())
                     .min().orElseThrow();
             long latest = intent.partitions().stream().mapToLong(partition -> partition.deadlineEpochMs())
@@ -203,7 +552,8 @@ final class JournalLiveReadCheckpointSql {
                         AND a.execution_id = ? AND a.expires_at > clock_timestamp()
                         AND ? > (extract(epoch FROM clock_timestamp()) * 1000)::bigint
                         AND ? <= (extract(epoch FROM a.expires_at) * 1000)::bigint
-                        AND (q.original_result_read_intent IS NULL OR q.original_result_read_intent = ?)
+                        AND (q.original_result_read_intent IS NULL OR q.original_result_read_intent = ?
+                            OR q.original_result_read_intent = ?)
                     """)) {
                 write.setBytes(1, bytes);
                 write.setObject(2, witnessed.eventId());
@@ -211,9 +561,32 @@ final class JournalLiveReadCheckpointSql {
                 write.setLong(4, soonest);
                 write.setLong(5, latest);
                 write.setBytes(6, bytes);
+                write.setBytes(7, previous);
                 return write.executeUpdate() == 1;
             }
         });
+    }
+
+    /** Replaces an older, unissued intent only after the same locked adaptive frontier is re-proven. */
+    private static byte[] replaceableAdaptiveResultIntent(Connection connection, ExecutionAnchor claim,
+            Checkpoint observed, int stage) throws SQLException {
+        try (var read = connection.prepareStatement("""
+                SELECT original_result_read_intent FROM query_state_journal WHERE event_id = ? AND query_id = ?
+                    AND state = 'QUEUED' AND original_adaptive_compute_layout IS NOT NULL
+                    AND original_result_read_intent IS NOT NULL
+                """)) {
+            read.setObject(1, observed.eventId());
+            read.setString(2, claim.executionId());
+            try (var row = read.executeQuery()) {
+                if (!row.next()) return null;
+                var bytes = row.getBytes(1);
+                var old = OriginalResultReadIntent.decode(bytes);
+                return old.fence() < claim.fencingToken() && old.queryId().equals(claim.executionId())
+                        && old.stageId() == stage && matchesOriginalAllocations(observed, old) ? bytes : null;
+            }
+        } catch (java.io.IOException malformed) {
+            throw new SQLException("Invalid prior adaptive result intent", malformed);
+        }
     }
 
     private static boolean matchesOriginalAllocations(Checkpoint witnessed, OriginalResultReadIntent intent)
@@ -267,7 +640,7 @@ final class JournalLiveReadCheckpointSql {
         return commitOriginalEvidence(connection, () -> {
             // The same lock orders both the existing terminal drain decision and ordinary physical issuance.
             if (!lockRecoveryClaim(connection, claim)) return false;
-            var observed = observeLocked(connection, claim, tenant, retry).orElse(null);
+            var observed = observeLocked(connection, claim, tenant, retry, true).orElse(null);
             if (!witnessed.sameConfirmedEvidence(observed)
                     || !matchesResultTopology(observed, resultStage, cohort.size())
                     || observed.originalIssuances().stream().anyMatch(t -> t.stageId() == resultStage)) {

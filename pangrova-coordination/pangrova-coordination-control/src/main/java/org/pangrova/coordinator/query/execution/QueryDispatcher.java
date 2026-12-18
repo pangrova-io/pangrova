@@ -166,8 +166,7 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
         return trackExecution(session.queryId(), () -> pipelineExecutor.doExecute(sm, sql, authorizedSession));
     }
 
-    private CompletionStage<DispatchResult> trackExecution(String queryId,
-            Supplier<CompletionStage<DispatchResult>> start) {
+    private <T> CompletionStage<T> trackExecution(String queryId, Supplier<CompletionStage<T>> start) {
         var operation = taskTracker.enterQueryOperation(queryId);
         try {
             return start.get().whenComplete((result, failure) ->
@@ -190,6 +189,36 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                         compiled.compiler(), workerSelector.activeWorkerCount()));
     }
 
+    /** Rechecks the original authenticated result after a verified same-owner compute publication. */
+    @org.pangrova.common.api.annotation.Internal
+    public Optional<RetainedQueryRecoveryPlanner.Prepared> prepareResultAfterRecoveredCompute(
+            ExecutionAnchor claim, OrdinaryQueryRetry retry, LiveReadCheckpointJournal journal,
+            CatalogRegistry catalogs, RecoverableShuffleControl provider,
+            org.pangrova.shuffle.api.ShuffleCommitReceipt computeReceipt) throws java.io.IOException {
+        java.util.Objects.requireNonNull(computeReceipt, "original compute receipt");
+        var live = ownershipTracker.liveLocalRecoveryClaim(claim);
+        if (live.isEmpty()) return Optional.empty();
+        return RetainedQueryRecoveryPlanner.prepareResult(live.orElseThrow(), retry, journal, catalogs, provider,
+                frozen -> pipelineExecutor.recompileRetainedQuery(retry.sql(), retry.session(), frozen),
+                compiled -> schedulingEngine.ordinaryFragments(compiled.session(), compiled.compiledPlan(),
+                        compiled.compiler(), workerSelector.activeWorkerCount()), computeReceipt);
+    }
+
+    /** Only independently qualified deployments may prepare the original still-unissued COMPUTE. */
+    @org.pangrova.common.api.annotation.Internal
+    public Optional<RetainedQueryRecoveryPlanner.PreparedAdaptive> prepareRecoveredAdaptiveCompute(
+            ExecutionAnchor claim, OrdinaryQueryRetry retry, LiveReadCheckpointJournal journal,
+            CatalogRegistry catalogs, RecoverableShuffleControl provider) throws java.io.IOException {
+        var live = ownershipTracker.liveLocalRecoveryClaim(claim);
+        if (live.isEmpty()) {
+            return Optional.empty();
+        }
+        return RetainedQueryRecoveryPlanner.prepareAdaptive(live.orElseThrow(), retry, journal, catalogs, provider,
+                frozen -> pipelineExecutor.recompileRetainedQuery(retry.sql(), retry.session(), frozen),
+                compiled -> schedulingEngine.ordinaryFragments(compiled.session(), compiled.compiledPlan(),
+                        compiled.compiler(), workerSelector.activeWorkerCount()));
+    }
+
     /** The registered original query owns this single result; the commit callback precedes all Worker sends. */
     @org.pangrova.common.api.annotation.Internal
     public CompletionStage<DispatchResult> continueOriginalResult(QueryStateMachine state,
@@ -204,6 +233,34 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
         }
         return trackExecution(grant.executionId(),
                 () -> schedulingEngine.continueOriginalResult(prepared, placement, onCommitted, resultReady));
+    }
+
+    /** Runs the retained compute with the current original query operation held through finalization. */
+    @org.pangrova.common.api.annotation.Internal
+    public CompletionStage<org.pangrova.shuffle.api.ShuffleCommitReceipt> continueOriginalCompute(
+            QueryStateMachine state, RetainedQueryRecoveryPlanner.PreparedAdaptive prepared,
+            RecoverableShuffleControl provider, Predicate<org.pangrova.coordinator.worker.WorkerInfo> placement,
+            Runnable onCommitted) {
+        var grant = state.journalGrant();
+        if (grant == null || !state.hasConnectorAuthority() || !prepared.ownsExecution(grant)
+                || ownershipTracker.liveLocalRecoveryClaim(grant).isEmpty()) {
+            throw new IllegalStateException(
+                    "Original adaptive compute requires the tracked Coordinator recovery claim");
+        }
+        return trackExecution(grant.executionId(), () -> {
+            RetainedQueryRecoveryPlanner.RegisteredAdaptiveCompute registered;
+            try {
+                registered = prepared.register(provider);
+            } catch (java.io.IOException failure) {
+                throw new java.io.UncheckedIOException("Cannot bind original adaptive compute", failure);
+            }
+            try {
+                return schedulingEngine.continueOriginalCompute(prepared, registered, placement, onCommitted);
+            } catch (RuntimeException | Error failure) {
+                ResourceCloser.closeAll(failure, registered::close);
+                throw failure;
+            }
+        });
     }
 
     /** Authorizes the selected source and derives the CTAS schema before any target is created. */

@@ -11,6 +11,7 @@ import java.util.Set;
 
 import com.google.protobuf.ByteString;
 import java.util.HexFormat;
+import org.pangrova.coordinator.query.stage.ShuffleInputLayout;
 import org.pangrova.coordinator.query.stage.ShuffleInputLayout.Consumer;
 import org.pangrova.coordinator.query.stage.Stage;
 import org.pangrova.coordinator.query.stage.StageDAG;
@@ -181,6 +182,12 @@ public final class ExchangeSourceBuilder {
         if (layout.isEmpty()) {
             return (partitionId, worker) -> bindWholePartition(shared, receipt, partitionId);
         }
+        var frozen = bindLayout(shared, receipt, edge, layout);
+        return (partitionId, worker) -> frozen.get(partitionId);
+    }
+
+    private static List<ExchangeInputBinding> bindLayout(ExchangeInputBinding shared, ShuffleCommitReceipt receipt,
+            StageEdge edge, List<Consumer> layout) {
         var whole = new HashMap<Integer, ShufflePartitionPublication>();
         var ranges = new HashMap<ReadRange, ShufflePartitionPublication>();
         var bound = new ArrayList<ExchangeInputBinding>(layout.size());
@@ -198,19 +205,42 @@ public final class ExchangeSourceBuilder {
             }
             bound.add(shared.toBuilder().setExternal(binding).build());
         }
-        List<ExchangeInputBinding> frozen = List.copyOf(bound);
-        return (partitionId, worker) -> frozen.get(partitionId);
+        return List.copyOf(bound);
+    }
+
+    /** Formats the exact saved adaptive mapping, without issuing any Worker capability. */
+    public static List<ExchangeInputBinding> recoveredAdaptivePartitions(ShuffleCommitReceipt receipt, StageEdge edge,
+            ExecutionOwnerIdentity owner, RecoveredShuffleRoutes routes, ShuffleInputLayout layout) {
+        requireRecoveredEdge(receipt, edge);
+        if (layout.originalCount() != edge.partitionCount() || layout.consumers().isEmpty()) {
+            throw new IllegalArgumentException("Recovered adaptive layout does not cover the original exchange");
+        }
+        for (var consumer : layout.consumers()) {
+            var range = consumer.ranges().get(edge.exchangeId());
+            if (range != null) {
+                var part = receipt.partitions().get(consumer.partitions().startInclusive());
+                if (part == null || !part.readRanges().contains(range)) {
+                    throw new IllegalArgumentException("Recovered adaptive range is not in the original publication");
+                }
+            }
+        }
+        var shared = externalBinding(receipt, edge, owner, routes.control(), routes.data(), null);
+        return bindLayout(shared, receipt, edge, layout.consumers());
     }
 
     /** Formats a confirmed original whole-partition read, without issuing any Worker capability. */
     public static ExchangeInputBinding recoveredOriginalPartition(ShuffleCommitReceipt receipt, StageEdge edge,
             ExecutionOwnerIdentity owner, RecoveredShuffleRoutes routes, int partition) {
+        requireRecoveredEdge(receipt, edge);
+        var shared = externalBinding(receipt, edge, owner, routes.control(), routes.data(), null);
+        return bindWholePartition(shared, receipt, partition);
+    }
+
+    private static void requireRecoveredEdge(ShuffleCommitReceipt receipt, StageEdge edge) {
         if (!edge.requireComplete() || edge.upstreamStageId() != receipt.publication().stageId()
                 || edge.partitionCount() != receipt.partitions().size()) {
             throw new IllegalArgumentException("Recovered exchange does not match the original finalized edge");
         }
-        var shared = externalBinding(receipt, edge, owner, routes.control(), routes.data(), null);
-        return bindWholePartition(shared, receipt, partition);
     }
 
     private static ExchangeInputBinding externalBinding(ShuffleCommitReceipt receipt, StageEdge edge,

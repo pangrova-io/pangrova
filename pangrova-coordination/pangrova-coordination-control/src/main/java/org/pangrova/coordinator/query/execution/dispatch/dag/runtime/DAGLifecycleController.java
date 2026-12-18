@@ -89,7 +89,8 @@ public final class DAGLifecycleController {
     public synchronized void registerDagIfAbsent(String queryId, StageDAG dag) {
         queryDags.compute(queryId, (id, existing) -> {
             if (existing == null) {
-                terminalSignals.put(id, new CompletableFuture<>());
+                terminalSignals.compute(id, (ignored, prior) ->
+                        prior == null || prior.isDone() ? new CompletableFuture<>() : prior);
                 return new RegisteredDAG(dag, new TaskTerminalRegistry(id));
             }
             if (existing.dag() != dag) throw new IllegalStateException("Query already owns a different DAG: " + id);
@@ -118,6 +119,15 @@ public final class DAGLifecycleController {
         if (!owns(state.queryId(), state.dag())) {
             cancelExecution(state);
         }
+    }
+
+    /** Retires the exact published compute pass without declaring the original SQL terminal. */
+    public synchronized boolean retireRecoveredCompute(DAGExecutionState state) {
+        String queryId = state.queryId();
+        if (!owns(queryId, state.dag()) || !liveExecutions.remove(queryId, state)) return false;
+        retireDag(queryId);
+        queryContexts.remove(queryId);
+        return true;
     }
 
     /** Returns the active live DAG for an exact Worker status observation. */

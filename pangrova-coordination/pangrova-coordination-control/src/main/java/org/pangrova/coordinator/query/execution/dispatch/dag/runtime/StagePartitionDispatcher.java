@@ -3,6 +3,7 @@ package org.pangrova.coordinator.query.execution.dispatch.dag.runtime;
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.coordinator.query.execution.dispatch.dag.handler.DispatchCanceller;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.OriginalResultIssuanceGate;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.OriginalAdaptiveComputeIssuanceGate;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
@@ -101,6 +102,26 @@ public final class StagePartitionDispatcher {
         }, this::prepareStamped);
     }
 
+    /** Commits only the selected original COMPUTE cohort before entering the same Worker transport. */
+    public List<Issued> dispatchRecoveredAdaptiveCompute(List<Candidate> candidates,
+            OriginalAdaptiveComputeIssuanceGate gate, Runnable onCommitted) {
+        java.util.Objects.requireNonNull(gate, "adaptive compute gate");
+        java.util.Objects.requireNonNull(onCommitted, "committed callback");
+        gate.requireCount(candidates.size());
+        var stamped = candidates.stream().map(this::bindDestination).toList();
+        gate.reserveGrantScope(stamped.stream().map(Candidate::request).toList());
+        return dispatchCohort(stamped, ignored -> { }, candidate ->
+                canceller.issuanceFact(candidate.request(), candidate.worker()), events -> {
+                    gate.record(events);
+                    onCommitted.run();
+                }, candidate -> {
+                    var bound = bindStamped(candidate);
+                    gate.requireBoundRequest(candidate.request(), bound.request());
+                    canceller.prepareTaskDispatch(bound.request(), bound.worker());
+                    return bound;
+                });
+    }
+
     private List<Issued> dispatchCohort(List<Candidate> candidates, Consumer<SubmitTaskRequest> beforeSend,
             Function<Candidate, TaskStateEvent> issuance) {
         return dispatchCohort(candidates, beforeSend, issuance, recordIssuances);
@@ -152,13 +173,17 @@ public final class StagePartitionDispatcher {
     }
 
     private Candidate prepareStamped(Candidate candidate) {
+        var bound = bindStamped(candidate);
+        canceller.prepareTaskDispatch(bound.request(), bound.worker());
+        return bound;
+    }
+
+    private Candidate bindStamped(Candidate candidate) {
         var request = candidate.request();
-        var worker = candidate.worker();
         var bound = dispatcher.bindSourceInput(accessBinder.apply(request));
         requirePreservedAttempt(request, bound);
         remainingMillis(bound);
-        canceller.prepareTaskDispatch(bound, worker);
-        return new Candidate(bound, worker);
+        return new Candidate(bound, candidate.worker());
     }
 
     private Issued send(Candidate candidate, Consumer<SubmitTaskRequest> beforeSend) {

@@ -25,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.UnaryOperator;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStageRuntime;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.OriginalResultIssuanceGate;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.RetainedQueryRecoveryPlanner;
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurablePartitionRequest;
 import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.StagePartitionDispatcher;
@@ -267,6 +268,31 @@ final class LeafStageDispatcher {
         var candidates = prepareRecoveredOutput(gate, selector, qualification, taskTimeoutSeconds,
                 java.time.Instant.now());
         var issued = partitions.dispatchRecoveredResult(candidates, gate, onCommitted);
+        var results = new ArrayList<DAGDispatchEngine.PartitionDispatch>(issued.size());
+        for (int i = 0; i < issued.size(); i++) {
+            results.add(dispatchRecord(issued.get(i), candidates.get(i).worker()));
+        }
+        return List.copyOf(results);
+    }
+
+    List<DAGDispatchEngine.PartitionDispatch> dispatchRecoveredCompute(
+            RetainedQueryRecoveryPlanner.PreparedAdaptive prepared,
+            RetainedQueryRecoveryPlanner.RegisteredAdaptiveCompute registered, WorkerSelector selector,
+            java.util.function.Predicate<WorkerInfo> qualification, Runnable onCommitted) {
+        if (!remoteShuffle || localShuffle) {
+            throw new IllegalStateException("Recovered original compute requires governed external Shuffle");
+        }
+        var placement = selector.bindStagePlacement(prepared.tenant());
+        var now = java.time.Instant.now();
+        var deadline = org.pangrova.execution.api.deadline.StageTaskDeadline.after(
+                java.time.Duration.ofSeconds(taskTimeoutSeconds), now);
+        int taskCount = prepared.registration().expectedProducerCount();
+        var candidates = placeCompleteCohort(placement, taskCount, taskCount, prepared::partitionWork,
+                (partition, work, windowWork, assigned) -> placement.selectMatchingCohortWorker(
+                        prepared.tenant(), List.of(), List.of(), work, windowWork, assigned, qualification),
+                (partition, worker, grant) -> prepared.request(
+                        partition, grant, deadline, now, registered.allocation(), registered.handle()));
+        var issued = partitions.dispatchRecoveredAdaptiveCompute(candidates, registered.issuance(), onCommitted);
         var results = new ArrayList<DAGDispatchEngine.PartitionDispatch>(issued.size());
         for (int i = 0; i < issued.size(); i++) {
             results.add(dispatchRecord(issued.get(i), candidates.get(i).worker()));

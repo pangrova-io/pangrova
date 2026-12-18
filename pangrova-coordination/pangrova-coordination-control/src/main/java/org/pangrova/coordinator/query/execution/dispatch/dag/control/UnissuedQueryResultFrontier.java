@@ -90,7 +90,7 @@ record UnissuedQueryResultFrontier(AuthorizedStageGraph.SerializedStage terminal
         }
     }
 
-    private static void requireSourceFreePlan(AuthorizedStageGraph.SerializedStage terminal) {
+    static void requireSourceFreePlan(AuthorizedStageGraph.SerializedStage terminal) {
         try {
             var plan = Plan.parseFrom(terminal.serializedPlan().planBytes());
             if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()) {

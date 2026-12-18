@@ -24,12 +24,14 @@ import java.util.UUID;
 
 /** Immutable, capability-free values that a later authorized compilation must match. */
 record LiveQueryRecoveryCheckpoint(UUID admissionEvent, int resultStage, SnapshotReadFence input,
-        String graphSha256, String policiesSha256, int resultPartitions, List<Integer> resultProducers) {
+        String graphSha256, String policiesSha256, int resultPartitions, List<Integer> resultProducers,
+        org.pangrova.planner.adaptivequery.AdaptiveQueryConfig adaptivePolicy) {
     private static final int MAX_BYTES = 65_536;
 
     LiveQueryRecoveryCheckpoint {
         Objects.requireNonNull(admissionEvent, "original acceptance");
         Objects.requireNonNull(input, "original exact inputs");
+        Objects.requireNonNull(adaptivePolicy, "original optimizer policy");
         resultProducers = List.copyOf(resultProducers);
         if (!resultProducers.equals(resultProducers.stream().distinct().sorted().toList())
                 || resultProducers.stream().anyMatch(stage -> stage < 0 || stage == resultStage)) {
@@ -41,8 +43,21 @@ record LiveQueryRecoveryCheckpoint(UUID admissionEvent, int resultStage, Snapsho
         }
     }
 
+    LiveQueryRecoveryCheckpoint(UUID admission, int resultStage, SnapshotReadFence input, String graphSha256,
+            String policiesSha256, int resultPartitions, List<Integer> resultProducers) {
+        this(admission, resultStage, input, graphSha256, policiesSha256, resultPartitions, resultProducers,
+                org.pangrova.planner.adaptivequery.AdaptiveQueryConfig.DISABLED);
+    }
+
     static LiveQueryRecoveryCheckpoint capture(UUID originalAdmission, SnapshotReadFence input,
             AuthorizedStageGraph graph, Map<String, PolicySnapshot> originalPolicies) {
+        return capture(originalAdmission, input, graph, originalPolicies,
+                org.pangrova.planner.adaptivequery.AdaptiveQueryConfig.DISABLED);
+    }
+
+    static LiveQueryRecoveryCheckpoint capture(UUID originalAdmission, SnapshotReadFence input,
+            AuthorizedStageGraph graph, Map<String, PolicySnapshot> originalPolicies,
+            org.pangrova.planner.adaptivequery.AdaptiveQueryConfig adaptivePolicy) {
         var sources = new java.util.HashSet<>(input.additionalSources().keySet());
         sources.add(input.source());
         if (graph.terminalPurpose() != StageTerminalPurpose.QUERY_RESULT
@@ -56,12 +71,12 @@ record LiveQueryRecoveryCheckpoint(UUID admissionEvent, int resultStage, Snapsho
                 ? incoming.stream().map(edge -> edge.upstreamStageId()).distinct().sorted().toList()
                 : List.<Integer>of();
         return new LiveQueryRecoveryCheckpoint(originalAdmission, result.stageId(), input,
-                graph.sha256(), policyFingerprint(originalPolicies), result.parallelism(), producers);
+                graph.sha256(), policyFingerprint(originalPolicies), result.parallelism(), producers, adaptivePolicy);
     }
 
     void requireSameRead(UUID originalAdmission, SnapshotReadFence currentInputs, AuthorizedStageGraph currentGraph,
             Map<String, PolicySnapshot> currentPolicies) {
-        if (!equals(capture(originalAdmission, currentInputs, currentGraph, currentPolicies))) {
+        if (!equals(capture(originalAdmission, currentInputs, currentGraph, currentPolicies, adaptivePolicy))) {
             throw new IllegalStateException("Recovery requires the original protected plan, snapshots and policies");
         }
     }

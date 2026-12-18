@@ -28,6 +28,14 @@ final class LiveQueryResultRecoveryPreparation {
             AuthorizedStageGraph protectedGraph, SnapshotReadFence exactCurrentInputs,
             Map<String, PolicySnapshot> authorizedPolicies, ShuffleExecutionOwner current,
             RecoverableShuffleControl provider) throws IOException {
+        return prepare(retry, observed, protectedGraph, exactCurrentInputs, authorizedPolicies, current,
+                provider, null);
+    }
+
+    static VerifiedInputs prepare(LiveQueryRecoveryAdmission retry, Checkpoint observed,
+            AuthorizedStageGraph protectedGraph, SnapshotReadFence exactCurrentInputs,
+            Map<String, PolicySnapshot> authorizedPolicies, ShuffleExecutionOwner current,
+            RecoverableShuffleControl provider, ShuffleCommitReceipt sameOwnerCompute) throws IOException {
         var frozen = LiveQueryRecoveryCheckpoint.decode(observed.bytes());
         frozen.requireSameRead(observed.eventId(), exactCurrentInputs, protectedGraph, authorizedPolicies);
         var issuedStages = observed.originalIssuances().stream().map(task -> task.stageId())
@@ -42,7 +50,16 @@ final class LiveQueryResultRecoveryPreparation {
             var registration = sealed.registration();
             originalAllocations.put(edge.exchangeId(), new UnissuedQueryResultFrontier.RegisteredInput(
                     registration.publication(), registration.producerCount(), registration.producerSetSha256()));
-            observations.put(edge.exchangeId(), OriginalQueryShuffleReplay.observeProvider(sealed, current, provider));
+            if (sameOwnerCompute != null) {
+                if (!registration.issuingOwner().equals(current)) {
+                    throw new IllegalArgumentException("Compute handoff does not belong to this recovery owner");
+                }
+                sealed.requireRecoveredReceipt(sameOwnerCompute);
+                observations.put(edge.exchangeId(), sameOwnerCompute);
+            } else {
+                observations.put(edge.exchangeId(),
+                        OriginalQueryShuffleReplay.observeProvider(sealed, current, provider));
+            }
             routes.put(edge.exchangeId(), provider.originalReadRoutes(
                     registration.allocation(), registration.partitionCount()));
         }

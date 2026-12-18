@@ -275,6 +275,7 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
             assertThat(matcher.find()).isTrue();
             int joinStage = Integer.parseInt(matcher.group(1));
             assertThat(releasedStagePartitions(processes, result.queryId(), joinStage)).containsExactly(0);
+            assertOriginalJoinIssuance(processes, result.queryId(), joinStage);
             assertThat(releasedWorkers(processes, result.queryId())).contains("local-worker-1", "local-worker-2");
             assertThat(processes.status(result.queryId()).drained()).isTrue();
             assertThat(processes.activeTenantReservations()).isZero();
@@ -283,7 +284,27 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
         assertThat(processes.reports().forwardingFailures()).isEmpty();
     }
 
-    private static void seedJoinInput(IndependentLocalProcesses processes, String table, int base, int unmatched)
+    private static void assertOriginalJoinIssuance(IndependentLocalProcesses processes, String queryId,
+            int joinStage) throws Exception {
+        var admitted = OriginalStageIssuanceBarrier.committedTasks(processes.metadataDataSource(), queryId);
+        var consumer = admitted.stream().filter(task -> task.stageId() == joinStage).toList();
+        var released = successfulReleasedReports(processes, queryId);
+        assertThat(consumer).singleElement().satisfies(task -> {
+            assertThat(task.partitionId()).isZero();
+            assertThat(released).anySatisfy(report -> {
+                var attempt = report.getAttempt();
+                assertThat(attempt.getTaskId()).isEqualTo(task.taskId());
+                assertThat(attempt.getPartitionId()).isEqualTo(task.partitionId());
+                assertThat(attempt.getExecutionOwner().getFencingToken()).isEqualTo(task.ownerFence());
+                var identity = attempt.getWorkerExecutionIdentity();
+                assertThat(identity.getAdmissionDomainId()).isEqualTo(task.workerAdmissionDomain());
+                assertThat(identity.getIncarnationId()).isEqualTo(task.workerIncarnation());
+            });
+        });
+        assertThat(admitted).extracting(OriginalStageIssuanceBarrier.Issuance::taskId).doesNotHaveDuplicates();
+    }
+
+    static void seedJoinInput(IndependentLocalProcesses processes, String table, int base, int unmatched)
             throws Exception {
         processes.command("CREATE TABLE " + table + " (id BIGINT, payload BIGINT)", ResultProtocol.GRPC_TLS);
         var keys = List.of("1", "1", Integer.toString(unmatched), "NULL");
@@ -293,7 +314,7 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
         }
     }
 
-    private static List<List<String>> resultRows(String output) {
+    static List<List<String>> resultRows(String output) {
         return resultRows(output, 2);
     }
 

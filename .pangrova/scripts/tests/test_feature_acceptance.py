@@ -109,6 +109,40 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.assertEqual(replay()["status"], "observed-local")
         self.assertIn("fixture-signed", replay()["storage"])
 
+    def test_adaptive_join_result_cannot_inherit_a_simple_recovery_pass(self):
+        self.name = capture.PACKAGE + "OriginalRemoteResultRecoveryE2ETest"
+        self.path = self.root / f"TEST-{self.name}.xml"
+
+        def adaptive_status():
+            return next(row["status"] for row in capture.matrix(self.args)["features"]
+                        if row["feature"] == "Remote SQL recovery after an issued adaptive join")
+
+        self.method = "sameAuthenticatedRetryRunsOnlyTheUntouchedNativeResultAfterCoordinatorExit"
+        self.write()
+        self.assertEqual(adaptive_status(), "not-run")
+        self.method = "sameAuthenticatedRetryKeepsAlreadyIssuedAdaptiveJoinTasks"
+        self.write(outcome="skipped")
+        self.assertEqual(adaptive_status(), "skipped")
+        self.write()
+        self.assertEqual(adaptive_status(), "observed-local")
+
+    def test_untouched_adaptive_compute_requires_its_own_native_case(self):
+        self.name = capture.PACKAGE + "OriginalRemoteResultRecoveryE2ETest"
+        self.path = self.root / f"TEST-{self.name}.xml"
+
+        def compute_status():
+            return next(row["status"] for row in capture.matrix(self.args)["features"]
+                        if row["feature"] == "Remote SQL recovery of untouched adaptive compute")
+
+        self.method = "sameAuthenticatedRetryKeepsAlreadyIssuedAdaptiveJoinTasks"
+        self.write()
+        self.assertEqual(compute_status(), "not-run")
+        self.method = "sameAuthenticatedRetryStartsOnlyTheUntouchedAdaptiveComputeAndResult"
+        self.write(outcome="skipped")
+        self.assertEqual(compute_status(), "skipped")
+        self.write()
+        self.assertEqual(compute_status(), "observed-local")
+
     def test_lance_btree_compact_requires_its_own_native_case(self):
         self.name = capture.PACKAGE + "IndependentLancePartitionDatasetE2ETest"
         self.path = self.root / f"TEST-{self.name}.xml"

@@ -1,11 +1,13 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag;
 
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.coordinator.query.stage.Stage;
 import org.pangrova.coordinator.query.stage.StageDAG;
 import org.pangrova.coordinator.query.stage.StageEdge;
 import org.pangrova.coordinator.query.stage.ShuffleInputLayout;
 import org.pangrova.planner.adaptivequery.AdaptiveQueryConfig;
 import org.pangrova.planner.adaptivequery.PartitionCoalescer;
+import org.pangrova.planner.analysis.AuthorizedStageGraph.SerializedStage;
 import org.pangrova.planner.analysis.PlanFragment.AlignedHashJoin;
 import org.pangrova.planner.api.adaptivequery.CoalesceResult;
 import org.pangrova.planner.enums.ShuffleType;
@@ -19,12 +21,18 @@ import java.util.List;
 import java.util.Map;
 
 /** Selects ranges exclusively from the finalized inputs of a partition-local stage. */
-final class AdaptiveShuffleInputs {
+@Internal
+public final class AdaptiveShuffleInputs {
+    private static final PartitionCoalescer COALESCER = new PartitionCoalescer();
+
     private final AdaptiveQueryConfig config;
-    private final PartitionCoalescer coalescer = new PartitionCoalescer();
 
     AdaptiveShuffleInputs(AdaptiveQueryConfig config) {
         this.config = config;
+    }
+
+    org.pangrova.planner.adaptivequery.AdaptiveQueryConfig configuredPolicy() {
+        return config == null ? org.pangrova.planner.adaptivequery.AdaptiveQueryConfig.DISABLED : config;
     }
 
     ShuffleInputLayout select(Stage stage, StageDAG dag) {
@@ -53,8 +61,7 @@ final class AdaptiveShuffleInputs {
         if (edge == null || !isSafeSingle(stage, edge)) {
             return CoalesceResult.NO_OP;
         }
-        return coalescer.evaluate(producer.requireShuffleReceipt(), edge.partitionCount(), config,
-                CanonicalTaskRequests.MAX_EXTERNAL_PARTITIONS_PER_INPUT);
+        return coalesceSingle(producer.requireShuffleReceipt(), edge.partitionCount(), config);
     }
 
     private ShuffleInputLayout selectJoin(Stage stage, StageDAG dag, List<Integer> upstream) {
@@ -74,27 +81,51 @@ final class AdaptiveShuffleInputs {
         }
         var stagePlan = stage.plan().stagePlan();
         var proof = stagePlan instanceof PersistedStagePlan persisted
-                ? persistedJoin(persisted, receipts)
+                ? frozenJoinProof(persisted.stage().coalescibleHashInputs(),
+                        persisted.stage().splittableHashInputs(), receipts)
                 : stagePlan.requireLiveFragment().alignedHashJoin(exchanges, partitions).orElse(null);
-        if (proof == null) return ShuffleInputLayout.DEFAULT;
-        var left = receipts.get(proof.leftExchangeId());
-        var right = receipts.get(proof.rightExchangeId());
-        var coalesced = coalesceJoin(List.of(left, right), partitions);
-        return SkewedHashJoinInputs.select(proof, left, right, coalesced, config);
+        return alignedLayout(proof, receipts, partitions, config);
     }
 
-    private static AlignedHashJoin persistedJoin(
-            PersistedStagePlan persisted, Map<String, ShuffleCommitReceipt> receipts) {
-        if (!persisted.stage().coalescibleHashInputs()) return null;
+    /** Proposes only a physical layout from previously verified immutable inputs; cannot issue or reserve tasks. */
+    public static ShuffleInputLayout proposeFromFrozen(SerializedStage compute,
+            Map<String, ShuffleCommitReceipt> originalInputs, AdaptiveQueryConfig config) {
+        int partitions = compute.parallelism();
+        if (config == null || !config.enabled() || partitions < 2 || !"COMPUTE".equals(compute.taskType())
+                || !compute.coalescibleHashInputs() || originalInputs.isEmpty() || originalInputs.size() > 2
+                || originalInputs.values().stream().anyMatch(receipt -> receipt.partitions().size() != partitions)) {
+            return ShuffleInputLayout.DEFAULT;
+        }
+        if (originalInputs.size() == 1) {
+            return ShuffleInputLayout.coalesced(
+                    coalesceSingle(originalInputs.values().iterator().next(), partitions, config));
+        }
+        return alignedLayout(frozenJoinProof(true, compute.splittableHashInputs(), originalInputs),
+                originalInputs, partitions, config);
+    }
+
+    private static AlignedHashJoin frozenJoinProof(boolean coalescible, List<String> split,
+            Map<String, ShuffleCommitReceipt> receipts) {
+        if (!coalescible) return null;
         var ordered = receipts.keySet().stream().sorted().toList();
-        var split = persisted.stage().splittableHashInputs();
         return new AlignedHashJoin(
                 ordered.get(0), ordered.get(1), split.contains(ordered.get(0)), split.contains(ordered.get(1)));
     }
 
-    private CoalesceResult coalesceJoin(List<ShuffleCommitReceipt> receipts, int partitions) {
-        return coalescer.evaluateAligned(receipts, partitions, config,
+    private static CoalesceResult coalesceSingle(
+            ShuffleCommitReceipt receipt, int partitions, AdaptiveQueryConfig config) {
+        return COALESCER.evaluate(receipt, partitions, config, CanonicalTaskRequests.MAX_EXTERNAL_PARTITIONS_PER_INPUT);
+    }
+
+    private static ShuffleInputLayout alignedLayout(AlignedHashJoin proof, Map<String, ShuffleCommitReceipt> inputs,
+            int partitions, AdaptiveQueryConfig config) {
+        if (proof == null) return ShuffleInputLayout.DEFAULT;
+        var left = inputs.get(proof.leftExchangeId());
+        var right = inputs.get(proof.rightExchangeId());
+        if (left == null || right == null) return ShuffleInputLayout.DEFAULT;
+        var coalesced = COALESCER.evaluateAligned(List.of(left, right), partitions, config,
                 CanonicalTaskRequests.MAX_EXTERNAL_PARTITIONS_PER_INPUT);
+        return SkewedHashJoinInputs.select(proof, left, right, coalesced, config);
     }
 
     private static boolean isSafeSingle(Stage stage, StageEdge edge) {

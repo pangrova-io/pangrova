@@ -1094,13 +1094,15 @@ final class QueryBootstrap {
     }
 
     /** Explicit assembly for a deployment that qualified the governed remote result continuation. */
-    synchronized void installOrdinaryQueryContinuation(CoordinatorOriginalResultRelease release) {
+    synchronized void installOrdinaryQueryContinuation(CoordinatorOriginalResultRelease release,
+            java.util.Optional<CoordinatorOriginalAdaptiveRelease> adaptive) {
         if (!(stateJournal instanceof org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal journal)
                 || metadataBootstrap == null || queryExecutionBootstrap == null) {
             throw new IllegalStateException("Original result continuation requires the existing durable query owner");
         }
         var runtime = new OriginalReadContinuationRuntime(queryManager, queryDispatcher, durableRecovery, journal,
-                metadataBootstrap.catalogRegistry(), queryExecutionBootstrap.originalResultRecoveryProvider(), release);
+                metadataBootstrap.catalogRegistry(), queryExecutionBootstrap.originalResultRecoveryProvider(), release,
+                adaptive, submitDeadlines, asyncSubmitExecutor);
         taskTracker.addExecutionDrainListener(actual -> {
             var compact = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
                     .compactExecutionDrainReceipt(actual);

@@ -155,9 +155,13 @@ public final class Stage {
     }
 
     static Stage create(StageNode plan, String queryId, Object lifecycle) {
+        return create(plan, queryId, lifecycle, StageRetryPolicy.DEFAULT);
+    }
+
+    static Stage create(StageNode plan, String queryId, Object lifecycle, StageRetryPolicy retryPolicy) {
         String stageId = String.valueOf(plan.stageId());
         StageStateMachine sm = new StageStateMachine(stageId, queryId);
-        return new Stage(plan, sm, StageRetryPolicy.DEFAULT, lifecycle);
+        return new Stage(plan, sm, retryPolicy, lifecycle);
     }
 
     /** Register a task ID belonging to this Stage. */

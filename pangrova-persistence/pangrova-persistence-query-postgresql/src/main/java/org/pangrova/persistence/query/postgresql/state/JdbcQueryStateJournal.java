@@ -166,6 +166,16 @@ public final class JdbcQueryStateJournal
 
     @Override public Optional<LiveReadCheckpointJournal.Checkpoint> observeLiveReadCheckpoint(
             ExecutionAnchor claim, String tenant, QueryAcceptanceRequest retry) {
+        return observeReadCheckpoint(claim, tenant, retry, false);
+    }
+
+    @Override public Optional<LiveReadCheckpointJournal.Checkpoint> observeOriginalResultFrontier(
+            ExecutionAnchor claim, String tenant, QueryAcceptanceRequest retry) {
+        return observeReadCheckpoint(claim, tenant, retry, true);
+    }
+
+    private Optional<LiveReadCheckpointJournal.Checkpoint> observeReadCheckpoint(
+            ExecutionAnchor claim, String tenant, QueryAcceptanceRequest retry, boolean resultFrontier) {
         Objects.requireNonNull(claim, "current recovery claim");
         Objects.requireNonNull(retry, "fresh authenticated retry");
         if (processIdentity != null && !processIdentity.incarnationId().equals(claim.ownerIncarnation())) {
@@ -173,7 +183,9 @@ public final class JdbcQueryStateJournal
         }
         try {
             return pending.enterSql().perform(dataSource,
-                    connection -> JournalLiveReadCheckpointSql.observe(connection, claim, tenant, retry));
+                    connection -> resultFrontier ? JournalLiveReadCheckpointSql.observeResult(
+                            connection, claim, tenant, retry) : JournalLiveReadCheckpointSql.observe(
+                                    connection, claim, tenant, retry));
         } catch (SQLException failure) {
             throw JournalPendingWrites.failure("Failed to read original live query checkpoint", failure);
         }
@@ -206,6 +218,131 @@ public final class JdbcQueryStateJournal
                             connection, claim, tenant, retry, witnessed, exact));
         } catch (SQLException failure) {
             throw JournalPendingWrites.failure("Failed to prepare the original result read intent", failure);
+        }
+    }
+
+    @Override public boolean reserveOriginalAdaptiveLayout(ExecutionAnchor claim, String tenant,
+            QueryAcceptanceRequest retry, Checkpoint witnessed, byte[] canonicalLayout) {
+        Objects.requireNonNull(claim, "exact current recovery claim");
+        Objects.requireNonNull(retry, "fresh authenticated retry");
+        Objects.requireNonNull(witnessed, "original read observations");
+        if (processIdentity != null && !processIdentity.incarnationId().equals(claim.ownerIncarnation())) return false;
+        if (canonicalLayout == null || canonicalLayout.length == 0
+                || canonicalLayout.length > MAX_CHECKPOINT_BYTES) {
+            throw new IllegalArgumentException("Original adaptive compute layout exceeds its bound");
+        }
+        var exact = canonicalLayout.clone();
+        try {
+            return pending.enterIssuance(claim.executionId()).perform(dataSource,
+                    connection -> JournalLiveReadCheckpointSql.reserveAdaptiveLayout(
+                            connection, claim, tenant, retry, witnessed, exact));
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to reserve original adaptive compute layout", failure);
+        }
+    }
+
+    @Override public Optional<byte[]> reopenOriginalAdaptiveLayout(ExecutionAnchor claim, String tenant,
+            QueryAcceptanceRequest retry) {
+        Objects.requireNonNull(claim, "exact current recovery claim");
+        Objects.requireNonNull(retry, "fresh authenticated retry");
+        if (processIdentity != null && !processIdentity.incarnationId().equals(claim.ownerIncarnation())) {
+            return Optional.empty();
+        }
+        try {
+            return pending.enterSql().perform(dataSource, connection ->
+                    JournalLiveReadCheckpointSql.reopenAdaptiveLayout(connection, claim, tenant, retry));
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to reopen original adaptive compute layout", failure);
+        }
+    }
+
+    @Override public boolean mayAwaitOriginalAdaptiveRetry(ExecutionAnchor claim) {
+        Objects.requireNonNull(claim, "exact current recovery claim");
+        if (processIdentity != null && !processIdentity.incarnationId().equals(claim.ownerIncarnation())) {
+            return false;
+        }
+        try {
+            return pending.enterSql().perform(dataSource, connection ->
+                    JournalLiveReadCheckpointSql.mayAwaitAdaptiveRetry(connection, claim));
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to observe readiness for original adaptive retry", failure);
+        }
+    }
+
+    @Override public boolean reserveOriginalAdaptiveShuffleIntent(ExecutionAnchor claim, String tenant,
+            QueryAcceptanceRequest retry, Checkpoint witnessed, byte[] canonicalLayout, byte[] registration,
+            byte[] canonicalIntent) {
+        Objects.requireNonNull(claim, "exact current recovery claim");
+        Objects.requireNonNull(retry, "fresh authenticated retry");
+        Objects.requireNonNull(witnessed, "original read observations");
+        if (processIdentity != null && !processIdentity.incarnationId().equals(claim.ownerIncarnation())) {
+            return false;
+        }
+        if (canonicalLayout == null || canonicalLayout.length == 0 || canonicalLayout.length > MAX_CHECKPOINT_BYTES
+                || canonicalIntent == null || canonicalIntent.length == 0
+                || canonicalIntent.length > MAX_CHECKPOINT_BYTES
+                || registration == null || registration.length == 0 || registration.length > MAX_SHUFFLE_FACT_BYTES) {
+            throw new IllegalArgumentException("Original adaptive grant evidence exceeds its bound");
+        }
+        var layout = canonicalLayout.clone();
+        var output = registration.clone();
+        var intent = canonicalIntent.clone();
+        try {
+            return pending.enterIssuance(claim.executionId()).perform(dataSource, connection ->
+                    JournalLiveReadCheckpointSql.reserveAdaptiveShuffleIntent(
+                            connection, claim, tenant, retry, witnessed, layout, output, intent));
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to reserve original adaptive task grant", failure);
+        }
+    }
+
+    @Override public boolean issueOriginalAdaptiveCompute(ExecutionAnchor claim, String tenant,
+            QueryAcceptanceRequest retry, Checkpoint witnessed, byte[] canonicalLayout, long generation,
+            byte[] registration, List<TaskStateEvent> events) {
+        Objects.requireNonNull(claim, "exact current recovery claim");
+        Objects.requireNonNull(retry, "fresh authenticated retry");
+        Objects.requireNonNull(witnessed, "original read observations");
+        var cohort = QueryStateJournal.requireTaskIssuanceCohort(events);
+        if (processIdentity != null && !processIdentity.incarnationId().equals(claim.ownerIncarnation())) {
+            return false;
+        }
+        if (canonicalLayout == null || canonicalLayout.length == 0 || canonicalLayout.length > MAX_CHECKPOINT_BYTES
+                || registration == null || registration.length == 0 || registration.length > MAX_SHUFFLE_FACT_BYTES) {
+            throw new IllegalArgumentException("Original adaptive issuance evidence exceeds its bound");
+        }
+        var layout = canonicalLayout.clone();
+        var output = registration.clone();
+        try {
+            return pending.enterIssuance(claim.executionId()).perform(dataSource, connection ->
+                    JournalLiveReadCheckpointSql.issueAdaptiveCompute(
+                            connection, claim, tenant, retry, witnessed, layout, generation, output, cohort));
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to issue original adaptive compute cohort", failure);
+        }
+    }
+
+    @Override public boolean publishOriginalAdaptiveCompute(ExecutionAnchor claim, String tenant,
+            QueryAcceptanceRequest retry, byte[] canonicalLayout, long generation, byte[] registration,
+            byte[] verifiedPublication) {
+        Objects.requireNonNull(claim, "exact issuing recovery claim");
+        Objects.requireNonNull(retry, "fresh authenticated retry");
+        if (processIdentity != null && !processIdentity.incarnationId().equals(claim.ownerIncarnation())) {
+            return false;
+        }
+        JournalLiveShuffleEvidenceSql.requireBounded(0, generation, registration, verifiedPublication);
+        if (canonicalLayout == null || canonicalLayout.length == 0 || canonicalLayout.length > MAX_CHECKPOINT_BYTES
+                || verifiedPublication == null) {
+            throw new IllegalArgumentException("Invalid adaptive publication evidence");
+        }
+        var layout = canonicalLayout.clone();
+        var expectedRegistration = registration.clone();
+        var committed = verifiedPublication.clone();
+        try {
+            return pending.enterIssuance(claim.executionId()).perform(dataSource, connection ->
+                    JournalLiveReadCheckpointSql.publishAdaptiveCompute(
+                            connection, claim, tenant, retry, layout, generation, expectedRegistration, committed));
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to record original adaptive compute publication", failure);
         }
     }
 

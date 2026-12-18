@@ -190,11 +190,19 @@ public final class PangrovaShuffleCoordinator
     private ShuffleHandle registerShuffleOwned(ShuffleRegistration registration) {
         QueryShuffleState state = requireStableState(registration.queryId());
         ShuffleExecutionOwner owner = state.owner;
+        var observer = evidence.find(registration.queryId());
         ShuffleHandle reused = reuseRegisteredShuffle(registration, state);
         if (reused != null) {
+            var current = state.stages.get(registration.stageId());
+            if (observer != current.registrationObserver()) {
+                if (observer != null) {
+                    observer.registered(registration, allocation(reused, registration), owner);
+                }
+                state.stages.put(registration.stageId(),
+                        new RegisteredShuffle(registration, reused, current.receipt(), observer));
+            }
             return reused;
         }
-        var observer = evidence.find(registration.queryId());
         var restored = observer == null ? java.util.Optional.<ShuffleLifecycleEvidence.Allocation>empty()
                 : observer.restoredAllocation(registration);
         // Verify persisted bytes before opening a channel. Only configured control services receive owner identity.
@@ -227,7 +235,7 @@ public final class PangrovaShuffleCoordinator
             observer.registered(registration, allocation, owner);
         }
         state.rememberCleanupAccess(handle.cleanupAccess());
-        state.stages.put(registration.stageId(), new RegisteredShuffle(registration, handle, null));
+        state.stages.put(registration.stageId(), new RegisteredShuffle(registration, handle, null, observer));
         LOG.info("event=shuffle_registered queryId={} stageId={} shuffleId={} "
                         + "endpointCount={}",
                 registration.queryId(), registration.stageId(),
@@ -267,7 +275,7 @@ public final class PangrovaShuffleCoordinator
                                 > System.currentTimeMillis()) {
                     ShuffleHandle refreshed = refreshDataAccess(existing.handle(), state.owner);
                     state.stages.put(registration.stageId(), new RegisteredShuffle(
-                            registration, refreshed, existing.receipt()));
+                            registration, refreshed, existing.receipt(), existing.registrationObserver()));
                     return refreshed;
                 }
             }
@@ -318,7 +326,8 @@ public final class PangrovaShuffleCoordinator
             observer.finalized(registration, allocation(handle, registration), state.owner, result,
                     response.toByteArray());
         }
-        state.stages.put(stageId, new RegisteredShuffle(registration, handle, result));
+        state.stages.put(stageId,
+                new RegisteredShuffle(registration, handle, result, registered.registrationObserver()));
         LOG.info("event=shuffle_finalized queryId={} stageId={} shuffleId={} "
                         + "producerCount={} partitions={} totalBytes={} totalRows={}",
                 queryId, stageId, handle.shuffleId(),
@@ -602,5 +611,6 @@ public final class PangrovaShuffleCoordinator
     private record RegisteredShuffle(
             ShuffleRegistration registration,
             ShuffleHandle handle,
-            ShuffleCommitReceipt receipt) {}
+            ShuffleCommitReceipt receipt,
+            ShuffleLifecycleEvidence registrationObserver) {}
 }

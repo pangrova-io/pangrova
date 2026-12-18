@@ -265,13 +265,19 @@ final class JournalTaskDrainSql {
     /** Caller holds the exact authenticated recovery claim for this lookup. No terminal is appended. */
     static RecoveredTaskDrainOutcome observeUnderClaim(Connection connection, ExecutionAnchor claim)
             throws SQLException {
+        return observeUnderClaim(connection, claim, List.of());
+    }
+
+    /** Accounts only for already-verified exact exits; the original drain predicates still apply. */
+    static RecoveredTaskDrainOutcome observeUnderClaim(Connection connection, ExecutionAnchor claim,
+            List<Long> verifiedCurrentExits) throws SQLException {
         if (connection.getAutoCommit()) {
             throw new IllegalArgumentException("Drain observation requires the locked recovery claim");
         }
         try (var statement = connection.prepareStatement(OBSERVE_DRAIN);
                 var arrays = new JournalSqlArrays(connection)) {
             bindClaim(statement, claim);
-            arrays.bind(statement, FENCE_PARAMETERS + 1, "bigint", new Long[0]);
+            arrays.bind(statement, FENCE_PARAMETERS + 1, "bigint", verifiedCurrentExits.toArray(Long[]::new));
             try (var rows = statement.executeQuery()) {
                 if (!rows.next()) throw new SQLException("Task drain observation returned no outcome");
                 return RecoveredTaskDrainOutcome.valueOf(rows.getString(1));

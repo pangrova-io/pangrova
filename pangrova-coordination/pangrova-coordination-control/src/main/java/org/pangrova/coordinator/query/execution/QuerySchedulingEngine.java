@@ -696,7 +696,8 @@ final class QuerySchedulingEngine {
             boolean materialized, boolean retrieval) {
         if (deps.dagEngine().supportsRecoveryCheckpoint() && !materialized && !retrieval) {
             return LiveQueryCheckpointCapture.retain(state, session, plan, fragments, ctx.compiler(),
-                    ctx.preOptColumnNames(), ctx.observedPolicies(), deps.catalogRegistry());
+                    ctx.preOptColumnNames(), ctx.observedPolicies(), deps.catalogRegistry(),
+                    deps.dagEngine().recoveryAdaptivePolicy());
         }
         return Optional.empty();
     }
@@ -793,6 +794,14 @@ final class QuerySchedulingEngine {
         return deps.dagEngine().continueOriginalResult(prepared.issuance(), deps.workerSelector(),
                 placement, deps.dagDispatchTimeoutMs(), onCommitted,
                 ready -> resultReady.accept(ready.resultEndpoint()));
+    }
+
+    CompletionStage<org.pangrova.shuffle.api.ShuffleCommitReceipt> continueOriginalCompute(
+            RetainedQueryRecoveryPlanner.PreparedAdaptive prepared,
+            RetainedQueryRecoveryPlanner.RegisteredAdaptiveCompute registered,
+            java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> placement, Runnable onCommitted) {
+        return deps.dagEngine().continueOriginalCompute(prepared, registered, deps.workerSelector(),
+                placement, deps.dagDispatchTimeoutMs(), onCommitted);
     }
 
     private Optional<OriginalSdkWritePlan> originalSdkPlan(QueryStateMachine state, QuerySession session,

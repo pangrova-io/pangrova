@@ -40,6 +40,8 @@ import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.DAGLifecycl
 import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.DAGExecutionState;
 import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.BuildFilterGate;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStageRuntime;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.RetainedQueryRecoveryPlanner;
+import org.pangrova.shuffle.api.ShuffleCommitReceipt;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurablePartitionRequest.StageRequestPlan;
 import org.pangrova.execution.authority.StageExecutionContext;
 import org.pangrova.shuffle.api.coordinator.RecoverableShuffleControl;
@@ -146,6 +148,11 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
     }
 
     /** True only for the existing external Shuffle owner that supplies retained allocation evidence. */
+    /** The same configured optimizer policy used by ordinary Native stage scheduling. */
+    public org.pangrova.planner.adaptivequery.AdaptiveQueryConfig recoveryAdaptivePolicy() {
+        return adaptiveShuffleInputs.configuredPolicy();
+    }
+
     public boolean supportsRecoveryCheckpoint() {
         return !pipelineConfig.localShuffle() && durableControl.supportsRecovery();
     }
@@ -274,6 +281,67 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
         return finishLiveDispatch(state);
     }
 
+    /** Runs only the reserved COMPUTE; never schedules the result from the ordinary ready-stage loop. */
+    public CompletionStage<ShuffleCommitReceipt> continueOriginalCompute(
+            RetainedQueryRecoveryPlanner.PreparedAdaptive prepared,
+            RetainedQueryRecoveryPlanner.RegisteredAdaptiveCompute registered, WorkerSelector selector,
+            java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> qualification,
+            long timeoutMs, Runnable onCommitted) {
+        var execution = prepared.execution();
+        var dag = prepared.originalAdaptiveDag();
+        var stage = dag.findStage(prepared.registration().stageId());
+        var state = DAGExecutionState.create(execution, dag, null, selector, null, ignored -> { });
+        try {
+            lifecycle.registerQuery(execution.executionId(), dag, QueryExecutionScope.readOnly(execution.session()));
+        } catch (RuntimeException | LinkageError failure) {
+            org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, registered::close);
+            throw failure;
+        }
+        try {
+            lifecycle.registerLiveExecution(state);
+            var observations = registerListeners(state, (changed, next, observed) -> {
+                if (changed != stage) {
+                    throw new IllegalStateException("Adaptive compute phase cannot issue the original result");
+                }
+                if (next == StageState.FAILED) {
+                    var failure = state.dispatchFailures().remove(stage.stageId());
+                    if (failure == null) {
+                        var workerFailure = stage.lastError();
+                        failure = new PangrovaException(PangrovaErrorCode.RUNTIME_TASK_FAILED,
+                                workerFailure == null ? "Original adaptive compute failed" : workerFailure.message());
+                    }
+                    state.completion().completeExceptionally(failure);
+                } else if (next == StageState.FINISHED) {
+                    fireHandlerEvent(stage, state, StageLifecycleHandler::onFinished);
+                    // A Worker ACK or a stage terminal report alone is not Shuffle publication.
+                    stage.publishedShuffle();
+                    if (!lifecycle.retireRecoveredCompute(state)) {
+                        throw new IllegalStateException("Original adaptive compute lost its active DAG");
+                    }
+                    state.completion().complete(null);
+                }
+            });
+            if (!state.completion().isDone() && stage.stateMachine().tryTransitionTo(StageState.SCHEDULING)) {
+                stage.bindShuffleAllocation(registered.handle(), prepared.registration().planEpoch());
+                var issued = leafStageDispatcher.dispatchRecoveredCompute(
+                        prepared, registered, selector, qualification, onCommitted);
+                awaitStageDispatch(stage, dag.findStageNode(stage.stageId()), issued, state, observations);
+                armDeadline(state.completion(), timeoutMs, () -> new PangrovaException(
+                        PangrovaErrorCode.RUNTIME_QUERY_TIMEOUT, "Original adaptive compute continuation timed out"));
+            }
+        } catch (RuntimeException | LinkageError failure) {
+            state.completion().completeExceptionally(failure);
+        }
+        return state.completion().whenComplete((ignored, failure) -> {
+            if (failure != null && lifecycle.owns(state.queryId(), dag)) {
+                org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure,
+                        () -> lifecycle.failDispatch(state.queryId(), dag, state.cancelled(), state.dispatched()));
+            }
+        }).thenApply(ignored -> stage.publishedShuffle().receipt())
+                .whenComplete((receipt, failure) -> org.pangrova.common.lifecycle.ResourceCloser
+                        .closeAll(failure, registered::close));
+    }
+
     static StageExecutionContext.Live originalLiveScope(QuerySession session, QueryExecutionScope scope) {
         if (scope == null) return new StageExecutionContext.Live(session);
         if (!(scope.execution() instanceof StageExecutionContext.Live actual) || !actual.session().equals(session)) {
@@ -294,6 +362,16 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
     }
 
     private QueryStageObservations registerListeners(DAGExecutionState state) {
+        return registerListeners(state, (stage, next, observations) ->
+                onStateChange(stage, next, state, observations));
+    }
+
+    @FunctionalInterface
+    private interface StageTransition {
+        void observe(Stage stage, StageState next, QueryStageObservations observations);
+    }
+
+    private QueryStageObservations registerListeners(DAGExecutionState state, StageTransition transition) {
         var registry = operatorStats;
         var observations = registry != null && state.execution() instanceof StageExecutionContext.Live
                 ? registry.beginExecution(state.queryId(), state.dag()) : null;
@@ -306,7 +384,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                 }
                 updateRunningCount(previous, next, state.runningStageCount());
                 try {
-                    onStateChange(stage, next, state, observations);
+                    transition.observe(stage, next, observations);
                 } catch (Exception | LinkageError failure) {
                     LOG.error("event=stage_listener_exception stageId={} queryId={}"
                                     + " transition={}→{} error={}",
