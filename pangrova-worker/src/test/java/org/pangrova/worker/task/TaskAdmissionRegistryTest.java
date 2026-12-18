@@ -91,6 +91,25 @@ class TaskAdmissionRegistryTest {
     }
 
     @Test
+    void failedRetainedFileReadDrainsOnlyUnderItsOriginalSealAfterLocalJoin() {
+        var registry = new TaskAdmissionRegistry(3, NOW);
+        var attempt = TaskAttemptId.newBuilder().setTaskId("failed-retained-file").setQueryOrJobId("query")
+                .setPlanEpoch(1).setFencingToken(1).setControlEpoch(1)
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
+                        .setOwnerIncarnation("process").setFencingToken(7));
+        var request = request("failed-retained-file", 2000).toBuilder().setAttempt(attempt).build();
+        var seal = sealRequest(request).toBuilder().setProtocol(CanonicalProtocolIdentity.current()).build();
+        registry.reserveRetainedStageFileRead(seal).admitted();
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).isEmpty();
+        assertThat(registry.inFlightTaskCount()).isOne();
+        var receipt = CanonicalTaskAdmissionSeals.closedWithoutOwner(seal);
+        registry.retainedStageFileReadJoined(seal, receipt);
+        registry.retainedStageFileReadJoined(seal, receipt);
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).contains(receipt);
+        assertThat(registry.inFlightTaskCount()).isZero();
+    }
+
+    @Test
     void recordedPlanningSealingWaitsForTheActualNativeOwner() {
         var registry = new TaskAdmissionRegistry(3, NOW);
         var run = java.util.UUID.randomUUID();

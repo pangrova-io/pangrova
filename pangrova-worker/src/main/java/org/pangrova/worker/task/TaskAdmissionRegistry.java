@@ -73,18 +73,20 @@ final class TaskAdmissionRegistry {
                 TaskAdmissionOwnerKind.RETAINED_STAGE_FILE_READ);
     }
 
-    /** The private JVM reader may report success only after its exact source and provider have joined. */
+    /** The private JVM reader can settle only after its exact source and provider have joined. */
     void retainedStageFileReadJoined(TaskAdmissionSealRequest authority, TaskReport result) {
         TaskReport compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(result);
         synchronized (entries) {
             var entry = entries.get(authority.getAttempt().getTaskId());
             if (entry == null || entry.ownerKind != TaskAdmissionOwnerKind.RETAINED_STAGE_FILE_READ
-                    || !entry.handedOff || !entry.attempt.equals(compact.getAttempt())
-                    || compact.getExecutionDrainState()
-                            != ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED) {
+                    || !entry.handedOff || !entry.attempt.equals(compact.getAttempt())) {
                 throw new IllegalStateException("Retained Stage FILE read has no original joined Worker task");
             }
             requireSealMatch(entry, authority);
+            if (compact.getExecutionDrainState() != ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED
+                    && !compact.equals(CanonicalTaskAdmissionSeals.closedWithoutOwner(authority))) {
+                throw new IllegalArgumentException("Retained Stage FILE read has no joined JVM receipt");
+            }
             if (entry.drainReceipt != null) {
                 if (!entry.drainReceipt.equals(compact)) {
                     throw new IllegalStateException("Original retained Stage FILE drain changed");

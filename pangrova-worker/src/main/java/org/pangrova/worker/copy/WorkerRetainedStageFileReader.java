@@ -2,10 +2,12 @@ package org.pangrova.worker.copy;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReader;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 import org.pangrova.filesystem.api.blob.ManagedFileRevision;
+import org.pangrova.filesystem.api.object.ExactReadDrain;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
@@ -44,6 +46,7 @@ public final class WorkerRetainedStageFileReader {
     public interface LocalTask {
         void requireCurrent();
         void joined();
+        void failedAndJoined();
     }
 
     /** Owned by the private resolver, never deserialized from the peer's window request. */
@@ -96,20 +99,32 @@ public final class WorkerRetainedStageFileReader {
     public RetainedStageFileWindow.Joined read(X509Certificate coordinator, RetainedStageFileWindow request)
             throws IOException {
         byte[] bytes;
-        LocalTask task;
-        try (var claim = original.claim(Objects.requireNonNull(coordinator), request)) {
+        LocalTask task = null;
+        var drain = new ExactReadDrain();
+        var exit = new ReadExit();
+        var claim = original.claim(Objects.requireNonNull(coordinator), request);
+        try (java.io.Closeable closeClaim = () -> {
+            claim.close();
+            exit.claimJoined = true;
+        }) {
             var grant = require(request, claim.current());
             // A borrowed locator alone cannot open a provider, even when its object is still present.
             keys.requireExactReference(grant.reference(), grant.revision());
             task = Objects.requireNonNull(localTasks.begin(grant.admission()));
+            var admittedTask = task;
             bytes = new byte[request.bytes()];
             var destination = ByteBuffer.wrap(bytes);
             Runnable checkpoint = () -> {
                 requireTime(grant);
-                task.requireCurrent();
+                admittedTask.requireCurrent();
             };
             checkpoint.run();
-            try (var provider = Objects.requireNonNull(providers.get(), "Retained FILE provider")) {
+            exit.providerJoined = false;
+            var provider = Objects.requireNonNull(providers.get(), "Retained FILE provider");
+            try (java.io.Closeable closeProvider = () -> {
+                provider.close();
+                exit.providerJoined = true;
+            }) {
                 if (provider.storageType() != target.profile().type()) {
                     throw new IllegalStateException("Retained FILE provider differs from its Worker installation");
                 }
@@ -118,14 +133,24 @@ public final class WorkerRetainedStageFileReader {
                     if (!grant.equals(live)) throw new IllegalStateException("Original retained FILE claim changed");
                     return live.revision();
                 }, target, provider.accessor(target.profile()), new CopyTaskReadBudget(request.bytes())::reserve,
-                        checkpoint);
+                        checkpoint, drain);
                 reader.readAt(request.offset(), request.bytes(), destination);
                 if (destination.hasRemaining()) throw new IOException("Original retained FILE window is incomplete");
             }
             checkpoint.run();
+        } catch (IOException | RuntimeException failure) {
+            if (task != null && exit.claimJoined && exit.providerJoined && drain.allOperationsJoined()) {
+                ResourceCloser.closeAll(failure, task::failedAndJoined);
+            }
+            throw failure;
         }
         task.joined();
         return new RetainedStageFileWindow.Joined(request, bytes);
+    }
+
+    private static final class ReadExit {
+        private boolean claimJoined;
+        private boolean providerJoined = true;
     }
 
     private Grant require(RetainedStageFileWindow request, Grant grant) {
