@@ -914,6 +914,11 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
                 ? NativeWriteOperation.CREATE : NativeWriteOperation.OVERWRITE, "OVERWRITE");
     }
 
+    @Override
+    public boolean supportsAutomaticMaterializationRetirement() {
+        return true;
+    }
+
     @Override public void dropTable(ConnectorSession session, ConnectorTableHandle table) {
         store.get().drop(requireTable(session, table));
     }

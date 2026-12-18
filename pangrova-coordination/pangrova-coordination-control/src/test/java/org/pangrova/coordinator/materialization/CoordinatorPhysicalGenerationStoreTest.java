@@ -72,6 +72,18 @@ class CoordinatorPhysicalGenerationStoreTest {
     }
 
     @Test
+    void automaticDropWithoutCaptureStillRequiresMetadataOptIn() {
+        var metadata = new FakeMetadata();
+        metadata.present = true;
+        metadata.automaticRetirement = false;
+        assertThatThrownBy(() -> store(metadata).drop(OBJECT, TABLE))
+                .isInstanceOf(org.pangrova.materialization.api.exception.MaterializationException.class)
+                .hasMessageContaining("does not support automatic materialization physical retirement");
+        assertThat(metadata.lookups).isEmpty();
+        assertThat(metadata.dropped).isEmpty();
+    }
+
+    @Test
     void dropIsIdempotentWhenThePhysicalTableIsAlreadyGone() {
         FakeMetadata metadata = new FakeMetadata();
 
@@ -120,6 +132,12 @@ class CoordinatorPhysicalGenerationStoreTest {
     }
 
     private static final class FakeMetadata implements ConnectorMetadata {
+        private boolean automaticRetirement = true;
+
+        @Override public boolean supportsAutomaticMaterializationRetirement() {
+            return automaticRetirement;
+        }
+
         private boolean present;
         private final List<String> lookups = new java.util.ArrayList<>();
         private final List<String> dropped = new java.util.ArrayList<>();

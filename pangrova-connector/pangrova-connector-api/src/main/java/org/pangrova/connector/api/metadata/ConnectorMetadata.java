@@ -195,6 +195,14 @@ public interface ConnectorMetadata
      */
     TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table);
 
+    /**
+     * Whether this metadata supports automatic physical retirement of materialization generations.
+     * Read retention or support for ordinary user DROP does not qualify.
+     */
+    default boolean supportsAutomaticMaterializationRetirement() {
+        return false;
+    }
+
     // --- Write operations inherited from ConnectorWriteMetadata ---
     // createTable, beginInsert, beginDelete, supportsTargetedDelete,
     // beginOverwrite, dropTable, finishDistributedWrite defaults are

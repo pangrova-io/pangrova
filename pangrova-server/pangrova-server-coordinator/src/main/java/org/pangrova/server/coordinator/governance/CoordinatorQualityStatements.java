@@ -25,13 +25,14 @@ import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.types.value.ColumnValue;
 
+import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ThreadLocalRandom;
 
 public final class CoordinatorQualityStatements {
+    private static final SecureRandom RULE_IDS = new SecureRandom();
     private static final List<String> RULE_COLUMNS = List.of("rule_id", "rule_name", "table_id",
             "check_expression", "severity", "message", "enabled", "schedule");
     private static final Map<String, PangrovaType> RULE_TYPES = Map.of("rule_id", PangrovaType.BIGINT,
@@ -74,7 +75,7 @@ public final class CoordinatorQualityStatements {
                 target.tableId(), expression, QualityQueryType.COUNTS));
         statement.schedule().ifPresent(governance.cronScheduler()::validateSchedule);
         Instant now = Instant.now();
-        var rule = new DataQualityRule(ThreadLocalRandom.current().nextLong(1L, Long.MAX_VALUE),
+        var rule = new DataQualityRule(RULE_IDS.nextLong(1L, Long.MAX_VALUE),
                 statement.ruleName(), target.catalog(), target.schema(), target.table(), expression,
                 Severity.valueOf(statement.severity()), statement.message().orElse(null), true,
                 statement.schedule().orElse(null), now, now, identity(context.session()), target.tableId());

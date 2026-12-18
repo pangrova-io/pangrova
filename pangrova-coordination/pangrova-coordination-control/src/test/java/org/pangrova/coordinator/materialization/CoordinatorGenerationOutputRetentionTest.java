@@ -126,6 +126,25 @@ class CoordinatorGenerationOutputRetentionTest {
     }
 
     @Test
+    void automaticRetirementRequiresMetadataOptInWithOrWithoutReadRetention() {
+        var owner = new HeldOutput(Optional.of(new RetainedGenerationOutput.Selection(41, "version-41")));
+        var paimon = new GenerationOutput(CAPTURE.attemptId(), "paimon", CAPTURE.version(),
+                CAPTURE.fingerprint(), CAPTURE.manifestSha256());
+        for (var retention : List.of(Optional.<RetainedGenerationOutput>empty(),
+                Optional.<RetainedGenerationOutput>of(owner))) {
+            try (var fixture = new Fixture(retention, "paimon")) {
+                fixture.metadata.automaticRetirement = false;
+                fixture.metadata.live = 41;
+                assertThatThrownBy(() -> fixture.retire(paimon)).isInstanceOf(MaterializationException.class)
+                        .hasMessageContaining("does not support automatic materialization physical retirement");
+                assertThat(fixture.metadata.bound).isEmpty();
+                assertThat(fixture.metadata.dropped).isEmpty();
+            }
+        }
+        assertThat(owner.trace).isEmpty();
+    }
+
+    @Test
     void preservesReplacementsEvenWhenTheirNumericVersionMatches() {
         var owner = new HeldOutput(Optional.of(new RetainedGenerationOutput.Selection(41, "version-41")));
         try (var fixture = new Fixture(Optional.of(owner))) {
@@ -282,6 +301,12 @@ class CoordinatorGenerationOutputRetentionTest {
         private final Optional<RetainedGenerationOutput> retention;
         private final List<Long> bound = new java.util.ArrayList<>();
         private final List<Long> dropped = new java.util.ArrayList<>();
+        private boolean automaticRetirement = true;
+
+        @Override public boolean supportsAutomaticMaterializationRetirement() {
+            return automaticRetirement;
+        }
+
         private Integer live = 44;
         private String identityPrefix = "version-";
 

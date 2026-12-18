@@ -75,6 +75,7 @@ public final class CoordinatorPhysicalGenerationStore implements PhysicalGenerat
     public void drop(MaterializationId object, PhysicalTableRef table) {
         ConnectorSession session = session(object, table);
         ConnectorMetadata metadata = metadata(table, session);
+        CoordinatorGenerationOutputRetention.requireAutomaticRetirement(metadata);
         ConnectorTableHandle handle = metadata.getTableHandle(session, tableName(table));
         if (handle != null) {
             metadata.dropTable(session, handle);

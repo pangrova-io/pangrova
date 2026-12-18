@@ -464,6 +464,11 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
+    public boolean supportsAutomaticMaterializationRetirement() {
+        return true;
+    }
+
+    @Override
     public void dropTable(ConnectorSession session, ConnectorTableHandle table) {
         requireOrdinaryMutation(session, table);
         IcebergDdlOperations.dropTable(catalog, (IcebergTableHandle) table);

@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
@@ -86,6 +87,7 @@ final class CoordinatorGenerationOutputRetention {
         requireConnector(scope, output.connectorId());
         var session = scopedSession(table, tenant, "system:materialization-gc");
         var metadata = scope.serving().getMetadata(session);
+        requireAutomaticRetirement(metadata);
         var receipt = output.receipt(generation.id(), table);
         var retention = metadata.generationOutputRetention(session);
         var handle = metadata.getTableHandle(session, receipt.table());
@@ -118,6 +120,13 @@ final class CoordinatorGenerationOutputRetention {
         scope.verifyCurrent();
         retention.ifPresent(owner -> owner.release(receipt));
         scope.verifyCurrent();
+    }
+
+    static void requireAutomaticRetirement(ConnectorMetadata metadata) {
+        if (!metadata.supportsAutomaticMaterializationRetirement()) {
+            throw MaterializationException.evidenceMismatch(
+                    "Connector does not support automatic materialization physical retirement");
+        }
     }
 
     private static void requireConnector(RetainedCatalogDeployment scope, String connectorId) {

@@ -142,6 +142,7 @@ class CoordinatorQualityStatementsTest extends ContainerTestBase {
         execute("CREATE DATA QUALITY RULE positive ON " + target()
                 + " CHECK (amount > 0) SEVERITY ERROR MESSAGE 'positive rows'", "alice");
         long id = result.rows().get(0).getLong("rule_id");
+        assertThat(id).isBetween(1L, Long.MAX_VALUE - 1L);
         assertThat(new JdbcQualityRuleStore(source).getRule(id)).hasValueSatisfying(rule -> {
             assertThat(rule.tableId()).isEqualTo(tableId);
             assertThat(rule.executionIdentity().principal()).isEqualTo("alice");
