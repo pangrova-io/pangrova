@@ -241,7 +241,7 @@ class ExactSourceReadContractTest {
         var mixed = ExactSourceReadContract.sealIcebergMixedCandidate(base, List.of(dependency, position.build()));
         assertThat(ExactSourceReadContract.inspectIcebergMixedCandidate(mixed)).isEqualTo(data);
         assertThat(mixed.getSplitId()).isNotEqualTo(sealed.getSplitId());
-        var externalBinding = org.pangrova.protocol.v2.ExternalIcebergReadBinding.newBuilder()
+        var externalBinding = org.pangrova.protocol.v2.ExternalIcebergReadRegistration.newBuilder()
                 .setExternalRoot(root).setRegistrationId("fixture-registration")
                 .setRegistrationSha256(ByteString.copyFrom(new byte[32])).build();
         var external = ExactSourceReadContract.sealExternalIcebergMixedCandidate(

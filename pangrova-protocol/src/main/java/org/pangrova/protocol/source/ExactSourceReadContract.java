@@ -124,7 +124,7 @@ public final class ExactSourceReadContract {
     /** Seals the typed read-only external shape without constructing a managed mixed candidate. */
     @Internal
     public static DataSplit sealExternalIcebergMixedCandidate(DataSplit base, List<DeleteFileDetail> deletes,
-            org.pangrova.protocol.v2.ExternalIcebergReadBinding external) {
+            org.pangrova.protocol.v2.ExternalIcebergReadRegistration external) {
         var receipt = require(base);
         var mixed = mixedShape(base, deletes);
         requireIcebergMixedDependencies(mixed, receipt);

@@ -60,10 +60,10 @@ message DataSplit {
   // Bound into the exact split identity and validated against the Worker storage namespace.
   optional string lance_exact_table_root = 16;
   // Distinct read-only V161 owner. Never an instruction to resolve a new storage route.
-  ExternalIcebergReadBinding external_iceberg_read = 17;
+  ExternalIcebergReadRegistration external_iceberg_read = 17;
 }
 
-message ExternalIcebergReadBinding {
+message ExternalIcebergReadRegistration {
   string external_root = 1;
   string registration_id = 2;
   bytes registration_sha256 = 3;
