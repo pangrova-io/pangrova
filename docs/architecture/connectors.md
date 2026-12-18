@@ -45,6 +45,13 @@ source proof. Unknown or mixed-case format names fail validation. Lance splits
 also require the original catalog. Iceberg checks the catalog digest whenever a
 catalog is attached.
 
+Durable compaction pages preserve the exact plan, lease epoch, resource budgets,
+ordered groups and continuation cursor. The JSON codec uses concrete field records
+and a fixed strict reader: fractional or overflowed counters, scalar coercion,
+missing fields and trailing JSON values are rejected rather than changing admission.
+Contract classes remain loadable without a Jackson runtime; serialization executes
+through Common, whose Java time module is a required transitive dependency.
+
 A Native write descriptor uses a separate physical encoding. The connector
 PageSink accepts explicit `PARQUET` and `ORC` encodings. Lance writes use the
 allocated Native output and its external-file commit metadata. A read-only

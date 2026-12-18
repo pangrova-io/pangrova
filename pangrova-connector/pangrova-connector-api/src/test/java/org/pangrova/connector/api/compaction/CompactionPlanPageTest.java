@@ -1,6 +1,7 @@
 package org.pangrova.connector.api.compaction;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.compaction.codec.CompactionPlanPageCodec;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
@@ -148,6 +149,52 @@ class CompactionPlanPageTest {
                 plan.fingerprint(), BUDGET).identity());
         assertThatIllegalArgumentException().isThrownBy(() -> new CompactionPlan(successor, plan.table(),
                 TableVersionToken.of("iceberg", "s-2"), plan.fingerprint(), BUDGET));
+    }
+
+    @Test
+    void codecPreservesTheExactStoredShapeAndImmutablePage() {
+        var plan = plan("lance", "snapshot-1", BUDGET);
+        var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan),
+                List.of(group(0, OptionalInt.empty(), "inventory-0", "input")),
+                Optional.of(new CompactionPlanPage.Cursor(plan, 1, Optional.of("next"))));
+        String planJson = "{\"run\":{\"tableId\":\"" + TABLE + "\",\"runId\":\"" + RUN
+                + "\",\"holder\":\"worker-owner\",\"epoch\":1,\"versionBefore\":\"snapshot-1\"},"
+                + "\"table\":{\"format\":\"lance\",\"formatTableUuid\":\"physical-table\","
+                + "\"location\":\"file:///warehouse/table\",\"schemaFingerprint\":\"schema\"},"
+                + "\"source\":{\"format\":\"lance\",\"token\":\"snapshot-1\"},\"fingerprint\":\"" + hash("plan")
+                + "\",\"budget\":{\"maxGroupsPerPage\":2,\"maxReferenceBytesPerPage\":128,"
+                + "\"maxInputFilesPerGroup\":8,\"maxInputBytesPerGroup\":1024,\"maxWorkingSetBytesPerGroup\":256,"
+                + "\"maxOutputFilesPerGroup\":4,\"maxOutputBytesPerGroup\":2048}}";
+        String json = "{\"cursor\":{\"plan\":" + planJson + ",\"ordinal\":0,\"token\":null},"
+                + "\"groups\":[{\"ordinal\":0,\"scope\":{\"layoutFingerprint\":\"" + hash("layout")
+                + "\",\"partitionFingerprint\":\"" + hash("partition") + "\",\"bucket\":null},"
+                + "\"inputInventorySha256\":\"" + hash("inventory-0") + "\",\"inputReference\":\"input\","
+                + "\"inputFiles\":2,\"inputBytes\":1000,\"workingSetBytes\":128}],"
+                + "\"next\":{\"plan\":" + planJson + ",\"ordinal\":1,\"token\":\"next\"}}";
+        assertThat(CompactionPlanPageCodec.toJson(page)).isEqualTo(json);
+        assertThat(CompactionPlanPageCodec.fromJson(json)).isEqualTo(page);
+        for (String format : List.of("iceberg", "paimon", "lance")) {
+            var empty = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan(format, "s-1", BUDGET)),
+                    List.of(), Optional.empty());
+            assertThat(CompactionPlanPageCodec.fromJson(CompactionPlanPageCodec.toJson(empty))).isEqualTo(empty);
+        }
+    }
+
+    @Test
+    void codecRejectsFractionalAndOverflowedAdmissionNumbers() {
+        var plan = plan("paimon", "snapshot-1", BUDGET);
+        var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan),
+                List.of(group(0, OptionalInt.of(3), "inventory-0", "input")), Optional.empty());
+        String json = CompactionPlanPageCodec.toJson(page);
+        for (String invalid : List.of(
+                json.replace("\"ordinal\":0", "\"ordinal\":0.5"),
+                json.replace("\"inputFiles\":2", "\"inputFiles\":2.75"),
+                json.replace("\"inputBytes\":1000", "\"inputBytes\":1000.5"),
+                json.replace("\"maxGroupsPerPage\":2", "\"maxGroupsPerPage\":4294967298"),
+                json.replace("\"epoch\":1", "\"epoch\":18446744073709551617"),
+                json.replace("\"ordinal\":0", "\"ordinal\":\"0\""))) {
+            assertThatIllegalArgumentException().isThrownBy(() -> CompactionPlanPageCodec.fromJson(invalid));
+        }
     }
 
     private static CompactionPlan plan(String format, String source, CompactionPlan.Budget budget) {

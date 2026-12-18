@@ -59,6 +59,29 @@ class JdbcCompactionPageAuthorityTest extends ContainerTestBase {
     }
 
     @Test
+    void postgresJsonNumberCannotCoerceTheOriginalLeaseEpochWhenDecoded() throws Exception {
+        var page = createPage();
+        var issued = authority.issue(page);
+        try (var connection = dataSource.getConnection(); var query = connection.prepareStatement(
+                "SELECT jsonb_set(page_content, '{cursor,plan,run,epoch}', '1.5'::jsonb)::text, "
+                        + "page_content#>>'{cursor,plan,run,epoch}', settled_at FROM compaction_pages WHERE run_id=?")) {
+            query.setObject(1, page.cursor().plan().run().runId());
+            try (var stored = query.executeQuery()) {
+                assertTrue(stored.next());
+                String fractional = stored.getString(1);
+                assertThrows(IllegalArgumentException.class, () ->
+                        org.pangrova.connector.api.compaction.codec.CompactionPlanPageCodec.fromJson(fractional));
+                assertEquals(Long.toString(page.cursor().plan().run().epoch()), stored.getString(2));
+                assertEquals(null, stored.getTimestamp(3));
+                assertFalse(stored.next());
+            }
+        }
+        var reopened = new JdbcCompactionPageAuthority(dataSource);
+        assertEquals(issued, reopened.load(page.cursor()).orElseThrow());
+        assertEquals(issued, reopened.issue(page));
+    }
+
+    @Test
     void noWorkPageSettlementAndExactReplayAreDurable() {
         var page = createPage();
         var issued = authority.issue(page);
