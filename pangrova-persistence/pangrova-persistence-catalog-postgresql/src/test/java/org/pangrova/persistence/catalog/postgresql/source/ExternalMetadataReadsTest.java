@@ -24,6 +24,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ExternalMetadataReadsTest {
     @Test
@@ -70,6 +71,39 @@ class ExternalMetadataReadsTest {
                 snapshotRevision, schemaRevision, snapshotRevision, schemaRevision);
         assertThat(checkpoints.get()).isPositive();
     }
+    @Test
+    void closureReadbackFailsBeforeIoOnBudgetAndHashesOnlyAdmittedProviderVersions() throws Exception {
+        String root = "s3://fixture/external";
+        String path = "metadata/v7.json";
+        var route = ObjectLocation.forRoot(JdbcExternalTableMetadata.PROFILE, StorageType.S3, root,
+                "https://s3.fixture.example", "us-east-1", Map.of(), Map.of("path-style-access", "true"));
+        byte[] original = "snapshot".getBytes(StandardCharsets.UTF_8);
+        var revision = route.exactRevision(path, "v7-exact", original.length);
+        var later = route.exactRevision(path, "v8-exact", original.length);
+        var actual = new FixtureAccessor(Map.of(revision, original, later, new byte[original.length]));
+        var id = new ExternalIcebergReadClosure.Identity(
+                new org.pangrova.connector.api.metadata.SourceCatalogDeployment("ice", "original", 1L),
+                "tenant", "schema", "table", "original", root,
+                java.util.UUID.fromString("fce806b8-14bf-446a-a353-2442abfc6ba0"),
+                7L, 3L, root + "/" + path, Sha256Digests.sha256Hex(original), route.revisionScopeSha256());
+        var receipt = new org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt(
+                id.metadataUri(), revision, Sha256Digests.sha256Hex(original));
+        var body = new ExternalIcebergReadClosure.Body(ExternalIcebergReadClosure.PROFILE, id, List.of(receipt));
+        assertThatThrownBy(() -> ExternalIcebergClosureReadback.verify(
+                body, route, actual, original.length - 1L, () -> {}))
+                .hasMessage("External Iceberg readback exceeds its admitted I/O budget");
+        assertThat(actual.stats).isEmpty();
+        assertThat(actual.reads).isEmpty();
+        ExternalIcebergClosureReadback.verify(body, route, actual, original.length, () -> {});
+        assertThat(actual.heads).isEmpty();
+        assertThat(actual.stats).containsExactly(revision);
+        assertThat(actual.reads).containsExactly(revision);
+        var alteredBody = new FixtureAccessor(Map.of(revision, new byte[original.length]));
+        assertThatThrownBy(() -> ExternalIcebergClosureReadback.verify(
+                body, route, alteredBody, original.length, () -> {}))
+                .hasMessage("External metadata readback differs from its original receipt");
+    }
+
     private static final class FixtureAccessor implements ObjectStoreAccessor {
         private final Map<ExactObjectRevision, byte[]> objects;
         private final List<String> heads = new ArrayList<>();

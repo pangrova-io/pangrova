@@ -299,7 +299,18 @@ class IcebergRetainedFileIOTest {
             wire.clearRequests();
             try (var io = IcebergRetainedFileIO.open(ROOT, location, provider(TestHttpsEndpoint.trustContext(ca.root())),
                     fixture.receipts(), WINDOW, 4)) {
-                var evidence = IcebergRetainedSnapshotClosure.verify(fixture.selection(), io);
+                var evidence = IcebergRetainedSnapshotClosure.verifyExactRoster(
+                        fixture.selection(), io, fixture.receipts().keySet());
+                var extra = new java.util.HashSet<>(fixture.receipts().keySet());
+                extra.add(ROOT + "/unreferenced.parquet");
+                assertThatThrownBy(() -> IcebergRetainedSnapshotClosure.verifyExactRoster(
+                        fixture.selection(), io, extra))
+                        .hasMessage("External Iceberg read roster includes unreferenced members");
+                extra.remove(ROOT + "/unreferenced.parquet");
+                extra.remove(fixture.equalityUri());
+                assertThatThrownBy(() -> IcebergRetainedSnapshotClosure.verifyExactRoster(
+                        fixture.selection(), io, extra))
+                        .hasMessage("Unexpected or duplicate member in external Iceberg read roster");
                 assertThat(evidence.manifests()).isEqualTo(2);
                 assertThat(evidence.dataFiles()).isEqualTo(1);
                 assertThat(evidence.deleteFiles()).isEqualTo(2);

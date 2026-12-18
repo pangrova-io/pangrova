@@ -109,27 +109,34 @@ final class ExternalMetadataReads implements MetadataReader {
     void verifyReadback() throws IOException {
         for (var receipt : receipts) {
             requireCurrent.run();
-            var revision = receipt.revision();
-            accessor.statRevision(location, revision);
-            var digest = Sha256Digests.sha256();
-            try (var source = accessor.openRevisionRange(location, revision, 0, revision.sizeBytes());
-                    var input = new DigestInputStream(source, digest)) {
-                byte[] page = new byte[PAGE_BYTES];
-                long left = revision.sizeBytes();
-                while (left > 0) {
-                    requireCurrent.run();
-                    int count = input.read(page, 0, (int) Math.min(left, page.length));
-                    if (count <= 0) throw new IOException("External metadata readback ended before its exact length");
-                    left -= count;
-                }
-                requireCurrent.run();
-                if (input.read() != -1) throw new IOException("External metadata readback exceeded its exact length");
-            }
-            if (!Sha256Digests.equalSha256(receipt.sha256(), HexFormat.of().formatHex(digest.digest()))) {
-                throw new IOException("External metadata readback differs from its original receipt");
-            }
+            verifyExactBody(location, accessor, receipt, requireCurrent);
         }
         requireCurrent.run();
+    }
+
+    static void verifyExactBody(ObjectLocation location, ObjectStoreAccessor accessor, MetadataReceipt receipt,
+            Runnable requireCurrent) throws IOException {
+        requireCurrent.run();
+        var revision = receipt.revision();
+        accessor.statRevision(location, revision);
+        var digest = Sha256Digests.sha256();
+        try (var source = accessor.openRevisionRange(location, revision, 0, revision.sizeBytes());
+                var input = new DigestInputStream(source, digest)) {
+            byte[] page = new byte[PAGE_BYTES];
+            long left = revision.sizeBytes();
+            while (left > 0) {
+                requireCurrent.run();
+                int count = input.read(page, 0, (int) Math.min(left, page.length));
+                if (count <= 0) throw new IOException("External metadata readback ended before its exact length");
+                left -= count;
+            }
+            requireCurrent.run();
+            if (input.read() != -1) throw new IOException("External metadata readback exceeded its exact length");
+        }
+        requireCurrent.run();
+        if (!Sha256Digests.equalSha256(receipt.sha256(), HexFormat.of().formatHex(digest.digest()))) {
+            throw new IOException("External metadata readback differs from its original receipt");
+        }
     }
 
     private void readBody(org.pangrova.common.file.ExactObjectRevision revision, byte[] bytes) throws IOException {

@@ -254,9 +254,9 @@ public final class TrustedReleaseEvidence {
         }
     }
 
-    /** Exact independently observed plugin artifact closure from the signed metadata-only report. */
+    /** Exact independently observed plugin artifact closure from the signed external-format report. */
     public record ExternalMetadataArtifact(String cohort, String serviceArtifactSha256, String loaderClosureSha256,
-            String qualificationEvidenceSha256) {}
+            String qualificationEvidenceSha256, Optional<String> immutableInventorySha256) {}
 
     /** A verified, immutable role statement; no public constructor or unchecked conversion. */
     public static final class VerifiedRole {
@@ -410,7 +410,7 @@ public final class TrustedReleaseEvidence {
                 observation.acceptanceReport(), externalCohort.orElseThrow().name(), acceptance.acceptanceSha256());
         return new VerifiedRole(acceptance, observed, Optional.of(new ExternalMetadataArtifact(
                 report.cohort(), report.serviceArtifactSha256(), report.loaderClosureSha256(),
-                report.qualificationEvidenceSha256())));
+                report.qualificationEvidenceSha256(), report.immutableInventorySha256())));
     }
 
     private static VerifiedRole verifyOfficialIndexJointReport(Acceptance acceptance, Artifacts observed,
