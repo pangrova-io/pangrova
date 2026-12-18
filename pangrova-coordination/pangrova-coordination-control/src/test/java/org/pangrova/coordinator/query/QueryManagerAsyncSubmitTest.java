@@ -260,6 +260,28 @@ class QueryManagerAsyncSubmitTest {
         assertThat(queryManager.getActiveQueryCount()).isZero();
     }
 
+    @Test
+    void synchronousRecoveryLinkageFailureReleasesOnlyTheUnissuedLocalCandidate() {
+        var retry = recoveredRetry("unlinked-stream");
+        var claim = recoveryClaim(retry.session().queryId());
+        var linkage = new LinkageError("Fixture dispatch linkage");
+        var attempted = queryManager.continueRecoveredRead(claim, retry, (state, commit, ready) -> {
+            throw linkage;
+        }, grant -> {
+            throw new AssertionError("Unissued read cannot clean inherited resources");
+        });
+        assertThatThrownBy(() -> attempted.toCompletableFuture().join()).hasCause(linkage);
+        assertThat(queryManager.getStateMachine(claim.executionId())).isNull();
+        assertThat(queryManager.getActiveQueryCount()).isZero();
+
+        var retried = queryManager.continueRecoveredRead(claim, retry, (state, commit, ready) -> {
+            commit.run();
+            return CompletableFuture.completedFuture(null);
+        }, grant -> true);
+        assertThat(retried.toCompletableFuture().join()).isTrue();
+        assertThat(queryManager.getStateMachine(claim.executionId())).isNotNull();
+    }
+
     private static QueryManager.OrdinaryQueryRetry recoveredRetry(String id) {
         var identity = new org.pangrova.security.api.identity.UserIdentity("user", java.util.Set.of(),
                 java.util.Map.of(), java.time.Instant.EPOCH);

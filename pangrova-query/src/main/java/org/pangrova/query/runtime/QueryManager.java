@@ -978,7 +978,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                 registerRecoveredRead(queryId, state, committed);
                 issued.complete(true);
             }, endpoint -> publishRecoveredResult(claim, state, endpoint));
-        } catch (RuntimeException failure) {
+        } catch (RuntimeException | LinkageError failure) {
             operation = java.util.concurrent.CompletableFuture.failedFuture(failure);
         }
         operation.whenComplete((ignored, failure) -> {
