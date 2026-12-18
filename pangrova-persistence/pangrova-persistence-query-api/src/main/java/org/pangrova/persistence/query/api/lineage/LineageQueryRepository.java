@@ -13,9 +13,11 @@ public interface LineageQueryRepository {
     /** Returns the frozen fact for an exact query identity, or empty when no such fact was appended. */
     Optional<QueryLineageFact> findByQueryId(String namespace, String queryId);
 
-    /** Returns terminal facts whose lineage inputs reference the named dataset, most recent first. */
-    List<QueryLineageFact> findBySourceDataset(String namespace, String datasetName, int limit);
+    /** Returns the caller's terminal input facts, most recent first. Visibility precedes the page limit. */
+    List<QueryLineageFact> findBySourceDataset(String namespace, String datasetName,
+            String tenantId, String principal, int limit);
 
-    /** Returns terminal facts whose lineage outputs reference the named dataset, most recent first. */
-    List<QueryLineageFact> findByTargetDataset(String namespace, String datasetName, int limit);
+    /** Returns the caller's terminal output facts, most recent first. Visibility precedes the page limit. */
+    List<QueryLineageFact> findByTargetDataset(String namespace, String datasetName,
+            String tenantId, String principal, int limit);
 }

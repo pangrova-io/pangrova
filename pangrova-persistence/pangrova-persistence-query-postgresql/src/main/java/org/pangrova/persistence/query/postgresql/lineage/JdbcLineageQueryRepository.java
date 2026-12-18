@@ -42,34 +42,43 @@ public final class JdbcLineageQueryRepository implements LineageQueryRepository 
     }
 
     @Override
-    public List<QueryLineageFact> findBySourceDataset(String namespace, String datasetName, int limit) {
-        return findByDatasetRole(namespace, datasetName, limit, "inputs");
+    public List<QueryLineageFact> findBySourceDataset(String namespace, String datasetName,
+            String tenantId, String principal, int limit) {
+        return findByDatasetRole(namespace, datasetName, tenantId, principal, limit, "inputs");
     }
 
     @Override
-    public List<QueryLineageFact> findByTargetDataset(String namespace, String datasetName, int limit) {
-        return findByDatasetRole(namespace, datasetName, limit, "outputs");
+    public List<QueryLineageFact> findByTargetDataset(String namespace, String datasetName,
+            String tenantId, String principal, int limit) {
+        return findByDatasetRole(namespace, datasetName, tenantId, principal, limit, "outputs");
     }
 
-    private List<QueryLineageFact> findByDatasetRole(String namespace, String datasetName, int limit,
-            String role) {
+    private List<QueryLineageFact> findByDatasetRole(String namespace, String datasetName,
+            String tenantId, String principal, int limit, String role) {
         requireNamespace(namespace);
         requireNonBlank(datasetName, "datasetName");
+        requireNonBlank(tenantId, "tenantId");
+        requireNonBlank(principal, "principal");
         if (limit <= 0 || limit > MAX_LIMIT) {
             throw new IllegalArgumentException("Lineage query limit must be within (0, " + MAX_LIMIT + "]");
         }
         return transaction(connection -> {
             try (PreparedStatement select = connection.prepareStatement("""
-                    SELECT payload::text FROM query_lineage_outbox
-                    WHERE namespace = ? AND category = 'TERMINAL'
-                      AND payload->'lineage'->? @> ?::jsonb
-                    ORDER BY created_at_ms DESC
+                    SELECT lineage.payload::text FROM query_lineage_outbox lineage
+                    WHERE lineage.namespace = ? AND lineage.category = 'TERMINAL'
+                      AND lineage.payload->'lineage'->? @> jsonb_build_array(jsonb_build_object('name', ?::text))
+                      AND EXISTS (
+                        SELECT 1 FROM query_audit_records audit
+                        WHERE audit.query_id = lineage.query_id AND audit.tenant_id = ? AND audit.user_id = ?)
+                    ORDER BY lineage.created_at_ms DESC, lineage.event_id DESC
                     LIMIT ?
                     """)) {
                 select.setString(1, namespace);
                 select.setString(2, role);
-                select.setString(3, "[{\"name\":\"" + escapeJson(datasetName) + "\"}]");
-                select.setInt(4, limit);
+                select.setString(3, datasetName);
+                select.setString(4, tenantId);
+                select.setString(5, principal);
+                select.setInt(6, limit);
                 try (ResultSet rows = select.executeQuery()) {
                     var results = new ArrayList<QueryLineageFact>();
                     while (rows.next()) {
@@ -79,10 +88,6 @@ public final class JdbcLineageQueryRepository implements LineageQueryRepository 
                 }
             }
         });
-    }
-
-    private static String escapeJson(String value) {
-        return value.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
     private static void requireNamespace(String namespace) {

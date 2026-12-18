@@ -54,6 +54,10 @@ profile; they do not prescribe a production transport.
 | `POST` | `/v1/lance/snapshots` | Register external Lance snapshot metadata |
 | `GET` | `/v1/health` | Health check (`503` when not ready) |
 
+Lineage source and target searches apply their requested limit to the
+authenticated caller's own terminal queries in the active tenant, not to
+matches from other users of the same dataset.
+
 #### Internal control-plane endpoints
 
 Worker and CDC registrations and heartbeats belong to cluster components, not

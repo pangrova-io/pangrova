@@ -86,7 +86,8 @@ public final class LineageResource {
             throw new IllegalArgumentException("dataset is required");
         }
         var caller = requireCaller(security);
-        var facts = visibleFacts(repository.findBySourceDataset(namespace, dataset, limit), caller);
+        var facts = visibleFacts(repository.findBySourceDataset(
+                namespace, dataset, caller.tenantId(), caller.principal(), limit), caller);
         return Response.ok(LineageListResponse.from(facts)).build();
     }
 
@@ -100,7 +101,8 @@ public final class LineageResource {
             throw new IllegalArgumentException("dataset is required");
         }
         var caller = requireCaller(security);
-        var facts = visibleFacts(repository.findByTargetDataset(namespace, dataset, limit), caller);
+        var facts = visibleFacts(repository.findByTargetDataset(
+                namespace, dataset, caller.tenantId(), caller.principal(), limit), caller);
         return Response.ok(LineageListResponse.from(facts)).build();
     }
 

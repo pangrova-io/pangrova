@@ -28,7 +28,7 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.assertj.core.api.Assertions.catchThrowableOfType;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class LineageResourceTest {
 
@@ -41,6 +41,7 @@ class LineageResourceTest {
             LineageEventType.COMPLETE, 1_700_000_000_000L, "SELECT 1", null, QueryLineageMetadata.empty());
     private final FakeAuditStore audits = new FakeAuditStore();
     private LineageResource resource;
+    private FakeRepository repository;
 
     @BeforeEach
     void setUp() {
@@ -53,7 +54,7 @@ class LineageResourceTest {
         store.addUserToTenant(TENANT, "alice", TenantRole.MEMBER);
         store.addUserToTenant(TENANT, "bob", TenantRole.MEMBER);
         store.addUserToTenant(OTHER_TENANT, "carol", TenantRole.MEMBER);
-        var repository = new FakeRepository(fact);
+        repository = new FakeRepository(fact);
         resource = new LineageResource(repository, audits, () -> new TenantResolver(store), NAMESPACE);
     }
 
@@ -124,6 +125,15 @@ class LineageResourceTest {
     }
 
     @Test
+    void datasetLookupsPassResolvedTenantAndPrincipalBeforeApplyingTheLimit() {
+        audits.record(QUERY_ID, "alice", TENANT);
+        assertThat(listSize(resource.findBySourceDataset("source", 1, caller("alice")))).isOne();
+        assertThat(repository.latestLookup).isEqualTo(new Lookup("source", TENANT, "alice", 1));
+        assertThat(listSize(resource.findByTargetDataset("target", 2, caller("carol")))).isZero();
+        assertThat(repository.latestLookup).isEqualTo(new Lookup("target", OTHER_TENANT, "carol", 2));
+    }
+
+    @Test
     void missingLineageCarriesTheCallerSuppliedIdentifierAsPlainText() {
         audits.record(QUERY_ID, "alice", TENANT);
         var hostile = "q\"},{\"error\":\"injected";
@@ -149,17 +159,17 @@ class LineageResourceTest {
         audits.record(QUERY_ID, "alice", TENANT);
         var mapper = new CoordinatorExceptionMapper();
 
-        var missing = catchThrowableOfType(NotFoundException.class,
+        var missing = assertThrows(NotFoundException.class,
                 () -> resource.findByQueryId(QUERY_ID, caller("bob")));
         assertFlat(mapper, missing, 404, PangrovaErrorCode.REST_NOT_FOUND,
                 "No lineage found for query " + QUERY_ID);
 
-        var denied = catchThrowableOfType(ForbiddenException.class,
+        var denied = assertThrows(ForbiddenException.class,
                 () -> resource.findByQueryId(QUERY_ID, caller("mallory")));
         assertFlat(mapper, denied, 403, PangrovaErrorCode.REST_ACCESS_DENIED,
                 "Lineage requires an active tenant-bound identity");
 
-        var invalid = catchThrowableOfType(IllegalArgumentException.class,
+        var invalid = assertThrows(IllegalArgumentException.class,
                 () -> resource.findBySourceDataset(" ", 20, caller("alice")));
         assertFlat(mapper, invalid, 400, PangrovaErrorCode.REST_BAD_REQUEST, "dataset is required");
     }
@@ -217,8 +227,11 @@ class LineageResourceTest {
         };
     }
 
+    private record Lookup(String dataset, String tenantId, String principal, int limit) {}
+
     private static final class FakeRepository implements LineageQueryRepository {
         private final QueryLineageFact fact;
+        private Lookup latestLookup;
 
         FakeRepository(QueryLineageFact fact) {
             this.fact = fact;
@@ -230,12 +243,16 @@ class LineageResourceTest {
         }
 
         @Override
-        public List<QueryLineageFact> findBySourceDataset(String namespace, String datasetName, int limit) {
+        public List<QueryLineageFact> findBySourceDataset(String namespace, String datasetName,
+                String tenantId, String principal, int limit) {
+            latestLookup = new Lookup(datasetName, tenantId, principal, limit);
             return List.of(fact);
         }
 
         @Override
-        public List<QueryLineageFact> findByTargetDataset(String namespace, String datasetName, int limit) {
+        public List<QueryLineageFact> findByTargetDataset(String namespace, String datasetName,
+                String tenantId, String principal, int limit) {
+            latestLookup = new Lookup(datasetName, tenantId, principal, limit);
             return List.of(fact);
         }
     }
