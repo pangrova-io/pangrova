@@ -62,6 +62,8 @@ IcebergPositionDependencyConfig requireIcebergPositionDependencyShape(
 // canonical Iceberg split and every dependency; never authorizes a provider.
 ExactSourceIdentity inspectIcebergEqualityCandidate(const protocol::v2::DataSplit& split);
 ExactSourceIdentity inspectIcebergMixedCandidate(const protocol::v2::DataSplit& split);
+// Pure external V161 verification. The mixed read lease still requires verified current Worker authority.
+ExactSourceIdentity inspectExternalIcebergMixedCandidate(const protocol::v2::DataSplit& split);
 
 // The already admitted MOW split is the sole owner of its optional exact vector.
 // A separate provider read neither creates a new split nor changes its task budget.

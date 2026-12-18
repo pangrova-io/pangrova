@@ -50,6 +50,8 @@ public final class IcebergEqualityReadContract {
                 || !split.getSourceId().equals(original.getSourceId())
                 || !split.getSourceSnapshot().equals(original.getSourceSnapshot())
                 || !split.getIcebergExactTableRoot().equals(original.getIcebergExactTableRoot())
+                || split.hasExternalIcebergRead() != original.hasExternalIcebergRead()
+                || !split.getExternalIcebergRead().equals(original.getExternalIcebergRead())
                 || !split.hasExactSourceRevision()
                 || split.getExactSourceRevision().getProvider() != original.getExactSourceRevision().getProvider()
                 || !split.getExactSourceRevision().getScopeSha256()

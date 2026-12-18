@@ -36,6 +36,7 @@ public final class ExactSourceReadContract {
     /** Shared filesystem route name, rooted at the exact catalog warehouse, not a per-object latest route. */
     public static final String REVISION_PROFILE = "ordinary-source-file-v1";
     public static final String ICEBERG_REVISION_PROFILE = "iceberg-warehouse";
+    private static final String EXTERNAL_ICEBERG_READ_DOMAIN = "iceberg-external-v161-read-v1";
     public static final String PAIMON_REVISION_PROFILE = "paimon-retained-source-v1";
     /** Reserved descriptor namespace; logical Lance partitions are not provider object revisions. */
     public static final String LANCE_REVISION_PROFILE = "lance-manifest-partition-v1";
@@ -75,6 +76,9 @@ public final class ExactSourceReadContract {
     /** Inspects a sealed candidate for later same-task admission; never opens a reader. */
     @Internal
     public static ExactObjectRevision inspectIcebergEqualityCandidate(DataSplit candidate) {
+        if (candidate.hasExternalIcebergRead()) {
+            throw new IllegalArgumentException("External Iceberg binding requires its independently qualified reader");
+        }
         if (!candidate.hasExactSourceRevision() || !candidate.hasIcebergExactTableRoot()) {
             throw unsupportedIcebergEquality();
         }
@@ -93,9 +97,7 @@ public final class ExactSourceReadContract {
     public static DataSplit sealIcebergMixedCandidate(DataSplit base, List<DeleteFileDetail> deletes) {
         var receipt = require(base);
         if (!base.hasIcebergExactTableRoot()) throw unsupportedIcebergMixed();
-        var builder = base.toBuilder();
-        builder.getFileDetailBuilder().getIcebergBuilder().addAllDeleteFiles(deletes);
-        var candidate = builder.build();
+        var candidate = mixedShape(base, deletes);
         requireIcebergMixedDependencies(candidate, receipt);
         return candidate.toBuilder().setSplitId(ID_PREFIX + identity(candidate, receipt)).build();
     }
@@ -103,6 +105,9 @@ public final class ExactSourceReadContract {
     /** Verifies the exact original mixed dependency enrollment without opening any provider. */
     @Internal
     public static ExactObjectRevision inspectIcebergMixedCandidate(DataSplit candidate) {
+        if (candidate.hasExternalIcebergRead()) {
+            throw new IllegalArgumentException("External Iceberg binding requires its independently qualified reader");
+        }
         if (!candidate.hasExactSourceRevision() || !candidate.hasIcebergExactTableRoot()) {
             throw unsupportedIcebergMixed();
         }
@@ -114,6 +119,56 @@ public final class ExactSourceReadContract {
             throw unsupportedIcebergMixed();
         }
         return receipt;
+    }
+
+    /** Seals the typed read-only external shape without constructing a managed mixed candidate. */
+    @Internal
+    public static DataSplit sealExternalIcebergMixedCandidate(DataSplit base, List<DeleteFileDetail> deletes,
+            org.pangrova.protocol.v2.ExternalIcebergReadBinding external) {
+        var receipt = require(base);
+        var mixed = mixedShape(base, deletes);
+        requireIcebergMixedDependencies(mixed, receipt);
+        var candidate = mixed.toBuilder().setExternalIcebergRead(external).build();
+        requireExternalBinding(candidate, receipt);
+        return candidate.toBuilder().setSplitId(ID_PREFIX + identity(candidate, receipt)).build();
+    }
+
+    private static DataSplit mixedShape(DataSplit base, List<DeleteFileDetail> deletes) {
+        var builder = base.toBuilder();
+        builder.getFileDetailBuilder().getIcebergBuilder().addAllDeleteFiles(deletes);
+        return builder.build();
+    }
+
+    /** Shape and identity only. The original enrolled Worker and read lease are required separately. */
+    @Internal
+    public static ExactObjectRevision inspectExternalIcebergMixedCandidate(DataSplit candidate) {
+        var receipt = ObjectRevisionCodec.decode(candidate.getExactSourceRevision());
+        requireExternalBinding(candidate, receipt);
+        requireIcebergMixedDependencies(candidate, receipt);
+        if (!candidate.getSplitId().startsWith(ID_PREFIX)
+                || !Sha256Digests.equalSha256(identity(candidate, receipt),
+                        candidate.getSplitId().substring(ID_PREFIX.length()))) {
+            throw unsupportedIcebergMixed();
+        }
+        var unmarked = candidate.toBuilder().clearExternalIcebergRead().build();
+        inspectIcebergMixedCandidate(unmarked.toBuilder().setSplitId(ID_PREFIX + identity(unmarked, receipt)).build());
+        return receipt;
+    }
+
+    private static void requireExternalBinding(DataSplit candidate, ExactObjectRevision receipt) {
+        var external = candidate.getExternalIcebergRead();
+        if (!candidate.hasExternalIcebergRead() || !candidate.hasIcebergExactTableRoot()
+                || !ConnectorFormat.ICEBERG.connectorId().equals(candidate.getConnectorId())
+                || external.getRegistrationId().isBlank() || external.getRegistrationId().length() > 128
+                || !external.getRegistrationId().matches("[A-Za-z0-9_-]+")
+                || external.getRegistrationSha256().size() != 32 || !external.getUnknownFields().asMap().isEmpty()) {
+            throw unsupportedIcebergMixed();
+        }
+        String provider = receipt.provider().name().toLowerCase(Locale.ROOT);
+        if (StorageObjectScope.canonical(provider, external.getExternalRoot()).getPath().length() <= 1) {
+            throw unsupportedIcebergMixed();
+        }
+        StorageObjectScope.contained(provider, external.getExternalRoot(), candidate.getIcebergExactTableRoot());
     }
 
     private static void requireIcebergMixedDependencies(DataSplit candidate, ExactObjectRevision data) {
@@ -274,6 +329,9 @@ public final class ExactSourceReadContract {
 
     /** Returns the admitted shape and version identity, without claiming the catalog retains that object. */
     public static ExactObjectRevision require(DataSplit split) {
+        if (split.hasExternalIcebergRead()) {
+            throw new IllegalArgumentException("External Iceberg binding requires its independently qualified reader");
+        }
         if (!split.hasExactSourceRevision()) {
             throw new IllegalArgumentException("Source split lacks its exact immutable object revision");
         }
@@ -442,7 +500,7 @@ public final class ExactSourceReadContract {
 
     /** Whether the selected descriptor requires an original immutable file reader. */
     public static boolean requiresExactFileReader(DataSplit split) {
-        return publicationRoot(split).isPresent() || split.hasExactSourceRevision()
+        return split.hasExternalIcebergRead() || publicationRoot(split).isPresent() || split.hasExactSourceRevision()
                 || split.getSplitId().startsWith(ID_PREFIX)
                 || PaimonMergeExactSourceFileContract.hasMemberRevisions(split)
                 || PaimonMowExactSourceFileContract.hasSidecarRevision(split);
@@ -582,6 +640,13 @@ public final class ExactSourceReadContract {
             field(digest, split.getIcebergExactTableRoot());
             field(digest, split.getFileDetail().getIceberg().toByteArray());
             field(digest, split.getFileDetail().getSchemaEvolution().toByteArray());
+        }
+        if (split.hasExternalIcebergRead()) {
+            var external = split.getExternalIcebergRead();
+            field(digest, EXTERNAL_ICEBERG_READ_DOMAIN);
+            field(digest, external.getExternalRoot());
+            field(digest, external.getRegistrationId());
+            field(digest, external.getRegistrationSha256().toByteArray());
         }
         boolean paimon = ConnectorFormat.PAIMON.connectorId().equals(split.getConnectorId());
         if (paimon) {

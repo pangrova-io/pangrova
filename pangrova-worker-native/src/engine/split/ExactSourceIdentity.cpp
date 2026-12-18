@@ -92,6 +92,13 @@ std::string identity(const DataSplit& split, const ExactObjectRevisionRef& recei
     frame(input, std::to_string(split.partition_values_size()));
     for (const auto& value : split.partition_values()) frame(input, value.SerializeAsString());
   }
+  if (split.has_external_iceberg_read()) {
+    const auto& external = split.external_iceberg_read();
+    frame(input, "iceberg-external-v161-read-v1");
+    frame(input, external.external_root());
+    frame(input, external.registration_id());
+    frame(input, external.registration_sha256());
+  }
   return std::string(kExactSourceSplitIdPrefix) + hex(digest(input));
 }
 
@@ -100,7 +107,8 @@ const ExactObjectRevisionRef& requireSourceReceipt(const DataSplit& split,
   const auto& catalog = split.catalog();
   const auto& fingerprint = catalog.configuration_fingerprint();
   const auto& receipt = split.exact_source_revision();
-  if (!split.has_catalog() || !split.has_exact_source_revision()
+  if (split.has_external_iceberg_read() ||
+      !split.has_catalog() || !split.has_exact_source_revision()
       || split.connector_id() != connector || catalog.connector_provider() != connector
       || !nonblank(catalog.catalog_name()) || !nonblank(catalog.catalog_incarnation_id())
       || catalog.catalog_revision() == 0 || catalog.catalog_revision() > INT64_MAX
@@ -625,6 +633,34 @@ ExactSourceIdentity inspectIcebergEqualityCandidate(const DataSplit& original) {
 
 ExactSourceIdentity inspectIcebergMixedCandidate(const DataSplit& original) {
   return inspectIcebergDeleteCandidate(original, true);
+}
+
+ExactSourceIdentity inspectExternalIcebergMixedCandidate(const DataSplit& original) {
+  const auto& external = original.external_iceberg_read();
+  const auto& receipt = original.exact_source_revision();
+  const auto& id = external.registration_id();
+  if (!original.has_external_iceberg_read() || !original.has_iceberg_exact_table_root() ||
+      !known(external) || id.empty() || id.size() > 128 || external.registration_sha256().size() != 32 ||
+      !std::all_of(id.begin(), id.end(), [](unsigned char c) {
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_';
+      })) {
+    throw std::invalid_argument("Invalid external Iceberg read owner");
+  }
+  const auto [ownerBucket, ownerKey] =
+      resource::requireExactObjectLocation(receipt.provider(), external.external_root(), true);
+  const auto [tableBucket, tableKey] =
+      resource::requireExactObjectLocation(receipt.provider(), original.iceberg_exact_table_root(), true);
+  if (ownerKey.empty() || ownerBucket != tableBucket ||
+      !(ownerKey == tableKey || tableKey.starts_with(std::string(ownerKey) + "/"))) {
+    throw std::invalid_argument("External Iceberg table root differs from its admitted root");
+  }
+  const auto originalId = requireReceiptIdentity(original, receipt);
+  auto unmarked = original;
+  unmarked.clear_external_iceberg_read();
+  unmarked.set_split_id(identity(unmarked, receipt));
+  auto selected = inspectIcebergMixedCandidate(unmarked);
+  selected.read_name = originalId;
+  return selected;
 }
 
 ExactSourceIdentity requirePaimonExactDeletionVectorIdentity(const DataSplit& split) {

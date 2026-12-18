@@ -241,6 +241,27 @@ class ExactSourceReadContractTest {
         var mixed = ExactSourceReadContract.sealIcebergMixedCandidate(base, List.of(dependency, position.build()));
         assertThat(ExactSourceReadContract.inspectIcebergMixedCandidate(mixed)).isEqualTo(data);
         assertThat(mixed.getSplitId()).isNotEqualTo(sealed.getSplitId());
+        var externalBinding = org.pangrova.protocol.v2.ExternalIcebergReadBinding.newBuilder()
+                .setExternalRoot(root).setRegistrationId("fixture-registration")
+                .setRegistrationSha256(ByteString.copyFrom(new byte[32])).build();
+        var external = ExactSourceReadContract.sealExternalIcebergMixedCandidate(
+                base, List.of(dependency, position.build()), externalBinding);
+        assertThat(external.getExternalIcebergRead().getExternalRoot()).isEqualTo(root);
+        var otherLiteral = ExactSourceReadContract.sealExternalIcebergMixedCandidate(
+                base, List.of(dependency, position.build()), externalBinding.toBuilder().setExternalRoot(root + "/")
+                        .build());
+        assertThat(otherLiteral.getExternalIcebergRead().getExternalRoot()).isEqualTo(root + "/");
+        assertThat(otherLiteral.getSplitId()).isNotEqualTo(external.getSplitId());
+        assertThat(ExactSourceReadContract.inspectExternalIcebergMixedCandidate(external)).isEqualTo(data);
+        assertThat(external.getExactSourceRevision()).isEqualTo(mixed.getExactSourceRevision());
+        assertThat(external.getSplitId()).isNotEqualTo(mixed.getSplitId());
+        assertThatThrownBy(() -> ExactSourceReadContract.inspectIcebergMixedCandidate(external))
+                .hasMessageContaining("independently qualified reader");
+        assertThatThrownBy(() -> ExactSourceReadContract.require(external))
+                .hasMessageContaining("independently qualified reader");
+        assertThatThrownBy(() -> ExactSourceReadContract.inspectExternalIcebergMixedCandidate(external.toBuilder()
+                .setExternalIcebergRead(externalBinding.toBuilder().setRegistrationId("another-registration")).build()))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> ExactSourceReadContract.require(mixed)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> ExactSourceReadContract.inspectIcebergEqualityCandidate(mixed))
                 .isInstanceOf(IllegalArgumentException.class);

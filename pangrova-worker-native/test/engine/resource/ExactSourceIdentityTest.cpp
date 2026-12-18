@@ -30,6 +30,40 @@ TEST(ExactSourceIdentityTest, MatchesCanonicalJavaReceiptAndSeparatesPhysicalVer
   EXPECT_EQ(original.scope_sha256, newer.scope_sha256);
 }
 
+TEST(ExactSourceIdentityTest, JavaSealedExternalMixedReadRetainsItsOriginalIdentity) {
+  // Produced by ExactSourceReadContractTest with Java canonical protocol 4.36.2.
+  const auto wire = unhex(
+      "0a5065786163742d736f757263652d76313a383433333338633731363930356364333162613364646165643463366135"
+      "633137383363633238626136646331663635343032386563643764643434353065661207696365626572671a0f6c616b"
+      "652e64622e7265636f7264732201312a2273333a2f2f6275636b65742f77617265686f7573652f66696c652e70617271"
+      "756574322273333a2f2f6275636b65742f77617265686f7573652f66696c652e7061727175657440c8015a410a046c61"
+      "6b651207696365626572671a08696e7374616e636520012a240801122066687aadf862bd776c8fc18b8e9f8e20089714"
+      "856ee233b3902a591d0d5f292562fc02080152f702080110011ac2010a2473333a2f2f6275636b65742f77617265686f"
+      "7573652f64656c6574652e7061727175657410021a066f6c645f6964280930c8014201074a87010a4b08011220aaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1a1877617265686f7573652f64656c6574652e"
+      "70617271756574220864656c6574652d6128c80112200000000000000000000000000000000000000000000000000000"
+      "0000000000001a16080712066f6c645f69641a0a63757272656e745f69641aa8010a2673333a2f2f6275636b65742f77"
+      "617265686f7573652f706f736974696f6e2e7061727175657410012001280930c80152750a4f08011220aaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1a1a77617265686f7573652f706f736974696f6e2e70"
+      "617271756574220a706f736974696f6e2d6128c801122000000000000000000000000000000000000000000000000000"
+      "00000000000000180548c8016a4708011220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaa1a1677617265686f7573652f66696c652e706172717565742206646174612d6128c801721573333a2f2f6275636b"
+      "65742f77617265686f7573658a014f0a1573333a2f2f6275636b65742f77617265686f7573651214666978747572652d"
+      "726567697374726174696f6e1a200000000000000000000000000000000000000000000000000000000000000000");
+  DataSplit candidate;
+  ASSERT_TRUE(candidate.ParseFromString(wire));
+  const auto observed = split::inspectExternalIcebergMixedCandidate(candidate);
+  EXPECT_EQ(observed.read_name,
+      "exact-source-v1:843338c716905cd31ba3ddaed4c6a5c1783cc28ba6dc1f654028ecd7dd4450ef");
+  EXPECT_EQ(observed.provider_version, "data-a");
+  EXPECT_EQ(candidate.external_iceberg_read().external_root(), "s3://bucket/warehouse");
+  EXPECT_EQ(candidate.external_iceberg_read().registration_sha256(), std::string(32, '\0'));
+  EXPECT_THROW(split::inspectIcebergMixedCandidate(candidate), std::invalid_argument);
+  EXPECT_THROW(split::requireExactSourceIdentity(candidate), std::invalid_argument);
+  candidate.mutable_external_iceberg_read()->set_external_root("s3://bucket/warehouse/");
+  EXPECT_THROW(split::inspectExternalIcebergMixedCandidate(candidate), std::invalid_argument);
+}
+
 TEST(ExactSourceIdentityTest, JavaSealedIcebergEqualityCandidateIsNotAnOrdinaryReadGrant) {
   // ExactSourceReadContract.sealIcebergEqualityCandidate, Java canonical protocol 4.36.2.
   const auto wire = unhex(

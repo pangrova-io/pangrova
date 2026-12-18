@@ -3218,11 +3218,18 @@ file {
     field { name: "iceberg_exact_table_root" number: 14 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "icebergExactTableRoot" proto3_optional: true }
     field { name: "paimon_exact_table_root" number: 15 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 1 json_name: "paimonExactTableRoot" proto3_optional: true }
     field { name: "lance_exact_table_root" number: 16 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 2 json_name: "lanceExactTableRoot" proto3_optional: true }
+    field { name: "external_iceberg_read" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExternalIcebergReadBinding" json_name: "externalIcebergRead" }
     oneof_decl { name: "_iceberg_exact_table_root" }
     oneof_decl { name: "_paimon_exact_table_root" }
     oneof_decl { name: "_lance_exact_table_root" }
     reserved_range { start: 10 end: 11 }
     reserved_name: "connector_detail"
+  }
+  message_type {
+    name: "ExternalIcebergReadBinding"
+    field { name: "external_root" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "externalRoot" }
+    field { name: "registration_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "registrationId" }
+    field { name: "registration_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "registrationSha256" }
   }
   message_type {
     name: "SecurityContext"
