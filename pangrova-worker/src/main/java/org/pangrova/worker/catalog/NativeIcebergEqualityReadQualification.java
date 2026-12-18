@@ -108,6 +108,34 @@ public final class NativeIcebergEqualityReadQualification {
         }
     }
 
+    /**
+     * Projects Worker-local fields only for an existing admitted operation; no network intake calls this yet.
+     * The caller must own the typed validated network admission before passing its original submission.
+     */
+    TaskRequest prepareOriginallyAdmittedExternal(
+            org.pangrova.protocol.rest.task.ValidatedTaskSubmission admitted, WorkerCatalogRuntime catalogs) {
+        var original = admitted.submission().taskRequest();
+        requireCurrent(original);
+        var role = mixedQualification.orElseThrow(
+                () -> new IllegalStateException("No independently qualified external Iceberg mixed READ owner"));
+        var source = role.requireOriginalExternalTask(original, owner.workerExecutionIdentity());
+        byte[] originalDigest = CanonicalTaskAdmissionSeals.digest(original);
+        try (var lease = catalogs.leaseExternalIcebergOssRead(original, source, () -> requireCurrent(original))) {
+            var storage = lease.storageBinding();
+            requireReadOnly(storage);
+            requireCurrent(original);
+            var local = QualifiedIcebergEqualityRead.newBuilder()
+                    .setTaskSha256(ByteString.copyFrom(originalDigest))
+                    .setScopeSha256(source.getExactSourceRevision().getScopeSha256())
+                    .setMaximumDecodedKeys(IcebergMixedReadQualification.MAXIMUM_EQUALITY_KEYS)
+                    .setMaximumEncodedKeyBytes(IcebergMixedReadQualification.MAXIMUM_EQUALITY_KEY_BYTES)
+                    .setMaximumDecodedPositionRows(IcebergMixedReadQualification.MAXIMUM_POSITION_ROWS)
+                    .setExternalRegistrationSha256(source.getExternalIcebergRead().getRegistrationSha256());
+            return original.toBuilder().addWorkerLocalStorageBindings(
+                    storage.toBuilder().setQualifiedIcebergEqualityRead(local)).build();
+        }
+    }
+
     private static void requireReadOnly(ObjectStoreExecutionBinding storage) {
         if (storage.hasS3() == storage.hasOss() || storage.hasOrdinaryOssWritePolicy()
                 || storage.hasQualifiedPaimonOssLogicalRead() || storage.hasQualifiedIcebergEqualityRead()

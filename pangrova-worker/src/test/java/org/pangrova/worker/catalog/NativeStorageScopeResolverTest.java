@@ -3,10 +3,24 @@ package org.pangrova.worker.catalog;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.DeleteFileDetail;
+import org.pangrova.protocol.v2.DeleteFileType;
+import org.pangrova.protocol.v2.ExternalIcebergReadRegistration;
+import org.pangrova.protocol.v2.IcebergEqualityDependency;
+import org.pangrova.protocol.v2.IcebergEqualityPhysicalField;
+import org.pangrova.protocol.v2.IcebergReadMode;
+import org.pangrova.protocol.v2.IcebergSplitDetail;
+import org.pangrova.protocol.v2.OssExecutionSettings;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.FileSplitDetail;
 import org.pangrova.protocol.v2.PaimonAcceptedSnapshotMetadata;
@@ -17,6 +31,7 @@ import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.TaskRequest;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -27,6 +42,117 @@ class NativeStorageScopeResolverTest {
     private static final CatalogExecutionBinding CATALOG = CatalogExecutionBinding.newBuilder()
             .setCatalogName("lake").setCatalogRevision(3).setCatalogIncarnationId("deployment-a")
             .setConnectorProvider("lance").build();
+
+    @Test
+    void externalMixedReadReconstructsOnlyTheOriginalTlsOssScope() {
+        String root = "oss://external-bucket/root";
+        String table = root + "/table";
+        String prefix = "external.storage.oss.";
+        var raw = new HashMap<>(Map.of(
+                "external_read_root", root,
+                "warehouse", "s3://managed-bucket/managed",
+                prefix + "endpoint", "https://oss-cn-hangzhou.aliyuncs.com",
+                prefix + "region", "cn-hangzhou",
+                prefix + "tls-enabled", "true",
+                prefix + "path-style-access", "true",
+                prefix + "access-key", "${ENV:external-access}",
+                prefix + "secret-key", "${ENV:external-secret}",
+                prefix + "security-token", "${ENV:external-token}",
+                "native.storage.s3.access-key", "${ENV:managed-write}"));
+        var sealed = sealedExternalMixed(raw, root, table);
+        var original = externalTask(sealed);
+        var route = ExternalIcebergOssReadRoute.requireOriginal(original, sealed, raw);
+        var refs = CatalogStorageRoutingContract.externalOssCredentialReferences(raw);
+        assertEquals(Map.of("access-key-id", "${ENV:external-access}", "secret-access-key", "${ENV:external-secret}",
+                "session-token", "${ENV:external-token}"), refs);
+        var storage = route.project(sealed.getCatalog(), original.getSecurity().getTenantId(),
+                Map.of("access-key-id", "external-key", "secret-access-key", "external-secret",
+                        "session-token", "external-token"));
+        assertEquals(root, storage.getWarehouseUri());
+        assertEquals(sealed.getCatalog(), storage.getCatalog());
+        assertEquals("tenant-a", storage.getTenantId());
+        assertTrue(storage.getOss().getTlsEnabled());
+        assertEquals(OssExecutionSettings.AddressingMode.ADDRESSING_MODE_PATH_STYLE,
+                storage.getOss().getAddressingMode());
+        assertEquals("external-token", storage.getOss().getSecurityToken());
+        assertFalse(storage.hasS3());
+        assertFalse(storage.hasOrdinaryOssWritePolicy());
+        assertFalse(storage.hasQualifiedIcebergEqualityRead());
+
+        var changed = sealed.toBuilder();
+        changed.getExactSourceRevisionBuilder().setVersionId("later-data");
+        assertThrows(IllegalArgumentException.class, () -> ExternalIcebergOssReadRoute.requireOriginal(
+                externalTask(changed.build()), changed.build(), raw));
+        var edited = sealed.toBuilder();
+        edited.getFileDetailBuilder().getIcebergBuilder().getDeleteFilesBuilder(1)
+                .getPositionDependencyBuilder().getOriginalRevisionBuilder().setVersionId("later-position");
+        assertThrows(IllegalArgumentException.class, () -> ExternalIcebergOssReadRoute.requireOriginal(
+                externalTask(edited.build()), edited.build(), raw));
+
+        var wrongOrigin = new HashMap<>(raw);
+        wrongOrigin.put(prefix + "endpoint", "https://another-oss.example.com");
+        assertThrows(RuntimeException.class,
+                () -> ExternalIcebergOssReadRoute.requireOriginal(original, sealed, wrongOrigin));
+        var wrongRoot = new HashMap<>(raw);
+        wrongRoot.put("external_read_root", root + "/");
+        assertThrows(SecurityException.class,
+                () -> ExternalIcebergOssReadRoute.requireOriginal(original, sealed, wrongRoot));
+        var insecure = new HashMap<>(raw);
+        insecure.put(prefix + "endpoint", "http://oss-cn-hangzhou.aliyuncs.com");
+        insecure.put(prefix + "tls-enabled", "false");
+        assertThrows(SecurityException.class,
+                () -> ExternalIcebergOssReadRoute.requireOriginal(original, sealed, insecure));
+        var literalCredential = new HashMap<>(raw);
+        literalCredential.put(prefix + "secret-key", "a-literal-not-an-original-reference");
+        assertThrows(IllegalArgumentException.class,
+                () -> CatalogStorageRoutingContract.externalOssCredentialReferences(literalCredential));
+    }
+
+    private static TaskRequest externalTask(DataSplit split) {
+        return TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_READ).addSplits(split)
+                .setSecurity(SecurityContext.newBuilder().setTenantId("tenant-a").setPrincipal("alice")).build();
+    }
+
+    private static DataSplit sealedExternalMixed(Map<String, String> raw, String root, String table) {
+        var route = CatalogStorageRoutingContract.externalOssMetadataRoute(raw);
+        var location = ObjectLocation.forRoot("external-table-metadata-observation-v1", StorageType.OSS, root,
+                route.endpoint(), route.region(), Map.of(), route.options());
+        String scope = location.revisionScopeSha256();
+        long size = 200;
+        String dataUri = table + "/data.parquet";
+        var receipt = new ExactObjectRevision(StorageType.OSS, scope, "root/table/data.parquet", "original-data", size);
+        var equality = new ExactObjectRevision(StorageType.OSS, scope, "root/table/equality.parquet",
+                "original-equality", size);
+        var position = new ExactObjectRevision(StorageType.OSS, scope, "root/table/position.parquet",
+                "original-position", size);
+        var file = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                "iceberg", "lake.db.table", "11", dataUri, dataUri, 0, size, Map.of(),
+                FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                        .setIceberg(IcebergSplitDetail.newBuilder()
+                                .setReadMode(IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)
+                                .setSnapshotId(11).setDataSequenceNumber(1).setDataFileSizeBytes(size)).build()));
+        var catalog = CATALOG.toBuilder().setConnectorProvider("iceberg").setConfigurationFingerprint(
+                org.pangrova.protocol.checksum.ProtocolChecksums.sha256("fixture".getBytes(
+                        java.nio.charset.StandardCharsets.UTF_8)));
+        var base = ExactSourceReadContract.attachIceberg(file.toBuilder().setCatalog(catalog).build(), receipt, table);
+        var equalityFile = DeleteFileDetail.newBuilder().setDeleteType(DeleteFileType.DELETE_FILE_TYPE_EQUALITY)
+                .setOpaqueLocation(table + "/equality.parquet").setFileSize(size).setDataSequenceNumber(2)
+                .addEqualityFieldIds(7).addEqualityFields("id")
+                .setEqualityDependency(IcebergEqualityDependency.newBuilder()
+                        .setOriginalRevision(ObjectRevisionCodec.encode(equality))
+                        .setContentSha256(ByteString.copyFrom(new byte[32]))
+                        .addFields(IcebergEqualityPhysicalField.newBuilder().setFieldId(7)
+                                .setDataColumn("id").setDeleteColumn("id"))).build();
+        var positionFile = DeleteFileDetail.newBuilder().setDeleteType(DeleteFileType.DELETE_FILE_TYPE_POSITION)
+                .setOpaqueLocation(table + "/position.parquet").setRecordCount(1).setFileSize(size)
+                .setDataSequenceNumber(2);
+        positionFile.getPositionDependencyBuilder().setOriginalRevision(ObjectRevisionCodec.encode(position))
+                .setContentSha256(ByteString.copyFrom(new byte[32])).setDataRecordCount(5);
+        return ExactSourceReadContract.sealExternalIcebergMixedCandidate(base,
+                List.of(equalityFile, positionFile.build()), ExternalIcebergReadRegistration.newBuilder()
+                        .setExternalRoot(root).setRegistrationId("fixture")
+                        .setRegistrationSha256(ByteString.copyFrom(new byte[32])).build());
+    }
 
     @Test void rawLocalNamesAndEncodedFileUrisResolveToTheSameScopedPath() {
         String root = "/data/warehouse 中文\"";

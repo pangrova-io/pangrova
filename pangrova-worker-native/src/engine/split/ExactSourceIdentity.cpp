@@ -660,6 +660,8 @@ ExactSourceIdentity inspectExternalIcebergMixedCandidate(const DataSplit& origin
   unmarked.set_split_id(identity(unmarked, receipt));
   auto selected = inspectIcebergMixedCandidate(unmarked);
   selected.read_name = originalId;
+  selected.external_root = external.external_root();
+  selected.external_registration_sha256 = external.registration_sha256();
   return selected;
 }
 
@@ -706,8 +708,11 @@ std::shared_ptr<const ExactIcebergEqualityReadContext> ExactIcebergEqualityReadC
   if (mixed && (!marker.has_maximum_decoded_position_rows() || marker.maximum_decoded_position_rows() == 0)) {
     throw std::invalid_argument("Retained position dependency requires its independently admitted mixed reader");
   }
-  auto data = mixed ? inspectIcebergMixedCandidate(split) : inspectIcebergEqualityCandidate(split);
-  if (!known(marker) || marker.task_sha256().size() != originalTaskDigest.size() ||
+  auto data = split.has_external_iceberg_read() ? inspectExternalIcebergMixedCandidate(split)
+      : (mixed ? inspectIcebergMixedCandidate(split) : inspectIcebergEqualityCandidate(split));
+  if ((!data.external_root.empty() && data.provider != ExactObjectRevisionRef::PROVIDER_OSS) ||
+      marker.external_registration_sha256() != data.external_registration_sha256 ||
+      !known(marker) || marker.task_sha256().size() != originalTaskDigest.size() ||
       CRYPTO_memcmp(marker.task_sha256().data(), originalTaskDigest.data(), originalTaskDigest.size()) != 0 ||
       marker.scope_sha256() != data.scope_sha256 || marker.maximum_decoded_keys() < dependentSplits ||
       marker.maximum_encoded_key_bytes() < dependentSplits ||
@@ -725,7 +730,7 @@ std::shared_ptr<const ExactIcebergEqualityReadContext> ExactIcebergEqualityReadC
     ExactSourceIdentity identity{data.provider, file.opaque_location(), revision.object_key(),
         revision.version_id(), data.scope_sha256, data.catalog,
         data.read_name + (positional ? ":position:" : ":equality:") + std::to_string(dependencies.size()),
-        revision.size_bytes(), data.table_root};
+        revision.size_bytes(), data.table_root, false, data.external_root, data.external_registration_sha256};
     (void)requireExactSourceStorageRoute(identity, *storage, tenant);
     dependencies.push_back(std::move(identity));
   }
@@ -743,6 +748,22 @@ ExactIcebergEqualityReadContext::ExactIcebergEqualityReadContext(ExactSourceIden
 resource::ExactObjectRoute requireExactSourceStorageRoute(const ExactSourceIdentity& source,
     const ObjectStoreExecutionBinding& storage, const std::string& tenant) {
   using Profile = resource::ExactObjectRouteProfile;
+  if (!source.external_root.empty()) {
+    if (source.external_registration_sha256.size() != 32 || source.paimon || source.table_root.empty()) {
+      throw std::invalid_argument("External Iceberg original receipt lacks its registration identity");
+    }
+    const auto [tableBucket, tablePrefix] =
+        resource::requireExactObjectLocation(source.provider, source.table_root, true);
+    const auto [objectBucket, key] = resource::requireExactObjectLocation(source.provider, source.uri, false);
+    if (tableBucket != objectBucket || tablePrefix.empty() || !key.starts_with(std::string(tablePrefix) + "/")) {
+      throw std::invalid_argument("External Iceberg object escapes its original table");
+    }
+    return resource::requireExactObjectRoute({source.provider, source.uri, source.object_key,
+        source.scope_sha256, source.catalog, source.external_root, Profile::IcebergExternalRead}, storage, tenant);
+  }
+  if (!source.external_registration_sha256.empty()) {
+    throw std::invalid_argument("External Iceberg registration lacks its original route");
+  }
   return resource::requireExactObjectRoute({source.provider, source.uri, source.object_key,
       source.scope_sha256, source.catalog, source.table_root,
       source.table_root.empty() ? Profile::OrdinarySource

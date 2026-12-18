@@ -841,10 +841,13 @@ bool isIcebergEqualityCandidate(const proto::DataSplit& split) {
 const proto::ObjectStoreExecutionBinding* qualifiedIcebergEqualityRead(
     const proto::TaskRequest& request, std::string_view originalAdmissionDigest, size_t& dependentSplits) {
   const auto& splits = request.splits();
+  const bool external = std::any_of(splits.begin(), splits.end(),
+      [](const auto& split) { return split.has_external_iceberg_read(); });
   const auto candidate = std::find_if(splits.begin(), splits.end(), isIcebergEqualityCandidate);
   if (candidate == splits.end() ||
       std::none_of(request.worker_local_storage_bindings().begin(), request.worker_local_storage_bindings().end(),
           [](const auto& binding) { return binding.has_qualified_iceberg_equality_read(); })) {
+    if (external) throw std::invalid_argument("External Iceberg requires its original Worker-local read role");
     return nullptr;
   }
   const auto& grant = request.resource_grant();
@@ -856,8 +859,16 @@ const proto::ObjectStoreExecutionBinding* qualifiedIcebergEqualityRead(
     throw std::invalid_argument("Exact Iceberg equality requires its original READ with its existing resource grant");
   }
   const auto& local = pangrova::resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
-      candidate->catalog(), request.security().tenant_id(), candidate->iceberg_exact_table_root());
+      candidate->catalog(), request.security().tenant_id(),
+      external ? candidate->opaque_location() : candidate->iceberg_exact_table_root());
   const auto& marker = local.qualified_iceberg_equality_read();
+  const auto& registration = candidate->external_iceberg_read();
+  if ((external && (!candidate->has_external_iceberg_read() || !local.has_oss() ||
+                       registration.registration_sha256().size() != 32 ||
+                       marker.external_registration_sha256() != registration.registration_sha256())) ||
+      (!external && !marker.external_registration_sha256().empty())) {
+    throw std::invalid_argument("Iceberg mixed task differs from its original external Worker-local registration");
+  }
   const auto nativeBytes = static_cast<uint64_t>(grant.native_memory_bytes());
   if (!local.has_qualified_iceberg_equality_read() || local.has_s3() == local.has_oss() ||
       local.has_ordinary_oss_write_policy() || local.has_qualified_lance_oss_blob_read() ||
@@ -887,7 +898,9 @@ const proto::ObjectStoreExecutionBinding* qualifiedIcebergEqualityRead(
     remaining -= bytes;
   };
   for (const auto& split : splits) {
-    if (!split.has_iceberg_exact_table_root() ||
+    if (!split.has_iceberg_exact_table_root() || split.has_external_iceberg_read() != external ||
+        (external && (!isIcebergEqualityCandidate(split) ||
+                         split.external_iceberg_read().SerializeAsString() != registration.SerializeAsString())) ||
         split.iceberg_exact_table_root() != candidate->iceberg_exact_table_root() ||
         split.catalog().SerializeAsString() != candidate->catalog().SerializeAsString() ||
         split.source_id() != candidate->source_id() || split.source_snapshot() != candidate->source_snapshot() ||

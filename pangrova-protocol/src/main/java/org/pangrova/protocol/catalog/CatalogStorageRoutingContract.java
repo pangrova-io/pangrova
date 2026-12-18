@@ -187,6 +187,25 @@ public final class CatalogStorageRoutingContract {
                 literals.get(OSS_PREFIX + "region"), ossAddressing(literals));
     }
 
+    /** Select only the explicit tenant secret references belonging to the external OSS reader. */
+    public static Map<String, String> externalOssCredentialReferences(Map<String, String> declaration) {
+        var references = new HashMap<String, String>();
+        references.put("access-key-id", externalOssCredentialReference(
+                declaration.get(ConnectorCatalogProperties.EXTERNAL_OSS_ACCESS_KEY)));
+        references.put("secret-access-key", externalOssCredentialReference(
+                declaration.get(ConnectorCatalogProperties.EXTERNAL_OSS_SECRET_KEY)));
+        String token = declaration.getOrDefault(ConnectorCatalogProperties.EXTERNAL_OSS_SECURITY_TOKEN, "");
+        if (!token.isEmpty()) references.put("session-token", externalOssCredentialReference(token));
+        return Map.copyOf(references);
+    }
+
+    private static String externalOssCredentialReference(String value) {
+        if (value == null || !value.matches("\\$\\{[A-Z]+:[^{}]+\\}")) {
+            throw new IllegalArgumentException("External OSS metadata requires its original tenant secret reference");
+        }
+        return value;
+    }
+
     public record ExternalOssMetadataRoute(String endpoint, String region, StorageAddressingMode addressing) {
         public Map<String, String> options() {
             return Map.of("path-style-access", Boolean.toString(addressing.pathStyle()),

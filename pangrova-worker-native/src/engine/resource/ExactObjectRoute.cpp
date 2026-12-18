@@ -42,6 +42,7 @@ std::string_view profileName(ExactObjectRouteProfile profile) {
     case ExactObjectRouteProfile::PaimonRetainedSource: return "paimon-retained-source-v1";
     case ExactObjectRouteProfile::ArtifactGeneration: return "artifact-generation-v2";
     case ExactObjectRouteProfile::ManagedSource: return "managed-source-v2";
+    case ExactObjectRouteProfile::IcebergExternalRead: return "external-table-metadata-observation-v1";
   }
   throw std::invalid_argument("Unknown exact object route profile");
 }
@@ -227,7 +228,12 @@ static std::pair<ExactObjectRoute, std::string> resolveExactObjectRoute(const Ex
     throw std::invalid_argument("Exact source requires a nonempty version scope");
   }
   std::string_view prefix = warehousePrefix;
-  if (!source.root_uri.empty()) {
+  if (source.profile == ExactObjectRouteProfile::IcebergExternalRead) {
+    if (source.provider != ExactObjectRevisionRef::PROVIDER_OSS || !storage.has_oss() ||
+        !storage.oss().tls_enabled() || source.root_uri != storage.warehouse_uri() || warehousePrefix.empty()) {
+      throw std::invalid_argument("External Iceberg requires its literal original OSS route");
+    }
+  } else if (!source.root_uri.empty()) {
     const auto [rootBucket, rootPrefix] = requireExactObjectLocation(source.provider, source.root_uri, true);
     if (rootBucket != bucket || rootPrefix.empty() ||
         (!warehousePrefix.empty() && !rootPrefix.starts_with(std::string(warehousePrefix) + "/"))) {

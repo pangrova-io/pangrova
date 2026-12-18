@@ -300,6 +300,28 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         return acquirePrivateDeclaration(binding, tenantId, declaration -> {});
     }
 
+    /** Private read-only external OSS scope with current original Worker admission checked first. */
+    CatalogControlLease leaseExternalIcebergOssRead(org.pangrova.protocol.v2.TaskRequest original,
+            org.pangrova.protocol.v2.DataSplit selected, Runnable requireOriginalOwner) {
+        requireOriginalOwner.run();
+        enterPrivateDeclaration();
+        try {
+            String tenant = original.getSecurity().getTenantId();
+            var verified = verifyDeclaration(selected.getCatalog(), tenant);
+            var raw = verified.declaration().properties();
+            var route = ExternalIcebergOssReadRoute.requireOriginal(original, selected, raw);
+            requireOriginalOwner.run();
+            var credentials = resolveSecrets(CatalogStorageRoutingContract.externalOssCredentialReferences(raw),
+                    tenant);
+            var storage = route.project(selected.getCatalog(), tenant, credentials);
+            requireOriginalOwner.run();
+            return new CatalogControlLease(this::releasePrivateDeclaration, storage);
+        } catch (RuntimeException | Error failure) {
+            releasePrivateDeclaration();
+            throw failure;
+        }
+    }
+
     /** Hold tenant and catalog identity for pure Native schema work without resolving any storage credentials. */
     CatalogControlLease leaseSchema(CatalogExecutionBinding binding, String tenant) {
         enterPrivateDeclaration();

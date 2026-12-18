@@ -329,6 +329,8 @@ message QualifiedIcebergEqualityRead {
   uint64 maximum_encoded_key_bytes = 4;
   // Worker-local evidence for the independently qualified retained v2 mixed reader.
   optional uint64 maximum_decoded_position_rows = 5;
+  // Exact external V161 registration digest, supplied only by the admitted Worker.
+  bytes external_registration_sha256 = 6;
 }
 
 message QualifiedLanceOssSelectedRead {

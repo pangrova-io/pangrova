@@ -3429,6 +3429,7 @@ file {
     field { name: "maximum_decoded_keys" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maximumDecodedKeys" }
     field { name: "maximum_encoded_key_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maximumEncodedKeyBytes" }
     field { name: "maximum_decoded_position_rows" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "maximumDecodedPositionRows" proto3_optional: true }
+    field { name: "external_registration_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "externalRegistrationSha256" }
     oneof_decl { name: "_maximum_decoded_position_rows" }
   }
   message_type {

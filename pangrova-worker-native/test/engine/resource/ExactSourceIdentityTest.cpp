@@ -56,8 +56,8 @@ TEST(ExactSourceIdentityTest, JavaSealedExternalMixedReadRetainsItsOriginalIdent
   EXPECT_EQ(observed.read_name,
       "exact-source-v1:843338c716905cd31ba3ddaed4c6a5c1783cc28ba6dc1f654028ecd7dd4450ef");
   EXPECT_EQ(observed.provider_version, "data-a");
-  EXPECT_EQ(candidate.external_iceberg_read().external_root(), "s3://bucket/warehouse");
-  EXPECT_EQ(candidate.external_iceberg_read().registration_sha256(), std::string(32, '\0'));
+  EXPECT_EQ(observed.external_root, "s3://bucket/warehouse");
+  EXPECT_EQ(observed.external_registration_sha256, std::string(32, '\0'));
   EXPECT_THROW(split::inspectIcebergMixedCandidate(candidate), std::invalid_argument);
   EXPECT_THROW(split::requireExactSourceIdentity(candidate), std::invalid_argument);
   candidate.mutable_external_iceberg_read()->set_external_root("s3://bucket/warehouse/");

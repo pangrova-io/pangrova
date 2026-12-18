@@ -28,7 +28,8 @@ struct ExactObjectRoute {
 // Fixed vocabulary from the Java filesystem route contracts. Only an ordinary
 // source uses the catalog warehouse itself; other profiles require a child root.
 enum class ExactObjectRouteProfile {
-  OrdinarySource, IcebergWarehouse, PaimonRetainedSource, ArtifactGeneration, ManagedSource
+  OrdinarySource, IcebergWarehouse, PaimonRetainedSource, ArtifactGeneration, ManagedSource,
+  IcebergExternalRead
 };
 
 struct ExactObjectRouteIdentity {
