@@ -73,14 +73,33 @@ final class QueryJournalLifecycle
     @Override
     public void queued(String queryId, String sql, QuerySession session, QueryStateMachine state,
             ExecutionAnchor anchor) {
+        queued(queryId, sql, session, state, anchor, null);
+    }
+
+    @Override
+    public void queuedScheduledQuality(String queryId, String sql, QuerySession session, QueryStateMachine state,
+            ExecutionAnchor anchor, ScheduledQualityTerm term) {
+        java.util.Objects.requireNonNull(term, "term");
+        java.util.Objects.requireNonNull(anchor, "anchor");
+        queued(queryId, sql, session, state, anchor, term);
+    }
+
+    private void queued(String queryId, String sql, QuerySession session, QueryStateMachine state,
+            ExecutionAnchor anchor, ScheduledQualityTerm term) {
         QueryStateEvent fact = state.journalEvent(QueryState.QUEUED,
                 () -> new QueryStateEvent(org.pangrova.query.api.journal.JournalEventContext.create(
                         System.currentTimeMillis(), coordinatorId), queryId, sql,
                         org.pangrova.query.api.session.JournalSessionPayload.encode(session),
                         QueryState.QUEUED.name(), state.lineageStart()));
         record(state, () -> {
-            if (anchor == null) journal.appendQueryEventSync(fact);
-            else journal.appendFencedAdmissionSync(fact, anchor);
+            if (term != null) {
+                journal.appendMaintenanceFencedAdmissionSync(fact, anchor,
+                        new QueryStateJournal.MaintenanceAdmissionTerm(term.holder(), term.epoch()));
+            } else if (anchor == null) {
+                journal.appendQueryEventSync(fact);
+            } else {
+                journal.appendFencedAdmissionSync(fact, anchor);
+            }
         });
     }
 

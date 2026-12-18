@@ -88,6 +88,25 @@ class CoordinatorQualityQueryRunnerTest {
     }
 
     @Test
+    void scheduledOccurrenceCarriesTheSameTermForCountAndSampleWhileOrdinaryStaysUnfenced() {
+        var term = new org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm("leader-boot", 2L);
+        var identity = new QualityExecutionIdentity("quality-user", TENANT);
+        var scheduled = runner.forScheduledTerm(term);
+        scheduled.execute(request("amount > 0", QualityQueryType.COUNTS), identity);
+        // Use the same scheduled caller but a fresh cursor for the sample query.
+        cursor = new FakeCursor(List.of(column("id")), List.of(List.of(1L)));
+        scheduled.execute(request("amount > 0", QualityQueryType.SAMPLES), identity);
+        assertThat(gateway.terms).containsExactly(term, term);
+        assertThat(gateway.ordinary).isZero();
+
+        cursor = new FakeCursor(List.of(countColumn("total_rows"), countColumn("failed_rows")),
+                List.of(List.of(5L, 2L)));
+        runner.execute(request("amount > 0", QualityQueryType.COUNTS), identity);
+        assertThat(gateway.terms).containsExactly(term, term);
+        assertThat(gateway.ordinary).isOne();
+    }
+
+    @Test
     void samplesQueryReturnsBoundedRowsAsStringsAndNulls() {
         cursor = new FakeCursor(List.of(column("id"), column("label")),
                 List.of(List.of(1L, "bad"), java.util.Arrays.asList(2L, null)));
@@ -240,9 +259,24 @@ class CoordinatorQualityQueryRunnerTest {
         QuerySession session;
         String cancelled;
         RuntimeException cancellationFailure;
+        int ordinary;
+        final List<org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm> terms =
+                new ArrayList<>();
 
         @Override
         public QuerySubmissionResult submit(String queryId, String sql, QuerySession session) {
+            ordinary++;
+            return capture(queryId, sql, session);
+        }
+
+        @Override
+        public QuerySubmissionResult submitScheduled(String queryId, String sql, QuerySession session,
+                org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm term) {
+            terms.add(term);
+            return capture(queryId, sql, session);
+        }
+
+        private QuerySubmissionResult capture(String queryId, String sql, QuerySession session) {
             this.queryId = queryId;
             this.sql = sql;
             this.session = session;

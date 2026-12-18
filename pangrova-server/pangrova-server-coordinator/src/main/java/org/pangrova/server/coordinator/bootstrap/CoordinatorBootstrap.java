@@ -1,5 +1,8 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
+import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
+
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.security.api.authentication.AuthenticationRequest;
@@ -752,7 +755,9 @@ public final class CoordinatorBootstrap {
         }
         if (config.governanceEnabled()) {
             var metadata = java.util.Objects.requireNonNull(metadataBootstrap, "metadataBootstrap");
-            moduleBootstrap.startGovernance(config, metadataDataSource, metadata.columnTagEvents());
+            var election = maintenanceLeaderElection;
+            moduleBootstrap.startGovernance(config, metadataDataSource, metadata.columnTagEvents(),
+                    scheduledQualityTerm(config.role(), distributedLease, election));
             metadata.replayColumnTags();
         }
         moduleBootstrap.startResilience(config);
@@ -887,6 +892,20 @@ public final class CoordinatorBootstrap {
         } catch (Exception e) {
             LOG.warn("event=phase_failed phase=streaming_bootstrap error={}", e.getMessage(), e);
         }
+    }
+
+    static java.util.function.Supplier<java.util.Optional<ScheduledQualityTerm>> scheduledQualityTerm(
+            CoordinatorDeploymentRole role, org.pangrova.persistence.coordination.api.lease.DistributedLease lease,
+            org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection election) {
+        if (role != CoordinatorDeploymentRole.COMBINED || election == null
+                || !(lease instanceof org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease)) {
+            return null;
+        }
+        return () -> {
+            var epoch = election.verifiedHeldEpoch();
+            return epoch.isEmpty() ? java.util.Optional.empty()
+                    : java.util.Optional.of(new ScheduledQualityTerm(election.holderId(), epoch.orElseThrow()));
+        };
     }
 
     private void startMaintenanceLeadership() {

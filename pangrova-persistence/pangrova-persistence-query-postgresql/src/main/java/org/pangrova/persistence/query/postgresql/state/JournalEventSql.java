@@ -49,12 +49,15 @@ final class JournalEventSql {
     private static final int TASK_OWNER_FENCING_TOKEN_PARAMETER = 13;
     private static final String QUERY_INSERT = "INSERT INTO query_state_journal (" + QUERY_COLUMNS
             + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?::jsonb) ON CONFLICT DO NOTHING";
-    private static final String LOCK_ACTIVE_GRANT = """
+    private static final String LOCK_GRANTED_ANCHOR = """
             WITH locked AS MATERIALIZED (
                 SELECT expires_at, recovery_drain_state FROM execution_anchor
                 WHERE execution_id = ? AND owner_id = ? AND owner_incarnation = ? AND fencing_token = ?
                 FOR SHARE
-            ), authorized AS MATERIALIZED (
+            )
+            """;
+    private static final String LOCK_ACTIVE_GRANT = LOCK_GRANTED_ANCHOR + """
+            , authorized AS MATERIALIZED (
                 SELECT 1 FROM locked WHERE expires_at > clock_timestamp() AND recovery_drain_state <> 2
             )
             """;
@@ -62,7 +65,7 @@ final class JournalEventSql {
             SELECT CASE WHEN EXISTS (SELECT 1 FROM inserted) THEN 1
                         WHEN EXISTS (SELECT 1 FROM authorized) THEN 0 ELSE -1 END
             """;
-    private static final String FENCED_QUERY_INSERT = LOCK_ACTIVE_GRANT + """
+    private static final String QUERY_FROM_AUTHORIZED = """
             , inserted AS (
                 INSERT INTO query_state_journal (
             """ + QUERY_COLUMNS + """
@@ -71,7 +74,21 @@ final class JournalEventSql {
                 ON CONFLICT DO NOTHING RETURNING 1
             )
             """ + FENCED_INSERT_OUTCOME;
+    private static final String FENCED_QUERY_INSERT = LOCK_ACTIVE_GRANT + QUERY_FROM_AUTHORIZED;
+    private static final String MAINTENANCE_FENCED_QUERY_INSERT = LOCK_GRANTED_ANCHOR + """
+            , maintenance_locked AS MATERIALIZED (
+                SELECT d.expires_at FROM distributed_lease d CROSS JOIN locked
+                WHERE d.lease_key = 'maintenance-control' AND d.holder_id = ? AND d.epoch = ?
+                FOR SHARE OF d
+            ), authorized AS MATERIALIZED (
+                SELECT 1 FROM maintenance_locked m CROSS JOIN locked a
+                WHERE m.expires_at > clock_timestamp() AND a.expires_at > clock_timestamp()
+                  AND a.recovery_drain_state <> 2
+            )
+            """ + QUERY_FROM_AUTHORIZED;
     private static final int FENCE_PARAMETERS = 4;
+    private static final int MAINTENANCE_HOLDER_PARAMETER = 5;
+    private static final int MAINTENANCE_EPOCH_PARAMETER = 6;
     private static final String TASK_INSERT = "INSERT INTO task_state_journal (" + TASK_COLUMNS
             + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb)"
             + " ON CONFLICT (event_id) DO NOTHING";
@@ -216,9 +233,15 @@ final class JournalEventSql {
                 return statement.executeUpdate();
             }
         }
-        try (var statement = connection.prepareStatement(FENCED_QUERY_INSERT)) {
+        var term = event.maintenance;
+        try (var statement = connection.prepareStatement(term == null
+                ? FENCED_QUERY_INSERT : MAINTENANCE_FENCED_QUERY_INSERT)) {
             bindGrant(statement, grant.executionId(), grant.ownerId(), grant.ownerIncarnation(), grant.fencingToken());
-            bindQuery(statement, event.query, FENCE_PARAMETERS);
+            if (term != null) {
+                statement.setString(MAINTENANCE_HOLDER_PARAMETER, term.holderId());
+                statement.setLong(MAINTENANCE_EPOCH_PARAMETER, term.epoch());
+            }
+            bindQuery(statement, event.query, term == null ? FENCE_PARAMETERS : MAINTENANCE_EPOCH_PARAMETER);
             return fencedOutcome(statement);
         }
     }

@@ -1,5 +1,11 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
+import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
+
+import java.util.Optional;
+import java.util.function.Supplier;
+
 import org.pangrova.common.concurrency.GuardedBy;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.coordination.api.leadership.MaintenanceLeadershipListener;
@@ -82,6 +88,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     // Governance
     private GovernanceContext governanceModule;
     private org.pangrova.server.coordinator.governance.CoordinatorQualityRuleExecutor qualityExecutor;
+    private final java.util.concurrent.atomic.AtomicReference<CoordinatorQualityQueryRunner> scheduledQualityRunner =
+            new java.util.concurrent.atomic.AtomicReference<>();
     private org.pangrova.transport.client.FlightResultFetcher qualityResultFetcher;
     private org.pangrova.governance.api.quality.WriteQualityGate writeQualityGate;
     private LineageEventEmitter lineageEmitter;
@@ -244,6 +252,11 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     void startGovernance(CoordinatorBootstrapConfig config, DataSource dataSource, ColumnTagService columnTagService) {
+        startGovernance(config, dataSource, columnTagService, null);
+    }
+
+    void startGovernance(CoordinatorBootstrapConfig config, DataSource dataSource, ColumnTagService columnTagService,
+            Supplier<Optional<ScheduledQualityTerm>> scheduledTerm) {
         if (!config.governanceEnabled()) {
             LOG.info("Phase skipped: governance not enabled");
             return;
@@ -269,8 +282,16 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         this.qualityExecutor = qualityRuleExecutor;
         GovernanceStatementHandler handler = new GovernanceStatementHandler(
                 ruleStore, qualityRuleExecutor, alerter);
-        CronScheduler cronScheduler = new CronScheduler(handler, this::isMaintenanceLeader,
-                new JdbcGovernanceAuditTrail(dataSource));
+        var audit = new JdbcGovernanceAuditTrail(dataSource);
+        CronScheduler cronScheduler = scheduledTerm == null
+                ? new CronScheduler(handler, this::isMaintenanceLeader, audit)
+                : CronScheduler.forScheduledHandler(rule -> scheduledTerm.get().flatMap(term -> {
+                    var runner = scheduledQualityRunner.get();
+                    if (runner == null) return Optional.empty();
+                    return handler.handleScheduledRule(rule,
+                            new org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor(
+                                    runner.forScheduledTerm(term)));
+                }), this::isMaintenanceLeader, audit);
         governanceModule = new GovernanceContext(new GovernanceDeps(
                 lineageEmitter, handler, null, cronScheduler, ruleStore, columnTagService));
         try {
@@ -315,14 +336,16 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         }
         var fetcher = new org.pangrova.transport.client.FlightResultFetcher(resultSecurity);
         try {
-            var runner = new org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner(
+            var runner = new CoordinatorQualityQueryRunner(
                     queries, tenants, traces, fetcher, timeout, targets);
             qualityExecutor.install(
                     new org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor(runner));
             qualityResultFetcher = fetcher;
+            scheduledQualityRunner.set(runner);
             governanceModule.schedulePersistedRules();
             LOG.info("event=quality_runner_installed");
         } catch (RuntimeException | Error failure) {
+            scheduledQualityRunner.set(null);
             ResourceCloser.closeAll(failure, fetcher::close);
             throw failure;
         }
@@ -576,6 +599,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         } finally {
             governanceModule = null;
             qualityExecutor = null;
+            scheduledQualityRunner.set(null);
             lineageEmitter = null;
             lineageResource = null;
             writeQualityGate = null;

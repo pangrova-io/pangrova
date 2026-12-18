@@ -12,6 +12,7 @@ import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.tenant.ResolvedTenantContext;
@@ -79,6 +80,17 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
 
     @Override
     public QualityQueryResult execute(QualityReadRequest request, QualityExecutionIdentity identity) {
+        return executeScheduledOrOrdinary(request, identity, null);
+    }
+
+    /** An occurrence binds one original term to both count and sample admissions. */
+    public GovernanceQueryRunner forScheduledTerm(ScheduledQualityTerm term) {
+        Objects.requireNonNull(term, "term");
+        return (request, identity) -> executeScheduledOrOrdinary(request, identity, term);
+    }
+
+    private QualityQueryResult executeScheduledOrOrdinary(QualityReadRequest request,
+            QualityExecutionIdentity identity, ScheduledQualityTerm term) {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(identity, "identity");
         String sql = QualityReadSql.render(request);
@@ -105,7 +117,8 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
                 false, OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
         long started = monotonicNanos.getAsLong();
         try {
-            QuerySubmissionResult submission = queries.submit(queryId, sql, session);
+            QuerySubmissionResult submission = term == null ? queries.submit(queryId, sql, session)
+                    : queries.submitScheduled(queryId, sql, session, term);
             ResultEndpoint endpoint = awaitResult(queryId, sql, submission, started);
             long elapsedNanos = Math.max(0L, monotonicNanos.getAsLong() - started);
             long remainingNanos = timeout.toNanos() - elapsedNanos;
@@ -297,6 +310,10 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
 
     interface QueryGateway {
         QuerySubmissionResult submit(String queryId, String sql, QuerySession session);
+        default QuerySubmissionResult submitScheduled(String queryId, String sql, QuerySession session,
+                ScheduledQualityTerm term) {
+            throw new UnsupportedOperationException("Scheduled quality transaction fence unavailable");
+        }
         Optional<QueryState> state(String queryId);
         Optional<ResultEndpoint> endpoint(String queryId);
         Optional<QueryFailure> failure(String queryId);
@@ -306,6 +323,10 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
     private record QueryManagerGateway(QueryManager manager) implements QueryGateway {
         @Override public QuerySubmissionResult submit(String queryId, String sql, QuerySession session) {
             return manager.submitQuery(queryId, sql, session);
+        }
+        @Override public QuerySubmissionResult submitScheduled(String queryId, String sql, QuerySession session,
+                ScheduledQualityTerm term) {
+            return manager.submitScheduledQualityQuery(queryId, sql, session, term);
         }
         @Override public Optional<QueryState> state(String queryId) { return manager.getQueryState(queryId); }
         @Override public Optional<ResultEndpoint> endpoint(String queryId) { return manager.getResultEndpoint(queryId); }

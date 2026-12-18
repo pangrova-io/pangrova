@@ -6,6 +6,7 @@ import java.util.function.Predicate;
 import org.pangrova.query.retention.QueryRetentionScheduler;
 
 import org.pangrova.query.lifecycle.QueryExecutionPort;
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort;
 import org.pangrova.query.lifecycle.QueryTerminalCleanup;
 import org.pangrova.query.lifecycle.TenantAdmissionPort;
 
@@ -188,7 +189,18 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     @Override
     public QuerySubmissionResult submitQuery(String queryId, String sql, QuerySession session,
             QueryAcceptanceRequest acceptance) {
-        var pending = startSubmission(queryId, sql, session, acceptance, null);
+        return awaitSubmission(startSubmission(queryId, sql, session, acceptance, null));
+    }
+
+    /** Internal scheduled quality only; ordinary SQL never supplies a maintenance term. */
+    @org.pangrova.common.api.annotation.Internal
+    public QuerySubmissionResult submitScheduledQualityQuery(String queryId, String sql, QuerySession session,
+            QueryJournalLifecyclePort.ScheduledQualityTerm term) {
+        return awaitSubmission(startSubmission(queryId, sql, session, null, null, null, false,
+                java.util.Objects.requireNonNull(term, "term")));
+    }
+
+    private static QuerySubmissionResult awaitSubmission(QueryAsyncSubmission.Pending pending) {
         try {
             return pending.receipt().get();
         } catch (InterruptedException interrupted) {
@@ -276,6 +288,14 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
             QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedOperation admittedOperation,
             SqlSessionState.Selection sqlSession, boolean authenticatedOrdinary) {
+        return startSubmission(queryId, sql, session, acceptance, admittedOperation, sqlSession,
+                authenticatedOrdinary, null);
+    }
+
+    private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
+            QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedOperation admittedOperation,
+            SqlSessionState.Selection sqlSession, boolean authenticatedOrdinary,
+            QueryJournalLifecyclePort.ScheduledQualityTerm scheduledQuality) {
         checkNotNull(queryId, "queryId must not be null");
         checkNotNull(sql, "sql must not be null");
         checkNotNull(session, "session must not be null");
@@ -306,7 +326,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                     auditBridge.prepareSubmittedLineage(queryId, stateMachine.getSql(), submittedSession, stateMachine);
                 }
                 started = executeQuery(queryId, sql, submittedSession, stateMachine, acceptance,
-                        admittedOperation, sqlSession, authenticatedOrdinary);
+                        admittedOperation, sqlSession, authenticatedOrdinary, scheduledQuality);
             } finally {
                 LogContext.restore(previousLogContext);
             }
@@ -411,7 +431,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     private StartedSubmission executeQuery(String queryId, String sql, QuerySession session,
             QueryStateMachine sm, QueryAcceptanceRequest acceptanceRequest,
             QueryExecutionPort.AdmittedOperation admittedOperation, SqlSessionState.Selection sqlSession,
-            boolean authenticatedOrdinary) {
+            boolean authenticatedOrdinary, QueryJournalLifecyclePort.ScheduledQualityTerm scheduledQuality) {
         QuerySession enriched;
         boolean registered = false;
         QueryAcceptanceAdmission acceptanceAdmission = null;
@@ -459,7 +479,10 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             sm.resolveOwnership(true);
             applyPendingCancellation(queryId, sm);
 
-            if (acceptanceRequest == null) {
+            if (scheduledQuality != null) {
+                journalLifecycle.queuedScheduledQuality(queryId, sm.getSql(), enriched, sm,
+                        ownership.anchor(), scheduledQuality);
+            } else if (acceptanceRequest == null) {
                 journalLifecycle.queued(queryId, sm.getSql(), enriched, sm, ownership.anchor());
             } else {
                 acceptanceAdmission = authenticatedOrdinary && ordinaryRetry.installed()

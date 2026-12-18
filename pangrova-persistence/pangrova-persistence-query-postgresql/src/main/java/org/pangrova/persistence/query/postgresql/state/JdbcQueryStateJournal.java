@@ -93,6 +93,16 @@ public final class JdbcQueryStateJournal
         await(pending.admit(write, true).attempt());
     }
 
+    @Override public void appendMaintenanceFencedAdmissionSync(QueryStateEvent event, ExecutionAnchor anchor,
+            MaintenanceAdmissionTerm term) {
+        Objects.requireNonNull(term, "term");
+        if (event.acceptance() != null) {
+            throw new IllegalArgumentException("Maintenance admission does not mint a public acceptance receipt");
+        }
+        var write = new JournalPendingWrites.Write(pending, event, requireGrant(event, anchor), term);
+        await(pending.admit(write, true).attempt());
+    }
+
     @Override public QueryAcceptanceAdmission acceptFencedQuerySync(QueryStateEvent event, ExecutionAnchor anchor) {
         return acceptQuerySync(event, requireGrant(event, anchor));
     }

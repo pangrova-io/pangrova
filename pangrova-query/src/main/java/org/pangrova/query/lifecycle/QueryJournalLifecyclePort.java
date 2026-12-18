@@ -18,6 +18,21 @@ public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
 
     void queued(String queryId, String sql, QuerySession session, QueryStateMachine state, ExecutionAnchor anchor);
 
+    /** Immutable expected maintenance lease owner for scheduled JDBC quality admission. */
+    record ScheduledQualityTerm(String holder, long epoch) {
+        public ScheduledQualityTerm {
+            if (holder == null || holder.isBlank() || epoch <= 0) {
+                throw new IllegalArgumentException(
+                        "Scheduled quality requires its current maintenance holder and term");
+            }
+        }
+    }
+
+    default void queuedScheduledQuality(String queryId, String sql, QuerySession session,
+            QueryStateMachine state, ExecutionAnchor anchor, ScheduledQualityTerm term) {
+        throw new UnsupportedOperationException("No durable scheduled quality admission");
+    }
+
     QueryAcceptanceAdmission accept(String queryId, String sql, QuerySession session,
             QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor);
 

@@ -49,7 +49,8 @@ public class CronScheduler implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(CronScheduler.class);
     private static final long SHUTDOWN_TIMEOUT_MS = 5000;
 
-    private final GovernanceStatementHandler handler;
+    private final java.util.function.Function<DataQualityRule,
+            java.util.Optional<org.pangrova.governance.api.quality.QualityCheckResult>> scheduledHandler;
     private final BooleanSupplier leaderCheck;
     private final GovernanceAuditTrail auditTrail;
     private final ScheduledExecutorService executor;
@@ -96,7 +97,21 @@ public class CronScheduler implements AutoCloseable {
      */
     public CronScheduler(GovernanceStatementHandler handler, BooleanSupplier leaderCheck,
                          GovernanceAuditTrail auditTrail) {
-        this.handler = Objects.requireNonNull(handler, "handler must not be null");
+        this(Objects.requireNonNull(handler, "handler must not be null")::handleScheduledRule, leaderCheck, auditTrail);
+    }
+
+    /** Uses the Coordinator-owned scheduled handler without changing ordinary/manual rule execution. */
+    @org.pangrova.common.api.annotation.Internal
+    public static CronScheduler forScheduledHandler(java.util.function.Function<DataQualityRule,
+            java.util.Optional<org.pangrova.governance.api.quality.QualityCheckResult>> scheduledHandler,
+            BooleanSupplier leaderCheck, GovernanceAuditTrail auditTrail) {
+        return new CronScheduler(scheduledHandler, leaderCheck, auditTrail);
+    }
+
+    private CronScheduler(java.util.function.Function<DataQualityRule,
+            java.util.Optional<org.pangrova.governance.api.quality.QualityCheckResult>> scheduledHandler,
+            BooleanSupplier leaderCheck, GovernanceAuditTrail auditTrail) {
+        this.scheduledHandler = Objects.requireNonNull(scheduledHandler, "scheduledHandler");
         this.leaderCheck = Objects.requireNonNull(leaderCheck, "leaderCheck must not be null");
         this.auditTrail = auditTrail;
         var scheduledExecutor = (java.util.concurrent.ScheduledThreadPoolExecutor)
@@ -171,7 +186,7 @@ public class CronScheduler implements AutoCloseable {
                 LOG.debug("event=scheduled_check_skip reason=not_leader ruleName={}", rule.ruleName());
                 return;
             }
-            var result = handler.handleScheduledRule(rule);
+            var result = scheduledHandler.apply(rule);
             if (result.isEmpty()) {
                 recordExecution(rule, "SKIPPED", "Rule is disabled, missing, or its timer binding changed");
             } else if (result.orElseThrow().passed()) {

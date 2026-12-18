@@ -61,11 +61,19 @@ public class GovernanceStatementHandler {
 
     /** Reloads the original timer binding before executing the latest eligible rule. */
     Optional<QualityCheckResult> handleScheduledRule(DataQualityRule scheduled) {
+        return handleScheduledRule(scheduled, ruleExecutor);
+    }
+
+    /** Executes a reloaded rule under the caller's originally admitted scheduled SQL context. */
+    @org.pangrova.common.api.annotation.Internal
+    public Optional<QualityCheckResult> handleScheduledRule(DataQualityRule scheduled,
+            QualityRuleExecutor scheduledExecutor) {
+        Objects.requireNonNull(scheduledExecutor, "scheduledExecutor");
         return ruleStore.getRule(scheduled.ruleId()).filter(DataQualityRule::enabled)
                 .filter(current -> Objects.equals(scheduled.schedule(), current.schedule())
                         && Objects.equals(scheduled.tableId(), current.tableId())
                         && Objects.equals(scheduled.executionIdentity(), current.executionIdentity()))
-                .map(this::executeAndAlert);
+                .map(rule -> executeAndAlert(rule, scheduledExecutor));
     }
 
     /** Rejects a reloaded rule whose caller or table owner changed before execution. */
@@ -81,7 +89,11 @@ public class GovernanceStatementHandler {
     }
 
     private QualityCheckResult executeAndAlert(DataQualityRule rule) {
-        QualityCheckResult result = QualityRuleEvaluation.execute(ruleExecutor, rule);
+        return executeAndAlert(rule, ruleExecutor);
+    }
+
+    private QualityCheckResult executeAndAlert(DataQualityRule rule, QualityRuleExecutor executor) {
+        QualityCheckResult result = QualityRuleEvaluation.execute(executor, rule);
         ruleStore.saveResult(result);
         alerter.alert(result);
         return result;

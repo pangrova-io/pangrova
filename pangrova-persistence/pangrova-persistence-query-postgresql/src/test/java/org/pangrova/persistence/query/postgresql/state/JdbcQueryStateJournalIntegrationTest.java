@@ -23,6 +23,7 @@ import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.testing.testkit.PostgresCommitWireFault;
 import org.pangrova.persistence.query.api.enums.JournalAdmissionOutcome;
 import org.pangrova.persistence.query.api.exception.JournalWriteException;
+import org.pangrova.persistence.query.api.state.QueryStateJournal.MaintenanceAdmissionTerm;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcCoordinatorWorkRecovery;
@@ -1076,6 +1077,63 @@ class JdbcQueryStateJournalIntegrationTest {
         } finally {
             executor.shutdownNow();
             assertTrue(executor.awaitTermination(5, SECONDS));
+        }
+    }
+
+    @Test
+    void maintenanceAdmissionRejectsAnOriginalHolderAfterATermChangeWithoutPoisoningTheJournal() throws Exception {
+        putMaintenanceLease("former-process", 1, true);
+        var former = new MaintenanceAdmissionTerm("former-process", 1);
+        putMaintenanceLease("successor-process", 2, true);
+        var anchors = new JdbcExecutionAnchorStore(dataSource);
+        String id = "quality-stale-holder";
+        var grant = anchors.tryAcquire(id, "former-node", "former-boot", Duration.ofSeconds(30)).orElseThrow();
+        var rejected = assertThrows(JournalWriteException.class,
+                () -> journal.appendMaintenanceFencedAdmissionSync(qualityAdmission(id, "former-node"), grant, former));
+        assertEquals(JournalAdmissionOutcome.REJECTED_BEFORE_TRANSFER, rejected.admissionOutcome());
+        assertEquals(0, countQueryRows("query_state_journal", id));
+        assertEquals(grant, anchors.current(id).orElseThrow());
+        assertTrue(journal.acceptQuerySync(acceptanceEvent("ordinary-quality-control", "alice", "a", "b", 60_000))
+                .newExecution());
+    }
+
+    @Test
+    void maintenanceAdmissionRequiresBothTheCurrentHolderAndItsUnexpiredEpoch() throws Exception {
+        String id = "quality-current-holder";
+        var event = qualityAdmission(id, "successor-node");
+        var term = new MaintenanceAdmissionTerm("successor-process", 2);
+        var anchors = new JdbcExecutionAnchorStore(dataSource);
+        var grant = anchors.tryAcquire(id, "successor-node", "successor-boot", Duration.ofSeconds(30)).orElseThrow();
+        putMaintenanceLease("successor-process", 2, false);
+        var expired = assertThrows(JournalWriteException.class,
+                () -> journal.appendMaintenanceFencedAdmissionSync(event, grant, term));
+        assertEquals(JournalAdmissionOutcome.REJECTED_BEFORE_TRANSFER, expired.admissionOutcome());
+        assertEquals(0, countQueryRows("query_state_journal", id));
+
+        putMaintenanceLease("successor-process", 2, true);
+        journal.appendMaintenanceFencedAdmissionSync(event, grant, term);
+        assertEquals(1, countQueryRows("query_state_journal", id));
+        assertEquals("QUEUED", journal.latestQueryEvent(id).orElseThrow().state());
+    }
+
+    private static QueryStateEvent qualityAdmission(String id, String coordinator) {
+        return new QueryStateEvent(JournalEventContext.create(100, coordinator), id, "SELECT 1", "{}", "QUEUED");
+    }
+
+    private void putMaintenanceLease(String holder, long epoch, boolean active) throws SQLException {
+        try (var connection = dataSource.getConnection();
+                var sql = connection.prepareStatement("""
+                        INSERT INTO distributed_lease(lease_key, holder_id, epoch, acquired_at, expires_at, version)
+                        VALUES ('maintenance-control', ?, ?, clock_timestamp(),
+                                clock_timestamp() + (? * INTERVAL '1 second'), 1)
+                        ON CONFLICT (lease_key) DO UPDATE SET holder_id=EXCLUDED.holder_id,
+                            epoch=EXCLUDED.epoch, acquired_at=EXCLUDED.acquired_at, expires_at=EXCLUDED.expires_at,
+                            version=distributed_lease.version + 1
+                        """)) {
+            sql.setString(1, holder);
+            sql.setLong(2, epoch);
+            sql.setInt(3, active ? 30 : -1);
+            assertEquals(1, sql.executeUpdate());
         }
     }
 
