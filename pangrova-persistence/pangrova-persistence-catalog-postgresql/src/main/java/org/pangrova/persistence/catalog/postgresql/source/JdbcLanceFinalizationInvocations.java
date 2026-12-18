@@ -12,6 +12,7 @@ import org.pangrova.protocol.catalog.LanceCompactionIndexCandidate;
 import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.protocol.catalog.LanceFinalizationReadPlan;
+import org.pangrova.protocol.catalog.LanceIndexedCompactionProof;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 
 import java.security.MessageDigest;
@@ -123,7 +124,8 @@ final class JdbcLanceFinalizationInvocations {
         var expected = new LanceFinalizationPlanContext.Expected(dispatch.request(), dispatch.profile(),
                 LanceFinalizationReadPlan.from(dispatch.admission()), publication.identity(),
                 reservation.receiptProtocol(), new LanceFinalizationCatalogExchange.RoleInput(lease, issuance), null);
-        var proof = joined.verifyIndexedProducer(expected, source, worker.workerId(), worker.identity());
+        var proof = LanceIndexedCompactionProof.verifyProducer(
+                joined, expected, source, worker.workerId(), worker.identity());
         var inventory = proof.inventory();
         var receipts = inventory.requireVerifiedSlots(publication.reopenOriginalOutputs());
         inventory.verifyJoined(receipts, publication.objects().verifiedOutputs());
@@ -152,7 +154,8 @@ final class JdbcLanceFinalizationInvocations {
                 LanceFinalizationReadPlan.from(dispatch.admission()), publication.identity(),
                 reservation.receiptProtocol(), new LanceFinalizationCatalogExchange.RoleInput(lease, issuance),
                 dispatch.originalProducer().orElseThrow());
-        byte[] response = joined.verifyIndexedObserverDigest(expected, source, publication,
+        byte[] response = LanceIndexedCompactionProof.verifyObserverDigest(
+                joined, expected, source, publication,
                 worker.workerId(), worker.identity());
         JdbcSourcePreparationInvocations.acknowledge(connection, reservation, issuance, response);
         return new Original(issuance, Optional.of(response));

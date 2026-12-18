@@ -180,7 +180,7 @@ public interface LanceCompactionAuthority {
         }
 
         /** Freeze only a contributor from the independently reopened current original accepted publication. */
-        public StageSource withOriginalBTree(LanceScalarIndexEvidence.AcceptedCoverage coverage) {
+        StageSource withOriginalBTree(LanceScalarIndexEvidence.AcceptedCoverage coverage) {
             Objects.requireNonNull(coverage);
             var source = SourceSnapshotCodec.decode(accepted, accepted.getCatalog());
             if (btreeContributor.isPresent() || !source.datasetUri().startsWith("s3://")
@@ -544,13 +544,6 @@ public interface LanceCompactionAuthority {
     /** Join the exact observer, seal receipts, CAS HEAD and finish the original run in one transaction. */
     SourceSnapshot adoptFinalization(FinalizationAdoption adoption);
 
-    /** Indexed finalization stays on the original bounded object ledger, not the ordinary stage API. */
-    interface IndexedFinalObjects extends MaintenanceStageObjectAuthority.Session {
-        List<MaintenanceStageObjectAuthority.Recorded> reserveIndexedAll(
-                LanceCompactionIndexCandidate.CompleteInventory proposal);
-        List<MaintenanceStageObjectAuthority.Recorded> reopenIndexedFinalOutputs();
-    }
-
     /** No provider or SDK permission is conveyed; this is only the original bounded physical receipt session. */
     record FinalPublication(SourcePublicationReservation reservation, Instant startedAt,
             MaintenanceStageObjectAuthority.Session objects,
@@ -586,7 +579,7 @@ public interface LanceCompactionAuthority {
         }
 
         /** Read the original verified pair and INDEX outputs under the same exact publication fence. */
-        public IndexedFinalReceipts verifyIndexedMetadata(LanceCompactionIndexCandidate.CompleteInventory proposal,
+        IndexedFinalReceipts verifyIndexedMetadata(LanceCompactionIndexCandidate.CompleteInventory proposal,
                 List<CatalogObjectMembership.ExactReceipt> observed) {
             return verifyIndexedMetadata(proposal, reopenOriginalOutputs(), observed);
         }
@@ -684,44 +677,6 @@ public interface LanceCompactionAuthority {
             receipts.sort(java.util.Comparator.comparing(CatalogObjectMembership.ExactReceipt::uri));
             return new LanceCompactionFinalJoin.ObservedIndex(successor, fieldId, receipts);
         }
-    }
-
-    /** Reopen the exact predecessor and frozen objects from the assigned observer's read-only ledger. */
-    static IndexedObserverInput reopenIndexedObserverInput(LanceFinalizationPlanContext.Expected expected,
-            StageSource original, Runnable requireCurrent,
-            Supplier<List<CatalogObjectMembership.ExactReceipt>> readVerified) {
-        var identity = expected.identity();
-        var lease = expected.role().assignment();
-        requireOriginalWorkerPair(lease, Optional.ofNullable(expected.originalProducer()));
-        var retained = expected.source();
-        var supplied = original.accepted();
-        if (lease.role() != LanceFinalizationRole.OBSERVER
-                || !supplied.equals(SourceSnapshotCodec.encode(retained, supplied.getCatalog()))
-                || original.btreeContributor().filter(value -> value.equals(lease.indexedContributor())).isEmpty()) {
-            throw new IllegalArgumentException("Indexed observer input differs from its original accepted assignment");
-        }
-        requireCurrent.run();
-        var receipts = List.copyOf(readVerified.get());
-        var inventory = LanceCompactionIndexCandidate.reopen(original, identity, receipts.stream()
-                .map(receipt -> new MaintenanceStageObjectAuthority.Output(receipt.uri(),
-                        receipt.revision().sizeBytes(), receipt.sha256())).toList());
-        expected.originalProducer().requireIndexedSpill(inventory.index().members().stream()
-                .mapToLong(MaintenanceStageObjectAuthority.Output::bytes).sum());
-        var scope = new CatalogObjectMembership.Scope(identity.scopeSha256(), identity.root());
-        var exact = receipts.stream().sorted(java.util.Comparator.comparing(CatalogObjectMembership.ExactReceipt::uri))
-                .toList();
-        var required = inventory.outputs().stream().map(value ->
-                new CatalogObjectMembership.Required(value.uri(), value.bytes()));
-        CatalogObjectMembership.verifyExact(scope, required.iterator(), exact.iterator());
-        var manifest = identity.requireObject(receipts, identity.manifestUri(), Optional.empty());
-        var transaction = identity.requireObject(receipts, identity.transactionUri(), Optional.empty());
-        var metadata = reopenObservedMetadata(expected.request().key(), expected.readPlan(), identity, requireCurrent,
-                () -> List.of(manifest, transaction));
-        var members = exact.stream().filter(receipt -> !receipt.equals(manifest) && !receipt.equals(transaction))
-                .toList();
-        requireCurrent.run();
-        var index = inventory.index();
-        return new IndexedObserverInput(metadata, index.successor(), index.original().fieldId(), members);
     }
 
     /** Read-only Worker evidence; no publication reservation or slot mutation crosses this boundary. */
@@ -844,7 +799,7 @@ public interface LanceCompactionAuthority {
             }
         }
 
-        private CatalogObjectMembership.ExactReceipt requireObject(List<CatalogObjectMembership.ExactReceipt> all,
+        CatalogObjectMembership.ExactReceipt requireObject(List<CatalogObjectMembership.ExactReceipt> all,
                 String uri, Optional<CatalogObjectMembership.ExactReceipt> observed) {
             var receipt = all.stream().filter(value -> uri.equals(value.uri())).findFirst()
                     .orElseThrow(() -> new IllegalStateException("Missing original final metadata receipt"));

@@ -69,6 +69,10 @@ class CatalogSignatureIdentityTest {
             writeClass(output, PaimonHostCompactionAuthority.class);
             writeClass(output, PaimonCompactionStageRequest.class);
             writeClass(output, LanceBlobCandidateCodec.class);
+            writeClass(output, org.pangrova.protocol.catalog.LanceIndexedCompactionProof.class);
+            writeClass(output, org.pangrova.protocol.catalog.LanceIndexedFinalObjects.class);
+            writeClass(output, org.pangrova.protocol.catalog.LanceFinalizationPlanContext.class);
+            writeClass(output, org.pangrova.protocol.catalog.LanceScalarIndexEvidence.class);
             writeClass(output, LanceBlobStageAuthority.class);
             writeClass(output, LanceOrdinaryFileAuthority.class);
             writeClass(output, SourceRealtimeEventInitializationAuthority.class);
@@ -86,7 +90,11 @@ class CatalogSignatureIdentityTest {
                     PaimonHostCompactionAuthority.PublicationRecoveryGrant.class,
                     PaimonCompactionStageRequest.class, LanceBlobCandidateCodec.class, LanceBlobStageAuthority.class,
                     LanceOrdinaryFileAuthority.class, SourceRealtimeEventInitializationAuthority.class,
-                    LanceBlobCandidateCodec.OriginalSelection.class)) {
+                    LanceBlobCandidateCodec.OriginalSelection.class,
+                    org.pangrova.protocol.catalog.LanceIndexedCompactionProof.class,
+                    org.pangrova.protocol.catalog.LanceIndexedFinalObjects.class,
+                    org.pangrova.protocol.catalog.LanceFinalizationPlanContext.class,
+                    org.pangrova.protocol.catalog.LanceScalarIndexEvidence.class)) {
                 assertThat(loader.loadClass(hostOnly.getName()).getClassLoader()).isSameAs(loader);
             }
         }

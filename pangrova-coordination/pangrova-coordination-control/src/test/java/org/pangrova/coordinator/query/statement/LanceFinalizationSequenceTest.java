@@ -37,6 +37,7 @@ import org.pangrova.protocol.catalog.LanceFinalizationObjectExchange;
 import org.pangrova.protocol.catalog.enums.LanceCompactionStageOperation;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceIndexedFinalObjects;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationIssued;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
@@ -158,7 +159,7 @@ class LanceFinalizationSequenceTest {
         var fixture = new Fixture(false, false);
         var source = indexedSource(fixture);
         var reserved = new ArrayList<LanceCompactionIndexCandidate.CompleteInventory>();
-        var objects = port(LanceCompactionAuthority.IndexedFinalObjects.class, (ignored, method, args) -> {
+        var objects = port(LanceIndexedFinalObjects.class, (ignored, method, args) -> {
             return switch (method.getName()) {
                 case "requireActive" -> null;
                 case "reserveIndexedAll" -> {

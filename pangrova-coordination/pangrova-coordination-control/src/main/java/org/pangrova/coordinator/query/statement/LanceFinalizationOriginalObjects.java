@@ -5,7 +5,7 @@ import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceCompactionIndexCandidate;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Recorded;
-import org.pangrova.protocol.catalog.LanceCompactionAuthority.IndexedFinalObjects;
+import org.pangrova.protocol.catalog.LanceIndexedFinalObjects;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.StageSource;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
@@ -104,13 +104,13 @@ final class LanceFinalizationOriginalObjects {
 
     private record Indexed(LanceCompactionAuthority.FinalPublication publication, StageSource source) {
         Indexed {
-            if (!(publication.objects() instanceof IndexedFinalObjects) || source.btreeContributor().isEmpty()) {
+            if (!(publication.objects() instanceof LanceIndexedFinalObjects) || source.btreeContributor().isEmpty()) {
                 throw new IllegalArgumentException("The original indexed finalization ledger is unavailable");
             }
         }
 
-        IndexedFinalObjects objects() {
-            return (IndexedFinalObjects) publication.objects();
+        LanceIndexedFinalObjects objects() {
+            return (LanceIndexedFinalObjects) publication.objects();
         }
 
         List<Recorded> reserve(LanceFinalizationObjectExchange.IndexedReserve declaration) {

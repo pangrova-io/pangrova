@@ -6,6 +6,7 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceIndexedFinalObjects;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
@@ -111,7 +112,7 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationHan
         /** Connects the Native frozen files to the original indexed final-object ledger. */
         static Produce indexed(LanceCompactionAuthority.FinalIdentity identity,
                 Supplier<LanceCompactionAuthority.StageSource> original,
-                LanceCompactionAuthority.IndexedFinalObjects session, ObjectStoreAccessor accessor,
+                LanceIndexedFinalObjects session, ObjectStoreAccessor accessor,
                 ObjectLocation location, Runnable current) {
             return new Produce((reader, frozen, readAccounting) -> {
                 var remap = Objects.requireNonNull(frozen.index(), "Original SDK BTree output is absent");

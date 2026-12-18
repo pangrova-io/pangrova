@@ -13,6 +13,7 @@ import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionIndexCandidate;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceIndexedFinalObjects;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Output;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Recorded;
@@ -36,7 +37,7 @@ import java.util.Set;
 import java.util.UUID;
 
 /** Format-neutral existing physical receipt rows, opened only by the original catalog host. */
-final class JdbcMaintenanceObjectSlots implements LanceCompactionAuthority.IndexedFinalObjects {
+final class JdbcMaintenanceObjectSlots implements LanceIndexedFinalObjects {
     private final Owner owner;
 
     private record Owner(String fingerprint, UUID runId, SourceTableKey key, SourceCatalogDeployment deployment,

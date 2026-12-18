@@ -23,7 +23,7 @@ import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
-import org.pangrova.protocol.catalog.LanceCompactionAuthority.IndexedFinalObjects;
+import org.pangrova.protocol.catalog.LanceIndexedFinalObjects;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceFinalizationObjectExchange.IndexedReserve;
 import org.pangrova.protocol.catalog.LanceOriginalSourceInventory;
@@ -188,9 +188,10 @@ class LanceIndexedFinalTransferTest {
                 CatalogWriteObjectState.ACKNOWLEDGED, Optional.of(target.acknowledged("retained")));
     }
 
-    private static IndexedFinalObjects session(List<Recorded> rows, List<CatalogObjectMembership.ExactReceipt> receipts) {
-        return (IndexedFinalObjects) Proxy.newProxyInstance(IndexedFinalObjects.class.getClassLoader(),
-                new Class<?>[]{IndexedFinalObjects.class}, (proxy, method, args) -> switch (method.getName()) {
+    private static LanceIndexedFinalObjects session(
+            List<Recorded> rows, List<CatalogObjectMembership.ExactReceipt> receipts) {
+        return (LanceIndexedFinalObjects) Proxy.newProxyInstance(LanceIndexedFinalObjects.class.getClassLoader(),
+                new Class<?>[]{LanceIndexedFinalObjects.class}, (proxy, method, args) -> switch (method.getName()) {
                     case "requireActive" -> null;
                     case "reopenIndexedFinalOutputs" -> rows;
                     case "verifiedOutputs" -> receipts;

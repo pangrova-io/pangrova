@@ -258,7 +258,8 @@ class LanceScalarIndexProposalTest {
         var original = LanceCompactionAuthority.StageSource.complete(accepted, planning, closure, members);
         var verified = LanceScalarIndexEvidence.acceptedCompleteCoverage(accepted, 17, "id",
                 request.toByteArray(), reply.toByteArray());
-        var contributor = original.withOriginalBTree(verified).btreeContributor().orElseThrow();
+        var contributor = LanceScalarIndexEvidence.bindOriginalBTree(original, verified)
+                .btreeContributor().orElseThrow();
         assertThat(contributor.segment()).isEqualTo(proposal.indexId());
         assertThat(contributor.fieldId()).isEqualTo(17);
         assertThat(contributor.membershipSha256()).isNotEqualTo(digest);

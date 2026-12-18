@@ -109,6 +109,7 @@ import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
 import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.protocol.catalog.LanceFinalizationReadPlan;
+import org.pangrova.protocol.catalog.LanceIndexedCompactionProof;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Settled;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
@@ -526,7 +527,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var index = JdbcAcceptedLanceIndex.find(connection, key, source, Optional.empty(), "CREATE_SCALAR_INDEX")
                 .orElseThrow(() ->
                         new IllegalStateException("Original Lance rewrite has no independently observed BTree"));
-        return retained.withOriginalBTree(index.coverage(source, false));
+        return LanceScalarIndexEvidence.bindOriginalBTree(retained, index.coverage(source, false));
     }
 
     @Override
@@ -1202,7 +1203,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         JdbcLanceFinalizationInvocations.requireAssigned(observer.issuance(),
                 dispatch.privateEndpoint().toASCIIString(), java.util.HexFormat.of().parseHex(request));
         byte[] ack = source.btreeContributor().isPresent()
-                ? adoption.joined().verifyIndexedObserverDigest(
+                ? LanceIndexedCompactionProof.verifyObserverDigest(adoption.joined(),
                         indexedObserverContext(dispatch, identity, observer.issuance()), source, publication,
                         adoption.workerId(), adoption.worker())
                 : adoption.joined().verifyOriginal(observer.issuance(), dispatch.lease(), identity,
@@ -1221,7 +1222,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var observed = ((LanceCompactionFinalJoin.Observation) adoption.joined().outcome()).observed();
         if (source.btreeContributor().isPresent()) {
             var context = indexedObserverContext(dispatch, publication.identity(), issuance);
-            var exactIndex = adoption.joined().verifyIndexedObserver(context, source, publication,
+            var exactIndex = LanceIndexedCompactionProof.verifyObserver(
+                    adoption.joined(), context, source, publication,
                     adoption.workerId(), adoption.worker());
             return LanceCompactionVerifiedClosure.reconcileIndexed(dispatch.admission(), exactIndex, source,
                     settlements, observed);

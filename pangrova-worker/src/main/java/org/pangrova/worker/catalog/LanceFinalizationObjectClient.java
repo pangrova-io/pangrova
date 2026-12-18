@@ -10,7 +10,7 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
-import org.pangrova.protocol.catalog.LanceCompactionAuthority.IndexedFinalObjects;
+import org.pangrova.protocol.catalog.LanceIndexedFinalObjects;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionIndexCandidate;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
@@ -19,6 +19,7 @@ import org.pangrova.protocol.catalog.LanceCompactionStageExchange;
 import org.pangrova.protocol.catalog.enums.LanceCompactionStageOperation;
 import org.pangrova.protocol.catalog.LanceFinalizationObjectExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
+import org.pangrova.protocol.catalog.LanceIndexedCompactionProof;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Output;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Recorded;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Slot;
@@ -85,12 +86,12 @@ public final class LanceFinalizationObjectClient {
             LanceCompactionAuthority.StageSource original, Runnable current) {
         requireOriginal(locator, context, LanceFinalizationRole.OBSERVER);
         var objects = indexed(locator, context, current);
-        return LanceCompactionAuthority.reopenIndexedObserverInput(
+        return LanceIndexedCompactionProof.reopenObserverInput(
                 context, original, objects::requireActive, objects::verifiedOutputs);
     }
 
     /** Indexed objects stay on the original invocation; there is no ordinary transfer fallback. */
-    public IndexedFinalObjects indexed(LanceCompactionFinalCommand locator,
+    public LanceIndexedFinalObjects indexed(LanceCompactionFinalCommand locator,
             LanceFinalizationPlanContext.Expected context, Runnable current) {
         requireOriginal(locator, context, context.role().assignment().role());
         if (context.role().assignment().indexedContributor() == null) {
@@ -137,7 +138,7 @@ public final class LanceFinalizationObjectClient {
         }
     }
 
-    private final class RemoteObjects implements IndexedFinalObjects {
+    private final class RemoteObjects implements LanceIndexedFinalObjects {
         private final LanceCompactionFinalCommand locator;
         private final LanceCompactionAuthority.FinalIdentity identity;
         private final Runnable current;

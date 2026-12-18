@@ -417,14 +417,16 @@ class LanceOrdinaryPlanResultTest {
         var actual = LanceCompactionFinalReply.decode(frame, LanceFinalizationRole.PRODUCER);
         assertThatThrownBy(() -> actual.verifyOriginal(invocation, lease, identity, producer.workerId(),
                 producer.identity())).hasMessageContaining("Ordinary finalization cannot accept");
-        var proof = actual.verifyIndexedProducer(context, source, producer.workerId(), producer.identity());
+        var proof = LanceIndexedCompactionProof.verifyProducer(
+                actual, context, source, producer.workerId(), producer.identity());
         var oversized = new LanceCompactionFinalJoin(invocation.invocationId(), fingerprint, producer,
                 joined.reads(), new LanceCompactionFinalJoin.Frozen(frozen.manifest(), frozen.transaction(),
                         new LanceCompactionFinalJoin.RemappedIndex(successor, 17, List.of(
                                 new MaintenanceStageObjectAuthority.Output(
                                         ROOT + "/_indices/" + successor + "/pages.lance", 2 * MIB, MANIFEST)))));
-        assertThatThrownBy(() -> oversized.verifyIndexedProducer(context, source, producer.workerId(),
-                producer.identity())).hasMessageContaining("original producer spill grant");
+        assertThatThrownBy(() -> LanceIndexedCompactionProof.verifyProducer(
+                oversized, context, source, producer.workerId(), producer.identity()))
+                .hasMessageContaining("original producer spill grant");
 
         assertThat(proof.inventory().index().successor()).isEqualTo(successor);
         assertThat(proof.inventory().outputs()).hasSize(3);
@@ -491,8 +493,9 @@ class LanceOrdinaryPlanResultTest {
         assertIndexedCatalogClosure(admission, source, recovered, data, attempt);
         assertThatThrownBy(() -> catalogPublication.reopenVerifiedMetadata())
                 .hasMessageContaining("two original verified objects");
-        assertThatThrownBy(() -> actual.verifyIndexedProducer(context, source, lease.observer().workerId(),
-                lease.observer().identity())).hasMessageContaining("incarnation");
+        assertThatThrownBy(() -> LanceIndexedCompactionProof.verifyProducer(
+                actual, context, source, lease.observer().workerId(), lease.observer().identity()))
+                .hasMessageContaining("incarnation");
     }
 
     private static void assertIndexedCatalogClosure(LanceCompactionAuthority.Admission admission,
@@ -544,7 +547,7 @@ class LanceOrdinaryPlanResultTest {
                 producer.readPlan(), producer.identity(), producer.receiptProtocol(),
                 new LanceFinalizationCatalogExchange.RoleInput(lease, invocation), assignment);
         var checkpoints = new AtomicInteger();
-        var readInput = LanceCompactionAuthority.reopenIndexedObserverInput(
+        var readInput = LanceIndexedCompactionProof.reopenObserverInput(
                 expected, source, checkpoints::incrementAndGet, () -> receipts);
         assertThat(readInput.successor()).isEqualTo(recovered.successor());
         assertThat(readInput.fieldId()).isEqualTo(recovered.fieldId());
@@ -556,7 +559,7 @@ class LanceOrdinaryPlanResultTest {
         assertThat(readInput.joinedIndex().objects()).containsExactlyInAnyOrderElementsOf(receipts);
 
         assertThat(checkpoints.get()).isGreaterThan(1);
-        assertThatThrownBy(() -> LanceCompactionAuthority.reopenIndexedObserverInput(
+        assertThatThrownBy(() -> LanceIndexedCompactionProof.reopenObserverInput(
                 expected, source, () -> {}, () -> receipts.subList(0, 2)))
                 .hasMessageContaining("original output count");
         var observed = new LanceCompactionVerifiedClosure.Observed(5, 21, 1, MANIFEST, SCHEMA, MANIFEST, SCHEMA,
@@ -570,8 +573,9 @@ class LanceOrdinaryPlanResultTest {
                 new LanceCompactionFinalJoin.Observation(observed, index));
         var wire = LanceCompactionFinalReply.encode(joined);
         var reopened = LanceCompactionFinalReply.decode(wire, LanceFinalizationRole.OBSERVER);
-        assertThat(reopened.verifyIndexedObserver(expected, source, publication, observer.workerId(),
-                observer.identity()).inventorySha256()).isEqualTo(recovered.inventorySha256());
+        assertThat(LanceIndexedCompactionProof.verifyObserver(
+                reopened, expected, source, publication, observer.workerId(), observer.identity()).inventorySha256())
+                .isEqualTo(recovered.inventorySha256());
         assertThatThrownBy(() -> reopened.verifyOriginal(invocation, lease, producer.identity(),
                 observer.workerId(), observer.identity())).hasMessageContaining("Ordinary finalization");
         var originalMembers = List.of(new CatalogObjectMembership.Required(ROOT + "/data/previous.lance", 11));
@@ -591,8 +595,9 @@ class LanceOrdinaryPlanResultTest {
                 recovered.fieldId() + 1, ordered);
         var wrong = new LanceCompactionFinalJoin(invocation.invocationId(), requestHash, observer, reads,
                 new LanceCompactionFinalJoin.Observation(observed, wrongIndex));
-        assertThatThrownBy(() -> wrong.verifyIndexedObserver(expected, source, publication, observer.workerId(),
-                observer.identity())).hasMessageContaining("independently reopened successor");
+        assertThatThrownBy(() -> LanceIndexedCompactionProof.verifyObserver(
+                wrong, expected, source, publication, observer.workerId(), observer.identity()))
+                .hasMessageContaining("independently reopened successor");
     }
 
     private static void assertRewrittenIndexReceipts(LanceCompactionAuthority.StageSource source,

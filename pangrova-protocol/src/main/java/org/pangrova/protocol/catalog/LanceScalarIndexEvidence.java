@@ -49,6 +49,12 @@ import java.util.UUID;
 public final class LanceScalarIndexEvidence {
     private LanceScalarIndexEvidence() {}
 
+    /** Binds the original full-coverage observation without adding host evidence to the connector ABI. */
+    public static LanceCompactionAuthority.StageSource bindOriginalBTree(
+            LanceCompactionAuthority.StageSource original, AcceptedCoverage coverage) {
+        return original.withOriginalBTree(coverage);
+    }
+
     /** The actual original execution and selected Worker, as frozen in its canonical request. */
     public record Lease(String ownerId, String ownerIncarnation, long ownerToken, long controlEpoch, long deadlineMs) {
         public Lease {

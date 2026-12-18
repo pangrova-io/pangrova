@@ -175,93 +175,7 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
         return digest();
     }
 
-    /** Authenticate one already-issued indexed producer before exposing its exact successor INDEX proposal. */
-    public VerifiedIndexProposal verifyIndexedProducer(LanceFinalizationPlanContext.Expected expected,
-            LanceCompactionAuthority.StageSource original, String registeredWorker, WorkerExecutionIdentity live) {
-        var lease = expected.role().assignment();
-        var invocation = expected.role().invocation();
-        var identity = expected.identity();
-        requireJoinedIdentity(invocation, lease, identity, registeredWorker, live);
-        requireIndexedInvocation(expected, original);
-        if (!(outcome instanceof Frozen frozen) || frozen.index() == null) {
-            throw new IllegalArgumentException("Joined index proposal differs from its recorded indexed invocation");
-        }
-        var remap = frozen.index();
-        var index = LanceCompactionIndexCandidate.freeze(original, identity, remap.successor(),
-                remap.fieldId(), remap.members());
-        lease.requireIndexedSpill(index.members().stream().mapToLong(MaintenanceStageObjectAuthority.Output::bytes)
-                .sum());
-        return new VerifiedIndexProposal(index.complete(frozen.manifest(), frozen.transaction()), digest());
-    }
-
-    /** Verify the independent assigned observer before reconciling the one original durable publication. */
-    public LanceCompactionAuthority.IndexedFinalReceipts verifyIndexedObserver(
-            LanceFinalizationPlanContext.Expected expected, LanceCompactionAuthority.StageSource original,
-            LanceCompactionAuthority.FinalPublication publication, String registeredWorker,
-            WorkerExecutionIdentity live) {
-        requireJoinedIdentity(expected.role().invocation(), expected.role().assignment(), expected.identity(),
-                registeredWorker, live);
-        requireIndexedInvocation(expected, original);
-        LanceCompactionAuthority.requireOriginalWorkerPair(expected.role().assignment(),
-                Optional.ofNullable(expected.originalProducer()));
-        if (!(outcome instanceof Observation observation) || observation.index() == null
-                || observation.observed().settledGroups() != 1 || !publication.identity().equals(expected.identity())) {
-            throw new IllegalArgumentException("Joined observer differs from its original indexed rewrite");
-        }
-        var accepted = expected.source();
-        if (observation.observed().version() != Math.addExact(accepted.version(), 1)
-                || !Sha256Digests.equalSha256(observation.observed().parentManifestSha256(),
-                        HexFormat.of().formatHex(accepted.manifestSha256()))
-                || !Sha256Digests.equalSha256(observation.observed().schemaSha256(),
-                        HexFormat.of().formatHex(accepted.schemaSha256()))) {
-            throw new IllegalArgumentException("Indexed observer differs from its original source version or schema");
-        }
-        var index = observation.index();
-        var proof = publication.reopenVerifiedIndexedMetadata(original, index.objects());
-        if (!proof.successor().equals(index.successor()) || proof.fieldId() != index.fieldId()
-                || !Sha256Digests.equalSha256(observation.observed().manifestSha256(),
-                        proof.metadata().manifest().sha256())
-                || !Sha256Digests.equalSha256(observation.observed().transactionSha256(),
-                        proof.metadata().transaction().sha256())) {
-            throw new IllegalArgumentException("Indexed observer differs from its independently reopened successor");
-        }
-        return proof;
-    }
-
-    /** Digest for the existing durable observer witness, only after exact independent validation. */
-    public byte[] verifyIndexedObserverDigest(LanceFinalizationPlanContext.Expected expected,
-            LanceCompactionAuthority.StageSource original, LanceCompactionAuthority.FinalPublication publication,
-            String registeredWorker, WorkerExecutionIdentity live) {
-        verifyIndexedObserver(expected, original, publication, registeredWorker, live);
-        return digest();
-    }
-
-    private static void requireIndexedInvocation(LanceFinalizationPlanContext.Expected expected,
-            LanceCompactionAuthority.StageSource original) {
-        var originalRequest = expected.role().assignment().digest(
-                expected.request(), expected.readPlan(), expected.identity(), original, expected.profile());
-        if (original.btreeContributor().isEmpty() || !MessageDigest.isEqual(
-                expected.role().invocation().requestSha256(), HexFormat.of().parseHex(originalRequest))) {
-            throw new IllegalArgumentException("Joined index proof differs from its recorded indexed invocation");
-        }
-    }
-
-    /** Joined result proof, not provider acknowledgment or an accepted snapshot. */
-    public static final class VerifiedIndexProposal {
-        private final LanceCompactionIndexCandidate.CompleteInventory inventory;
-        private final byte[] responseSha256;
-
-        private VerifiedIndexProposal(LanceCompactionIndexCandidate.CompleteInventory inventory,
-                byte[] responseSha256) {
-            this.inventory = inventory;
-            this.responseSha256 = responseSha256.clone();
-        }
-
-        public LanceCompactionIndexCandidate.CompleteInventory inventory() { return inventory; }
-        public byte[] responseSha256() { return responseSha256.clone(); }
-    }
-
-    private void requireJoinedIdentity(SourcePrepareInvocation invocation, LanceCompactionFinalWorkerLease lease,
+    void requireJoinedIdentity(SourcePrepareInvocation invocation, LanceCompactionFinalWorkerLease lease,
             LanceCompactionAuthority.FinalIdentity identity, String registeredWorker, WorkerExecutionIdentity live) {
         lease.requireLocal(registeredWorker, live);
         if (!worker.equals(lease.target()) || lease.role() != outcome.role()
@@ -278,7 +192,7 @@ public record LanceCompactionFinalJoin(String invocationId, String requestSha256
         }
     }
 
-    private byte[] digest() {
+    byte[] digest() {
         var digest = Sha256Digests.sha256();
         frame(digest, "pangrova.lance.finalization.join.v1", invocationId, requestSha256, outcome.role().name(),
                 worker.workerId(), worker.identity().admissionDomainId(), worker.identity().incarnationId(),

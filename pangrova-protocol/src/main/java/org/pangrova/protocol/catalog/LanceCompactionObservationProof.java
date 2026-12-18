@@ -69,7 +69,8 @@ public record LanceCompactionObservationProof(String retainedBitmap, PhysicalRea
             LanceCompactionAuthority.FinalPublication publication, String authenticatedWorker,
             WorkerExecutionIdentity authenticatedProcess, List<Required> original) {
         LanceCompactionFinalCommand.from(LanceFinalizationRole.OBSERVER, expected.role().invocation());
-        var response = reply.verifyIndexedObserverDigest(expected, source, publication, authenticatedWorker,
+        var response = LanceIndexedCompactionProof.verifyObserverDigest(
+                reply, expected, source, publication, authenticatedWorker,
                 authenticatedProcess);
         return freezeVerified(reply, original, response);
     }
@@ -118,7 +119,7 @@ public record LanceCompactionObservationProof(String retainedBitmap, PhysicalRea
         var index = new ObservedIndex(proven.successor(), proven.fieldId(), ordered);
         var reply = rebuild(expected.role().invocation(), lease, original, facts, index);
         var target = lease.target();
-        requireResponse(reply.verifyIndexedObserverDigest(expected, source, publication,
+        requireResponse(LanceIndexedCompactionProof.verifyObserverDigest(reply, expected, source, publication,
                 target.workerId(), target.identity()));
         return reply;
     }

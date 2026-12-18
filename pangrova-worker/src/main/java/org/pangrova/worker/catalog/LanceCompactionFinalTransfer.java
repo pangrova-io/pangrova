@@ -8,7 +8,7 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
-import org.pangrova.protocol.catalog.LanceCompactionAuthority.IndexedFinalObjects;
+import org.pangrova.protocol.catalog.LanceIndexedFinalObjects;
 import org.pangrova.protocol.catalog.LanceCompactionIndexCandidate;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Recorded;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
@@ -120,7 +120,7 @@ public final class LanceCompactionFinalTransfer {
     }
 
     /** Transfer the already qualified complete indexed roster under its one original slot owner. */
-    static List<ExactReceipt> transferIndexed(IndexedFinalObjects session,
+    static List<ExactReceipt> transferIndexed(LanceIndexedFinalObjects session,
             LanceCompactionIndexCandidate.CompleteInventory proposal, ObjectStoreAccessor accessor,
             ObjectLocation location, FrozenMetadata frozen, Runnable checkpoint, ReadAccounting accounting)
             throws IOException {
@@ -148,7 +148,7 @@ public final class LanceCompactionFinalTransfer {
     }
 
     /** Recheck existing immutable versions after restart, before considering a new SDK remap. */
-    static Optional<ResumedIndexed> resumeIndexed(IndexedFinalObjects session,
+    static Optional<ResumedIndexed> resumeIndexed(LanceIndexedFinalObjects session,
             LanceCompactionAuthority.StageSource source, LanceCompactionAuthority.FinalIdentity identity,
             ObjectStoreAccessor accessor, ObjectLocation location, Runnable checkpoint, ReadAccounting accounting)
             throws IOException {
@@ -178,7 +178,7 @@ public final class LanceCompactionFinalTransfer {
         return Optional.of(new ResumedIndexed(inventory, receipts));
     }
 
-    private static List<ExactReceipt> transferIndexedReserved(IndexedFinalObjects session,
+    private static List<ExactReceipt> transferIndexedReserved(LanceIndexedFinalObjects session,
             LanceCompactionIndexCandidate.CompleteInventory proposal, ObjectStoreAccessor accessor,
             ObjectLocation location, List<Recorded> reserved, FrozenOpener opener, Runnable checkpoint,
             ReadAccounting accounting) throws IOException {
