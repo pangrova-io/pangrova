@@ -418,20 +418,21 @@ public final class CoordinatorBootstrap {
                 ha.haService(),
                 secretResolver, dataCatalog.stores(), modelAuthority, paimonSourceAuthority,
                 releasePolicies);
-        if (blobFlightRole != null) {
+        var blobRoles = snapshotBlobReadRoles();
+        if (blobRoles.flight() != null) {
             if (metadataDataSource == null || ha.haService() == null) {
                 throw new IllegalStateException("Original Blob Flight requires the durable Dataset query owner");
             }
-            result.configureBlobFlight(blobFlightRole);
+            result.configureBlobFlight(blobRoles.flight());
         }
-        if (ossBlobRestRole != null) {
+        if (blobRoles.ossRest() != null) {
             if (metadataDataSource == null || ha.haService() == null) {
                 throw new IllegalStateException("Public OSS Blob requires the durable Dataset query owner");
             }
-            result.configureOssBlobRest(ossBlobRestRole);
+            result.configureOssBlobRest(blobRoles.ossRest());
         }
-        if (ossBlobFlightRole != null) {
-            result.configureOssBlobFlight(ossBlobFlightRole);
+        if (blobRoles.ossFlight() != null) {
+            result.configureOssBlobFlight(blobRoles.ossFlight());
         }
         var originalRoles = new java.util.ArrayList<
                 org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime>();
@@ -1114,6 +1115,14 @@ public final class CoordinatorBootstrap {
         }
         ossBlobFlightRole = new org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole(
                 worker, acceptance, inventory);
+    }
+
+    private record BlobReadRoles(org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole flight,
+            org.pangrova.coordinator.feature.TrainingDatasetReadService.OssBlobRestRole ossRest,
+            org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole ossFlight) {}
+
+    private synchronized BlobReadRoles snapshotBlobReadRoles() {
+        return new BlobReadRoles(blobFlightRole, ossBlobRestRole, ossBlobFlightRole);
     }
 
     private record OriginalReadRelease(CoordinatorOriginalResultRelease result,
