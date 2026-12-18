@@ -34,6 +34,14 @@ class JdbcNativeIndexRetirementDiscoveryTest {
                     .extracting(NativeRetiredPublication::indexId).containsExactly("older-foreign");
             assertThat(JdbcNativeIndexRetiredOutputs.poll(connection, "absent", NOW, 1)).isEmpty();
             assertThat(JdbcNativeIndexRetiredOutputs.poll(connection, "signed", NOW.minusSeconds(3), 1)).isEmpty();
+
+            seedRetiredPublication(connection, "cutoff", "strictly-older", NOW.minusMillis(1));
+            seedRetiredPublication(connection, "cutoff", "at-cutoff", NOW);
+            seedRetiredPublication(connection, "cutoff", "strictly-newer", NOW.plusMillis(1));
+            assertThat(JdbcNativeIndexRetiredOutputs.poll(connection, "cutoff", NOW, 3))
+                    .extracting(NativeRetiredPublication::indexId).containsExactly("strictly-older");
+            assertThat(JdbcNativeIndexRetiredOutputs.poll(connection, "cutoff", NOW.plusMillis(1), 3))
+                    .extracting(NativeRetiredPublication::indexId).containsExactly("strictly-older", "at-cutoff");
         }
     }
 
@@ -45,7 +53,7 @@ class JdbcNativeIndexRetirementDiscoveryTest {
     static void verifyRetryClock(DataSource source) throws Exception {
         try (var connection = source.getConnection()) {
             connection.setAutoCommit(false);
-            seedRetiredPublication(connection, "signed-clock", "db-clock", NOW);
+            seedRetiredPublication(connection, "signed-clock", "db-clock", NOW.minusMillis(1));
             execute(connection, """
                     UPDATE artifact_snapshot_pins SET cleanup_retry_at=CURRENT_TIMESTAMP - INTERVAL '1 second'
                     WHERE tenant_id='signed-clock' AND pin_owner='db-clock-pin'

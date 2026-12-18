@@ -54,7 +54,7 @@ final class JdbcNativeIndexRetiredOutputs {
             SELECT d.tenant_id,m.index_id,m.generation,p.pin_owner,j.job_id,
                    m.source_id,m.source_snapshot,m.manifest_sha256
             """ + RETIRED_COHORT + """
-                AND d.tenant_id=? AND m.retired_at<=?
+                AND d.tenant_id=? AND m.retired_at < ?
                 AND j.native_index_reclaimed_at IS NULL AND m.object_count>0
                 AND (p.cleanup_retry_at IS NULL OR p.cleanup_retry_at<=CURRENT_TIMESTAMP)
                 AND EXISTS (SELECT 1 FROM artifact_build_outputs o
