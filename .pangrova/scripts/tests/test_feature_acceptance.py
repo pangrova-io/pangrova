@@ -30,10 +30,11 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.name = capture.PACKAGE + self.suite
         self.path = self.root / f"TEST-{self.name}.xml"
         self.args = SimpleNamespace(origin="local", reports=self.root, manifest=self.manifest,
-                                    native_library=self.native, provenance=None, linked_artifact=None)
+                                    native_library=self.native, provenance=None, linked_artifact=None,
+                                    image_phase=None)
         self.roles = sorted(capture.ROLES)
 
-    def write(self, outcome=None, roles=None, attempt="41-1-image", runtime=None, duration="1.25"):
+    def write(self, outcome=None, roles=None, attempt="41-1-image-reactor", runtime=None, duration="1.25"):
         root = ET.Element("testsuite", name=self.name, tests="1", failures=str(int(outcome == "failure")),
                           errors="0", skipped=str(int(outcome == "skipped")))
         props = ET.SubElement(root, "properties")
@@ -215,10 +216,34 @@ class FeatureAcceptanceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Ambiguous"):
             self.row()
 
+    def test_owner_image_does_not_reuse_reactor_evidence_from_the_same_run_and_runtime(self):
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        image = "sha256:" + "3" * 64
+        self.args.origin = "image"
+        self.args.image_phase = "owner"
+        self.args.provenance = self.root / "image.properties"
+        self.args.provenance.write_text(
+            f"image.id={image}\nsource.commit={head}\nclassifier=linux-x86_64\n"
+            f"bundle.sha256={'4' * 64}\nmanifest.sha256={self.manifest_sha}\nnative.sha256={self.native_sha}\n")
+        with patch.dict(os.environ, GITHUB_RUN_ID="41", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA=head,
+                        GITHUB_SERVER_URL="https://github.com", GITHUB_REPOSITORY="example/project",
+                        PANGROVA_E2E_IMAGE_ID=image):
+            # A suite left by the reactor used exactly this token before image phases were distinguished.
+            self.write(attempt="41-1-image")
+            self.assertEqual(self.row()["status"], "unverified-run")
+            self.write(attempt="41-1-image-reactor")
+            self.assertEqual(self.row()["status"], "unverified-run")
+            self.assertEqual(capture.matrix(self.args)["methods"], [])
+            self.write(attempt="41-1-image-owner")
+            result = capture.matrix(self.args)
+            self.assertEqual(result["imagePhase"], "owner")
+            self.assertEqual(result["features"][0]["status"], "passed-image")
+
     def test_ci_attempt_image_and_linked_identity(self):
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         image = "sha256:" + "3" * 64
         self.args.origin = "image"
+        self.args.image_phase = "reactor"
         self.args.provenance = self.root / "image.properties"
 
         def provenance(manifest, native):
@@ -234,6 +259,7 @@ class FeatureAcceptanceTest(unittest.TestCase):
             self.write()
             self.assertEqual(self.row()["status"], "passed-image")
             self.args.origin = "linked"
+            self.args.image_phase = None
             self.args.linked_artifact = self.root
             with self.assertRaisesRegex(ValueError, "cohorts"):
                 self.row()

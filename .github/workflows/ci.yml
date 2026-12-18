@@ -367,7 +367,7 @@ jobs:
         run: |
           mvn -B -Pnative-runtime,full-regression verify -pl '!pangrova-native-bundle' \
             -Dpangrova.lance.fixture.tool="$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/pangrova_lance_fixture_tool" \
-            -Dpangrova.acceptance.run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-image" \
+            -Dpangrova.acceptance.run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-image-reactor" \
             -Dpangrova.e2e.ai.image-id="$PANGROVA_E2E_AI_IMAGE_ID" \
             -Dpangrova.e2e.image="$PANGROVA_E2E_IMAGE" -Dpangrova.e2e.image-id="$PANGROVA_E2E_IMAGE_ID" \
             -Dpangrova.e2e.local.lib-dir="$PANGROVA_LOCAL_STAGE/lib" \
@@ -379,7 +379,7 @@ jobs:
       - name: Record reactor image feature evidence
         if: always() && env.PANGROVA_LOCAL_STAGE != ''
         run: |
-          python3 .pangrova/scripts/record-feature-acceptance.py --origin image \
+          python3 .pangrova/scripts/record-feature-acceptance.py --origin image --image-phase reactor \
             --reports pangrova-testing/pangrova-testing-integration-tests/target/surefire-reports \
             --manifest "$PANGROVA_LOCAL_STAGE/runtime.sha256" \
             --native-library "$PANGROVA_LOCAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \
@@ -409,7 +409,7 @@ jobs:
               -Dpangrova.e2e.excludedGroups=none -Dtest="$suite" -DfailIfNoTests=true test \
               -Dpangrova.lance.fixture.tool="$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/pangrova_lance_fixture_tool" \
               -Dpangrova.e2e.file.backend="$file_backend" \
-              -Dpangrova.acceptance.run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-image" \
+              -Dpangrova.acceptance.run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-image-owner" \
               -Dpangrova.e2e.ai.image-id="$PANGROVA_E2E_AI_IMAGE_ID" \
               -Dpangrova.e2e.local.lib-dir="$PANGROVA_LOCAL_STAGE/lib" \
               -Dpangrova.e2e.local.native-lib="$PANGROVA_LOCAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \
@@ -422,7 +422,7 @@ jobs:
       - name: Record owner image feature evidence
         if: always() && env.PANGROVA_LOCAL_STAGE != ''
         run: |
-          python3 .pangrova/scripts/record-feature-acceptance.py --origin image \
+          python3 .pangrova/scripts/record-feature-acceptance.py --origin image --image-phase owner \
             --reports pangrova-testing/pangrova-testing-integration-tests/target/surefire-reports \
             --manifest "$PANGROVA_LOCAL_STAGE/runtime.sha256" \
             --native-library "$PANGROVA_LOCAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \

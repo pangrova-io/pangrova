@@ -136,6 +136,10 @@ def case_observation(case, filename, checksum, manifest_hash, native_hash, origi
 
 
 def matrix(args):
+    if args.origin == "image" and args.image_phase not in ("reactor", "owner"):
+        raise ValueError("Image evidence requires its exact CI phase")
+    if args.origin != "image" and args.image_phase is not None:
+        raise ValueError("Only image evidence has a CI phase")
     manifest, native = digest(args.manifest), digest(args.native_library)
     result = {"schemaVersion": 1, "cohort": args.origin, "runtimeManifestSha256": manifest,
               "nativeLibrarySha256": native}
@@ -167,6 +171,10 @@ def matrix(args):
             if digest(args.linked_artifact / "libpangrova_native.so") != native:
                 raise ValueError("Tested library differs from linked artifact")
         attempt = f"{run}-{retry}-{args.origin}"
+        if args.origin == "image":
+            # Both phase steps can leave reports in the same Maven target directory.
+            attempt += f"-{args.image_phase}"
+            result["imagePhase"] = args.image_phase
         result.update(sourceRevision=source, runId=run, runAttempt=retry,
                       imageProvenanceSha256=digest(args.provenance),
                       reportsUrl=f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run}/attempts/{retry}",
@@ -230,6 +238,7 @@ def main():
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--native-library", required=True, type=Path)
     parser.add_argument("--origin", required=True, choices=("local", "image", "linked"))
+    parser.add_argument("--image-phase", choices=("reactor", "owner"))
     parser.add_argument("--provenance", type=Path)
     parser.add_argument("--linked-artifact", type=Path)
     parser.add_argument("--output", required=True, type=Path)
