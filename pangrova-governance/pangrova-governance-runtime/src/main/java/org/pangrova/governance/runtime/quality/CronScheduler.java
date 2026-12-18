@@ -171,9 +171,9 @@ public class CronScheduler implements AutoCloseable {
                 LOG.debug("event=scheduled_check_skip reason=not_leader ruleName={}", rule.ruleName());
                 return;
             }
-            var result = handler.handleRunRule(rule.ruleId());
+            var result = handler.handleScheduledRule(rule);
             if (result.isEmpty()) {
-                recordExecution(rule, "SKIPPED", "Rule no longer exists or is disabled");
+                recordExecution(rule, "SKIPPED", "Rule is disabled, missing, or its timer binding changed");
             } else if (result.orElseThrow().passed()) {
                 recordExecution(rule, "SUCCESS", null);
             } else {

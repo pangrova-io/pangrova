@@ -222,7 +222,7 @@ class CronSchedulerTest {
                 new InMemoryQualityRuleStore(), new TestQualityRuleExecutor(),
                 new DataQualityAlerter(new AlertChannelRegistry())) {
             @Override
-            public Optional<QualityCheckResult> handleRunRule(long ruleId) {
+            Optional<QualityCheckResult> handleScheduledRule(DataQualityRule scheduled) {
                 throw new RuntimeException("simulated failure");
             }
         };
@@ -235,22 +235,30 @@ class CronSchedulerTest {
     @Test
     void scheduledCheckRunsOnlyItsCurrentRuleAndAuditsFailedEvaluation() {
         var store = new InMemoryQualityRuleStore();
-        DataQualityRule scheduled = rule(1, "scheduled");
+        var initial = rule(1, "scheduled");
+        var tableId = new java.util.UUID(0, 10);
+        var scheduled = new DataQualityRule(initial.ruleId(), initial.ruleName(), initial.catalogName(),
+                initial.schemaName(), initial.tableName(), "id > 0", initial.severity(), initial.message(),
+                initial.enabled(), initial.schedule(), initial.createdAt(), initial.updatedAt(),
+                initial.executionIdentity(), tableId);
         store.saveRule(scheduled);
         store.saveRule(rule(2, "sibling"));
         var observed = new java.util.ArrayList<DataQualityRule>();
         var handler = new GovernanceStatementHandler(store, current -> {
             observed.add(current);
             return new QualityCheckResult(0, current.ruleId(), current.ruleName(), current.tableName(),
-                    current.severity(), Instant.now(), false, 5, 2, 1, "2 violations", null);
+                    current.severity(), Instant.now(), false, 5, 2, 1, "2 violations", current.tableId());
         }, new DataQualityAlerter(new AlertChannelRegistry()));
         var audit = new org.pangrova.governance.runtime.audit.InMemoryGovernanceAuditTrail();
         scheduler = new CronScheduler(handler, () -> true, audit);
-        store.saveRule(rule(1, "changed_after_scheduling"));
+        store.saveRule(new DataQualityRule(scheduled.ruleId(), scheduled.ruleName(), scheduled.catalogName(),
+                scheduled.schemaName(), scheduled.tableName(), "id > 10", scheduled.severity(), scheduled.message(),
+                scheduled.enabled(), scheduled.schedule(), scheduled.createdAt(), scheduled.updatedAt().plusSeconds(1),
+                scheduled.executionIdentity(), tableId));
 
         scheduler.runCheck(scheduled);
 
-        assertThat(observed).extracting(DataQualityRule::ruleName).containsExactly("changed_after_scheduling");
+        assertThat(observed).extracting(DataQualityRule::checkExpression).containsExactly("id > 10");
         assertThat(store.getRecentResults()).hasSize(1);
         assertThat(audit.getEntriesForResource("catalog.schema.table")).singleElement()
                 .satisfies(entry -> assertThat(entry.afterState()).containsEntry("outcome", "FAILED"));
@@ -277,6 +285,51 @@ class CronSchedulerTest {
                 .allSatisfy(entry -> assertThat(entry.afterState()).containsEntry("outcome", "SKIPPED"));
     }
 
+    @Test
+    void changedTimerBindingSkipsWhileManualRunUsesTheCurrentRule() {
+        var store = new InMemoryQualityRuleStore();
+        var executed = new AtomicInteger();
+        var handler = new GovernanceStatementHandler(store, current -> {
+            executed.incrementAndGet();
+            return new QualityCheckResult(0, current.ruleId(), current.ruleName(), current.tableName(),
+                    current.severity(), Instant.now(), true, 5, 0, 1, null, current.tableId());
+        }, new DataQualityAlerter(new AlertChannelRegistry()));
+        var audit = new org.pangrova.governance.runtime.audit.InMemoryGovernanceAuditTrail();
+        scheduler = new CronScheduler(handler, () -> true, audit);
+        var original = rule(1, "scheduled");
+        var table = java.util.UUID.randomUUID();
+        var scheduled = withTimerBinding(original, original.schedule(), original.executionIdentity(), table);
+        var changedOwner = new QualityExecutionIdentity(
+                "another-quality-user", scheduled.executionIdentity().tenantId());
+        for (var changed : List.of(
+                withTimerBinding(scheduled, "30 * * * *", scheduled.executionIdentity(), table),
+                withTimerBinding(scheduled, null, scheduled.executionIdentity(), table),
+                withTimerBinding(scheduled, scheduled.schedule(), changedOwner, table),
+                withTimerBinding(scheduled, scheduled.schedule(), scheduled.executionIdentity(),
+                        java.util.UUID.randomUUID()))) {
+            store.saveRule(changed);
+            scheduler.runCheck(scheduled);
+        }
+        assertThat(executed).hasValue(0);
+        assertThat(audit.getEntriesForResource("catalog.schema.table")).hasSize(4)
+                .allSatisfy(entry -> assertThat(entry.afterState()).containsEntry("outcome", "SKIPPED"));
+
+        store.saveRule(scheduled);
+        scheduler.runCheck(scheduled);
+        assertThat(executed).hasValue(1);
+        var rescheduled = withTimerBinding(scheduled, "30 * * * *", scheduled.executionIdentity(), table);
+        store.saveRule(rescheduled);
+        assertThat(handler.handleRunRule(rescheduled.ruleId(), rescheduled.executionIdentity(), table)).isPresent();
+        assertThat(executed).hasValue(2);
+    }
+
+    private static DataQualityRule withTimerBinding(DataQualityRule rule, String schedule,
+            QualityExecutionIdentity identity, java.util.UUID table) {
+        return new DataQualityRule(rule.ruleId(), rule.ruleName(), rule.catalogName(), rule.schemaName(),
+                rule.tableName(), rule.checkExpression(), rule.severity(), rule.message(), rule.enabled(),
+                schedule, rule.createdAt(), rule.updatedAt(), identity, table);
+    }
+
     // --- Helpers ---
 
     private GovernanceStatementHandler countingHandler(AtomicInteger counter) {
@@ -285,9 +338,9 @@ class CronSchedulerTest {
         var alerter = new DataQualityAlerter(new AlertChannelRegistry());
         return new GovernanceStatementHandler(ruleStore, new TestQualityRuleExecutor(), alerter) {
             @Override
-            public Optional<QualityCheckResult> handleRunRule(long ruleId) {
+            Optional<QualityCheckResult> handleScheduledRule(DataQualityRule scheduled) {
                 counter.incrementAndGet();
-                return super.handleRunRule(ruleId);
+                return super.handleScheduledRule(scheduled);
             }
         };
     }

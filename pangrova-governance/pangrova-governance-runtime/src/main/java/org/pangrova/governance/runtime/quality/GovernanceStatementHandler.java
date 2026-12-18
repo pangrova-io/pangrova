@@ -5,6 +5,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
@@ -56,6 +57,15 @@ public class GovernanceStatementHandler {
     /** Re-read the current rule so scheduled callbacks never execute a stale definition or a sibling rule. */
     public Optional<QualityCheckResult> handleRunRule(long ruleId) {
         return ruleStore.getRule(ruleId).filter(DataQualityRule::enabled).map(this::executeAndAlert);
+    }
+
+    /** Reloads the original timer binding before executing the latest eligible rule. */
+    Optional<QualityCheckResult> handleScheduledRule(DataQualityRule scheduled) {
+        return ruleStore.getRule(scheduled.ruleId()).filter(DataQualityRule::enabled)
+                .filter(current -> Objects.equals(scheduled.schedule(), current.schedule())
+                        && Objects.equals(scheduled.tableId(), current.tableId())
+                        && Objects.equals(scheduled.executionIdentity(), current.executionIdentity()))
+                .map(this::executeAndAlert);
     }
 
     /** Rejects a reloaded rule whose caller or table owner changed before execution. */
