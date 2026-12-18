@@ -251,9 +251,18 @@ fn valid_identifier(value: &str) -> bool {
 }
 
 impl SnapshotReadSession {
-    async fn require_index_build(&self, grant: &IndexBuildGrant, kind: IndexBuildKind) -> Result<Vec<u32>> {
+    async fn require_index_build(
+        &self, grant: &IndexBuildGrant, kind: IndexBuildKind,
+    ) -> Result<(Vec<u32>, Option<&IndexMetadata>)> {
         use index_query::{MAX_QUERY_FRAGMENTS, MAX_QUERY_ROWS, STABLE_IDENTITY_ROW_BYTES};
-        self.require_complete_mutation_scope()?;
+        let retained = match kind {
+            IndexBuildKind::Search(search) if self.manifest.index_section.is_some() =>
+                Some(self.require_retained_official_create_source(grant.field, &grant.index_name, search).await?),
+            _ => {
+                self.require_complete_mutation_scope()?;
+                None
+            }
+        };
         if grant.rows == 0 || grant.rows > self.row_budget.min(MAX_QUERY_ROWS)
             || self.manifest.fragments.is_empty() || self.manifest.fragments.len() > MAX_QUERY_FRAGMENTS
             || !self.manifest.uses_non_reusable_field_ids()
@@ -300,7 +309,52 @@ impl SnapshotReadSession {
         if rows != grant.rows || self.stable_scope().await?.visible_rows() != rows {
             return Err(invalid("Scalar build differs from its original physical and stable populations"));
         }
-        Ok(fragments)
+        Ok((fragments, retained))
+    }
+
+    /// One independently admitted prior official search index, not a general mutation scope.
+    pub(super) async fn require_retained_official_create_source(
+        &self, new_field: i32, new_name: &str, new_kind: OfficialSearchKind,
+    ) -> Result<&IndexMetadata> {
+        let page = self.index_inventory_page(self.manifest_sha256, 0, 2).await?;
+        let [prior] = page.segments else {
+            return Err(invalid("Official CREATE requires one independently retained prior contributor"));
+        };
+        let [field] = prior.fields.as_slice() else {
+            return Err(invalid("Retained official index has no exact top-level field"));
+        };
+        if page.next_offset.is_some() || prior.uuid.is_nil() || prior.name == new_name || *field == new_field
+            || !prior.covering_fields.is_empty() || prior.results_are_row_addrs()
+            || !self.manifest_inline_visibility
+        {
+            return Err(invalid("Official CREATE cannot alias the original stable-row contributor"));
+        }
+        let prior_kind = match new_kind {
+            OfficialSearchKind::IvfFlatL2 { .. } => OfficialSearchKind::Utf8Bm25SimpleEnglishV15,
+            OfficialSearchKind::Utf8Bm25SimpleEnglishV15 => {
+                let name = &self.manifest.schema.fields.iter().find(|candidate| candidate.id == *field)
+                    .ok_or_else(|| invalid("Retained IVF_FLAT field is missing"))?.name;
+                let schema = self.schema();
+                let arrow_schema::DataType::FixedSizeList(_, dimensions) = schema.field_with_name(name)?.data_type()
+                else { return Err(invalid("Retained IVF_FLAT field has no fixed vector width")); };
+                OfficialSearchKind::IvfFlatL2 { dimensions: *dimensions }
+            }
+        };
+        // Reuse the strict manifest/coverage/field checks of the existing
+        // exact query lane. No directory listing or SDK latest lookup.
+        let plan = self.plan_official_search(self.manifest_sha256, *field, prior_kind).await?;
+        if plan.segment_uuid != prior.uuid || plan.objects.len() != self.objects.receipts.len() {
+            return Err(invalid("Official CREATE prior index differs from its complete exact source receipts"));
+        }
+        for required in &plan.objects {
+            let receipt = self.objects.require(required.base, &required.path)?;
+            if receipt.location() != &required.path
+                || required.expected_bytes.is_some_and(|size| size != receipt.size()) {
+                return Err(invalid("Official CREATE prior member differs from its immutable receipt"));
+            }
+            receipt.verify().await?;
+        }
+        Ok(prior)
     }
 
     /// Official SDK only prepares a segment. No high-level committed create
@@ -325,7 +379,7 @@ impl SnapshotReadSession {
     pub(crate) async fn prepare_sdk_btree_fragment(&self, grant: &IndexBuildGrant, spill: &FsPath,
         fragment: u32) -> Result<(IndexMetadata, Arc<GeneratedStageStore>)> {
         let kind = IndexBuildKind::ScalarI64;
-        let fragments = self.require_index_build(grant, kind).await?;
+        let (fragments, _) = self.require_index_build(grant, kind).await?;
         if !fragments.contains(&fragment) {
             return Err(invalid("BTree fragment lies outside the original snapshot"));
         }
@@ -431,13 +485,13 @@ impl SnapshotReadSession {
         let index = segments.first().cloned()
             .ok_or_else(|| invalid("SDK BTree candidate lacks its original segment roster"))?;
         let frozen = freeze_index_candidate(&self.manifest, self.manifest_sha256, &segments, grant,
-            IndexBuildKind::ScalarI64, Some(&sdk_segments), residual.map(|(id, _)| id)).await?;
+            IndexBuildKind::ScalarI64, Some(&sdk_segments), residual.map(|(id, _)| id), &[]).await?;
         Ok(OfficialIndexStage { frozen, index, rows: indexed_rows, outputs, sdk_segments, owners })
     }
 
     async fn prepare_index(&self, grant: &IndexBuildGrant, kind: IndexBuildKind, spill: &FsPath)
         -> Result<OfficialIndexStage> {
-        let fragments = self.require_index_build(grant, kind).await?;
+        let (fragments, retained) = self.require_index_build(grant, kind).await?;
         self.manifest_object.verify().await?;
         let mut sources = self.objects.receipts.values()
             .map(|object| (object.location().clone(), object.clone())).collect::<HashMap<_, _>>();
@@ -489,22 +543,9 @@ impl SnapshotReadSession {
                 dataset.create_index_builder(&[grant.field_name.as_str()], IndexType::BTree, &params)
                     .name(grant.index_name.clone()).index_uuid(grant.index_uuid).execute_uncommitted().await?
             }
-            IndexBuildKind::Search(OfficialSearchKind::IvfFlatL2 { .. }) => {
-                let metric = "l2".try_into()
-                    .map_err(|error| invalid(format!("Official L2 metric unavailable: {error}")))?;
-                let params = VectorIndexParams::ivf_flat(1, metric);
-                dataset.create_index_builder(&[grant.field_name.as_str()], IndexType::Vector, &params)
-                    .name(grant.index_name.clone()).index_uuid(grant.index_uuid).execute_uncommitted().await?
-            }
-            IndexBuildKind::Search(OfficialSearchKind::Utf8Bm25SimpleEnglishV15) => {
-                let memory_limit_mb = (self.decoded_budget / 4 / (1024 * 1024)) as u64;
-                if memory_limit_mb == 0 {
-                    return Err(invalid("Official BM25 build lacks its original decoded memory grant"));
-                }
-                let params = OfficialSearchKind::bm25_params().num_workers(1).memory_limit_mb(memory_limit_mb);
-                dataset.create_index_builder(&[grant.field_name.as_str()], IndexType::Inverted, &params)
-                    .name(grant.index_name.clone()).index_uuid(grant.index_uuid).execute_uncommitted().await?
-            }
+            IndexBuildKind::Search(search) => build_uncommitted_ranked_index(
+                &mut dataset, &grant.field_name, &grant.index_name, grant.index_uuid, search,
+                self.decoded_budget).await?,
         };
         drop(dataset);
         // Exact field data carriers must have actually been consumed by the
@@ -550,7 +591,9 @@ impl SnapshotReadSession {
         for (path, size) in inventory {
             outputs.push(closed_index_output(&output, &path, size).await?);
         }
-        let frozen = freeze_index_candidate(&self.manifest, self.manifest_sha256, &segments, grant, kind, None, None)
+        let retained = retained.cloned().into_iter().collect::<Vec<_>>();
+        let frozen = freeze_index_candidate(&self.manifest, self.manifest_sha256, &segments, grant, kind,
+            None, None, &retained)
             .await?;
         Ok(OfficialIndexStage { frozen, index, rows: grant.rows, outputs, sdk_segments: Vec::new(),
             owners: vec![(output, count)] })
@@ -600,6 +643,32 @@ fn require_sdk_fragment_scope(original: &Manifest, admitted: &[(u32, u64)], resi
         return Err(invalid("SDK BTree request differs from the actual immutable original fragment scope"));
     }
     Ok(())
+}
+
+/// Build one rankable index on an already admitted SDK dataset without committing it.
+pub(super) async fn build_uncommitted_ranked_index(
+    dataset: &mut Dataset, field_name: &str, index_name: &str, index_uuid: Uuid,
+    search: OfficialSearchKind, decoded_budget: usize,
+) -> Result<IndexMetadata> {
+    let index = match search {
+        OfficialSearchKind::IvfFlatL2 { .. } => {
+            let metric = "l2".try_into()
+                .map_err(|error| invalid(format!("Official L2 metric unavailable: {error}")))?;
+            let params = VectorIndexParams::ivf_flat(1, metric);
+            dataset.create_index_builder(&[field_name], IndexType::Vector, &params)
+                .name(index_name.to_owned()).index_uuid(index_uuid).execute_uncommitted().await?
+        }
+        OfficialSearchKind::Utf8Bm25SimpleEnglishV15 => {
+            let memory_limit_mb = (decoded_budget / 4 / (1024 * 1024)) as u64;
+            if memory_limit_mb == 0 {
+                return Err(invalid("Official BM25 build lacks its original decoded memory grant"));
+            }
+            let params = OfficialSearchKind::bm25_params().num_workers(1).memory_limit_mb(memory_limit_mb);
+            dataset.create_index_builder(&[field_name], IndexType::Inverted, &params)
+                .name(index_name.to_owned()).index_uuid(index_uuid).execute_uncommitted().await?
+        }
+    };
+    Ok(index)
 }
 
 fn require_index(index: &IndexMetadata, grant: &IndexBuildGrant, source_version: u64, fragments: &[u32],
@@ -698,7 +767,7 @@ fn require_frozen_index_roster(original: &Manifest, segments: &[IndexMetadata],
 
 async fn freeze_index_candidate(original: &Manifest, original_sha256: [u8; 32], segments: &[IndexMetadata],
     grant: &IndexBuildGrant, kind: IndexBuildKind, sdk_segments: Option<&[(u32, Uuid)]>,
-    residual_fragment: Option<u32>) -> Result<FrozenSnapshotCandidate> {
+    residual_fragment: Option<u32>, retained: &[IndexMetadata]) -> Result<FrozenSnapshotCandidate> {
     require_frozen_index_roster(original, segments, grant, kind, sdk_segments, residual_fragment)?;
     let next_version = original.version.checked_add(1).filter(|version| !is_detached_version(*version))
         .ok_or_else(|| invalid("Scalar candidate version overflow"))?;
@@ -710,8 +779,13 @@ async fn freeze_index_candidate(original: &Manifest, original_sha256: [u8; 32], 
         .uuid(transaction_uuid.clone()).tag(Some(grant.intent.clone())).build();
     let config = ManifestBuildConfig::new().with_timestamp_nanos(grant.timestamp_nanos)
         .with_use_stable_row_ids(true).with_disable_transaction_file(false);
-    let (candidate, indices) = transaction.build_manifest(Some(original), vec![], &transaction_file, &config)?;
-    if indices.as_slice() != segments || candidate.version != next_version
+    let (candidate, indices) = transaction.build_manifest(Some(original), retained.to_vec(), &transaction_file, &config)?;
+    let same_roster = match kind {
+        IndexBuildKind::Search(search) => split_official_create_roster(retained, &indices, grant.index_uuid, search)?
+            == &segments[0],
+        IndexBuildKind::ScalarI64 => retained.is_empty() && indices.as_slice() == segments,
+    };
+    if !same_roster || candidate.version != next_version
         || candidate.schema.fields != original.schema.fields || candidate.schema.metadata != original.schema.metadata
         || candidate.fragments != original.fragments || candidate.next_row_id != original.next_row_id
         || candidate.max_fragment_id != original.max_fragment_id
@@ -948,7 +1022,8 @@ pub(crate) async fn exercise_frozen_scalar_roster(original: &Manifest, segments:
         metadata_bytes: MAX_METADATA_BYTES,
     };
     let kind = IndexBuildKind::ScalarI64;
-    let frozen = freeze_index_candidate(original, [0x41; 32], &ordered, &grant, kind, None, None).await.unwrap();
+    let frozen = freeze_index_candidate(original, [0x41; 32], &ordered, &grant, kind, None, None, &[])
+        .await.unwrap();
     assert_eq!(frozen.version, original.version + 1);
     let transaction = lance_table::transaction::Transaction::try_from(
         pb::Transaction::decode(frozen.transaction_bytes.as_slice()).unwrap()).unwrap();
@@ -998,13 +1073,41 @@ pub(crate) async fn observe_sdk_scalar_candidate(
         IndexBuildKind::ScalarI64, None, Some(assigned), residual).await
 }
 
+/// Separate an unchanged prior ranked segment from the new physical CREATE output.
+pub(super) fn split_official_create_roster<'a>(
+    original: &[IndexMetadata], candidate: &'a [IndexMetadata], new_id: Uuid, kind: OfficialSearchKind,
+) -> Result<&'a IndexMetadata> {
+    if new_id.is_nil() || original.len() > 1 || candidate.len() != original.len() + 1 {
+        return Err(invalid("Official CREATE lacks one new and at most one original contributor"));
+    }
+    let mut new = candidate.iter().filter(|segment| segment.uuid == new_id);
+    let selected = new.next().ok_or_else(|| invalid("Official CREATE lacks its new exact segment"))?;
+    if new.next().is_some() {
+        return Err(invalid("Official CREATE repeats its new exact segment"));
+    }
+    kind.require_metadata(selected)?;
+    if let Some(prior) = original.first() {
+        let complementary = match kind {
+            OfficialSearchKind::IvfFlatL2 { .. } => OfficialSearchKind::Utf8Bm25SimpleEnglishV15,
+            OfficialSearchKind::Utf8Bm25SimpleEnglishV15 => OfficialSearchKind::IvfFlatL2 { dimensions: 1 },
+        };
+        complementary.require_metadata(prior)?;
+        if selected.name == prior.name || selected.fields == prior.fields || selected.uuid == prior.uuid
+            || !candidate.iter().any(|segment| segment == prior)
+        {
+            return Err(invalid("Official CREATE changed or aliased its original ranked index"));
+        }
+    }
+    Ok(selected)
+}
+
 async fn observe_index_candidate(
     original: &SnapshotReadSession, candidate: &SnapshotReadSession, transaction: &ExactObject,
     transaction_sha256: [u8; 32], grant: &IndexBuildGrant, kind: IndexBuildKind, second: Option<Uuid>,
     sdk_roster: Option<&[(u32, Uuid)]>, residual: Option<(u32, u64)>,
 ) -> Result<u64> {
     use lance_table::transaction::Transaction;
-    let fragments = original.require_index_build(grant, kind).await?;
+    let (fragments, retained) = original.require_index_build(grant, kind).await?;
     if second.is_some_and(|id| id.is_nil() || id == grant.index_uuid || id == grant.transaction_uuid
         || !matches!(kind, IndexBuildKind::ScalarI64) || fragments.len() != 2)
     {
@@ -1038,14 +1141,21 @@ async fn observe_index_candidate(
     };
     expected.sort_unstable();
     let multi = expected.len() > 1;
-    let page = candidate.index_inventory_page(candidate.manifest_sha256, 0, expected.len()).await?;
-    if page.total_segments != expected.len() || page.next_offset.is_some()
-        || !page.segments.iter().map(|index| index.uuid).eq(expected.iter().copied())
-    {
+    let roster_count = expected.len() + usize::from(retained.is_some());
+    let page = candidate.index_inventory_page(candidate.manifest_sha256, 0, roster_count).await?;
+    if page.total_segments != roster_count || page.next_offset.is_some() {
         return Err(invalid("Observed candidate differs from its original exact index roster"));
     }
-    let index = &page.segments[0];
-    require_frozen_index_roster(base, page.segments, grant, kind, sdk_roster, residual.map(|(id, _)| id))?;
+    let retained = retained.cloned().into_iter().collect::<Vec<_>>();
+    let new_segments = match kind {
+        IndexBuildKind::ScalarI64 if page.segments.iter().map(|index| index.uuid).eq(expected.iter().copied()) =>
+            page.segments,
+        IndexBuildKind::ScalarI64 => return Err(invalid("Observed scalar roster differs from its exact contributors")),
+        IndexBuildKind::Search(search) => std::slice::from_ref(
+            split_official_create_roster(&retained, page.segments, grant.index_uuid, search)?),
+    };
+    let index = &new_segments[0];
+    require_frozen_index_roster(base, new_segments, grant, kind, sdk_roster, residual.map(|(id, _)| id))?;
     if second.is_some() {
         for (segment, fragment) in page.segments.iter().zip(&fragments) {
             if segment.fragment_bitmap.as_ref().is_none_or(|coverage|
@@ -1076,7 +1186,7 @@ async fn observe_index_candidate(
     if transaction.read_version != base.version || transaction.uuid != transaction_uuid
         || transaction.tag.as_ref() != Some(&grant.intent)
         || !matches!(&transaction.operation, Operation::CreateIndex { new_indices, removed_indices }
-            if new_indices.as_slice() == page.segments && removed_indices.is_empty()) {
+            if new_indices.as_slice() == new_segments && removed_indices.is_empty()) {
         return Err(invalid("Observed scalar transaction differs from its exact original segment"));
     }
     let paths = match kind {
@@ -1092,7 +1202,26 @@ async fn observe_index_candidate(
     } else {
         paths.segment_uuid == grant.index_uuid
     };
-    if !same_plan || paths.rows != grant.rows || paths.objects.len() != candidate.objects.receipts.len() {
+    let mut retained_files = 0usize;
+    for segment in &retained {
+        for member in segment.files.as_ref().ok_or_else(|| invalid("Retained INDEX files are unavailable"))? {
+            let path = original.objects.index_file_path(base, segment, member)?;
+            if paths.objects.iter().any(|requirement| requirement.path == path) {
+                return Err(invalid("Retained index file aliases a new CREATE dependency"));
+            }
+            // require_index_build independently verified this original member on this same scoped session.
+            // Reopen on the candidate session, but do not charge another duplicate original-storage request.
+            let before = original.objects.require(segment.base_id, &path)?.original_metadata();
+            let after = candidate.objects.require(segment.base_id, &path)?.verify().await?;
+            if before.location != after.location || before.version != after.version || before.e_tag != after.e_tag
+                || before.size != member.size_bytes || after.size != member.size_bytes {
+                return Err(invalid("Official CREATE changed the original exact INDEX physical version"));
+            }
+            retained_files += 1;
+        }
+    }
+    if !same_plan || paths.rows != grant.rows
+        || paths.objects.len().checked_add(retained_files) != Some(candidate.objects.receipts.len()) {
         return Err(invalid("Scalar candidate closure differs from the complete exact manifest dependencies"));
     }
     for required in &paths.objects {

@@ -2166,7 +2166,7 @@ fn official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate() {
 fn official_search_stages_reopen_original_vector_and_text_candidates() {
     use crate::modern_read::{
         index_query::{official_index_details_sha256, OfficialSearchKind, OfficialSearchQuery},
-        scalar_index_build::{observe_official_search_candidate, IndexBuildGrant},
+        scalar_index_build::{observe_official_search_candidate, split_official_create_roster, IndexBuildGrant},
     };
     use object_store::ObjectStoreExt;
     runtime().block_on(async {
@@ -2180,12 +2180,39 @@ fn official_search_stages_reopen_original_vector_and_text_candidates() {
         // This is a separate real two-index physical rewrite on a fixture copy.
         // The compacted snapshot receives only exact DATA + original INDEX receipts.
         let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let mut indexed_source = oracle["read_snapshots"][0].clone();
+        for (path, fact) in oracle["vector"]["members"].as_object().unwrap() {
+            indexed_source["objects"].as_array_mut().unwrap().push(json!({
+                "base": null, "path": path, "size": fact["size"], "sha256": fact["sha256"],
+            }));
+        }
+        let indexed = open(input(&root, &indexed_source, &store).await).await.unwrap();
+        let vector_id = uuid::Uuid::parse_str(oracle["vector"]["segment"].as_str().unwrap()).unwrap();
+        let body = i32::try_from(number(&oracle["full_text"]["field_id"])).unwrap();
+        let text_kind = OfficialSearchKind::Utf8Bm25SimpleEnglishV15;
+        let prior = indexed.require_retained_official_create_source(body, "body_new", text_kind).await.unwrap();
+        assert_eq!(prior.uuid, vector_id);
+        assert!(indexed.require_retained_official_create_source(
+            i32::try_from(number(&oracle["vector"]["field_id"])).unwrap(), "body_new", text_kind,
+        ).await.is_err());
         let compacted = open(input(&root, &oracle["compacted_snapshot"], &store).await).await.unwrap();
         let compacted_sha = compacted.manifest_sha256;
         assert_eq!(compacted.manifest.fragments.len(), 1);
         let inventory = compacted.index_inventory_page(compacted_sha, 0, 3).await.unwrap();
         assert_eq!(inventory.segments.len(), 2);
         assert!(inventory.next_offset.is_none());
+        let vector_id = uuid::Uuid::parse_str(oracle["vector"]["segment"].as_str().unwrap()).unwrap();
+        let text_id = uuid::Uuid::parse_str(oracle["full_text"]["segment"].as_str().unwrap()).unwrap();
+        let prior = inventory.segments.iter().find(|segment| segment.uuid == vector_id).unwrap();
+        let text_kind = OfficialSearchKind::Utf8Bm25SimpleEnglishV15;
+        assert_eq!(split_official_create_roster(
+            std::slice::from_ref(prior), inventory.segments, text_id, text_kind,
+        ).unwrap().uuid, text_id);
+        let mut changed_prior = prior.clone();
+        changed_prior.dataset_version += 1;
+        assert!(split_official_create_roster(
+            &[changed_prior], inventory.segments, text_id, text_kind,
+        ).is_err());
         for (kind, key, query, expected) in [
             (OfficialSearchKind::IvfFlatL2 { dimensions: 4 }, "vector",
                 OfficialSearchQuery::VectorL2 { values: vec![800.25, 0.0, 0.0, 0.0], k: 4 }, "vector_row_ids"),
@@ -2212,47 +2239,53 @@ fn official_search_stages_reopen_original_vector_and_text_candidates() {
                     expected.into_iter().collect::<HashSet<_>>());
             }
         }
+        let copied = IsolatedPartitionCopy::new(&root, &fixture);
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let sdk_original = open(input(&copied.0, &fixture, &store).await).await.unwrap();
+        assert!(sdk_original.manifest.uses_stable_row_ids());
+        assert!(sdk_original.manifest.index_section.is_none());
+        // Actual SDK DATA plus an independently owned test-only immutable
+        // managed manifest. This is not production provider qualification.
+        let mut original = sdk_original.manifest.clone();
+        original.activate_non_reusable_field_ids();
+        original.writer_feature_flags |= lance_table::feature_flags::FLAG_NON_REUSABLE_FIELD_IDS;
+        let source_intent = "a".repeat(64);
+        original.tag = Some(source_intent.clone());
+        let source_root = sdk_original.objects.root(None).unwrap().clone();
+        let original_path = source_root.clone().join("_pangrova").join("prepared")
+            .join(format!("{source_intent}.manifest"));
+        let local_sdk = crate::storage_sdk::scoped_lance_store(store.clone());
+        lance_table::io::commit::write_manifest_file_to_path(&local_sdk, &mut original, None,
+            &original_path, None).await.unwrap();
+        let source_bytes = store.get(&original_path).await.unwrap().bytes().await.unwrap();
+        let source_sha = <[u8; 32]>::from(Sha256::digest(&source_bytes));
+        let schema_sha = legacy_digest(&sdk_original.schema()).unwrap();
+        let mut source = open(SnapshotReadInput {
+            membership: ReadMembership::CatalogV1 { id: source_intent, schema_sha256: schema_sha },
+            version: original.version, manifest_sha256: source_sha,
+            manifest: ExactObject::new(store.clone(),
+                observe(store.as_ref(), &original_path, None).await.unwrap(), 65_536).unwrap(),
+            dataset_root: source_root.clone(), bases: HashMap::new(),
+            objects: sdk_original.objects.receipts.clone(),
+        }).await.unwrap();
+        let mut vector_segment = None;
         for (kind, field_name, query, oracle_key) in [
             (OfficialSearchKind::IvfFlatL2 { dimensions: 4 }, "embedding",
                 OfficialSearchQuery::VectorL2 { values: vec![800.25, 0.0, 0.0, 0.0], k: 4 }, "vector_row_ids"),
             (OfficialSearchKind::Utf8Bm25SimpleEnglishV15, "body",
                 OfficialSearchQuery::Bm25Match { text: "orchid".to_owned(), limit: 512 }, "full_text_row_ids"),
         ] {
-            let copied = IsolatedPartitionCopy::new(&root, &fixture);
-            let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
-            let sdk_original = open(input(&copied.0, &fixture, &store).await).await.unwrap();
-            assert!(sdk_original.manifest.uses_stable_row_ids());
-            assert!(sdk_original.manifest.index_section.is_none());
-            // Actual SDK DATA plus an independently owned test-only immutable
-            // managed manifest. This is not production provider qualification.
-            let mut original = sdk_original.manifest.clone();
-            original.activate_non_reusable_field_ids();
-            original.writer_feature_flags |= lance_table::feature_flags::FLAG_NON_REUSABLE_FIELD_IDS;
-            let source_intent = "a".repeat(64);
-            original.tag = Some(source_intent.clone());
-            let source_root = sdk_original.objects.root(None).unwrap().clone();
-            let original_path = source_root.clone().join("_pangrova").join("prepared")
-                .join(format!("{source_intent}.manifest"));
-            let local_sdk = crate::storage_sdk::scoped_lance_store(store.clone());
-            lance_table::io::commit::write_manifest_file_to_path(&local_sdk, &mut original, None,
-                &original_path, None).await.unwrap();
-            let source_bytes = store.get(&original_path).await.unwrap().bytes().await.unwrap();
-            let source_sha = <[u8; 32]>::from(Sha256::digest(&source_bytes));
-            let schema_sha = legacy_digest(&sdk_original.schema()).unwrap();
-            let source = open(SnapshotReadInput {
-                membership: ReadMembership::CatalogV1 { id: source_intent, schema_sha256: schema_sha },
-                version: original.version, manifest_sha256: source_sha,
-                manifest: ExactObject::new(store.clone(),
-                    observe(store.as_ref(), &original_path, None).await.unwrap(), 65_536).unwrap(),
-                dataset_root: source_root.clone(), bases: HashMap::new(),
-                objects: sdk_original.objects.receipts.clone(),
-            }).await.unwrap();
+            let previous = source.index_inventory_page(source.manifest_sha256, 0, 2).await.unwrap();
+            let previous_segments = previous.segments.to_vec();
+            assert!(previous.next_offset.is_none());
+            let previous_sha = source.manifest_sha256;
             let field_id = source.manifest.schema.fields.iter()
                 .find(|field| field.name == field_name).unwrap().id;
             let grant = IndexBuildGrant {
                 rows: 512, field: field_id, field_name: field_name.to_owned(),
-                index_name: "original_search".to_owned(), index_uuid: uuid::Uuid::new_v4(),
-                transaction_uuid: uuid::Uuid::new_v4(), intent: "b".repeat(64),
+                index_name: format!("original_{field_name}"), index_uuid: uuid::Uuid::new_v4(),
+                transaction_uuid: uuid::Uuid::new_v4(),
+                intent: if field_name == "embedding" { "b" } else { "c" }.repeat(64),
                 timestamp_nanos: source.manifest.timestamp_nanos + 1,
                 output_bytes: 64 * 1024 * 1024, output_objects: 256, metadata_bytes: 8 * 1024 * 1024,
             };
@@ -2260,8 +2293,7 @@ fn official_search_stages_reopen_original_vector_and_text_candidates() {
             assert_eq!(stage.rows, grant.rows);
             assert_eq!(stage.index.uuid, grant.index_uuid);
             assert!(!stage.index.results_are_row_addrs());
-            assert_eq!(stage.frozen.source_manifest_sha256, source_sha);
-            assert!(source.manifest.index_section.is_none());
+            assert_eq!(stage.frozen.source_manifest_sha256, previous_sha);
             let declared = stage.index.files.as_ref().unwrap();
             let expected_roster = declared.iter().map(|member| (
                 format!("_indices/{}/{}", grant.index_uuid, member.path), member.size_bytes,
@@ -2273,7 +2305,8 @@ fn official_search_stages_reopen_original_vector_and_text_candidates() {
             assert_eq!(expected_roster.len(), declared.len());
             assert_eq!(actual_roster.len(), stage.outputs().len());
             assert_eq!(actual_roster, expected_roster);
-            assert_eq!(source.manifest_sha256, source_sha);
+            assert_eq!(source.manifest_sha256, previous_sha);
+            source.manifest_object.verify().await.unwrap();
             let index_digest = official_index_details_sha256(&stage.index).unwrap();
             let mut candidates = source.objects.receipts.clone();
             for file in stage.outputs() {
@@ -2305,15 +2338,17 @@ fn official_search_stages_reopen_original_vector_and_text_candidates() {
                 version: candidate_version, manifest_sha256: candidate_sha,
                 manifest: ExactObject::new(store.clone(),
                     observe(store.as_ref(), &candidate_path, None).await.unwrap(), 65_536).unwrap(),
-                dataset_root: source_root, bases: HashMap::new(), objects: candidates,
+                dataset_root: source_root.clone(), bases: HashMap::new(), objects: candidates,
             }).await.unwrap();
             let observed = observe_official_search_candidate(
                 &source, &candidate, &transaction, transaction_sha, &grant, kind,
             ).await.unwrap();
             assert_eq!(observed, grant.rows);
             let inventory = candidate.index_inventory_page(candidate_sha, 0, 2).await.unwrap();
-            assert_eq!(inventory.segments.len(), 1);
-            assert_eq!(official_index_details_sha256(&inventory.segments[0]).unwrap(), index_digest);
+            assert_eq!(inventory.segments.len(), previous_segments.len() + 1);
+            assert!(previous_segments.iter().all(|prior| inventory.segments.contains(prior)));
+            let new = inventory.segments.iter().find(|segment| segment.uuid == grant.index_uuid).unwrap();
+            assert_eq!(official_index_details_sha256(new).unwrap(), index_digest);
             let actual = candidate.query_official_search(candidate_sha, field_id, grant.index_uuid, kind, &query)
                 .await.unwrap();
             assert_eq!(actual.segment_uuid, grant.index_uuid);
@@ -2322,14 +2357,26 @@ fn official_search_stages_reopen_original_vector_and_text_candidates() {
             let expected = oracle[oracle_key].as_array().unwrap().iter().map(number).collect::<Vec<_>>();
             if matches!(kind, OfficialSearchKind::IvfFlatL2 { .. }) {
                 assert_eq!(ids.values().as_ref(), expected.as_slice());
+                vector_segment = Some((field_id, grant.index_uuid));
             } else {
                 assert_eq!(ids.values().iter().copied().collect::<HashSet<_>>(),
                     expected.into_iter().collect::<HashSet<_>>());
             }
-            assert!(source.manifest.index_section.is_none());
             assert_eq!(source.manifest.version + 1, candidate.manifest.version);
             assert_eq!(candidate.manifest.writer_feature_flags, source.manifest.writer_feature_flags);
+            source = candidate;
         }
+        let (vector_field, vector_id) = vector_segment.unwrap();
+        let vector = source.query_official_search(source.manifest_sha256, vector_field, vector_id,
+            OfficialSearchKind::IvfFlatL2 { dimensions: 4 },
+            &OfficialSearchQuery::VectorL2 { values: vec![800.25, 0.0, 0.0, 0.0], k: 4 },
+        ).await.unwrap();
+        assert_eq!(vector.segment_uuid, vector_id);
+        let ids = vector.batch.column_by_name(lance_core::ROW_ID).unwrap()
+            .as_any().downcast_ref::<arrow_array::UInt64Array>().unwrap();
+        let expected = oracle["vector_row_ids"].as_array().unwrap().iter().map(number).collect::<Vec<_>>();
+        assert_eq!(ids.values().as_ref(), expected.as_slice());
+        assert_eq!(store.get(&original_path).await.unwrap().bytes().await.unwrap(), source_bytes);
     });
 }
 

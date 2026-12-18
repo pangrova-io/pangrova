@@ -149,7 +149,7 @@ fn generated_fragment_scope(request: &LanceScalarIndexPrepareRequest) -> Result<
 fn require_complete_original(request: &LanceScalarIndexPrepareRequest) -> Result<&AcceptedSourceSnapshotRef> {
     require_complete_index_scope(
         request.accepted_source.as_ref(), request.catalog.as_ref(), request.security.as_ref(),
-        request.exact_receipts.as_ref(), request.source_read_budget_bytes)
+        request.exact_receipts.as_ref(), request.source_read_budget_bytes, false)
 }
 
 fn require_complete_index_scope<'a>(
@@ -157,7 +157,7 @@ fn require_complete_index_scope<'a>(
     catalog: Option<&crate::canonical::pangrova::protocol::v2::CatalogExecutionBinding>,
     security: Option<&crate::canonical::pangrova::protocol::v2::SecurityContext>,
     receipts: Option<&crate::canonical::pangrova::protocol::v2::LancePartitionReadReceipts>,
-    source_read_budget_bytes: u64,
+    source_read_budget_bytes: u64, allow_original_ranked_index: bool,
 ) -> Result<&'a AcceptedSourceSnapshotRef> {
     let accepted = accepted.ok_or("Missing original retained index source")?;
     let catalog = catalog.ok_or("Missing original index catalog")?;
@@ -178,10 +178,13 @@ fn require_complete_index_scope<'a>(
     let mut path_bytes = 0usize;
     let mut read_bytes = original_manifest.bytes;
     let mut previous: Option<&str> = None;
+    let mut has_data = false;
     for receipt in &receipts.objects {
         let current = original_managed_object(&root, &accepted.exact_revision_scope_sha256, receipt)?;
+        let is_data = receipt.relative_path.starts_with("data/");
+        has_data |= is_data;
         if current.path == original_manifest.path || previous.is_some_and(|path| path >= receipt.relative_path.as_str())
-            || current.bytes == 0 || !receipt.relative_path.starts_with("data/")
+            || current.bytes == 0 || !(is_data || (allow_original_ranked_index && receipt.relative_path.starts_with("_indices/")))
         {
             return Err("Scalar preparation repeats or differs from original canonical DATA member".into());
         }
@@ -191,7 +194,7 @@ fn require_complete_index_scope<'a>(
             .ok_or("Original scalar receipt paths exceed their bound")?;
         read_bytes = read_bytes.checked_add(current.bytes).ok_or("Scalar source byte extent overflow")?;
     }
-    if read_bytes > source_read_budget_bytes
+    if !has_data || read_bytes > source_read_budget_bytes
         || lance_object_membership_digest(&accepted.dataset_uri, &accepted.exact_revision_scope_sha256,
             &receipts.objects)? != digest32(receipts.complete_membership_sha256.as_ref())?
     {

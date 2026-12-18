@@ -67,6 +67,25 @@ mod member_profile_tests {
     use super::*;
 
     #[test]
+    fn official_observation_separates_retained_objects_from_allocated_outputs() {
+        let receipt = |path: String| LanceReadObjectReceipt { relative_path: path, ..Default::default() };
+        let old = "26b0b1a2-511d-41f0-8522-d4541d7a6e22";
+        let new = "368d740a-a422-4ecf-9338-38e1534c8e54";
+        let data = receipt("data/original.lance".into());
+        let prior = receipt(format!("_indices/{old}/index.idx"));
+        let output = receipt(format!("_indices/{new}/metadata.lance"));
+        let original = [data.clone(), prior.clone()];
+        let written = [output.clone()];
+        let split = ObservationReceipts::split(&original, &written, new).unwrap();
+        assert_eq!(split.data, vec![&data]);
+        assert_eq!(split.retained_index, vec![&prior]);
+        assert_eq!(split.written_index, &[output.clone()]);
+        assert!(ObservationReceipts::split(&[data.clone(), output.clone()], &written, new).is_err());
+        assert!(ObservationReceipts::split(&original, &[prior], new).is_err());
+        assert!(ObservationReceipts::split(&original, &[output.clone(), output], new).is_err());
+    }
+
+    #[test]
     fn official_bm25_receipts_include_the_actual_zero_partition() {
         // SDK15 may assign partition zero or a positive ordinal; both still
         // require the original complete docs/invert/tokens group and metadata.
@@ -132,7 +151,7 @@ fn original_grant(request: &LanceOfficialIndexPrepareRequest) -> Result<IndexBui
 
 fn require_complete_original(request: &LanceOfficialIndexPrepareRequest) -> Result<&AcceptedSourceSnapshotRef> {
     require_complete_index_scope(request.accepted_source.as_ref(), request.catalog.as_ref(),
-        request.security.as_ref(), request.exact_receipts.as_ref(), request.source_read_budget_bytes)
+        request.security.as_ref(), request.exact_receipts.as_ref(), request.source_read_budget_bytes, true)
 }
 
 async fn open_complete_original(source: &RetainedSource<'_>, request: &LanceOfficialIndexPrepareRequest,
@@ -220,8 +239,57 @@ pub(crate) fn decode_observe(bytes: &[u8]) -> Result<LanceOfficialIndexObserveRe
     Ok(request)
 }
 
+/// Three disjoint roles inside the original prepare + observe request pair.
+struct ObservationReceipts<'a> {
+    data: Vec<&'a LanceReadObjectReceipt>,
+    retained_index: Vec<&'a LanceReadObjectReceipt>,
+    written_index: &'a [LanceReadObjectReceipt],
+}
+
+impl<'a> ObservationReceipts<'a> {
+    fn split(original: &'a [LanceReadObjectReceipt], written_index: &'a [LanceReadObjectReceipt],
+        new_id: &str) -> Result<Self> {
+        let new_prefix = format!("_indices/{new_id}/");
+        let mut paths = std::collections::BTreeSet::new();
+        let mut data = Vec::new();
+        let mut retained_index = Vec::new();
+        let mut retained_id = None;
+        for receipt in original {
+            let path = receipt.relative_path.as_str();
+            if !paths.insert(path) {
+                return Err("Observation repeats an original object".into());
+            }
+            if path.starts_with("data/") {
+                data.push(receipt);
+                continue;
+            }
+            let (id, name) = path.strip_prefix("_indices/").and_then(|path| path.split_once('/'))
+                .ok_or("Observation original receipt is not DATA or a retained INDEX")?;
+            let uuid = uuid::Uuid::parse_str(id).map_err(|_| "Retained INDEX has no canonical segment")?;
+            if id == new_id || uuid.is_nil() || uuid.hyphenated().to_string() != id
+                || name.is_empty() || name.contains('/') || retained_id.is_some_and(|prior| prior != uuid)
+            {
+                return Err("Observation INDEX does not belong to one distinct original segment".into());
+            }
+            retained_id = Some(uuid);
+            retained_index.push(receipt);
+        }
+        if data.is_empty() || written_index.is_empty() {
+            return Err("Observation needs original DATA and new INDEX write receipts".into());
+        }
+        for receipt in written_index {
+            let path = receipt.relative_path.as_str();
+            if !path.starts_with(&new_prefix) || !paths.insert(path) {
+                return Err("Observation new INDEX aliases another object or segment".into());
+            }
+        }
+        Ok(Self { data, retained_index, written_index })
+    }
+}
+
 struct ObserveScope<'a> {
     original: &'a LanceOfficialIndexPrepareRequest,
+    receipts: ObservationReceipts<'a>,
     accepted: &'a AcceptedSourceSnapshotRef,
     manifest: &'a LanceReadObjectReceipt,
     transaction: &'a LanceReadObjectReceipt,
@@ -261,15 +329,16 @@ fn require_observe_scope(request: &LanceOfficialIndexObserveRequest) -> Result<O
     {
         return Err("Official index observation metadata differs from its original reserved publication objects".into());
     }
-    let original_data = &original.exact_receipts.as_ref().unwrap().objects;
-    if original_data.len().checked_add(request.index_members.len())
+    let original_receipts = &original.exact_receipts.as_ref().unwrap().objects;
+    let receipts = ObservationReceipts::split(original_receipts, &request.index_members, &original.index_uuid)?;
+    if original_receipts.len().checked_add(request.index_members.len())
         .is_none_or(|count| count >= MAX_PARTITION_REQUIREMENTS)
     {
         return Err("Official index observation exceeds the original complete immutable receipt bound".into());
     }
     let kind = decode_spec(original.spec.as_ref())?;
     let prefix = format!("_indices/{}/", original.index_uuid);
-    let mut members = original_data.clone();
+    let mut members = original_receipts.clone();
     let mut previous: Option<&str> = None;
     let mut bytes = 0u64;
     let mut names = Vec::with_capacity(request.index_members.len());
@@ -291,7 +360,7 @@ fn require_observe_scope(request: &LanceOfficialIndexObserveRequest) -> Result<O
     members.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     let closure = lance_object_membership_digest(&accepted.dataset_uri, &accepted.exact_revision_scope_sha256, &members)?;
     Ok(ObserveScope {
-        original, accepted, manifest, transaction,
+        original, receipts, accepted, manifest, transaction,
         expected_manifest_sha256: observed_manifest.sha256,
         expected_transaction_sha256: observed_transaction.sha256,
         complete_membership_sha256: closure,
@@ -322,15 +391,16 @@ pub(crate) async fn observe_official_index(
         let source = joined_source(storage, scope.accepted, request.deadline_epoch_ms,
             request.object_read_budget_bytes, task.clone())?;
         let original = open_complete_original(&source, scope.original, scope.accepted, local_decoded_bytes, &task).await?;
-        let original_members = &scope.original.exact_receipts.as_ref().unwrap().objects;
         let mut objects = std::collections::HashMap::new();
-        for member in original_members {
+        for member in &scope.receipts.data {
             let exact = source.open(member).await?;
             if objects.insert((None, exact.location().clone()), exact).is_some() {
                 return Err("Repeated original official index DATA in independent observation".to_owned());
             }
         }
-        for member in &request.index_members {
+        // Both groups use exact versioned provider opens on this same
+        // observer task; a retained member can never satisfy a writer slot.
+        for member in scope.receipts.retained_index.iter().copied().chain(scope.receipts.written_index) {
             let exact = source.open(member).await?;
             require_exact_payload(&exact, member).await?;
             if objects.insert((None, exact.location().clone()), exact).is_some() {
@@ -353,10 +423,9 @@ pub(crate) async fn observe_official_index(
             scope.expected_transaction_sha256, &grant, kind).await.map_err(|error| error.to_string())?;
         let inventory = candidate.index_inventory_page(scope.expected_manifest_sha256, 0, 2)
             .await.map_err(|error| error.to_string())?;
-        if inventory.segments.len() != 1 {
-            return Err("Official observation lacks its one actual segment".to_owned());
-        }
-        let details_sha256 = official_index_details_sha256(&inventory.segments[0])
+        let selected = inventory.segments.iter().find(|index| index.uuid == grant.index_uuid)
+            .ok_or("Official observation lacks its new actual segment")?;
+        let details_sha256 = official_index_details_sha256(selected)
             .map_err(|error| error.to_string())?;
         Ok(LanceOfficialIndexObserveResult {
             proposal_fingerprint: scope.original.proposal_fingerprint.clone(),
@@ -368,7 +437,8 @@ pub(crate) async fn observe_official_index(
             complete_coverage: rows == grant.rows,
             manifest_sha256: Some(checksum(scope.expected_manifest_sha256)),
             transaction_sha256: Some(checksum(scope.expected_transaction_sha256)),
-            original_data_members: original_members.clone(), index_members: request.index_members.clone(),
+            original_data_members: scope.receipts.data.iter().copied().cloned().collect(),
+            index_members: scope.receipts.written_index.to_vec(),
             complete_membership_sha256: Some(checksum(scope.complete_membership_sha256)),
             sdk_joined: true,
             index_details_sha256: Some(checksum(details_sha256)),
@@ -497,7 +567,7 @@ impl PreparedOfficialStage {
             || scope.expected_manifest_sha256 != self.stage.frozen.candidate_manifest_sha256
             || scope.expected_transaction_sha256 != self.stage.frozen.transaction_sha256
             || digest32(observed.complete_membership_sha256.as_ref())? != scope.complete_membership_sha256
-            || observed.original_data_members != self.original.exact_receipts.as_ref().unwrap().objects
+            || !observed.original_data_members.iter().eq(scope.receipts.data.iter().copied())
             || observed.index_members != observation.index_members
             || observed.index_members.len() != self.uploads.len()
         {
