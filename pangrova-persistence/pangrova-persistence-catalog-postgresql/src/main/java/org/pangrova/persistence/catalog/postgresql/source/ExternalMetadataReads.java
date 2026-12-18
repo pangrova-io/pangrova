@@ -65,7 +65,7 @@ final class ExternalMetadataReads implements MetadataReader {
         }
         if (expected.isPresent()) accessor.statRevision(location, revision);
         byte[] bytes = new byte[Math.toIntExact(revision.sizeBytes())];
-        readBody(revision, bytes);
+        readExactBody(location, accessor, revision, bytes, requireCurrent);
         remaining -= revision.sizeBytes();
         var receipt = new MetadataReceipt(uri, revision, Sha256Digests.sha256Hex(bytes));
         if (expected.isPresent() && !Sha256Digests.equalSha256(expected.orElseThrow().sha256(), receipt.sha256())) {
@@ -139,7 +139,9 @@ final class ExternalMetadataReads implements MetadataReader {
         }
     }
 
-    private void readBody(org.pangrova.common.file.ExactObjectRevision revision, byte[] bytes) throws IOException {
+    static void readExactBody(ObjectLocation location, ObjectStoreAccessor accessor,
+            org.pangrova.common.file.ExactObjectRevision revision, byte[] bytes, Runnable requireCurrent)
+            throws IOException {
         try (var input = accessor.openRevisionRange(location, revision, 0, revision.sizeBytes())) {
             int offset = 0;
             while (offset < bytes.length) {

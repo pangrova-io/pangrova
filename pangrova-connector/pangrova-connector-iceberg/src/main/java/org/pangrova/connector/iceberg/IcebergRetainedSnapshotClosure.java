@@ -95,7 +95,7 @@ final class IcebergRetainedSnapshotClosure {
     }
 
     /** A bounded external read-only roster must contain exactly the objects named by the selected snapshot. */
-    static Evidence verifyExactRoster(Selection expected, IcebergRetainedFileIO io, Set<String> originalUris)
+    static Evidence verifyExactRoster(Selection expected, IcebergOriginalFileIO io, Set<String> originalUris)
             throws IOException {
         var remaining = new HashSet<>(Set.copyOf(originalUris));
         var evidence = verify(expected, io, member -> {

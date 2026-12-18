@@ -8,6 +8,7 @@ import org.pangrova.common.file.StorageObjectScope;
 import java.io.IOException;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -21,6 +22,15 @@ public interface ExternalTableMetadataFormat {
     long MAX_OBSERVATION_BYTES = 64L * 1024 * 1024;
 
     Observation observe(Selection selection, MetadataReader reader) throws IOException;
+
+    /**
+     * Verify an independently read back, immutable roster under the original host route.
+     * Only metadata bodies may be fetched via the separately budgeted, exact host reader.
+     */
+    default void verifyReadClosure(Selection selection, Observation metadata, long sequence,
+            Map<String, MetadataReceipt> verifiedRoster, MetadataReader reader) throws IOException {
+        throw new UnsupportedOperationException("External format has no verified read closure");
+    }
 
     /** Original host-owned bounded metadata read; there is no list or current-version discovery operation. */
     @FunctionalInterface

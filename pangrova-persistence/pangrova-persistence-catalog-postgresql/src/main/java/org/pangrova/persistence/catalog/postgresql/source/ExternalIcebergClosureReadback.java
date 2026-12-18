@@ -16,7 +16,7 @@ final class ExternalIcebergClosureReadback {
      * Invoked only after the trusted owner authenticates the inventory and admits this one read
      * budget. A decoded checksum is not an independently verified inventory or permission.
      */
-    static void verify(ExternalIcebergReadClosure.Body admitted, ObjectLocation location,
+    static long verify(ExternalIcebergReadClosure.Body admitted, ObjectLocation location,
             ObjectStoreAccessor accessor, long admittedReadBytes, Runnable requireCurrent) throws IOException {
         requireCurrent.run();
         var id = admitted.identity();
@@ -43,5 +43,6 @@ final class ExternalIcebergClosureReadback {
             ExternalMetadataReads.verifyExactBody(location, accessor, member, requireCurrent);
         }
         requireCurrent.run();
+        return remaining;
     }
 }

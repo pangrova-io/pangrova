@@ -11,6 +11,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
@@ -21,7 +22,10 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 import java.util.Objects;
 
 /** Original V161 OBSERVED registry owner for fixed format metadata, never managed membership. */
@@ -112,6 +116,95 @@ public final class JdbcExternalTableMetadata {
         }
         current.run();
         var registration = encode(intent, observation);
+        return commitObserved(intent, owner, registration);
+    }
+
+    /**
+     * The same V161 registration owner accepts a bounded Iceberg read roster only after both an
+     * independent, verified deployment document and the official SDK's exact closure agree.
+     */
+    public ExternalSourceRegistration observeAndRegisterReadClosure(Intent intent, ExternalTableMetadataFormat format,
+            Owner owner, byte[] protectedDocument, String verifiedDocumentSha256) throws IOException {
+        var inventory = ExternalIcebergReadClosure.authenticate(protectedDocument, verifiedDocumentSha256);
+        inventory.requireIntent(intent, deployment);
+        var body = inventory.body();
+        var id = body.identity();
+        var roster = body.members().stream().collect(Collectors.toUnmodifiableMap(
+                ExternalTableMetadataFormat.MetadataReceipt::uri, Function.identity()));
+        var primary = Objects.requireNonNull(roster.get(id.metadataUri()));
+        var hex = HexFormat.of();
+        var registration = new ExternalSourceRegistration(intent.key(), id.registrationId(), id.root(), id.snapshot(),
+                hex.parseHex(id.schemaSha256()), hex.parseHex(primary.sha256()), inventory.encoded(),
+                deployment.revision());
+        Runnable current = () -> {
+            intent.requireDeadline();
+            owner.requireCurrent().run();
+        };
+        current.run();
+        var active = transaction(c -> {
+            requireRoute(c, intent);
+            return registrations.load(c, intent.key());
+        });
+        if (active.isPresent() && !registration.sameRegistration(active.orElseThrow())) {
+            throw new IllegalStateException("External metadata already has another immutable registration");
+        }
+
+        var profile = intent.location().profile();
+        try (var provider = profile.type() == StorageType.OSS ? ObjectStoreProviders.openExplicit(profile)
+                : ObjectStoreProviders.open(StorageType.S3, JdbcExternalTableMetadata.class.getClassLoader())) {
+            var accessor = provider.accessor(profile);
+            long remaining = ExternalIcebergClosureReadback.verify(body, intent.location(), accessor,
+                    intent.totalBytes(), current);
+            var reader = new FrozenMetadataReader(intent.location(), accessor, roster, current, remaining);
+            var selection = intent.selection();
+            var metadata = selection.requireObservation(format.observe(selection, reader));
+            if (!metadata.tableRoot().equals(id.root()) || !metadata.schemaSha256().equals(id.schemaSha256())
+                    || !metadata.tableIdentity().filter(id.tableUuid().toString()::equals).isPresent()
+                    || !metadata.receipts().equals(List.of(primary))) {
+                throw new IOException("External Iceberg SDK observation differs from its signed inventory");
+            }
+            format.verifyReadClosure(selection, metadata, id.sequence(), roster, reader);
+        }
+        current.run();
+        return commitObserved(intent, owner, registration);
+    }
+
+    private static final class FrozenMetadataReader implements ExternalTableMetadataFormat.MetadataReader {
+        private final ObjectLocation location;
+        private final ObjectStoreAccessor accessor;
+        private final Map<String, ExternalTableMetadataFormat.MetadataReceipt> roster;
+        private final Runnable current;
+        private long remaining;
+
+        private FrozenMetadataReader(ObjectLocation location, ObjectStoreAccessor accessor,
+                Map<String, ExternalTableMetadataFormat.MetadataReceipt> roster, Runnable current, long remaining) {
+            this.location = location;
+            this.accessor = accessor;
+            this.roster = roster;
+            this.current = current;
+            this.remaining = remaining;
+        }
+
+        @Override
+        public ExternalTableMetadataFormat.MetadataObject read(String uri, long limit) throws IOException {
+            current.run();
+            var member = roster.get(uri);
+            if (member == null) throw new IOException("External Iceberg metadata is not in the verified inventory");
+            var revision = member.revision();
+            long length = revision.sizeBytes();
+            if (length > remaining || length > limit || length > ExternalTableMetadataFormat.MAX_OBSERVATION_BYTES) {
+                throw new IOException("External Iceberg SDK metadata exceeds its remaining observation budget");
+            }
+            remaining -= length;
+            byte[] bytes = new byte[Math.toIntExact(length)];
+            ExternalMetadataReads.readExactBody(location, accessor, revision, bytes, current);
+            current.run();
+            return new ExternalTableMetadataFormat.MetadataObject(member, bytes);
+        }
+    }
+
+    private ExternalSourceRegistration commitObserved(Intent intent, Owner owner,
+            ExternalSourceRegistration registration) {
         return transaction(c -> {
             requireOwner(c, intent, owner);
             requireRoute(c, intent);
@@ -150,8 +243,42 @@ public final class JdbcExternalTableMetadata {
         return observation;
     }
 
-    /** Retire only an actual metadata-only OBSERVED registration, without provider I/O or deletion. */
+    /**
+     * Resolve only the signed registration ID for this table. Unrelated keys may still use the
+     * metadata-only path; a mismatched version or locator for the signed key is never downgraded.
+     */
+    public Optional<String> readClosureRegistrationId(SourceTableKey key, String metadataUri, long version,
+            byte[] protectedDocument, String verifiedDocumentSha256) throws IOException {
+        return readClosureRegistrationId(deployment, key, metadataUri, version,
+                protectedDocument, verifiedDocumentSha256);
+    }
+
+    static Optional<String> readClosureRegistrationId(SourceCatalogDeployment deployment, SourceTableKey key,
+            String metadataUri, long version, byte[] protectedDocument, String verifiedDocumentSha256)
+            throws IOException {
+        var id = ExternalIcebergReadClosure.authenticate(protectedDocument, verifiedDocumentSha256).body().identity();
+        if (!deployment.equals(id.deployment()) || !key.tenant().equals(id.tenant())
+                || !key.table().schema().equals(id.schema()) || !key.table().table().equals(id.table())) {
+            return Optional.empty();
+        }
+        if (version != id.snapshot() || !metadataUri.equals(id.metadataUri())) {
+            throw new IllegalArgumentException("External Iceberg closure must preserve its original snapshot");
+        }
+        return Optional.of(id.registrationId());
+    }
+
+    static boolean isReadClosureRetirement(ExternalSourceRegistration existing, String formatProvider,
+            SourceCatalogDeployment deployment) throws IOException {
+        if (!"iceberg".equals(formatProvider)
+                || !JsonMapperFactory.shared().readTree(existing.payload()).has("body")) return false;
+        // Revalidate the immutable V161 owner and canonical profile. This is metadata retirement only.
+        ExternalIcebergReadClosure.decode(existing, deployment);
+        return true;
+    }
+
+    /** Retire only the original external registration, without provider I/O or deletion. */
     public void requireRetirement(ExternalSourceRegistration existing, String formatProvider) throws IOException {
+        if (isReadClosureRetirement(existing, formatProvider, deployment)) return;
         var stored = JsonMapperFactory.shared().readValue(existing.payload(), MetadataPayload.class);
         var observation = stored.observation();
         var hex = HexFormat.of();

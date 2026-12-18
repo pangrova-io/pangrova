@@ -40,9 +40,16 @@ final class ExternalTableMetadataControl {
     }
 
     record Qualification(Cohort cohort, String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
-            String serviceArtifactSha256, String loaderClosureSha256, long totalObservationBytes) {
+            String serviceArtifactSha256, String loaderClosureSha256, long totalObservationBytes,
+            Optional<ExternalIcebergInventoryFiles.Document> inventory) {
+        Qualification(Cohort cohort, String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
+                String serviceArtifactSha256, String loaderClosureSha256, long totalObservationBytes) {
+            this(cohort, coordinatorArtifactSha256, acceptanceEvidenceSha256, serviceArtifactSha256,
+                    loaderClosureSha256, totalObservationBytes, Optional.empty());
+        }
         Qualification {
             Objects.requireNonNull(cohort);
+            Objects.requireNonNull(inventory);
             if (!Sha256Digests.isSha256Hex(coordinatorArtifactSha256)
                     || !Sha256Digests.isSha256Hex(acceptanceEvidenceSha256)
                     || !Sha256Digests.isSha256Hex(serviceArtifactSha256)
@@ -132,20 +139,27 @@ final class ExternalTableMetadataControl {
             original.requireRegister(location, version);
             original.requireCurrent().run();
             var existing = source.loadExternal(key);
-            String registrationId = existing.map(value -> value.registrationId())
-                    .orElseGet(() -> UUID.randomUUID().toString());
             String externalRoot = catalog.properties().get("external_read_root");
             var route = role.cohort().storage() == StorageType.S3 ? s3Route(catalog, key, externalRoot, location)
                     : ossRoute(catalog, key, externalRoot, location);
-            var intent = new JdbcExternalTableMetadata.Intent(key, registrationId, catalog.provider(), externalRoot,
-                    location, version, route, role.totalObservationBytes(), original.deadline());
             var owner = new JdbcExternalTableMetadata.Owner(original.anchor(),
                     original.requireCurrent(), original.requireLocal());
             var registry = source.externalTableMetadata();
             try {
+                var inventory = role.inventory();
+                var signedId = inventory.isPresent() ? registry.readClosureRegistrationId(key, location, version,
+                        inventory.orElseThrow().bytes(), inventory.orElseThrow().sha256()) : Optional.<String>empty();
+                String registrationId = signedId.orElseGet(() -> existing.map(value -> value.registrationId())
+                        .orElseGet(() -> UUID.randomUUID().toString()));
+                var intent = new JdbcExternalTableMetadata.Intent(key, registrationId, catalog.provider(), externalRoot,
+                        location, version, route, role.totalObservationBytes(), original.deadline());
                 try (var lease = acquireFormat(catalog.provider())) {
                     role.requireArtifact(lease.requireIsolatedArtifactIdentity());
-                    var registered = registry.observeAndRegister(intent, observer(lease, role), owner);
+                    var format = observer(lease, role);
+                    var registered = signedId.isPresent()
+                            ? registry.observeAndRegisterReadClosure(intent, format, owner,
+                                    inventory.orElseThrow().bytes(), inventory.orElseThrow().sha256())
+                            : registry.observeAndRegister(intent, format, owner);
                     if (!key.equals(registered.key()) || !registrationId.equals(registered.registrationId())
                             || registered.version() != version || registered.originRevision() != catalog.revision()) {
                         throw new IllegalStateException("External metadata returned a different original registration");
@@ -175,19 +189,17 @@ final class ExternalTableMetadataControl {
 
     private static ExternalTableMetadataFormat observer(ConnectorServiceLease<ExternalTableMetadataFormat> lease,
             Qualification role) {
-        var host = ConnectorServiceLease.captureHostContext();
-        return (selection, reader) -> {
+        return new LeasedObservationFormat(lease, role, ConnectorServiceLease.captureHostContext());
+    }
+
+    private record LeasedObservationFormat(ConnectorServiceLease<ExternalTableMetadataFormat> lease,
+            Qualification role, ConnectorServiceLease.HostContext host) implements ExternalTableMetadataFormat {
+        @Override
+        public Observation observe(Selection selection, MetadataReader reader) throws IOException {
             try {
                 var result = lease.call(format -> {
                     try {
-                        // SDK code stays under its artifact loader; exact provider I/O is host-owned.
-                        return format.observe(selection, (uri, limit) -> host.call(() -> {
-                            try {
-                                return reader.read(uri, limit);
-                            } catch (IOException failed) {
-                                throw new UncheckedIOException(failed);
-                            }
-                        }));
+                        return format.observe(selection, boundedHost(reader));
                     } catch (IOException failed) {
                         throw new UncheckedIOException(failed);
                     }
@@ -197,7 +209,36 @@ final class ExternalTableMetadataControl {
             } catch (UncheckedIOException failed) {
                 throw failed.getCause();
             }
-        };
+        }
+
+        @Override
+        public void verifyReadClosure(Selection selection, Observation metadata, long sequence,
+                Map<String, MetadataReceipt> roster, MetadataReader reader) throws IOException {
+            if (role.inventory().isEmpty()) throw new IOException("No signed external Iceberg read inventory");
+            try {
+                lease.call(format -> {
+                    try {
+                        format.verifyReadClosure(selection, metadata, sequence, roster, boundedHost(reader));
+                        return null;
+                    } catch (IOException failed) {
+                        throw new UncheckedIOException(failed);
+                    }
+                });
+                role.requireArtifact(lease.requireIsolatedArtifactIdentity());
+            } catch (UncheckedIOException failed) {
+                throw failed.getCause();
+            }
+        }
+
+        private MetadataReader boundedHost(MetadataReader reader) {
+            return (uri, limit) -> host.call(() -> {
+                try {
+                    return reader.read(uri, limit);
+                } catch (IOException failed) {
+                    throw new UncheckedIOException(failed);
+                }
+            });
+        }
     }
 
     private ObjectLocation s3Route(CatalogDescriptor catalog, SourceTableKey key, String externalRoot,

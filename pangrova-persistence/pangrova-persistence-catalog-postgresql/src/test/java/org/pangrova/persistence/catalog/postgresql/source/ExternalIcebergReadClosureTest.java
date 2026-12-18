@@ -94,6 +94,28 @@ class ExternalIcebergReadClosureTest {
                 .hasMessage("External Iceberg inventory differs from its signed document");
     }
 
+    @Test
+    void selectsOnlyOriginalTableAndUnregistersOnlyTheIntactReadOnlyRecord() throws Exception {
+        var identity = identity();
+        var encoded = ExternalIcebergReadClosure.encode(identity, List.of(receipt(METADATA_PATH, 1L)));
+        var digest = Sha256Digests.sha256Hex(encoded);
+        assertThat(JdbcExternalTableMetadata.readClosureRegistrationId(DEPLOYMENT, KEY, identity.metadataUri(),
+                SNAPSHOT, encoded, digest)).contains("original");
+        var foreign = new SourceTableKey("tenant", new SchemaTableName("s", "other"));
+        assertThat(JdbcExternalTableMetadata.readClosureRegistrationId(DEPLOYMENT, foreign, identity.metadataUri(),
+                SNAPSHOT, encoded, digest)).isEmpty();
+        assertThatThrownBy(() -> JdbcExternalTableMetadata.readClosureRegistrationId(
+                DEPLOYMENT, KEY, identity.metadataUri(), SNAPSHOT + 1, encoded, digest))
+                .hasMessage("External Iceberg closure must preserve its original snapshot");
+        assertThat(JdbcExternalTableMetadata.isReadClosureRetirement(row("original", encoded), "iceberg",
+                DEPLOYMENT)).isTrue();
+        assertThat(JdbcExternalTableMetadata.isReadClosureRetirement(row("original", encoded), "paimon",
+                DEPLOYMENT)).isFalse();
+        assertThatThrownBy(() -> JdbcExternalTableMetadata.isReadClosureRetirement(
+                row("different", encoded), "iceberg", DEPLOYMENT))
+                .hasMessage("External Iceberg read closure differs from its durable owner");
+    }
+
     private static ExternalIcebergReadClosure.Identity identity() {
         return new ExternalIcebergReadClosure.Identity(DEPLOYMENT, KEY.tenant(), KEY.table().schema(),
                 KEY.table().table(), "original", ROOT, UUID.fromString("fce806b8-14bf-446a-a353-2442abfc6ba0"),

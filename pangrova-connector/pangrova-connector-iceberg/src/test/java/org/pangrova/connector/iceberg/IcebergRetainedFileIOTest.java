@@ -44,7 +44,9 @@ import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.iceberg.read.IcebergEqualityKeyFields;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.filesystem.api.object.MultipartUpload;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
@@ -320,9 +322,48 @@ class IcebergRetainedFileIOTest {
                 assertOriginalContent(io, fixture);
             }
             assertRetainedRequests(wire, fixture);
+            wire.clearRequests();
+            assertExternalClosureSpi(staging, writer.accessor(location.profile()), location, fixture);
+            assertThat(wire.requests()).isNotEmpty().allSatisfy(request -> {
+                assertThat(request.method()).isEqualTo("GET");
+                var expected = fixture.receipts().get("oss:/" + request.path());
+                assertThat(expected).isNotNull();
+                assertThat(request.query()).isEqualTo("versionId=" + expected.versionId());
+            });
             verifyMissingDeleteReceipt(ca, wire, location, fixture);
             verifyUnavailableDeleteVersion(ca, wire, location, fixture);
         }
+    }
+
+    private static void assertExternalClosureSpi(StagedFileIO staging, ObjectStoreAccessor accessor,
+            ObjectLocation location, SnapshotFixture fixture) throws IOException {
+        var roster = new LinkedHashMap<String, ExternalTableMetadataFormat.MetadataReceipt>();
+        for (var entry : fixture.receipts().entrySet()) {
+            var sha = Sha256Digests.sha256Hex(Files.readAllBytes(staging.local(entry.getKey())));
+            roster.put(entry.getKey(), new ExternalTableMetadataFormat.MetadataReceipt(
+                    entry.getKey(), entry.getValue(), sha));
+        }
+        var source = fixture.selection();
+        var selection = new ExternalTableMetadataFormat.Selection(ROOT, source.metadataUri(), source.snapshotId(),
+                location.revisionScopeSha256(), ExternalTableMetadataFormat.MAX_OBSERVATION_BYTES);
+        ExternalTableMetadataFormat.MetadataReader reader = (uri, limit) -> {
+            var receipt = java.util.Objects.requireNonNull(roster.get(uri));
+            long length = receipt.revision().sizeBytes();
+            if (length > limit) throw new IOException("External metadata exceeds fixture read budget");
+            try (var input = accessor.openRevisionRange(location, receipt.revision(), 0, length)) {
+                return new ExternalTableMetadataFormat.MetadataObject(receipt, input.readAllBytes());
+            }
+        };
+        var format = new IcebergExternalTableMetadataFormat();
+        var metadata = format.observe(selection, reader);
+        format.verifyReadClosure(selection, metadata, source.sequenceNumber(), roster, reader);
+        var missing = new LinkedHashMap<>(roster);
+        missing.remove(fixture.equalityUri());
+        assertThatThrownBy(() -> format.verifyReadClosure(selection, metadata, source.sequenceNumber(), missing, reader))
+                .hasMessageContaining("absent from the verified external roster");
+        assertThatThrownBy(() -> format.verifyReadClosure(selection, metadata, source.sequenceNumber(), roster,
+                (uri, limit) -> { throw new IOException("External metadata exceeds fixture read budget"); }))
+                .hasMessageContaining("External metadata exceeds fixture read budget");
     }
 
     private void assertOriginalContent(IcebergRetainedFileIO io, SnapshotFixture fixture) throws IOException {

@@ -115,6 +115,66 @@ class TrustedExternalTableMetadataReleaseTest {
         JsonMapperFactory.shared().writeValue(manifest.toFile(), deployment);
     }
 
+    @Test
+    void selectsOnlyProtectedImmutableInventoryNamedByAnActualSignature() throws Exception {
+        var coordinator = file("inventory-coordinator");
+        var worker = file("inventory-worker");
+        var nativeArtifact = file("inventory-native");
+        var inventory = file("inventory-cohort");
+        var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var release = new TrustedReleaseEvidence.Release("a".repeat(40), "v-test", "linux-x86_64", "101", "1");
+        var role = TrustedReleaseRole.ICEBERG_OSS_EXTERNAL_METADATA;
+        String cohort = "ICEBERG_OSS";
+        var metadata = acceptance(key, release, coordinator, worker, nativeArtifact, inventory, role, cohort);
+        assertThat(ExternalIcebergInventoryFiles.read(directory.resolve("absent"), metadata)).isEmpty();
+
+        byte[] document = "observed-original-immutable-inventory".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String documentSha = Sha256Digests.sha256Hex(document);
+        var report = directory.resolve("verified-inventory.manifest");
+        Files.writeString(report, """
+                pangrova-external-iceberg-read-closure-acceptance-v1
+                cohort=%s
+                plugin_artifact_sha256=%s
+                plugin_closure_sha256=%s
+                qualification_evidence_sha256=%s
+                immutable_inventory_sha256=%s
+                """.formatted(cohort, "a".repeat(64), "b".repeat(64), "c".repeat(64), documentSha));
+        var accepted = new TrustedReleaseEvidence.Acceptance(role, release, metadata.observedArtifacts(),
+                "independent-inventory", digest(report), Set.of(cohort));
+        var signer = Signature.getInstance("Ed25519");
+        signer.initSign(key.getPrivate());
+        signer.update(accepted.canonicalPayload());
+        var verified = TrustedReleaseEvidence.verify(key.getPublic(), accepted, signer.sign(),
+                new TrustedReleaseEvidence.Observation(release, coordinator, worker, nativeArtifact, inventory, report));
+        var root = Files.createDirectory(directory.resolve("inventory-directory"));
+        var selected = Files.write(root.resolve(documentSha + ".json"), document);
+        assertThat(ExternalIcebergInventoryFiles.read(root, verified).orElseThrow()).containsExactly(document);
+        var keyFile = Files.write(directory.resolve("inventory-key"), key.getPublic().getEncoded());
+        var manifest = directory.resolve("inventory-release.json");
+        var budget = Files.writeString(directory.resolve("inventory-budget"), "8192");
+        writeDeployment(manifest, key, accepted, worker, nativeArtifact, inventory, report);
+        String[] incomplete = {"--external-metadata-trust-key", keyFile.toString(), "--external-metadata-release",
+                manifest.toString(), "--external-metadata-observation-budget", budget.toString()};
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.loadRelease(incomplete, coordinator))
+                .hasMessage("External Iceberg read inventory requires its signed protected deployment directory");
+        String[] installed = java.util.Arrays.copyOf(incomplete, incomplete.length + 2);
+        installed[incomplete.length] = "--external-iceberg-inventory-directory";
+        installed[incomplete.length + 1] = root.toString();
+        var qualification = PangrovaCoordinatorMain.loadRelease(installed, coordinator).externalMetadata()
+                .resolve(Stream.empty()).formats().get(new ExternalTableMetadataControl.Cohort("iceberg",
+                        StorageType.OSS));
+        assertThat(qualification.inventory().orElseThrow().sha256()).isEqualTo(documentSha);
+        assertThat(qualification.inventory().orElseThrow().bytes()).containsExactly(document);
+        Files.writeString(selected, "another immutable inventory");
+        assertThatThrownBy(() -> ExternalIcebergInventoryFiles.read(root, verified))
+                .hasMessage("External Iceberg inventory bytes differ from the signed deployment");
+        Files.delete(selected);
+        var other = Files.write(directory.resolve("other-inventory"), document);
+        Files.createSymbolicLink(selected, other);
+        assertThatThrownBy(() -> ExternalIcebergInventoryFiles.read(root, verified))
+                .hasMessage("Unprotected external Iceberg inventory deployment path");
+    }
+
     private TrustedReleaseEvidence.VerifiedRole acceptance(KeyPair key, TrustedReleaseEvidence.Release release,
             Path coordinator, Path worker, Path nativeArtifact, Path inventory,
             TrustedReleaseRole role, String cohort) throws Exception {

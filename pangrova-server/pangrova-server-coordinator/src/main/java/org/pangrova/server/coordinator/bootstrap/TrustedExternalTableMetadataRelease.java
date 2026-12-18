@@ -46,29 +46,39 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
 
     private static final int MAX_BUDGET_FILE_BYTES = 32;
 
-    /** The original bounded metadata roles are absent by default and cannot authorize a data closure. */
+    /** Metadata roles default closed; only a signed Iceberg inventory profile carries an inventory. */
     static TrustedExternalTableMetadataRelease load(String[] args, Path coordinator)
             throws IOException, GeneralSecurityException {
         var key = VerifiedRoleDeployment.argument(args, "--external-metadata-trust-key");
         var manifest = VerifiedRoleDeployment.argument(args, "--external-metadata-release");
         var settings = VerifiedRoleDeployment.argument(args, "--external-metadata-observation-budget");
-        if (key.isEmpty() && manifest.isEmpty() && settings.isEmpty()) return unavailable();
+        var inventories = VerifiedRoleDeployment.argument(args, "--external-iceberg-inventory-directory");
+        if (key.isEmpty() && manifest.isEmpty() && settings.isEmpty() && inventories.isEmpty()) return unavailable();
         if (key.isEmpty() || manifest.isEmpty() || settings.isEmpty()) {
             throw new IllegalArgumentException("External metadata needs its trust key, release and observation budget");
         }
         var roles = VerifiedRoleDeployment.verifiedExternalTableMetadata(
                 key.orElseThrow(), manifest.orElseThrow(), coordinator);
         long budget = readObservationBudget(settings.orElseThrow());
+        boolean signedInventory = roles.values().stream().anyMatch(verified -> verified.externalMetadataArtifact()
+                .orElseThrow().immutableInventorySha256().isPresent());
+        if (signedInventory != inventories.isPresent()) {
+            throw new IOException("External Iceberg read inventory requires its signed protected deployment directory");
+        }
         return new TrustedExternalTableMetadataRelease(
-                enrollment(roles, TrustedReleaseRole.ICEBERG_EXTERNAL_METADATA, budget),
-                enrollment(roles, TrustedReleaseRole.PAIMON_EXTERNAL_METADATA, budget),
-                enrollment(roles, TrustedReleaseRole.ICEBERG_OSS_EXTERNAL_METADATA, budget),
-                enrollment(roles, TrustedReleaseRole.PAIMON_OSS_EXTERNAL_METADATA, budget));
+                enrollment(roles, TrustedReleaseRole.ICEBERG_EXTERNAL_METADATA, budget, inventories),
+                enrollment(roles, TrustedReleaseRole.PAIMON_EXTERNAL_METADATA, budget, inventories),
+                enrollment(roles, TrustedReleaseRole.ICEBERG_OSS_EXTERNAL_METADATA, budget, inventories),
+                enrollment(roles, TrustedReleaseRole.PAIMON_OSS_EXTERNAL_METADATA, budget, inventories));
     }
 
     private static Optional<Enrollment> enrollment(Map<TrustedReleaseRole, TrustedReleaseEvidence.VerifiedRole> roles,
-            TrustedReleaseRole role, long budget) {
-        return Optional.ofNullable(roles.get(role)).map(verified -> new Enrollment(verified, budget));
+            TrustedReleaseRole role, long budget, Optional<Path> inventories) throws IOException {
+        var verified = roles.get(role);
+        if (verified == null) return Optional.empty();
+        var document = inventories.isPresent() ? ExternalIcebergInventoryFiles.load(inventories.orElseThrow(), verified)
+                : Optional.<ExternalIcebergInventoryFiles.Document>empty();
+        return Optional.of(new Enrollment(verified, budget, document));
     }
 
     private static long readObservationBudget(Path file) throws IOException {
@@ -83,9 +93,19 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
     }
 
     /** Explicit host observation budget supplied by the trusted role owner, not inferred from JVM heap. */
-    public record Enrollment(TrustedReleaseEvidence.VerifiedRole verified, long totalObservationBytes) {
+    public record Enrollment(TrustedReleaseEvidence.VerifiedRole verified, long totalObservationBytes,
+            Optional<ExternalIcebergInventoryFiles.Document> inventory) {
+        public Enrollment(TrustedReleaseEvidence.VerifiedRole verified, long totalObservationBytes) {
+            this(verified, totalObservationBytes, Optional.empty());
+        }
+
         public Enrollment {
             Objects.requireNonNull(verified);
+            Objects.requireNonNull(inventory);
+            if (!inventory.map(ExternalIcebergInventoryFiles.Document::sha256).equals(
+                    verified.externalMetadataArtifact().orElseThrow().immutableInventorySha256())) {
+                throw new IllegalArgumentException("External Iceberg proof differs from its deployed inventory");
+            }
             if (totalObservationBytes < 2
                     || totalObservationBytes > 2 * ExternalTableMetadataFormat.MAX_OBSERVATION_BYTES) {
                 throw new IllegalArgumentException("External metadata requires an explicit positive observation limit");
@@ -112,7 +132,7 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
             qualifications.put(cohort, new ExternalTableMetadataControl.Qualification(cohort,
                     verified.observedArtifacts().coordinatorSha256(), artifact.qualificationEvidenceSha256(),
                     artifact.serviceArtifactSha256(), artifact.loaderClosureSha256(),
-                    enrollment.totalObservationBytes()));
+                    enrollment.totalObservationBytes(), enrollment.inventory()));
         });
         otherRoles.forEach(proof -> requireSameCoordinator(original, proof));
         return new Roles(original.observedArtifacts().coordinatorSha256(), Map.copyOf(qualifications));
