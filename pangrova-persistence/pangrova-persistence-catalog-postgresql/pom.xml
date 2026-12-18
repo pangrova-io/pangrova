@@ -42,4 +42,25 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-filesystem-oss</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.awaitility</groupId><artifactId>awaitility</artifactId><scope>test</scope></dependency>
     </dependencies>
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>publish-external-iceberg-encoding-fixture</id>
+                        <phase>test-compile</phase>
+                        <goals><goal>test-jar</goal></goals>
+                        <configuration>
+                            <classifier>external-iceberg-fixture</classifier>
+                            <includes>
+                                <include>org/pangrova/persistence/catalog/postgresql/source/ExternalIcebergInventoryFixture.class</include>
+                            </includes>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
 </project>

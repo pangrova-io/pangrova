@@ -613,6 +613,7 @@ artifacts:
       pangrova-filesystem-s3: compile
       pangrova-generation-codec: compile
       pangrova-indexing-api: compile
+      pangrova-persistence-catalog-postgresql: test
       pangrova-persistence-file-api: test
       pangrova-persistence-query-api: compile
       pangrova-protocol: compile
@@ -640,6 +641,7 @@ artifacts:
         - pangrova-filesystem-s3
         - pangrova-generation-codec
         - pangrova-indexing-api
+        - pangrova-persistence-catalog-postgresql
         - pangrova-persistence-file-api
         - pangrova-persistence-query-api
         - pangrova-protocol

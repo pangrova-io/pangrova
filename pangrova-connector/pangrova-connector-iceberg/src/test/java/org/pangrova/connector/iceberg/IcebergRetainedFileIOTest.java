@@ -46,6 +46,7 @@ import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.connector.iceberg.read.IcebergEqualityKeyFields;
+import org.pangrova.persistence.catalog.postgresql.source.ExternalIcebergInventoryFixture;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -360,6 +361,7 @@ class IcebergRetainedFileIOTest {
         var format = new IcebergExternalTableMetadataFormat();
         var metadata = format.observe(selection, reader);
         format.verifyReadClosure(selection, metadata, source.sequenceNumber(), roster, reader);
+        assertMeasuredInventoryParity(selection, metadata, source.sequenceNumber(), roster);
         var missing = new LinkedHashMap<>(roster);
         missing.remove(fixture.equalityUri());
         assertThatThrownBy(() -> format.verifyReadClosure(selection, metadata, source.sequenceNumber(), missing, reader))
@@ -367,6 +369,36 @@ class IcebergRetainedFileIOTest {
         assertThatThrownBy(() -> format.verifyReadClosure(selection, metadata, source.sequenceNumber(), roster,
                 (uri, limit) -> { throw new IOException("External metadata exceeds fixture read budget"); }))
                 .hasMessageContaining("External metadata exceeds fixture read budget");
+    }
+
+    private static void assertMeasuredInventoryParity(ExternalTableMetadataFormat.Selection selection,
+            ExternalTableMetadataFormat.Observation observation, long sequence,
+            Map<String, ExternalTableMetadataFormat.MetadataReceipt> roster) throws IOException {
+        var deployment = new SourceCatalogDeployment("lake", "sdk-fixture", 1);
+        var key = new SourceTableKey("tenant", new SchemaTableName("db", "tbl"));
+        String registration = "test-only-observed-roster";
+        var measured = List.copyOf(roster.values());
+        var encoded = ExternalIcebergInventoryFixture.encodeObserved(
+                deployment, key, registration, selection, observation, sequence, measured);
+        String digest = Sha256Digests.sha256Hex(encoded);
+        var permuted = new ArrayList<>(measured);
+        java.util.Collections.reverse(permuted);
+        assertThat(ExternalIcebergInventoryFixture.encodeObserved(
+                deployment, key, registration, selection, observation, sequence, permuted)).isEqualTo(encoded);
+        assertThat(ExternalIcebergInventoryFixture.verifiedMembers(encoded, digest))
+                .containsExactlyInAnyOrderElementsOf(measured);
+
+        var member = measured.stream().filter(receipt -> !observation.receipts().contains(receipt))
+                .findFirst().orElseThrow();
+        int index = permuted.indexOf(member);
+        var revision = member.revision();
+        permuted.set(index, new ExternalTableMetadataFormat.MetadataReceipt(member.uri(),
+                new ExactObjectRevision(revision.provider(), revision.scopeSha256(), revision.objectKey(),
+                        "different-version", revision.sizeBytes()), member.sha256()));
+        var changed = ExternalIcebergInventoryFixture.encodeObserved(
+                deployment, key, registration, selection, observation, sequence, permuted);
+        assertThatThrownBy(() -> ExternalIcebergInventoryFixture.verifiedMembers(changed, digest))
+                .hasMessageContaining("differs from its signed document");
     }
 
     private void assertOriginalContent(IcebergRetainedFileIO io, SnapshotFixture fixture) throws IOException {
