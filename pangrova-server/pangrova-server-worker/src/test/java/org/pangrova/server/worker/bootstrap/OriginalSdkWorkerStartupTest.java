@@ -21,7 +21,9 @@ class OriginalSdkWorkerStartupTest {
         Path plugins = Files.createDirectory(root.resolve("plugins"));
         Path paimonDrafts = Files.createDirectory(root.resolve("paimon-drafts"));
         Path icebergDrafts = Files.createDirectory(root.resolve("iceberg-drafts"));
-        var paimon = Optional.of(new WorkerCatalogRuntime.OriginalPaimonRole(paimonDrafts, 4096));
+        var scope = new org.pangrova.protocol.catalog.PaimonOriginalWriteQualification(
+                java.util.Set.of("PAIMON211:ISSUED_WRITE_V1:" + "a".repeat(64)), "b".repeat(64));
+        var paimon = Optional.of(new WorkerCatalogRuntime.OriginalPaimonRole(paimonDrafts, 4096, scope));
         var iceberg = Optional.of(new WorkerCatalogRuntime.OriginalIcebergRole(icebergDrafts, 8192));
         try (var ca = new TestTlsAuthority(root)) {
             var identity = ca.issue("worker", "worker.example.test", false);

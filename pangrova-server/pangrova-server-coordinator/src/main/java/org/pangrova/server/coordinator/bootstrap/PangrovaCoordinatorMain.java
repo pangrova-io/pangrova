@@ -16,6 +16,7 @@ import org.pangrova.scheduler.api.resource.SpillBudget;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.VerifiedRealtimeDeployment;
+import org.pangrova.server.bootstrap.VerifiedPaimonWriteDeployment;
 import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
@@ -70,8 +71,11 @@ public final class PangrovaCoordinatorMain {
             CoordinatorBootstrapConfig config = buildBootstrapConfig(pangrovaConfig);
             validateProductionInternalAuth(config);
             logSecurityPosture(pangrovaConfig);
-            var release = loadRelease(args, VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class));
-            CoordinatorBootstrap bootstrap = configuredBootstrap(pangrovaConfig, config, java.util.Optional.empty(),
+            var coordinatorArtifact = VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class);
+            var release = loadRelease(args, coordinatorArtifact);
+            var paimon = VerifiedPaimonWriteDeployment.coordinator(args, coordinatorArtifact)
+                    .map(role -> new PaimonOriginalSdkWriteDeployment(role.qualification()::supports, role.drafts()));
+            CoordinatorBootstrap bootstrap = configuredBootstrap(pangrovaConfig, config, paimon,
                     java.util.Optional.empty(), release);
             DatasetReleaseDeployment.loadBlobFlight(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class), release.datasets())
@@ -81,7 +85,6 @@ public final class PangrovaCoordinatorMain {
             CoordinatorRetainedStageFileDeployment.load(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
                     .ifPresent(bootstrap::configureRetainedStageFileRead);
-            var coordinatorArtifact = VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class);
             var originalResult = CoordinatorOriginalResultRelease.load(args, coordinatorArtifact);
             originalResult.ifPresent(bootstrap::configureOriginalResultContinuation);
             CoordinatorOriginalAdaptiveRelease.load(args, coordinatorArtifact, originalResult)

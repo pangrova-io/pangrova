@@ -207,6 +207,25 @@ sign `OFFICIAL_INDEX_SELECTED_READ` separately with the exact profile and
 reader ID. The Coordinator checks the live registered process and holds
 the publication until query tasks have drained.
 
+## Authoritative Paimon writes
+
+To enable issued SDK writes on an active Paimon serving catalog with
+`metastore=pangrova`, provision the Coordinator and each participating Worker
+with separate absolute path arguments `--paimon-write-trust-key`,
+`--paimon-write-release` and `--paimon-write-drafts`. The directory must already
+exist, be writable and belong to that process. Provision authenticated tenancy,
+durable metadata, HA, isolated connectors and the registered file custody mTLS
+roster before startup. A partial deployment fails startup. Omitting all three
+arguments leaves this role disabled.
+
+The release must contain only the independently signed
+`PAIMON_ORIGINAL_SDK_WRITE` proof. Its 1–32 scopes use
+`PaimonOriginalWriteQualification.cohort` over the exact catalog name,
+incarnation, revision, configuration fingerprint and tenant. Issue fresh
+evidence after changing any of those values. Both processes verify their
+artifacts. Each SQL write still needs authorization and the original query's
+durable task admission. Compaction and snapshot history require separate roles.
+
 ## Qualified Paimon compaction
 
 The distributed Paimon COMPACT deployment is opt-in through the Coordinator role

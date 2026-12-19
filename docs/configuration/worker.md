@@ -24,6 +24,17 @@ A failed HTTP startup releases acquired endpoint resources and preserves the
 original startup exception, with cleanup failures suppressed. An unstarted Jetty
 context is stopped directly instead of attempting graceful request drain.
 
+## Authoritative Paimon writes
+
+For [issued Paimon writes](coordinator.md#authoritative-paimon-writes), supply the same
+trust key and release as the Coordinator, a dedicated writable local directory
+via `--paimon-write-drafts`, and the absolute Coordinator artifact path via
+`--paimon-write-coordinator-artifact`. Configure the isolated plugin directory
+and the registered file custody mTLS channel. The Worker verifies the running
+artifact and Native inventory before registration and checks the original
+catalog revision and tenant on each issued task. The draft spool limit is
+1 GiB per task. Enabling the compaction stage alone grants no write role.
+
 ## Paimon snapshot history
 
 For S3 snapshot history, provision the independent `PAIMON_SNAPSHOT_HISTORY`

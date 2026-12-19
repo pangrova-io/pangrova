@@ -10,6 +10,7 @@ import org.pangrova.config.constants.WorkerOptions;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.VerifiedRealtimeDeployment;
+import org.pangrova.server.bootstrap.VerifiedPaimonWriteDeployment;
 import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
 import org.pangrova.worker.dataset.NativeRealtimeHistoryControl;
 import org.pangrova.protocol.catalog.LanceOssBlobReadQualification;
@@ -44,8 +45,11 @@ public final class PangrovaWorkerMain {
             PangrovaConfiguration pangrovaConfig = ServerConfigurationLoader.load(args, CLASSPATH_DEFAULT);
             WorkerBootstrapConfig config = buildBootstrapConfig(pangrovaConfig);
             validateProductionConfig(config);
-            var history = VerifiedRealtimeDeployment.workerHistory(args,
-                    VerifiedRoleDeployment.runningArtifact(PangrovaWorkerMain.class));
+            var workerArtifact = VerifiedRoleDeployment.runningArtifact(PangrovaWorkerMain.class);
+            var history = VerifiedRealtimeDeployment.workerHistory(args, workerArtifact);
+            var paimon = VerifiedPaimonWriteDeployment.worker(args, workerArtifact)
+                    .map(role -> new org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole(
+                            role.drafts(), 1024L * 1024 * 1024, role.qualification()));
             var lancePlanner = LancePlanningReleaseDeployment.load(args);
             var lanceFinalizer = LanceFinalizationReleaseDeployment.loadConfigured(args, pangrovaConfig);
             var exactStage = FrozenStageWorkerReleaseDeployment.load(args, pangrovaConfig, config.fileStorageConfig());
@@ -57,7 +61,7 @@ public final class PangrovaWorkerMain {
             try {
                 var datasets = WorkerDatasetReleaseDeployment.loadForStartup(args,
                         bootstrap::prepareLocalAdmissionIdentity);
-                installConfiguredRoles(pangrovaConfig, bootstrap, java.util.Optional.empty(),
+                installConfiguredRoles(pangrovaConfig, bootstrap, paimon,
                         java.util.Optional.empty(), history, datasets.retainedBlob(),
                         datasets.indexRoles(config.workerId()), datasets.paimonLogical(),
                         exactStage.map(TrustedFrozenStageReadWorkerRelease.Enrollment::preparation),

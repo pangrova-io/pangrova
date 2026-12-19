@@ -101,7 +101,8 @@ public final class TrustedReleaseEvidence {
                 case NATIVE_INDEX_VERSIONED_OUTPUT, NATIVE_INDEX_VERSIONED_READ, NATIVE_INDEX_EXACT_RETIREMENT,
                         OFFICIAL_INDEX_RETAINED_CREATE_PAIR, OFFICIAL_SCALAR_INDEX_BUILD,
                         OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_SCALAR_INDEX_SELECTED_READ -> 1;
-                case PAIMON_OSS_LOGICAL_READ, PAIMON_SNAPSHOT_HISTORY, ICEBERG_RETAINED_EQUALITY_READ,
+                case PAIMON_OSS_LOGICAL_READ, PAIMON_SNAPSHOT_HISTORY, PAIMON_ORIGINAL_SDK_WRITE,
+                        ICEBERG_RETAINED_EQUALITY_READ,
                         ICEBERG_RETAINED_MIXED_READ, ICEBERG_V161_OSS_READ_PLANNING -> 32;
                 case LANCE_OSS_SELECTED_PARTITION_READ, LANCE_OSS_ORDINARY_OVERWRITE -> 32;
                 case ICEBERG_EXTERNAL_METADATA, PAIMON_EXTERNAL_METADATA,
@@ -145,6 +146,10 @@ public final class TrustedReleaseEvidence {
             if (role == TrustedReleaseRole.LANCE_OSS_ORDINARY_OVERWRITE && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("LANCE:OSS:ORDINARY_OVERWRITE_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Expected independent Lance OSS ordinary overwrite cohorts");
+            }
+            if (role == TrustedReleaseRole.PAIMON_ORIGINAL_SDK_WRITE && !cohorts.stream()
+                    .allMatch(org.pangrova.protocol.catalog.PaimonOriginalWriteQualification::valid)) {
+                throw new IllegalArgumentException("Expected independent Paimon issued write cohorts");
             }
             if (role == TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("PAIMON211:S3:ACCEPTED_HISTORY_V2:[0-9a-f]{64}"))) {

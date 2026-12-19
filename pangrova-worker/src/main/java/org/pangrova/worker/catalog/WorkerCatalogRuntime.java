@@ -3,6 +3,7 @@ package org.pangrova.worker.catalog;
 import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.protocol.catalog.PaimonOriginalWriteQualification;
 import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
 import org.pangrova.protocol.source.RealtimeEventOutputCodec;
 import org.pangrova.worker.catalog.WorkerCatalogRegistry.CatalogEntry;
@@ -90,8 +91,9 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     /** Explicit independent plugin role; no role is inferred from ordinary file transport. */
     @Internal
-    public record OriginalPaimonRole(Path drafts, long spoolLimit) {
+    public record OriginalPaimonRole(Path drafts, long spoolLimit, PaimonOriginalWriteQualification qualification) {
         public OriginalPaimonRole {
+            java.util.Objects.requireNonNull(qualification);
             if (drafts == null || !drafts.isAbsolute() || spoolLimit <= 0) {
                 throw new IllegalArgumentException("Expected owned original Paimon draft bounds");
             }
@@ -446,7 +448,16 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
+    /** Check the actual Worker before registration, independently of the offline release inventory. */
+    public void requirePaimonWriteInventory(String inventory) {
+        configuredPaimon.ifPresent(configured -> configured.role().qualification().requireInventory(inventory));
+    }
+
     private void bindIssuedPaimon(String taskId, TaskRequest request, CatalogExecutionBinding catalog, String tenant) {
+        if (configuredPaimon.isPresent()
+                && !configuredPaimon.orElseThrow().role().qualification().supports(catalog, tenant)) {
+            throw new IllegalArgumentException("Paimon issued task is outside its accepted catalog and tenant");
+        }
         var lease = catalogs.acquirePrivateDeclaration(catalog, tenant);
         boolean bound = false;
         try {
