@@ -89,6 +89,32 @@ class RealtimeHistoryOriginalCallerTest {
         assertTrue(verify(caller, new QualifiedTableName("lake", "raw", "other"), valid).isEmpty());
     }
 
+    @Test
+    void controlsAdvanceCoverageOnlyAfterExactSourceAndTenantChecks() {
+        var caller = new QuerySession("controls", Map.of(),
+                new UserIdentity("owner", Set.of(), Map.of(), Instant.EPOCH), "tenant", Optional.empty(),
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(), false,
+                java.util.OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+        var name = new QualifiedTableName("lake", "raw", "events");
+        var first = batch("first", 0, 0, "source", "tenant");
+        var last = batch("last", 0, 2, "source", "tenant");
+        var control = batch("control", 0, 1, "source", "tenant", true);
+        assertTrue(verify(caller, name, List.of(control)).isEmpty());
+        assertEquals(List.of("first"), verify(caller, name, List.of(first, control)).stream()
+                .map(TrainingDatasetReadService.CommittedBatch::executionId).toList());
+        assertEquals(List.of("first", "last"), verify(caller, name, List.of(first, control, last)).stream()
+                .map(TrainingDatasetReadService.CommittedBatch::executionId).toList());
+        for (var invalid : List.of(batch("control", 0, 1, "other", "tenant", true),
+                batch("control", 0, 1, "source", "other", true),
+                batch("control", 0, 3, "source", "tenant", true))) {
+            assertTrue(verify(caller, name, List.of(first, invalid, last)).isEmpty());
+        }
+        var definition = new TrainingDatasetDefinitionValidator.SourceSelector(name, "2");
+        org.junit.jupiter.api.Assertions.assertThrows(org.pangrova.common.exception.PangrovaException.class,
+                () -> TrainingDatasetStatementService.requireOriginalHistoryReceipt(caller, definition, control));
+    }
+
     private static List<TrainingDatasetReadService.CommittedBatch> verify(QuerySession caller, QualifiedTableName table,
             List<WriteCommitReceipt> receipts) {
         var selected = receipts.stream().map(receipt -> new CdcWriteCheckpoint(receipt.queryId(),
@@ -98,9 +124,16 @@ class RealtimeHistoryOriginalCallerTest {
     }
 
     private static WriteCommitReceipt batch(String id, int partition, long start, String physical, String tenant) {
+        return batch(id, partition, start, physical, tenant, false);
+    }
+
+    private static WriteCommitReceipt batch(String id, int partition, long start, String physical,
+            String tenant, boolean controlOnly) {
         var range = new CdcSourceCommitIdentity.OffsetRange("events", partition, start, start + 1);
+        int count = controlOnly ? 0 : 1;
         var evidence = new CdcCommitEventTimeEvidence("events", List.of(
-                new CdcCommitEventTimeEvidence.RangeEvidence(range, 1, 0, 1, 1, Optional.empty(), Optional.empty())));
+                new CdcCommitEventTimeEvidence.RangeEvidence(range, 1, 1 - count, count, count,
+                        Optional.empty(), Optional.empty())));
         var source = new CdcSourceCommitIdentity("stream", "checkpoint", List.of(range), Optional.of(evidence),
                 Optional.empty(), Optional.of(new CdcSourceIncarnation("kafka", physical)));
         return new WriteCommitReceipt(id, tenant, "lake", "raw.events", RealtimeCdcOutputHandle.MODE, 2,

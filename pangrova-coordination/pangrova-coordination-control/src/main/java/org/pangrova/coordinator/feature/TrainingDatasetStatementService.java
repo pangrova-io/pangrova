@@ -362,7 +362,12 @@ public final class TrainingDatasetStatementService {
         if (receipt.baseSnapshotId() != source.snapshotId() || !matchesHistorySource(session, source.name(), receipt)) {
             throw invalid("Original committed event receipt differs from the retained Dataset source");
         }
-        return receipt.cdcSource();
+        var sourceIdentity = receipt.cdcSource();
+        if (sourceIdentity.eventTimeEvidence().orElseThrow().ranges().stream()
+                .noneMatch(range -> range.decodedEnvelopes() > 0)) {
+            throw invalid("A control-only checkpoint cannot be pinned as an event batch");
+        }
+        return sourceIdentity;
     }
 
     static boolean matchesHistorySource(QuerySession session,

@@ -52,6 +52,8 @@ final class CommittedEventHistory {
                 var previous = next.put(key, range.endOffset());
                 if (previous != null && previous.longValue() != range.startOffset()) return List.of();
             }
+            // A verified control-only interval advances offsets but has neither a stage nor a read version.
+            if (checkpoint.provenEmptyEvents()) continue;
             result.add(new TrainingDatasetReadService.CommittedBatch(checkpoint.queryId(),
                     found.orElseThrow().baseSnapshotId()));
         }

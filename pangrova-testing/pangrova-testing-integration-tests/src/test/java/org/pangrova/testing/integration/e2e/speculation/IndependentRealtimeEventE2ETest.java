@@ -106,8 +106,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     assertThat(unpinned.exitCode()).isNotZero();
                     assertThat(unpinned.errors() + unpinned.output()).contains("immutable retained shard selection");
                     verifyFrozenHistory(processes, s3, original, wal, broker, directory);
-                    sendRecord(broker, RECORD.replace("original event", "x".repeat(131072)), 2);
-                    await("over-budget event fences its revision without a third commit")
+                    sendRecord(broker, RECORD.replace("original event", "x".repeat(131072)), 3);
+                    await("over-budget event fences its revision without a fourth commit")
                             .atMost(Duration.ofSeconds(90)).untilAsserted(() -> verifyQuotaFence(processes));
                     try (var client = processes.coordinatorClientBuilder().build()) {
                         verifyCapacity(client, "FAILED", "INACTIVE");
@@ -189,6 +189,15 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                         version.manifestSha256(), candidate.checkpoint().planSha256(),
                         candidate.checkpoint().memberId());
             }
+            sendRecord(broker, null, 1);
+            await("control-only Kafka tombstone commits and advances ACK without a physical stage")
+                    .atMost(Duration.ofSeconds(90)).untilAsserted(() -> controlReceipt(processes));
+            var control = controlReceipt(processes);
+            assertThat(datasets.retainedHistorySource("orders_stream")).isEqualTo(source);
+            var interval = mapper.createObjectNode().put("firstExecutionId", original.execution())
+                    .put("lastExecutionId", control);
+            String rangePath = "/v1/training-datasets/retained-history/sources/orders_stream/range";
+            assertThat(api.request("POST", rangePath, interval).statusCode()).isEqualTo(404);
             CdcJournalCompletionFault.holdSuccessor(processes);
             try (var reader = processes.metadataDataSource().getConnection()) {
                 reader.setAutoCommit(false);
@@ -224,6 +233,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     candidate.checkpoint(), wal.eventId());
             var latest = datasets.retainedHistorySource("orders_stream");
             assertThat(latest.originalCommitExecutionId()).isEqualTo(verifySuccessor(processes, original));
+            interval.put("firstExecutionId", control).put("lastExecutionId", latest.originalCommitExecutionId());
+            assertThat(api.request("POST", rangePath, interval).statusCode()).isEqualTo(404);
             retainOriginalVersions(s3);
             verifyCommittedHead(datasets, latest, definition, wal, timeout, processes, directory);
             verifyCommittedRange(processes, datasets, source, latest, definition, wal, directory);
@@ -539,7 +550,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
     private static void sendRecord(String broker, String payload, long offset) throws Exception {
         try (var producer = new KafkaProducer<String, String>(Map.of("bootstrap.servers", broker,
                 "key.serializer", StringSerializer.class.getName(), "value.serializer", StringSerializer.class.getName()))) {
-            var record = producer.send(new ProducerRecord<>(TOPIC, null, payload)).get(30, TimeUnit.SECONDS);
+            String key = payload == null ? "{\"id\":42}" : null;
+            var record = producer.send(new ProducerRecord<>(TOPIC, key, payload)).get(30, TimeUnit.SECONDS);
             assertThat(record.offset()).isEqualTo(offset);
         }
     }
@@ -564,23 +576,49 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             await("the scheduler loses both fresh Worker heartbeats").atMost(Duration.ofSeconds(40))
                     .pollInterval(Duration.ofSeconds(1))
                     .untilAsserted(() -> verifyCapacity(client, "RUNNING", "BACKPRESSURED"));
-            sendRecord(broker, RECORD.replace("original event", "later event"), 1);
+            sendRecord(broker, RECORD.replace("original event", "later event"), 2);
             // Cross a full maintenance interval while the broker holds an unacknowledged successor.
             await("the source offset and publication count stay fixed under pressure")
                     .during(Duration.ofSeconds(6)).atMost(Duration.ofSeconds(12))
                     .pollInterval(Duration.ofSeconds(1)).untilAsserted(() -> {
-                        assertThat(verifyReceipt(processes, "COMMITTED", 1)).isEqualTo(original);
+                        assertThat(verifyReceipt(processes, "COMMITTED", 2)).isEqualTo(original);
                         try (var connection = processes.metadataDataSource().getConnection();
                                 var statement = connection.createStatement();
                                 var rows = statement.executeQuery(
                                         "SELECT count(*) FROM write_commit_receipts WHERE cdc_stream_id='orders_stream'")) {
                             assertThat(rows.next()).isTrue();
-                            assertThat(rows.getLong(1)).isOne();
+                            assertThat(rows.getLong(1)).isEqualTo(2);
                         }
                     });
             verifyCapacity(client, "RUNNING", "BACKPRESSURED");
         } finally {
             processes.reports().setMembershipUnavailable(false);
+        }
+    }
+
+    private static String controlReceipt(IndependentLocalProcesses processes) throws Exception {
+        try (var connection = processes.metadataDataSource().getConnection();
+                var statement = connection.prepareStatement("""
+                        SELECT r.query_id, o.committed_offset, r.cdc_event_time_evidence->'ranges'->0 AS evidence,
+                               (SELECT count(*) FROM write_commit_reserved_objects s WHERE s.execution_id=r.query_id
+                                AND s.realtime_event_slot IS NOT NULL)
+                        FROM write_commit_receipts r JOIN ingestion_stream_offsets o ON o.stream_name=r.cdc_stream_id
+                        WHERE r.state='COMMITTED' AND r.cdc_stream_id='orders_stream' AND r.cdc_write
+                          AND o.topic=? AND o.partition_id=0 AND (r.cdc_offset_ranges->0->>'startOffset')::bigint=1
+                          AND (r.cdc_offset_ranges->0->>'endOffset')::bigint=2
+                        """)) {
+            statement.setString(1, TOPIC);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getLong(2)).isEqualTo(2);
+                var evidence = org.pangrova.common.json.JsonMapperFactory.shared().readTree(rows.getString(3));
+                assertThat(evidence.path("controlRecords").asLong(-1)).isOne();
+                assertThat(evidence.path("decodedEnvelopes").asLong(-1)).isZero();
+                assertThat(rows.getLong(4)).isZero();
+                String id = rows.getString(1);
+                assertThat(rows.next()).isFalse();
+                return id;
+            }
         }
     }
 
@@ -601,7 +639,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             try (var rows = statement.executeQuery()) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getString(1)).isEqualTo(original.shard());
-                assertThat(rows.getLong(2)).isEqualTo(2);
+                assertThat(rows.getLong(2)).isEqualTo(3);
                 String execution = rows.getString(3);
                 assertThat(rows.next()).isFalse();
                 return execution;
@@ -623,8 +661,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 assertThat(rows.getString(1)).isEqualTo("FAILED");
                 assertThat(rows.getLong(2)).isOne();
                 assertThat(rows.getString(3)).contains("staging budget");
-                assertThat(rows.getLong(4)).isEqualTo(2);
-                assertThat(rows.getLong(5)).isEqualTo(2);
+                assertThat(rows.getLong(4)).isEqualTo(3);
+                assertThat(rows.getLong(5)).isEqualTo(3);
                 assertThat(rows.next()).isFalse();
             }
         }
@@ -718,7 +756,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             event.update(new byte[Long.BYTES + Integer.BYTES]);
             eventId = HexFormat.of().formatHex(event.digest());
             var successor = partitionDigest("pangrova.realtime-event.v1", provider, source);
-            successor.update(ByteBuffer.allocate(Long.BYTES + Integer.BYTES).putLong(1L).putInt(0).array());
+            successor.update(ByteBuffer.allocate(Long.BYTES + Integer.BYTES).putLong(2L).putInt(0).array());
             successorId = HexFormat.of().formatHex(successor.digest());
             assertThat(root.getVector("event_id").getObject(0).toString()).isEqualTo(eventId);
             byte[] digest = partitionDigest("pangrova.realtime-shard.v1", provider, source).digest();

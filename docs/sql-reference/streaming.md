@@ -193,11 +193,20 @@ is stored. Restart uses the provider identifier recorded with that definition.
 ### Read the latest committed event batch
 
 Use a separate read version to sample a stream while keeping an older
-training version unchanged. The head is the latest **committed batch**
-at the Coordinator's journal lookup for the current tenant and stream
-generation. It excludes pending writes and earlier batches. Each request
-selects one commit even when ingestion continues during planning or export.
-An unqualified SQL scan of an event table remains unavailable.
+training version unchanged. The head is the latest **committed batch with
+decoded events** at the Coordinator's journal lookup for the current tenant
+and stream generation. It excludes pending writes. Each request selects one
+commit even when ingestion continues during planning or export. An unqualified
+SQL scan of an event table remains unavailable.
+
+A committed interval containing only control records, such as Debezium
+tombstones, still advances the source offset. Its original receipt proves
+zero decoded events, so it creates no readable stage or Dataset version.
+The Coordinator verifies trailing control receipts together with the latest
+event batch before returning that batch. A stream with no committed events
+returns HTTP 404 for source discovery and head pinning. An explicit enrollment
+of a control-only execution fails validation before any version is created.
+Missing evidence never counts as proof of an empty interval.
 
 This operation uses the same S3 retention, role, access and budget
 requirements as [frozen history](#freeze-a-committed-event-batch-for-training).
@@ -213,7 +222,7 @@ Supply only `definition`, a single-source `SNAPSHOT` definition with the
 projection, schema, lineage and `retention_until_epoch_ms`. Omit
 `source_snapshots` and `originalCommitExecutionId`. The Coordinator supplies
 both from the same authorized receipt. Keep the returned `source` and
-`history` together. A stream without a committed batch has no head.
+`history` together.
 
 In Java or JDBC, call `datasets.pinRealtimeHead(id, stream, definition, timeout)`
 and pass the returned `history()` to `exportHistoryStageArrowIpc` and
@@ -246,10 +255,18 @@ Java and JDBC expose `datasets.retainedHistoryRange(stream, first, last, timeout
 where `first` is an `Optional<String>`. The [CLI](../getting-started/clients/cli.md#list-committed-batches)
 prints the ordered list of sources.
 
-Each request covers up to 64 batches. A larger interval fails without
-returning a partial list. Choose closer recorded boundaries to narrow it.
-Unknown or reversed boundaries, changes of physical source, and discontinuous
-ranges within the same topic partition produce no readable interval.
+Both range and head lookups verify up to 64 committed receipts, including
+control-only intervals. A larger interval fails without returning a partial
+list. Choose closer recorded boundaries to narrow a range. Explicit endpoints
+must identify committed event batches. An unknown, control-only or reversed
+endpoint returns HTTP 404. A change of physical source or a gap between
+admitted intervals on one partition also prevents reading the range.
+
+Each control-only receipt still participates in tenant, source and continuity
+checks. Only batches with decoded events receive an ordinal, count toward
+`batchCount` and use a read version. For example, two event batches separated
+by a control-only commit use versions 1 and 2 when the first version is 1.
+A stage in a readable batch can still produce zero rows after projection.
 Discovery requires the same table read and metadata access as head selection.
 It provides no storage grants. Each subsequent enrollment and stage read
 checks the original authorization and retained S3 object versions.

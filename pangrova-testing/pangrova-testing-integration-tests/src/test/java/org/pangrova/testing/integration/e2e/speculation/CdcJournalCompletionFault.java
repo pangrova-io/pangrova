@@ -55,7 +55,7 @@ final class CdcJournalCompletionFault {
                    AND EXISTS (SELECT FROM write_commit_receipts WHERE cdc_stream_id='orders_stream'
                     AND state='PENDING')
                    AND (SELECT committed_offset FROM ingestion_stream_offsets
-                    WHERE stream_name='orders_stream' AND partition_id=0)=1
+                    WHERE stream_name='orders_stream' AND partition_id=0)=2
                 """)) {
             return result.next() && result.getBoolean(1);
         }

@@ -138,6 +138,12 @@ public interface WriteCommitJournal extends WriteCommitOutbox {
      */
     Optional<CdcWriteCheckpoint> findCommittedCdcCheckpoint(String tenantId, String streamId, String sourceEpoch);
 
+    /**
+     * Latest committed event-bearing receipt and its trailing control-only receipts in commit order.
+     * Verify the whole suffix before disclosing its first batch. This never selects an ACK position.
+     */
+    List<CdcWriteCheckpoint> committedCdcEventHead(String tenantId, String streamId, String sourceEpoch);
+
     /** Maximum number of complete receipts in one immutable history range. Never truncate at this bound. */
     int MAX_CDC_HISTORY_BATCHES = 64;
 

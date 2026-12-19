@@ -5,6 +5,7 @@ import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
@@ -99,6 +100,34 @@ class InMemoryWriteCommitJournalTest {
                 first.queryId())).isEmpty();
         assertThat(journal.committedCdcRange("other", "orders", "epoch-1", Optional.empty(), next.queryId()))
                 .isEmpty();
+    }
+
+    @Test
+    void committedEventHeadIncludesControlsForVerificationWithoutMovingTheAckFrontier() throws Exception {
+        var journal = new InMemoryWriteCommitJournal();
+        for (int i = 0; i < 5; i++) {
+            boolean data = i == 1 || i == 4;
+            var range = new CdcSourceCommitIdentity.OffsetRange("source", 0, i, i + 1);
+            var observed = new CdcCommitEventTimeEvidence("debezium-json", List.of(
+                    new CdcCommitEventTimeEvidence.RangeEvidence(range, 1, data ? 0 : 1, data ? 1 : 0,
+                            data ? 1 : 0, Optional.empty(), Optional.empty())));
+            var source = new CdcSourceCommitIdentity("orders", "orders-v1", List.of(range), Optional.of(observed),
+                    Optional.empty(), Optional.of(new org.pangrova.common.cdc.CdcSourceIncarnation("kafka", "origin")));
+            var current = intent("b-" + i, source);
+            journal.recordIntent(current);
+            journal.markCommitted(current.queryId());
+            var head = journal.committedCdcEventHead("tenant", "orders", "orders-v1");
+            assertThat(journal.findCommittedCdcCheckpoint("tenant", "orders", "orders-v1").orElseThrow().queryId())
+                    .isEqualTo(current.queryId());
+            if (i == 0) assertThat(head).isEmpty();
+            if (i == 3) {
+                assertThat(head).extracting(entry -> entry.queryId()).containsExactly("b-1", "b-2", "b-3");
+                assertThat(head).extracting(entry -> entry.provenEmptyEvents()).containsExactly(false, true, true);
+            }
+            if (i == 4) assertThat(head).extracting(entry -> entry.queryId()).containsExactly("b-4");
+        }
+        assertThat(journal.committedCdcEventHead("other", "orders", "orders-v1")).isEmpty();
+        assertThat(journal.committedCdcEventHead("tenant", "orders", "orders-v2")).isEmpty();
     }
 
     @Test

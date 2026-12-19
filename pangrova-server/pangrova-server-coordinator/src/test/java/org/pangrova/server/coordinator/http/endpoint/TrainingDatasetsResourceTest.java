@@ -213,8 +213,11 @@ class TrainingDatasetsResourceTest {
         var range = TrainingDatasetsResource.historyRange(interval, List.of(first, last));
         assertThat(range.batchCount()).isEqualTo(2);
         assertThat(range.batches()).extracting(TrainingDatasetsResource.HistoryBatch::ordinal).containsExactly(0, 1);
-        assertThatThrownBy(() -> TrainingDatasetsResource.historyRange(interval, List.of(last, first)))
-                .isInstanceOf(jakarta.ws.rs.NotFoundException.class);
+        for (var unreadable : List.of(List.of(last, first), List.of(first), List.of(last),
+                List.<TrainingDatasetsResource.HistorySource>of())) {
+            assertThatThrownBy(() -> TrainingDatasetsResource.historyRange(interval, unreadable))
+                    .isInstanceOf(jakarta.ws.rs.NotFoundException.class);
+        }
         assertThatThrownBy(() -> TrainingDatasetsResource.historyInterval(body.deepCopy().put("offset", 4)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> TrainingDatasetsResource.historyInterval(body.putNull("firstExecutionId")))

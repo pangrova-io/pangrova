@@ -32,7 +32,10 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
         private final java.util.ArrayList<CdcWriteCheckpoint> ordered = new java.util.ArrayList<>();
         private final java.util.Map<String, Integer> positions = new java.util.HashMap<>();
 
+        private int latestEvent = -1;
+
         synchronized void append(CdcWriteCheckpoint checkpoint) {
+            if (!checkpoint.provenEmptyEvents()) latestEvent = ordered.size();
             positions.put(checkpoint.queryId(), ordered.size());
             ordered.add(checkpoint);
         }
@@ -41,9 +44,17 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
             return ordered.isEmpty() ? Optional.empty() : Optional.of(ordered.get(ordered.size() - 1));
         }
 
+        synchronized List<CdcWriteCheckpoint> eventHead() {
+            return latestEvent < 0 ? List.of() : interval(latestEvent, ordered.size() - 1);
+        }
+
         synchronized List<CdcWriteCheckpoint> range(Optional<String> first, String last) {
             int start = first.map(key -> positions.getOrDefault(key, -1)).orElse(0);
             int end = positions.getOrDefault(last, -1);
+            return interval(start, end);
+        }
+
+        private List<CdcWriteCheckpoint> interval(int start, int end) {
             if (start < 0 || end < start) return List.of();
             if (end - start >= MAX_CDC_HISTORY_BATCHES) {
                 throw new IllegalArgumentException("CDC history range exceeds its batch bound");
@@ -249,6 +260,12 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
             String tenantId, String streamId, String sourceEpoch) {
         var history = committed.get(new StreamGeneration(tenantId, streamId, sourceEpoch));
         return history == null ? Optional.empty() : history.head();
+    }
+
+    @Override
+    public List<CdcWriteCheckpoint> committedCdcEventHead(String tenantId, String streamId, String sourceEpoch) {
+        var history = committed.get(new StreamGeneration(tenantId, streamId, sourceEpoch));
+        return history == null ? List.of() : history.eventHead();
     }
 
     @Override

@@ -1363,8 +1363,7 @@ final class QueryBootstrap {
         var selected = history.committedBatches(session, table, stream, epoch, () -> interval
                 .map(bounds -> writeCommitJournal.committedCdcRange(session.tenantId(), stream, epoch,
                         bounds.first(), bounds.last()))
-                .orElseGet(() -> writeCommitJournal.findCommittedCdcCheckpoint(session.tenantId(), stream, epoch)
-                        .stream().toList()));
+                .orElseGet(() -> writeCommitJournal.committedCdcEventHead(session.tenantId(), stream, epoch)));
         if (streamingBootstrap.getDdlExecutor().describe(stream, session.tenantId())
                 .filter(current -> current.targetKind() == state.targetKind()
                         && epoch.equals(current.checkpointId()) && state.targetTable().equals(current.targetTable()))

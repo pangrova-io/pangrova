@@ -196,7 +196,7 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             """;
     // Endpoints and intervening rows share one MVCC snapshot. Global ordinals can have gaps for
     // rollbacks or other streams, so only membership within the fenced stream determines adjacency.
-    private static final String CDC_HISTORY = """
+    private static final String CDC_HISTORY_SCOPE = """
             WITH commits AS NOT MATERIALIZED (
                 SELECT query_id, commit_fingerprint, state, cdc_stream_id, cdc_source_epoch, cdc_commit_ordinal,
                     cdc_offset_ranges::text, cdc_event_time_evidence::text, cdc_watermark_policy_evidence::text,
@@ -206,6 +206,19 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             )
             SELECT * FROM commits
             WHERE NOT EXISTS (SELECT 1 FROM commits WHERE cdc_commit_ordinal IS NULL)
+            """;
+    // V218 validates nonempty range evidence and V332 requires every decoded row to have a terminal receipt.
+    // Include trailing control receipts for authorization and continuity. Missing proof must never be skipped.
+    private static final String CDC_EVENT_HEAD = CDC_HISTORY_SCOPE + """
+                AND cdc_commit_ordinal >= (
+                    SELECT cdc_commit_ordinal FROM commits
+                    WHERE cdc_source_provider IS NULL OR cdc_event_time_evidence IS NULL
+                       OR EXISTS (SELECT 1 FROM jsonb_array_elements(cdc_event_time_evidence::jsonb->'ranges') r
+                                  WHERE (r->>'decodedEnvelopes')::bigint IS DISTINCT FROM 0)
+                    ORDER BY cdc_commit_ordinal DESC LIMIT 1)
+            ORDER BY cdc_commit_ordinal ASC LIMIT ?
+            """;
+    private static final String CDC_HISTORY = CDC_HISTORY_SCOPE + """
                 AND (?::text IS NULL OR cdc_commit_ordinal >=
                      (SELECT cdc_commit_ordinal FROM commits WHERE query_id = ?))
                 AND cdc_commit_ordinal <= (SELECT cdc_commit_ordinal FROM commits WHERE query_id = ?)
@@ -878,6 +891,20 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
     }
 
     @Override
+    public List<CdcWriteCheckpoint> committedCdcEventHead(String tenantId, String streamId, String sourceEpoch) {
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(CDC_EVENT_HEAD)) {
+            statement.setString(1, tenantId);
+            statement.setString(2, streamId);
+            statement.setString(3, sourceEpoch);
+            statement.setInt(4, MAX_CDC_HISTORY_BATCHES + 1);
+            return readHistory(statement);
+        } catch (SQLException failure) {
+            throw new JournalWriteException("Cannot resolve the committed event head", failure,
+                    JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
+        }
+    }
+
+    @Override
     public List<CdcWriteCheckpoint> committedCdcRange(String tenantId, String streamId, String sourceEpoch,
             Optional<String> firstExecutionId, String lastExecutionId) {
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(CDC_HISTORY)) {
@@ -888,19 +915,23 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             statement.setString(5, firstExecutionId.orElse(null));
             statement.setString(6, lastExecutionId);
             statement.setInt(7, MAX_CDC_HISTORY_BATCHES + 1);
-            try (var rows = statement.executeQuery()) {
-                var result = new ArrayList<CdcWriteCheckpoint>();
-                while (rows.next()) {
-                    if (result.size() == MAX_CDC_HISTORY_BATCHES) {
-                        throw new IllegalArgumentException("CDC history range exceeds its batch bound");
-                    }
-                    result.add(readCheckpoint(rows));
-                }
-                return List.copyOf(result);
-            }
+            return readHistory(statement);
         } catch (SQLException failure) {
             throw new JournalWriteException("Cannot resolve the committed CDC history range", failure,
                     JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
+        }
+    }
+
+    private static List<CdcWriteCheckpoint> readHistory(java.sql.PreparedStatement statement) throws SQLException {
+        try (var rows = statement.executeQuery()) {
+            var result = new ArrayList<CdcWriteCheckpoint>();
+            while (rows.next()) {
+                if (result.size() == MAX_CDC_HISTORY_BATCHES) {
+                    throw new IllegalArgumentException("CDC history range exceeds its batch bound");
+                }
+                result.add(readCheckpoint(rows));
+            }
+            return List.copyOf(result);
         }
     }
 
