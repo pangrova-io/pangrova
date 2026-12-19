@@ -180,6 +180,44 @@ class DmlCopyOnWritePolicyTest {
     }
 
     @Test
+    void derivedMergeSourceRetainsBothUnderlyingReadsAndItsAlias() {
+        var schema = CalciteSchema.createRootSchema(false);
+        schema.add("target_rows", table());
+        schema.add("first_rows", table());
+        schema.add("second_rows", table());
+        var compiler = new org.pangrova.planner.analysis.SqlCompiler(new PangrovaPlanner(schema),
+                new SubstraitConverter(), new SubstraitPlanSerializer());
+        var sql = "MERGE INTO target_rows t USING (SELECT * FROM first_rows UNION ALL SELECT * FROM second_rows) s "
+                + "ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, tenant, score) VALUES (s.id, s.tenant, s.score)";
+        var compiled = compiler.compileStatementToPlannedQuery(compiler.parseToAst(sql));
+        assertThat(compiled.splitSources()).extracting(source -> source.tableName())
+                .containsExactlyInAnyOrder("target_rows", "first_rows", "second_rows");
+        var graph = compiled.withIsolatedWriteInputs().fragmentForCluster(12);
+        assertThat(graph.stages()).allSatisfy(stage ->
+                assertThat(stage.fragment().toSubstraitBytes(compiler)).isNotEmpty());
+    }
+
+    @Test
+    void firstPublicationMergeGathersScansWithoutClaimingStableRows() {
+        var schema = CalciteSchema.createRootSchema(false);
+        schema.add("target_rows", selectedTable(new ConnectorTableHandle() { }, true));
+        schema.add("source_rows", table());
+        var compiler = new org.pangrova.planner.analysis.SqlCompiler(new PangrovaPlanner(schema),
+                new SubstraitConverter(), new SubstraitPlanSerializer());
+        var sql = "MERGE INTO target_rows t USING source_rows s ON t.id = s.id "
+                + "WHEN NOT MATCHED THEN INSERT (id, tenant, score) VALUES (s.id, s.tenant, s.score)";
+        var compiled = compiler.compileStatementToPlannedQuery(compiler.parseToAst(sql));
+        var graph = compiled.withIsolatedWriteInputs().fragmentForCluster(12);
+        assertThat(graph.transfers()).hasSize(2);
+        assertThat(graph.stages()).filteredOn(stage -> stage.taskType().equals("OUTPUT"))
+                .singleElement().satisfies(stage -> {
+                    assertThat(stage.fragment().toSubstraitBytes(compiler)).isNotEmpty();
+                    assertThat(stage.fragment().relNode().explain())
+                            .contains("PangrovaExchangeInput").doesNotContain("TableScan");
+                });
+    }
+
+    @Test
     void insertOnlyMergeReadsBothTablesOutsideTheStableRowWriterLease() {
         var schema = CalciteSchema.createRootSchema(false);
         record Version(long number) implements ConnectorTableHandle {
@@ -444,6 +482,10 @@ class DmlCopyOnWritePolicyTest {
     }
 
     private static AbstractTable selectedTable(ConnectorTableHandle handle) {
+        return selectedTable(handle, false);
+    }
+
+    private static AbstractTable selectedTable(ConnectorTableHandle handle, boolean empty) {
         var columns = List.of("id", "tenant", "score");
         var metadata = new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata(
                 new org.pangrova.connector.api.metadata.table.SchemaTableName("default", "target_rows"), columns,
@@ -452,8 +494,11 @@ class DmlCopyOnWritePolicyTest {
         var read = new org.pangrova.connector.api.metadata.table.ConnectorReadSelection(handle,
                 new org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata(metadata,
                         org.pangrova.connector.api.enums.TableDeclarationEvidence.EXACT),
-                org.pangrova.connector.api.metadata.table.TableStatistics.UNKNOWN,
-                org.pangrova.connector.api.enums.ReadSnapshotState.UNVERSIONED, java.util.OptionalLong.empty(), "",
+                empty ? new org.pangrova.connector.api.metadata.table.TableStatistics(0, 0)
+                        : org.pangrova.connector.api.metadata.table.TableStatistics.UNKNOWN,
+                empty ? org.pangrova.connector.api.enums.ReadSnapshotState.EMPTY
+                        : org.pangrova.connector.api.enums.ReadSnapshotState.UNVERSIONED,
+                java.util.OptionalLong.empty(), empty ? "empty-target" : "",
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         return org.pangrova.planner.metadata.catalog.MetadataResolvedTable.fromReadBinding(() -> read);
     }

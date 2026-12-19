@@ -139,13 +139,23 @@ final class PlanFragmenter {
     }
 
     static RelNode isolateWriteInputs(RelNode root) {
-        if (!(root instanceof TableModify modify) || modify.getOperation() != TableModify.Operation.INSERT
+        if (!(root instanceof TableModify modify)
+                || (modify.getOperation() != TableModify.Operation.INSERT
+                        && modify.getOperation() != TableModify.Operation.MERGE)
                 || !FragmentContext.containsDirectTableScan(modify.getInput())) {
             return root;
         }
         if (FragmentContext.containsCorrelatedExecution(root)) {
             throw new IllegalArgumentException("A file-only writer cannot own a correlated source scan");
         }
+        // A first publication has no stable row IDs yet. Its file grant still
+        // cannot read the source of an insert-only MERGE.
+        if (modify.getOperation() == TableModify.Operation.MERGE
+                && PlanTable.mergeMutationMode(modify) != MergeMutationMode.ORDERED_ACTIONS
+                && !PlanTable.requiresStableRowIdentity(modify)) {
+            return FragmentContext.gatherMergeInputs(modify);
+        }
+        if (modify.getOperation() != TableModify.Operation.INSERT) return root;
         var input = FragmentContext.enforceDistribution(modify.getInput(), PangrovaDistribution.SINGLETON);
         return modify.copy(modify.getTraitSet(), List.of(input));
     }
@@ -250,13 +260,7 @@ final class PlanFragmenter {
             } else if (modify.getOperation() == TableModify.Operation.MERGE
                     && (PlanTable.mergeMutationMode(modify) == MergeMutationMode.ORDERED_ACTIONS
                             || PlanTable.requiresStableRowIdentity(modify))) {
-                var project = PlanTable.originalMergeProjection(modify);
-                var join = (LogicalJoin) project.getInput();
-                var gathered = join.copy(join.getTraitSet(), List.of(
-                        enforceDistribution(join.getLeft(), PangrovaDistribution.SINGLETON),
-                        enforceDistribution(join.getRight(), PangrovaDistribution.SINGLETON)));
-                var projected = project.copy(project.getTraitSet(), List.of(gathered));
-                var isolated = modify.copy(modify.getTraitSet(), List.of(projected));
+                var isolated = gatherMergeInputs(modify);
                 // An insert-only MERGE retains its native anti join. Its writer can read
                 // the exchange streams, but its output lease cannot read either table.
                 if (PlanTable.mergeMutationMode(modify) != MergeMutationMode.ORDERED_ACTIONS) return isolated;
@@ -267,6 +271,16 @@ final class PlanFragmenter {
                 return root;
             }
             return modify.copy(modify.getTraitSet(), List.of(input));
+        }
+
+        private static RelNode gatherMergeInputs(TableModify modify) {
+            var project = PlanTable.originalMergeProjection(modify);
+            var join = (LogicalJoin) project.getInput();
+            var gathered = join.copy(join.getTraitSet(), List.of(
+                    enforceDistribution(join.getLeft(), PangrovaDistribution.SINGLETON),
+                    enforceDistribution(join.getRight(), PangrovaDistribution.SINGLETON)));
+            var projected = project.copy(project.getTraitSet(), List.of(gathered));
+            return modify.copy(modify.getTraitSet(), List.of(projected));
         }
 
         private static boolean isLateralSeries(LogicalCorrelate correlate) {

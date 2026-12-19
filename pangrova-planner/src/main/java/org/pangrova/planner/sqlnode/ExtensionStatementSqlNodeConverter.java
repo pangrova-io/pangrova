@@ -216,11 +216,7 @@ final class ExtensionStatementSqlNodeConverter {
         SqlIdentifier target = (SqlIdentifier) id(m.targetTable());
         SqlIdentifier targetAlias = m.targetAlias()
                 .map(a -> new SqlIdentifier(a, POS)).orElse(null);
-        // Source: SqlIdentifier optionally wrapped with AS for alias
-        SqlNode sourceId = id(m.sourceTable().name());
-        SqlNode source = m.sourceTable().alias()
-                .map(a -> (SqlNode) SqlStdOperatorTable.AS.createCall(POS, sourceId, new SqlIdentifier(a, POS)))
-                .orElse(sourceId);
+        SqlNode source = converter.convertTableRef(m.sourceTable());
         SqlNode onCond = convertExpression(m.onCondition());
         SqlUpdate upd = null;
         SqlInsert ins = null;

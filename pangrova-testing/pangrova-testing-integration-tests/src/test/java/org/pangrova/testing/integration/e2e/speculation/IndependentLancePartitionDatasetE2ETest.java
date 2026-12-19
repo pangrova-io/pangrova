@@ -575,6 +575,51 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void firstPublicationMergeReadsDerivedSourcesOutsideTheWriter(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data");
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = versionedBucket(objects);
+            try {
+                processes.allowCatalog(CATALOG, "default");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
+                createLanceTable(processes, endpoint);
+                var db = processes.metadataDataSource();
+                assertThat(acceptedVersion(db)).isZero();
+                String left = CATALOG + ".default.first_changes";
+                String right = CATALOG + ".default.next_changes";
+                for (var input : List.of(left, right)) {
+                    processes.command("CREATE TABLE " + input + " (id BIGINT, score BIGINT, payload BIGINT)", FLIGHT);
+                }
+                processes.command("INSERT INTO " + left + " VALUES (1, 10, 100)", FLIGHT);
+                processes.command("INSERT INTO " + right + " VALUES (2, 20, 200)", FLIGHT);
+                try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                    sql.execute("MERGE INTO " + SOURCE + " t USING (SELECT * FROM " + left
+                            + " UNION ALL SELECT * FROM " + right + ") s ON t.id = s.id "
+                            + "WHEN NOT MATCHED THEN INSERT (id, score, payload) VALUES (s.id, s.score, s.payload)");
+                }
+                assertThat(acceptedVersion(db)).isOne();
+                requireKeys(processes, "", 1L, 2L);
+                try (var s3 = client(endpoint)) {
+                    assertThat(PublishedLanceSchemaOracle.mergeRows(db, CATALOG, 1, s3, oracle))
+                            .containsOnlyKeys(1L, 2L);
+                }
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+                processes.stopWorkers();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("First Lance MERGE diagnostics retained at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
     void insertOnlyMergePreservesStableRowsAndHistory(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
         try (var objects = MinioContainer.create().withExposedPorts(9000)

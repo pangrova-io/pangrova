@@ -236,7 +236,7 @@ public final class AstToSqlNodeConverter {
         };
     }
 
-    private SqlNode convertTableRef(TableRef ref) {
+    SqlNode convertTableRef(TableRef ref) {
         if (ref.isValues()) {
             var valuesTable = ref.valuesTable().orElseThrow();
             SqlNode[] rows = valuesTable.rows().stream()

@@ -90,6 +90,11 @@ WHERE status = 'pending'
 
 ### MERGE INTO
 
+The `USING` source can be a table or an aliased subquery. Each input in
+a `UNION ALL` source retains its own table access checks. If the target
+accepts only output files, separate read stages supply the source and
+target rows to the writer even on the first publication.
+
 The Native copy-on-write path supports one MATCHED UPDATE or DELETE action,
 including its optional action predicate. FALSE or UNKNOWN predicates preserve
 the original target row; row policies and column masks apply to predicate reads,
