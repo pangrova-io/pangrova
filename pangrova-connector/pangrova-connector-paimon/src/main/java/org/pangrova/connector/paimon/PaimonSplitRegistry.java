@@ -129,17 +129,22 @@ public final class PaimonSplitRegistry implements AutoCloseable {
 
     private static void requireSameSelector(PaimonTableHandle first, PaimonTableHandle requested,
             ConnectorReadSelection binding) {
-        boolean sameSnapshot = first.snapshotId().equals(requested.snapshotId());
+        // Time travel starts with today's declaration and returns the historical one.
+        // Both the input selector and its exact resolved handle may be reused with a pushed limit.
+        var selected = (PaimonTableHandle) binding.handle();
+        if (selected.withLimit(requested.pushedLimit()).equals(requested)
+                || first.withLimit(requested.pushedLimit()).equals(requested)) {
+            return;
+        }
         boolean sameResolvedSnapshot = first.snapshotId().isEmpty() && binding.snapshotId().isPresent()
                 && requested.snapshotId().equals(Optional.of(binding.snapshotId().getAsLong()));
         String requestedIdentity = requested.properties().get(PaimonTableHandle.SOURCE_IDENTITY_PROPERTY);
         boolean sameBoundSource = sameResolvedSnapshot
                 && (requestedIdentity == null || binding.sourceIdentity().equals(requestedIdentity));
-        PaimonTableHandle expected = sameBoundSource ? (PaimonTableHandle) binding.handle() : first;
-        if (!expected.retainedTag().equals(requested.retainedTag())
-                || (!sameSnapshot && !sameBoundSource)
-                || !expected.withoutSnapshotId().withLimit(PaimonTableHandle.NO_LIMIT)
-                .equals(requested.withoutSnapshotId().withLimit(PaimonTableHandle.NO_LIMIT))) {
+        if (!sameBoundSource || !selected.retainedTag().equals(requested.retainedTag())
+                || !selected.incrementalRange().equals(requested.incrementalRange())
+                || !selected.withoutSnapshotId().withLimit(requested.pushedLimit())
+                .equals(requested.withoutSnapshotId())) {
             throw new IllegalStateException("Paimon table read selector differs from its first-access binding");
         }
     }
