@@ -35,6 +35,7 @@ import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -59,14 +60,72 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         verifyInstalledFormats(reports, Fleet.CONCURRENT);
     }
 
+    @Test
+    void lostSecondPageDispatchReplaysOnlyTheOriginalIssuance(@TempDir Path reports) throws Exception {
+        var left = new AtomicReference<URI>();
+        var right = new AtomicReference<URI>();
+        var lost = new AtomicReference<ProcessWorkerHttpRelay.Transfer>();
+        try (var first = new ProcessWorkerHttpRelay(left::get);
+             var second = new ProcessWorkerHttpRelay(right::get)) {
+            first.disconnectBeforeDelivery(transfer -> dropSecondPage(transfer, lost));
+            second.disconnectBeforeDelivery(transfer -> dropSecondPage(transfer, lost));
+            verifyInstalledFormats(reports, Fleet.ICEBERG, processes ->
+                    processes.reports().mapWorkerHttpPorts(worker -> {
+                        boolean primary = worker.workerId().equals("local-worker-1");
+                        (primary ? left : right).set(URI.create("http://" + worker.httpHost() + ":" + worker.httpPort()));
+                        return (primary ? first : second).port();
+                    }));
+            var original = lost.get();
+            assertThat(original).isNotNull();
+            assertThat(original.response().get()).isNull();
+            var task = original.submittedTask().taskRequest();
+            var observed = new ArrayList<ProcessWorkerHttpRelay.Transfer>();
+            for (var relay : java.util.List.of(first, second)) {
+                assertThat(relay.forwardingFailures()).isEmpty();
+                for (var transfer : relay.transfers()) {
+                    if (!transfer.isTaskSubmission()) continue;
+                    var request = transfer.submittedTask().taskRequest();
+                    if (!request.hasCompactionStage() || request.getCompactionStage().getPageOrdinal() != 1) continue;
+                    assertThat(relay.transfers()).contains(original);
+                    assertThat(request.toByteArray()).isEqualTo(task.toByteArray());
+                    observed.add(transfer);
+                }
+            }
+            assertThat(observed).hasSize(2);
+            assertThat(observed.get(0)).isSameAs(original);
+            assertThat(observed.get(1).response().get().statusCode()).isEqualTo(200);
+            org.slf4j.LoggerFactory.getLogger(IndependentIcebergWriteE2ETest.class).info(
+                    "Iceberg replay run={} task={} page=1 request={}", task.getAttempt().getQueryOrJobId(),
+                    task.getAttempt().getTaskId(), Sha256Digests.sha256Hex(task.toByteArray()));
+        }
+    }
+
+    private static boolean dropSecondPage(ProcessWorkerHttpRelay.Transfer transfer,
+            AtomicReference<ProcessWorkerHttpRelay.Transfer> lost) {
+        if (!transfer.isTaskSubmission() || lost.get() != null) return false;
+        try {
+            var request = transfer.submittedTask().taskRequest();
+            return request.hasCompactionStage() && request.getCompactionStage().getPageOrdinal() == 1
+                    && lost.compareAndSet(null, transfer);
+        } catch (java.io.IOException malformed) {
+            throw new java.io.UncheckedIOException(malformed);
+        }
+    }
+
     private enum Fleet { ICEBERG, SHARED, CONCURRENT }
 
     private static void verifyInstalledFormats(Path reports, Fleet fleet) throws Exception {
+        verifyInstalledFormats(reports, fleet, ignored -> { });
+    }
+
+    private static void verifyInstalledFormats(Path reports, Fleet fleet,
+            java.util.function.Consumer<IndependentLocalProcesses> configure) throws Exception {
         boolean mixed = fleet != Fleet.ICEBERG;
         try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
             try {
+                configure.accept(processes);
                 processes.allowCatalog("lake", "db");
                 if (mixed) processes.allowCatalog("keyed", "db");
                 processes.enableOrdinaryWriteReceipts();
