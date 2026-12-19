@@ -109,6 +109,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private boolean originalSdkWrites;
     private String compactionProvider;
     private String artifactRoot;
+    private String indexReadCredential;
     private Path ossQualificationCa;
     private Path externalRegistrationTrustStore;
     private Path externalReaderCa;
@@ -854,11 +855,37 @@ final class IndependentLocalProcesses implements AutoCloseable {
         enrollOrdinaryWorkers();
     }
 
+    void configureNativeIndex(IndependentStageStorage storage) throws Exception {
+        configureVersionedArtifacts(storage, NativeIndexFixture.PREFIX);
+    }
+
+    void enrollNativeIndex(NativeIndexFixture deployment) throws Exception {
+        String id = workerId(1);
+        var original = acceptedWorkers.get(id).request();
+        var inventory = CapabilityInventoryCodec.decode(original.capabilityInventory());
+        var roles = deployment.sign(workspace, artifacts, id, inventory.toByteArray());
+        stopWorkers();
+        workerReleaseArguments = roles.workerArguments();
+        indexReadCredential = deployment.readCredential();
+        startWorker(id);
+        var current = acceptedWorkers.get(id).request();
+        if (!inventory.equals(CapabilityInventoryCodec.decode(current.capabilityInventory()))
+                || original.workerExecutionIdentity().equals(current.workerExecutionIdentity())) {
+            throw new IllegalStateException("Expected a new Worker on the original index inventory");
+        }
+        coordinatorReleaseArguments = roles.coordinatorArguments(current);
+        enrollOrdinaryWorkers();
+    }
+
     void configureMultipartExport(IndependentStageStorage storage) throws Exception {
+        configureVersionedArtifacts(storage, "warehouse/dataset-artifacts");
+    }
+
+    private void configureVersionedArtifacts(IndependentStageStorage storage, String prefix) throws Exception {
         if (artifactRoot != null) throw new IllegalStateException("Already configured a destination");
         configureStageStorage(storage);
         enableOrdinaryWriteReceipts();
-        artifactRoot = "s3://" + storage.sourceBucket() + "/warehouse/dataset-artifacts";
+        artifactRoot = "s3://" + storage.sourceBucket() + "/" + prefix;
     }
 
     org.pangrova.client.http.FileTransportConfig fileTransportConfig() {
@@ -1719,11 +1746,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
         runArrowAcceptance("managed_blob.py", "--managed-blob", evidence, arguments);
     }
 
-    void verifyInstalledHistoryClient(Path python, String definition, String execution, String event,
+    void verifyInstalledHistoryClient(Path python, String name, String definition, String execution, String event,
             String recordDigest, String manifest, String plan, String member) throws Exception {
-        verifyInstalledClient(python, "retained_history.py", "History Python manifest=" + manifest
-                + " plan=" + plan + " member=" + member + " rows=1 replay=1",
-                definition, execution, event, recordDigest, manifest, plan, member);
+        verifyInstalledClient(python, "retained_history.py", "History Python dataset=" + name
+                + " manifest=" + manifest + " plan=" + plan + " member=" + member + " rows=1 replay=1",
+                name, definition, execution, event, recordDigest, manifest, plan, member);
     }
 
     void verifyInstalledPhysicalClient(Path python, String manifest, String plan, int rows) throws Exception {
@@ -2137,6 +2164,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
         if (stageStorage != null) {
             stageStorage.configureEnvironment(builder.environment());
             if (name.startsWith(nodeName + "-worker-")) {
+                if (indexReadCredential != null && name.equals(workerId(1))) {
+                    builder.environment().put(NativeIndexFixture.READER, indexReadCredential);
+                }
                 builder.environment().put("PANGROVA_NATIVE_S3_CA_BUNDLE", stageStorage.certificate().toString());
             }
         }

@@ -11,11 +11,12 @@ import pyarrow as pa
 
 from pangrova import Client
 from pangrova.dataset_history import (
-    enroll_retained_history, export_history_stage_arrow_ipc, next_history_stage, retained_history_source,
+    enroll_retained_history, export_history_stage_arrow_ipc, next_history_stage, pin_realtime_head,
+    retained_history_source,
 )
 
 
-def main(definition, execution, event, record_digest, manifest, plan, member):
+def main(name, definition, execution, event, record_digest, manifest, plan, member):
     check = TestCase()
     with Client(os.environ["PANGROVA_URL"], allow_insecure=True, timeout=90, query_timeout=90,
                 username=os.environ["PANGROVA_USERNAME"], password=os.environ["PANGROVA_PASSWORD"],
@@ -26,8 +27,15 @@ def main(definition, execution, event, record_digest, manifest, plan, member):
         check.assertEqual(source.original_commit_execution_id, execution)
         check.assertEqual((source.catalog, source.schema, source.table, source.base_snapshot_id),
                           ("events_catalog", "default", "orders", 2))
-        version = enroll_retained_history(client, source.catalog, source.schema, "orders_frozen", 1,
-                                          source.original_commit_execution_id, json.loads(definition))
+        if name == "orders_head":
+            head = pin_realtime_head(client, source.catalog, source.schema, name, 1, source.stream,
+                                     json.loads(definition), timeout=90)
+            check.assertEqual(head.source, source)
+            version = head.history
+        else:
+            check.assertEqual(name, "orders_frozen")
+            version = enroll_retained_history(client, source.catalog, source.schema, name, 1,
+                                              source.original_commit_execution_id, json.loads(definition))
         check.assertEqual(version.manifest_sha256, manifest)
         start = None
         for _ in range(2):
@@ -42,7 +50,7 @@ def main(definition, execution, event, record_digest, manifest, plan, member):
                                   [{"event_id": event, "source_record_sha256": record_digest}])
             check.assertIsNone(next_history_stage(client, version, checkpoint))
             start = replace(checkpoint, exhausted=False)
-        print(f"History Python manifest={manifest} plan={plan} member={member} rows=1 replay=1")
+        print(f"History Python dataset={name} manifest={manifest} plan={plan} member={member} rows=1 replay=1")
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ import org.pangrova.coordinator.streaming.CdcWriteCommitCoordinator;
 import org.pangrova.coordinator.streaming.CdcTaskCompletionRegistry;
 import org.pangrova.coordinator.streaming.CdcTaskPlanner;
 import org.pangrova.coordinator.streaming.CdcWriteAuthority;
+import org.pangrova.coordinator.streaming.EventWorkerCapacity;
 import org.pangrova.coordinator.streaming.WorkerCdcTaskDispatcher;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
@@ -330,6 +331,19 @@ final class JournaledCdcRuntime implements AutoCloseable {
         }
     }
 
+    EventWorkerCapacity eventWorkerCapacity(String tenantId) {
+        long term = maintenanceLeadership.activeEpoch();
+        if (closed.get() || !leaderActive.get() || term <= 0) return EventWorkerCapacity.UNOBSERVED;
+        var capacity = workers == null || !eventIoBudget.enabled() ? EventWorkerCapacity.DISABLED
+                : eligibleEventWorkers(tenantId) == 0 ? EventWorkerCapacity.BACKPRESSURED
+                : EventWorkerCapacity.AVAILABLE;
+        return !closed.get() && holdsMaintenanceTerm(term) ? capacity : EventWorkerCapacity.UNOBSERVED;
+    }
+
+    private int eligibleEventWorkers(String tenantId) {
+        return workers.dispatcher().eligibleWorkers(tenantId, TASK_RESOURCES);
+    }
+
     private boolean executeOwnedBatch(
             StreamState state, CatalogHandle catalog, ConnectorSession session, ConnectorMetadata metadata,
             CdcSourceReader reader, Map<TopicPartitionOffset, Long> starts,
@@ -339,7 +353,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
                 && workers != null && eventIoBudget.enabled()) {
             // Do not mint an execution owner or connector write during a transient capacity gap.
             // The next maintenance visit re-observes both the source and the live tenant pool.
-            int ready = workers.dispatcher().eligibleWorkers(state.tenantId(), TASK_RESOURCES);
+            int ready = eligibleEventWorkers(state.tenantId());
             if (ready == 0) return false;
             taskLimit = Math.min(ready, taskLimit);
         }

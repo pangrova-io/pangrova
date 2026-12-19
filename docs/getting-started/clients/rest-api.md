@@ -1434,8 +1434,11 @@ statistics schema, including nullable metadata and 64-bit revision/statistics
 values. An uncollected statistic remains the native `-1` sentinel.
 
 `listStreams` and `describeStream` expose only the declared public stream
-metadata and observed lifecycle state. Provider configuration and private
-runtime diagnostics do not cross this metadata boundary. `listIndexes`
+metadata and observed lifecycle state. For event streams, inspect
+`row.value("target_kind")` and `row.value("event_worker_capacity")` on
+the [description row](../../sql-reference/streaming.md#describe-stream).
+Worker capacity is sampled for the requesting tenant. Provider configuration
+and private runtime diagnostics stay on the Coordinator. `listIndexes`
 returns actual native index descriptors, including the 32-bit generation
 field. `listBranches` and `listTags` retain their connector-defined native
 schemas. Unavailable relations are reported by the actual query; the client

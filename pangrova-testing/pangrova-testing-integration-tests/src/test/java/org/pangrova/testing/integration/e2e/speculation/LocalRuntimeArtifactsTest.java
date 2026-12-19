@@ -152,6 +152,27 @@ class LocalRuntimeArtifactsTest {
     }
 
     @Test
+    void signsTheRunningRoleArtifactsEvenWhenIdenticalArchivesExistInTheSharedLibrary() throws Exception {
+        for (String role : List.of("worker", "coordinator")) {
+            String name = "pangrova-server-" + role + "-0.1.0-SNAPSHOT.jar";
+            Path shared = libDirectory.resolve(name);
+            writeJar(shared, Map.of("role.txt", new byte[] {1}));
+            Path directory = libDirectory.resolve(role);
+            Files.copy(shared, directory.resolve(name));
+            Files.writeString(directory.resolve("classpath.list"), name + "\n", java.nio.file.StandardOpenOption.APPEND);
+        }
+        refreshManifest();
+
+        var artifacts = LocalRuntimeArtifacts.fromRequiredProperties();
+
+        for (String role : List.of("worker", "coordinator")) {
+            Path signed = artifacts.roleArtifact(role);
+            assertThat(signed).isEqualTo(libDirectory.resolve(role).resolve("pangrova-server-" + role + "-0.1.0-SNAPSHOT.jar"));
+            assertThat(Files.isSameFile(signed, libDirectory.resolve(signed.getFileName()))).isFalse();
+        }
+    }
+
+    @Test
     void admitsMatchingReleaseInventoryWithoutPuttingShadedCliOnMainClasspath() throws Exception {
         LocalRuntimeArtifacts artifacts = LocalRuntimeArtifacts.fromRequiredProperties();
 

@@ -61,6 +61,24 @@ public final class WorkerRealtimeEventPublisher {
             Sha256Digests.requireSha256(acceptanceEvidenceSha256, "acceptanceEvidenceSha256");
             Sha256Digests.requireSha256(nativeInventorySha256, "nativeInventorySha256");
         }
+
+        boolean qualified(List<WorkerInfo> workers) {
+            // A heartbeat gap cannot disprove the installed release or its pending journal receipt.
+            if (workers.stream().noneMatch(Qualification::activeCdcWorker)) {
+                throw new NativeDatasetWorkerUnavailableException();
+            }
+            return workers.stream().anyMatch(this::eligible);
+        }
+
+        private static boolean activeCdcWorker(WorkerInfo worker) {
+            return worker.healthState() == HealthState.ACTIVE && worker.cdcIngestSupported();
+        }
+
+        private boolean eligible(WorkerInfo worker) {
+            return activeCdcWorker(worker) && worker.workerExecutionIdentity() != null
+                    && Sha256Digests.equalSha256(nativeInventorySha256,
+                            Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()));
+        }
     }
 
     /** The release installer supplies the independently observed running artifact, never a process default. */
@@ -80,7 +98,7 @@ public final class WorkerRealtimeEventPublisher {
 
     /** Only an independently qualified active registered Native Worker can perform this separate operation. */
     public boolean qualified() {
-        return dependencies.workers().get().stream().anyMatch(this::eligible);
+        return qualification.qualified(dependencies.workers().get());
     }
 
     String observe(CatalogExecutionBinding catalog, SecurityContext security, AcceptedSourceSnapshot base,
@@ -306,7 +324,7 @@ public final class WorkerRealtimeEventPublisher {
     private void requirePeer(String workerId, WorkerExecutionIdentity peer, String target,
             org.pangrova.protocol.v2.WorkerExecutionIdentity identity, long deadline) {
         if (!workerId.equals(target) || !peer.toProto().equals(identity) || deadline <= System.currentTimeMillis()
-                || dependencies.workers().get().stream().noneMatch(worker -> eligible(worker)
+                || dependencies.workers().get().stream().noneMatch(worker -> qualification.eligible(worker)
                         && workerId.equals(worker.workerId()) && peer.equals(worker.workerExecutionIdentity()))) {
             throw new IllegalStateException("Original event control requires its actual qualified registered Worker");
         }
@@ -319,14 +337,9 @@ public final class WorkerRealtimeEventPublisher {
         }
     }
 
-    private boolean eligible(WorkerInfo worker) {
-        return worker.healthState() == HealthState.ACTIVE && worker.workerExecutionIdentity() != null
-                && worker.cdcIngestSupported() && Sha256Digests.equalSha256(qualification.nativeInventorySha256(),
-                        Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()));
-    }
-
     private WorkerInfo select() {
-        return dependencies.workers().get().stream().filter(this::eligible).filter(readyForPrivateControl)
+        return dependencies.workers().get().stream().filter(qualification::eligible)
+                .filter(readyForPrivateControl)
                 .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);
     }

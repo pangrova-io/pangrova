@@ -430,7 +430,11 @@ Additional governed metadata methods: `describe_catalog`, `list_views`,
 `list_stages`, `describe_stage`, `list_volumes`, `describe_volume`,
 `list_table_controls`, `list_snapshots`, `list_data_files`, `list_manifests`,
 `list_partitions`, `list_indexes`, `list_branches`, `list_tags`,
-`list_streams` and `describe_stream`. Table-scoped methods take the three
+`list_streams` and `describe_stream`. Each stream description includes
+`target_kind` and `event_worker_capacity`. See the
+[capacity states](../../sql-reference/streaming.md#describe-stream)
+before interpreting a running stream's current placement limits.
+Table-scoped methods take the three
 identifier components; namespace-scoped methods take catalog and schema.
 Connector-specific unsupported metadata raises the actual server error.
 Use the context-managed `iter_*` methods for large metadata results. They

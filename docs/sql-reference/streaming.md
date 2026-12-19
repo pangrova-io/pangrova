@@ -402,11 +402,27 @@ DESCRIBE STREAM clickstream_ingest;
 ```
 
 Both commands report tenant-visible stream identity, target table, source
-format, lifecycle state and creation time. `DESCRIBE STREAM` also includes the
-source provider and last update time, with the same declared schema for an
-empty result. Provider configuration, stream configuration and runtime
-diagnostic details remain private; lifecycle `FAILED` is the public failure
-state.
+format, lifecycle state and creation time. `DESCRIBE STREAM` also returns
+`source_provider`, `updated_at`, `target_kind` and `event_worker_capacity`.
+An empty result has the same columns. Provider settings, credentials and
+runtime diagnostics stay private.
+
+For a running `EVENT_TABLE` stream, `event_worker_capacity` samples the
+maintenance leader's current CDC placement check for this tenant. The
+observation reserves no resources. Placement is checked again at dispatch.
+
+| Value | Meaning |
+|---|---|
+| `AVAILABLE` | At least one eligible CDC Worker can fit the event task memory grant. |
+| `BACKPRESSURED` | No eligible Worker fits. The next maintenance visit checks capacity again. |
+| `DISABLED` | The maintenance leader lacks Worker dispatch or the event I/O grants. |
+| `UNOBSERVED` | This Coordinator cannot confirm local maintenance leadership and capacity. |
+| `INACTIVE` | The event stream is outside the running state. |
+| `NOT_APPLICABLE` | The target kind is `BUSINESS_ROWS`. |
+
+Capacity does not establish publication success, index coverage or Kafka
+progress. Java `catalogMetadata().describeStream(name, timeout)` and Python
+`client.describe_stream(name)` expose the same fields through Flight.
 
 ---
 

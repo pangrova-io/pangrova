@@ -340,7 +340,7 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
     static String classifier() { return Platform.current().classifier(); }
 
     Path roleArtifact(String role) throws Exception {
-        var lib = manifestPath.getParent().resolve("lib");
+        var lib = manifestPath.getParent().resolve("lib").resolve(role);
         return unique(jarInventory(lib), "pangrova-server-" + role + "-", ".jar");
     }
 

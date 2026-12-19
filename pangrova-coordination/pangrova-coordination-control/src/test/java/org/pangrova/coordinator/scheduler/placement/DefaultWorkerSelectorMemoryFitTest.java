@@ -518,6 +518,33 @@ class DefaultWorkerSelectorMemoryFitTest {
     }
 
     @Test
+    void eventMemoryPressureAndRecoveryAffectPreflightAndPlacementTogether() {
+        var manager = buildWorkerManager();
+        long bytes = 512L * 1024 * 1024;
+        var worker = worker("cdc", bytes, null, true);
+        manager.registerWorker(worker);
+        var identity = worker.workerExecutionIdentity();
+        var peer = new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(
+                worker.workerId(), identity.admissionDomainId(), identity.incarnationId());
+        var selector = new DefaultWorkerSelector(manager,
+                new TaskScheduler(new LoadBalancedStrategy(), tenant -> java.util.Optional.of(
+                        tenant.equals("tenant-a") ? "default" : "restricted")),
+                null, new SpillBudget(0L));
+        assertThat(selector.eligibleCdcWorkers("tenant-b", bytes)).isZero();
+        assertThat(selector.eligibleCdcWorkers("tenant-a", bytes)).isOne();
+        manager.onHeartbeat(peer, new WorkerManager.HeartbeatData(MemoryPressure.CRITICAL, 0, 0, bytes));
+        assertThat(selector.eligibleCdcWorkers("tenant-a", bytes)).isZero();
+        assertThatThrownBy(() -> selector.selectForCdc("tenant-a", bytes))
+                .isInstanceOf(NoAvailableWorkerException.class);
+        manager.onHeartbeat(peer, new WorkerManager.HeartbeatData(MemoryPressure.NONE, 0, 0, bytes - 1));
+        assertThat(selector.eligibleCdcWorkers("tenant-a", bytes)).isZero();
+        manager.onHeartbeat(peer, new WorkerManager.HeartbeatData(MemoryPressure.NONE, 0, 0, bytes));
+        assertThat(selector.eligibleCdcWorkers("tenant-a", bytes)).isOne();
+        assertThat(selector.selectForCdc("tenant-a", bytes).workerId()).isEqualTo("cdc");
+        assertThat(selector.eligibleCdcWorkers("tenant-b", bytes)).isZero();
+    }
+
+    @Test
     void rejectsCdcWhenOnlyGeneralWorkersAreEligible() {
         var manager = buildWorkerManager();
         manager.registerWorker(worker("general", 2 * MIN_TASK_MEMORY_BYTES));

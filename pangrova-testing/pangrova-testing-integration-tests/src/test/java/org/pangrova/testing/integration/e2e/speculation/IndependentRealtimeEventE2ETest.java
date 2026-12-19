@@ -109,6 +109,9 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     sendRecord(broker, RECORD.replace("original event", "x".repeat(131072)), 2);
                     await("over-budget event fences its revision without a third commit")
                             .atMost(Duration.ofSeconds(90)).untilAsserted(() -> verifyQuotaFence(processes));
+                    try (var client = processes.coordinatorClientBuilder().build()) {
+                        verifyCapacity(client, "FAILED", "INACTIVE");
+                    }
                 } catch (Exception | Error failure) {
                     failure.addSuppressed(new IllegalStateException(
                             "Realtime event diagnostics at " + processes.retainDiagnostics()));
@@ -180,7 +183,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             assertThat(datasets.nextHistoryStage(version, candidate.checkpoint(), timeout)).isEmpty();
             String python = System.getProperty("pangrova.e2e.dataset.python");
             if (python != null) {
-                processes.verifyInstalledHistoryClient(java.nio.file.Path.of(python),
+                processes.verifyInstalledHistoryClient(java.nio.file.Path.of(python), id.name(),
                         mapper.writeValueAsString(definition), original.execution(), wal.eventId(),
                         org.pangrova.common.crypto.Sha256Digests.sha256Hex(RECORD.getBytes(StandardCharsets.UTF_8)),
                         version.manifestSha256(), candidate.checkpoint().planSha256(),
@@ -191,7 +194,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 reader.setAutoCommit(false);
                 try (var gate = reader.createStatement()) {
                     gate.execute("SELECT pg_advisory_xact_lock(161, 66)");
-                    sendRecord(broker, RECORD.replace("original event", "later event"), 1);
+                    verifyBackpressure(processes, client, broker, original);
                     await("pending successor before journal completion").atMost(Duration.ofSeconds(90))
                             .until(() -> CdcJournalCompletionFault.successorAwaitingCommit(reader));
                     assertThat(datasets.retainedHistorySource("orders_stream")).isEqualTo(source);
@@ -203,6 +206,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             await("the same stream commits the next batch without changing the original training version")
                     .atMost(Duration.ofSeconds(90)).untilAsserted(() -> verifySuccessor(processes, original));
             CdcJournalCompletionFault.dropCompletionTrigger(processes);
+            verifyCapacity(client, "RUNNING", "AVAILABLE");
             try (var connection = processes.openJdbc()) {
                 var jdbc = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class).trainingDatasets();
                 var reopened = jdbc.enrollRetainedHistory(id, original.execution(), definition, timeout);
@@ -345,7 +349,16 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 java.nio.channels.Channels.newChannel(draft), timeout);
         assertThat(result.rowCount()).isOne();
         assertThat(datasets.nextHistoryStage(head.history(), result.checkpoint(), timeout)).isEmpty();
-        verifyEventRows(draft.toByteArray(), wal.successorId(), RECORD.replace("original event", "later event"));
+        String record = RECORD.replace("original event", "later event");
+        verifyEventRows(draft.toByteArray(), wal.successorId(), record);
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python != null) {
+            processes.verifyInstalledHistoryClient(Path.of(python), id.name(),
+                    org.pangrova.common.json.JsonMapperFactory.shared().writeValueAsString(projection),
+                    latest.originalCommitExecutionId(), wal.successorId(),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(record.getBytes(StandardCharsets.UTF_8)),
+                    head.history().manifestSha256(), result.checkpoint().planSha256(), result.checkpoint().memberId());
+        }
         org.slf4j.LoggerFactory.getLogger(IndependentRealtimeEventE2ETest.class)
                 .info("Realtime head execution={} event={} manifest={} plan={} member={}",
                         latest.originalCommitExecutionId(), wal.successorId(), head.history().manifestSha256(),
@@ -421,6 +434,46 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 "key.serializer", StringSerializer.class.getName(), "value.serializer", StringSerializer.class.getName()))) {
             var record = producer.send(new ProducerRecord<>(TOPIC, null, payload)).get(30, TimeUnit.SECONDS);
             assertThat(record.offset()).isEqualTo(offset);
+        }
+    }
+
+    private static void verifyCapacity(org.pangrova.client.http.PangrovaRestClient client,
+            String state, String expected) {
+        try (var stream = client.catalogMetadata().describeStream("orders_stream", Duration.ofSeconds(15))) {
+            assertThat(stream.next()).isTrue();
+            assertThat(stream.row().value("state")).isEqualTo(state);
+            assertThat(stream.row().value("target_kind")).isEqualTo("EVENT_TABLE");
+            assertThat(stream.row().value("event_worker_capacity")).isEqualTo(expected);
+            assertThat(stream.next()).isFalse();
+            assertThat(stream.awaitDrained().drained()).isTrue();
+        }
+    }
+
+    private static void verifyBackpressure(IndependentLocalProcesses processes,
+            org.pangrova.client.http.PangrovaRestClient client, String broker, Receipt original) throws Exception {
+        verifyCapacity(client, "RUNNING", "AVAILABLE");
+        processes.reports().setMembershipUnavailable(true);
+        try {
+            await("the scheduler loses both fresh Worker heartbeats").atMost(Duration.ofSeconds(40))
+                    .pollInterval(Duration.ofSeconds(1))
+                    .untilAsserted(() -> verifyCapacity(client, "RUNNING", "BACKPRESSURED"));
+            sendRecord(broker, RECORD.replace("original event", "later event"), 1);
+            // Cross a full maintenance interval while the broker holds an unacknowledged successor.
+            await("the source offset and publication count stay fixed under pressure")
+                    .during(Duration.ofSeconds(6)).atMost(Duration.ofSeconds(12))
+                    .pollInterval(Duration.ofSeconds(1)).untilAsserted(() -> {
+                        assertThat(verifyReceipt(processes, "COMMITTED", 1)).isEqualTo(original);
+                        try (var connection = processes.metadataDataSource().getConnection();
+                                var statement = connection.createStatement();
+                                var rows = statement.executeQuery(
+                                        "SELECT count(*) FROM write_commit_receipts WHERE cdc_stream_id='orders_stream'")) {
+                            assertThat(rows.next()).isTrue();
+                            assertThat(rows.getLong(1)).isOne();
+                        }
+                    });
+            verifyCapacity(client, "RUNNING", "BACKPRESSURED");
+        } finally {
+            processes.reports().setMembershipUnavailable(false);
         }
     }
 

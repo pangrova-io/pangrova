@@ -541,7 +541,7 @@ final class QueryExecutionBootstrap {
                 new org.pangrova.coordinator.query.execution.dispatch.task.AlterIndexTask(indexExecutor));
     }
 
-    private static void registerStreamTasks(
+    private void registerStreamTasks(
             org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory factory,
             org.pangrova.streaming.coordinator.StreamDdlExecutor streamExecutor) {
         factory.registerTask(org.pangrova.parser.api.ast.statement.stream.CreateStreamStatement.class,
@@ -553,7 +553,8 @@ final class QueryExecutionBootstrap {
         factory.registerTask(org.pangrova.parser.api.ast.statement.stream.ShowStreamsStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.stream.ShowStreamsTask(streamExecutor));
         factory.registerTask(org.pangrova.parser.api.ast.statement.stream.DescribeStreamStatement.class,
-                new org.pangrova.coordinator.query.execution.dispatch.task.stream.DescribeStreamTask(streamExecutor));
+                new org.pangrova.coordinator.query.execution.dispatch.task.stream.DescribeStreamTask(
+                        streamExecutor, streamingBootstrap::eventWorkerCapacity));
     }
 
     private void registerDynamicTableTasks(

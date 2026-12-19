@@ -231,12 +231,14 @@ class CatalogMetadataClientFlightTest {
             var description = read(metadata.describeStream("orders-stream", TIMEOUT)).get(0);
             assertThat(description.columns()).extracting(column -> column.name()).containsExactly(
                     "stream_name", "tenant_id", "state", "target_table", "source_format", "created_at",
-                    "source_provider", "updated_at");
+                    "source_provider", "updated_at", "target_kind", "event_worker_capacity");
             assertThat(description.value("source_provider")).isEqualTo("kafka");
             assertThat(description.value("updated_at")).isEqualTo("2026-12-01T00:01:00Z");
+            assertThat(description.value("target_kind")).isEqualTo("EVENT_TABLE");
+            assertThat(description.value("event_worker_capacity")).isEqualTo("INACTIVE");
             fixture.emptyStreams = true;
             try (var empty = metadata.describeStream("orders-stream", TIMEOUT)) {
-                assertThat(empty.columns()).hasSize(8);
+                assertThat(empty.columns()).hasSize(10);
                 assertThat(empty.next()).isFalse();
                 assertThat(empty.awaitDrained().drained()).isTrue();
             }
@@ -524,8 +526,8 @@ class CatalogMetadataClientFlightTest {
             var row = new ArrayList<Object>(List.of("orders-stream", "tenant-a", "SUSPENDED", "lake.raw.orders",
                     "debezium-json", "2026-12-01T00:00:00Z"));
             if (describe) {
-                columns.addAll(List.of("source_provider", "updated_at"));
-                row.addAll(List.of("kafka", "2026-12-01T00:01:00Z"));
+                columns.addAll(List.of("source_provider", "updated_at", "target_kind", "event_worker_capacity"));
+                row.addAll(List.of("kafka", "2026-12-01T00:01:00Z", "EVENT_TABLE", "INACTIVE"));
             }
             return new Data(columns, emptyStreams ? List.of() : List.of(row));
         }

@@ -58,7 +58,8 @@ public final class CatalogMetadataClient {
             textField("stream_name"), textField("tenant_id"), textField("state"), textField("target_table"),
             textField("source_format"), textField("created_at"));
     private static final List<CatalogMetadataPlan.Field> STREAM_DESCRIPTION = java.util.stream.Stream.concat(
-            STREAM.stream(), java.util.stream.Stream.of(textField("source_provider"), textField("updated_at")))
+            STREAM.stream(), java.util.stream.Stream.of(textField("source_provider"), textField("updated_at"),
+                    textField("target_kind"), textField("event_worker_capacity")))
             .toList();
     private static final List<CatalogMetadataPlan.Field> INDEX = List.of(
             textField("index_name"), textField("index_type"), textField("columns"), textField("state"),

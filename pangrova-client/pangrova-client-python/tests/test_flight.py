@@ -407,7 +407,8 @@ class FlightTest(unittest.TestCase):
                 'SHOW PARTITIONS FROM "lake"."raw"."sample_1"': {"partition": ["part"]},
                 'SHOW TABLE CONTROLS FROM "lake"."raw"': {"table_name": ["sample_1"]},
                 'SHOW STREAMS': {"name": ["stream"]},
-                'DESCRIBE STREAM "stream"': {"name": ["stream"]},
+                'DESCRIBE STREAM "stream"': {"stream_name": ["stream"], "target_kind": ["EVENT_TABLE"],
+                                             "event_worker_capacity": ["BACKPRESSURED"]},
                 'SHOW BRANCHES ON "lake"."raw"."sample_1"': {"name": ["main"]},
                 'SHOW TAGS ON "lake"."raw"."sample_1"': {"name": ["stable"]},
             }
@@ -438,7 +439,9 @@ class FlightTest(unittest.TestCase):
                 self.assertEqual(client.list_partitions(table), [{"partition": "part"}])
                 self.assertEqual(client.list_table_controls(ns), [{"table_name": "sample_1"}])
                 self.assertEqual(client.list_streams(), [{"name": "stream"}])
-                self.assertEqual(client.describe_stream("stream"), [{"name": "stream"}])
+                self.assertEqual(client.describe_stream("stream"), [
+                    {"stream_name": "stream", "target_kind": "EVENT_TABLE", "event_worker_capacity": "BACKPRESSURED"}
+                ])
                 self.assertEqual(client.list_branches(table), [{"name": "main"}])
                 self.assertEqual(client.list_tags(table), [{"name": "stable"}])
         self.assertEqual(len(server.tickets), len(expected))

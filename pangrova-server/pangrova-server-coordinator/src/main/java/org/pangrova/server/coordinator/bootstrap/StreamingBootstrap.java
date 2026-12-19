@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import javax.sql.DataSource;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.streaming.EventWorkerCapacity;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore;
 import org.pangrova.streaming.api.checkpoint.StreamState;
@@ -24,7 +25,7 @@ final class StreamingBootstrap {
     private final CdcSourceRegistry sources;
     private final CdcRecordConverterRegistry converters;
     private final CoordinatorBootstrapConfig.RealtimeEventIoBudget eventIoBudget;
-    private JournaledCdcRuntime journaledRuntime;
+    private volatile JournaledCdcRuntime journaledRuntime;
     private boolean leaderActive;
 
     StreamingBootstrap(DataSource dataSource) {
@@ -74,6 +75,11 @@ final class StreamingBootstrap {
         }
         QualifiedTableName ref = QualifiedTableName.resolve(List.of(state.targetTable().split("\\.")));
         return new StreamConnectorSession(ref.catalog(), ref.schema(), state.tenantId(), state.creatorIdentity());
+    }
+
+    EventWorkerCapacity eventWorkerCapacity(String tenantId) {
+        var runtime = journaledRuntime;
+        return runtime == null ? EventWorkerCapacity.UNOBSERVED : runtime.eventWorkerCapacity(tenantId);
     }
 
     StreamDdlExecutor getDdlExecutor() {
