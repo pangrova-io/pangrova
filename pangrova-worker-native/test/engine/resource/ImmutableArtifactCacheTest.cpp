@@ -114,6 +114,58 @@ TEST(ImmutableArtifactCacheTest, TenantAndPhysicalKeyPartitionColdWarmAndParsedP
   EXPECT_EQ(cache.materialize(original, 0, fresh).local_path, path);
 }
 
+TEST(ImmutableArtifactCacheTest, TenantPressureCannotRetireAnotherTenantsObjects) {
+  CacheTestDirectory directory;
+  auto& cache = ImmutableArtifactCache::instance();
+  const auto root = (directory.path() / "cache").string();
+  const auto original = createObject(directory.path() / "original", std::string(64, 'a'));
+  const auto next = createObject(directory.path() / "next", std::string(64, 'b'));
+  const auto oversized = createObject(directory.path() / "oversized", std::string(65, 'c'));
+  auto first = std::make_shared<TaskObjectReadBudget>(256, "alice");
+  auto other = std::make_shared<TaskObjectReadBudget>(64, "bob");
+  EXPECT_THROW(cache.configure(root, 128, 129), std::invalid_argument);
+  cache.configure(root, 128, 64);
+  EXPECT_THROW(cache.materialize(original, 64), std::invalid_argument);
+  const auto oldest = cache.materialize(original, 64, other).local_path;
+  auto pinned = cache.materialize(original, 64, first);
+  EXPECT_THROW(cache.materialize(next, 64, first), std::runtime_error);
+  EXPECT_EQ(first->snapshot().cache_evictions, 0u);
+  pinned = {};
+  EXPECT_THROW(cache.materialize(oversized, 65, first), std::runtime_error);
+  EXPECT_EQ(first->snapshot().cache_evictions, 0u);
+  EXPECT_EQ(first->snapshot().cache_rejections, 2u);
+  EXPECT_EQ(cache.materialize(next, 64, first).downloaded_bytes, 64u);
+  EXPECT_EQ(first->snapshot().cache_evictions, 1u);
+  EXPECT_EQ(cache.materialize(original, 0, other).local_path, oldest);
+  EXPECT_EQ(cache.usedBytes(), 128u);
+  cache.shutdown();
+  cache.configure(root, 256, 64);
+  EXPECT_EQ(cache.usedBytes(), 128u);
+  EXPECT_EQ(cache.materialize(original, 64, first).downloaded_bytes, 64u);
+  EXPECT_EQ(first->snapshot().cache_evictions, 2u);
+  EXPECT_EQ(cache.materialize(original, 0, other).local_path, oldest);
+  EXPECT_EQ(cache.usedBytes(), 128u);
+}
+
+TEST(ImmutableArtifactCacheTest, RestartRestoresOnlyEachTenantsOwnBudget) {
+  CacheTestDirectory directory;
+  auto& cache = ImmutableArtifactCache::instance();
+  const auto root = (directory.path() / "cache").string();
+  const auto first = createObject(directory.path() / "first", std::string(32, 'a'));
+  const auto second = createObject(directory.path() / "second", std::string(32, 'b'));
+  const auto alice = std::make_shared<TaskObjectReadBudget>(64, "alice");
+  const auto bob = std::make_shared<TaskObjectReadBudget>(32, "bob");
+  cache.configure(root, 128);
+  const auto retained = cache.materialize(first, 32, bob).local_path;
+  cache.materialize(first, 32, alice);
+  cache.materialize(second, 32, alice);
+  cache.shutdown();
+  cache.configure(root, 128, 32);
+  EXPECT_EQ(countCachedObjects(root), 2u);
+  EXPECT_EQ(cache.usedBytes(), 64u);
+  EXPECT_EQ(cache.materialize(first, 0, bob).local_path, retained);
+}
+
 TEST(ImmutableArtifactCacheTest, AttributesVerifiedReuseAndAdmissionToTheCallingTaskOnly) {
   CacheTestDirectory directory;
   auto& cache = ImmutableArtifactCache::instance();

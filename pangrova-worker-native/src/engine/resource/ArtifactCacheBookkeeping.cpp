@@ -15,9 +15,11 @@ std::pmr::memory_resource* requireMetadata(std::pmr::memory_resource* metadata) 
 }  // namespace
 
 ArtifactCacheBookkeeping::ArtifactCacheBookkeeping(std::pmr::memory_resource* metadata)
-    : metadata_(requireMetadata(metadata)), entries_(metadata_), loads_(metadata_), lru_(metadata_) {}
+    : metadata_(requireMetadata(metadata)), tenantBytes_(metadata_), entries_(metadata_),
+      loads_(metadata_), lru_(metadata_) {}
 
-void ArtifactCacheBookkeeping::reset(uint64_t capacity) {
+void ArtifactCacheBookkeeping::reset(uint64_t capacity, uint64_t tenantLimit) {
+  if (tenantLimit > capacity) throw std::invalid_argument("Tenant cache capacity exceeds Worker capacity");
   if (!loads_.empty()) throw std::logic_error("Cannot reset artifact cache during a load");
   for (const auto& [key, entry] : entries_) {
     (void)key;
@@ -25,6 +27,8 @@ void ArtifactCacheBookkeeping::reset(uint64_t capacity) {
   }
   entries_.clear();
   lru_.clear();
+  tenantBytes_.clear();
+  tenantLimit_ = tenantLimit == 0 ? capacity : tenantLimit;
   capacity_ = capacity;
   used_ = 0;
   reserved_ = 0;
@@ -35,24 +39,40 @@ bool ArtifactCacheBookkeeping::fits(uint64_t bytes) const noexcept {
       bytes <= capacity_ - used_ - reserved_;
 }
 
+bool ArtifactCacheBookkeeping::fitsTenant(const std::string& tenant, uint64_t bytes) const noexcept {
+  const auto position = tenantBytes_.find(tenant);
+  const auto charged = position == tenantBytes_.end() ? 0 : position->second;
+  return charged <= tenantLimit_ && bytes <= tenantLimit_ - charged;
+}
+
 void ArtifactCacheBookkeeping::insert(const EntryPtr& entry, bool front) {
+  if (entry->tenant.empty() || !fitsTenant(entry->tenant, entry->size)) {
+    throw std::invalid_argument("Artifact cache tenant reservation unavailable");
+  }
   const auto [position, inserted] = entries_.emplace(entry->key, entry);
   if (!inserted) throw std::logic_error("Duplicate artifact cache entry");
   try {
-    if (front) {
-      lru_.push_front(entry->key);
-      entry->lru = lru_.begin();
-    } else {
-      lru_.push_back(entry->key);
-      entry->lru = std::prev(lru_.end());
-    }
+    entry->lru = lru_.insert(front ? lru_.begin() : lru_.end(), entry->key);
   } catch (...) {
+    entries_.erase(position);
+    throw;
+  }
+  try {
+    tenantBytes_[entry->tenant] += entry->size;
+  } catch (...) {
+    lru_.erase(entry->lru);
     entries_.erase(position);
     throw;
   }
 }
 
 void ArtifactCacheBookkeeping::erase(const Entries::iterator& entry) {
+  const auto charge = tenantBytes_.find(entry->second->tenant);
+  if (charge == tenantBytes_.end() || charge->second < entry->second->size) {
+    throw std::logic_error("Artifact cache lost its tenant charge");
+  }
+  charge->second -= entry->second->size;
+  if (charge->second == 0) tenantBytes_.erase(charge);
   lru_.erase(entry->second->lru);
   entries_.erase(entry);
 }

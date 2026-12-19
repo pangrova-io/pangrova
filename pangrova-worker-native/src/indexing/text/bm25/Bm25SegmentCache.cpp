@@ -20,7 +20,8 @@ Bm25SegmentCache& Bm25SegmentCache::instance() {
 }
 
 std::shared_ptr<Bm25Segment> Bm25SegmentCache::getOrLoad(
-    const std::string& path) {
+    const std::string& path,
+    const std::function<void()>& checkpoint) {
   return resource::ParsedArtifactCache::instance().getOrLoad<Bm25Segment>(
       cacheKey(path),
       [path] { return Bm25Segment::residentBytesFromDisk(path); },
@@ -29,7 +30,7 @@ std::shared_ptr<Bm25Segment> Bm25SegmentCache::getOrLoad(
             Bm25Segment::load(path, reservation));
         return resource::ParsedArtifactCache::LoadedArtifact<Bm25Segment>{
             value, value->residentBytes()};
-      });
+      }, checkpoint);
 }
 
 void Bm25SegmentCache::evict(const std::string& path) {

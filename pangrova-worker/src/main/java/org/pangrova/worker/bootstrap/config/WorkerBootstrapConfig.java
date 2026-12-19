@@ -418,6 +418,7 @@ public record WorkerBootstrapConfig(
             long checkpointIntervalBytes,
             String artifactCachePath,
             long artifactCacheBytes,
+            long artifactTenantBytes,
             long artifactIndexMemoryBytes) {
 
         public CacheConfig {
@@ -429,12 +430,15 @@ public record WorkerBootstrapConfig(
             }
             checkMemoryConfiguration(enabled, memoryCacheBytes, ssdShards);
             checkCheckpointInterval(checkpointIntervalBytes);
+            if (artifactTenantBytes < 0 || artifactTenantBytes > artifactCacheBytes) {
+                throw new IllegalArgumentException("artifactTenantBytes must be between zero and artifactCacheBytes");
+            }
             checkArtifactConfiguration(
                     enabled, artifactCachePath, artifactCacheBytes, artifactIndexMemoryBytes);
         }
 
         public static CacheConfig defaults() {
-            return new CacheConfig(false, 0, "/dev/null", 0, 1, 0, "/dev/null", 0, 0);
+            return new CacheConfig(false, 0, "/dev/null", 0, 1, 0, "/dev/null", 0, 0, 0);
         }
 
         private static void checkMemoryConfiguration(

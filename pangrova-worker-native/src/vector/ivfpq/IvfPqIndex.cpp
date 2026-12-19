@@ -646,7 +646,8 @@ IvfPqIndexCache& IvfPqIndexCache::instance() {
 }
 
 std::shared_ptr<IvfPqIndex> IvfPqIndexCache::getOrLoad(
-    const std::string& path, int64_t dimension) {
+    const std::string& path, int64_t dimension,
+    const std::function<void()>& checkpoint) {
   return resource::ParsedArtifactCache::instance().getOrLoad<IvfPqIndex>(
       "ivfpq:" + path,
       [path, dimension] {
@@ -660,7 +661,7 @@ std::shared_ptr<IvfPqIndex> IvfPqIndexCache::getOrLoad(
         }
         return resource::ParsedArtifactCache::LoadedArtifact<IvfPqIndex>{
             value, value ? value->memoryBytes() : 0};
-      });
+      }, checkpoint);
 }
 
 }  // namespace pangrova::vector::ivfpq

@@ -582,7 +582,8 @@ HnswIndexCache& HnswIndexCache::instance() {
 }
 
 std::shared_ptr<HnswIndex> HnswIndexCache::getOrLoad(
-    const std::string& path, int64_t dimension) {
+    const std::string& path, int64_t dimension,
+    const std::function<void()>& checkpoint) {
   return resource::ParsedArtifactCache::instance().getOrLoad<HnswIndex>(
       "hnsw:" + path,
       [path, dimension] {
@@ -595,7 +596,7 @@ std::shared_ptr<HnswIndex> HnswIndexCache::getOrLoad(
         }
         return resource::ParsedArtifactCache::LoadedArtifact<HnswIndex>{
             value, value ? value->memoryBytes() : 0};
-      });
+      }, checkpoint);
 }
 
 }  // namespace pangrova::vector::hnsw

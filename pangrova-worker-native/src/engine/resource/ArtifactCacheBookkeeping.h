@@ -22,11 +22,12 @@ class ArtifactCacheBookkeeping final {
  public:
   using Lru = std::pmr::list<std::string>;
   struct Entry {
-    Entry(std::string cacheKey, std::string localPath, uint64_t bytes)
-        : key(std::move(cacheKey)), path(std::move(localPath)), size(bytes) {}
+    Entry(std::string cacheKey, std::string localPath, uint64_t bytes, std::string tenantKey)
+        : key(std::move(cacheKey)), path(std::move(localPath)), size(bytes), tenant(std::move(tenantKey)) {}
     const std::string key;
     const std::string path;
     const uint64_t size;
+    const std::string tenant;
     std::string pendingCleanup;
     bool verified = false;
     Lru::iterator lru;
@@ -49,7 +50,9 @@ class ArtifactCacheBookkeeping final {
   ArtifactCacheBookkeeping(const ArtifactCacheBookkeeping&) = delete;
   ArtifactCacheBookkeeping& operator=(const ArtifactCacheBookkeeping&) = delete;
 
-  void reset(uint64_t capacity);
+  void reset(uint64_t capacity, uint64_t tenantLimit = 0);
+  uint64_t tenantLimit() const noexcept { return tenantLimit_; }
+  bool fitsTenant(const std::string& tenant, uint64_t bytes) const noexcept;
   uint64_t capacity() const noexcept { return capacity_; }
   uint64_t used() const noexcept { return used_; }
   uint64_t reserved() const noexcept { return reserved_; }
@@ -77,6 +80,10 @@ class ArtifactCacheBookkeeping final {
 
   std::pmr::memory_resource* const metadata_;
   uint64_t capacity_ = 0;
+  uint64_t tenantLimit_ = 0;
+  // An entry is charged from registration through retirement. Publication
+  // moves the global reservation to used bytes without a second tenant charge.
+  std::pmr::unordered_map<std::string, uint64_t> tenantBytes_;
   uint64_t used_ = 0;
   uint64_t reserved_ = 0;
   Entries entries_;

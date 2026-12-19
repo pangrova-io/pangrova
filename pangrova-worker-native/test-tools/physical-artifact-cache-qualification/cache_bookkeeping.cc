@@ -37,9 +37,10 @@ class FailingMetadata final : public std::pmr::memory_resource {
   size_t attempts_ = 0;
 };
 
-auto entry(std::string key, uint64_t bytes) {
+auto entry(std::string key, uint64_t bytes, std::string tenant = "one") {
   auto path = "/fixture/" + key;
-  return std::make_shared<ArtifactCacheBookkeeping::Entry>(std::move(key), std::move(path), bytes);
+  return std::make_shared<ArtifactCacheBookkeeping::Entry>(std::move(key), std::move(path),
+      bytes, std::move(tenant));
 }
 
 auto failure() { return std::make_exception_ptr(std::runtime_error("ordinary cache load failed")); }
@@ -55,6 +56,7 @@ bool logicRejected(Call&& call) {
 }
 
 void empty(const ArtifactCacheBookkeeping& book) {
+  require(book.fitsTenant("one", book.tenantLimit()), "Cache registration leaked tenant credit");
   require(book.used() == 0 && book.reserved() == 0 && book.entries().empty() &&
       book.loads().empty() && book.lru().empty(), "Cache metadata failure leaked an owner or charge");
 }
@@ -188,6 +190,26 @@ void retainedAndRetry() {
   require(logicRejected([&] { book.retire("pending"); }), "Pinned successful object was retired");
 }
 
+void tenantReservations() {
+  ArtifactCacheBookkeeping book;
+  book.reset(128, 64);
+  auto first = book.beginLoad(entry("a", 60), false);
+  require(!book.fitsTenant("one", 5) && book.fitsTenant("two", 64), "Pending fill escaped tenant quota");
+  require(logicRejected([&] { book.beginLoad(entry("b", 10), false); }), "Overlapping fill exceeded quota");
+  auto other = book.beginLoad(entry("c", 64, "two"), false);
+  book.fail(first, failure(), true);
+  require(!book.fitsTenant("one", 5), "Unconfirmed cleanup released tenant credit");
+  book.fail(other, failure(), false);
+  require(book.fitsTenant("two", 64), "Failed cold fill leaked tenant bytes");
+  auto retry = book.beginLoad(first->entry, true);
+  book.publish(retry);
+  require(book.fitsTenant("one", 4) && !book.fitsTenant("one", 5), "Warm fill was charged twice");
+  first.reset();
+  retry.reset();
+  book.retire("a");
+  empty(book);
+}
+
 void overflowSafeCapacity() {
   ArtifactCacheBookkeeping book;
   const auto maximum = std::numeric_limits<uint64_t>::max();
@@ -217,6 +239,7 @@ int main() {
     ordinaryRegistrationFailures();
     ordinaryWarmRegistrationFailures();
     retainedAndRetry();
+    tenantReservations();
     overflowSafeCapacity();
     std::cout << "PASS physical cache reservation/publish/failure, owner pin and UINT64 capacity\n";
   } catch (const std::exception& error) {

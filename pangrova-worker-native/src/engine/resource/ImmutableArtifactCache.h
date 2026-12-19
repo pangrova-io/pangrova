@@ -48,7 +48,7 @@ class ImmutableArtifactCache final {
  public:
   static ImmutableArtifactCache& instance();
 
-  void configure(std::string root_directory, uint64_t capacity_bytes);
+  void configure(std::string root_directory, uint64_t capacity_bytes, uint64_t tenant_bytes = 0);
   void shutdown();
 
   bool enabled() const;

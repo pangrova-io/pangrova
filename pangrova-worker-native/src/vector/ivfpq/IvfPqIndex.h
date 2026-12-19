@@ -104,7 +104,8 @@ class IvfPqIndexCache final {
  public:
   static IvfPqIndexCache& instance();
   std::shared_ptr<IvfPqIndex> getOrLoad(
-      const std::string& path, int64_t dimension);
+      const std::string& path, int64_t dimension,
+      const std::function<void()>& checkpoint = {});
 
  private:
   IvfPqIndexCache() = default;

@@ -5137,6 +5137,7 @@ file {
     field { name: "shuffle_spill_bytes" number: 33 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "shuffleSpillBytes" }
     field { name: "shuffle_spill_files" number: 34 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "shuffleSpillFiles" }
     field { name: "shuffle_spill_directory" number: 35 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleSpillDirectory" }
+    field { name: "artifact_tenant_bytes" number: 36 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "artifactTenantBytes" }
   }
   message_type {
     name: "LanceExternalManifestObservationRequest"

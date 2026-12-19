@@ -343,6 +343,13 @@ public final class WorkerOptions {
             .withDescription("Independent SSD capacity for immutable AI/search artifact objects")
             .build();
 
+    public static final ConfigOption<Long> CACHE_ARTIFACT_TENANT_BYTES =
+            ConfigOptions.key("worker.native.cache.artifact-tenant-bytes")
+            .longType()
+            .defaultValue(0L)
+            .withDescription("Per-tenant immutable artifact disk limit. Zero uses the Worker artifact capacity")
+            .build();
+
     public static final ConfigOption<Long> CACHE_ARTIFACT_INDEX_MEMORY_BYTES =
             ConfigOptions.key("worker.native.cache.artifact-index-memory-bytes")
             .longType()

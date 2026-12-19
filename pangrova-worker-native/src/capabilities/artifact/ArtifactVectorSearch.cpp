@@ -101,10 +101,11 @@ struct ArtifactVectorSearch::State {
     raw = materialize(1);
     locators = materialize(2);
   }
-  void loadGraph(const Roles& roles, int64_t query_dimension) {
+  void loadGraph(const Roles& roles, int64_t query_dimension,
+      const std::function<void()>& checkpoint) {
     dimension = query_dimension;
     index = vector::diskann::DiskAnnIndexCache::instance().getOrLoad(
-        graph.local_path, dimension);
+        graph.local_path, dimension, checkpoint);
     if (!index) {
       throw std::runtime_error("ANN graph failed immutable format, memory, or medoid reachability validation; "
           "rebuild disconnected legacy index generations");
@@ -158,7 +159,7 @@ ArtifactVectorSearch::ArtifactVectorSearch(
   }
   const auto roles = state_->validateBundle(objects);
   state_->materializeBundle(roles, remaining_read_bytes, checkpoint, task_budget, storage_binding, storage_authority);
-  state_->loadGraph(roles, dimension);
+  state_->loadGraph(roles, dimension, checkpoint);
   state_->loadLocators(roles[0]->row_count(), checkpoint);
 }
 

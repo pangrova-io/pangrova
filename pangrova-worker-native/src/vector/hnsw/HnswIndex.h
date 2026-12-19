@@ -107,7 +107,8 @@ class HnswIndexCache final {
  public:
   static HnswIndexCache& instance();
   std::shared_ptr<HnswIndex> getOrLoad(
-      const std::string& path, int64_t dimension);
+      const std::string& path, int64_t dimension,
+      const std::function<void()>& checkpoint = {});
 
  private:
   HnswIndexCache() = default;

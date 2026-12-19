@@ -87,6 +87,7 @@ public final class NativeRuntimeBootstrap {
                 .setCheckpointIntervalBytes(cacheConfig.checkpointIntervalBytes())
                 .setArtifactCachePath(cacheConfig.artifactCachePath())
                 .setArtifactCacheBytes(cacheConfig.artifactCacheBytes())
+                .setArtifactTenantBytes(cacheConfig.artifactTenantBytes())
                 .setArtifactIndexMemoryBytes(cacheConfig.artifactIndexMemoryBytes())
                 .setMemoryPressureThresholdLow(rc.pressureThresholdLow())
                 .setMemoryPressureThresholdMedium(rc.pressureThresholdMedium())

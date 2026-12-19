@@ -86,14 +86,27 @@ TEST_F(RuntimeInitializerTest, DeclaredSsdCapacityShardsAndCheckpointArePreserve
   proto.set_checkpoint_interval_bytes(2L * 1024 * 1024 * 1024);
   proto.set_artifact_cache_path("/tmp/pangrova-artifact-cache");
   proto.set_artifact_cache_bytes(64L * 1024 * 1024);
+  proto.set_artifact_tenant_bytes(8L * 1024 * 1024);
   proto.set_artifact_index_memory_bytes(16L * 1024 * 1024);
   const auto bytes = proto.SerializeAsString();
   auto config = parseNativeConfig(std::vector<uint8_t>(bytes.begin(), bytes.end()));
   EXPECT_TRUE(config.cache_enabled);
   EXPECT_EQ(config.ssd_cache_bytes, 32L * 1024 * 1024);
   EXPECT_EQ(config.ssd_cache_path, "/tmp/pangrova-data-cache");
+  EXPECT_EQ(config.artifact_tenant_bytes, 8L * 1024 * 1024);
   EXPECT_EQ(config.ssd_shards, 16);
   EXPECT_EQ(config.checkpoint_interval_bytes, 2L * 1024 * 1024 * 1024);
+}
+
+TEST_F(RuntimeInitializerTest, RejectsInvalidTenantArtifactBudget) {
+  pangrova::protocol::v2::RuntimeInitConfig proto;
+  proto.set_artifact_cache_bytes(128);
+  for (auto invalid : {-1, 129}) {
+    proto.set_artifact_tenant_bytes(invalid);
+    const auto bytes = proto.SerializeAsString();
+    EXPECT_THROW(parseNativeConfig(std::vector<uint8_t>(bytes.begin(), bytes.end())),
+        std::invalid_argument);
+  }
 }
 
 TEST_F(RuntimeInitializerTest, DeclaredRamOnlyCacheDoesNotCreateDataSsdCache) {

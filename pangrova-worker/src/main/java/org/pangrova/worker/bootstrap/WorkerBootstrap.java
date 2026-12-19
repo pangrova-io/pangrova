@@ -546,6 +546,7 @@ public final class WorkerBootstrap {
                 cc.checkpointIntervalBytes(),
                 cc.artifactCachePath(),
                 cc.artifactCacheBytes(),
+                cc.artifactTenantBytes(),
                 cc.artifactIndexMemoryBytes());
     }
 

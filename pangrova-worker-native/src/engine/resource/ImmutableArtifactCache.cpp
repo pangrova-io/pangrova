@@ -37,6 +37,8 @@ namespace {
 
 constexpr size_t kIoChunkBytes = 8U * 1024U * 1024U;
 constexpr std::string_view kObjectSuffix = ".bin";
+constexpr size_t kDigestHexLength = 64;
+constexpr size_t kKeyLength = 2 * kDigestHexLength;
 constexpr std::string_view kLockFile = ".pangrova-artifact-cache.lock";
 
 std::string toHex(std::string_view bytes) {
@@ -66,7 +68,12 @@ std::string artifactKey(std::string_view tenant, std::string_view authority,
   field(object.opaque_uri());
   field(object.checksum().digest());
   if (versioned) field(object.SerializeAsString());
-  return toHex(identity.finish().sha256);
+  // The scoped object hash alone does not identify the owner after a
+  // restart. Persist a separate opaque tenant partition for warm admission.
+  FileContentDigest partition;
+  partition.append("pangrova:artifact-tenant:v1:");
+  partition.append(tenant);
+  return toHex(identity.finish().sha256) + toHex(partition.finish().sha256);
 }
 
 std::string inspectLocal(const std::filesystem::path& path, uint64_t expected,
@@ -91,12 +98,12 @@ bool isLowerHex(char value) {
 
 std::string cacheKey(const std::filesystem::path& path) {
   const auto name = path.filename().string();
-  if (name.size() != 64 + kObjectSuffix.size() ||
-      name.compare(64, kObjectSuffix.size(), kObjectSuffix) != 0 ||
-      !std::all_of(name.begin(), name.begin() + 64, isLowerHex)) {
+  if (name.size() != kKeyLength + kObjectSuffix.size() ||
+      name.compare(kKeyLength, kObjectSuffix.size(), kObjectSuffix) != 0 ||
+      !std::all_of(name.begin(), name.begin() + kKeyLength, isLowerHex)) {
     return {};
   }
-  const auto key = name.substr(0, 64);
+  const auto key = name.substr(0, kKeyLength);
   if (path.parent_path().filename() != key.substr(0, 2)) {
     return {};
   }
@@ -153,7 +160,8 @@ ImmutableArtifactCache::~ImmutableArtifactCache() = default;
 
 void ImmutableArtifactCache::configure(
     std::string root_directory,
-    uint64_t capacity_bytes) {
+    uint64_t capacity_bytes,
+    uint64_t tenant_bytes) {
   if (root_directory.empty() || capacity_bytes == 0) {
     throw std::invalid_argument(
         "Artifact cache requires a local directory and positive capacity");
@@ -172,7 +180,7 @@ void ImmutableArtifactCache::configure(
   if (!state_->root.empty() || state_->directory_lock >= 0) {
     throw std::logic_error("Artifact cache is already configured");
   }
-  state_->book.reset(capacity_bytes);
+  state_->book.reset(capacity_bytes, tenant_bytes);
   state_->root = std::move(root_text);
   state_->pending_local_cleanup = false;
   state_->directory_lock = directory.descriptor;
@@ -216,11 +224,12 @@ void ImmutableArtifactCache::configure(
           return left.modified > right.modified;
         });
     for (const auto& warm : warm_objects) {
-      if (warm.size == 0 || !state_->book.fits(warm.size)) {
+      auto owner = warm.key.substr(kDigestHexLength);
+      if (warm.size == 0 || !state_->book.fits(warm.size) || !state_->book.fitsTenant(owner, warm.size)) {
         std::filesystem::remove(warm.path);
         continue;
       }
-      auto entry = std::make_shared<State::Entry>(warm.key, warm.path, warm.size);
+      auto entry = std::make_shared<State::Entry>(warm.key, warm.path, warm.size, std::move(owner));
       state_->book.addWarm(entry);
     }
   } catch (...) {
@@ -337,6 +346,7 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
       ? std::make_optional(task_budget->begin(0, resource::TaskObjectReadBudget::Operation::METADATA))
       : std::nullopt;
   const auto key = artifactKey(tenant, storage_authority, object, versioned);
+  const auto owner = key.substr(kDigestHexLength);
   std::shared_ptr<State::LoadState> load;
   MaterializedArtifact result;
   static_assert(std::is_nothrow_move_constructible_v<MaterializedArtifact>);
@@ -346,6 +356,10 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
     auto& book = state_->book;
     if (state_->root.empty() || book.capacity() == 0) {
       throw std::runtime_error("Worker immutable artifact cache is disabled");
+    }
+    if (book.tenantLimit() < book.capacity() && tenant.empty()) {
+      if (materialization) materialization->artifactRejected();
+      throw std::invalid_argument("Tenant-limited artifact cache requires an admitted tenant");
     }
     auto loading = book.loads().find(key);
     if (loading != book.loads().end()) {
@@ -406,7 +420,7 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
       }
     }
 
-    if (object.size_bytes() > book.capacity()) {
+    if (object.size_bytes() > book.tenantLimit()) {
       if (materialization) materialization->artifactRejected();
       throw std::runtime_error("Artifact object exceeds cache capacity");
     }
@@ -421,12 +435,16 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
         throw std::runtime_error("Artifact cache miss exceeds task object-store read grant");
       }
     }
-    while (!warm && !book.fits(object.size_bytes())) {
+    while (!warm && (!book.fits(object.size_bytes()) || !book.fitsTenant(owner, object.size_bytes()))) {
+      // When a tenant is over its own ceiling, evicting another tenant
+      // cannot admit this fill. Only global pressure may select a peer.
+      const bool localOnly = !book.fitsTenant(owner, object.size_bytes());
       bool evicted = false;
       for (auto it = book.lru().rbegin(); it != book.lru().rend(); ++it) {
         const auto candidate = book.entries().find(*it);
         if (candidate == book.entries().end() || candidate->second.use_count() != 1) continue;
         const auto& victim = candidate->second;
+        if (localOnly && victim->tenant != owner) continue;
         std::error_code error;
         std::filesystem::remove(victim->path, error);
         if (error) continue;  // Physical retirement is unconfirmed; keep its charge.
@@ -444,7 +462,7 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
     auto entry = warm;
     if (!entry) {
       const auto path = (std::filesystem::path(state_->root) / key.substr(0, 2) / (key + ".bin")).string();
-      entry = std::make_shared<State::Entry>(key, path, object.size_bytes());
+      entry = std::make_shared<State::Entry>(key, path, object.size_bytes(), owner);
     }
     // Every allocation needed for the successful result and index nodes
     // happens before the reservation is charged or storage I/O is attempted.

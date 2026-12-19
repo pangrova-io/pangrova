@@ -73,6 +73,9 @@ message RuntimeInitConfig {
   uint64 shuffle_spill_bytes = 33;
   uint32 shuffle_spill_files = 34;
   string shuffle_spill_directory = 35;
+  // Per-tenant disk ceiling for resident and in-flight immutable artifacts.
+  // Zero uses the Worker-wide artifact_cache_bytes limit.
+  int64 artifact_tenant_bytes = 36;
 }
 
 enum RuntimeCommandType {

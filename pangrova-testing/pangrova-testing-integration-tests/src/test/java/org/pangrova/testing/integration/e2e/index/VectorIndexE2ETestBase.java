@@ -267,8 +267,24 @@ public abstract class VectorIndexE2ETestBase extends NativeIndexE2ETestBase {
     }
 
     protected static Path cachedObject(GenerationOutput object) {
-        String digest = object.checksumSha256().toLowerCase(java.util.Locale.ROOT);
-        return nativeArtifactCacheDirectory().resolve(digest.substring(0, 2)).resolve(digest + ".bin");
+        // These local, unversioned fixtures have no external storage authority.
+        // Derive the scoped path independently before the first Native read.
+        assertThat(object.s3VersionId()).isEmpty();
+        assertThat(object.exactRevision()).isEmpty();
+        var digest = org.pangrova.common.crypto.Sha256Digests.sha256();
+        digest.update("pangrova:artifact-cache:v2:".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        cacheField(digest, e2eTenantId().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        cacheField(digest, new byte[0]);
+        cacheField(digest, object.opaqueUri().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        cacheField(digest, HexFormat.of().parseHex(object.checksumSha256()));
+        String key = HexFormat.of().formatHex(digest.digest())
+                + org.pangrova.common.crypto.Sha256Digests.sha256Hex("pangrova:artifact-tenant:v1:" + e2eTenantId());
+        return nativeArtifactCacheDirectory().resolve(key.substring(0, 2)).resolve(key + ".bin");
+    }
+
+    private static void cacheField(MessageDigest digest, byte[] value) {
+        digest.update((value.length + ":").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        digest.update(value);
     }
 
     private static void assertMaterialized(GenerationOutput object) {

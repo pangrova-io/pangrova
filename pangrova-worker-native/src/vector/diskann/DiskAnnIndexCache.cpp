@@ -21,7 +21,8 @@ DiskAnnIndexCache& DiskAnnIndexCache::instance() {
 
 std::shared_ptr<VamanaIndex> DiskAnnIndexCache::getOrLoad(
     const std::string& path,
-    int64_t dimension) {
+    int64_t dimension,
+    const std::function<void()>& checkpoint) {
   auto index = resource::ParsedArtifactCache::instance().getOrLoad<VamanaIndex>(
       cacheKey(path),
       [path, dimension] {
@@ -36,7 +37,7 @@ std::shared_ptr<VamanaIndex> DiskAnnIndexCache::getOrLoad(
         }
         return resource::ParsedArtifactCache::LoadedArtifact<VamanaIndex>{
             value, value ? value->memoryBytes() : 0};
-      });
+      }, checkpoint);
   return index && index->dimension() == dimension ? index : nullptr;
 }
 

@@ -61,6 +61,7 @@ struct NativeRuntimeConfig {
     if (!path.empty()) ssd_cache_path = path;
   }
   int64_t artifact_cache_bytes = 0;
+  int64_t artifact_tenant_bytes = 0;
   std::string artifact_cache_path;
   int64_t artifact_index_memory_bytes = 0;
   // Spill configuration.

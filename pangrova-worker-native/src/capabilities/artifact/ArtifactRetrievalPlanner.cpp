@@ -548,7 +548,7 @@ ArtifactRetrievalPlanner::prepare(
       auto corpus_file = materialize(*bm25_artifacts.corpus_stats, remaining);
       preparation->downloaded_bytes += corpus_file.downloaded_bytes;
       auto corpus_stats = text::bm25::Bm25CorpusStatsCache::instance().getOrLoad(
-          corpus_file.local_path);
+          corpus_file.local_path, checkpoint);
       if (!corpus_stats || corpus_stats->documentCount() !=
               bm25_artifacts.corpus_stats->row_count()) {
         throw std::runtime_error(
@@ -579,7 +579,7 @@ ArtifactRetrievalPlanner::prepare(
         preparation->downloaded_bytes += locators.downloaded_bytes;
 
         auto segment = text::bm25::Bm25SegmentCache::instance().getOrLoad(
-            postings.local_path);
+            postings.local_path, checkpoint);
         if (!segment || segment->documentCount() != bundle.postings->row_count()) {
           throw std::runtime_error(
               "BM25 segment metadata differs from its binding");
@@ -704,7 +704,7 @@ ArtifactRetrievalPlanner::prepare(
       pangrova::resource::OwnerVector<int64_t> candidate_nodes(&scratchOwner());
       if (hnsw) {
         auto index = vector::hnsw::HnswIndexCache::instance().getOrLoad(
-            graph.local_path, dimension);
+            graph.local_path, dimension, checkpoint);
         if (!index || index->dimension() != dimension || index->metric() != metric ||
             index->size() <= 0 ||
             static_cast<uint64_t>(index->size()) != bundle.graph->row_count()) {
@@ -720,7 +720,7 @@ ArtifactRetrievalPlanner::prepare(
         }
       } else {
         auto index = vector::ivfpq::IvfPqIndexCache::instance().getOrLoad(
-            graph.local_path, dimension);
+            graph.local_path, dimension, checkpoint);
         if (!index || index->dimension() != dimension || index->metric() != metric ||
             index->size() <= 0 ||
             static_cast<uint64_t>(index->size()) != bundle.graph->row_count() ||

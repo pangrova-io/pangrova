@@ -109,6 +109,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private boolean originalSdkWrites;
     private String compactionProvider;
     private String artifactRoot;
+    private long artifactTenantBytes;
     private String indexReadCredential;
     private Path ossQualificationCa;
     private Path externalRegistrationTrustStore;
@@ -396,6 +397,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     /** Normal artifact configuration within the existing source warehouse, without a qualification launcher. */
+    void limitTenantArtifactBytes(long bytes) {
+        if (!indexing || coordinator != null || bytes <= 0) {
+            throw new IllegalArgumentException("Set a positive artifact ceiling before starting the indexed Worker");
+        }
+        artifactTenantBytes = bytes;
+    }
+
     void configureLocalMaterializedArtifactRoot() throws IOException {
         if (coordinator != null || artifactRoot != null) {
             throw new IllegalStateException("Configure exactly one artifact root before Coordinator startup");
@@ -2350,6 +2358,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                       memory-bytes: 67108864
                       artifact-path: "%s"
                       artifact-bytes: 268435456
+                      artifact-tenant-bytes: %d
                       artifact-index-memory-bytes: 67108864
                   cdc:
                     enabled: %s
@@ -2361,7 +2370,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                         ? (originalSdkWrites || cdcKafkaBootstrap != null ? 768L : 512L) << 20 : 1280L << 20,
                 artifactRoot == null ? 1024L << 20 : 1280L << 20,
                 spill, shuffleMode, shuffleSpill, indexing,
-                workspace.resolve(id + "-artifact-cache"), cdcKafkaBootstrap != null)
+                workspace.resolve(id + "-artifact-cache"), artifactTenantBytes, cdcKafkaBootstrap != null)
                 + aiWorkerYaml() + stageStorageYaml(id)
                 + (compactionWorkers.containsKey(id) ? compactionWorkers.get(id).yaml() : "")
                 + (ordinaryReceiptPort == 0 ? "" : "worker.task.file-custody.coordinator-tls-port: "

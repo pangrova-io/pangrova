@@ -20,7 +20,8 @@ Bm25CorpusStatsCache& Bm25CorpusStatsCache::instance() {
 }
 
 std::shared_ptr<Bm25CorpusStats> Bm25CorpusStatsCache::getOrLoad(
-    const std::string& path) {
+    const std::string& path,
+    const std::function<void()>& checkpoint) {
   return resource::ParsedArtifactCache::instance().getOrLoad<Bm25CorpusStats>(
       cacheKey(path),
       [path] { return Bm25CorpusStats::residentBytesFromDisk(path); },
@@ -29,7 +30,7 @@ std::shared_ptr<Bm25CorpusStats> Bm25CorpusStatsCache::getOrLoad(
             Bm25CorpusStats::load(path, reservation));
         return resource::ParsedArtifactCache::LoadedArtifact<Bm25CorpusStats>{
             value, value->residentBytes()};
-      });
+      }, checkpoint);
 }
 
 void Bm25CorpusStatsCache::evict(const std::string& path) {

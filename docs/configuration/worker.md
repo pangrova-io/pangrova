@@ -335,6 +335,7 @@ is in-process; the SSD cache persists across restarts.
 | `worker.native.cache.checkpoint-interval-bytes` | long | `1073741824` (1 GB) | SSD cache checkpoint interval in bytes. The native engine persists its SSD cache index every N bytes so the cache survives process restart. Set to `0` to disable checkpointing |
 | `worker.native.cache.artifact-path` | string | `""` | Dedicated local path for immutable search and model artifacts |
 | `worker.native.cache.artifact-bytes` | long | `107374182400` (100 GB) | Disk budget for cached immutable objects |
+| `worker.native.cache.artifact-tenant-bytes` | long | `0` | Maximum disk bytes per tenant for immutable objects. Zero uses the Worker artifact capacity |
 | `worker.native.cache.artifact-index-memory-bytes` | long | `2147483648` (2 GB) | RAM budget for parsed immutable indexes |
 
 Workers that build or read immutable search artifacts require the Native cache
@@ -345,7 +346,24 @@ rebuildable. The durable index remains in storage. A cache entry binds the
 admitted task tenant, object URI, SHA-256 and storage authority. Versioned
 reads also bind the original object receipt. Different tenants and different
 physical keys therefore occupy distinct files even for identical bytes.
-Parsed indexes use these scoped local paths. Capacity remains Worker-wide.
+Parsed indexes use these scoped local paths. When concurrent tasks ask for
+the same index, one task loads it. Waiting tasks check their own deadline
+and cancellation state every 50 ms while blocked. Cancelling a
+waiter leaves the loader and its memory reservation intact.
+
+Set `worker.native.cache.artifact-tenant-bytes` between zero and
+`worker.native.cache.artifact-bytes`. Each tenant shares one allowance
+across all its tasks on that Worker. Resident files, pending downloads and
+files awaiting confirmed cleanup count against it. A tighter limit requires
+an admitted tenant. When a tenant reaches its limit, only that tenant's
+unpinned files can make room for another download. The Worker can still
+evict unpinned files across tenants under global pressure. This ceiling
+does not reserve space or limit parsed index RAM or Velox scan pages.
+
+Use a dedicated empty directory on first deployment. Warm restarts recover
+tenant usage from opaque file names and enforce both limits before serving
+requests. Reducing a limit can remove local cached copies during startup.
+The first access still checks file contents against the authorized object.
 
 The query profile attributes verified artifact hits, completed fills, evictions
 and admission rejections to the task attempt that triggered each event.

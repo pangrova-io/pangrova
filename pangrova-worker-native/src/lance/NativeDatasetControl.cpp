@@ -366,7 +366,8 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStage(
         local.metadata_bytes = input.metadata_bytes();
         auto pool = governor->veloxMemoryManager()->addLeafPool("original-lance-blob-stage");
         auto arrowPool = std::make_shared<memory::ColumnarMemoryPool>(pool);
-        auto budget = std::make_shared<resource::TaskObjectReadBudget>(input.input_object_bytes());
+        auto budget = std::make_shared<resource::TaskObjectReadBudget>(
+            input.input_object_bytes(), request.security().tenant_id());
         const auto deadline = request.deadline_epoch_ms();
         inventory = owner.prepare(invocation, input, request.catalog(), request.security().tenant_id(),
             command.worker_local_storage_bindings(), local, std::move(arrowPool), budget,

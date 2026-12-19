@@ -40,6 +40,7 @@ class NativeCacheMemoryBudgetTest {
                 0,
                 "/mnt/nvme0/artifacts",
                 200L * 1024 * 1024 * 1024,
+                16L * 1024 * 1024 * 1024,
                 3L * 1024 * 1024 * 1024);
 
         WorkerBootstrapConfig config = WorkerBootstrapConfig.withDefaults("w-cache");
@@ -52,7 +53,20 @@ class NativeCacheMemoryBudgetTest {
         assertThat(parsed.getSsdCachePath()).isEqualTo("/mnt/nvme0/cache");
         assertThat(parsed.getArtifactCachePath()).isEqualTo("/mnt/nvme0/artifacts");
         assertThat(parsed.getArtifactCacheBytes()).isEqualTo(200L * 1024 * 1024 * 1024);
+        assertThat(parsed.getArtifactTenantBytes()).isEqualTo(16L * 1024 * 1024 * 1024);
         assertThat(parsed.getArtifactIndexMemoryBytes()).isEqualTo(3L * 1024 * 1024 * 1024);
+    }
+
+    @Test
+    void tenantCapacityCannotExceedTheArtifactDiskBudget() {
+        for (long invalid : new long[]{-1, 65}) {
+            org.assertj.core.api.Assertions.assertThatIllegalArgumentException().isThrownBy(() ->
+                    new WorkerBootstrapConfig.CacheConfig(true, 128, "/ssd", 128, 1, 0, "/disk", 64, invalid, 64))
+                    .withMessageContaining("artifactTenantBytes");
+            org.assertj.core.api.Assertions.assertThatIllegalArgumentException().isThrownBy(() ->
+                    new NativeCacheConfig(true, 128, "/ssd", 128, 1, 0, "/disk", 64, invalid, 64))
+                    .withMessageContaining("artifactTenantBytes");
+        }
     }
 
     @Test
@@ -95,7 +109,7 @@ class NativeCacheMemoryBudgetTest {
                 true, 2L * 1024 * 1024 * 1024, "/mnt/nvme0/cache",
                 50L * 1024 * 1024 * 1024, 4, 0,
                 "/mnt/nvme0/artifacts", 50L * 1024 * 1024 * 1024,
-                512L * 1024 * 1024);
+                0, 512L * 1024 * 1024);
 
         WorkerBootstrapConfig config = WorkerBootstrapConfig.withDefaults("w-custom");
         byte[] bytes = NativeRuntimeBootstrap.buildNativeInitConfigBytes(config, cacheConfig);
@@ -118,7 +132,7 @@ class NativeCacheMemoryBudgetTest {
                 2L * 1024 * 1024 * 1024,
                 "/mnt/nvme0/artifacts",
                 100L * 1024 * 1024 * 1024,
-                2L * 1024 * 1024 * 1024);
+                0, 2L * 1024 * 1024 * 1024);
 
         WorkerBootstrapConfig config = WorkerBootstrapConfig.withDefaults("w-shards");
         byte[] bytes = NativeRuntimeBootstrap.buildNativeInitConfigBytes(config, cacheConfig);

@@ -165,6 +165,7 @@ public final class WorkerConfiguration {
                 config.getLong(WorkerOptions.CACHE_CHECKPOINT_INTERVAL_BYTES),
                 config.getString(WorkerOptions.CACHE_ARTIFACT_PATH),
                 config.getLong(WorkerOptions.CACHE_ARTIFACT_BYTES),
+                config.getLong(WorkerOptions.CACHE_ARTIFACT_TENANT_BYTES),
                 config.getLong(WorkerOptions.CACHE_ARTIFACT_INDEX_MEMORY_BYTES));
     }
 }

@@ -396,7 +396,8 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
     throw std::invalid_argument("Managed Blob stage requires its local execution grant");
   }
   const auto logicalSchema = requireElectedInput(request, catalog, pool.get());
-  if (tenant.empty() || request.allocation().maximum_total_bytes() > localGrant.input_bytes ||
+  if (tenant.empty() || readBudget->tenantId() != tenant ||
+      request.allocation().maximum_total_bytes() > localGrant.input_bytes ||
       request.stage_bytes() > localGrant.stage_bytes || request.metadata_bytes() > localGrant.metadata_bytes ||
       request.publication_intent_sha256() != std::string_view(
           reinterpret_cast<const char*>(localGrant.intent_sha256), sizeof(localGrant.intent_sha256)) ||

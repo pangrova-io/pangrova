@@ -602,7 +602,8 @@ void NativeEngineLifecycle::initCommon(const NativeRuntimeConfig& config) {
     initAsyncDataCache(config);
     pangrova::resource::ImmutableArtifactCache::instance().configure(
         config.artifact_cache_path,
-        static_cast<uint64_t>(config.artifact_cache_bytes));
+        static_cast<uint64_t>(config.artifact_cache_bytes),
+        static_cast<uint64_t>(config.artifact_tenant_bytes));
     pangrova::resource::ParsedArtifactCache::instance().configure(
         static_cast<uint64_t>(config.artifact_index_memory_bytes));
   }
