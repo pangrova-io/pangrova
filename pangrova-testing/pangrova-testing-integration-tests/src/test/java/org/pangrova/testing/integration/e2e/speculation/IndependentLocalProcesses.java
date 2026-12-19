@@ -640,7 +640,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
         URI origin = URI.create("https://localhost:" + controlPort);
         var producerToken = independentCompactionToken("lance-producer");
         var observerToken = independentCompactionToken("lance-observer");
-        var coordinatorToken = independentCompactionToken("lance-coordinator");
+        // Coordinator calls the existing private task listener. Only the reverse
+        // stage channels use independent, per-Worker credentials.
+        var coordinatorToken = Files.writeString(privateFile("lance-coordinator", ".token"), internalSecret);
         var coordinatorArtifact = artifacts.roleArtifact("coordinator");
         int producerPort = availablePort();
         int observerPort = availablePort();

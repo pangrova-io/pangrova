@@ -114,7 +114,7 @@ class LanceFinalizationWorkersTest {
                 () -> List.of(producer, observer));
         var pair = qualified.selectFor(s3, true).orElseThrow();
         qualified.requireCurrentFor(pair, s3, true);
-        assertThatThrownBy(() -> qualified.requireCurrentFor(pair, s3))
+        assertThatThrownBy(() -> qualified.requireCurrentFor(pair, s3, false))
                 .hasMessageContaining("no longer the uniquely registered Worker");
         assertThatThrownBy(() -> mixed.requireCurrentFor(pair, s3, true))
                 .hasMessageContaining("no longer the uniquely registered Worker");

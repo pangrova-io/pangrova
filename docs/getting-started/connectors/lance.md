@@ -192,6 +192,9 @@ The Coordinator limits the run to the earlier of the configured timeout
 and the initial execution lease expiry. Renewals do not extend that deadline.
 When the signed producer and observer qualify for BTree remapping, planning
 requires the accepted BTree coverage for the exact source snapshot.
+The single rewrite group must identify the same index segment, field and
+object inventory throughout execution. A different contributor or an
+unqualified finalizer prevents publication.
 
 ### Replacing all rows on versioned S3
 

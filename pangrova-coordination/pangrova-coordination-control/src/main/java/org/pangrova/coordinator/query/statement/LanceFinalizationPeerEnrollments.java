@@ -88,10 +88,6 @@ public final class LanceFinalizationPeerEnrollments {
                 (worker, role) -> qualifies(worker, role, provider, indexed));
     }
 
-    void requireCurrentFor(LanceFinalizationWorkers.Pair pair, String originalLocation) {
-        requireCurrentFor(pair, originalLocation, false);
-    }
-
     void requireCurrentFor(LanceFinalizationWorkers.Pair pair, String originalLocation, boolean indexed) {
         var provider = StorageObjectScope.requireRemoteProvider(originalLocation);
         LanceFinalizationWorkers.requireCurrent(pair, registration.get(),

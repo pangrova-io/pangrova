@@ -199,6 +199,7 @@ public final class LanceQualifiedFinalization {
     public WorkerCompactionPlanningLease.PublicationInvoker originalPublisher(
             LanceCompactionAuthority authority, Supplier<ConnectorServiceLease<LanceCompactionCatalogFormat>> format,
             CompactionPlanningRequest original, SourceSnapshot admitted, LanceOrdinaryRewriteGroup.Profile profile,
+            Optional<LanceCompactionAuthority.StageSource.BTreeContributor> contributor,
             Grants grants, Runnable requireOwned) {
         requireOwned.run();
         if (!original.run().runId().toString().equals(grants.owner().executionId())
@@ -218,10 +219,11 @@ public final class LanceQualifiedFinalization {
             };
             current.run();
             var admission = admitted(original, admitted, plan);
-            var counts = originalCounts(authority, admission, settled, current);
+            var counts = originalCounts(authority, admission, settled, contributor, current);
             var publication = authority.openPublicationObjects(admission, settled);
             var reservation = publication.reservation();
-            var assignment = originalAssignment(authority, admission, reservation, original, grants, current);
+            var assignment = originalAssignment(authority, admission, reservation, original, grants,
+                    contributor.orElse(null), current);
             var pair = new LanceFinalizationWorkers.Pair(
                     new LanceFinalizationWorkers.Target(assignment.producer().target(),
                             origin(assignment.producerEndpoint())),
@@ -237,7 +239,7 @@ public final class LanceQualifiedFinalization {
             }
             Runnable currentPeer = () -> {
                 current.run();
-                peers.requireCurrentFor(pair, admitted.reference().datasetUri());
+                peers.requireCurrentFor(pair, admitted.reference().datasetUri(), contributor.isPresent());
             };
             var sequence = new LanceFinalizationSequence(authority,
 
@@ -258,12 +260,6 @@ public final class LanceQualifiedFinalization {
             }
             return new CompactionMaintenance.Publication(counts[0], counts[1], false);
         };
-    }
-
-    LanceCompactionFinalAssignment originalAssignment(LanceCompactionAuthority authority,
-            LanceCompactionAuthority.Admission admission, SourcePublicationReservation reservation,
-            CompactionPlanningRequest request, Grants grants, Runnable current) {
-        return originalAssignment(authority, admission, reservation, request, grants, null, current);
     }
 
     /** For the admitted recorded contributor only; preserve the independently enrolled pair across recovery. */
@@ -324,7 +320,8 @@ public final class LanceQualifiedFinalization {
 
     static long[] originalCounts(LanceCompactionAuthority authority,
             LanceCompactionAuthority.Admission admission,
-            CompactionMaintenance.SettlementSource settled, Runnable current) {
+            CompactionMaintenance.SettlementSource settled,
+            Optional<LanceCompactionAuthority.StageSource.BTreeContributor> contributor, Runnable current) {
         long[] counts = {0, 0};
         settled.visit(settlement -> {
             current.run();
@@ -338,7 +335,12 @@ public final class LanceQualifiedFinalization {
                 var receipt = settlement.receipts().get(index);
                 var original = new org.pangrova.connector.api.compaction.CompactionStage.Attempt(
                         admission.plan(), group, receipt.identity().attemptId());
-                requireOrdinaryFinalization(original);
+                var recorded = LanceOrdinaryRewriteGroup.fromRecordedAttempt(original).btreeContributor();
+                if (!contributor.equals(Optional.ofNullable(recorded))
+                        || (recorded != null && (counts[0] != 0 || page.groups().size() != 1))) {
+                    throw new IllegalStateException(
+                            "Lance rewrite requires an independently qualified finalizer for its exact contributor");
+                }
                 if (!receipt.identity().equals(original.identity())) {
                     throw new IllegalArgumentException("Lance settlement changed its original stage identity");
                 }
@@ -354,12 +356,5 @@ public final class LanceQualifiedFinalization {
             throw new IllegalStateException("Empty Lance compaction must settle through its original no-rewrite owner");
         }
         return counts;
-    }
-
-    /** This deployed pair owns DATA-only finalization and must not reserve a publication for an indexed run. */
-    static void requireOrdinaryFinalization(org.pangrova.connector.api.compaction.CompactionStage.Attempt attempt) {
-        if (LanceOrdinaryRewriteGroup.isRecordedBTree(attempt)) {
-            throw new IllegalStateException("Recorded BTree rewrite requires an independently qualified finalizer");
-        }
     }
 }

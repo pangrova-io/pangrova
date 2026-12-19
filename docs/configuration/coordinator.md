@@ -280,7 +280,7 @@ startup; it does not fall back silently.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `coordinator.compaction.deployment-provider` | string | `disabled` | Selects an installed deployment provider. Use `paimon-static` or `iceberg-static` for a single format. Use `mixed-static` for a shared Iceberg and Paimon fleet. |
+| `coordinator.compaction.deployment-provider` | string | `disabled` | Selects an installed deployment provider. Use `paimon-static` or `iceberg-static` for a single format. Use `mixed-static` for a shared Iceberg and Paimon fleet. Use `lance-static` for recorded Lance planning and finalization. |
 | `coordinator.compaction.deployment.properties.manifest-file` | string | — | Absolute path to the static deployment's versioned JSON manifest. Only the selected provider receives these scoped properties. |
 
 For `mixed-static`, supply a version 1 JSON object with `version`, `iceberg`
@@ -313,6 +313,13 @@ at least 512 MiB in both `maxWorkingSetBytesPerGroup` and the Worker
 `heapBytes` grant. Leave JVM headroom beyond that grant. Provision the
 object-store read budget separately for input and metadata. An undersized
 group budget rejects the plan before dispatch.
+
+For `lance-static`, set `coordinatorCredentialFile` to a protected file
+containing the internal authentication secret accepted by the Workers'
+private task listener. The Coordinator uses that credential with mutual
+TLS for recorded planning and finalization. Each Worker needs a distinct
+credential for its callbacks to the Coordinator. Reusing a callback
+credential for the task listener causes deployment validation to fail.
 
 For fixed-bucket Paimon merge-on-write compaction, set `mowCatalogs` in the
 Paimon manifest. In a mixed deployment, use `paimon.mowCatalogs`. Each entry

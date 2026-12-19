@@ -275,7 +275,9 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     private static AcceptedBtreeRemap verifyOriginalBtreeCompactionReceipt(DataSource database, long version,
             IndependentLocalProcesses.CompactionPorts ports) throws Exception {
         try (var connection = database.getConnection(); var query = connection.prepareStatement("""
-                SELECT p.worker_endpoint AS producer_endpoint, o.worker_endpoint AS observer_endpoint,
+                SELECT r.run_id, encode(m.manifest_sha256, 'hex') AS manifest_digest,
+                       encode(m.exact_objects_sha256, 'hex') AS objects_digest,
+                       p.worker_endpoint AS producer_endpoint, o.worker_endpoint AS observer_endpoint,
                        r.details->>'lance_compaction_index_segment' AS successor,
                        r.details->>'lance_compaction_index_members_sha256' AS index_members
                 FROM managed_source_publications m
@@ -302,6 +304,12 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 var successor = UUID.fromString(row.getString("successor"));
                 String membersSha256 = row.getString("index_members");
                 assertThat(membersSha256).matches("[0-9a-f]{64}");
+                assertThat(row.getString("manifest_digest")).matches("[0-9a-f]{64}");
+                assertThat(row.getString("objects_digest")).matches("[0-9a-f]{64}");
+                org.slf4j.LoggerFactory.getLogger(IndependentLancePartitionDatasetE2ETest.class).info(
+                        "Lance COMPACT run={} version={} manifest={} objects={} segment={} indexMembers={}",
+                        row.getObject("run_id"), version, row.getString("manifest_digest"),
+                        row.getString("objects_digest"), successor, membersSha256);
                 assertThat(row.next()).isFalse();
                 return new AcceptedBtreeRemap(successor, membersSha256);
             }

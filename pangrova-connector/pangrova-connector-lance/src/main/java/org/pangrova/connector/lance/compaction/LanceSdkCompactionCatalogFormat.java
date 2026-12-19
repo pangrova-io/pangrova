@@ -50,7 +50,7 @@ public final class LanceSdkCompactionCatalogFormat implements LanceCompactionCat
             String tenant = request.getSecurity().getTenantId();
             var attempt = work.attempt();
             var plan = attempt.plan();
-            var profile = LanceOrdinaryRewriteGroup.fromAttempt(attempt).profile();
+            var profile = LanceOrdinaryRewriteGroup.fromRecordedAttempt(attempt).profile();
             return CompactionStageCodec.decodeTask(request).equals(work)
                     && matchesDeployment(declaration, work, tenant)
                     && "LANCE".equals(plan.table().format())
@@ -126,9 +126,11 @@ public final class LanceSdkCompactionCatalogFormat implements LanceCompactionCat
             if (!supports(request, work)) throw new IllegalArgumentException("Original Lance maintenance differs");
             var stageRequest = CompactionStageRequest.admitted(request);
             var opened = Objects.requireNonNull(original.open(stageRequest));
-            LanceOrdinaryRewriteGroup.fromAttempt(work.attempt())
-                    .requireOriginal(opened.source(), work.attempt(), request.getResourceGrant());
-            return new StageLease(work.attempt(), opened);
+            var group = opened.source().btreeContributor().isPresent()
+                    ? LanceOrdinaryRewriteGroup.fromRecordedAttempt(work.attempt())
+                    : LanceOrdinaryRewriteGroup.fromAttempt(work.attempt());
+            group.requireOriginal(opened.source(), work.attempt(), request.getResourceGrant());
+            return new StageLease(work.attempt(), opened, group.profile().nativeBytes());
         }
     }
 
@@ -137,7 +139,10 @@ public final class LanceSdkCompactionCatalogFormat implements LanceCompactionCat
         private final LanceCompactionAuthority.Stage opened;
         private final AtomicBoolean cancelled = new AtomicBoolean();
 
-        private StageLease(CompactionStage.Attempt original, LanceCompactionAuthority.Stage opened) {
+        private final long nativeBytes;
+
+        private StageLease(CompactionStage.Attempt original, LanceCompactionAuthority.Stage opened, long nativeBytes) {
+            this.nativeBytes = nativeBytes;
             this.original = original;
             this.opened = opened;
         }
@@ -148,8 +153,7 @@ public final class LanceSdkCompactionCatalogFormat implements LanceCompactionCat
             throw new UnsupportedOperationException("Lance ordinary compaction needs its original Native Worker role");
         }
         @Override public Optional<NativeLanceRewriteLease.Budget> nativeRewriteBudget() {
-            return Optional.of(new NativeLanceRewriteLease.Budget(
-                    LanceOrdinaryRewriteGroup.fromAttempt(original).profile().nativeBytes()));
+            return Optional.of(new NativeLanceRewriteLease.Budget(nativeBytes));
         }
         @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable checkpoint,
                 NativeLanceRewriteLease.Resources resources) {

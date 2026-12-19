@@ -123,7 +123,8 @@ public final class LanceCompactionPlanningArtifact {
                     : Optional.of(finalization.originalPublisher(authority,
                             () -> inventory.acquireService(declaration.provider(), LanceCompactionCatalogFormat.class)
                                     .orElseThrow(() -> new IllegalStateException("Original Lance publisher missing")),
-                            request, original, profile, grants.original(request), current));
+                            request, original, profile, retained.btreeContributor(), grants.original(request),
+                            current));
             WorkerCompactionPlanningLease.NoRewriteInvoker complete = (plan, page, fence) -> {
                 fence.run();
                 actual.requireNoRewrite(plan, page);

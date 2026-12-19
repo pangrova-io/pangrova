@@ -109,14 +109,34 @@ class LanceFinalizationSequenceTest {
                 1, 4096, original.profile().nativeBytes());
         var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan), List.of(group), Optional.empty());
         var attempt = new CompactionStage.Attempt(plan, group, UUID.randomUUID());
-        var receipt = new CompactionStage.Receipt(attempt.identity(), "e".repeat(64), "original-result", 2, 4096);
+        var result = exactRead("results/first", 1024, "e".repeat(64));
+        var receipt = new CompactionStage.Receipt(attempt.identity(), "e".repeat(64),
+                MaintenanceStageObjectAuthority.resultReference(result), 2, 4096);
         var authority = port(LanceCompactionAuthority.class, (ignored, method, args) -> {
             throw new AssertionError("Unqualified finalization must not reopen or reserve objects: " + method);
         });
         var settlement = new CompactionMaintenance.Settlement(page, List.of(receipt));
         assertThatThrownBy(() -> LanceQualifiedFinalization.originalCounts(
-                authority, original.admission(), accept -> accept.accept(settlement), () -> {}))
+                authority, original.admission(), accept -> accept.accept(settlement), Optional.empty(), () -> {}))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("independently qualified finalizer");
+        var changed = new LanceCompactionAuthority.StageSource.BTreeContributor(
+                contributor.segment(), 18, contributor.membershipSha256());
+        assertThatThrownBy(() -> LanceQualifiedFinalization.originalCounts(
+                authority, original.admission(), accept -> accept.accept(settlement), Optional.of(changed), () -> {}))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("independently qualified finalizer");
+        var qualified = port(LanceCompactionAuthority.class, (ignored, method, args) -> {
+            assertThat(method.getName()).isEqualTo("reopenSettledStageObjects");
+            assertThat(args[2]).isEqualTo(receipt);
+            return new MaintenanceStageObjectAuthority.Settled(receipt, result,
+                    List.of(exactRead("data/first.lance", 3072, "c".repeat(64))));
+        });
+        assertThat(LanceQualifiedFinalization.originalCounts(qualified, original.admission(),
+                accept -> accept.accept(settlement), Optional.of(contributor), () -> {})).containsExactly(1, 1);
+        assertThatThrownBy(() -> LanceQualifiedFinalization.originalCounts(qualified, original.admission(),
+                accept -> {
+                    accept.accept(settlement);
+                    accept.accept(settlement);
+                }, Optional.of(contributor), () -> {})).hasMessageContaining("independently qualified finalizer");
     }
 
     @Test
@@ -350,7 +370,7 @@ class LanceFinalizationSequenceTest {
         var grants = new LanceQualifiedFinalization.Grants(original.producer().owner(),
                 original.producer().controlEpoch(), original.producer().deadlineEpochMs(), MIB, MIB, 32 * MIB);
         assertThat(readOnly.originalAssignment(catalog, producer.admission(), producer.reservation(),
-                producer.request(), grants, () -> {})).isEqualTo(original);
+                producer.request(), grants, null, () -> {})).isEqualTo(original);
         assertThat(reads).hasValue(1);
 
         var contributor = new LanceCompactionAuthority.StageSource.BTreeContributor(new UUID(0, 7), 1, "a".repeat(64));
