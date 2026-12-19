@@ -73,6 +73,10 @@ def retained_history_source(client: Client, stream: str, *, timeout: float | Non
     if len(stream) > 256:
         raise ValueError("Invalid stream name")
     _, source = client._request_json("GET", path, timeout=timeout)
+    return _source(source, stream)
+
+
+def _source(source: dict, stream: str) -> HistorySource:
     _fields(source, "stream", "catalog", "schema", "table", "baseSnapshotId", "originalCommitExecutionId")
     snapshot = integer(source["baseSnapshotId"], "event snapshot")
     execution = text(source["originalCommitExecutionId"], "event execution")
@@ -92,6 +96,28 @@ def enroll_retained_history(client: Client, catalog: str, schema: str, name: str
         raise ValueError("Invalid retained history enrollment")
     _, result = client._request_json("POST", path, timeout=timeout,
                                      body={"originalCommitExecutionId": execution_id, "definition": definition})
+    return _publication(result, catalog, schema, name, version)
+
+
+@dataclass(frozen=True, slots=True)
+class RealtimeHead:
+    source: HistorySource
+    history: RetainedHistory
+
+
+def pin_realtime_head(client: Client, catalog: str, schema: str, name: str, version: int,
+                      stream: str, definition: dict, *, timeout: float | None = None) -> RealtimeHead:
+    """Pin the latest committed event batch in an independent read version. Omit source_snapshots."""
+    path = _version_path(catalog, schema, name, version) + "/retained-history/head/" + _component(stream)
+    if len(stream) > 256 or not isinstance(definition, dict) or "source_snapshots" in definition:
+        raise ValueError("Invalid committed head request")
+    _, result = client._request_json("POST", path, timeout=timeout, body={"definition": definition})
+    _fields(result, "source", "history")
+    return RealtimeHead(_source(result["source"], stream),
+                        _publication(result["history"], catalog, schema, name, version))
+
+
+def _publication(result: dict, catalog: str, schema: str, name: str, version: int) -> RetainedHistory:
     _fields(result, "catalog", "schema", "name", "version", "manifestSha256", "columns",
             "outputSchemaSha256", "retentionUntilEpochMs")
     if ((result["catalog"], result["schema"], result["name"], integer(result["version"], "version"))

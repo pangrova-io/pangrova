@@ -204,6 +204,25 @@ class TrainingDatasetsResourceTest {
     }
 
     @Test
+    void headSelectionOnlyUsesTheResolvedCheckpointAndItsOwnBase() throws Exception {
+        var source = new TrainingDatasetsResource.HistorySource("orders", "lake", "db", "events", 2, "commit-1");
+        var mapper = JsonMapperFactory.create();
+        var request = mapper.createObjectNode();
+        var definition = request.putObject("definition").put("read_strategy", "SNAPSHOT");
+        var enrolled = TrainingDatasetsResource.headEnrollment(request, source);
+        assertThat(enrolled.executionId()).isEqualTo("commit-1");
+        assertThat(mapper.readTree(enrolled.definition()).path("source_snapshots").path("lake.db.events").asText())
+                .isEqualTo("2");
+        assertThat(definition.has("source_snapshots")).isFalse();
+        var forged = request.deepCopy().put("originalCommitExecutionId", "another");
+        assertThatThrownBy(() -> TrainingDatasetsResource.headEnrollment(forged, source))
+                .isInstanceOf(IllegalArgumentException.class);
+        definition.putObject("source_snapshots").put("lake.db.events", "2");
+        assertThatThrownBy(() -> TrainingDatasetsResource.headEnrollment(request, source))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void historyStagesAreWholeAndOnlyCompletedStagesHaveSuccessors() {
         var body = JsonMapperFactory.create().createObjectNode().put("manifestSha256", "a".repeat(64))
                 .putNull("checkpointToken");

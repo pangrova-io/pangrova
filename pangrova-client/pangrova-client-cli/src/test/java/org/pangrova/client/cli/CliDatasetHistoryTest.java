@@ -36,6 +36,23 @@ class CliDatasetHistoryTest {
     }
 
     @Test
+    void headRequiresAStreamAndExcludesAllCallerSelectors() throws Exception {
+        var request = Files.writeString(directory.resolve("head.json"), "{\"definition\":{}}");
+        var args = new String[]{"--dataset-action", "history-head", "--dataset-catalog", "lake",
+                "--dataset-schema", "raw", "--dataset-name", "head", "--dataset-version", "1",
+                "--dataset-history-request", request.toString(), "--dataset-stream", "orders"};
+        var run = (PangrovaCli.HistoryRun) PangrovaCli.parseArgs(args).execution;
+        assertThat(((DatasetHistoryCommand.Head) run.command()).stream()).isEqualTo("orders");
+        assertThatThrownBy(() -> PangrovaCli.parseArgs(java.util.Arrays.copyOf(args, args.length - 2)))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (String invalid : List.of("{\"definition\":{},\"originalCommitExecutionId\":\"older\"}",
+                "{\"definition\":{\"source_snapshots\":{}}}")) {
+            Files.writeString(request, invalid);
+            assertThatThrownBy(() -> PangrovaCli.parseArgs(args)).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void historyEnrollmentDoesNotExposeNestedDefinitionState() {
         var supplied = JsonNodeFactory.instance.arrayNode().add("lake.orders");
         var enrollment = new DatasetHistoryCommand.Enrollment(new DatasetVersionId("lake", "raw", "frozen", 1),

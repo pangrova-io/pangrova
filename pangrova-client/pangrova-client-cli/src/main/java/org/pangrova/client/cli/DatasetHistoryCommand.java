@@ -13,7 +13,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-/** A caller selects the original commit explicitly. Export never follows the current stream head. */
+/** Pin one committed batch for a stream or enroll an explicit commit. Export only reopens a pinned selection. */
 sealed interface DatasetHistoryCommand {
     String ACTION = "--dataset-action";
     String STREAM = "--dataset-stream";
@@ -44,12 +44,26 @@ sealed interface DatasetHistoryCommand {
         @Override public DatasetClient.RetainedHistory execute(DatasetClient client, Duration timeout) {
             return client.enrollRetainedHistory(id, execution, definition(), timeout);
         }
+    }
 
-        private static Map<String, JsonNode> copyDefinition(Map<String, JsonNode> original) {
-            var snapshot = new LinkedHashMap<String, JsonNode>();
-            original.forEach((key, node) -> snapshot.put(key, node.deepCopy()));
-            return java.util.Collections.unmodifiableMap(snapshot);
+    record Head(DatasetVersionId id, String stream, Map<String, JsonNode> definition) implements DatasetHistoryCommand {
+        public Head {
+            definition = copyDefinition(definition);
         }
+
+        @Override public Map<String, JsonNode> definition() {
+            return copyDefinition(definition);
+        }
+
+        @Override public DatasetClient.RealtimeHead execute(DatasetClient client, Duration timeout) {
+            return client.pinRealtimeHead(id, stream, definition(), timeout);
+        }
+    }
+
+    private static Map<String, JsonNode> copyDefinition(Map<String, JsonNode> original) {
+        var snapshot = new LinkedHashMap<String, JsonNode>();
+        original.forEach((key, node) -> snapshot.put(key, node.deepCopy()));
+        return java.util.Collections.unmodifiableMap(snapshot);
     }
 
     record Receipt(DatasetVersionId id, String manifestSha256, String completedCheckpoint,
@@ -76,7 +90,8 @@ sealed interface DatasetHistoryCommand {
         String action = params.getOrDefault(ACTION, "");
         boolean source = action.equals("history-source");
         boolean export = action.equals("history-export");
-        if (!source && !export && !action.equals("history-enroll")) {
+        boolean head = action.equals("history-head");
+        if (!source && !head && !export && !action.equals("history-enroll")) {
             if (params.keySet().stream().anyMatch(OPTIONS::contains)) {
                 throw new IllegalArgumentException("History options require a Dataset history action");
             }
@@ -88,6 +103,7 @@ sealed interface DatasetHistoryCommand {
         } else {
             allowed.addAll(DatasetMetadataCommand.OPTIONS);
             allowed.addAll(Set.of(REQUEST, "--query-timeout"));
+            if (head) allowed.add(STREAM);
         }
         if (export) {
             allowed.addAll(Set.of(CHECKPOINT, OUTPUT));
@@ -102,11 +118,18 @@ sealed interface DatasetHistoryCommand {
                 JsonNode.class, "Dataset history");
         var commit = request.path("originalCommitExecutionId");
         var body = request.path("definition");
-        if (request.size() != 2 || !commit.isTextual() || commit.textValue().isBlank() || !body.isObject()) {
-            throw new IllegalArgumentException("Expected originalCommitExecutionId and a Dataset definition");
-        }
+        if (!body.isObject()) throw new IllegalArgumentException("Expected a Dataset definition");
         var definition = new LinkedHashMap<String, JsonNode>();
         body.properties().forEach(field -> definition.put(field.getKey(), field.getValue()));
+        if (head) {
+            if (request.size() != 1 || body.has("source_snapshots")) {
+                throw new IllegalArgumentException("Only the Coordinator selects the committed head");
+            }
+            return new Head(id, required(params, STREAM), definition);
+        }
+        if (request.size() != 2 || !commit.isTextual() || commit.textValue().isBlank()) {
+            throw new IllegalArgumentException("Expected originalCommitExecutionId and a Dataset definition");
+        }
         var enrollment = new Enrollment(id, commit.textValue(), definition);
         if (!export) return enrollment;
         var start = Optional.ofNullable(params.get(CHECKPOINT)).map(DatasetPhysicalCheckpoint::fromToken);

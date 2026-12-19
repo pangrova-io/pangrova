@@ -105,7 +105,7 @@ Narrowed forms:
   raise an unsupported-operation error.
 - **CLI streaming** renders bounded pages of the same result cursor.
 - **CLI training-dataset API** exposes `status`, `export`, `history-source`,
-  `history-enroll` and `history-export`. Export writes a
+  `history-head`, `history-enroll` and `history-export`. Export writes a
   new local IPC file for a complete retained snapshot or explicit materialized
   ordinal range. It does not expose an interactive Dataset cursor or manage an
   application checkpoint. Java and Python SDKs provide exact page, logical

@@ -224,11 +224,15 @@ public final class TrainingDatasetsResource {
     public Response historySource(@PathParam("stream") String stream, @Context ContainerRequestContext context) {
         var caller = session(context);
         history();
+        return noStore(Response.ok(committedSource(caller, stream))).build();
+    }
+
+    private HistorySource committedSource(QuerySession caller, String stream) {
         if (stream == null || stream.isBlank() || stream.length() > 256) {
             throw new IllegalArgumentException("Invalid event stream");
         }
-        return noStore(Response.ok(historySources.apply(caller, stream).orElseThrow(
-                () -> new jakarta.ws.rs.NotFoundException("No committed event source is available")))).build();
+        return historySources.apply(caller, stream).orElseThrow(
+                () -> new jakarta.ws.rs.NotFoundException("No committed event source is available"));
     }
 
     record HistoryEnrollment(String executionId, String definition) {}
@@ -253,17 +257,50 @@ public final class TrainingDatasetsResource {
             @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
         var session = session(context);
         var access = history();
-        var enrollment = parseHistoryEnrollment(request);
+        publishHistory(catalog, schema, name, version, session, access, parseHistoryEnrollment(request))
+                .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+    }
+
+    /** Pin the latest committed batch at the journal lookup, even if a successor commits during planning. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/retained-history/head/{stream}")
+    public void pinRealtimeHead(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, @PathParam("stream") String stream,
+            JsonNode request, @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        var session = session(context);
+        var access = history();
+        var source = committedSource(session, stream);
+        publishHistory(catalog, schema, name, version, session, access, headEnrollment(request, source))
+                .thenApply(published -> Map.of("source", source, "history", published))
+                .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+    }
+
+    static HistoryEnrollment headEnrollment(JsonNode request, HistorySource source) {
+        if (request == null || !request.isObject() || request.size() != 1
+                || !(request.get("definition") instanceof com.fasterxml.jackson.databind.node.ObjectNode definition)
+                || definition.has("source_snapshots")) {
+            throw new IllegalArgumentException("Expected a head definition without a source selector");
+        }
+        var selected = definition.deepCopy();
+        selected.putObject("source_snapshots").put(String.join(".", source.catalog(), source.schema(), source.table()),
+                Long.toString(source.baseSnapshotId()));
+        return new HistoryEnrollment(source.originalCommitExecutionId(), selected.toString());
+    }
+
+    private static java.util.concurrent.CompletionStage<HistoryPublication> publishHistory(
+            String catalog, String schema, String name, long version, QuerySession session,
+            TrainingDatasetReadService.RetainedHistoryAccess access, HistoryEnrollment enrollment) {
         var statement = new CreateTrainingDatasetStatement(Identifier.of(catalog, schema, name), version,
                 true, enrollment.definition());
-        access.enroll(statement, session, enrollment.executionId()).thenApply(published -> {
+        return access.enroll(statement, session, enrollment.executionId()).thenApply(published -> {
             var definition = published.definition();
-            return Map.of("catalog", catalog, "schema", schema, "name", name, "version", version,
-                    "manifestSha256", published.readManifestSha256().orElseThrow(),
-                    "columns", definition.columns(), "outputSchemaSha256", definition.outputSchemaSha256(),
-                    "retentionUntilEpochMs", definition.retentionUntil().toEpochMilli());
-        }).whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+            return new HistoryPublication(catalog, schema, name, version, published.readManifestSha256().orElseThrow(),
+                    definition.columns(), definition.outputSchemaSha256(), definition.retentionUntil().toEpochMilli());
+        });
     }
+
+    record HistoryPublication(String catalog, String schema, String name, long version, String manifestSha256,
+            List<String> columns, String outputSchemaSha256, long retentionUntilEpochMs) {}
 
     record HistoryStage(TrainingDatasetReadService.OpenedSnapshot read, String checkpointToken) {}
 

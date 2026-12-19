@@ -93,11 +93,34 @@ public final class DatasetClient {
 
     /** Selects the current committed checkpoint of the tenant's stream for explicit enrollment. */
     public HistorySource retainedHistorySource(String stream) {
+        return DatasetHistoryWire.source(transport.version("/v1/training-datasets/retained-history/sources/"
+                + streamPath(stream)), stream);
+    }
+
+    private static String streamPath(String stream) {
         if (stream == null || stream.isBlank() || stream.length() > 256 || stream.equals(".") || stream.equals("..")) {
             throw new IllegalArgumentException("Invalid event stream");
         }
-        return DatasetHistoryWire.source(transport.version("/v1/training-datasets/retained-history/sources/"
-                + UriComponents.encode(stream)), stream);
+        return UriComponents.encode(stream);
+    }
+
+    /** The source selected at the journal lookup and its immutable, independently readable stages. */
+    public record RealtimeHead(HistorySource source, RetainedHistory history) {}
+
+    /**
+     * Pins the latest committed event batch of the active stream in a caller-owned read version.
+     * Omit source_snapshots from the definition. Use a fresh version for a later commit.
+     */
+    public RealtimeHead pinRealtimeHead(DatasetVersionId id, String stream,
+            Map<String, ?> definition, Duration timeout) {
+        if (definition.containsKey("source_snapshots")) {
+            throw new IllegalArgumentException("Only the Coordinator selects the committed head");
+        }
+        var body = Map.of("definition", Map.copyOf(definition));
+        var path = versionPath(id) + "/retained-history/head/" + streamPath(stream);
+        var result = transport.open(transport.current(), path,
+                body, new QueryObservation(timeout));
+        return DatasetHistoryWire.head(result, id, stream);
     }
 
     /** Original private publication. It grants no public snapshot, count or row-level paging. */

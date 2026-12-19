@@ -17,8 +17,21 @@ import static org.pangrova.client.http.DatasetMetadataWire.text;
 final class DatasetHistoryWire {
     private DatasetHistoryWire() {}
 
-    static DatasetClient.HistorySource source(byte[] body, String stream) {
+    static DatasetClient.RealtimeHead head(byte[] body, DatasetVersionId id, String stream) {
         var node = DatasetReadWire.receipt(body);
+        try {
+            requireFields(node, Set.of("source", "history"));
+            return new DatasetClient.RealtimeHead(source(node.get("source"), stream), version(node.get("history"), id));
+        } catch (IllegalArgumentException failure) {
+            throw DatasetMetadataWire.invalid();
+        }
+    }
+
+    static DatasetClient.HistorySource source(byte[] body, String stream) {
+        return source(DatasetReadWire.receipt(body), stream);
+    }
+
+    private static DatasetClient.HistorySource source(JsonNode node, String stream) {
         try {
             requireFields(node, Set.of("stream", "catalog", "schema", "table", "baseSnapshotId",
                     "originalCommitExecutionId"));
@@ -34,7 +47,10 @@ final class DatasetHistoryWire {
     }
 
     static DatasetClient.RetainedHistory version(byte[] body, DatasetVersionId id) {
-        var node = DatasetReadWire.receipt(body);
+        return version(DatasetReadWire.receipt(body), id);
+    }
+
+    private static DatasetClient.RetainedHistory version(JsonNode node, DatasetVersionId id) {
         try {
             requireFields(node, Set.of("catalog", "schema", "name", "version", "manifestSha256", "columns",
                     "outputSchemaSha256", "retentionUntilEpochMs"));

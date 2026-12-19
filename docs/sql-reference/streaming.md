@@ -187,6 +187,50 @@ implicit reset.
 unsupported formats, and invalid required source settings fail before the definition
 is stored. Restart uses the provider identifier recorded with that definition.
 
+### Read the latest committed event batch
+
+Use a separate read version to sample a stream while keeping an older
+training version unchanged. The head is the latest **committed batch**
+at the Coordinator's journal lookup for the current tenant and stream
+generation. It excludes pending writes and earlier batches. Each request
+selects one commit even when ingestion continues during planning or export.
+An unqualified SQL scan of an event table remains unavailable.
+
+This operation uses the same S3 retention, role, access and budget
+requirements as [frozen history](#freeze-a-committed-event-batch-for-training).
+Choose a fresh version ID and a future retention deadline for each new
+commit. The version holds the original object revisions and a read manifest
+without copying event rows. The existing Dataset retention service releases
+those holds after expiry and reader drain. A reused version with a different
+commit or definition fails.
+
+POST to
+`/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/retained-history/head/{stream}`.
+Supply only `definition`, a single-source `SNAPSHOT` definition with the
+projection, schema, lineage and `retention_until_epoch_ms`. Omit
+`source_snapshots` and `originalCommitExecutionId`. The Coordinator supplies
+both from the same authorized receipt. Keep the returned `source` and
+`history` together. A stream without a committed batch has no head.
+
+In Java or JDBC, call `datasets.pinRealtimeHead(id, stream, definition, timeout)`
+and pass the returned `history()` to `exportHistoryStageArrowIpc` and
+`nextHistoryStage`. In Python, use an authenticated client and a writable
+Arrow draft.
+
+```python
+from pangrova.dataset_history import pin_realtime_head, export_history_stage_arrow_ipc, next_history_stage
+
+head = pin_realtime_head(client, "events_catalog", "default", "orders_head", 1,
+                         "orders_stream", definition, timeout=90)
+candidate = export_history_stage_arrow_ipc(client, head.history, draft, timeout=90)
+next_start = next_history_stage(client, head.history, candidate.checkpoint, timeout=90)
+```
+
+Use `next_start` with the same history for the next stage. A new head
+request may select a different commit. To reopen an earlier selection,
+use its recorded execution ID and base snapshot with the explicit
+history API below.
+
 ### Freeze a committed event batch for training
 
 This private API requires both roles to have the independent S3 history

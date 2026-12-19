@@ -81,6 +81,7 @@ verification to connect a client.
 | `--media-version`, `--media-row-id` | — | Positive version and nonnegative stable row ID |
 | `--media-manifest`, `--media-offset`, `--media-length`, `--media-output` | — | Required for reads. Use the descriptor digest, zero-based byte offset, positive byte count and a new output path. |
 | `--dataset-action history-source` / `--dataset-stream <name>` | — | Discover the original commit execution ID of a retained stream |
+| `--dataset-action history-head` / `--dataset-stream <name>` | — | Pin the latest committed batch to a separate read version |
 | `--dataset-action history-enroll` / `--dataset-history-request <path>` | — | Enroll or reopen one exact retained Dataset version |
 | `--dataset-action history-export` / `--dataset-checkpoint <token>` | — | Export one complete retained stage. Supply the same request file and a new `--dataset-output`. Omit the checkpoint for the first stage. |
 | `--dataset-action status` | — | Observe one exact logical Dataset version without opening a read |
@@ -193,6 +194,25 @@ manifest/schema digests, projection, optional ordinal range, observed row
 count, file byte length and SHA-256. This receipt is local file integrity,
 not server read authority, a stable snapshot row count or an application
 checkpoint. The operation never combines with other standalone actions or SQL.
+
+### Pin the latest committed event batch
+
+For [a committed head read](../../sql-reference/streaming.md#read-the-latest-committed-event-batch),
+save a request with only `definition` in `head.json`. Omit
+`source_snapshots` from that definition. Use a fresh read version.
+
+```bash
+bin/pangrova-cli.sh --dataset-action history-head --dataset-stream orders_stream \
+  --dataset-catalog events_catalog --dataset-schema default \
+  --dataset-name orders_head --dataset-version 1 --dataset-history-request head.json
+```
+
+The receipt contains `source` and `history`. For `history-export`, keep
+the same version and definition, add `source.originalCommitExecutionId`
+as the top-level `originalCommitExecutionId` and restore
+`definition.source_snapshots` using the returned qualified table name
+and decimal `source.baseSnapshotId` as a string. This keeps the export
+bound to the recorded commit as ingestion continues.
 
 ### Read a frozen event history
 

@@ -34,7 +34,17 @@ class DatasetHistoryWireTest {
                 .put("outputSchemaSha256", VERSION.outputSchemaSha256()).put("retentionUntilEpochMs", 10000);
         published.putArray("columns").add("event_id");
         assertThat(DatasetHistoryWire.version(mapper.writeValueAsBytes(published), VERSION.id())).isEqualTo(VERSION);
+        var receipt = mapper.createObjectNode();
+        receipt.set("source", source);
+        receipt.set("history", published);
+        var head = DatasetHistoryWire.head(mapper.writeValueAsBytes(receipt), VERSION.id(), "orders");
+        assertThat(head.source().originalCommitExecutionId()).isEqualTo("cdc-orders-1");
+        assertThat(head.history()).isEqualTo(VERSION);
+        assertThatThrownBy(() -> DatasetHistoryWire.head(mapper.writeValueAsBytes(receipt), VERSION.id(), "other"))
+                .isInstanceOf(PangrovaProtocolException.class);
         published.put("version", 2);
+        assertThatThrownBy(() -> DatasetHistoryWire.head(mapper.writeValueAsBytes(receipt), VERSION.id(), "orders"))
+                .isInstanceOf(PangrovaProtocolException.class);
         assertThatThrownBy(() -> DatasetHistoryWire.version(mapper.writeValueAsBytes(published), VERSION.id()))
                 .isInstanceOf(PangrovaProtocolException.class);
     }

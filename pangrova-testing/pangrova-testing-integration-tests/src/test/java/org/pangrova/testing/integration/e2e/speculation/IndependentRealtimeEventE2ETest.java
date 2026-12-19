@@ -166,6 +166,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             assertThat(version.columns()).containsExactly("event_id", "source_record_sha256");
             assertThat(datasets.enrollRetainedHistory(id, source.originalCommitExecutionId(), definition, timeout))
                     .isEqualTo(version);
+            assertThat(api.request("POST", path + "/head/orders_stream", body).statusCode()).isEqualTo(400);
             var committedPage = interruptFirstPublication(processes, api, path, version.manifestSha256());
             var draft = new java.io.ByteArrayOutputStream();
             var candidate = datasets.exportHistoryStageArrowIpc(version, java.util.Optional.empty(),
@@ -217,6 +218,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     candidate.checkpoint(), wal.eventId());
             var latest = datasets.retainedHistorySource("orders_stream");
             assertThat(latest.originalCommitExecutionId()).isEqualTo(verifySuccessor(processes, original));
+            retainOriginalVersions(s3);
+            verifyCommittedHead(datasets, latest, definition, wal, timeout, processes, directory);
             var replay = new org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint(
                     candidate.checkpoint().planSha256(), candidate.checkpoint().memberId(), -1, false);
             draft.reset();
@@ -319,7 +322,41 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         verifyFrozenRows(bytes, eventId);
     }
 
+    private static void verifyCommittedHead(org.pangrova.client.http.DatasetClient datasets,
+            org.pangrova.client.http.DatasetClient.HistorySource latest, Map<String, ?> definition,
+            OriginalWal wal, Duration timeout, IndependentLocalProcesses processes, Path directory) throws Exception {
+        var projection = new java.util.HashMap<>(definition);
+        projection.remove("source_snapshots");
+        var id = new org.pangrova.common.client.dataset.DatasetVersionId("events_catalog", "default", "orders_head", 1);
+        var head = datasets.pinRealtimeHead(id, "orders_stream", projection, timeout);
+        assertThat(head.source()).isEqualTo(latest);
+        assertThat(datasets.pinRealtimeHead(id, "orders_stream", projection, timeout)).isEqualTo(head);
+        var request = org.pangrova.common.json.JsonMapperFactory.shared().writeValueAsBytes(
+                Map.of("definition", projection));
+        var file = Files.write(directory.resolve("head.json"), request);
+        var cli = processes.cliReceipt(List.of("--dataset-action", "history-head", "--dataset-stream", "orders_stream",
+                "--dataset-catalog", "events_catalog", "--dataset-schema", "default", "--dataset-name", "orders_head",
+                "--dataset-version", "1", "--dataset-history-request", file.toString()), false);
+        assertThat(cli.path("source").path("originalCommitExecutionId").asText())
+                .isEqualTo(latest.originalCommitExecutionId());
+        assertThat(cli.path("history").path("manifestSha256").asText()).isEqualTo(head.history().manifestSha256());
+        var draft = new java.io.ByteArrayOutputStream();
+        var result = datasets.exportHistoryStageArrowIpc(head.history(), java.util.Optional.empty(),
+                java.nio.channels.Channels.newChannel(draft), timeout);
+        assertThat(result.rowCount()).isOne();
+        assertThat(datasets.nextHistoryStage(head.history(), result.checkpoint(), timeout)).isEmpty();
+        verifyEventRows(draft.toByteArray(), wal.successorId(), RECORD.replace("original event", "later event"));
+        org.slf4j.LoggerFactory.getLogger(IndependentRealtimeEventE2ETest.class)
+                .info("Realtime head execution={} event={} manifest={} plan={} member={}",
+                        latest.originalCommitExecutionId(), wal.successorId(), head.history().manifestSha256(),
+                        result.checkpoint().planSha256(), result.checkpoint().memberId());
+    }
+
     private static void verifyFrozenRows(byte[] ipc, String eventId) throws Exception {
+        verifyEventRows(ipc, eventId, RECORD);
+    }
+
+    private static void verifyEventRows(byte[] ipc, String eventId, String record) throws Exception {
         try (var allocator = new RootAllocator(8L * 1024 * 1024);
                 var reader = new ArrowStreamReader(new ByteArrayInputStream(ipc), allocator)) {
             assertThat(reader.loadNextBatch()).isTrue();
@@ -327,7 +364,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             assertThat(root.getRowCount()).isOne();
             assertThat(root.getVector("event_id").getObject(0).toString()).isEqualTo(eventId);
             assertThat(root.getVector("source_record_sha256").getObject(0).toString()).isEqualTo(
-                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(RECORD.getBytes(StandardCharsets.UTF_8)));
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(record.getBytes(StandardCharsets.UTF_8)));
             assertThat(reader.loadNextBatch()).isFalse();
         }
     }
@@ -493,7 +530,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         }
     }
 
-    private record OriginalWal(String sha256, String eventId) {}
+    private record OriginalWal(String sha256, String eventId, String successorId) {}
 
     private static OriginalWal verifyOriginalEvent(S3Client s3, Receipt receipt) throws Exception {
         var identity = ByteBuffer.wrap(HexFormat.of().parseHex(receipt.shard()));
@@ -506,6 +543,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         var wal = keys.stream().filter(key -> key.contains("/" + shard + "/wal/") && key.endsWith(".arrow")).toList();
         assertThat(wal).as("Original shard WAL among %s", keys).hasSize(1);
         String eventId;
+        String successorId;
         byte[] ipc = s3.getObjectAsBytes(r -> r.bucket(BUCKET).key(wal.get(0))).asByteArray();
         try (var allocator = new RootAllocator(8L * 1024 * 1024);
                 var reader = new ArrowStreamReader(new ByteArrayInputStream(ipc), allocator)) {
@@ -519,6 +557,9 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             var event = partitionDigest("pangrova.realtime-event.v1", provider, source);
             event.update(new byte[Long.BYTES + Integer.BYTES]);
             eventId = HexFormat.of().formatHex(event.digest());
+            var successor = partitionDigest("pangrova.realtime-event.v1", provider, source);
+            successor.update(ByteBuffer.allocate(Long.BYTES + Integer.BYTES).putLong(1L).putInt(0).array());
+            successorId = HexFormat.of().formatHex(successor.digest());
             assertThat(root.getVector("event_id").getObject(0).toString()).isEqualTo(eventId);
             byte[] digest = partitionDigest("pangrova.realtime-shard.v1", provider, source).digest();
             digest[6] = (byte) ((digest[6] & 0x0f) | 0x80);
@@ -545,7 +586,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     org.pangrova.common.crypto.Sha256Digests.sha256Hex(RECORD.getBytes(StandardCharsets.UTF_8)));
             assertThat(reader.loadNextBatch()).isFalse();
         }
-        return new OriginalWal(org.pangrova.common.crypto.Sha256Digests.sha256Hex(ipc), eventId);
+        return new OriginalWal(org.pangrova.common.crypto.Sha256Digests.sha256Hex(ipc), eventId, successorId);
     }
 
     private static MessageDigest partitionDigest(String domain, String provider, String incarnation)

@@ -6,7 +6,8 @@ from io import BytesIO
 import unittest
 
 from pangrova.dataset_history import (
-    enroll_retained_history, export_history_stage_arrow_ipc, next_history_stage, retained_history_source,
+    enroll_retained_history, export_history_stage_arrow_ipc, next_history_stage, pin_realtime_head,
+    retained_history_source,
 )
 from pangrova.dataset_physical import PhysicalDatasetCheckpoint
 from pangrova.errors import ProtocolError
@@ -48,6 +49,8 @@ class HistoryTest(unittest.TestCase):
             return 204, {}
         self.assertEqual(method, "POST")
         self.assertTrue(path.startswith("/v1/training-datasets/lake/db/training/versions/1/retained-history"))
+        if path.endswith("/head/stream"):
+            return 200, {"source": self.source, "history": self.publication}
         return 200, {"open-stage": self.admission, "next-stage": self.successor,
                      "retained-history": self.publication}[path.rsplit("/", 1)[1]]
 
@@ -71,6 +74,24 @@ class HistoryTest(unittest.TestCase):
         self.source["stream"] = "other"
         with self.assertRaises(ProtocolError):
             self._history()
+
+    def test_head_only_uses_the_committed_stream_and_requested_version(self):
+        args = (self, "lake", "db", "training", 1, "stream")
+        projection = {"read_strategy": "SNAPSHOT"}
+        head = pin_realtime_head(*args, projection)
+        self.assertEqual(self.requests, [("POST", "/v1/training-datasets/lake/db/training/versions/1/"
+                                         "retained-history/head/stream", {"definition": projection})])
+        self.assertEqual(head.source.original_commit_execution_id, "cdc-run")
+        self.assertEqual(head.history, self._history())
+        with self.assertRaises(ValueError):
+            pin_realtime_head(*args, {"source_snapshots": {"lake.db.source": "2"}})
+        self.publication["version"] = 2
+        with self.assertRaises(ProtocolError):
+            pin_realtime_head(*args, projection)
+        self.publication["version"] = 1
+        self.source["stream"] = "other"
+        with self.assertRaises(ProtocolError):
+            pin_realtime_head(*args, projection)
 
     def test_successor_is_a_whole_distinct_stage_in_the_same_plan(self):
         history = self._history()
