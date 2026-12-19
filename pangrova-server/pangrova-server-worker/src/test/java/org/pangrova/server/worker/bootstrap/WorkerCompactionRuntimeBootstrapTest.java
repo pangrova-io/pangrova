@@ -105,12 +105,15 @@ class WorkerCompactionRuntimeBootstrapTest {
         }
     }
 
-    @Test
-    void explicitStageRoleComposesBoundedResources(@TempDir Path root) throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void explicitStageRoleComposesBoundedResources(boolean mow, @TempDir Path root) throws Exception {
         var key = Files.writeString(root.resolve("worker-credential"), "fixture-specific-peer-credential");
         var directory = Files.createDirectory(root.resolve("drafts"));
         try (var ca = new TestTlsAuthority(root)) {
-            var configuration = configuration(key, directory, ca.root());
+            var settings = new java.util.HashMap<>(stageSettings(key, directory, ca.root()));
+            if (mow) settings.put("worker.compaction.stage.roles", "paimon-fixed-mow");
+            var configuration = PangrovaConfiguration.fromYaml(settings);
             // Install real plugin runtime, but do not start the Native engine or issue any provider request.
             var bootstrap = new WorkerBootstrap(PangrovaWorkerMain.buildBootstrapConfig(configuration),
                     new LoggingAuditEventWriter());

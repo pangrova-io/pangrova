@@ -118,6 +118,8 @@ class PaimonMowPageSdkIntegrationTest {
         var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), tableRoot);
         var members = transferSdkMembers(table, selected, scope, fixture.store);
         var recorded = retainedOwner(table, snapshot, scope, members);
+        PaimonDeletionVectorCompactionIntegrationTest.verifyQualifiedMaintenanceDeclaration(
+                table, recorded.admission().publication(), profile, provider, true);
         verifyRetainedServingPages(recorded.admission(), location, fixture, members);
         var authority = new PaimonStagedFileIOTest.OriginalCompactionOwner(recorded, members);
         var limits = new PaimonCompactionGroupBudget(16, FILE_BOUND, 16, FILE_BOUND);

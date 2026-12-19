@@ -106,7 +106,7 @@ class PaimonMowPlacementTest {
                 .isEqualTo(Long.MAX_VALUE - 8392);
     }
 
-    private static CompactionStageCodec.Work work(CatalogExecutionBinding catalog, boolean mow) {
+    static CompactionStageCodec.Work work(CatalogExecutionBinding catalog, boolean mow) {
         var source = new TableVersionToken("PAIMON", "1");
         var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1, source.token());
         var plan = new CompactionPlan(run, new TableIdentity("PAIMON", "physical", "/tmp/table", "schema"),

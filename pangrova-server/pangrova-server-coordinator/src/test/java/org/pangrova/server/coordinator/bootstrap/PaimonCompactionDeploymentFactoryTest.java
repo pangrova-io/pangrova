@@ -92,8 +92,12 @@ class PaimonCompactionDeploymentFactoryTest {
             var peerCredential = UUID.randomUUID().toString();
             var worker = worker(Files.writeString(directory.resolve("deployment-peer"), peerCredential));
             var original = originalWire(worker);
+            var peer = new PaimonCompactionDeploymentFactory.SourcePeer(worker.workerId(),
+                    worker.admissionDomainId(), worker.incarnationId());
+            var mow = new PaimonCompactionDeploymentFactory.MowCatalog(original.catalog(), List.of(peer));
             var manifest = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN,
-                    List.of(original.catalog()), List.of(worker), List.of());
+                    List.of(original.catalog()), List.of(worker), List.of(), List.of(), List.of(), List.of(),
+                    List.of(mow));
             var file = directory.resolve("qualified-deployment.json");
             var other = new StaticCompactionAdmission.CatalogScope(
                     "ice", UUID.randomUUID().toString(), 1, "c".repeat(64), "tenant");
@@ -109,6 +113,24 @@ class PaimonCompactionDeploymentFactoryTest {
             var config = CoordinatorBootstrapConfig.withDefaults("coordinator", 0);
             var deployment = CoordinatorCompactionDeployments.prepare(configured, config).orElseThrow();
             assertThat(deployment.maxActiveRuns()).isEqualTo(2);
+            assertThat(deployment.preparedRecovery()).isEmpty();
+            var provisioned = new PaimonMowPlacement(deployment.paimonMow());
+            var declaration = new SourceCatalogDeclaration(
+                    new SourceCatalogDeployment(original.catalog().name(), original.catalog().incarnation(), 1),
+                    "paimon", Map.of("metastore", "pangrova"), Set.of("tenant"));
+            assertThat(provisioned.catalogPolicy().qualifies(declaration, "tenant")).isTrue();
+            assertThat(provisioned.catalogPolicy().qualifies(declaration, "other")).isFalse();
+            var placement = provisioned.grants(deployment.grants());
+            var work = PaimonMowPlacementTest.work(original.catalog().binding(ConnectorFormat.PAIMON), true);
+            var selected = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active(
+                    worker.workerId(), "localhost", 8080, 8181, worker.key().identity());
+            var security = SecurityContext.newBuilder().setTenantId(original.catalog().tenant()).build();
+            assertThat(placement.forPlacement(security, work).apply(selected)).isPresent()
+                    .isEqualTo(deployment.grants().grant(selected, security, work));
+            assertThat(placement.grant(selected, security, work)).isPresent();
+            var changed = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active(
+                    worker.workerId(), "localhost", 8080, 8181);
+            assertThat(placement.grant(changed, security, work)).isEmpty();
             // The local fixture contains immutable protocol evidence, not SDK-authored files.
             // Exercise the real stage control client and authority boundary without claiming a rewrite.
             try (var operations = original.operations();
@@ -152,11 +174,13 @@ class PaimonCompactionDeploymentFactoryTest {
                 new IcebergCompactionDeploymentFactory.Metadata(directory.toString(), 1024, 2048, 1024, 1),
                 List.of(same), List.of(worker), List.of());
         var different = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN,
-                List.of(catalog()), List.of(worker(directory.resolve("other"))), List.of());
+                List.of(catalog()), List.of(worker(directory.resolve("other"))), List.of(),
+                List.of(), List.of(), List.of(), List.of());
         assertThatThrownBy(() -> new MixedCompactionDeploymentFactory.Manifest(1, ice, different))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Worker fleet");
         var overlap = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN,
-                List.of(same), List.of(worker), List.of());
+                List.of(same), List.of(worker), List.of(),
+                List.of(), List.of(), List.of(), List.of());
         assertThatThrownBy(() -> new MixedCompactionDeploymentFactory.Manifest(1, ice, overlap))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("single format owner");
     }
@@ -169,7 +193,8 @@ class PaimonCompactionDeploymentFactoryTest {
         var first = catalog();
         var second = catalog();
         var manifest = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN,
-                List.of(first, second), List.of(worker(file)), List.of(first));
+                List.of(first, second), List.of(worker(file)), List.of(first),
+                List.of(), List.of(), List.of(), List.of());
         var mapper = JsonMapperFactory.create();
         var document = mapper.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(manifest);
         mapper.writeValue(file.toFile(), document);
@@ -204,20 +229,61 @@ class PaimonCompactionDeploymentFactoryTest {
     }
 
     @Test
+    void mowRequiresAnExplicitCatalogAndUniqueProvisionedTenantPeers() throws Exception {
+        var file = Files.createFile(directory.resolve("mow-deployment.json"));
+        var listener = new StaticCompactionTransport.Listener("localhost", 8443,
+                file.toString(), file.toString(), file.toString(), 4, 2, 4, 5000);
+        var catalog = catalog();
+        var worker = worker(file);
+        var peer = new PaimonCompactionDeploymentFactory.SourcePeer(
+                worker.workerId(), worker.admissionDomainId(), worker.incarnationId());
+        var mismatched = new PaimonCompactionDeploymentFactory.SourcePeer(
+                worker.workerId(), worker.admissionDomainId(), UUID.randomUUID().toString());
+        var other = new StaticCompactionAdmission.PeerResources("other", UUID.randomUUID().toString(),
+                UUID.randomUUID().toString(), directory.resolve("other").toString(), Set.of("other"),
+                1, 8192, 16384, 16384, 16384);
+        var foreign = new PaimonCompactionDeploymentFactory.SourcePeer(
+                other.workerId(), other.admissionDomainId(), other.incarnationId());
+        var base = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN, List.of(catalog),
+                List.of(worker, other), List.of(catalog), List.of(catalog), List.of(), List.of(), List.of());
+        var mapper = JsonMapperFactory.create();
+        var document = mapper.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(base);
+        document.remove("mowCatalogs");
+        var factory = new PaimonCompactionDeploymentFactory();
+        var properties = Map.of("manifest-file", file.toString());
+        mapper.writeValue(file.toFile(), document);
+        assertThat(factory.prepare(properties, ignored -> {}).paimonMow()).isEmpty();
+        var allowed = new PaimonCompactionDeploymentFactory.MowCatalog(catalog, List.of(peer));
+        var wrongCatalog = new PaimonCompactionDeploymentFactory.MowCatalog(catalog(), List.of(peer));
+        for (var scopes : List.of(List.of(allowed, allowed), List.of(wrongCatalog),
+                List.of(new PaimonCompactionDeploymentFactory.MowCatalog(catalog, List.of(peer, peer))),
+                List.of(new PaimonCompactionDeploymentFactory.MowCatalog(catalog, List.of(foreign))),
+                List.of(new PaimonCompactionDeploymentFactory.MowCatalog(catalog, List.of(mismatched))))) {
+            document.set("mowCatalogs", mapper.valueToTree(scopes));
+            mapper.writeValue(file.toFile(), document);
+            assertThatThrownBy(() -> factory.prepare(properties, ignored -> {}))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> new PaimonCompactionDeploymentFactory.MowCatalog(catalog, List.of()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void lookupDeploymentRequiresItsOwnExactSourceAndRecoveryScope() throws Exception {
         var file = Files.createFile(directory.resolve("lookup-deployment.json"));
         var listener = new StaticCompactionTransport.Listener("localhost", 8443,
                 file.toString(), file.toString(), file.toString(), 4, 2, 4, 5000);
         var catalog = catalog();
         var worker = worker(file);
-        var peer = new PaimonCompactionDeploymentFactory.LookupPeer(
+        var peer = new PaimonCompactionDeploymentFactory.SourcePeer(
                 worker.workerId(), worker.admissionDomainId(), worker.incarnationId());
         var lookup = new PaimonCompactionDeploymentFactory.LookupSource(catalog, UUID.randomUUID().toString(),
                 "db", "events", "oss://bucket/table/events", "a".repeat(64), 1, "b".repeat(64), List.of(peer));
         var factory = new PaimonCompactionDeploymentFactory();
         var properties = Map.of("manifest-file", file.toString());
         var allowed = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN, List.of(catalog),
-                List.of(worker), List.of(catalog), List.of(catalog), List.of(), List.of(lookup));
+                List.of(worker), List.of(catalog), List.of(catalog), List.of(), List.of(lookup),
+                List.of());
         JsonMapperFactory.writer().writeValue(file.toFile(), allowed);
         var installed = factory.prepare(properties, ignored -> {});
         assertThat(installed.paimonLookupMor()).singleElement().satisfies(role -> {
@@ -227,12 +293,14 @@ class PaimonCompactionDeploymentFactoryTest {
         });
         assertThat(installed.paimonDynamicHash()).isEmpty();
         var lacksRecovery = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN, List.of(catalog),
-                List.of(worker), List.of(catalog), List.of(), List.of(), List.of(lookup));
+                List.of(worker), List.of(catalog), List.of(), List.of(), List.of(lookup),
+                List.of());
         JsonMapperFactory.writer().writeValue(file.toFile(), lacksRecovery);
         assertThatThrownBy(() -> factory.prepare(properties, ignored -> {}))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("qualified original recovery");
         var defaultClosed = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN, List.of(catalog),
-                List.of(worker), List.of(catalog), List.of(catalog));
+                List.of(worker), List.of(catalog), List.of(catalog),
+                List.of(), List.of(), List.of());
         JsonMapperFactory.writer().writeValue(file.toFile(), defaultClosed);
         assertThat(factory.prepare(properties, ignored -> {}).paimonLookupMor()).isEmpty();
     }

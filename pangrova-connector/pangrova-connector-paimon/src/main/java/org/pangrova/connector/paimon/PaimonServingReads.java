@@ -402,15 +402,17 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     @Override public Optional<CompactionMaintenance> compactionMaintenance(
             ConnectorSession session, ConnectorTableHandle table, ConnectorMaintenanceRun run) {
-        if (compaction.isEmpty() || !(table instanceof Handle requested)) return Optional.empty();
+        if (compaction.isEmpty() || !(table instanceof Handle requested) || requested.timeTravel()) {
+            return Optional.empty();
+        }
         boolean lookup = isLookupMor(requested.observed());
-        if (lookup && (requested.timeTravel() || !qualifiedLookupMor(requested.observed()))) return Optional.empty();
+        if (lookup && !qualifiedLookupMor(requested.observed())) return Optional.empty();
         boolean dynamic = isDynamicHash(requested.observed());
-        if (dynamic && (requested.timeTravel() || !qualifiedDynamicHash(requested.observed()))) {
+        if (dynamic && !qualifiedDynamicHash(requested.observed())) {
             return Optional.empty();
         }
         boolean mow = isMow(requested);
-        if (mow && !mowCompaction.qualifies(((Handle) table).observed().declaration(), tenant(session))) {
+        if (mow && !mowCompaction.qualifies(requested.observed().declaration(), tenant(session))) {
             return Optional.empty();
         }
         var current = currentTarget(session, selected(session, table).observed());

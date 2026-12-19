@@ -243,6 +243,18 @@ uses version `1` and requires each of the following top-level entries:
 | `catalogs[]` | `name`, `incarnation`, `revision`, `configurationSha256`, `tenant` |
 | `workers[]` | `workerId`, `admissionDomainId`, `incarnationId`, `credentialFile`, `tenants`, `cpuSlots`, `heapBytes`, `spoolBytes`, `readBytes`, `writeBytes` |
 
+For fixed-bucket Paimon merge-on-write compaction, set `mowCatalogs` in the
+Paimon manifest. In a mixed deployment, use `paimon.mowCatalogs`. Each entry
+contains a `catalog` copied exactly from `catalogs` and a nonempty `workers`
+array. Each selected Worker must repeat its provisioned `workerId`,
+`admissionDomainId` and `incarnationId` and serve that catalog's tenant.
+Duplicate entries, unknown deployments and stale peers fail startup. Omission
+keeps merge-on-write compaction disabled. Provision the selected Workers with
+the `paimon-fixed-mow` stage role. Only the current publication can be compacted.
+A time-travel selection remains read-only even if it names the latest snapshot.
+The original Worker budgets, physical layout checks and separate recovery
+permissions still apply.
+
 Optionally set `preparedRecoveryCatalogs` to a list of exact entries from
 `catalogs` to allow a successor to publish an **already prepared** COMPACT on
 those deployments. Each entry repeats the catalog name, incarnation, revision,

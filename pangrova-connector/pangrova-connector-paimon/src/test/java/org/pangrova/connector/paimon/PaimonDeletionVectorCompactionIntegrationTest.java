@@ -251,7 +251,7 @@ class PaimonDeletionVectorCompactionIntegrationTest {
         var proof = CatalogObjectMembership.retained(scope, rows.iterator());
         var publication = new PaimonRetainedPublication(root, UUID.randomUUID(), mixed.id(),
                 "a".repeat(64), "b".repeat(64), proof.digest(scope), proof.objectCount(scope));
-        verifyQualifiedMaintenanceDeclaration(table, publication, profile, provider);
+        verifyQualifiedMaintenanceDeclaration(table, publication, profile, provider, false);
         var head = PaimonCatalogAppendSession.head(root, publication.revision(), publication.snapshot());
         try (var read = PaimonSharedObjectFileIO.retained(tableRoot, location, fixture,
                 new PaimonRetainedObjects(scope, exact))) {
@@ -275,9 +275,9 @@ class PaimonDeletionVectorCompactionIntegrationTest {
 
     private static String lookupOwner() { return Sha256Digests.sha256Hex("original-lookup-owner"); }
 
-    private static void verifyQualifiedMaintenanceDeclaration(FileStoreTable table,
+    static void verifyQualifiedMaintenanceDeclaration(FileStoreTable table,
             PaimonRetainedPublication publication, org.pangrova.filesystem.api.profile.StorageProfile profile,
-            StorageType provider) {
+            StorageType provider, boolean mow) {
         var root = publication.root();
         var schemaOptions = new HashMap<>(table.schema().options());
         schemaOptions.put("path", root.scope().tableRoot());
@@ -316,11 +316,15 @@ class PaimonDeletionVectorCompactionIntegrationTest {
         };
         var denied = new PaimonServingReads(root.deployment().catalog(), config, host, Optional.of(authority),
                 ignored -> { throw new AssertionError("Maintenance metadata cannot open storage"); });
-        assertThatThrownBy(() -> denied.getTableHandle(session, name)).hasMessageContaining("fixed SDK cohort");
+        if (!mow) {
+            assertThatThrownBy(() -> denied.getTableHandle(session, name)).hasMessageContaining("fixed SDK cohort");
+        }
         var admitted = new PaimonServingReads(root.deployment().catalog(), config, host, Optional.of(authority),
                 ignored -> { throw new AssertionError("Maintenance metadata cannot open storage"); },
-                PaimonCompactionAuthority.MowQualification.NONE, PaimonCompactionAuthority.DynamicHashQualification.NONE,
-                (candidate, source) -> candidate.equals(declaration) && source.equals(publication), Optional.empty());
+                (candidate, tenant) -> mow && candidate.equals(declaration) && tenant.equals(root.tenant()),
+                PaimonCompactionAuthority.DynamicHashQualification.NONE,
+                (candidate, source) -> !mow && candidate.equals(declaration) && source.equals(publication),
+                Optional.empty());
         var handle = admitted.getTableHandle(session, name);
         assertThat(admitted.getTableIdentity(session, handle).orElseThrow().formatTableUuid())
                 .isEqualTo(root.tableUuid().toString());
@@ -329,9 +333,15 @@ class PaimonDeletionVectorCompactionIntegrationTest {
         var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1, version.token());
         assertThat(admitted.requiresQualifiedWorkerCompaction(session, handle)).isTrue();
         assertThat(admitted.compactionMaintenance(session, handle, run)).isPresent();
+        var historical = handle.withTimeTravelSnapshot(Long.toString(publication.snapshot()));
+        assertThat(admitted.compactionMaintenance(session, historical, run)).isEmpty();
         assertThat(admitted.supportsOriginalSdkInsert(session, handle)).isFalse();
-        assertThatThrownBy(() -> admitted.getSplits(ConnectorTransactionHandle.empty(), session, handle,
-                DynamicFilter.ALL, Constraint.EMPTY)).hasMessageContaining("does not authorize ordinary row reads");
+        if (mow) {
+            assertThat(denied.compactionMaintenance(session, denied.getTableHandle(session, name), run)).isEmpty();
+        } else {
+            assertThatThrownBy(() -> admitted.getSplits(ConnectorTransactionHandle.empty(), session, handle,
+                    DynamicFilter.ALL, Constraint.EMPTY)).hasMessageContaining("does not authorize ordinary row reads");
+        }
     }
 
     private static void verifyLookupSuccessor(Catalog catalog, FileStoreTable table, Snapshot parent,

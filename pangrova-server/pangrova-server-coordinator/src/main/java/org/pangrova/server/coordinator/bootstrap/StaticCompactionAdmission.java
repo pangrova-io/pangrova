@@ -62,6 +62,11 @@ final class StaticCompactionAdmission {
                 && format.formatName().equals(target.physical().format()) ? Optional.of(limits) : Optional.empty();
     }
 
+    boolean permitsPeer(PeerKey key, String tenant) {
+        var worker = peers.get(key);
+        return worker != null && worker.tenants().contains(tenant);
+    }
+
     Optional<StageResourceGrant> grant(WorkerInfo worker, SecurityContext security, CompactionStageCodec.Work work) {
         if (worker.workerExecutionIdentity() == null) return Optional.empty();
         return grant(new PeerKey(worker.workerId(), worker.workerExecutionIdentity()), worker.healthState(),
