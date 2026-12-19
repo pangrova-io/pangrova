@@ -28,6 +28,16 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
     @Test
     void fixedPrimaryKeyRewritePreservesUpsertsAndHistoricalVersions(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path reports) throws Exception {
+        runRewrite(reports, false);
+    }
+
+    @Test
+    void fixedWriteOnlyMowPublishesPendingKeysThroughWorkerCompaction(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path reports) throws Exception {
+        runRewrite(reports, true);
+    }
+
+    private static void runRewrite(java.nio.file.Path reports, boolean fixedMow) throws Exception {
         try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
@@ -37,8 +47,13 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 processes.startCoordinatorAndFirstWorker();
                 IndependentPaimonDatasetSnapshotE2ETest.declarePaimonCatalog(processes, endpoint);
                 var report = unqualifiedCreate(processes, reports, "lake");
-                processes.enrollPaimonCompaction("lake", report);
-                verifyRewrite(processes, "lake", true, new CyclicBarrier(1));
+                if (fixedMow) {
+                    processes.enrollPaimonMow("lake", report);
+                    verifyMow(processes);
+                } else {
+                    processes.enrollPaimonCompaction("lake", report);
+                    verifyRewrite(processes, "lake", true, new CyclicBarrier(1));
+                }
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Paimon COMPACT diagnostics at "
                         + processes.retainDiagnostics()));
@@ -47,10 +62,72 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         }
     }
 
+    private static void verifyMow(IndependentLocalProcesses processes) throws Exception {
+        processes.command(create("lake", ",'write-only'='true','deletion-vectors.enabled'='true',"
+                + "'deletion-vectors.merge-on-read'='false'"), FLIGHT);
+        var db = processes.metadataDataSource();
+        var catalog = new PostgresCatalogDeploymentRepository(db)
+                .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
+        var serving = new JdbcPaimonServingCatalog(db, catalog.deployment());
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            var expected = new java.util.Random(161).longs(128, 1, Long.MAX_VALUE).toArray();
+            var values = new java.util.StringJoiner(",");
+            for (int i = 0; i < expected.length; i++) values.add("(" + (i + 1) + "," + expected[i] + ")");
+            sql.execute("INSERT INTO " + TABLE + " VALUES " + values);
+            var pending = head(serving);
+            verifySdk(db, pending);
+            verifyRows(sql, TABLE, pending.snapshot());
+            var first = compactMow(sql, db, serving, pending, 1);
+            verifySdk(db, first, expected);
+            verifyRows(sql, TABLE, first.snapshot(), expected);
+            sql.execute("INSERT INTO " + TABLE + " VALUES (1, 30)");
+            var second = head(serving);
+            verifySdk(db, second, expected);
+            verifyRows(sql, TABLE, second.snapshot(), expected);
+            var indexed = compactMow(sql, db, serving, second, 2);
+            var updated = expected.clone();
+            updated[0] = 30;
+            Published.verifyDeletionVector(db, indexed);
+            verifySdk(db, indexed, updated);
+            verifyRows(sql, TABLE, indexed.snapshot(), updated);
+            var rewritten = compactMow(sql, db, serving, indexed, 2);
+            verifySdk(db, rewritten, updated);
+            verifyRows(sql, TABLE, rewritten.snapshot(), updated);
+            Published.verifyDeletionVector(db, indexed);
+            verifyRows(sql, TABLE, indexed.snapshot(), updated);
+            verifySdk(db, first, expected);
+            verifyRows(sql, TABLE, first.snapshot(), expected);
+            verifyRows(sql, TABLE, pending.snapshot());
+        }
+    }
+
+    private static PaimonRetainedPublication compactMow(java.sql.Statement sql, javax.sql.DataSource db,
+            JdbcPaimonServingCatalog serving, PaimonRetainedPublication before, int files) throws Exception {
+        try (var receipt = sql.executeQuery("COMPACT " + TABLE)) {
+            assertThat(receipt.next()).isTrue();
+            var run = java.util.UUID.fromString(receipt.getString("task_id"));
+            assertThat(receipt.getLong("files_compacted")).isEqualTo(files);
+            long outputs = receipt.getLong("files_produced");
+            assertThat(outputs).isPositive();
+            assertThat(receipt.next()).isFalse();
+            var after = head(serving);
+            assertThat(after.snapshot()).isGreaterThan(before.snapshot());
+            var snapshot = Published.acceptedSdkSnapshot(db, after);
+            assertThat(snapshot.id()).isEqualTo(after.snapshot());
+            assertThat(snapshot.commitKind().name()).isEqualTo("COMPACT");
+            verifyPublication(db, before, after, run, outputs);
+            return after;
+        }
+    }
+
     private static String create(String catalogName) {
+        return create(catalogName, "");
+    }
+
+    private static String create(String catalogName, String options) {
         return "CREATE TABLE " + catalogName + ".db.docs (id BIGINT, payload BIGINT,"
                 + " PRIMARY KEY (id) NOT ENFORCED) WITH ('file.format'='parquet',"
-                + "'manifest.merge-min-count'='1000','bucket'='1')";
+                + "'manifest.merge-min-count'='1000','bucket'='1'" + options + ")";
     }
 
     static java.nio.file.Path unqualifiedCreate(IndependentLocalProcesses processes, java.nio.file.Path reports,
@@ -100,7 +177,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             verifyRows(sql, table, first.snapshot(), 10, 20);
             verifyRows(sql, table, before.snapshot(), 30, 20, 40);
             verifyRows(sql, table, after.snapshot(), 30, 20, 40);
-            verifyPublication(db, before, after, run);
+            verifyPublication(db, before, after, run, 1L);
             if (mutations) verifyMutations(sql, serving, db, after);
             return run;
         }
@@ -136,7 +213,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
     }
 
     private static void verifyPublication(javax.sql.DataSource db, PaimonRetainedPublication before,
-            PaimonRetainedPublication after, java.util.UUID run) throws java.sql.SQLException {
+            PaimonRetainedPublication after, java.util.UUID run, long outputs) throws java.sql.SQLException {
         try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
                 SELECT a.run_id, i.task_id, i.worker_id, i.drained_at, s.sealed_at, s.output_file_count,
                        s.output_bytes, r.state
@@ -155,7 +232,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 assertThat(rows.getString("worker_id")).isIn("local-worker-1", "local-worker-2");
                 assertThat(rows.getTimestamp("drained_at")).isNotNull();
                 assertThat(rows.getTimestamp("sealed_at")).isNotNull();
-                assertThat(rows.getLong("output_file_count")).isOne();
+                assertThat(rows.getLong("output_file_count")).isEqualTo(outputs);
                 assertThat(rows.getLong("output_bytes")).isPositive();
                 org.slf4j.LoggerFactory.getLogger(IndependentPaimonCompactionE2ETest.class).info(
                         "Paimon COMPACT run={} task={} worker={} revision={} before={} after={} request={} membership={}",

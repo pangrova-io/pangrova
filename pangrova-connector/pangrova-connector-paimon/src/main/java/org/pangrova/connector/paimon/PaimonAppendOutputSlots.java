@@ -73,11 +73,11 @@ final class PaimonAppendOutputSlots {
         var options = new org.apache.paimon.CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()));
         boolean primaryKey = !schema.primaryKeys().isEmpty();
         if (schema.id() != original.root().schemaId()
-                || (primaryKey && !PaimonFixedPrimaryKeyCompaction.supports(schema))
+                || (primaryKey && !PaimonFixedPrimaryKeyWriteEffect.supportsIssuedInsert(schema))
                 || !schema.partitionKeys().isEmpty() || options.bucket() <= 0
                 || !"parquet".equals(schema.options().get("file.format"))
                 || !PaimonManifestClosure.ordinaryStorage(options)
-                || !PaimonManifestClosure.ordinaryCompaction(options)
+                || (!primaryKey && !PaimonManifestClosure.ordinaryCompaction(options))
                 || !PaimonManifestClosure.ordinarySchema(schema.logicalRowType())
                 || !Sha256Digests.equalSha256(PaimonTableIdentity.schemaFingerprint(schema),
                         original.root().schemaFingerprint())) {

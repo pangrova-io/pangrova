@@ -126,6 +126,12 @@ public final class PaimonSnapshotCommitPolicy {
             PaimonSharedObjectFileIO historical, boolean compactHistory, Runnable checkpoint) throws IOException {
         checkpoint.run();
         historical.requireRetainedScope(head.scope());
+        if (PaimonFixedPrimaryKeyWriteEffect.writeOnlyMow(bound.schema())) {
+            if (snapshot.commitKind() != Snapshot.CommitKind.APPEND) {
+                throw new IOException("Expected a write-only MOW append successor");
+            }
+            return mowReadMembership(head, snapshot, bound, historical, checkpoint).sealed();
+        }
         if (PaimonFixedPrimaryKeyCompaction.supports(bound.table())) {
             if (snapshot.commitKind() != Snapshot.CommitKind.APPEND) {
                 throw new IOException("Expected original fixed primary-key INSERT successor");

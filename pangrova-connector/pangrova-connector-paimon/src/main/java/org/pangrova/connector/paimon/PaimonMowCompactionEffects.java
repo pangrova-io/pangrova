@@ -110,6 +110,13 @@ final class PaimonMowCompactionEffects {
         inputs.putIfAbsent(uri, member);
     }
 
+    /** The SDK can retain a higher level and attach deletion vectors when all pending keys are promoted. */
+    static boolean lookupPending(FileStoreTable table, Group group) {
+        return PaimonFixedPrimaryKeyWriteEffect.writeOnlyMow(table.schema()) && group.index() == null
+                && group.files().stream().anyMatch(file -> file.level() == 0)
+                && group.files().stream().anyMatch(file -> file.level() > 1);
+    }
+
     static Verified verify(FileStoreTable table, Snapshot parent, Group group, CommitMessage message,
             IOManager io, long maxRowBytes, Runnable checkpoint) throws IOException {
         var effect = inspect(table, parent, group, message, checkpoint);
@@ -117,8 +124,21 @@ final class PaimonMowCompactionEffects {
         if (maxRowBytes <= 0) throw new IOException("MOW maintenance needs its original logical row bound");
         var before = logical(table, parent, group.bucket(), group.files(), group.vectors(), io, rows,
                 maxRowBytes, checkpoint);
-        var after = logical(table, parent, group.bucket(), effect.added(), effect.resultVectors(), io, rows,
-                maxRowBytes, checkpoint);
+        var finalFiles = new ArrayList<>(effect.added());
+        if (effect.removed().size() != group.files().size()) {
+            var removed = effect.removed().stream().map(DataFileMeta::fileName)
+                    .collect(java.util.stream.Collectors.toSet());
+            group.files().stream().filter(file -> !removed.contains(file.fileName())).forEach(finalFiles::add);
+            // A merge reader can collapse duplicate keys. A raw visible scan must agree independently.
+            long visible = finalFiles.stream().mapToLong(DataFileMeta::rowCount).reduce(0L, Math::addExact);
+            for (var range : effect.resultVectors().values()) {
+                if (range.cardinality() == null) throw new IOException("MOW lookup lacks a deletion cardinality");
+                visible = Math.subtractExact(visible, range.cardinality());
+            }
+            if (visible != before.count()) throw new IOException("MOW lookup left duplicate or missing visible rows");
+        }
+        var after = logical(table, parent, group.bucket(), finalFiles, effect.resultVectors(),
+                io, rows, maxRowBytes, checkpoint);
         if (!before.equals(after)) throw new IOException("MOW compact changed the original complete logical bucket");
         checkpoint.run();
         return new Verified(effect, before);
@@ -134,7 +154,16 @@ final class PaimonMowCompactionEffects {
         var increment = compact.compactIncrement();
         var original = files(table, group.bucket(), group.files(), checkpoint);
         var before = files(table, group.bucket(), increment.compactBefore(), checkpoint);
-        if (!original.equals(before)) throw new IOException("MOW compact input differs from complete bucket");
+        var retained = new HashMap<>(original);
+        for (var entry : before.entrySet()) {
+            if (!entry.getValue().equals(retained.remove(entry.getKey()))) {
+                throw new IOException("MOW compact input differs from complete bucket");
+            }
+        }
+        if (!retained.isEmpty() && (!lookupPending(table, group)
+                || retained.values().stream().anyMatch(file -> file.level() <= 1))) {
+            throw new IOException("MOW compact omitted an original pending file");
+        }
         var after = files(table, group.bucket(), increment.compactAfter(), checkpoint);
         var reused = new ArrayList<DataFileMeta>();
         var writes = new TreeMap<String, CatalogObjectMembership.Required>(Utf8Order::compareUnsigned);
@@ -154,7 +183,12 @@ final class PaimonMowCompactionEffects {
                 reused.add(file);
             }
         }
-        var index = indexEffects(table, group, compact, after, writes, checkpoint);
+        for (var entry : after.entrySet()) {
+            if (retained.putIfAbsent(entry.getKey(), entry.getValue()) != null) {
+                throw new IOException("MOW compact replaced an untouched higher level");
+            }
+        }
+        var index = indexEffects(table, group, compact, retained, writes, checkpoint);
         return new Effect(new ArrayList<>(before.values()), new ArrayList<>(after.values()), reused,
                 new ArrayList<>(writes.values()), index.vectors(), index.removed(), index.added());
     }

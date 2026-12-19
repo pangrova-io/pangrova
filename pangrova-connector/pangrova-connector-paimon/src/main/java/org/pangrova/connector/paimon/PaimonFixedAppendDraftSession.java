@@ -132,6 +132,15 @@ final class PaimonFixedAppendDraftSession {
     static VerifiedParent verifyParent(PaimonAcceptedRequest accepted,
             PaimonCatalogAppendSession.AcceptedInput input, Snapshot snapshot, PaimonRetainedSchema.Bound bound)
             throws IOException {
+        if (PaimonFixedPrimaryKeyWriteEffect.writeOnlyMow(bound.schema())) {
+            var verified = PaimonSnapshotCommitPolicy.mowReadMembership(
+                    input.head(), snapshot, bound, input.io(), () -> {});
+            if (!verified.sealed().membership().matches(accepted.accepted())) {
+                throw new IOException("Paimon MOW write parent differs from its accepted manifest and index");
+            }
+            return new VerifiedParent(input.loader(), PaimonFixedPrimaryKeyWriteEffect.mowSequences(
+                    verified.table(), snapshot, verified.inventory(), () -> {}));
+        }
         var verified = PaimonCatalogAppendSession.requireAcceptedFixedClosure(accepted, input, snapshot,
                 bound, () -> {});
         return new VerifiedParent(input.loader(), PaimonFixedPrimaryKeyWriteEffect.verifiedParentSequences(

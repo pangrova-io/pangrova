@@ -501,6 +501,10 @@ public final class PaimonAuthoritativeCatalogFactory {
             UUID table = UUID.randomUUID();
             String root = descriptor.properties().get("warehouse").replaceAll("/+$", "") + "/pg-" + table;
             var seed = format.initialSchema(definition, root);
+            if ("true".equals(definition.properties().get("deletion-vectors.enabled"))
+                    && !mow.qualifies(descriptor.sourceDeclaration(), tenant)) {
+                throw new IllegalArgumentException("Paimon write-only MOW requires a qualified compaction deployment");
+            }
             var catalog = resolved(descriptor, tenant);
             var source = new PaimonRetainedPublication.Root(deployment, tenant, table, "main", name.schema(),
                     name.table(), format.scope(catalog, root), 0, seed.fingerprint());

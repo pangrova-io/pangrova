@@ -703,6 +703,9 @@ class PaimonStagedFileIOTest {
 
             try (var io = PaimonSharedObjectFileIO.staging(plan, parent, Optional.empty(), journal, location,
                     new PaimonSharedObjectFileIOTest.Owner(provider, fixture.store), scratch, 1024, 4096)) {
+                // A canonical deletion vector name grants no index authority to an ordinary writer.
+                var vector = new Path(uri + "/index/index-" + UUID.randomUUID() + "-0");
+                assertThatThrownBy(() -> io.newOutputStream(vector, true)).hasMessageContaining("data-file draft");
                 // Auxiliary creation requires the already-open data writer and the exact SDK pairing.
                 assertThatThrownBy(() -> io.newOutputStream(index, true)).hasMessageContaining("data-file draft");
                 try (var primary = io.newOutputStream(data, false)) {

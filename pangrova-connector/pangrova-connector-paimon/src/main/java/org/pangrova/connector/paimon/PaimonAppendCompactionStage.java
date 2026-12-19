@@ -242,10 +242,8 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             compactExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
                     new ArrayBlockingQueue<>(1));
             spill = new IOManagerImpl(spillDirectory.toString());
-            // The fixed plan admits a complete, bounded group of at least two files.
-            // The SDK's default full compaction may skip groups with fewer than three
-            // files. Only this exact maintenance writer must rewrite the full group,
-            // including when ingestion disables compaction.
+            // Reopen the admitted bucket with compaction enabled, including write-only ingestion.
+            // The SDK can promote a single pending file or settle a full group.
             var writerTable = writerTable();
             writer = writerTable.newWrite(commitUser);
             writer.withCompactExecutor(compactExecutor).withIOManager(spill);
@@ -330,7 +328,7 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             if (!(writer.getWrite() instanceof KeyValueFileStoreWrite)) {
                 throw new IOException("Paimon SDK writer differs from the qualified fixed MOW stage");
             }
-            var message = compactFullBucket();
+            var message = compactBucket();
             active.run();
             return PaimonCompactionStageMessage.encodeMow(table, parent, mow.group(), message, spill,
                     mow.maxRowBytes(), active);
@@ -339,7 +337,7 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             if (!(writer.getWrite() instanceof KeyValueFileStoreWrite)) {
                 throw new IOException("Paimon SDK writer differs from the qualified fixed-key stage");
             }
-            var message = compactFullBucket();
+            var message = compactBucket();
             active.run();
             return PaimonCompactionStageMessage.encodeFixedPrimaryKey(table, parent, fixed.original(), bucket,
                     message, spill, fixed.maxRowBytes(), active);
@@ -348,7 +346,7 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             if (!(writer.getWrite() instanceof KeyValueFileStoreWrite)) {
                 throw new IOException("Paimon SDK writer differs from the qualified dynamic hash stage");
             }
-            var message = compactFullBucket();
+            var message = compactBucket();
             active.run();
             return PaimonCompactionStageMessage.encodeDynamicHash(table, parent, dynamic.original(),
                     dynamic.group(), message, spill, dynamic.maxRowBytes(), active);
@@ -357,7 +355,7 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             if (!(writer.getWrite() instanceof KeyValueFileStoreWrite)) {
                 throw new IOException("Paimon SDK writer differs from the qualified LOOKUP MOR stage");
             }
-            var message = compactFullBucket();
+            var message = compactBucket();
             lookupEffect = PaimonLookupMorCompactionEffect.verify(table, parent, lookup.original(), lookup.group(),
                     message, budget.maxOutputObjects(), budget.maxOutputBytes(), active);
             var sdk = (org.apache.paimon.table.sink.CommitMessageImpl) message;
@@ -390,11 +388,13 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
         }
         // Fixed buckets use the official full bucket writer, not the
         // partition-only AppendCompactTask (which always targets bucket zero).
-        return compactFullBucket();
+        return compactBucket();
     }
 
-    private CommitMessage compactFullBucket() throws Exception {
-        writer.compact(partition, bucket, true);
+    private CommitMessage compactBucket() throws Exception {
+        boolean lookup = keyed instanceof MowInput mow
+                && PaimonMowCompactionEffects.lookupPending(table, mow.group());
+        writer.compact(partition, bucket, !lookup);
         var messages = writer.prepareCommit().stream()
                 .filter(message -> !(message instanceof CommitMessageImpl impl) || !impl.isEmpty()).toList();
         if (messages.size() != 1) {

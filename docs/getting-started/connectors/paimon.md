@@ -24,6 +24,43 @@ The previous snapshot keeps its original index for historical reads.
 
 A newly accepted Paimon table exposes its schema and zero rows before its first data snapshot. Physical source ownership becomes available when a snapshot is published.
 
+## Write-only fixed primary keys
+
+In a versioned S3 catalog with `metastore=pangrova`, register the signed
+Paimon write role and the catalog's independent
+[merge-on-write compaction role](../../configuration/coordinator.md).
+The following declaration explicitly separates ingestion from visibility.
+
+```sql
+CREATE TABLE lake.db.docs (
+    id BIGINT, payload BIGINT, PRIMARY KEY (id) NOT ENFORCED
+) WITH (
+    'file.format' = 'parquet',
+    'bucket' = '1',
+    'write-only' = 'true',
+    'deletion-vectors.enabled' = 'true',
+    'deletion-vectors.merge-on-read' = 'false'
+);
+INSERT INTO lake.db.docs VALUES (1, 10), (2, 20);
+COMPACT lake.db.docs;
+SELECT id, payload FROM lake.db.docs ORDER BY id;
+```
+
+Each INSERT uses one admitted writer. The commit records the incoming rows
+in level-zero files. An ordinary scan skips those files until COMPACT
+publishes the merged bucket. Before the first successful COMPACT the table
+reads as empty. An overlapping key keeps its previous visible value until
+the next successful COMPACT. Historical reads skip rows that were still
+pending in the selected snapshot, even after a later COMPACT publishes
+them. A failed rewrite leaves the previous visible rows in place.
+
+Use all three write-only and deletion-vector settings together on an
+unpartitioned fixed-bucket primary-key table. These settings do not
+authorize DELETE, MERGE or writes against a historical snapshot. The
+maintenance role must cover the same catalog, tenant and Worker identities.
+The entire bucket must fit the configured compaction limits. Run COMPACT
+before accumulated pending files exceed those limits.
+
 ## Paimon Connector
 
 Apache Paimon provides streaming lakehouse capabilities with real-time data ingestion.
@@ -54,10 +91,10 @@ WITH (
 );
 ```
 
-For read-only SQL over a versioned S3 warehouse enrolled in Pangrova’s
+For reads of ordinary append-only tables in a versioned S3 warehouse enrolled in Pangrova’s
 authoritative Paimon catalog, use `metastore=pangrova`, the literal
 `s3://` warehouse, and the deployment’s `native.storage.s3.*` settings.
-Each table appears after its first accepted main-branch append. An ordinary
+The first accepted main-branch append publishes the first physical snapshot. An ordinary
 `SELECT` reads the selected committed snapshot. `FOR VERSION AS OF` reads the
 original accepted snapshot for that physical table. Both routes require
 ordinary append-only Parquet files and the catalog’s original object version
@@ -69,8 +106,9 @@ Paimon 2.1.1 SDK scan after replacing every current metadata and data object.
 Both the historical snapshot and the current snapshot reopen their original
 file versions. If a selected file version has been deleted, the query fails
 even when a newer object exists at the same key. Native partitioned reads
-require non-null text partition keys. Primary keys, deletion vectors and file sidecars are outside
-this read path.
+require non-null text partition keys. This append-only path excludes file sidecars.
+For fixed primary keys with deletion vectors, use the separate
+[write-only declaration](#write-only-fixed-primary-keys).
 
 A Training Dataset using the `SNAPSHOT` strategy can reference one accepted
 snapshot from this serving catalog. Set the fully qualified table and snapshot

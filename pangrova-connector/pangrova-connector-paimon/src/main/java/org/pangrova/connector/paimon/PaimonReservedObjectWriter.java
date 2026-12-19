@@ -79,13 +79,18 @@ final class PaimonReservedObjectWriter {
             if (lookup.isPresent()) {
                 kind = lookup.orElseThrow().outputRole(plan, uri).orElseThrow(
                         () -> new IllegalArgumentException("SDK output differs from its original LOOKUP role")).slot();
-            } else if (PaimonMowCompactionReference.fromOriginalGroup(group)
-                    .filter(reference -> reference.snapshot() == plan.parentSnapshot()).isPresent()
-                    && PaimonStagedObject.isMowIndexUri(plan, uri)) {
+            } else if (isMowIndex(uri)) {
                 kind = PaimonStagedObjectKind.MOW_DELETION_VECTOR;
             }
         }
         return new PaimonStagedObject(new java.util.UUID(0, 0), plan, uri, bytes, sha256, kind);
+    }
+
+    boolean isMowIndex(String uri) {
+        return ledger instanceof PaimonCompactionAuthority.StageReservations stage
+                && PaimonStagedObject.isMowIndexUri(plan, uri)
+                && PaimonMowCompactionReference.fromOriginalGroup(stage.attempt().group())
+                        .filter(reference -> reference.snapshot() == plan.parentSnapshot()).isPresent();
     }
 
     record VerifiedWrite(PaimonStagedObject slot, CatalogObjectMembership.Receipt receipt) {}

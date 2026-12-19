@@ -58,13 +58,13 @@ final class PaimonWriteStage {
     }
 
     /**
-     * The SDK's auxiliary DataFileIndexWriter requests overwrite mode even when
-     * writing a newly generated sidecar. Accept that open hint only for the SDK's
-     * exact paired path of a currently open, new data-file draft. This still
-     * enters the same never-reused durable reservation, not an overwrite route.
+     * The SDK requests overwrite mode for new data sidecars and bucket deletion vectors.
+     * Only the paired active data draft or the original MOW attempt can authorize this hint.
+     * Both paths still require a new URI and a never-reused durable reservation.
      */
     synchronized Draft beginFile(Path path, long capacity, boolean overwriteHint) throws IOException {
-        if (overwriteHint && !active.values().stream().anyMatch(draft -> draft.canCreateIndex(path))) {
+        if (overwriteHint && !writer.isMowIndex(path.toString())
+                && !active.values().stream().anyMatch(draft -> draft.canCreateIndex(path))) {
             throw new IOException("Paimon index output requires its active original data-file draft");
         }
         return begin(path.toString(), capacity, !overwriteHint);

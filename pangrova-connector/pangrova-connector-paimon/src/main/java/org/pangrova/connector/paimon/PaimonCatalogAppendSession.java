@@ -277,7 +277,7 @@ public final class PaimonCatalogAppendSession {
         if (primaryKey == (mode == PaimonFixedWriteMode.APPEND)
                 || ((mode == PaimonFixedWriteMode.PRIMARY_KEY_DELETE
                         || mode == PaimonFixedWriteMode.PRIMARY_KEY_MERGE)
-                        && plan.parentSnapshot() <= 0)) {
+                        && (plan.parentSnapshot() <= 0 || !PaimonFixedPrimaryKeyWriteEffect.supportsInsert(decoder)))) {
             throw new IllegalArgumentException("Fixed Paimon mutation mode differs from original SDK schema");
         }
         for (var worker : fixed) {
@@ -305,8 +305,8 @@ public final class PaimonCatalogAppendSession {
     private static void requireFixedSchema(TableSchema decoder, CoreOptions options, boolean primaryKey,
             int workerCount) {
         if (options.bucket() <= 0 || !decoder.partitionKeys().isEmpty()
-                || (primaryKey && (!PaimonFixedPrimaryKeyCompaction.supports(decoder) || workerCount != 1))
-                || !PaimonManifestClosure.ordinaryCompaction(options)
+                || (primaryKey && (!PaimonFixedPrimaryKeyWriteEffect.supportsIssuedInsert(decoder) || workerCount != 1))
+                || (!primaryKey && !PaimonManifestClosure.ordinaryCompaction(options))
                 || !PaimonManifestClosure.ordinaryStorage(options)) {
             throw new IllegalArgumentException("Fixed Paimon append requires its exact ordinary SDK schema");
         }

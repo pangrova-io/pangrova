@@ -539,6 +539,115 @@ class PaimonDeletionVectorCompactionIntegrationTest {
         }
     }
 
+    @Test
+    void writeOnlyMowOnePendingFileThenOverlappingKeysBecomeVisibleOnlyAfterEachRewrite() throws Exception {
+        var options = new Options();
+        options.setString("warehouse", directory.resolve("mow-pending").toUri().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase("db", false);
+            catalog.createTable(TABLE, Schema.newBuilder().column("id", DataTypes.INT())
+                    .column("value", DataTypes.STRING()).primaryKey("id").option("bucket", "1")
+                    .option("file.format", "parquet").option("deletion-vectors.enabled", "true")
+                    .option("deletion-vectors.merge-on-read", "false").option("write-only", "true")
+                    .option(org.apache.paimon.CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR.key(), "false")
+                    .build(), false);
+            write(reload(catalog), row(RowKind.INSERT, 1, "original"), row(RowKind.INSERT, 2, "two"));
+            var first = reload(catalog).latestSnapshot().orElseThrow();
+            verifyMowClosure(catalog, first, Map.of(), false);
+            var visible = publishPending(catalog, first, 1, Map.of(1, "original", 2, "two"));
+            write(reload(catalog), row(RowKind.INSERT, 1, "new"), row(RowKind.INSERT, 3, "three"));
+            var next = reload(catalog).latestSnapshot().orElseThrow();
+            verifyMowClosure(catalog, next, Map.of(1, "original", 2, "two"), false);
+            publishPending(catalog, next, 2, Map.of(1, "new", 2, "two", 3, "three"));
+            verifyMowClosure(catalog, visible, Map.of(1, "original", 2, "two"), false);
+            verifyMowClosure(catalog, first, Map.of(), false);
+        }
+    }
+
+    @Test
+    void pendingLevelZeroPromotesWithOriginalIndexAndCompactsAgain() throws Exception {
+        var options = new Options();
+        options.setString("warehouse", directory.resolve("pending-dv").toUri().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase("db", false);
+            catalog.createTable(TABLE, Schema.newBuilder().column("id", DataTypes.INT())
+                    .column("value", DataTypes.STRING()).primaryKey("id").option("bucket", "1")
+                    .option("file.format", "parquet").option("deletion-vectors.enabled", "true")
+                    .option("deletion-vectors.merge-on-read", "false").option("write-only", "true")
+                    .option(org.apache.paimon.CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR.key(), "false")
+                    .build(), false);
+            var initial = new HashMap<Integer, String>();
+            for (int i = 0; i < 128; i++) {
+                initial.put(i, UUID.nameUUIDFromBytes(("original-" + i).getBytes(StandardCharsets.UTF_8)).toString());
+            }
+            write(reload(catalog), initial.entrySet().stream().sorted(Map.Entry.comparingByKey())
+                    .map(entry -> row(RowKind.INSERT, entry.getKey(), entry.getValue())).toArray(GenericRow[]::new));
+            var first = reload(catalog).latestSnapshot().orElseThrow();
+            var visible = publishPending(catalog, first, 1, initial);
+            write(reload(catalog), row(RowKind.INSERT, 1, "new"));
+            var next = reload(catalog).latestSnapshot().orElseThrow();
+            var updated = new HashMap<>(initial);
+            updated.put(1, "new");
+            var indexed = publishPending(catalog, next, 2, updated);
+            verifyMowClosure(catalog, indexed, updated, true);
+            verifyMowMaintenance(catalog, indexed, updated);
+            verifyMowClosure(catalog, visible, initial, false);
+            verifyMowClosure(catalog, indexed, updated, true);
+        }
+    }
+
+    private Snapshot publishPending(Catalog catalog, Snapshot parent, int dataFiles, Map<Integer, String> expected)
+            throws Exception {
+        var table = reload(catalog);
+        var original = PaimonManifestClosure.inspectFixedMowSelection(table, parent, table.fileIO(),
+                PaimonManifestClosure.Budget.maximum(), () -> {});
+        assertThat(original.bucketFiles(0)).hasSize(dataFiles);
+        var budget = new PaimonCompactionGroupBudget(16, 16L * 1024 * 1024, 16, 16L * 1024 * 1024);
+        String user = "mow-compact-" + parent.id();
+        PaimonAppendCompactionStage.Result result;
+        try (var stage = PaimonAppendCompactionStage.fixedMow(table, parent, original, 0,
+                user, directory.resolve("mow-spill"), budget, 64 * 1024, () -> {})) {
+            result = stage.execute(() -> {});
+        }
+        var proof = result.message().mow().orElseThrow();
+        assertThat(proof.logicalRows().count()).isEqualTo(expected.size());
+        assertThat(result.output().physicalObjects()).isPositive();
+        if (!proof.effect().resultVectors().isEmpty()) {
+            var group = PaimonMowCompactionEffects.group(table, parent, original, 0,
+                    budget.maxInputObjects(), budget.maxInputBytes(), () -> {});
+            var message = (CommitMessageImpl) PaimonCommitMessageCodec.decode(result.message().wire());
+            rejectMissingMowEvidence(table, parent, group, message);
+        }
+        try (var commit = table.newCommit(user)) {
+            commit.withOperation(Snapshot.Operation.WRITE);
+            commit.commit(List.of(PaimonCommitMessageCodec.decode(result.message().wire())));
+        }
+        var compacted = reload(catalog).latestSnapshot().orElseThrow();
+        assertThat(compacted.id()).isGreaterThan(parent.id());
+        assertThat(compacted.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
+        verifyMowClosure(catalog, compacted, expected, !proof.effect().resultVectors().isEmpty());
+        return compacted;
+    }
+
+    private void rejectMissingMowEvidence(FileStoreTable table, Snapshot parent,
+            PaimonMowCompactionEffects.Group group, CommitMessageImpl message) throws Exception {
+        var effect = message.compactIncrement();
+        var withoutVector = new CommitMessageImpl(message.partition(), message.bucket(), message.totalBuckets(),
+                message.newFilesIncrement(), new org.apache.paimon.io.CompactIncrement(effect.compactBefore(),
+                effect.compactAfter(), List.of(), List.of(), List.of()), message.checkFromSnapshot());
+        try (var io = new IOManagerImpl(directory.resolve("rejected-index").toString())) {
+            assertThatThrownBy(() -> PaimonMowCompactionEffects.verify(
+                    table, parent, group, withoutVector, io, 64 * 1024, () -> {}))
+                    .isInstanceOf(java.io.IOException.class).hasMessageContaining("duplicate or missing");
+        }
+        var visible = group.files().stream().filter(file -> file.level() > 0).toList();
+        var omitted = new CommitMessageImpl(message.partition(), message.bucket(), message.totalBuckets(),
+                message.newFilesIncrement(), new org.apache.paimon.io.CompactIncrement(visible,
+                effect.compactAfter(), List.of(), effect.newIndexFiles(), List.of()), message.checkFromSnapshot());
+        assertThatThrownBy(() -> PaimonMowCompactionEffects.inspect(table, parent, group, omitted, () -> {}))
+                .isInstanceOf(java.io.IOException.class).hasMessageContaining("omitted an original pending file");
+    }
+
     private void verifyMowMaintenance(Catalog catalog, Snapshot parent, Map<Integer, String> expected)
             throws Exception {
         var table = reload(catalog);

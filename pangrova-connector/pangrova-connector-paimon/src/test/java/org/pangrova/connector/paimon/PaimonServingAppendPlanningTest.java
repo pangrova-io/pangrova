@@ -70,7 +70,33 @@ class PaimonServingAppendPlanningTest {
         assertThat(codec.deserialize(codec.codecVersion(), codec.serialize(output))).isEqualTo(output);
     }
 
+    @Test
+    void writeOnlyMowRequiresExplicitDeclarationAndIndependentCompactionQualification() {
+        var properties = Map.of("primary-key", "id", "bucket", "1", "write-only", "true",
+                "deletion-vectors.enabled", "true", "deletion-vectors.merge-on-read", "false");
+        for (String option : List.of("write-only", "deletion-vectors.enabled", "deletion-vectors.merge-on-read")) {
+            var incomplete = new java.util.HashMap<>(properties);
+            incomplete.remove(option);
+            assertThatThrownBy(() -> selected(incomplete)).isInstanceOf(IllegalArgumentException.class);
+        }
+        var original = selected(properties);
+        var schema = org.apache.paimon.schema.TableSchema.fromJson(original.seed().json());
+        assertThat(PaimonFixedPrimaryKeyWriteEffect.writeOnlyMow(schema)).isTrue();
+        assertThat(PaimonFixedPrimaryKeyWriteEffect.supportsInsert(schema)).isFalse();
+        var caller = session();
+        var metadata = connector(new AtomicReference<>(original)).getMetadata(caller);
+        var table = metadata.getTableHandle(caller, TABLE);
+        assertThat(metadata.supportsOriginalSdkInsert(caller, table)).isFalse();
+        assertThat(metadata.supportsOriginalSdkDelete(caller, table)).isFalse();
+        assertThat(metadata.supportsOriginalSdkMerge(caller, table)).isFalse();
+        assertThatThrownBy(() -> metadata.beginInsert(caller, table)).hasMessageContaining("read-only");
+    }
+
     private static PaimonServingCatalog.Selected selected() {
+        return selected(Map.of("bucket", "2", "bucket-key", "id"));
+    }
+
+    private static PaimonServingCatalog.Selected selected(Map<String, String> options) {
         String location = "s3://fixture-bucket/warehouse/events";
         var properties = Map.of("warehouse", "s3://fixture-bucket/warehouse", "metastore", "pangrova",
                 "native.storage.s3.endpoint", "https://fixture.invalid", "native.storage.s3.region", "us-west-1",
@@ -81,7 +107,7 @@ class PaimonServingAppendPlanningTest {
         var format = new PaimonSdkCatalogFormat();
         var seed = format.initialSchema(new ConnectorTableMetadata(TABLE, List.of("id"),
                 List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT)),
-                Map.of("bucket", "2", "bucket-key", "id")), location);
+                options), location);
         var root = new PaimonRetainedPublication.Root(declaration.deployment(), "tenant", UUID.randomUUID(), "main",
                 TABLE.schema(), TABLE.table(), format.scope(properties, location), 0,
                 seed.fingerprint());

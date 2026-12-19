@@ -35,8 +35,22 @@ final class PaimonFixedPrimaryKeyWriteEffect {
                         == CoreOptions.SequenceNumberInitMode.SCAN;
     }
 
+    static boolean writeOnlyMow(TableSchema schema) {
+        var options = schema.options();
+        var core = new CoreOptions(Options.fromMap(options));
+        return "true".equals(options.get("write-only"))
+                && "true".equals(options.get("deletion-vectors.enabled"))
+                && "false".equals(options.get("deletion-vectors.merge-on-read"))
+                && !core.indexFileInDataFileDir() && PaimonRetainedMowScan.supports(schema)
+                && core.writeSequenceNumberInitMode() == CoreOptions.SequenceNumberInitMode.SCAN;
+    }
+
+    static boolean supportsIssuedInsert(TableSchema schema) {
+        return supportsInsert(schema) || writeOnlyMow(schema);
+    }
+
     static void requireInsertSchema(TableSchema schema) throws IOException {
-        if (!supportsInsert(schema)) {
+        if (!supportsIssuedInsert(schema)) {
             throw new IOException("Paimon primary-key INSERT differs from its qualified SDK declaration");
         }
     }
@@ -46,9 +60,28 @@ final class PaimonFixedPrimaryKeyWriteEffect {
         requireInsertSchema(table.schema());
         if (parent.isEmpty()) return Map.of();
         var snapshot = parent.orElseThrow();
+        if (writeOnlyMow(table.schema())) {
+            var inventory = PaimonManifestClosure.inspectFixedMowSelection(table, snapshot,
+                    retained, PaimonManifestClosure.Budget.maximum(), checkpoint);
+            return mowSequences(table, snapshot, inventory, checkpoint);
+        }
         var selected = PaimonManifestClosure.inspectFixedPrimaryKeySelection(table, snapshot,
                 retained, PaimonManifestClosure.Budget.maximum(), checkpoint);
         return verifiedParentSequences(table, snapshot, selected, checkpoint);
+    }
+
+    /** Pending level-zero files are invisible to scans but still advance the bucket sequence. */
+    static Map<Integer, Long> mowSequences(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.MowSelection selected, Runnable checkpoint) throws IOException {
+        selected.requireOriginal(table, parent);
+        var result = new HashMap<Integer, Long>();
+        for (var bucket : selected.buckets().entrySet()) {
+            for (var file : bucket.getValue()) {
+                checkpoint.run();
+                result.merge(bucket.getKey(), selected.sdkFiles().get(file.uri()).maxSequenceNumber(), Math::max);
+            }
+        }
+        return Map.copyOf(result);
     }
 
     /** Project sequence bounds from the exact complete parent groups; write admission is checked separately. */
@@ -101,7 +134,8 @@ final class PaimonFixedPrimaryKeyWriteEffect {
             long parentSnapshot, long priorMax, long inputRows, long maxRowBytes,
             PaimonFixedWriteMode mode) throws IOException {
         boolean mutation = mode != PaimonFixedWriteMode.PRIMARY_KEY_INSERT;
-        if (!supportsInsert(table.schema()) || maxRowBytes <= 0 || (mutation && parentSnapshot <= 0)) {
+        if (!supportsIssuedInsert(table.schema()) || maxRowBytes <= 0
+                || (mutation && (parentSnapshot <= 0 || !supportsInsert(table.schema())))) {
             throw new IOException("Paimon primary-key INSERT needs its original bounded SDK reader");
         }
         var files = message.newFilesIncrement().newFiles();

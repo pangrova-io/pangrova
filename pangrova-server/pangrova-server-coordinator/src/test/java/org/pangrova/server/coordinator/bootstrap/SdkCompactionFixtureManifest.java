@@ -51,7 +51,7 @@ public enum SdkCompactionFixtureManifest {
 
     public static Path write(Path root, int port, TestTlsAuthority.Identity coordinator, Path ca,
             String tenant, Map<SdkCompactionFixtureManifest, CatalogExecutionBinding> bindings,
-            List<Peer> workers) throws IOException {
+            List<Peer> workers, boolean fixedMow) throws IOException {
         var listener = new StaticCompactionTransport.Listener("127.0.0.1", port,
                 coordinator.certificateChain().toString(), coordinator.privateKey().toString(), ca.toString(),
                 16, 4, 16, 2000);
@@ -67,9 +67,14 @@ public enum SdkCompactionFixtureManifest {
                 1, listener, run, new IcebergCompactionDeploymentFactory.Metadata(
                         Files.createDirectory(root.resolve("metadata")).toString(), 8 * MIB, 32 * MIB, 65536, 4),
                 List.of(scope(bindings.get(ICEBERG), tenant)), peers, List.of()) : null;
+        var mow = fixedMow ? List.of(new PaimonCompactionDeploymentFactory.MowCatalog(
+                scope(bindings.get(PAIMON), tenant), workers.stream()
+                .map(worker -> new PaimonCompactionDeploymentFactory.SourcePeer(worker.workerId(),
+                        worker.identity().admissionDomainId(), worker.identity().incarnationId())).toList()))
+                : List.<PaimonCompactionDeploymentFactory.MowCatalog>of();
         var paimon = bindings.containsKey(PAIMON) ? new PaimonCompactionDeploymentFactory.Manifest(
                 1, listener, run, List.of(scope(bindings.get(PAIMON), tenant)), peers,
-                List.of(), List.of(), List.of(), List.of(), List.of()) : null;
+                List.of(), List.of(), List.of(), List.of(), mow) : null;
         Object manifest;
         if (iceberg != null && paimon != null) {
             manifest = new MixedCompactionDeploymentFactory.Manifest(1, iceberg, paimon);

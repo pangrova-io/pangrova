@@ -1426,6 +1426,49 @@ public class PaimonIssuedWorkerIntegrationTest {
             }
         }
 
+        /** Match the sealed SDK deletion range to its exact verified object in this published snapshot. */
+        public static void verifyDeletionVector(DataSource db, PaimonRetainedPublication publication)
+                throws Exception {
+            assertThat(acceptedSdkSnapshot(db, publication).indexManifest()).isNotBlank();
+            try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
+                    SELECT e.receipt_reference,m.uri,m.bytes,m.object_version
+                    FROM paimon_compaction_stage_executions e
+                    JOIN paimon_reserved_append_objects s ON s.compaction_issuance_event=e.issuance_event
+                        AND s.fingerprint=e.fingerprint AND s.state='VERIFIED'
+                    JOIN paimon_catalog_members m ON m.fingerprint=s.fingerprint AND m.uri=s.uri
+                        AND m.bytes=s.bytes AND m.object_version=s.object_version AND m.sha256=s.sha256
+                    WHERE e.fingerprint=? AND e.sealed_at IS NOT NULL AND m.uri LIKE ?
+                    """)) {
+                statement.setString(1, publication.fingerprint());
+                statement.setString(2, publication.root().scope().tableRoot() + "/index/%");
+                try (var rows = statement.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    var fields = rows.getString("receipt_reference").split(":", 4);
+                    assertThat(fields).hasSize(4);
+                    assertThat(fields[0]).isEqualTo("PMR1");
+                    var wire = java.nio.ByteBuffer.wrap(java.util.Base64.getDecoder().decode(fields[3]));
+                    var codec = new org.apache.paimon.table.sink.CommitMessageSerializer();
+                    assertThat(wire.getInt()).isEqualTo(codec.getVersion());
+                    var payload = new byte[wire.remaining()];
+                    wire.get(payload);
+                    var message = (org.apache.paimon.table.sink.CommitMessageImpl) codec.deserialize(
+                            codec.getVersion(), payload);
+                    var indexes = message.compactIncrement().newIndexFiles();
+                    assertThat(indexes).hasSize(1);
+                    var index = indexes.get(0);
+                    assertThat(rows.getString("uri")).isEqualTo(
+                            publication.root().scope().tableRoot() + "/index/" + index.fileName());
+                    assertThat(rows.getString("object_version")).isNotBlank();
+                    assertThat(rows.getLong("bytes")).isEqualTo(index.fileSize());
+                    assertThat(index.dvRanges().values()).singleElement().satisfies(vector -> {
+                        assertThat(vector.length()).isPositive();
+                        assertThat(vector.cardinality()).isEqualTo(1L);
+                    });
+                    assertThat(rows.next()).isFalse();
+                }
+            }
+        }
+
         public static List<TypedRow> readAcceptedRows(DataSource db, PaimonRetainedPublication publication)
                 throws Exception {
             var catalog = discover(db).open(publication.root().deployment());

@@ -431,8 +431,23 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     @Override public boolean supportsOriginalSdkInsert(ConnectorSession session, ConnectorTableHandle table) {
-        return table instanceof InitialHandle || table instanceof Handle handle && !handle.timeTravel()
-                && !isMow(handle) && !isDynamicHash(handle.observed()) && !isLookupMor(handle.observed());
+        if (table instanceof InitialHandle initial) {
+            var source = initial.original();
+            return allowsAppend(session, source.declaration(), source.seed());
+        }
+        return table instanceof Handle handle && !handle.timeTravel() && !isDynamicHash(handle.observed())
+                && !isLookupMor(handle.observed())
+                && allowsAppend(session, handle.observed().declaration(), handle.observed().seed());
+    }
+
+    private boolean allowsAppend(ConnectorSession session,
+            org.pangrova.connector.api.metadata.SourceCatalogDeclaration declaration,
+            org.pangrova.protocol.catalog.PaimonInitialSchema seed) {
+        var schema = org.apache.paimon.schema.TableSchema.fromJson(seed.json());
+        if (!PaimonRetainedMowScan.supports(schema)) return true;
+        // Only managed, write-only roots with independent maintenance authority may stage level zero.
+        return !schema.options().containsKey("path") && PaimonFixedPrimaryKeyWriteEffect.writeOnlyMow(schema)
+                && compaction.isPresent() && mowCompaction.qualifies(declaration, tenant(session));
     }
 
     @Override public boolean supportsOriginalSdkMerge(ConnectorSession session, ConnectorTableHandle table) {
@@ -467,6 +482,9 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     @Override public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
         if (table instanceof InitialHandle initial) {
             var current = currentInitial(session, initial).original();
+            if (!allowsAppend(session, current.declaration(), current.seed())) {
+                throw new IllegalArgumentException("Paimon MOW insert requires qualified write-only maintenance");
+            }
             return format.planAppendHandle(current.declaration(), new PaimonAppendSelection(current.root(),
                     current.revision(), 0, current.seed(), Optional.empty()));
         }
@@ -474,7 +492,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         if (requested.timeTravel()) {
             throw new IllegalArgumentException("Paimon historical selection cannot be an insert target");
         }
-        if (isMow(requested) || isDynamicHash(requested.observed()) || isLookupMor(requested.observed())) {
+        if (!supportsOriginalSdkInsert(session, requested)) {
             throw new IllegalArgumentException("Paimon read-only keyed selection cannot be an insert target");
         }
         var current = currentTarget(session, requested.observed());

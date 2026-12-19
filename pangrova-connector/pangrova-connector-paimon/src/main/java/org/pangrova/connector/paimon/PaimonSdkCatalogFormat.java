@@ -56,6 +56,8 @@ import java.util.function.Consumer;
 /** Private bundled format service. Does not open the mutable public SDK catalog or qualify a Native route. */
 @Internal
 public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
+    private static final Set<String> MOW_OPTIONS = Set.of(
+            "deletion-vectors.enabled", "deletion-vectors.merge-on-read", "write-only");
     private static final Set<String> OPTIONS = Set.of("primary-key", "partition-by", "bucket", "bucket-key",
             "file.format", "manifest.merge-min-count");
     private static final PaimonCatalogAppendSession.Limits LIMITS = new PaimonCatalogAppendSession.Limits(
@@ -168,7 +170,8 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     @Override public PaimonInitialSchema initialSchema(ConnectorTableMetadata definition, String tableRoot) {
         if (definition.typedColumns().isEmpty() || !definition.columns().equals(
                 definition.typedColumns().stream().map(ConnectorTableMetadata.Column::name).toList())
-                || !definition.fileColumns().isEmpty() || !OPTIONS.containsAll(definition.properties().keySet())) {
+                || !definition.fileColumns().isEmpty() || !definition.properties().keySet().stream()
+                        .allMatch(key -> OPTIONS.contains(key) || MOW_OPTIONS.contains(key))) {
             throw new IllegalArgumentException("Authoritative Paimon supports only ordinary append table declarations");
         }
         var options = new HashMap<>(definition.properties());
@@ -177,9 +180,16 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         if (!"parquet".equals(options.get("file.format"))) {
             throw new IllegalArgumentException("Expected the qualified ordinary Paimon Parquet layout");
         }
+        if ("true".equals(options.get("deletion-vectors.enabled"))) {
+            options.put(org.apache.paimon.CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR.key(), "false");
+        }
         var declaration = new ConnectorTableMetadata(definition.table(), definition.columns(),
                 definition.typedColumns(), options);
         var schema = TableSchema.create(0, PaimonSchemaBuilder.buildPaimonSchema(declaration));
+        if (options.keySet().stream().anyMatch(MOW_OPTIONS::contains)
+                && !PaimonFixedPrimaryKeyWriteEffect.writeOnlyMow(schema)) {
+            throw new IllegalArgumentException("Expected an explicit fixed primary-key write-only MOW declaration");
+        }
         requireIssuedSchema(schema);
         // The SDK builder and decoder can iterate options in different orders. Freeze
         // the SDK-reopenable wire once, before enrollment, never rewrite a retained seed.
@@ -207,7 +217,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     private static void requireIssuedSchema(TableSchema schema) {
         if (schema.primaryKeys().isEmpty()) {
             requireInitial(schema);
-        } else if (!PaimonFixedPrimaryKeyWriteEffect.supportsInsert(schema)) {
+        } else if (!PaimonFixedPrimaryKeyWriteEffect.supportsIssuedInsert(schema)) {
             throw new IllegalArgumentException(
                     "Initial Paimon primary-key declaration is outside its fixed SDK cohort");
         }

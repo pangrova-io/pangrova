@@ -113,8 +113,23 @@ class PaimonFixedAppendDraftTest {
 
     @Test
     void primaryKeySingleWriterUsesOfficialDefaultSequenceAndSeparateLogicalEffect() throws Exception {
-        var declared = Schema.newBuilder().column("id", DataTypes.BIGINT()).column("amount", DataTypes.BIGINT())
-                .primaryKey("id").option("bucket", "2").option("file.format", "parquet").build();
+        verifyPrimaryKeyDraft(false);
+    }
+
+    @Test
+    void writeOnlyMowHasRealLevelZeroEffectsButNoVisibleRowsBeforeCompaction() throws Exception {
+        verifyPrimaryKeyDraft(true);
+    }
+
+    private void verifyPrimaryKeyDraft(boolean mow) throws Exception {
+        var columns = Schema.newBuilder().column("id", DataTypes.BIGINT()).column("amount", DataTypes.BIGINT())
+                .primaryKey("id").option("bucket", "2").option("file.format", "parquet");
+        if (mow) {
+            columns.option("deletion-vectors.enabled", "true").option("deletion-vectors.merge-on-read", "false")
+                    .option("write-only", "true")
+                    .option(org.apache.paimon.CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR.key(), "false");
+        }
+        var declared = columns.build();
         var schema = TableSchema.create(0, declared);
         String fingerprint = PaimonTableIdentity.schemaFingerprint(schema);
         String tableRoot = "s3://bucket/warehouse/primary-key";
@@ -184,7 +199,7 @@ class PaimonFixedAppendDraftTest {
                         actual.put(row.getLong(0), row.isNullAt(1) ? null : row.getLong(1));
                     }
                 }
-                assertThat(actual).isEqualTo(expected);
+                assertThat(actual).isEqualTo(mow ? java.util.Map.of() : expected);
             }
         }
     }
