@@ -1,6 +1,8 @@
 package org.pangrova.worker.jni;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects;
+import org.pangrova.protocol.catalog.LanceOrdinaryPublication;
 import org.pangrova.worker.function.NativeFunctionCallbacks;
 import org.pangrova.worker.function.NativeFunctionDescriptor;
 import org.pangrova.worker.jni.enums.NativeRuntimeState;
@@ -382,7 +384,12 @@ public final class NativeRuntime {
                     data, transaction, attempts, rows, confirmed.publication().timestampMs(),
                     confirmed.publication().rows());
             boolean frozenStage = request.hasFrozenStageProjection();
-            if (candidate == null || candidate.length != (frozenStage ? 3 : 2)) {
+            boolean mutation = LanceOrdinaryPublication.updatesStableRows(
+                    request.getOutputBinding().getLance().getOperation());
+            if (candidate == null || (mutation
+                    ? frozenStage || candidate.length < 2
+                            || candidate.length - 2 > LanceOrdinaryFinalObjects.MAX_REMOVED_DATA_OBJECTS
+                    : candidate.length != (frozenStage ? 3 : 2))) {
                 throw new IllegalStateException("Original SDK returned no joined candidate");
             }
             var observed = frozenStage ? com.google.protobuf.ByteString.copyFrom(candidate[2])
@@ -391,8 +398,19 @@ public final class NativeRuntime {
                     request.getFrozenStageProjection().getPhysicalProjectionSha256().toByteArray())) {
                 throw new IllegalStateException("Original SDK returned a different frozen Stage FILE projection");
             }
+            var removedDataPaths = new java.util.ArrayList<String>();
+            if (mutation) {
+                for (int index = 2; index < candidate.length; index++) {
+                    var path = com.google.protobuf.ByteString.copyFrom(candidate[index]);
+                    if (!path.isValidUtf8()) {
+                        throw new IllegalStateException("Malformed SDK retired DATA path");
+                    }
+                    removedDataPaths.add(path.toStringUtf8());
+                }
+            }
             return org.pangrova.protocol.rest.task.OrdinaryPublicationWire.encodeCandidate(
-                    candidate[0], candidate[1], confirmed.publication().rows(), observed).toByteArray();
+                    candidate[0], candidate[1], confirmed.publication().rows(), observed, removedDataPaths)
+                    .toByteArray();
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed original ordinary publication proof", malformed);
         }

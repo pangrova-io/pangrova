@@ -65,6 +65,13 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
         return datasetUri.startsWith("s3://") && requiresStableRowIdentity();
     }
 
+    @Override public boolean supportsStableRowUpdate() {
+        return publishedOrdinaryS3()
+                && LanceOutputHandle.schemaProfile(datasetUri, properties, columns)
+                        == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
+                && columns.stream().noneMatch(column -> "$pangrova$stable_row_id".equalsIgnoreCase(column.name()));
+    }
+
     @Override public DeleteMutationMode plannedDeleteMode() {
         return publishedOrdinaryS3() ? DeleteMutationMode.STABLE_ROWS : DeleteMutationMode.COPY_ON_WRITE;
     }

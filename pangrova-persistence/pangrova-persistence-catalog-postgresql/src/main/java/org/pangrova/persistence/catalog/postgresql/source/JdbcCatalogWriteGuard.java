@@ -10,6 +10,8 @@ import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.persistence.workflow.api.security.TableControlWriteAuthority;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.enums.Privilege;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -125,19 +127,52 @@ final class JdbcCatalogWriteGuard {
         return scope;
     }
 
-    /** Revalidate the same original INSERT observation before one ordinary physical submission. */
-    void requireOrdinaryFileAuthority(Connection connection, LanceOrdinaryFileAuthority.Issued original)
-            throws SQLException {
-        var receipt = original.authority();
+    /** Check the sealed SQL actions again after the actual winner count distinguishes MERGE inserts. */
+    static DeferredAuthorizationScope requireOrdinaryActions(
+            org.pangrova.connector.api.commit.WriteAuthorizationReceipt receipt, String mode, boolean hasInserts) {
         var scope = requireCanonicalWriteReceipt(receipt);
         var definition = scope.definitionSnapshot().orElseThrow(() ->
                 new SecurityException("Ordinary file requires the original write definition"));
-        if (!definition.declaration().equals(receipt.declaration())
-                || scope.permissions().stream().noneMatch(permission ->
-                        permission.privilege() == org.pangrova.security.api.enums.Privilege.INSERT
-                        && permission.table().equals(receipt.declaration().table()))) {
-            throw new SecurityException("Ordinary file requires the exact original INSERT authority");
+        var target = receipt.declaration().table();
+        if (!definition.declaration().equals(receipt.declaration())) {
+            throw new SecurityException("Ordinary file differs from its original declaration");
         }
+        if ("INSERT".equals(mode) || "OVERWRITE".equals(mode)) {
+            if (scope.permissions().stream().noneMatch(permission -> permission.table().equals(target)
+                    && permission.privilege() == Privilege.INSERT)) {
+                throw new SecurityException("Ordinary file requires the exact original INSERT authority");
+            }
+            return scope;
+        }
+        var actions = java.util.EnumSet.noneOf(Privilege.class);
+        boolean protectedTarget = false;
+        for (var permission : scope.permissions()) {
+            if (permission.privilege() == Privilege.SELECT) {
+                protectedTarget |= permission.table().equals(target)
+                        && permission.readMode() == AuthorizedReadMode.SECURITY_TRANSFORMED;
+            } else if (permission.table().equals(target)) {
+                actions.add(permission.privilege());
+            } else {
+                throw new SecurityException("Ordinary mutation has a different write target");
+            }
+        }
+        boolean updateOnly = !hasInserts && actions.equals(java.util.Set.of(Privilege.UPDATE));
+        boolean permitted = switch (mode) {
+            case "UPDATE" -> updateOnly;
+            case "MERGE" -> updateOnly || actions.equals(java.util.Set.of(Privilege.UPDATE, Privilege.INSERT));
+            default -> false;
+        };
+        if (!protectedTarget || !permitted || receipt.declaration().hasGeneratedColumns()) {
+            throw new SecurityException("Ordinary mutation requires the original protected read and SQL actions");
+        }
+        return scope;
+    }
+
+    /** Revalidate the same original action observation before one ordinary physical submission. */
+    void requireOrdinaryFileAuthority(Connection connection, LanceOrdinaryFileAuthority.Issued original)
+            throws SQLException {
+        var scope = requireOrdinaryActions(original.authority(), original.writeMode(), false);
+        var definition = scope.definitionSnapshot().orElseThrow();
         JdbcTenantStore.requireDeferredTenant(connection, original.principal(),
                 original.source().key().tenant(), scope);
         writeAuthority.requireCurrent(connection, original.principal(), scope);

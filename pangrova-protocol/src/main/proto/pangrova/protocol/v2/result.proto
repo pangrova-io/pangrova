@@ -71,6 +71,8 @@ message LanceWriteFragment {
   reserved 9; // Removed inline transaction checksum; reference checksum owns it.
   uint64 rows_written = 10;
   uint64 input_bytes = 11;
+  // In physical output order. MERGE inserts follow the updated prefix.
+  repeated uint64 updated_row_ids = 12;
 }
 
 // Original managed Blob producer result. Only the actual original retained

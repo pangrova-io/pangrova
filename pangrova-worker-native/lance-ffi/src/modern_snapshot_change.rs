@@ -10,6 +10,10 @@ use lance_table::{
 use prost::Message;
 use uuid::Uuid;
 
+#[cfg(feature = "official-candidate")]
+#[path = "modern/ordinary_row_update.rs"]
+pub(crate) mod ordinary_row_update;
+
 /// Assemble one official initial transaction and manifest from independently
 /// verified SDK file descriptors in the original elected order. This function
 /// has no storage, catalog, publication, or provider-side operations.
@@ -123,9 +127,9 @@ pub(crate) async fn read_original_ordinary_base(
     Ok(original)
 }
 
-/// The allocation frontier includes fully removed fragments. Surviving
-/// fragments keep their original, disjoint ID ranges even when only some
-/// rows are visible. Only the SDK manifest determines the live count.
+/// Initial and append-only fragments have disjoint ascending ID ranges.
+/// A RewriteRows commit can move an old ID to a new physical address.
+/// Validate the complete live population in that case, including tombstones.
 #[cfg(feature = "official-candidate")]
 fn ordinary_append_rows(base: &Manifest) -> Result<u64> {
     use lance_table::{format::RowIdMeta, rowids::{read_row_ids, RowIdSequence}};
@@ -140,7 +144,8 @@ fn ordinary_append_rows(base: &Manifest) -> Result<u64> {
         let rows = fragment.physical_rows.ok_or_else(|| invalid("Missing ordinary APPEND row count"))?;
         let end = start.checked_add(rows as u64).ok_or_else(|| invalid("Ordinary APPEND ID overflow"))?;
         if start < frontier || end > base.next_row_id || ids != RowIdSequence::from(start..end) {
-            return Err(invalid("Ordinary APPEND differs from its stable ordinary row domain"));
+            ordinary_row_update::require_unique_live_ids(base, facts.visible_rows)?;
+            break;
         }
         frontier = end;
     }
@@ -389,8 +394,40 @@ pub(crate) async fn prepare_existing_with_frozen_stage_rows(
     transaction_id: Uuid,
     timestamp_nanos: u128,
     metadata_budget: u64,
-    mut frozen_rows: Option<&mut crate::frozen_stage_rows::FrozenStageRowExpectation<'_>>,
+    frozen_rows: Option<&mut crate::frozen_stage_rows::FrozenStageRowExpectation<'_>>,
 ) -> Result<(PreparedSnapshotChange, u64)> {
+    use crate::canonical::pangrova::protocol::v2::LanceWriteOperation;
+    let (schema, fragments, rows) = reopen_winners(
+        operation, root, base, base_manifest_bytes, winners, schema_fence, metadata_budget, frozen_rows,
+    ).await?;
+    if operation == LanceWriteOperation::Overwrite {
+        let candidate = prepare_replacement_fragments(base, source_manifest_sha256, schema, fragments,
+            rows, intent_id, transaction_id, timestamp_nanos, metadata_budget)?;
+        return Ok((candidate, rows));
+    }
+    let base_rows = ordinary_append_rows(base)?;
+    let candidate = prepare_append_fragments(base, source_manifest_sha256, fragments, rows,
+        intent_id, transaction_id, timestamp_nanos, metadata_budget)?;
+    let total = base_rows.checked_add(rows).ok_or_else(|| invalid("Original APPEND total row count overflow"))?;
+    if ordinary_append_rows(&candidate.manifest)? != total {
+        return Err(invalid("SDK APPEND differs from its expected live row count"));
+    }
+    Ok((candidate, total))
+}
+
+/// Authenticate each selected transaction and DATA descriptor before any
+/// logical operation attaches row identity to those physical rows.
+#[cfg(feature = "official-candidate")]
+async fn reopen_winners(
+    operation: crate::canonical::pangrova::protocol::v2::LanceWriteOperation,
+    root: &object_store::path::Path,
+    base: &Manifest,
+    base_manifest_bytes: u64,
+    winners: &[OriginalInitialWinner],
+    schema_fence: [u8; 32],
+    metadata_budget: u64,
+    mut frozen_rows: Option<&mut crate::frozen_stage_rows::FrozenStageRowExpectation<'_>>,
+) -> Result<(lance_core::datatypes::Schema, Vec<lance_table::format::Fragment>, u64)> {
     if winners.is_empty() || winners.len() > 256 || metadata_budget == 0 || metadata_budget > 8 * 1024 * 1024 {
         return Err(invalid("Original APPEND exceeds its bounded metadata grant"));
     }
@@ -426,15 +463,7 @@ pub(crate) async fn prepare_existing_with_frozen_stage_rows(
         rows = rows.checked_add(winner.rows).ok_or_else(|| invalid("Original APPEND row count overflow"))?;
         fragments.extend(original_files);
     }
-    if operation == LanceWriteOperation::Overwrite {
-        let candidate = prepare_replacement_fragments(base, source_manifest_sha256, schema, fragments,
-            rows, intent_id, transaction_id, timestamp_nanos, metadata_budget)?;
-        return Ok((candidate, rows));
-    }
-    let base_rows = ordinary_append_rows(base)?;
-    let candidate = prepare_append_fragments(base, source_manifest_sha256, fragments, rows,
-        intent_id, transaction_id, timestamp_nanos, metadata_budget)?;
-    Ok((candidate, base_rows.checked_add(rows).ok_or_else(|| invalid("Original APPEND total row count overflow"))?))
+    Ok((schema, fragments, rows))
 }
 
 #[cfg(all(test, feature = "official-candidate"))]
@@ -468,7 +497,7 @@ pub(crate) mod initial_ordinary_tests {
         OriginalInitialWinner { data: Vec::new(), transaction, transaction_sha256, expected_uuid, rows: 0 }
     }
 
-    fn accepted_ref(uri: &str, version: u64, member: &str, schema: [u8; 32],
+    pub(super) fn accepted_ref(uri: &str, version: u64, member: &str, schema: [u8; 32],
             candidate: &FrozenSnapshotCandidate)
             -> crate::canonical::pangrova::protocol::v2::AcceptedSourceSnapshotRef {
         use crate::canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, Checksum, checksum};
@@ -1400,7 +1429,8 @@ fn build_ordinary_change_with_mark(
     if matches!(&operation, Operation::Rewrite { .. }) && !ordinary_rewrite {
         return Err(invalid("Rewrite requires its dedicated original compaction owner"));
     }
-    let visibility_bits = if matches!(&operation, Operation::Delete { .. } | Operation::Overwrite { .. }) || ordinary_rewrite {
+    let visibility_bits = if matches!(&operation,
+        Operation::Delete { .. } | Operation::Overwrite { .. } | Operation::Update { .. }) || ordinary_rewrite {
         FLAG_DELETION_FILES | FLAG_INLINE_DELETIONS
     } else { 0 };
     validate_operation(Some(original), &operation)?;

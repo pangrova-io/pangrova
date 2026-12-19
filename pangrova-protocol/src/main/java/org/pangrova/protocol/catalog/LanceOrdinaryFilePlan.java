@@ -3,6 +3,7 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.protocol.write.NativeDatasetSchemaProfiles;
 import org.pangrova.protocol.write.OrdinaryDatasetVectorColumns;
 
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
@@ -246,6 +247,15 @@ public final class LanceOrdinaryFilePlan {
             return binding.getOperation() == (create ? LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
                     : LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND);
         }
+        if ("UPDATE".equals(mode) || "MERGE".equals(mode)) {
+            return binding.getExpectedReadVersion() > 0
+                    && StorageObjectScope.remoteProvider(binding.getDatasetUri()).filter(StorageType.S3::equals)
+                            .isPresent()
+                    && binding.getSchemaProfile() == LanceDatasetSchemaProfile.LANCE_DATASET_SCHEMA_PROFILE_STANDARD
+                    && binding.getOperation() == ("UPDATE".equals(mode)
+                            ? LanceWriteOperation.LANCE_WRITE_OPERATION_UPDATE
+                            : LanceWriteOperation.LANCE_WRITE_OPERATION_MERGE);
+        }
         return "OVERWRITE".equals(mode) && StorageObjectScope.remoteProvider(binding.getDatasetUri()).isPresent()
                 && (!create || binding.getDatasetUri().startsWith("s3://"))
                 && binding.getSchemaProfile() == LanceDatasetSchemaProfile.LANCE_DATASET_SCHEMA_PROFILE_STANDARD
@@ -256,7 +266,8 @@ public final class LanceOrdinaryFilePlan {
     /** A replacement must read the same exact parent as an append before encoding any file. */
     public static boolean existingOperation(LanceWriteBinding binding) {
         return binding.getExpectedReadVersion() > 0
-                && (matchesMode(binding, "INSERT") || matchesMode(binding, "OVERWRITE"));
+                && (matchesMode(binding, "INSERT") || matchesMode(binding, "OVERWRITE")
+                        || matchesMode(binding, "UPDATE") || matchesMode(binding, "MERGE"));
     }
 
     private static boolean ordinaryOperation(TaskRequest request, LanceWriteBinding lance) {

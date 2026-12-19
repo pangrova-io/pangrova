@@ -2,6 +2,8 @@ package org.pangrova.coordinator.generation.read;
 import io.substrait.proto.NamedStruct;
 import io.substrait.proto.Plan;
 import io.substrait.proto.ReadRel;
+import io.substrait.proto.Type;
+import org.pangrova.planner.metadata.PlanTable;
 import org.pangrova.planner.substrait.NativeDatasetSchemaCompiler;
 import org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver.ResolvedRead;
 
@@ -64,7 +66,7 @@ public final class GeneratedValueReadResolver {
 
     private List<GeneratedValuesOverlayPlanBinder.ReadOverlay> selectOverlays(QuerySession actor,
             List<ReadSite> reads, Map<String, List<DataSplit>> bySource,
-            Map<QualifiedTableName, ConnectorReadSelection> bindings) {
+            Map<QualifiedTableName, SplitSourceDescriptor> bindings) {
         var overlays = new ArrayList<GeneratedValuesOverlayPlanBinder.ReadOverlay>();
         Map<QualifiedTableName, ReadSource> admittedSources = new HashMap<>();
         Map<PublicationRead, Optional<ResolvedRead>> publications = new HashMap<>();
@@ -77,20 +79,21 @@ public final class GeneratedValueReadResolver {
             if (sourceSplits == null || sourceSplits.isEmpty()) continue;
             var source = admittedSources.computeIfAbsent(table,
                     key -> readSource(key, sourceSplits, bindings.get(key)));
-            requireSchema(site.read(), source.schema);
+            requireSchema(site.read(), source.schema, source.stableRowId);
             bindRead(actor, site, ordinal, source, publications, overlays);
         }
         return overlays;
     }
 
-    private static Map<QualifiedTableName, ConnectorReadSelection> selectedBindings(
+    private static Map<QualifiedTableName, SplitSourceDescriptor> selectedBindings(
             List<SplitSourceDescriptor> sources) {
-        var bindings = new HashMap<QualifiedTableName, ConnectorReadSelection>();
+        var bindings = new HashMap<QualifiedTableName, SplitSourceDescriptor>();
         for (var source : sources) {
             source.readBinding().ifPresent(binding -> {
                 var table = new QualifiedTableName(source.catalogName(), source.schemaName(), source.tableName());
-                var previous = bindings.putIfAbsent(table, binding);
-                if (previous != null && !previous.equals(binding)) {
+                var previous = bindings.putIfAbsent(table, source);
+                if (previous != null && (!previous.readBinding().orElseThrow().equals(binding)
+                        || previous.stableRowId() != source.stableRowId())) {
                     throw new IllegalStateException("Conflicting admitted read bindings for " + table);
                 }
             });
@@ -99,13 +102,14 @@ public final class GeneratedValueReadResolver {
     }
 
     private static ReadSource readSource(QualifiedTableName table, List<DataSplit> splits,
-            ConnectorReadSelection binding) {
-        if (binding == null) {
+            SplitSourceDescriptor source) {
+        if (source == null) {
             throw new IllegalStateException("Compiled read has no admitted connector binding for " + table);
         }
+        var binding = source.readBinding().orElseThrow();
         var declaration = binding.declaration().requireExactDeclaration();
         var definitions = GeneratedColumnMetadataCodec.decode(declaration.properties());
-        return new ReadSource(table, splits, binding, declaration, definitions);
+        return new ReadSource(table, splits, binding, declaration, definitions, source.stableRowId());
     }
 
     private void bindRead(QuerySession actor, ReadSite site, int ordinal, ReadSource source,
@@ -172,16 +176,19 @@ public final class GeneratedValueReadResolver {
         private final ConnectorTableMetadata declaration;
         private final GeneratedColumnSet definitions;
         private final NamedStruct schema;
+        private final boolean stableRowId;
         private WriteDeclarationSnapshot digest;
 
         private ReadSource(QualifiedTableName table, List<DataSplit> splits,
-                ConnectorReadSelection selected, ConnectorTableMetadata declaration, GeneratedColumnSet definitions) {
+                ConnectorReadSelection selected, ConnectorTableMetadata declaration, GeneratedColumnSet definitions,
+                boolean stableRowId) {
             this.table = table;
             this.selected = selected;
             this.splits = splits;
             this.declaration = declaration;
             this.definitions = definitions;
             this.schema = NativeDatasetSchemaCompiler.compile(declaration.typedColumns()).schema();
+            this.stableRowId = stableRowId;
         }
 
         /** Resolved only for deferred targets; metadata relations may enumerate distinct publications. */
@@ -203,7 +210,16 @@ public final class GeneratedValueReadResolver {
         }
     }
 
-    private static void requireSchema(ReadRel read, NamedStruct actual) {
+    static void requireSchema(ReadRel read, NamedStruct actual, boolean stableRowId) {
+        if (stableRowId) {
+            var expected = actual.toBuilder().addNames(PlanTable.STABLE_ROW_ID);
+            expected.getStructBuilder().addTypes(Type.newBuilder().setI64(Type.I64.newBuilder()
+                    .setNullability(Type.Nullability.NULLABILITY_REQUIRED)));
+            if (!read.getBaseSchema().equals(expected.build())) {
+                throw new IllegalStateException("Stable row update scan differs from its exact declared schema");
+            }
+            return;
+        }
         if (!read.hasBaseSchema() || !(read.getBaseSchema().equals(actual)
                 || hasExactRetrievalIdentity(read.getBaseSchema(), actual))) {
             throw new IllegalStateException("Generated query compiled scan differs from its declared SDK schema");

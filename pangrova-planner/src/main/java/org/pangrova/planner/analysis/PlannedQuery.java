@@ -404,10 +404,25 @@ public final class PlannedQuery {
     private static MergeMutationMode
             mergeMutationMode(TableModify modify) {
         return modify instanceof org.apache.calcite.rel.logical.LogicalTableModify logical
+                && !PlanTable.usesStableRowUpdate(modify)
                 && OriginalMergeAction.selected(logical)
                         != OriginalMergeAction.NONE
                 ? MergeMutationMode.ORDERED_ACTIONS
                 : MergeMutationMode.COPY_ON_WRITE;
+    }
+
+    /** The protected target supplies an internal old row ID for each matched update. */
+    public boolean usesStableRowUpdate() {
+        return plan instanceof TableModify modify && PlanTable.usesStableRowUpdate(modify);
+    }
+
+    /** Reject rebinding the old row IDs to a different source revision or table incarnation. */
+    public void requireCurrentStableRowUpdateTarget(ConnectorTableHandle current) {
+        if (!(plan instanceof TableModify modify) || !PlanTable.usesStableRowUpdate(modify)
+                || !current.supportsStableRowUpdate()
+                || PlanTable.selectedHandle(modify).filter(current::equals).isEmpty()) {
+            throw new IllegalStateException("Stable row update target changed after protected compilation");
+        }
     }
 
     /** An anti join against an older target cannot be committed as an append to a newer head. */
@@ -435,7 +450,17 @@ public final class PlannedQuery {
         }
         // Each action branch may re-evaluate the same source. The original fixed
         // snapshot contract permits only stable protected inputs, not volatile calls.
-        if (!RelationalReplaySafety.cacheable(modify.getInput())) {
+        var action = OriginalMergeAction.selected(selected);
+        boolean repeats = action.inserts() && (action.deletes() || action.updates());
+        if (action.updates() && PlanTable.mergeMutationMode(modify) == MergeMutationMode.ORDERED_ACTIONS) {
+            // Key relocation has two matched branches even without an INSERT clause.
+            var updated = modify.getUpdateColumnList();
+            if (updated == null || updated.isEmpty()) {
+                throw new IllegalArgumentException("Original MERGE requires its update assignments");
+            }
+            repeats |= PlanTable.mutationKeyColumns(modify).stream().anyMatch(updated::contains);
+        }
+        if (!RelationalReplaySafety.mergeInput(modify.getInput(), repeats)) {
             throw new IllegalArgumentException("Original MERGE requires stable protected source expressions");
         }
         return withPlan(selected);

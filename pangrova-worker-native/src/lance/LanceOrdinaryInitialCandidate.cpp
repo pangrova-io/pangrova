@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <string_view>
+#include <utility>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -23,6 +25,7 @@ namespace pb = protocol::v2;
 constexpr uint64_t kMaxMetadataBytes = 8 * 1024 * 1024;
 constexpr uint64_t kMaxOriginalFileBytes = 64 * 1024 * 1024;
 constexpr size_t kMaxWinners = 256;
+constexpr uint64_t kMaxMutationRows = 4096;
 
 std::string digest(std::string_view bytes) {
   FileContentDigest value;
@@ -45,6 +48,22 @@ struct CandidateBuffer {
   LanceCBuffer value{};
   ~CandidateBuffer() { if (value.data) lance_ffi_buffer_free(value); }
 };
+std::vector<std::string> removedDataPaths(const LanceCBuffer& buffer) {
+  std::vector<std::string> paths;
+  if (buffer.len == 0) return paths;
+  require(buffer.data && buffer.len <= 2 * 1024 * 1024);
+  std::string_view bytes(reinterpret_cast<const char*>(buffer.data), buffer.len);
+  while (!bytes.empty()) {
+    const auto end = bytes.find('\0');
+    require(end != std::string_view::npos && paths.size() < kMaximumOrdinaryDataFiles);
+    const auto path = bytes.substr(0, end);
+    require(path.starts_with("data/") && path.ends_with(".lance") &&
+        path.find_first_of("/\\", 5) == std::string_view::npos && (paths.empty() || paths.back() < path));
+    paths.emplace_back(path);
+    bytes.remove_prefix(end + 1);
+  }
+  return paths;
+}
 }  // namespace
 
 OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& originalRequest,
@@ -62,6 +81,9 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
   const auto* stage = request.has_frozen_stage_projection() ? &request.frozen_stage_projection() : nullptr;
   const auto& binding = request.output_binding().lance();
   require(lance_ffi_abi_version() == PANGROVA_LANCE_C_FFI_ABI_VERSION);
+  const bool update = binding.operation() == pb::LANCE_WRITE_OPERATION_UPDATE;
+  const bool mutation = update || binding.operation() == pb::LANCE_WRITE_OPERATION_MERGE;
+  require(!mutation || (!stage && ordinaryRowMutation(binding, ordinaryFileProviderFromRoot(binding.dataset_uri()))));
   const auto& reservation = request.reservation();
   const auto& root = binding.dataset_uri();
   const auto& scope = reservation.exact_revision_scope_sha256();
@@ -70,7 +92,7 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
       binding.ordinary_file().data_uri().empty() && binding.ordinary_file().data_uris_size() == 0 &&
       ((binding.operation() == pb::LANCE_WRITE_OPERATION_CREATE && binding.expected_read_version() == 0 &&
           !binding.has_base_snapshot() && !reservation.has_base_snapshot() && !binding.ordinary_file().has_base_manifest()) ||
-       ((binding.operation() == pb::LANCE_WRITE_OPERATION_APPEND ||
+       ((mutation || binding.operation() == pb::LANCE_WRITE_OPERATION_APPEND ||
            ordinaryReplacement(binding, ordinaryFileProviderFromRoot(root))) && binding.expected_read_version() > 0 &&
           binding.has_base_snapshot() && reservation.has_base_snapshot() && binding.ordinary_file().has_base_manifest() &&
           binding.base_snapshot().version() == binding.expected_read_version() &&
@@ -96,6 +118,13 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
   dataWires.reserve(inputs.size());
   std::vector<LanceCOrdinaryInitialInput> wires;
   wires.reserve(inputs.size());
+  std::vector<std::vector<uint64_t>> updatedIds;
+  std::vector<LanceCOrdinaryMutationRows> updates;
+  std::unordered_set<uint64_t> selected;
+  if (mutation) {
+    updatedIds.reserve(inputs.size());
+    updates.reserve(inputs.size());
+  }
   size_t totalFiles = 0;
   uint64_t readBytes = 0;
   uint64_t expectedRows = 0;
@@ -108,6 +137,18 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
         fragment.task_attempt().SerializeAsString() == input.attempt && fragment.rows_written() == input.rows &&
         (input.rows != 0 || fragment.input_bytes() == 0) && fragment.dataset_uri() == root && fragment.write_id() == binding.write_id() &&
         fragment.operation() == binding.operation() && fragment.read_version() == binding.expected_read_version());
+    if (mutation) {
+      const auto& ids = fragment.updated_row_ids();
+      require(input.rows <= kMaxMutationRows - expectedRows && static_cast<uint64_t>(ids.size()) <= input.rows &&
+          (!update || static_cast<uint64_t>(ids.size()) == input.rows));
+      for (const auto id : ids) {
+        require(id <= std::numeric_limits<int64_t>::max() && selected.insert(id).second);
+      }
+      const auto& owned = updatedIds.emplace_back(ids.begin(), ids.end());
+      updates.push_back({owned.empty() ? nullptr : owned.data(), owned.size()});
+    } else {
+      require(fragment.updated_row_ids_size() == 0);
+    }
     elected.erase(winner);
     const bool empty = input.rows == 0;
     require(input.data.empty() == empty && input.data.size() <= perWinnerCap &&
@@ -164,7 +205,7 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
   }
   require(elected.empty());
   const auto append = binding.operation() == pb::LANCE_WRITE_OPERATION_APPEND;
-  require(append ? expectedTotalRows >= expectedRows : expectedTotalRows == expectedRows);
+  require((append || mutation) ? expectedTotalRows >= expectedRows : expectedTotalRows == expectedRows);
   if (stage) {
     require(binding.schema_profile() == pb::LANCE_DATASET_SCHEMA_PROFILE_STANDARD &&
         binding.operation() != pb::LANCE_WRITE_OPERATION_OVERWRITE && !stage->file_column().empty() &&
@@ -187,7 +228,7 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
   std::vector<const pb::LanceReadObjectReceipt*> members;
   members.reserve(receipts.size());
   for (const auto& receipt : receipts) members.push_back(&receipt);
-  CandidateBuffer transaction, manifest;
+  CandidateBuffer transaction, manifest, removed;
   uint64_t actualRows = 0;
   std::array<uint8_t, 32> observedStageProjection{};
   try {
@@ -209,20 +250,23 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
     const auto operation = static_cast<uint32_t>(binding.operation());
     const auto baseRefBytes = reinterpret_cast<const uint8_t*>(baseReference.data());
     const auto baseManifestBytes = reinterpret_cast<const uint8_t*>(baseManifest.data());
-    const auto result = stage ? lance_ffi_stage_ordinary_initial_prepare(root.c_str(), scopeBytes,
-        schemaBytes, request.commit_fingerprint().c_str(), timestampMs, request.deadline_epoch_ms(),
-        kMaxMetadataBytes, profile, operation, wires.data(), wires.size(), baseRefBytes, baseReference.size(),
-        baseManifestBytes, baseManifest.size(), slots.data(), slots.size(), &transaction.value,
-        &manifest.value, &actualRows, stage->file_column().c_str(),
-        reinterpret_cast<const uint8_t*>(stage->physical_projection_sha256().data()), stage->rows(),
-        observedStageProjection.data()) :
-        lance_ffi_ordinary_initial_prepare(root.c_str(), scopeBytes,
-        reinterpret_cast<const uint8_t*>(binding.schema_fence_sha256().digest().data()),
-        request.commit_fingerprint().c_str(), timestampMs, request.deadline_epoch_ms(), kMaxMetadataBytes,
-        static_cast<uint32_t>(binding.schema_profile()), static_cast<uint32_t>(binding.operation()),
-        wires.data(), wires.size(), reinterpret_cast<const uint8_t*>(baseReference.data()), baseReference.size(),
-        reinterpret_cast<const uint8_t*>(baseManifest.data()), baseManifest.size(), slots.data(), slots.size(),
-        &transaction.value, &manifest.value, &actualRows);
+    const auto prepare = [&](auto function, auto... extra) {
+      return function(root.c_str(), scopeBytes, schemaBytes, request.commit_fingerprint().c_str(),
+          timestampMs, request.deadline_epoch_ms(), kMaxMetadataBytes, profile, operation,
+          wires.data(), wires.size(), baseRefBytes, baseReference.size(), baseManifestBytes,
+          baseManifest.size(), slots.data(), slots.size(), &transaction.value, &manifest.value,
+          &actualRows, extra...);
+    };
+    int32_t result;
+    if (mutation) {
+      result = prepare(lance_ffi_ordinary_mutation_prepare, updates.data(), &removed.value);
+    } else if (stage) {
+      result = prepare(lance_ffi_stage_ordinary_initial_prepare, stage->file_column().c_str(),
+          reinterpret_cast<const uint8_t*>(stage->physical_projection_sha256().data()), stage->rows(),
+          observedStageProjection.data());
+    } else {
+      result = prepare(lance_ffi_ordinary_initial_prepare);
+    }
     if (result != 0) {
       // Never treat failure as a successful candidate or a publication witness.
       const char* message = lance_ffi_last_error();
@@ -241,7 +285,7 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
   return {{reinterpret_cast<const char*>(transaction.value.data), transaction.value.len},
       {reinterpret_cast<const char*>(manifest.value.data), manifest.value.len}, actualRows,
       stage ? std::string(reinterpret_cast<const char*>(observedStageProjection.data()),
-          observedStageProjection.size()) : std::string{}};
+          observedStageProjection.size()) : std::string{}, removedDataPaths(removed.value)};
 }
 
 }  // namespace pangrova::resource

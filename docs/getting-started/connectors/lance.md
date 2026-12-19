@@ -13,8 +13,8 @@ authority. The connector never opens its own JDBC connection.
 > **Status.** The adapter supports catalog/schema/table creation, snapshot-pinned reads,
 > `INSERT`, `INSERT OVERWRITE`, distributed writes with abort, and time travel to a published
 > version. Published column DDL and stable-row DELETE require an ordinary managed S3 table with exact revision
-> receipts and two independent Workers. Insert-only `MERGE` and `COMPACT` require qualified
-> Worker deployments. Matched mutations through `MERGE`, row-level `UPDATE`, views and
+> receipts and two independent Workers. `MERGE`, `UPDATE` and `COMPACT` require qualified
+> Worker deployments and have additional snapshot restrictions. Views and
 > system tables are unavailable. See the
 > [Lance compatibility matrix](lance-compatibility.md) for pinned SDK and file-format boundaries.
 > The ordinary managed writer uses V2.0 file encoding. `MAP` columns, including Maps
@@ -128,6 +128,8 @@ FROM lake_lance.sales.orders
 GROUP BY region;
 ```
 
+- SQL scans skip partitions with zero physical rows or an exact visible row count of zero.
+  Every page still contributes to manifest coverage and row-count checks.
 - Every scan is pinned to one catalog version. Splits and metadata for the query resolve the
   same hidden publication evidence, including the dataset manifest digest.
 - The Native control plane validates the physical manifest and schema fingerprint before a
@@ -177,7 +179,7 @@ SELECT * FROM lake_iceberg.sales.orders;
 | Abort | Yes | An uncommitted attempt can be aborted with its exact durable journal context |
 | `DELETE` | Conditional | Published ordinary S3 tables with a bounded exact snapshot and stable IDs |
 | Insert-only `MERGE` | Conditional | Published ordinary S3 target with independent source and target reads |
-| `UPDATE` and matched `MERGE` | No | An overwrite would reassign stable IDs |
+| `UPDATE` and matched `MERGE` | Conditional | Bounded replacements on published, unindexed ordinary scalar S3 tables |
 | Column DDL before the first write | Yes | ADD, DROP, RENAME and exact CHANGE TYPE |
 | Published column DDL | Conditional | RENAME, DROP and nullable scalar ADD on exact managed S3 snapshots |
 | Views | No | View creation and replacement are unsupported |
@@ -216,6 +218,36 @@ A single writer performs the anti join and appends the unmatched rows.
 Existing rows keep their values and stable IDs. Supply distinct source
 keys if you need one new row per key. The statement does not deduplicate
 the source or update matched rows.
+
+### Updating rows on versioned S3
+
+On a published ordinary scalar table with stable row IDs, you can update
+matching rows or update matches and insert new rows in a single commit.
+Use one source row per matching target row.
+
+```sql
+UPDATE lake_lance.sales.records
+SET score = score + 10 WHERE id = 20;
+
+MERGE INTO lake_lance.sales.records t
+USING lake_lance.sales.changes s ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET score = s.score, payload = s.payload
+WHEN NOT MATCHED THEN INSERT (id, score, payload)
+VALUES (s.id, s.score, s.payload);
+```
+
+Each updated row keeps its original logical ID. Only inserted rows consume new
+IDs. The affected count includes both groups. A previous version keeps its
+original values. With a single matched update you can add a match condition.
+When combining an update and an insert, use unconditional actions and a
+versioned source. Ambiguous matches, matched deletes, unpinned inputs and
+changes to the accepted target version fail the write.
+
+The target must have an exact S3 manifest revision and inline row lineage.
+This path accepts up to 4,096 affected rows per statement, 256 affected
+parent fragments and 1,048,576 physical rows in the parent. The ordinary
+file and metadata limits still apply. Indexed tables, vector columns,
+managed Blobs, realtime tables and OSS targets are outside this path.
 
 ### Replacing all rows on versioned S3
 

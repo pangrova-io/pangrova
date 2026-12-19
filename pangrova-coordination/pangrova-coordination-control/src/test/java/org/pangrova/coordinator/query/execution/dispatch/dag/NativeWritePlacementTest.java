@@ -15,6 +15,8 @@ import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.LanceDatasetSchemaProfile;
+import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.OrdinaryDatasetFileIssuance;
@@ -64,6 +66,42 @@ class NativeWritePlacementTest {
         assertThat(selector.test(worker("other", worker, inventory))).isFalse();
         assertThatThrownBy(() -> placement.forTask(config("OVERWRITE", binding), "tenant-b", List.of()))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void stableMutationUsesOrdinaryPlacementOnlyForTheExactS3Parent() {
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake")
+                .setCatalogIncarnationId("catalog-a").setCatalogRevision(2).setConnectorProvider("lance")
+                .setConfigurationFingerprint(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(new byte[32]))).build();
+        String membership = "f".repeat(64);
+        var source = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "catalog-a", 2), "tenant-a",
+                "table", 1, "s3://lake-store/warehouse/table", 3, "_pangrova/prepared/" + membership + ".manifest",
+                new byte[32], new byte[32], 4, "V2", membership, 2, "7".repeat(64));
+        var accepted = SourceSnapshotCodec.encode(source, catalog);
+        var binding = LanceWriteBinding.newBuilder().setCatalog(catalog).setDatasetUri(source.datasetUri())
+                .setSchemaProfile(LanceDatasetSchemaProfile.LANCE_DATASET_SCHEMA_PROFILE_STANDARD)
+                .setSchemaFenceSha256(accepted.getPhysicalSchemaSha256())
+                .setOrdinaryFile(OrdinaryDatasetFileIssuance.newBuilder().setBaseManifest(
+                        LanceReadObjectReceipt.newBuilder().setRelativePath(source.manifestRelativePath())
+                                .setContentSha256(accepted.getManifestSha256())))
+                .setExpectedReadVersion(source.version()).setBaseSnapshot(accepted);
+        var placement = new NativeWritePlacement();
+        for (var mode : List.of("UPDATE", "MERGE")) {
+            binding.setOperation(LanceWriteOperation.valueOf("LANCE_WRITE_OPERATION_" + mode));
+            assertThat(placement.forTask(config(mode, binding), "tenant-a", List.of())).isEmpty();
+            assertThatThrownBy(() -> placement.forTask(config(mode, binding), "tenant-b", List.of()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            for (var invalid : List.of(binding.clone().clearOrdinaryFile(), binding.clone().clearBaseSnapshot(),
+                    binding.clone().setExpectedReadVersion(4), binding.clone().clearSchemaFenceSha256(),
+                    binding.clone().setDatasetUri("oss://lake-store/warehouse/table"),
+                    binding.clone().setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND))) {
+                assertThatThrownBy(() -> placement.forTask(config(mode, invalid), "tenant-a", List.of()))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+        }
+        assertThat(placement.forTask(new WriteConfig("lake.s.t", "MERGE", List.of(), "PARQUET", 0, null),
+                "tenant-a", List.of())).isEmpty();
     }
 
     private static WriteConfig config(String mode, LanceWriteBinding.Builder binding) {

@@ -17,6 +17,9 @@ import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 /** Validates compiled table identity before metadata, policy, rewrite or serialization access. */
 @Internal
 public final class PlanTable {
+    /** Read only on an already authorized target scan, never part of its declared schema. */
+    public static final String STABLE_ROW_ID = "$pangrova$stable_row_id";
+
     private PlanTable() {}
 
     /** Returns the table attached to the compiled relation, never a fresh catalog lookup. */
@@ -65,6 +68,14 @@ public final class PlanTable {
 
     public static boolean requiresStableRowIdentity(TableModify modify) {
         return selectedHandle(modify).map(ConnectorTableHandle::requiresStableRowIdentity).orElse(false);
+    }
+
+    /** An UPDATE assignment requires the connector's exact selected stable-row capability. */
+    public static boolean usesStableRowUpdate(TableModify modify) {
+        return (modify.getOperation() == TableModify.Operation.UPDATE
+                || (modify.getOperation() == TableModify.Operation.MERGE
+                    && modify.getUpdateColumnList() != null && !modify.getUpdateColumnList().isEmpty()))
+                && selectedHandle(modify).filter(ConnectorTableHandle::supportsStableRowUpdate).isPresent();
     }
 
     public static MergeMutationMode mergeMutationMode(TableModify modify) {

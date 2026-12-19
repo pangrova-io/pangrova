@@ -3744,6 +3744,8 @@ file {
     value { name: "LANCE_WRITE_OPERATION_CREATE" number: 1 }
     value { name: "LANCE_WRITE_OPERATION_APPEND" number: 2 }
     value { name: "LANCE_WRITE_OPERATION_OVERWRITE" number: 3 }
+    value { name: "LANCE_WRITE_OPERATION_UPDATE" number: 4 }
+    value { name: "LANCE_WRITE_OPERATION_MERGE" number: 5 }
   }
   enum_type {
     name: "ShufflePersistenceMode"
@@ -4625,6 +4627,7 @@ file {
     field { name: "transaction" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceTransactionReference" json_name: "transaction" }
     field { name: "rows_written" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowsWritten" }
     field { name: "input_bytes" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "inputBytes" }
+    field { name: "updated_row_ids" number: 12 label: LABEL_REPEATED type: TYPE_UINT64 json_name: "updatedRowIds" }
     reserved_range { start: 9 end: 10 }
   }
   message_type {

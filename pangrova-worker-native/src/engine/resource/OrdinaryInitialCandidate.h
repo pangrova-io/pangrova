@@ -21,6 +21,7 @@ struct OrdinaryInitialCandidate {
   std::string manifest;
   uint64_t rows;
   std::string observedStageProjection;
+  std::vector<std::string> removedDataPaths;
 };
 
 OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& originalRequest,

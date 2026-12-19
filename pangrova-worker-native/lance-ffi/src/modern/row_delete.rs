@@ -3,11 +3,9 @@
 //! object is allocated, overwritten, or reclaimed by this route.
 use std::collections::{BTreeMap, BTreeSet};
 
-use lance_core::{utils::deletion::DeletionVector, Result};
+use lance_core::Result;
 use lance_io::object_store::ObjectStore;
-use lance_table::{io::deletion::write_deletion_file, transaction::Operation};
-use object_store::path::Path;
-use roaring::RoaringBitmap;
+use lance_table::transaction::Operation;
 use uuid::Uuid;
 
 use super::{invalid, SnapshotReadSession};
@@ -101,7 +99,6 @@ impl SnapshotReadSession {
         // each concrete bitmap serialization size before calling the SDK;
         // it must return the inline form, without an external object receipt.
         let local = ObjectStore::memory();
-        let root = Path::from("inline");
         for (&id, offsets) in &selected {
             let (rows, before) = scope.fragment_visibility(id)?;
             let count = before.len().checked_add(offsets.len())
@@ -112,33 +109,10 @@ impl SnapshotReadSession {
             }
             let index = crate::fragment_page::find_fragment(&self.manifest.fragments, u64::from(id))
                 .ok_or_else(|| invalid("Selected row fragment is absent from its original snapshot"))?;
-            let mut bitmap = RoaringBitmap::from(before);
-            bitmap.extend(offsets.iter().copied());
-            let size = bitmap.serialized_size();
-            if bitmap.len() != count as u64 || size > MAX_INLINE_BYTES || size as u64 > budget {
-                return Err(invalid("Row deletion requires an external deletion-vector allocation"));
-            }
-            budget -= size as u64;
-            let after = write_deletion_file(
-                &root, u64::from(id), self.manifest.version, &DeletionVector::Bitmap(bitmap.clone()), &local, size,
-            ).await?.ok_or_else(|| invalid("SDK did not return the inline deletion vector"))?;
-            after.validate_location()?;
-            if !after.is_inline()
-                || after.num_deleted_rows != Some(count)
-                || after.inline.as_ref().map(|bytes| bytes.len()) != Some(size)
-            {
-                return Err(invalid("SDK deletion receipt differs from the original selection"));
-            }
-            // Read the actual SDK inline carrier, not merely its reported
-            // length/cardinality. This is ordinary selected-row semantics.
-            let encoded = after.inline.as_ref()
-                .ok_or_else(|| invalid("SDK inline deletion carrier is missing"))?;
-            let mut cursor = std::io::Cursor::new(encoded.as_ref());
-            let decoded = RoaringBitmap::deserialize_from(&mut cursor)
-                .map_err(|_| invalid("SDK inline deletion bitmap could not be read"))?;
-            if cursor.position() != encoded.len() as u64 || decoded != bitmap {
-                return Err(invalid("SDK inline deletion carrier differs from selected stable rows"));
-            }
+            let after = crate::row_visibility::extend_inline_deletion(
+                &local, u64::from(id), self.manifest.version, before, offsets,
+                MAX_INLINE_BYTES, &mut budget,
+            ).await?;
             let mut changed = self.manifest.fragments[index].clone();
             changed.deletion_file = Some(after);
             updated.push(changed);

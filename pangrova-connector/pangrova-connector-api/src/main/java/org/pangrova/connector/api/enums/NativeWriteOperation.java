@@ -8,5 +8,11 @@ public enum NativeWriteOperation {
     CREATE,
     APPEND,
     OVERWRITE,
-    DELETE
+    UPDATE,
+    MERGE,
+    DELETE;
+
+    public boolean updatesStableRows() {
+        return this == UPDATE || this == MERGE;
+    }
 }

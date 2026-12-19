@@ -51,8 +51,8 @@ impl LanceWriteOperation {
     pub(crate) fn parse(value: i32) -> Result<Self, String> {
         let operation = Self::try_from(value)
             .map_err(|_| "Lance write operation is outside the canonical enum".to_owned())?;
-        if operation == Self::Unspecified {
-            return Err("Lance write operation must be specified".to_owned());
+        if matches!(operation, Self::Unspecified | Self::Update | Self::Merge) {
+            return Err("Expected an ordinary non-mutation dataset writer".to_owned());
         }
         Ok(operation)
     }
@@ -62,7 +62,7 @@ impl LanceWriteOperation {
             Self::Create => WriteMode::Create,
             Self::Append => WriteMode::Append,
             Self::Overwrite => WriteMode::Overwrite,
-            Self::Unspecified => unreachable!("validated before use"),
+            Self::Unspecified | Self::Update | Self::Merge => unreachable!("validated before use"),
         }
     }
 }
@@ -321,7 +321,7 @@ fn start_writer(writer: &mut LanceCWriter) -> Result<(), String> {
                                 format!("uncommitted {:?} error: {error}", operation)
                             })
                     }
-                    LanceWriteOperation::Unspecified => unreachable!("validated before use"),
+                    LanceWriteOperation::Unspecified | LanceWriteOperation::Update | LanceWriteOperation::Merge => unreachable!("validated before use"),
                 }?;
 
                 if transaction.read_version != expected_read_version {
@@ -606,6 +606,7 @@ pub unsafe extern "C" fn lance_ffi_writer_finish(
             }),
             rows_written: writer.rows_written,
             input_bytes: writer.input_bytes,
+            updated_row_ids: Vec::new(),
         };
         if fragment.encoded_len() > MAX_INLINE_FRAGMENT_BYTES {
             return Err("Lance write fragment exceeds the 64 KiB control-plane limit".to_owned());

@@ -29,6 +29,7 @@ namespace pangrova::lance {
 namespace {
 
 constexpr std::string_view kDatasetRowPosition = "$pangrova$row_position";
+constexpr std::string_view kStableRowId = "$pangrova$stable_row_id";
 
 void ensureLanceRuntime() {
   // Rust owns one process-wide runtime shared by all handles. Initialize it
@@ -111,10 +112,10 @@ facebook::velox::RowTypePtr resolvePhysicalProjection(
   types.reserve(projectedColumns.size());
   for (size_t index = 0; index < projectedColumns.size(); ++index) {
     const auto& name = projectedColumns[index];
-    if (name == kDatasetRowPosition && !exactPhysicalFile) {
+    if ((name == kDatasetRowPosition || name == kStableRowId) && !exactPhysicalFile) {
       if (datasetType->containsChild(name) ||
           requestedType->childAt(index)->kind() != facebook::velox::TypeKind::BIGINT) {
-        throw std::invalid_argument("Dataset physical position requires an unambiguous reserved BIGINT column");
+        throw std::invalid_argument("Dataset row metadata requires an unambiguous reserved BIGINT column");
       }
       names.push_back(name);
       types.push_back(facebook::velox::BIGINT());

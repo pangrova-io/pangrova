@@ -77,6 +77,10 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
             }
         }
         validateMode(allocation, mode);
+        if (allocation.operation().updatesStableRows() && (ordinaryLimits == null
+                || ordinaryBaseManifestRevision == null || !table.supportsStableRowUpdate())) {
+            throw new IllegalArgumentException("Stable row replacement requires an exact ordinary S3 parent");
+        }
         if (originalInput != null) {
             LanceManagedBlobDeclaration.requireInput(table, allocation, originalInput);
         }
@@ -156,6 +160,9 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
     }
 
     private static boolean ordinaryMode(LanceTableHandle table, NativeWriteAllocation allocation, String mode) {
+        if (allocation.operation().updatesStableRows()) {
+            return table.supportsStableRowUpdate() && allocation.operation().name().equals(mode);
+        }
         if ("INSERT".equals(mode)) {
             return allocation.operation() == (table.version() == 0
                     ? NativeWriteOperation.CREATE : NativeWriteOperation.APPEND);
@@ -170,10 +177,13 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
     }
 
     private static void validateMode(NativeWriteAllocation allocation, String mode) {
-        if (!("INSERT".equals(mode) || "OVERWRITE".equals(mode))
-                || (allocation.operation() == NativeWriteOperation.APPEND && !"INSERT".equals(mode))
-                || (allocation.operation() == NativeWriteOperation.OVERWRITE && !"OVERWRITE".equals(mode))
-                || allocation.operation() == NativeWriteOperation.DELETE) {
+        boolean matches = switch (allocation.operation()) {
+            case CREATE -> "INSERT".equals(mode) || "OVERWRITE".equals(mode);
+            case APPEND -> "INSERT".equals(mode);
+            case OVERWRITE, UPDATE, MERGE -> allocation.operation().name().equals(mode);
+            case DELETE -> false;
+        };
+        if (!matches) {
             throw new IllegalArgumentException("Lance physical operation differs from SQL mode");
         }
     }

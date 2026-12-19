@@ -52,8 +52,13 @@ final class JdbcLanceOrdinaryWinners {
             output.requireBaseReceipt(original);
             baseManifest = Optional.of(original);
         }
-        return new LanceOrdinaryPublication(reservation, result, intent.timestampMs(), baseManifest,
+        var publication = new LanceOrdinaryPublication(reservation, result, intent.timestampMs(), baseManifest,
                 output.operation());
+        if (LanceOrdinaryPublication.updatesStableRows(publication.operation())) {
+            JdbcCatalogWriteGuard.requireOrdinaryActions(intent.authorizationReceipt(), intent.writeMode(),
+                    publication.appendedRows() > 0);
+        }
+        return publication;
     }
 
     static void enrollPublication(Connection c, LanceOrdinaryPublication publication) throws SQLException {

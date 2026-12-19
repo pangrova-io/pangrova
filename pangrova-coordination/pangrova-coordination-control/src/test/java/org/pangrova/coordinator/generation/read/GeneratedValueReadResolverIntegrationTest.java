@@ -121,6 +121,28 @@ class GeneratedValueReadResolverIntegrationTest {
     }
 
     @Test
+    void onlyAnAdmittedStableRowTargetMayReadItsRequiredTrailingLogicalId() {
+        var base = NativeDatasetSchemaCompiler.compile(List.of(new ConnectorTableMetadata.Column(
+                "id", org.pangrova.types.enums.PangrovaType.BIGINT))).schema();
+        var schema = base.toBuilder().addNames("$pangrova$stable_row_id");
+        schema.getStructBuilder().addTypes(io.substrait.proto.Type.newBuilder()
+                .setI64(io.substrait.proto.Type.I64.newBuilder()
+                        .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED)));
+        var read = ReadRel.newBuilder().setBaseSchema(schema).build();
+        GeneratedValueReadResolver.requireSchema(read, base, true);
+        assertThatThrownBy(() -> GeneratedValueReadResolver.requireSchema(read, base, false))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("declared SDK schema");
+        assertThatThrownBy(() -> GeneratedValueReadResolver.requireSchema(
+                read.toBuilder().setBaseSchema(base).build(), base, true))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("exact declared schema");
+        schema.getStructBuilder().getTypesBuilder(1).getI64Builder()
+                .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_NULLABLE);
+        assertThatThrownBy(() -> GeneratedValueReadResolver.requireSchema(
+                read.toBuilder().setBaseSchema(schema).build(), base, true))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("exact declared schema");
+    }
+
+    @Test
     void retrievalIdentityMayExtendOnlyTheExactDeclaredScanSchema() throws Exception {
         try (var fixture = fixture()) {
             long version = fixture.table().currentSnapshot().snapshotId();

@@ -3,6 +3,7 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.protocol.http.OrdinaryInitialCandidate;
@@ -18,6 +19,7 @@ import java.util.UUID;
 /** Exact final metadata of the original publication, distinct from its terminal Worker slots. */
 @Internal
 public final class LanceOrdinaryFinalObjects {
+    public static final int MAX_REMOVED_DATA_OBJECTS = 256;
     public static final int MAX_CANDIDATE_BYTES = 8 * 1024 * 1024;
 
     private LanceOrdinaryFinalObjects() {}
@@ -60,6 +62,26 @@ public final class LanceOrdinaryFinalObjects {
         }
     }
 
+    private static void requireRemovedPaths(List<String> paths) {
+        if (paths.size() > MAX_REMOVED_DATA_OBJECTS) {
+            throw new IllegalArgumentException("Ordinary candidate exceeds the removed DATA object bound");
+        }
+        String previous = "";
+        for (String path : paths) {
+            AcceptedSourceSnapshot.requireRelativePath(path);
+            if (!path.startsWith("data/") || !path.endsWith(".lance") || previous.compareTo(path) >= 0) {
+                throw new IllegalArgumentException("Removed DATA paths must be canonical, ordered and distinct");
+            }
+            previous = path;
+        }
+    }
+
+    private static void requireReplacements(LanceOrdinaryPublication publication, List<String> paths) {
+        if (paths.size() > publication.winners().stream().mapToLong(winner -> winner.updatedRowIds().size()).sum()) {
+            throw new IllegalArgumentException("Removed DATA objects exceed the original row replacements");
+        }
+    }
+
     public static final class Candidate {
         private final OrdinaryInitialCandidate value;
 
@@ -73,19 +95,26 @@ public final class LanceOrdinaryFinalObjects {
                     || value.getTransaction().isEmpty() || value.getRows() < 0
                     || (!value.getObservedStageProjectionSha256().isEmpty()
                             && value.getObservedStageProjectionSha256().size() != 32)
-                    || (long) value.getManifest().size() + value.getTransaction().size() > MAX_CANDIDATE_BYTES
+                    || (!value.getObservedStageProjectionSha256().isEmpty() && value.getRemovedDataPathsCount() > 0)
+                    || value.getSerializedSize() > MAX_CANDIDATE_BYTES
                     || !ProtocolChecksums.sha256(value.getManifest()).getDigest().equals(value.getManifestSha256())
                     || !ProtocolChecksums.sha256(value.getTransaction()).getDigest()
                             .equals(value.getTransactionSha256())) {
                 throw new IllegalArgumentException("Ordinary SDK candidate has no complete bounded byte identity");
             }
+            requireRemovedPaths(value.getRemovedDataPathsList());
             return value;
+        }
+
+        public List<String> removedDataPaths() {
+            return value.getRemovedDataPathsList();
         }
 
         public static Candidate from(OrdinaryInitialCandidate value) { return new Candidate(value); }
 
         /** Original transaction then candidate manifest, both bounded exact outputs. */
         public List<Output> outputs(LanceOrdinaryPublication publication) {
+            requireReplacements(publication, removedDataPaths());
             if (value.getRows() != publication.rows()) {
                 throw new IllegalArgumentException("SDK candidate rows differ from its original elected cohort");
             }
@@ -115,7 +144,8 @@ public final class LanceOrdinaryFinalObjects {
     /** Current original owner may only reopen the two already acknowledged immutable metadata objects. */
     public record RecoveryPlan(LanceOrdinaryPublicationInvocation original,
             org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
-            List<Recorded> objects, byte[] joinedSha256, com.google.protobuf.ByteString observedStageProjection) {
+            List<Recorded> objects, byte[] joinedSha256, com.google.protobuf.ByteString observedStageProjection,
+            List<String> removedDataPaths) {
         public RecoveryPlan {
             Objects.requireNonNull(original);
             Objects.requireNonNull(deployment);
@@ -123,6 +153,9 @@ public final class LanceOrdinaryFinalObjects {
             joinedSha256 = Objects.requireNonNull(joinedSha256).clone();
             var publication = original.publication();
             Objects.requireNonNull(observedStageProjection);
+            removedDataPaths = List.copyOf(removedDataPaths);
+            requireRemovedPaths(removedDataPaths);
+            requireReplacements(publication, removedDataPaths);
             if (joinedSha256.length != 32 || objects.size() != 2
                     || (!observedStageProjection.isEmpty() && observedStageProjection.size() != 32)
                     || !objects.get(0).slot().output().relativePath().equals(publication.transactionRelativePath())
@@ -140,6 +173,7 @@ public final class LanceOrdinaryFinalObjects {
         public void requireCandidate(Candidate candidate) {
             if (!java.security.MessageDigest.isEqual(joinedSha256, candidate.joinedSha256())
                     || !observedStageProjection.equals(candidate.observedStageProjection())
+                    || !removedDataPaths.equals(candidate.removedDataPaths())
                     || !candidate.outputs(original.publication()).equals(objects.stream()
                             .map(value -> value.slot().output()).toList())) {
                 throw new IllegalStateException("Recovered candidate differs from its original joined SDK bytes");

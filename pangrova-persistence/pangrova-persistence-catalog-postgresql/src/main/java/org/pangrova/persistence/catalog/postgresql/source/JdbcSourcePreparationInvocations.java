@@ -9,6 +9,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.security.MessageDigest;
+import java.util.List;
 import java.util.UUID;
 import java.util.Optional;
 
@@ -83,9 +84,11 @@ final class JdbcSourcePreparationInvocations {
         }
     }
 
-    record OriginalOrdinary(SourcePrepareInvocation issuance, Optional<byte[]> joined, ByteString observedStage) {
+    record OriginalOrdinary(SourcePrepareInvocation issuance, Optional<byte[]> joined, ByteString observedStage,
+            List<String> removedDataPaths) {
         OriginalOrdinary {
             joined = joined.map(byte[]::clone);
+            removedDataPaths = List.copyOf(removedDataPaths);
         }
         @Override public Optional<byte[]> joined() { return joined.map(byte[]::clone); }
     }
@@ -109,14 +112,24 @@ final class JdbcSourcePreparationInvocations {
                 String state = row.getString("state");
                 byte[] joined = row.getBytes("response_sha256");
                 byte[] stage = row.getBytes("frozen_stage_observed_sha256");
-                if (!("ISSUED".equals(state) && joined == null && stage == null
+                var removed = removedDataPaths(row);
+                if (!("ISSUED".equals(state) && joined == null && stage == null && removed.isEmpty()
                         || "DRAINED".equals(state) && joined != null && joined.length == 32
                             && (stage == null || stage.length == 32)) || row.next()) {
                     throw new IllegalStateException("Original ordinary invocation has ambiguous retained facts");
                 }
                 return Optional.of(new OriginalOrdinary(issuance, Optional.ofNullable(joined),
-                        stage == null ? ByteString.EMPTY : ByteString.copyFrom(stage)));
+                        stage == null ? ByteString.EMPTY : ByteString.copyFrom(stage), removed));
             }
+        }
+    }
+
+    private static List<String> removedDataPaths(ResultSet row) throws SQLException {
+        var paths = row.getArray("removed_data_paths");
+        try {
+            return List.of((String[]) paths.getArray());
+        } finally {
+            paths.free();
         }
     }
 
@@ -128,11 +141,12 @@ final class JdbcSourcePreparationInvocations {
 
     static void acknowledge(Connection connection, SourcePublicationReservation reservation,
         SourcePrepareInvocation invocation, byte[] responseSha256) throws SQLException {
-        acknowledge(connection, reservation, invocation, responseSha256, ByteString.EMPTY);
+        acknowledge(connection, reservation, invocation, responseSha256, ByteString.EMPTY, List.of());
     }
 
     static void acknowledge(Connection connection, SourcePublicationReservation reservation,
-            SourcePrepareInvocation invocation, byte[] responseSha256, ByteString observedStage) throws SQLException {
+            SourcePrepareInvocation invocation, byte[] responseSha256, ByteString observedStage,
+            List<String> removedDataPaths) throws SQLException {
         if (!reservation.executionId().equals(invocation.executionId())
                 || !reservation.fingerprint().equals(invocation.fingerprint())
                 || responseSha256 == null || responseSha256.length != 32
@@ -148,7 +162,8 @@ final class JdbcSourcePreparationInvocations {
                 }
                 if (result.getString("state").equals("DRAINED")) {
                     byte[] retained = result.getBytes("frozen_stage_observed_sha256");
-                    if (!MessageDigest.isEqual(responseSha256, result.getBytes("response_sha256"))
+                    if (!removedDataPaths.equals(removedDataPaths(result))
+                            || !MessageDigest.isEqual(responseSha256, result.getBytes("response_sha256"))
                             || !MessageDigest.isEqual(observedStage.toByteArray(),
                                     retained == null ? new byte[0] : retained)) {
                         throw new IllegalArgumentException("SDK join replay conflicts with its exact response");
@@ -159,11 +174,19 @@ final class JdbcSourcePreparationInvocations {
         }
         try (var statement = connection.prepareStatement("UPDATE managed_source_prepare_invocations "
             + "SET state='DRAINED',response_sha256=?,drained_at=clock_timestamp(),"
-            + "frozen_stage_observed_sha256=? WHERE invocation_id=? AND state='ISSUED'")) {
+            + "frozen_stage_observed_sha256=?,removed_data_paths=? WHERE invocation_id=? AND state='ISSUED'")) {
             statement.setBytes(1, responseSha256);
             statement.setBytes(2, observedStage.isEmpty() ? null : observedStage.toByteArray());
-            statement.setString(3, invocation.invocationId());
-            if (statement.executeUpdate() != 1) throw new IllegalStateException("SDK join receipt lost its issuance");
+            var paths = connection.createArrayOf("text", removedDataPaths.toArray(String[]::new));
+            try {
+                statement.setArray(3, paths);
+                statement.setString(4, invocation.invocationId());
+                if (statement.executeUpdate() != 1) {
+                    throw new IllegalStateException("SDK join receipt lost its issuance");
+                }
+            } finally {
+                paths.free();
+            }
         }
     }
 

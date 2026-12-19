@@ -15,7 +15,9 @@
 #include <folly/ScopeGuard.h>
 #include <arrow/record_batch.h>
 #include <arrow/type.h>
+#include <velox/vector/DecodedVector.h>
 #include <velox/vector/LazyVector.h>
+#include <unordered_set>
 
 #include "engine/columnar/CanonicalBatchStream.h"
 #include "engine/executor/driver/PlanExecutionDriver.h"
@@ -380,8 +382,12 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
   }
   const auto& output = *task.write_config.lance_output;
   pb::ObjectStoreExecutionBinding storage;
+  const bool update = output.operation == pb::LANCE_WRITE_OPERATION_UPDATE;
+  const bool mutation = update || output.operation == pb::LANCE_WRITE_OPERATION_MERGE;
+  const auto width = output.write_column_names.size();
   if (!output.ordinary_file || !storage.ParseFromString(output.storage_binding)
-      || output.write_column_names.size() != outputType->size() || stageOwner) {
+      || width + (mutation ? 1 : 0) != outputType->size() || stageOwner
+      || (mutation && outputType->childAt(width)->kind() != facebook::velox::TypeKind::BIGINT)) {
     throw std::invalid_argument("Original ordinary allocated writer is unavailable");
   }
   // Same task metadata result channel as the established writer; the
@@ -391,7 +397,9 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
   auto [env, detach] = acquireJniEnv();
   JniDetachGuard guard{jni::globalJavaVM(), detach};
   write::NativeWriteExecutor channel(env, writer.get());
-  auto type = facebook::velox::ROW(output.write_column_names, outputType->children());
+  auto physicalTypes = outputType->children();
+  physicalTypes.resize(width);
+  auto type = facebook::velox::ROW(output.write_column_names, std::move(physicalTypes));
   auto empty = std::dynamic_pointer_cast<facebook::velox::RowVector>(
       facebook::velox::BaseVector::create(type, 0, pool.get()));
   columnar::ArrowCData schema;
@@ -411,7 +419,8 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
   pb::LanceWriteBinding original;
   if (!original.ParseFromString(binding)) throw std::invalid_argument("Malformed original ordinary binding");
   std::string baseManifest;
-  if (original.operation() == pb::LANCE_WRITE_OPERATION_APPEND ||
+  if (original.operation() != output.operation) throw std::invalid_argument("Ordinary writer operation changed");
+  if (mutation || original.operation() == pb::LANCE_WRITE_OPERATION_APPEND ||
       original.operation() == pb::LANCE_WRITE_OPERATION_OVERWRITE) {
     if (!original.has_base_snapshot() || !original.ordinary_file().has_base_manifest()) {
       throw std::invalid_argument("Ordinary write requires original accepted manifest");
@@ -455,6 +464,8 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
     }
   };
   uint64_t rows = 0, inputBytes = 0;
+  std::vector<uint64_t> updatedIds;
+  std::unordered_set<uint64_t> seenIds;
   std::exception_ptr failure;
   try {
     drainWriteOutput(queue, outcome, std::chrono::milliseconds(100),
@@ -464,8 +475,29 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
           if (!batch->type()->equivalent(*outputType)) {
             throw std::runtime_error("Ordinary writer batch differs from original output schema");
           }
+          auto fields = batch->children();
+          if (mutation) {
+            // The last channel is private identity evidence. Never write it as a user field.
+            if (rows + static_cast<uint64_t>(batch->size()) > 4096) {
+              throw std::invalid_argument("Stable mutation exceeds its row bound");
+            }
+            facebook::velox::DecodedVector ids(*fields.back());
+            for (facebook::velox::vector_size_t i = 0; i < batch->size(); ++i) {
+              if (batch->isNullAt(i)) throw std::invalid_argument("Null mutation row");
+              if (ids.isNullAt(i)) {
+                if (update) throw std::invalid_argument("UPDATE requires a stable ID for every row");
+                continue;
+              }
+              const auto id = ids.valueAt<int64_t>(i);
+              if (id < 0 || updatedIds.size() != rows + static_cast<uint64_t>(i) || !seenIds.insert(id).second) {
+                throw std::invalid_argument("Invalid, duplicate or unordered stable mutation ID");
+              }
+              updatedIds.push_back(id);
+            }
+            fields.pop_back();
+          }
           auto renamed = std::make_shared<facebook::velox::RowVector>(
-              pool.get(), type, batch->nulls(), batch->size(), batch->children());
+              pool.get(), type, batch->nulls(), batch->size(), std::move(fields));
           facebook::velox::LazyVector::ensureLoadedRows(renamed,
               facebook::velox::SelectivityVector(renamed->size()));
           columnar::ArrowCData data;
@@ -493,10 +525,11 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
           rows += renamed->size();
           inputBytes += bytes;
         }, [&] {
-          const auto fragment = lance::deliverOriginalOrdinaryWrite(*stageOwner, binding, storage, task.tenant_id,
+          auto fragment = lance::deliverOriginalOrdinaryWrite(*stageOwner, binding, storage, task.tenant_id,
               *task.ordinary_file_custody, pool, readBudget, inputBytes, options.object_write_bytes,
               options.deadline_epoch_ms, checkpoint);
           if (fragment.rows_written() != rows) throw std::runtime_error("Ordinary writer row observation differs");
+          for (const auto id : updatedIds) fragment.add_updated_row_ids(id);
           // Only complete local retirement plus two verified immutable
           // receipts may leave a normal uncommitted producer result.
           stageOwner->close();

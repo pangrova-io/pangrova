@@ -37,7 +37,8 @@ public enum OriginalMergeAction implements RelTrait {
 
     /** Assignment is internal compiler metadata, never an SQL hint or user-supplied format marker. */
     public static LogicalTableModify attach(LogicalTableModify modify, MergeStatement statement) {
-        if (PlanTable.mergeMutationMode(modify) != MergeMutationMode.ORDERED_ACTIONS) return modify;
+        if (PlanTable.mergeMutationMode(modify) != MergeMutationMode.ORDERED_ACTIONS
+                && !PlanTable.usesStableRowUpdate(modify)) return modify;
         boolean delete = false;
         boolean update = false;
         boolean insert = false;

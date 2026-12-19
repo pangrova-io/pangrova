@@ -457,7 +457,7 @@ final class QueryPipelineExecutor {
         ctx = enrichWithDmlWriteContext(plan, ctx);
         ctx = withWriteObservation(ctx, WritePolicyObservation.capture(observed, compiler, statement));
         if (writeModeOverride != null && ctx.dmlWriteContext().isPresent()) {
-            if ((matchedDelete(plan) && !"DELETE".equals(writeModeOverride))
+            if (plan.usesStableRowUpdate() || (matchedDelete(plan) && !"DELETE".equals(writeModeOverride))
                     || (orderedMerge(ctx) && !"MERGE".equals(writeModeOverride))) {
                 throw new IllegalArgumentException("Original row mutations cannot use a copy-on-write output");
             }
@@ -512,7 +512,8 @@ final class QueryPipelineExecutor {
 
         var prepared = compileProtectedDml(securityPolicyApplier, compiler, stmt, session);
         // Existing COW MERGE retains its original single-write lowering and supported action set.
-        if (stmt instanceof MergeStatement merge && !orderedMerge(prepared.context())) {
+        if (stmt instanceof MergeStatement merge && !orderedMerge(prepared.context())
+                && !prepared.plan().usesStableRowUpdate()) {
             boolean hasUpdate = merge.clauses().stream().anyMatch(
                     c -> c instanceof MergeStatement.MergeClause.WhenMatchedUpdate);
             boolean hasDelete = merge.clauses().stream().anyMatch(
@@ -741,7 +742,7 @@ final class QueryPipelineExecutor {
             return ctx;
         }
         if (stmt instanceof MergeStatement merge) {
-            return orderedMerge(ctx) ? ctx : withMergeWriteMode(merge, ctx);
+            return orderedMerge(ctx) || plan.usesStableRowUpdate() ? ctx : withMergeWriteMode(merge, ctx);
         }
         if (stmt instanceof DeleteStatement) {
             return withWriteMode(ctx, matchedDelete(plan) ? "DELETE" : "OVERWRITE");

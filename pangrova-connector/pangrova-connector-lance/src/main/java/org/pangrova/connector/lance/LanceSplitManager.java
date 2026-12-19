@@ -3,6 +3,7 @@ package org.pangrova.connector.lance;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.ConnectorSplitSource;
 import org.pangrova.connector.api.metadata.Constraint;
@@ -11,6 +12,7 @@ import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import java.util.List;
 import java.util.Optional;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 
@@ -32,7 +34,7 @@ public final class LanceSplitManager implements ConnectorSplitManager {
             ConnectorSession session, ConnectorTableHandle table, DynamicFilter dynamicFilter, Constraint constraint) {
         var budget = SplitPlanningBudget.standard();
         var selected = snapshots.selectData(session, requireTable(session, table), budget);
-        return new LancePartitionSplitSource(selected, session, controlPlane, budget);
+        return new QuerySplits(new LancePartitionSplitSource(selected, session, controlPlane, budget));
     }
 
     /** Validate and enumerate one authoritative observation, never two independent manifest probes. */
@@ -51,7 +53,24 @@ public final class LanceSplitManager implements ConnectorSplitManager {
         var selected = snapshots.selectData(session, handle, budget);
         LanceReadSelection.requireSame(selected, binding);
         budget.check(selected.workUnits());
-        return new LancePartitionSplitSource(selected, session, controlPlane, budget);
+        return new QuerySplits(new LancePartitionSplitSource(selected, session, controlPlane, budget));
+    }
+
+    /**
+     * Only prune SQL work after the complete physical page has passed the manifest, cursor,
+     * cardinality and budget checks. A fully pruned page can still have a continuation.
+     * The retained physical cursor must continue to enumerate every original descriptor.
+     */
+    record QuerySplits(LancePartitionSplitSource physical) implements ConnectorSplitSource {
+        @Override public List<ConnectorSplit> getNextBatch(int maxSize) {
+            return physical.getNextBatch(maxSize).stream().filter(split -> {
+                var partition = ((LanceDataSplit) split).partition();
+                return partition.visibleRows().orElse(partition.physicalRows()) > 0;
+            }).toList();
+        }
+
+        @Override public boolean isFinished() { return physical.isFinished(); }
+        @Override public void close() { physical.close(); }
     }
 
     private static LanceTableHandle requireTable(ConnectorSession session, ConnectorTableHandle table) {

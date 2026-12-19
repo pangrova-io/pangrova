@@ -4,6 +4,7 @@ import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.write.LanceWriteOperationCodec;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
+import org.pangrova.protocol.catalog.LanceOrdinaryFilePlan;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.enums.NativeWritePreparationOutcome;
@@ -3285,6 +3286,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 throw new IllegalArgumentException("Durable Native output binding is missing");
             }
             validateAllocation(allocation, binding.getLance());
+            if (allocation.operation().updatesStableRows()) {
+                requireStableMutationOutput(binding.getLance(), output);
+            }
             var originalInput = output.nativeOriginalArrowInputAllocation();
             if (originalInput.isPresent() != binding.getLance().hasOriginalInputAllocation()
                     || binding.getLance().hasOriginalInputTask()
@@ -3303,6 +3307,18 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             }
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Durable Native output binding is malformed", malformed);
+        }
+    }
+
+    /** A durable row mutation must never fall through to the generic Dataset preparation route. */
+    static void requireStableMutationOutput(LanceWriteBinding binding, ConnectorOutputTableHandle output) {
+        LanceOrdinaryFilePlan.requireConnectorProfile(binding, output);
+        if (!binding.hasOrdinaryFile() || binding.hasOriginalInputAllocation() || binding.hasOriginalInputTask()
+                || !LanceOrdinaryFilePlan.matchesMode(binding, output.writeMode())
+                || !binding.getOrdinaryFile().equals(LanceOrdinaryFilePlan.template(
+                        output.nativeDatasetFileLimits().orElseThrow(), binding,
+                        output.nativeDatasetFileBaseRevision()))) {
+            throw new IllegalArgumentException("Stable row mutation differs from its ordinary file allocation");
         }
     }
 

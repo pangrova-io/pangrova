@@ -43,6 +43,11 @@ public interface ConnectorWriteMetadata {
         throw new UnsupportedOperationException("beginInsert not supported");
     }
 
+    /** Allocate a writer for updated rows carrying their original logical IDs. */
+    default ConnectorOutputTableHandle beginUpdate(ConnectorSession session, ConnectorTableHandle table) {
+        throw new UnsupportedOperationException("Stable update not supported");
+    }
+
     /** Internal metadata definition for an explicitly qualified original-input producer.
      * Public DDL and capability discovery never select this entry. */
     @org.pangrova.common.api.annotation.Experimental

@@ -67,7 +67,7 @@ public final class MergeMutationLowering {
     // Each copied matched branch must retain LEFT_SINGLE, even when the same
     // logical join appears in both the delete and insert halves of a key move.
     static final class SingleMatch extends SingleRel {
-        private SingleMatch(RelTraitSet traits, LogicalJoin join) {
+        SingleMatch(RelTraitSet traits, LogicalJoin join) {
             super(join.getCluster(), traits, join);
             if (join.getJoinType() != JoinRelType.LEFT) throw new IllegalArgumentException("Expected left join");
         }

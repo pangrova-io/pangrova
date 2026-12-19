@@ -108,6 +108,14 @@ public final class SubstraitConverter {
             // its Substrait input is the relation consumed by the Native writer.
             List<String> targetNames = SubstraitFieldNames.flatten(
                     PlanTable.require(modify).getRowType(), List.of());
+            if (PlanTable.usesStableRowUpdate(modify)) {
+                if (emittedNameCount != targetNames.size() + 1) {
+                    throw new IllegalArgumentException("Stable row update lacks the original row identity");
+                }
+                var names = new java.util.ArrayList<>(targetNames);
+                names.add(PlanTable.STABLE_ROW_ID);
+                return List.copyOf(names);
+            }
             if (OriginalMergeAction.selected(modify) != OriginalMergeAction.NONE) {
                 if (emittedNameCount != targetNames.size() + 1) {
                     throw new SubstraitConversionException(org.pangrova.common.enums.PangrovaErrorCode

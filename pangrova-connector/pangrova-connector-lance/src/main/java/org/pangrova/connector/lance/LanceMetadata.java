@@ -948,6 +948,27 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         return allocate(pinned, pinned.version() == 0
                 ? NativeWriteOperation.CREATE : NativeWriteOperation.APPEND, "INSERT");
     }
+    @Override public ConnectorOutputTableHandle beginUpdate(ConnectorSession session, ConnectorTableHandle table) {
+        return beginStableMutation(session, table, NativeWriteOperation.UPDATE);
+    }
+
+    @Override public ConnectorOutputTableHandle beginMerge(ConnectorSession session, ConnectorTableHandle table) {
+        return beginStableMutation(session, table, NativeWriteOperation.MERGE);
+    }
+
+    @Override public ConnectorOutputTableHandle beginCdcMerge(ConnectorSession session, ConnectorTableHandle table) {
+        throw new UnsupportedOperationException("Ordinary Lance MERGE does not consume CDC row kinds");
+    }
+
+    private LanceOutputHandle beginStableMutation(ConnectorSession session, ConnectorTableHandle table,
+            NativeWriteOperation operation) {
+        var pinned = requireTable(session, table);
+        if (!pinned.supportsStableRowUpdate()) {
+            throw new UnsupportedOperationException("Stable row replacement requires a published ordinary S3 table");
+        }
+        return allocate(pinned, operation, operation.name());
+    }
+
     @Override public ConnectorOutputTableHandle beginOverwrite(ConnectorSession session, ConnectorTableHandle table) {
         var pinned = requireTable(session, table);
         requireOrdinaryTable(pinned);
@@ -978,7 +999,8 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
                 || context.baseSnapshotId() != lance.table().version()) {
             throw new SecurityException("Lance write intent tenant or base snapshot mismatch");
         }
-        long rows = LanceCommitFragments.validate(lance, fragments, context);
+        var counts = LanceCommitFragments.validate(lance, fragments, context);
+        long rows = counts.written();
         if (LanceRealtimeTableDeclaration.declared(lance.table().properties())
                 && (lance.table().version() != 0 || rows != 0
                     || lance.allocation().operation() != NativeWriteOperation.CREATE)) {
@@ -993,16 +1015,16 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
                         "Native dataset preparation is UNKNOWN; reserved objects remain held for replay");
             }
             accepted = Optional.of(store.get().accept(
-                    lance, reservation, preparation.publication().orElseThrow(), rows));
+                    lance, reservation, preparation.publication().orElseThrow(), counts.inserted()));
         }
         var reference = accepted.orElseThrow().reference();
         NativeWriteFinalization publication = new NativeWriteFinalization(NativeWriteCommitOutcome.COMMITTED,
                 reference.version(), reference.manifestSha256());
         cleanupAfterBarrier(session, lance, context);
         notifyCommitted(lance, context, publication);
-        // The validated winner fragments are the rows this dataset version published; an overwrite or delete
-        // rewrites rows rather than adding them, so only an append proves an affected count.
-        return CommittedWrite.of("INSERT".equals(lance.writeMode()), rows);
+        // Replacements affect the SQL count but preserve cardinality in the published dataset.
+        return CommittedWrite.of("INSERT".equals(lance.writeMode())
+                || lance.allocation().operation().updatesStableRows(), rows);
     }
 
     @Override public org.pangrova.connector.api.metadata.DistributedWriteAbortReceipt abortDistributedWrite(
@@ -1041,9 +1063,12 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         if (listener.isEmpty()) {
             return;
         }
-        var type = output.allocation().operation() == NativeWriteOperation.OVERWRITE
-                ? org.pangrova.connector.api.enums.CommitEventType.OVERWRITE
-                : org.pangrova.connector.api.enums.CommitEventType.APPEND;
+        var type = switch (output.allocation().operation()) {
+            case UPDATE, MERGE -> org.pangrova.connector.api.enums.CommitEventType.MERGE;
+            case OVERWRITE -> org.pangrova.connector.api.enums.CommitEventType.OVERWRITE;
+            case CREATE, APPEND -> org.pangrova.connector.api.enums.CommitEventType.APPEND;
+            case DELETE -> throw new IllegalArgumentException("DELETE requires row deletion publication");
+        };
         // Dataset partitions are not file paths. Preserve their exact version without inventing FileSplits.
         listener.orElseThrow().onCommit(new org.pangrova.connector.api.index.CommitEvent(context.tenantId(), catalog,
                 output.table().table().schema(), output.table().table().table(), List.of(), List.of(),
@@ -1158,7 +1183,8 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         }
         boolean exactFiles = qualifiedS3 || ordinaryS3 || table.datasetUri().startsWith("oss://");
         boolean replace = ordinaryS3 && "OVERWRITE".equals(mode) && operation == NativeWriteOperation.OVERWRITE;
-        if (table.version() > 0 && (operation == NativeWriteOperation.APPEND && exactFiles || replace)) {
+        if (table.version() > 0 && (operation == NativeWriteOperation.APPEND && exactFiles
+                || replace || operation.updatesStableRows())) {
             var original = store.get().ordinaryAppendBase(table);
             return new LanceOutputHandle(table, allocation, mode, original.snapshot().reference(), null,
                     original.manifest().revision(), LanceOutputHandle.newOrdinaryLimits());

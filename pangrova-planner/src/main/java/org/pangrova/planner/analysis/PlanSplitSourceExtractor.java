@@ -85,11 +85,13 @@ public final class PlanSplitSourceExtractor {
             Constraint constraint = buildConstraint(ref);
             List<String> columns = ref.scan().getRowType().getFieldList().stream()
                     .map(f -> f.getName())
+                    .filter(name -> !PlanTable.STABLE_ROW_ID.equals(name))
                     .filter(name -> !org.pangrova.protocol.retrieval.RetrievalCandidateIdentity
                             .PHYSICAL_FIELDS.contains(name))
                     .toList();
             descriptors.add(new SplitSourceDescriptor(
-                    ref.relation(), constraint, columns, verifyBinding(ref, verifiedBindings)));
+                    ref.relation(), constraint, columns, verifyBinding(ref, verifiedBindings),
+                    ref.scan().getRowType().getFieldNames().contains(PlanTable.STABLE_ROW_ID)));
         }
         return descriptors;
     }

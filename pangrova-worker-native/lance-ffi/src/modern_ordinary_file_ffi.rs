@@ -234,7 +234,9 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
         let file = binding.ordinary_file.as_ref().ok_or("Missing original ordinary file allocation")?;
         let provider = ordinary_provider(&binding.dataset_uri)?;
         let create = binding.operation == LanceWriteOperation::Create as i32;
-        let append = binding.operation == LanceWriteOperation::Append as i32;
+        let mutation = matches!(binding.operation(), LanceWriteOperation::Update | LanceWriteOperation::Merge)
+            && provider == Provider::S3 && ordinary_replacement_profile(provider, binding.schema_profile);
+        let append = binding.operation == LanceWriteOperation::Append as i32 || mutation;
         let replace = binding.operation == LanceWriteOperation::Overwrite as i32
             && ordinary_replacement_profile(provider, binding.schema_profile);
         if !(create && binding.expected_read_version == 0 && binding.base_snapshot.is_none()
@@ -468,7 +470,10 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_prepare_transaction(
         // reconstructed Arrow field map. The unchanged original attempt selects
         // one deterministic transaction id so recovery cannot reserve another key.
         use lance_table::transaction::{Operation, TransactionBuilder, validate_operation};
-        let operation = if stage.binding.operation == LanceWriteOperation::Append as i32 {
+        // The private transaction seals only the newly written data. The original
+        // publisher independently binds updated row IDs and builds the SDK Update.
+        let operation = if matches!(stage.binding.operation(),
+            LanceWriteOperation::Append | LanceWriteOperation::Update | LanceWriteOperation::Merge) {
             Operation::Append { fragments }
         } else {
             Operation::Overwrite {

@@ -258,6 +258,40 @@ final class PublishedLanceSchemaOracle {
         return Map.copyOf(identities);
     }
 
+    static void verifyReplacements(DataSource database, String catalog, long before, S3Client s3, Path parent)
+            throws Exception {
+        for (long version = before; version <= before + 3; version++) {
+            var root = Files.createDirectory(parent.resolve(Long.toString(version)));
+            copySnapshot(database, catalog, version, s3, root);
+        }
+        var report = parent.resolve("replacements.log");
+        var python = System.getProperty("pangrova.e2e.lance.python", "python3");
+        var process = new ProcessBuilder(python, "-I", "-c", """
+                import lance, sys
+                from pathlib import Path
+                assert lance.__version__ == "15.0.0"
+                original = {}
+                for i, (score, payload, inserted) in enumerate([(2, 200, None), (12, 200, None),
+                                                                (22, 222, 44), (44, 222, 88)]):
+                    version = int(sys.argv[2]) + i
+                    ds = lance.dataset(str(Path(sys.argv[1]) / str(version)))
+                    assert ds.version == version
+                    rows = ds.scanner(columns=["id", "score", "payload"], with_row_id=True).to_table().to_pylist()
+                    expected = {10: (1, 100), 20: (score, payload), 30: (3, 300)}
+                    if inserted is not None:
+                        expected[40] = (inserted, 444)
+                    assert len(rows) == ds.count_rows() == len(expected), rows
+                    assert {r["id"]: (r["score"], r["payload"]) for r in rows} == expected, rows
+                    ids = {r["id"]: r["_rowid"] for r in rows}
+                    assert len(set(ids.values())) == len(expected) and None not in ids.values(), ids
+                    assert original.items() <= ids.items(), (original, ids)
+                    original = ids
+                    print("Lance SDK", lance.__version__, "version", version, "identities", ids)
+                """, parent.toString(), Long.toString(before))
+                .redirectErrorStream(true).redirectOutput(report.toFile()).start();
+        checkedManifest(parent.resolve(Long.toString(before + 3)), report, process, false);
+    }
+
     static void verifyDeletion(DataSource database, String catalog, long before, S3Client s3, Path parent)
             throws Exception {
         assertThat(before).isOne();

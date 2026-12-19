@@ -4428,7 +4428,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             // Its immutable digest remains real even if the subsequent physical publication is interrupted.
             candidate.outputs(confirmed.publication());
             JdbcSourcePreparationInvocations.acknowledge(c, confirmed.publication().reservation(),
-                    confirmed.issuance(), joined, candidate.observedStageProjection());
+                    confirmed.issuance(), joined, candidate.observedStageProjection(), candidate.removedDataPaths());
             var table = JdbcLanceOrdinaryFinalSlots.requireTable(c, deployment, confirmed.publication());
             return new JdbcLanceOrdinaryFinalSlots(confirmed, candidate, deployment, table,
                     new JdbcLanceOrdinaryFileSlots.Transactions() {
@@ -4492,7 +4492,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var invocation = new LanceOrdinaryPublicationInvocation(retained.issuance(), publication);
             var table = JdbcLanceOrdinaryFinalSlots.requireTable(c, deployment, publication);
             var plan = JdbcLanceOrdinaryFinalSlots.recovery(c, invocation, deployment, table,
-                    retained.joined().orElseThrow(), retained.observedStage());
+                    retained.joined().orElseThrow(), retained.observedStage(), retained.removedDataPaths());
             return new LanceOrdinaryFinalObjects.RecoveryDecision(true,
                     plan.map(value -> recoverySession(reservation, expected, value)));
         });
@@ -4563,13 +4563,14 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 || !Arrays.equals(retained.issuance().requestSha256(), previous.requestSha256())
                 || !Arrays.equals(retained.joined().orElseThrow(), plan.joinedSha256())
                 || !retained.observedStage().equals(plan.observedStageProjection())
+                || !retained.removedDataPaths().equals(plan.removedDataPaths())
                 || !publication.winners().equals(plan.original().publication().winners())
                 || !publication.baseManifest().equals(plan.original().publication().baseManifest())) {
             throw new IllegalStateException("Original ordinary recovery differs from its retained joined cohort");
         }
         var table = JdbcLanceOrdinaryFinalSlots.requireTable(c, deployment, publication);
         var current = JdbcLanceOrdinaryFinalSlots.recovery(c, plan.original(), deployment, table,
-                plan.joinedSha256(), plan.observedStageProjection()).orElseThrow();
+                plan.joinedSha256(), plan.observedStageProjection(), plan.removedDataPaths()).orElseThrow();
         for (int index = 0; index < current.objects().size(); index++) {
             var actual = current.objects().get(index);
             var original = plan.objects().get(index);
@@ -5387,7 +5388,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             statement.setString(RESERVATION_OWNER_INCARNATION_PARAMETER, intent.ownerIncarnation());
             statement.setLong(RESERVATION_OWNER_TOKEN_PARAMETER, intent.executionFencingToken());
             statement.setString(RESERVATION_INHERITED_PARAMETER,
-                intent.writeMode().equals("INSERT") && base.version() > 0
+                base.version() > 0 && (intent.writeMode().equals("INSERT")
+                        || (base.datasetUri().startsWith("s3://") && JdbcLanceOrdinaryWinners.ordinary(intent)
+                            && ("UPDATE".equals(intent.writeMode()) || "MERGE".equals(intent.writeMode()))))
                 ? reservation.baseSnapshot().orElseThrow().membershipId() : null);
             statement.setString(RESERVATION_SCOPE_PARAMETER, reservation.exactRevisionScopeSha256().isEmpty()
                     ? null : reservation.exactRevisionScopeSha256());

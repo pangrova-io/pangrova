@@ -109,7 +109,7 @@ full Rust/C++/JNI/package requalification.
 | Table config feature flag | Not qualified | Not qualified | Not qualified | No compatibility claim |
 | External snapshot registration/import | Not implemented | Not implemented | Not implemented | No public entry point |
 | `DELETE` | Unsupported | Conditional | Not qualified | Stable-ID selection on [bounded ordinary S3 tables](lance.md#deleting-rows) |
-| Row `UPDATE`/`MERGE` | Unsupported | Unsupported | Unsupported | No row replacement or merge actions |
+| Row `UPDATE`/`MERGE` | Unsupported | Conditional | Unsupported | [Stable row replacements](lance.md#updating-rows-on-versioned-s3) require a bounded, unindexed ordinary S3 parent and an exact read version |
 | Column DDL before first publication | Not applicable | Catalog-only V0 | Not applicable | ADD, DROP, RENAME, and exact CHANGE TYPE of an unpublished definition; no physical manifest mutation |
 | Published column DDL | Unsupported | Not qualified | Not qualified | Ordinary managed S3 V2.0 permits exact top-level RENAME, DROP and nullable scalar ADD under the [connector conditions](lance.md) |
 | Views, system tables, maintenance | Unsupported | Unsupported | Unsupported | No general production qualification |

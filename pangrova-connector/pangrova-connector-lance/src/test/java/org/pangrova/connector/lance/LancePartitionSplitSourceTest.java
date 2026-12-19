@@ -144,6 +144,57 @@ class LancePartitionSplitSourceTest {
     }
 
     @Test
+    void sqlPrunesInvisiblePartitionsOnlyAfterValidatingTheEntirePhysicalCursor() {
+        var pages = new ArrayDeque<>(List.of(
+                page(3, OptionalLong.of(4), new Partition(4, 8, OptionalLong.of(0))),
+                page(3, OptionalLong.empty(), new Partition(17, 5, OptionalLong.of(2)),
+                        new Partition(92, 9, OptionalLong.of(0)))));
+        var calls = new ArrayList<OptionalLong>();
+        var physical = new LancePartitionSplitSource(table(2), session(), Optional.of(control(
+                (snapshot, after, limit) -> {
+                    calls.add(after);
+                    return pages.removeFirst();
+                })), SNAPSHOT);
+        var query = new LanceSplitManager.QuerySplits(physical);
+        try {
+            assertThat(query.getNextBatch(1)).isEmpty();
+            assertThat(query.isFinished()).isFalse();
+            assertThat(query.getNextBatch(2)).singleElement().satisfies(split -> {
+                var selected = (LanceDataSplit) split;
+                assertThat(selected.partition().id()).isEqualTo(17);
+                assertPhysicalSplitRows(selected, 5);
+            });
+            assertThat(query.isFinished()).isTrue();
+            assertThat(calls).containsExactly(OptionalLong.empty(), OptionalLong.of(4));
+        } finally {
+            query.close();
+        }
+    }
+
+    @Test
+    void sqlPreservesUnknownVisibilityAndRefusesToHideMissingAcceptedRows() {
+        var physical = new LancePartitionSplitSource(table(3), session(), Optional.of(control(
+                (snapshot, after, limit) -> page(2, OptionalLong.empty(), new Partition(4, 0),
+                        new Partition(92, 3)))), SNAPSHOT);
+        var query = new LanceSplitManager.QuerySplits(physical);
+        try {
+            assertThat(query.getNextBatch(2)).singleElement().satisfies(split ->
+                    assertPhysicalSplitRows((LanceDataSplit) split, 3));
+        } finally {
+            query.close();
+        }
+        var missing = new LanceSplitManager.QuerySplits(new LancePartitionSplitSource(table(1), session(),
+                Optional.of(control((snapshot, after, limit) -> page(1, OptionalLong.empty(),
+                        new Partition(17, 5, OptionalLong.of(0))))), SNAPSHOT));
+        try {
+            assertThatThrownBy(() -> missing.getNextBatch(1)).hasMessageContaining("omit accepted visible rows");
+            assertThatThrownBy(() -> missing.getNextBatch(1)).hasMessageContaining("previously failed");
+        } finally {
+            missing.close();
+        }
+    }
+
+    @Test
     void terminalProbeRequiresExactVisibleRowsOrConservativePhysicalCoverage() {
         LanceSnapshotResolver.requireFirstPage(table(2),
                 page(1, OptionalLong.empty(), new Partition(4, 7, OptionalLong.of(2))));

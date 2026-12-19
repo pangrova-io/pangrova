@@ -19,7 +19,9 @@ import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.Set;
 import java.util.List;
 
 /** Canonical original ordinary winner projection. SQL stores only the decoded domain facts. */
@@ -75,11 +77,42 @@ public final class LanceOrdinaryTerminalWinners {
                 || intent.fragments.isEmpty() || intent.fragments.size() > LanceOrdinaryPublication.MAX_WINNERS) {
             throw new IllegalStateException("Ordinary finalizer requires its bounded original write");
         }
-        return intent.fragments.stream().map(bytes -> {
+        var updated = new HashSet<Long>();
+        var winners = new java.util.ArrayList<Winner>();
+        long written = 0;
+        for (var bytes : intent.fragments) {
             var fragment = parse(bytes);
             requireFragment(intent, lance, fragment);
-            return new Winner(intent, lance, fragment);
-        }).toList();
+            requireUpdatedRows(fragment, updated);
+            written = Math.addExact(written, fragment.getRowsWritten());
+            winners.add(new Winner(intent, lance, fragment));
+        }
+        if (updated.size() > base.rows() || (LanceOrdinaryPublication.updatesStableRows(lance.getOperation())
+                && written > LanceOrdinaryPublication.MAX_MUTATION_ROWS)) {
+            throw new IllegalArgumentException("Ordinary mutation exceeds its accepted base or changed row bound");
+        }
+        return List.copyOf(winners);
+    }
+
+    /** Validate the replacement prefix of one winner against the whole cohort's stable row IDs. */
+    public static long requireUpdatedRows(LanceWriteFragment fragment, Set<Long> updatedRowIds) {
+        return requireUpdatedRows(fragment.getOperation(), fragment.getRowsWritten(),
+                fragment.getUpdatedRowIdsList(), updatedRowIds);
+    }
+
+    static long requireUpdatedRows(LanceWriteOperation operation, long rows, List<Long> ids, Set<Long> updatedRowIds) {
+        boolean mutation = LanceOrdinaryPublication.updatesStableRows(operation);
+        if (rows < 0 || ids.size() > rows || (!mutation && !ids.isEmpty())
+                || (mutation && rows > LanceOrdinaryPublication.MAX_MUTATION_ROWS)
+                || (operation == LanceWriteOperation.LANCE_WRITE_OPERATION_UPDATE && rows != ids.size())) {
+            throw new IllegalArgumentException("Ordinary winner rows differ from the replacement prefix");
+        }
+        for (long id : ids) {
+            if (id < 0 || !updatedRowIds.add(id) || updatedRowIds.size() > LanceOrdinaryPublication.MAX_MUTATION_ROWS) {
+                throw new IllegalArgumentException("Invalid or duplicate stable row ID in ordinary winner cohort");
+            }
+        }
+        return ids.size();
     }
 
     private static LanceWriteFragment parse(byte[] bytes) {
@@ -214,7 +247,7 @@ public final class LanceOrdinaryTerminalWinners {
 
         public LanceOrdinaryPublication.Winner retained(List<ExactReceipt> data, ExactReceipt transaction) {
             return new LanceOrdinaryPublication.Winner(fragment.getTaskAttempt(), data, transaction,
-                    fragment.getRowsWritten(), fragment.getInputBytes());
+                    fragment.getRowsWritten(), fragment.getInputBytes(), fragment.getUpdatedRowIdsList());
         }
     }
 }

@@ -2404,7 +2404,10 @@ executor::WriteConfigInfo parseWriteOptions(
       (lance.operation() == proto::LANCE_WRITE_OPERATION_APPEND &&
        (config.write_mode == "INSERT" || config.write_mode == "APPEND")) ||
       (lance.operation() == proto::LANCE_WRITE_OPERATION_OVERWRITE &&
-       config.write_mode == "OVERWRITE");
+       config.write_mode == "OVERWRITE") ||
+      (lance.has_ordinary_file() &&
+       ((lance.operation() == proto::LANCE_WRITE_OPERATION_UPDATE && config.write_mode == "UPDATE") ||
+        (lance.operation() == proto::LANCE_WRITE_OPERATION_MERGE && config.write_mode == "MERGE")));
   if (!mode_matches) {
     throw std::runtime_error(
         "Lance output operation does not match canonical write_mode");
@@ -2469,7 +2472,8 @@ executor::WriteConfigInfo parseWriteOptions(
     const auto provider = pangrova::resource::ordinaryFileProviderFromRoot(lance.dataset_uri());
     const auto name = "attempt-" + hex(sha256(serialized_attempt.data(), serialized_attempt.size()));
     const bool ordinaryExisting = (lance.operation() == proto::LANCE_WRITE_OPERATION_APPEND ||
-        pangrova::resource::ordinaryReplacement(lance, provider)) &&
+        pangrova::resource::ordinaryReplacement(lance, provider) ||
+        pangrova::resource::ordinaryRowMutation(lance, provider)) &&
         lance.has_base_snapshot() && file.has_base_manifest() &&
         file.base_manifest().relative_path() == lance.base_snapshot().manifest_relative_path() &&
         file.base_manifest().content_sha256().SerializeAsString() ==

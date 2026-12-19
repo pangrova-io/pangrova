@@ -1,4 +1,4 @@
-//! Private original ordinary CREATE/APPEND/OVERWRITE SDK producer. The actual Native host owns
+//! Private original ordinary publication SDK producer. The actual Native host owns
 //! every joined V4 read, original invocation, resource grant and credentials.
 //! This command generates only bounded immutable candidate bytes, never PUTs
 //! or publishes a table.
@@ -13,7 +13,7 @@ use crate::{
     managed_reference::{exact_digest32, ordinary_replacement_profile, remaining_commit_time,
         original_ordinary_object, OriginalOrdinaryObject},
     modern_read_ffi::ffi,
-    modern_snapshot_change::{OriginalInitialWinner, prepare_initial_with_frozen_stage_rows,
+    modern_snapshot_change::{ordinary_row_update::{self, Mutation}, OriginalInitialWinner, prepare_initial_with_frozen_stage_rows,
         prepare_existing_with_frozen_stage_rows, read_original_ordinary_base},
     frozen_stage_rows::{FrozenStageRowExpectation, FrozenStageRows},
     modern_storage_ffi::{LanceCBuffer, into_c_buffer},
@@ -74,7 +74,49 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
         ordinary_initial_prepare_impl(dataset_uri, scope, schema_fence, fingerprint,
             timestamp_ms, deadline, metadata_budget, schema_profile, operation, inputs, count,
             base_reference, base_reference_len, base_manifest, base_manifest_len, owners, owner_count,
-            out_transaction, out_manifest, out_rows, None, ptr::null_mut())
+            out_transaction, out_manifest, out_rows, None, ptr::null_mut(), None)
+    })
+}
+
+#[repr(C)]
+pub(crate) struct LanceCOrdinaryMutationRows {
+    ids: *const u64,
+    count: usize,
+}
+
+// A separate entry point keeps a missing mapping distinguishable from
+// an explicitly zero-row update. Input slices are borrowed until join.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_mutation_prepare(
+    dataset_uri: *const c_char, scope: *const u8, schema_fence: *const u8,
+    fingerprint: *const c_char, timestamp_ms: u64, deadline: u64, metadata_budget: u64,
+    schema_profile: u32, operation: u32,
+    inputs: *const LanceCOrdinaryInitialInput, count: usize,
+    base_reference: *const u8, base_reference_len: usize,
+    base_manifest: *const u8, base_manifest_len: usize,
+    owners: *mut LanceCJoinedReadOwner, owner_count: usize,
+    out_transaction: *mut LanceCBuffer, out_manifest: *mut LanceCBuffer, out_rows: *mut u64,
+    updates: *const LanceCOrdinaryMutationRows, out_removed_paths: *mut LanceCBuffer,
+) -> i32 {
+    ffi(-1, || unsafe {
+        if updates.is_null() || out_removed_paths.is_null() || count == 0 || count > MAX_WINNERS {
+            return Err("Missing bounded mutation row mapping".into());
+        }
+        let mut remaining = ordinary_row_update::MAX_CHANGED_ROWS;
+        let mut ids = Vec::with_capacity(count);
+        for update in std::slice::from_raw_parts(updates, count) {
+            if update.count > remaining || update.ids.is_null() != (update.count == 0) {
+                return Err("Invalid bounded mutation row mapping".into());
+            }
+            remaining -= update.count;
+            ids.push(if update.count == 0 { &[][..] } else {
+                std::slice::from_raw_parts(update.ids, update.count)
+            });
+        }
+        ordinary_initial_prepare_impl(dataset_uri, scope, schema_fence, fingerprint,
+            timestamp_ms, deadline, metadata_budget, schema_profile, operation, inputs, count,
+            base_reference, base_reference_len, base_manifest, base_manifest_len, owners, owner_count,
+            out_transaction, out_manifest, out_rows, None, ptr::null_mut(), Some((&ids, out_removed_paths)))
     })
 }
 
@@ -111,7 +153,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_stage_ordinary_initial_prepare(
             ordinary_initial_prepare_impl(dataset_uri, scope, schema_fence, fingerprint,
                 timestamp_ms, deadline, metadata_budget, schema_profile, operation, inputs, count,
                 base_reference, base_reference_len, base_manifest, base_manifest_len, owners, owner_count,
-                out_transaction, out_manifest, out_rows, Some(expectation), out_observed_projection_sha256)
+                out_transaction, out_manifest, out_rows, Some(expectation), out_observed_projection_sha256, None)
         }
     })
 }
@@ -127,6 +169,7 @@ unsafe fn ordinary_initial_prepare_impl(
     out_transaction: *mut LanceCBuffer, out_manifest: *mut LanceCBuffer, out_rows: *mut u64,
     mut frozen_rows: Option<FrozenStageRowExpectation<'_>>,
     out_observed_projection_sha256: *mut u8,
+    mutation: Option<(&[&[u64]], *mut LanceCBuffer)>,
 ) -> Result<i32> {
     let profile = LanceDatasetSchemaProfile::try_from(schema_profile as i32)
         .map_err(|_| "Unknown original ordinary schema profile")?;
@@ -177,12 +220,18 @@ unsafe fn ordinary_initial_prepare_impl(
     };
     let operation = LanceWriteOperation::try_from(operation as i32)
         .map_err(|_| "Unknown ordinary operation")?;
-    match (operation, original_base.is_some()) {
-        (LanceWriteOperation::Create, false) | (LanceWriteOperation::Append, true) => {}
-        (LanceWriteOperation::Overwrite, true)
-            if ordinary_replacement_profile(provider, profile as i32) => {}
+    let mapping = match (operation, original_base.is_some(), mutation) {
+        (LanceWriteOperation::Create, false, None) | (LanceWriteOperation::Append, true, None) => None,
+        (LanceWriteOperation::Overwrite, true, None)
+            if ordinary_replacement_profile(provider, profile as i32) => None,
+        (LanceWriteOperation::Update | LanceWriteOperation::Merge, true, Some((ids, _)))
+            if provider == Provider::S3 && ordinary_replacement_profile(provider, profile as i32)
+                && frozen_rows.is_none() => {
+                let mode = if operation == LanceWriteOperation::Update { Mutation::Update } else { Mutation::Merge };
+                Some((mode, ids))
+            }
         _ => return Err("Original ordinary operation differs from its accepted source".into()),
-    }
+    };
     let inputs = unsafe { std::slice::from_raw_parts(inputs, count) };
     let mut wire_bytes = 0usize;
     let mut decoded = Vec::with_capacity(count);
@@ -231,7 +280,7 @@ unsafe fn ordinary_initial_prepare_impl(
     // Use the existing operation-owned SDK runtime. Joining the original
     // exact reads alone is not the whole command lifetime; dropping that
     // runtime also joins its remaining blocking SDK work before returning.
-    let (frozen, rows, observed_projection) = complete_command(deadline, async {
+    let (frozen, rows, observed_projection, removed) = complete_command(deadline, async {
         let result = async {
             let mut winners = Vec::with_capacity(count);
             let mut rows = 0u64;
@@ -253,12 +302,24 @@ unsafe fn ordinary_initial_prepare_impl(
                 });
             }
             if owners.next().is_some() { return Err("Unconsumed original ordinary owner".into()); }
+            let mut removed = Vec::new();
             let (prepared, rows) = if let Some((reference, bytes)) = original_base {
                 let base = read_original_ordinary_base(bytes, &reference).await.map_err(|error| error.to_string())?;
-                prepare_existing_with_frozen_stage_rows(operation, &root, &base,
-                    exact_digest32(reference.manifest_sha256.as_ref())?, bytes.len() as u64, &winners,
-                    schema_fence, fingerprint, final_uuid, u128::from(timestamp_ms) * 1_000_000,
-                    metadata_budget, frozen_rows.as_mut()).await.map_err(|error| error.to_string())?
+                let digest = exact_digest32(reference.manifest_sha256.as_ref())?;
+                let timestamp = u128::from(timestamp_ms) * 1_000_000;
+                if let Some((mode, ids)) = mapping {
+                    let result = ordinary_row_update::prepare_from_winners(mode, &root, &base, digest,
+                        bytes.len() as u64, &winners, ids, schema_fence, fingerprint, final_uuid, timestamp,
+                        metadata_budget).await.map_err(|error| error.to_string())?;
+                    removed = ordinary_row_update::removed_data_paths(&base, &result.0)
+                        .map_err(|error| error.to_string())?;
+                    if removed.len() > MAX_WIRE { return Err("Oversized retired DATA paths".into()); }
+                    result
+                } else {
+                    prepare_existing_with_frozen_stage_rows(operation, &root, &base, digest, bytes.len() as u64,
+                        &winners, schema_fence, fingerprint, final_uuid, timestamp, metadata_budget,
+                        frozen_rows.as_mut()).await.map_err(|error| error.to_string())?
+                }
             } else {
                 (prepare_initial_with_frozen_stage_rows(&root, &winners, schema_fence, fingerprint,
                     final_uuid, u128::from(timestamp_ms) * 1_000_000, metadata_budget, frozen_rows.as_mut())
@@ -288,7 +349,7 @@ unsafe fn ordinary_initial_prepare_impl(
                 }
             }
             let frozen = prepared.freeze_in_memory(metadata_budget).await.map_err(|error| error.to_string())?;
-            Ok::<_, String>((frozen, rows, observed_projection))
+            Ok::<_, String>((frozen, rows, observed_projection, removed))
         }.await;
         // Drain on both successful computation and a returned SDK error.
         // Failure remains the original non-success ABI outcome; it is not
@@ -301,6 +362,9 @@ unsafe fn ordinary_initial_prepare_impl(
         ptr::write(out_transaction, into_c_buffer(frozen.transaction_bytes));
         ptr::write(out_manifest, into_c_buffer(frozen.manifest_bytes));
         ptr::write(out_rows, rows);
+        if let Some((_, output)) = mutation {
+            ptr::write(output, into_c_buffer(removed));
+        }
         if let Some(digest) = observed_projection {
             ptr::copy_nonoverlapping(digest.as_ptr(), out_observed_projection_sha256, digest.len());
         }

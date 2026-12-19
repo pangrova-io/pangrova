@@ -60,6 +60,8 @@ message OrdinaryInitialCandidate {
   uint64 rows = 5;
   // Digest from the joined Native reread, not the digest supplied in the request.
   bytes observed_stage_projection_sha256 = 6;
+  // Original data members no longer referenced after whole-fragment replacement.
+  repeated string removed_data_paths = 7;
 }
 
 message OrdinaryPublicationCandidateSubmission {

@@ -2,6 +2,7 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
@@ -20,6 +21,7 @@ import java.util.UUID;
 @Internal
 public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
         List<Winner> winners, long timestampMs, Optional<ExactReceipt> baseManifest, LanceWriteOperation operation) {
+    public static final int MAX_MUTATION_ROWS = 4096;
     public static final int MAX_WINNERS = 256;
     public static final long MAX_METADATA_BYTES = 8L * 1024 * 1024;
     private static final long UUID_VERSION_MASK = 0xffffffffffff0fffL;
@@ -28,7 +30,12 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
     private static final long UUID_VARIANT = 0x8000000000000000L;
 
     public record Winner(TaskAttemptId attempt, List<ExactReceipt> data, ExactReceipt transaction, long rows,
-            long inputBytes) {
+            long inputBytes, List<Long> updatedRowIds) {
+        public Winner(TaskAttemptId attempt, List<ExactReceipt> data, ExactReceipt transaction, long rows,
+                long inputBytes) {
+            this(attempt, data, transaction, rows, inputBytes, List.of());
+        }
+
         public Winner(TaskAttemptId attempt, ExactReceipt data, ExactReceipt transaction, long rows,
                 long inputBytes) {
             this(attempt, List.of(data), transaction, rows, inputBytes);
@@ -37,6 +44,7 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
         public Winner {
             Objects.requireNonNull(attempt);
             data = List.copyOf(data);
+            updatedRowIds = List.copyOf(updatedRowIds);
             Objects.requireNonNull(transaction);
             if (rows < 0 || inputBytes < 0 || (rows == 0) != data.isEmpty()
                     || (rows == 0 && inputBytes != 0) || transaction.revision().sizeBytes() <= 0
@@ -57,6 +65,8 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
             case LANCE_WRITE_OPERATION_CREATE -> base.version() == 0;
             case LANCE_WRITE_OPERATION_APPEND -> base.version() > 0;
             case LANCE_WRITE_OPERATION_OVERWRITE -> base.version() > 0;
+            case LANCE_WRITE_OPERATION_UPDATE, LANCE_WRITE_OPERATION_MERGE -> base.version() > 0
+                    && StorageObjectScope.remoteProvider(base.datasetUri()).filter(StorageType.S3::equals).isPresent();
             default -> false;
         };
         if (!admitted || (base.version() == 0) != baseManifest.isEmpty()
@@ -73,6 +83,8 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
         var attempts = new HashSet<String>();
         var partitions = new HashSet<String>();
         var locations = new HashSet<String>();
+        var updated = new HashSet<Long>();
+        long written = 0;
         long totalMetadata = 0;
         int totalData = 0;
         if (baseManifest.isPresent()) {
@@ -83,13 +95,15 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
                     || receipt.revision().provider() != provider
                     || receipt.revision().sizeBytes() != accepted.manifestSize()
                     || !receipt.sha256().equals(HexFormat.of().formatHex(accepted.manifestSha256()))) {
-                throw new IllegalArgumentException("Ordinary APPEND differs from the exact accepted manifest");
+                throw new IllegalArgumentException("Ordinary write differs from the exact accepted manifest");
             }
             receipt.toMembershipReceipt(scope);
             locations.add(receipt.uri());
             totalMetadata = receipt.revision().sizeBytes();
         }
         for (var winner : winners) {
+            LanceOrdinaryTerminalWinners.requireUpdatedRows(operation, winner.rows(), winner.updatedRowIds(), updated);
+            written = Math.addExact(written, winner.rows());
             var attempt = winner.attempt();
             if (!attempt.getQueryOrJobId().equals(reservation.executionId()) || !attempts.add(attempt.getTaskId())
                     || !partitions.add(attempt.getStageId() + ":" + attempt.getPartitionId())) {
@@ -105,6 +119,9 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
             }
             totalMetadata = Math.addExact(totalMetadata, winner.transaction().revision().sizeBytes());
             totalData = Math.addExact(totalData, winner.data().size());
+        }
+        if (updated.size() > base.rows() || (updatesStableRows(operation) && written > MAX_MUTATION_ROWS)) {
+            throw new IllegalArgumentException("Ordinary mutation exceeds its accepted base or changed row bound");
         }
         if (totalMetadata > MAX_METADATA_BYTES || totalData > MAX_WINNERS) {
             throw new IllegalArgumentException("Ordinary publication exceeds the original bounded metadata cohort");
@@ -122,18 +139,29 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
         return "_transactions/" + reservation.base().version() + "-" + transactionId() + ".txn";
     }
 
+    public static boolean updatesStableRows(LanceWriteOperation operation) {
+        return operation == LanceWriteOperation.LANCE_WRITE_OPERATION_UPDATE
+                || operation == LanceWriteOperation.LANCE_WRITE_OPERATION_MERGE;
+    }
+
+    private boolean inheritsBase() {
+        return operation == LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND || updatesStableRows(operation);
+    }
+
     /** Physical ancestry is distinct from the exact snapshot used to fence a replacement. */
     public String inheritedMembership() {
-        return operation == LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+        return inheritsBase()
                 ? reservation.baseSnapshot().orElseThrow().membershipId() : "";
     }
 
     public long rows() {
-        return operation == LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+        return inheritsBase()
                 ? Math.addExact(reservation.base().rows(), appendedRows()) : appendedRows();
     }
 
+    /** A stable-row replacement keeps its original logical row, including a matched MERGE. */
     public long appendedRows() {
-        return winners.stream().mapToLong(Winner::rows).reduce(0, Math::addExact);
+        return winners.stream().mapToLong(winner -> winner.rows() - winner.updatedRowIds().size())
+                .reduce(0, Math::addExact);
     }
 }

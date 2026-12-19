@@ -16,14 +16,14 @@ use lance::{
 };
 use lance_file::{reader::FileReaderOptions, version::{ConcreteFileVersion, LanceFileVersion}};
 use lance_table::{
-    format::{pb, RowDatasetVersionMeta, RowIdMeta},
-    rowids::{read_row_ids, version::read_dataset_versions},
+    format::pb,
     transaction::{Operation, RewriteGroup, Transaction, TransactionBuilder},
 };
 use prost::Message;
 use object_store::ObjectStore;
 use crate::{
     modern_managed_read::CatalogReadResolver,
+    row_lineage::visit_inline_lineage,
     modern_snapshot_change::{build_ordinary_rewrite, PreparedSnapshotChange},
     private_generated_stage::{GeneratedStageOverlay, GeneratedStageStore},
 };
@@ -385,54 +385,6 @@ fn lineage(fragments: &[Fragment], version: u64, high_water: u64, budget: u64)
     Ok((count, hash.finalize().into()))
 }
 
-fn visit_inline_lineage(fragments: &[Fragment], version: u64, high_water: u64, budget: u64,
-    mut visit: impl FnMut(u64, u32, u64, u64, u64) -> Result<()>,
-) -> Result<u64> {
-    let metadata = MetadataReadBudget::new(budget);
-    let mut count = 0u64;
-    for fragment in fragments {
-        let rows = fragment.physical_rows.ok_or_else(|| invalid("Rewrite lacks physical rows"))? as u64;
-        if rows == 0 || rows > u32::MAX as u64 || fragment.files.len() != 1
-            || fragment.clustering_id.is_some() || !fragment.metadata.is_empty() || !fragment.overlays.is_empty()
-            || fragment.files.iter().any(|file| file.base_id.is_some()) {
-            return Err(invalid("Rewrite requires ordinary non-overlaid physical fragments"));
-        }
-        if fragment.files[0].file_version()? != ConcreteFileVersion::V2_0 {
-            return Err(invalid("Ordinary rewrite carrier must preserve V2.0"));
-        }
-        let (Some(RowIdMeta::Inline(ids)), Some(RowDatasetVersionMeta::Inline(created)),
-             Some(RowDatasetVersionMeta::Inline(updated))) = (
-                fragment.row_id_meta.as_ref(), fragment.created_at_version_meta.as_ref(),
-                fragment.last_updated_at_version_meta.as_ref()) else {
-            return Err(invalid("Rewrite requires original inline stable row lineage"));
-        };
-        metadata.charge(ids.len() as u64)?;
-        metadata.charge(created.len() as u64)?;
-        metadata.charge(updated.len() as u64)?;
-        let ids = read_row_ids(ids)?;
-        let created = read_dataset_versions(created)?;
-        let updated = read_dataset_versions(updated)?;
-        if ids.len() != rows || created.len() != rows || updated.len() != rows {
-            return Err(invalid("Rewrite lineage differs from physical row counts"));
-        }
-        let deleted = match fragment.deletion_file.as_ref() {
-            Some(deletion) if deletion.base_id.is_none() && deletion.is_inline() =>
-                Some(crate::row_visibility::read_manifest_inline_deletion(deletion, rows, version, &metadata)?),
-            Some(_) => return Err(invalid("Rewrite requires inline deletion metadata")),
-            None => None,
-        };
-        for (offset, ((id, first), last)) in ids.iter().zip(created.versions()).zip(updated.versions()).enumerate() {
-            if id >= high_water || first > last || last > version {
-                return Err(invalid("Rewrite contains unallocated stable row or version"));
-            }
-            if deleted.as_ref().is_some_and(|vector| vector.contains(offset as u32)) { continue; }
-            count = count.checked_add(1).ok_or_else(|| invalid("Rewrite visible row count overflow"))?;
-            visit(fragment.id, offset as u32, id, first, last)?;
-        }
-    }
-    Ok(count)
-}
-
 // First indexed rewrite proof preserves every visible row and both original
 // version markers. The bounded map is not used by ordinary unindexed rewrite.
 #[derive(Clone, Copy)]
@@ -481,7 +433,7 @@ fn indexed_rewrite_rejects_unproven_fragment_lineage() {
 #[cfg(test)]
 #[test]
 fn official_inline_lineage_proves_exact_address_transforms() {
-    use lance_table::format::DataFile;
+    use lance_table::format::{DataFile, RowDatasetVersionMeta, RowIdMeta};
     use lance_table::rowids::{write_row_ids, RowIdSequence, version::RowDatasetVersionSequence};
     fn fragment(id: u64, stable_ids: &[u64], updated: &[u64]) -> Fragment {
         let mut fragment = Fragment::new(id).with_physical_rows(stable_ids.len());

@@ -456,6 +456,9 @@ enum LanceWriteOperation {
   LANCE_WRITE_OPERATION_CREATE = 1;
   LANCE_WRITE_OPERATION_APPEND = 2;
   LANCE_WRITE_OPERATION_OVERWRITE = 3;
+  // Stable mutations use ordinary staged files but never overwrite the parent.
+  LANCE_WRITE_OPERATION_UPDATE = 4;
+  LANCE_WRITE_OPERATION_MERGE = 5;
 }
 
 message LanceWriteBinding {

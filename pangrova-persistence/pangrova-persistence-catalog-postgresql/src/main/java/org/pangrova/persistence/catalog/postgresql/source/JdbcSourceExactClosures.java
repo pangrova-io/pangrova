@@ -124,14 +124,15 @@ final class JdbcSourceExactClosures {
     static void admitOriginalOrdinary(Connection connection,
             org.pangrova.protocol.catalog.LanceOrdinaryPublicationInvocation original,
             PreparedSourcePublication prepared, ExactReceipt manifest, long count, String dataSha256,
-            Iterator<Required> selected, Iterator<ExactReceipt> receipts, byte[] joinedCandidateSha256)
-            throws SQLException {
+            Iterator<Required> selected, Iterator<ExactReceipt> receipts, byte[] joinedCandidateSha256,
+            List<String> removedDataPaths) throws SQLException {
         var reservation = original.publication().reservation();
         requireTransaction(connection);
         String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
         requireAcceptedBase(connection, reservation);
         if (StorageObjectScope.remoteProvider(reservation.base().datasetUri()).isEmpty()
                 || !inheritance.equals(original.publication().inheritedMembership())
+                || (inheritance.isEmpty() && !removedDataPaths.isEmpty())
                 || !enrolled(connection, reservation) || !prepared.inheritedMembership().equals(inheritance)
                 || !manifest.uri().equals(reservation.base().datasetUri() + "/" + reservation.manifestRelativePath())
                 || manifest.revision().provider()
@@ -161,19 +162,23 @@ final class JdbcSourceExactClosures {
             }
             // The new SDK transaction contributes only newly closed elected files. Old members are
             // copied by their original receipt references, never re-observed or physically duplicated.
+            long retained = Math.subtractExact(old.dataObjects(), removedDataPaths.size());
             var priorSealed = alreadySealed(connection, reservation.fingerprint(), original.issuance(),
                     joinedCandidateSha256);
             if (!priorSealed) {
                 insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(), manifest);
                 try (var insert = connection.prepareStatement("""
                         INSERT INTO managed_source_exact_closure_members(fingerprint,relative_path,receipt_fingerprint)
-                        SELECT ?,relative_path,receipt_fingerprint FROM managed_source_exact_closure_members
-                        WHERE fingerprint=?
+                        SELECT ?,m.relative_path,m.receipt_fingerprint FROM managed_source_exact_closure_members m
+                        JOIN managed_source_prepare_invocations i ON i.invocation_id=? AND i.fingerprint=?
+                        WHERE m.fingerprint=? AND m.relative_path<>ALL(i.removed_data_paths)
                         """)) {
                     insert.setString(1, reservation.fingerprint());
-                    insert.setString(2, inheritance);
-                    if (insert.executeLargeUpdate() != old.dataObjects()) {
-                        throw new IllegalStateException("Original APPEND inherited count differs");
+                    insert.setString(2, original.issuance().invocationId());
+                    insert.setString(3, reservation.fingerprint());
+                    insert.setString(4, inheritance);
+                    if (insert.executeLargeUpdate() != retained) {
+                        throw new IllegalStateException("Original ordinary inherited count differs");
                     }
                 }
             } else {
@@ -199,8 +204,8 @@ final class JdbcSourceExactClosures {
             };
             verifyClosure(reservation, selected, added, count, dataSha256);
             var complete = retainedMembership(connection, reservation);
-            if (complete.objectCount(scope(reservation)) != Math.addExact(old.dataObjects(), count)) {
-                throw new IllegalStateException("Original APPEND complete exact member count differs");
+            if (complete.objectCount(scope(reservation)) != Math.addExact(retained, count)) {
+                throw new IllegalStateException("Original ordinary complete exact member count differs");
             }
             if (!priorSealed) {
                 insertSeal(connection, reservation, original.issuance(), joinedCandidateSha256,
@@ -641,8 +646,8 @@ final class JdbcSourceExactClosures {
                                 row.getString("exact_revision_scope_sha256"))) {
                     throw new IllegalArgumentException("Exact source closure differs from original reservation");
                 }
-                // The trusted write reservation records physical inheritance
-                // only for APPEND. OVERWRITE retains a read/CAS base, not data.
+                // APPEND and stable-row replacements inherit the accepted data receipts.
+                // OVERWRITE uses the accepted snapshot only as its read and CAS fence.
                 String inheritance = java.util.Objects.toString(row.getString("inherited_membership"), "");
                 if (!inheritance.isEmpty() && !sameMembership(inheritance, baseMembership(reservation))) {
                     throw new IllegalArgumentException("Exact source closure differs from original physical ancestry");

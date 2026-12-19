@@ -69,6 +69,7 @@ public final class AstToSqlNodeConverter {
 
     private static final SqlParserPos POS = SqlParserPos.ZERO;
     private final boolean snapshotSelectorsBound;
+    private final boolean mergeInput;
     private final java.util.function.Consumer<org.pangrova.parser.api.ast.SystemTableReference> metadataRelation;
 
     public AstToSqlNodeConverter() {
@@ -77,6 +78,13 @@ public final class AstToSqlNodeConverter {
 
     AstToSqlNodeConverter(boolean snapshotSelectorsBound,
             java.util.function.Consumer<org.pangrova.parser.api.ast.SystemTableReference> metadataRelation) {
+        this(snapshotSelectorsBound, metadataRelation, false);
+    }
+
+    private AstToSqlNodeConverter(boolean snapshotSelectorsBound,
+            java.util.function.Consumer<org.pangrova.parser.api.ast.SystemTableReference> metadataRelation,
+            boolean mergeInput) {
+        this.mergeInput = mergeInput;
         this.snapshotSelectorsBound = snapshotSelectorsBound;
         this.metadataRelation = java.util.Objects.requireNonNull(metadataRelation);
     }
@@ -95,6 +103,11 @@ public final class AstToSqlNodeConverter {
         if (stmt instanceof CteQuery cte) return convertCteQuery(cte);
         if (stmt instanceof SetQuery sq) return convertSetQuery(sq);
         if (stmt instanceof Query q) return convertQuery(q);
+        if (stmt instanceof org.pangrova.parser.api.ast.statement.dml.MergeStatement) {
+            // Carry the restriction into every nested source before conversion can erase TABLESAMPLE.
+            return new AstToSqlNodeConverter(snapshotSelectorsBound, metadataRelation, true)
+                    .extensionConverter.convert(stmt);
+        }
         return extensionConverter.convert(stmt);
     }
 
@@ -237,6 +250,10 @@ public final class AstToSqlNodeConverter {
     }
 
     SqlNode convertTableRef(TableRef ref) {
+        if (mergeInput && ref.tableSample().isPresent()) {
+            throw new PlannerException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
+                    "MERGE cannot use a TABLESAMPLE source without an exact sampling plan");
+        }
         if (ref.isValues()) {
             var valuesTable = ref.valuesTable().orElseThrow();
             SqlNode[] rows = valuesTable.rows().stream()

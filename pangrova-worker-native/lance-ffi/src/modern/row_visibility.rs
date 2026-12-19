@@ -142,6 +142,47 @@ pub(crate) fn read_manifest_inline_deletion(
     decode_bitmap(bytes, expected, physical_rows)
 }
 
+/// Add only approved live offsets to a partial fragment. An external vector
+/// would need another retained object and is outside this mutation contract.
+#[cfg(any(feature = "official-candidate", all(feature = "ordinary-row-delete", feature = "qualification")))]
+pub(crate) async fn extend_inline_deletion(
+    local: &lance_io::object_store::ObjectStore, fragment_id: u64, version: u64,
+    before: &DeletionVector, offsets: &[u32], max_inline_bytes: usize, budget: &mut u64,
+) -> Result<DeletionFile> {
+    use lance_table::io::deletion::write_deletion_file;
+    let root = object_store::path::Path::from("inline");
+    let count = before.len().checked_add(offsets.len())
+        .ok_or_else(|| invalid("Row delete count overflow"))?;
+    let mut bitmap = RoaringBitmap::from(before);
+    bitmap.extend(offsets.iter().copied());
+    let size = bitmap.serialized_size();
+    if bitmap.len() != count as u64 || size > max_inline_bytes || size as u64 > *budget {
+        return Err(invalid("Row deletion requires an external deletion-vector allocation"));
+    }
+    *budget -= size as u64;
+    let after = write_deletion_file(
+        &root, fragment_id, version, &DeletionVector::Bitmap(bitmap.clone()), local, size,
+    ).await?.ok_or_else(|| invalid("SDK did not return the inline deletion vector"))?;
+    after.validate_location()?;
+    if !after.is_inline()
+        || after.num_deleted_rows != Some(count)
+        || after.inline.as_ref().map(|bytes| bytes.len()) != Some(size)
+    {
+        return Err(invalid("SDK deletion receipt differs from the original selection"));
+    }
+    // Read the actual SDK inline carrier, not merely its reported
+    // length/cardinality. This is ordinary selected-row semantics.
+    let encoded = after.inline.as_ref()
+        .ok_or_else(|| invalid("SDK inline deletion carrier is missing"))?;
+    let mut cursor = std::io::Cursor::new(encoded.as_ref());
+    let decoded = RoaringBitmap::deserialize_from(&mut cursor)
+        .map_err(|_| invalid("SDK inline deletion bitmap could not be read"))?;
+    if cursor.position() != encoded.len() as u64 || decoded != bitmap {
+        return Err(invalid("SDK inline deletion carrier differs from selected stable rows"));
+    }
+    Ok(after)
+}
+
 /// Every partition page must choose the same evidence mode. Never report
 /// some partitions as visible and others as physical for the same snapshot.
 /// Manifest-only enumeration can prove inline, but not external carriers.

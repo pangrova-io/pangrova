@@ -51,6 +51,9 @@ final class DmlOperationConverter {
         LOG.debug("event=convert_table_modify operation={} table={}",
                 modify.getOperation(), PlanTable.require(modify)
                         .getQualifiedName());
+        if (PlanTable.usesStableRowUpdate(modify)) {
+            return visitFn.apply(StableRowMutation.input(modify));
+        }
         if (modify.getOperation() == org.apache.calcite.rel.core.TableModify.Operation.MERGE) {
             return convertMerge(modify);
         }

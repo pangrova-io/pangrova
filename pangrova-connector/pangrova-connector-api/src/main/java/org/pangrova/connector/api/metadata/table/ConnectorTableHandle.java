@@ -146,6 +146,9 @@ public interface ConnectorTableHandle {
     /** Row mutations must preserve logical row IDs even when the physical file changes. */
     default boolean requiresStableRowIdentity() { return false; }
 
+    /** Updates are bound to authenticated logical row IDs from the exact selected snapshot. */
+    default boolean supportsStableRowUpdate() { return false; }
+
     /** Matched rows are the complete physical previous rows selected by the protected predicate. */
     default DeleteMutationMode plannedDeleteMode() { return DeleteMutationMode.COPY_ON_WRITE; }
 

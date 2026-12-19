@@ -4,6 +4,9 @@ import org.pangrova.planner.analysis.GeneratedSynchronousInsertProof;
 import org.pangrova.planner.substrait.CompiledScanSchemas;
 
 import io.substrait.proto.NamedStruct;
+import io.substrait.proto.Type;
+import org.pangrova.planner.metadata.PlanTable;
+import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.coordinator.query.execution.security.SecurityPolicyApplier.ObservedPlan;
 import org.pangrova.parser.api.ast.InsertStatement;
 import org.pangrova.parser.api.ast.Statement;
@@ -65,6 +68,13 @@ public record WritePolicyObservation(List<TablePermission> reads, Set<Privilege>
                 throw new IllegalArgumentException("Ambiguous compiled source table identity");
             }
         }
+        var declaration = observed.plan().dmlWriteTarget().flatMap(DmlWriteTarget::declaration)
+                .orElseThrow(() -> new org.pangrova.security.api.exception.AccessDeniedException(
+                        "Write target lacks its compiled connector declaration"));
+        boolean stable = observed.plan().usesStableRowUpdate();
+        if (stable && !schemas.containsKey(declaration.table().toString())) {
+            throw new AccessDeniedException("Stable update lacks its protected target scan");
+        }
         var logicalByPhysical = observed.plan().physicalToLogicalDynamicTables();
         List<TablePermission> reads = new ArrayList<>();
         schemas.forEach((name, bytes) -> {
@@ -73,11 +83,12 @@ public record WritePolicyObservation(List<TablePermission> reads, Set<Privilege>
                 var policies = observed.policies().get(name);
                 // Policy masks are keyed by top-level SDK columns, unlike flattened nested schema names.
                 Set<String> columns = policies.columnMasks().keySet();
-                if (columns.isEmpty() || schema.getStruct().getTypesCount() != columns.size()) {
+                var scan = java.util.Objects.requireNonNull(tables.get(name));
+                boolean target = stable && declaration.table().equals(scan);
+                if (columns.isEmpty() || !matchesDeclaredColumns(schema, columns, target)) {
                     throw new org.pangrova.security.api.exception.AccessDeniedException(
                             "Write read columns lack exact policy evidence");
                 }
-                var scan = java.util.Objects.requireNonNull(tables.get(name));
                 // A rewritten Dynamic Table scan defers to its logical identity, exactly as
                 // a query read does; the physical generation is never an authorization subject.
                 reads.add(new TablePermission(logicalByPhysical.getOrDefault(scan, scan), columns,
@@ -86,14 +97,26 @@ public record WritePolicyObservation(List<TablePermission> reads, Set<Privilege>
                 throw new IllegalArgumentException("Compiled write schema is malformed", exception);
             }
         });
-        var declaration = observed.plan().dmlWriteTarget().flatMap(DmlWriteTarget::declaration)
-                .orElseThrow(() -> new org.pangrova.security.api.exception.AccessDeniedException(
-                        "Write target lacks its compiled connector declaration"));
         return new WritePolicyObservation(reads, actions(statement), declaration,
                 input.synchronousInsert());
     }
 
-    private static Set<Privilege> actions(Statement statement) {
+    // The logical row ID is attached after policy application and must never become a grantable column.
+    private static boolean matchesDeclaredColumns(NamedStruct schema, Set<String> columns, boolean stableTarget) {
+        int width = schema.getStruct().getTypesCount();
+        if (width != columns.size() + (stableTarget ? 1 : 0)
+                || columns.stream().anyMatch(PlanTable.STABLE_ROW_ID::equalsIgnoreCase)) {
+            return false;
+        }
+        if (!stableTarget) return true;
+        var names = org.pangrova.protocol.substrait.SubstraitRelationLayout.topLevelNames(schema);
+        var identity = schema.getStruct().getTypes(width - 1);
+        return !names.isEmpty() && PlanTable.STABLE_ROW_ID.equals(names.get(names.size() - 1))
+                && Set.copyOf(names.subList(0, names.size() - 1)).equals(columns)
+                && identity.hasI64() && identity.getI64().getNullability() == Type.Nullability.NULLABILITY_REQUIRED;
+    }
+
+    static Set<Privilege> actions(Statement statement) {
         if (statement instanceof InsertStatement || statement instanceof InsertSelectStatement
                 || statement instanceof InsertOverwriteStatement) {
             return Set.of(Privilege.INSERT);

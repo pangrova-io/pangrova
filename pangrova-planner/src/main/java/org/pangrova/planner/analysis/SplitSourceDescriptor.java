@@ -21,17 +21,32 @@ import java.util.Optional;
  * @param tableColumns  column names visible in this table scan
  * @param readBinding   selected connector source shared by planning and split enumeration;
  *                      empty only for descriptors without a metadata-backed planning table
+ * @param stableRowId whether the protected target stage must read its original internal row ID
  */
 public record SplitSourceDescriptor(
         PlanningRelationAuthority relationAuthority,
         Constraint constraint,
         List<String> tableColumns,
-        Optional<ConnectorReadSelection> readBinding) {
+        Optional<ConnectorReadSelection> readBinding,
+        boolean stableRowId) {
+
+    public SplitSourceDescriptor(PlanningRelationAuthority relationAuthority, Constraint constraint,
+            List<String> tableColumns, Optional<ConnectorReadSelection> readBinding) {
+        this(relationAuthority, constraint, tableColumns, readBinding, false);
+    }
 
     public SplitSourceDescriptor {
         java.util.Objects.requireNonNull(relationAuthority, "relationAuthority");
         tableColumns = tableColumns != null ? List.copyOf(tableColumns) : List.of();
         java.util.Objects.requireNonNull(readBinding, "readBinding");
+        if (stableRowId) {
+            var selected = readBinding.orElseThrow();
+            if (relationAuthority.relation().metadataKind().isPresent() || selected.snapshotId().isEmpty()
+                    || !selected.handle().supportsStableRowUpdate() || selected.handle().incrementalRange().isPresent()
+                    || !selected.declaration().requireExactDeclaration().columns().equals(tableColumns)) {
+                throw new IllegalArgumentException("Stable row ID requires an exact protected target scan");
+            }
+        }
         if (relationAuthority.relation().metadataKind().isPresent()) {
             var declaration = readBinding.orElseThrow(() ->
                     new IllegalArgumentException("Metadata split requires its compiled selection"));
@@ -49,7 +64,7 @@ public record SplitSourceDescriptor(
 
     /** Constraint replacement never loses the original typed source authority. */
     public SplitSourceDescriptor withConstraint(Constraint selected) {
-        return new SplitSourceDescriptor(relationAuthority, selected, tableColumns, readBinding);
+        return new SplitSourceDescriptor(relationAuthority, selected, tableColumns, readBinding, stableRowId);
     }
 
     /**

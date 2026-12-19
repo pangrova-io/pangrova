@@ -32,7 +32,7 @@ use crate::{
     exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget},
     joined_owner::JoinedReadTask,
     physical_file::{legacy_digest, read_visible_blob_row, METADATA_BUDGET},
-    reader_output::{ExportedBatch, ReadProgress, ROW_POSITION},
+    reader_output::{ExportedBatch, ReadProgress, ROW_POSITION, STABLE_ROW_ID},
     row_lineage::{
         require_readable_fragments, PartitionVisibility, StableRowScope, MAX_PARTITION_ROWS,
     },
@@ -1496,6 +1496,44 @@ impl BlobRead {
     }
 }
 
+/// The visibility page contains physical offsets. Resolve them in order against the
+/// selected fragment, including gaps left by deletes and IDs moved by compaction.
+fn projected_row_ids(sequence: &lance_table::rowids::RowIdSequence, offsets: &[u32],
+    next_id: u64, remaining: usize) -> Result<ArrayRef> {
+    if offsets.len() > remaining / std::mem::size_of::<i64>()
+        || offsets.windows(2).any(|pair| pair[0] >= pair[1])
+        || offsets.last().is_some_and(|last| u64::from(*last) >= sequence.len())
+    {
+        return Err(invalid("Invalid or over-budget stable row selection"));
+    }
+    let mut ids = Vec::with_capacity(offsets.len());
+    for id in sequence.select(offsets.iter().map(|offset| *offset as usize)) {
+        if id >= next_id {
+            return Err(invalid("Unallocated stable row identity"));
+        }
+        ids.push(i64::try_from(id).map_err(|_| invalid("Stable row identity exceeds BIGINT"))?);
+    }
+    if ids.len() != offsets.len() {
+        return Err(invalid("Incomplete stable row selection"));
+    }
+    Ok(Arc::new(Int64Array::from(ids)))
+}
+
+#[test]
+fn projected_rows_preserve_physical_order_and_reject_unowned_ids() {
+    use lance_table::rowids::RowIdSequence;
+    let ids = RowIdSequence::try_from_iter([77, 2, 11, 4].into_iter()).unwrap();
+    let result = projected_row_ids(&ids, &[0, 2], 78, 16).unwrap();
+    assert_eq!(result.as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), &[77, 11]);
+    assert!(projected_row_ids(&ids, &[0, 2], 78, 15).is_err());
+    assert!(projected_row_ids(&ids, &[0, 0], 78, 16).is_err());
+    assert!(projected_row_ids(&ids, &[2, 0], 78, 16).is_err());
+    assert!(projected_row_ids(&ids, &[4], 78, 16).is_err());
+    assert!(projected_row_ids(&ids, &[0], 77, 16).is_err());
+    let high = RowIdSequence::try_from_iter([1u64 << 63].into_iter()).unwrap();
+    assert!(projected_row_ids(&high, &[0], u64::MAX, 8).is_err());
+}
+
 /// Private counterpart of the opaque LanceCReader's single-partition shape:
 /// schema, projection before first read, bounded next, EOF, close by drop.
 /// It uses the same Arrow C Data ownership and terminal-failure state.
@@ -1503,6 +1541,7 @@ struct PartitionProjection {
     columns: Vec<String>,
     schema: SchemaRef,
     ordinary: Option<OpenedFragmentProjection>,
+    stable_ids: Option<lance_table::rowids::RowIdSequence>,
 }
 
 /// One exact SDK-derived storage requirement for the selected fragment.
@@ -1659,7 +1698,7 @@ impl PartitionReader {
         let ordinary: Vec<_> = columns
             .iter()
             .copied()
-            .filter(|column| *column != ROW_POSITION)
+            .filter(|column| !matches!(*column, ROW_POSITION | STABLE_ROW_ID))
             .collect();
         let logical = &self.session.manifest.schema;
         if logical
@@ -1671,6 +1710,14 @@ impl PartitionReader {
                 "Manifest schema collides with reserved Native physical position",
             ));
         }
+        if columns.contains(&STABLE_ROW_ID)
+            && (!self.session.manifest.uses_stable_row_ids()
+                || logical.fields.iter().any(|field| field.name == STABLE_ROW_ID)
+                || !matches!(self.fragment().row_id_meta.as_ref(),
+                    Some(lance_table::format::RowIdMeta::Inline(_))))
+        {
+            return Err(invalid("Stable mutation projection requires unambiguous inline row identity"));
+        }
         if !ordinary.is_empty() {
             select_schema(&self.session.manifest, &ordinary)?;
         }
@@ -1678,8 +1725,8 @@ impl PartitionReader {
         let fields = columns
             .iter()
             .map(|name| {
-                if *name == ROW_POSITION {
-                    Ok(Field::new(ROW_POSITION, DataType::Int64, false))
+                if matches!(*name, ROW_POSITION | STABLE_ROW_ID) {
+                    Ok(Field::new(*name, DataType::Int64, false))
                 } else {
                     Ok(accepted.field_with_name(name)?.clone())
                 }
@@ -1716,7 +1763,7 @@ impl PartitionReader {
         self.projected_schema(&names)?;
         let ordinary = names
             .into_iter()
-            .filter(|name| *name != ROW_POSITION)
+            .filter(|name| !matches!(*name, ROW_POSITION | STABLE_ROW_ID))
             .collect::<Vec<_>>();
         let manifest = &self.session.manifest;
         let fragment = self.fragment();
@@ -1778,7 +1825,7 @@ impl PartitionReader {
         let ordinary = names
             .iter()
             .copied()
-            .filter(|name| *name != ROW_POSITION)
+            .filter(|name| !matches!(*name, ROW_POSITION | STABLE_ROW_ID))
             .collect::<Vec<_>>();
         let ordinary = if ordinary.is_empty() {
             None
@@ -1802,10 +1849,25 @@ impl PartitionReader {
                 .await?,
             )
         };
+        let stable_ids = if names.contains(&STABLE_ROW_ID) {
+            let fragment = self.fragment();
+            let Some(lance_table::format::RowIdMeta::Inline(bytes)) = fragment.row_id_meta.as_ref() else {
+                return Err(invalid("Mutation projection lost its inline stable row IDs"));
+            };
+            self.metadata.charge(bytes.len() as u64)?;
+            let sequence = lance_table::rowids::read_row_ids(bytes)?;
+            if Some(sequence.len()) != fragment.physical_rows.map(|count| count as u64) {
+                return Err(invalid("Stable row IDs differ from accepted physical row count"));
+            }
+            Some(sequence)
+        } else {
+            None
+        };
         Ok(PartitionProjection {
             columns,
             schema,
             ordinary,
+            stable_ids,
         })
     }
 
@@ -1871,13 +1933,22 @@ impl PartitionReader {
                     .map_or(0, |array| array.get_array_memory_size()),
             )
             .ok_or_else(|| invalid("Physical position allocation exceeds decoded byte budget"))?;
+        let stable_ids = projection.stable_ids.as_ref().map(|sequence| {
+            projected_row_ids(sequence, page.offsets(), self.session.manifest.next_row_id, remaining)
+        }).transpose()?;
+        let remaining = remaining
+            .checked_sub(stable_ids.as_ref().map_or(0, |array| array.get_array_memory_size()))
+            .ok_or_else(|| invalid("Stable row identity exceeds decoded byte budget"))?;
         let batch = match &projection.ordinary {
             None => None,
             Some(plan) => Some(plan.read_ordered(&page, remaining).await?),
         };
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(columns.len());
         for column in columns {
-            if column == ROW_POSITION {
+            if column == STABLE_ROW_ID {
+                arrays.push(stable_ids.as_ref()
+                    .ok_or_else(|| invalid("Missing accepted stable row IDs"))?.clone());
+            } else if column == ROW_POSITION {
                 arrays.push(
                     position
                         .as_ref()

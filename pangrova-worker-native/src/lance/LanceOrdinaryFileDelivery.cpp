@@ -170,7 +170,8 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
           (original.operation() == pb::LANCE_WRITE_OPERATION_CREATE && original.expected_read_version() == 0 &&
               !original.has_base_snapshot() && !file.has_base_manifest()) ||
           ((original.operation() == pb::LANCE_WRITE_OPERATION_APPEND ||
-              ordinaryReplacement(original, ordinaryFileProvider(storage))) &&
+              ordinaryReplacement(original, ordinaryFileProvider(storage)) ||
+              ordinaryRowMutation(original, ordinaryFileProvider(storage))) &&
               original.expected_read_version() > 0 &&
               original.has_base_snapshot() && file.has_base_manifest() &&
               original.base_snapshot().version() == original.expected_read_version() &&

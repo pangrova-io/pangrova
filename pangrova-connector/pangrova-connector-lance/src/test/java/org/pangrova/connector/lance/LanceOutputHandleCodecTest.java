@@ -117,11 +117,48 @@ class LanceOutputHandleCodecTest {
     }
 
     @Test
+    void stableMutationReopensOnlyWithItsExactVersionAndOrdinaryS3Revision() {
+        var definition = table("tenant-1", "replacements");
+        assertThat(definition.supportsStableRowUpdate()).isFalse();
+        var table = new LanceTableHandle(definition.catalog(), definition.tenantId(), definition.table(),
+                definition.tableId(), definition.datasetUri(), definition.columns(), definition.properties(),
+                definition.schemaFence(), 1, 2, 3);
+        assertThat(table.supportsStableRowUpdate()).isTrue();
+        var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment(table.catalog(), "instance", 1);
+        String membership = "a".repeat(64);
+        String scope = "b".repeat(64);
+        String manifest = "_pangrova/prepared/" + membership + ".manifest";
+        var base = new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(deployment, table.tenantId(),
+                table.tableId(), 1, table.datasetUri(), 1, manifest, new byte[32], new byte[32], 7,
+                "V2", membership, 1, scope);
+        var revision = new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.S3,
+                scope, "replacements.lance/" + manifest, "exact-parent-version", 7);
+        var limits = LanceOutputHandle.newOrdinaryLimits();
+        var codec = new LanceOutputHandleCodec();
+        for (var operation : List.of(NativeWriteOperation.UPDATE, NativeWriteOperation.MERGE)) {
+            var allocation = new NativeWriteAllocation(table.datasetUri(), operation, 1, table.schemaFence(),
+                    "write-1", "staging/write-1", "generation-1", List.of("id"));
+            var output = new LanceOutputHandle(table, allocation, operation.name(), base, null, revision, limits);
+            var decoded = (LanceOutputHandle) codec.deserialize(1, codec.serialize(output));
+            assertThat(decoded.writeMode()).isEqualTo(operation.name());
+            assertThat(decoded.nativeDatasetFileBaseRevision()).contains(revision);
+            assertThat(decoded.nativeDatasetFileLimits()).contains(limits);
+            assertThatThrownBy(() -> new LanceOutputHandle(table, allocation, "OVERWRITE", base, null,
+                    revision, limits)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> new LanceOutputHandle(table, allocation, operation.name(), base, null,
+                    null, limits)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> new LanceOutputHandle(table, allocation, operation.name(), base, null,
+                    revision, null)).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void ordinaryExistingOssReplacementPreservesItsExactParentThroughSerialization() {
         var table = new LanceTableHandle("lance_catalog", "tenant-1", new SchemaTableName("db", "records"),
                 "table-1", "oss://warehouse/table-1.lance",
                 List.of(LanceColumn.from(new ConnectorTableMetadata.Column("id", PangrovaType.INTEGER))),
                 Map.of(), new byte[32], 1, 2, 3);
+        assertThat(table.supportsStableRowUpdate()).isFalse();
         var allocation = new NativeWriteAllocation(table.datasetUri(), NativeWriteOperation.OVERWRITE, 1,
                 table.schemaFence(), "write-1", "staging/write-1", "generation-1", List.of("id"));
         String membership = "a".repeat(64);

@@ -99,8 +99,12 @@ public final class MetadataResolvedTable extends AbstractTable {
 
     @Override
     public RelDataType getRowType(RelDataTypeFactory typeFactory) {
-        return org.pangrova.planner.type.ConnectorColumnTypeMapper.rowType(declaration().typedColumns(),
-                typeFactory);
+        var columns = declaration().typedColumns();
+        if (columns.stream().anyMatch(column -> org.pangrova.planner.metadata.PlanTable.STABLE_ROW_ID
+                .equalsIgnoreCase(column.name()))) {
+            throw new IllegalArgumentException("A declared column cannot replace the internal stable row identity");
+        }
+        return org.pangrova.planner.type.ConnectorColumnTypeMapper.rowType(columns, typeFactory);
     }
 
     @Override

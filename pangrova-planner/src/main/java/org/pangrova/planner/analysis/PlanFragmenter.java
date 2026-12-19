@@ -152,7 +152,7 @@ final class PlanFragmenter {
         // cannot read the source of an insert-only MERGE.
         if (modify.getOperation() == TableModify.Operation.MERGE
                 && PlanTable.mergeMutationMode(modify) != MergeMutationMode.ORDERED_ACTIONS
-                && !PlanTable.requiresStableRowIdentity(modify)) {
+                && !PlanTable.requiresStableRowIdentity(modify) && !PlanTable.usesStableRowUpdate(modify)) {
             return FragmentContext.gatherMergeInputs(modify);
         }
         if (modify.getOperation() != TableModify.Operation.INSERT) return root;
@@ -222,6 +222,9 @@ final class PlanFragmenter {
             // A correlated subtree cannot be split before its outer-row
             // binding has been turned into an ordinary join condition.
             boolean correlatedExecution = containsCorrelatedExecution(root);
+            if (correlatedExecution && root instanceof TableModify modify && PlanTable.usesStableRowUpdate(modify)) {
+                throw new IllegalArgumentException("Stable row updates cannot own correlated source reads");
+            }
             liveRead = !correlatedExecution && !(root instanceof TableModify) && !needsRetrievalReducer
                     && terminalPurpose == StageTerminalPurpose.QUERY_RESULT;
             if (!correlatedExecution) {
@@ -249,6 +252,10 @@ final class PlanFragmenter {
         // rows before the single fenced writer evaluates the merge actions.
         private static RelNode isolateMutationReads(RelNode root) {
             if (!(root instanceof TableModify modify)) return root;
+            if (PlanTable.usesStableRowUpdate(modify)) {
+                return org.pangrova.planner.substrait.StableRowMutation.stage((LogicalTableModify) modify,
+                        source -> enforceDistribution(source, PangrovaDistribution.SINGLETON));
+            }
             RelNode input = modify.getInput();
             if (modify.getOperation() == TableModify.Operation.DELETE
                     && PlanTable.deleteMutationMode(modify).selectsMatches()) {

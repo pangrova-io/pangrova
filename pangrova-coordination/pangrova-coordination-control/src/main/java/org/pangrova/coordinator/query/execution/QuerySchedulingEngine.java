@@ -244,9 +244,18 @@ final class QuerySchedulingEngine {
                         || ctx.vectorSearchNode().isPresent() || ctx.rerankerPlan().isPresent())) {
             throw new IllegalStateException("Frozen FILE intent requires its original relational Native INSERT");
         }
+        if (plannedQuery.usesStableRowUpdate()) {
+            if (materialization.isPresent() || originalInput.isPresent() || ctx.rerankerPlan().isPresent()
+                    || ctx.vectorSearchNode().isPresent() || session.internalMaterializationExecution()
+                    || session.stageImportWrite().isPresent()) {
+                throw new IllegalArgumentException("Stable row updates require an ordinary protected statement");
+            }
+            StableRowUpdateAdmission.requireStatement(write, statement);
+        }
         var admitted = ensureWriteContextRegistered(
                 session, write, materialization, originalInput,
-                statement instanceof MergeStatement ? Optional.of(plannedQuery) : Optional.empty());
+                statement instanceof MergeStatement || plannedQuery.usesStableRowUpdate()
+                        ? Optional.of(plannedQuery) : Optional.empty());
         var registered = writeCommitTracker.peekWriteState(session.queryId());
         if (registered == null) {
             throw new IllegalStateException("Distributed write output handle is not registered: " + session.queryId());
@@ -283,7 +292,7 @@ final class QuerySchedulingEngine {
 
     private Optional<MaterializationScanScope> ensureWriteContextRegistered(QuerySession session,
             DmlWriteContext dmlCtx, Optional<MaterializationInsertAdmission.Prepared> materialization,
-            Optional<OriginalInputInsertAdmission> originalInput, Optional<PlannedQuery> merge) {
+            Optional<OriginalInputInsertAdmission> originalInput, Optional<PlannedQuery> mutation) {
         if (materialization.isPresent() && (!session.internalMaterializationExecution()
                 || !"INSERT".equals(dmlCtx.writeMode()) || session.stageImportWrite().isPresent())) {
             throw new IllegalArgumentException("Materialization admission requires its actual internal INSERT");
@@ -323,7 +332,12 @@ final class QuerySchedulingEngine {
                     catalog, schema, table);
             var tableHandle = org.pangrova.metadata.resolution.ConnectorTableLookup
                     .requireTableHandle(metadata, connectorSession, qualifiedName);
-            merge.ifPresent(compiled -> compiled.requireCurrentMergeTarget(tableHandle));
+            var stableUpdate = mutation.filter(PlannedQuery::usesStableRowUpdate)
+                    .map(plan -> StableRowUpdateAdmission.bind(plan, dmlCtx, tableHandle,
+                            session.tenantId(), metadata, connectorSession));
+            if (stableUpdate.isEmpty()) {
+                mutation.ifPresent(compiled -> compiled.requireCurrentMergeTarget(tableHandle));
+            }
             tableControl.requireManagedForWrite(catalog, schema, table, dmlCtx.writeMode(),
                     tableControl.enforcing()
                             ? resolveTableIdentity(metadata, connectorSession, tableHandle)
@@ -340,14 +354,14 @@ final class QuerySchedulingEngine {
                 input.require(session, targetTable, dmlCtx.writeMode(), dmlCtx.partitionSpec());
                 return input;
             }));
-            boolean sdkWrite = materialization.isEmpty() && admittedInput.isEmpty()
+            boolean sdkWrite = stableUpdate.isEmpty() && materialization.isEmpty() && admittedInput.isEmpty()
                     && qualifiedOriginalWrite(session, dmlCtx, catalogHandle, metadata, connectorSession, tableHandle);
             if (dmlCtx.realtimeCreate().isPresent()
                     && (sdkWrite || materialization.isPresent() || admittedInput.isPresent())) {
                 throw new IllegalStateException("Original realtime CREATE requires its ordinary Native sink");
             }
             requireWriteCapability(metadata, connectorSession, tableHandle, dmlCtx, qualifiedName,
-                    sdkWrite);
+                    sdkWrite, stableUpdate.isPresent());
             var deferredAuthority = resolveGeneratedWriteAuthority(
                     qualifiedName, metadata, tableHandle, connectorSession, dmlCtx.writeMode(), observation,
                     session.internalMaterializationExecution(), queryId,
@@ -371,12 +385,13 @@ final class QuerySchedulingEngine {
                 if (existing.outputHandle().requiresOriginalSdkPublication() != sdkWrite) {
                     throw new IllegalStateException("Existing SDK write qualification changed before dispatch");
                 }
+                StableRowUpdateAdmission.requireAllocation(stableUpdate, existing.outputHandle());
                 session.stageImportWrite().ifPresent(permit -> requireStageAllocation(permit, existing.outputHandle()));
                 return Optional.empty();
             }
             var admitted = allocateReservedWrite(reservation, new WriteAdmission(queryId, catalog, connectorSession,
                     metadata, tableHandle, dmlCtx, catalogHandle, deferredAuthority, allocationIntent,
-                    session.stageImportWrite(), materialization, admittedInput, sdkWrite));
+                    session.stageImportWrite(), materialization, admittedInput, sdkWrite, stableUpdate));
             LOG.info("event=write_context_auto_registered queryId={} table={} writeMode={}",
                     queryId, targetTable, dmlCtx.writeMode());
             return admitted;
@@ -479,7 +494,8 @@ final class QuerySchedulingEngine {
             WriteAllocationIntent intent,
             java.util.Optional<org.pangrova.query.api.session.StageImportWritePermit> stagePermit,
             Optional<MaterializationInsertAdmission.Prepared> materialization,
-            Optional<OriginalInputInsertAdmission> originalInput, boolean sdkWrite) {}
+            Optional<OriginalInputInsertAdmission> originalInput, boolean sdkWrite,
+            Optional<StableRowUpdateAdmission> stableUpdate) {}
 
     private Optional<MaterializationScanScope> allocateReservedWrite(
             NativeWriteCommitTracker.WriteReservation reservation, WriteAdmission admission) {
@@ -490,12 +506,16 @@ final class QuerySchedulingEngine {
             if (originalCreate.isPresent()) {
                 outputHandle = originalCreate.orElseThrow().beginInsert(
                         admission.metadata(), admission.session(), admission.table());
+            } else if (admission.stableUpdate().isPresent()) {
+                var update = admission.stableUpdate().orElseThrow();
+                outputHandle = update.begin(admission.metadata(), admission.session());
             } else {
                 outputHandle = admission.originalInput().isPresent()
                         ? admission.metadata().beginOriginalInputInsert(admission.session(), admission.table(),
                                 admission.originalInput().orElseThrow().limits())
                         : beginWrite(admission.metadata(), admission.session(), admission.table(), admission.context());
             }
+            StableRowUpdateAdmission.requireAllocation(admission.stableUpdate(), outputHandle);
             var allocated = outputHandle;
             admission.context().realtimeCreate().ifPresent(exact -> {
                 exact.requireAllocation(admission.session(), allocated);
@@ -630,14 +650,15 @@ final class QuerySchedulingEngine {
      */
     private static void requireWriteCapability(ConnectorMetadata metadata,
             ConnectorSession session, ConnectorTableHandle table, DmlWriteContext context,
-            org.pangrova.connector.api.metadata.table.QualifiedTableName target, boolean sdkWrite) {
+            org.pangrova.connector.api.metadata.table.QualifiedTableName target, boolean sdkWrite,
+            boolean stableUpdate) {
         var capabilities = metadata.getTableCapabilities(session, table);
         String mode = context.writeMode().toUpperCase(java.util.Locale.ROOT);
         boolean requiresDelete = mode.equals("DELETE") || mode.equals("UPDATE")
                 || mode.equals("MERGE");
         // A matched MERGE may already have been lowered to OVERWRITE. The
         // protected statement retains its actual actions even after lowering.
-        if (!sdkWrite && table.requiresStableRowIdentity()
+        if (!sdkWrite && !stableUpdate && (table.requiresStableRowIdentity() || table.supportsStableRowUpdate())
                 && (requiresDelete || !context.policyObservation().orElseThrow().writePrivileges()
                         .equals(java.util.Set.of(org.pangrova.security.api.enums.Privilege.INSERT)))) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
@@ -653,7 +674,7 @@ final class QuerySchedulingEngine {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                     "Ordered-action MERGE requires its explicitly qualified original SDK role");
         }
-        if (requiresDelete && !capabilities.supportsDelete() && !sdkWrite) {
+        if (requiresDelete && !capabilities.supportsDelete() && !sdkWrite && !stableUpdate) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                     metadata.getClass().getSimpleName() + " does not support "
                             + mode + " on " + target + " (no delete capability declared)");

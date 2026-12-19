@@ -695,7 +695,9 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                 UPDATE write_commit_journal j SET publication_started=true
                 FROM target JOIN authority ON authority.execution_id=target.query_id
                 WHERE j.query_id=target.query_id AND target.state='PENDING' AND j.write_mode=?
-                  AND j.write_mode IN ('INSERT','OVERWRITE') AND j.base_snapshot_id=?
+                  AND j.base_snapshot_id=?
+                  AND (j.write_mode IN ('INSERT','OVERWRITE') OR (j.write_mode IN ('UPDATE','MERGE')
+                      AND j.base_snapshot_id>0 AND j.copy_claim_key IS NULL AND j.cdc_stream_id IS NULL))
                   AND j.published_version IS NULL AND j.manifest_sha256 IS NULL
                 """)) {
             claim.setString(1, intent.queryId());

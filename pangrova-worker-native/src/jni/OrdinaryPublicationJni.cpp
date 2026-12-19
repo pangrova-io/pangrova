@@ -96,7 +96,11 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativePrepareOrdinaryInitialCandidate
     auto byteArrayClass = env->FindClass("[B");
     check(env);
     require(byteArrayClass != nullptr);
-    auto output = env->NewObjectArray(result.observedStageProjection.empty() ? 2 : 3, byteArrayClass, nullptr);
+    require(result.removedDataPaths.size() <= 256 &&
+        (result.observedStageProjection.empty() || result.removedDataPaths.empty()));
+    const auto outputCount = result.observedStageProjection.empty()
+        ? 2 + static_cast<jsize>(result.removedDataPaths.size()) : 3;
+    auto output = env->NewObjectArray(outputCount, byteArrayClass, nullptr);
     check(env);
     require(output != nullptr);
     env->SetObjectArrayElement(output, 0, outgoing(env, result.transaction));
@@ -107,6 +111,13 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativePrepareOrdinaryInitialCandidate
       require(result.observedStageProjection.size() == 32);
       env->SetObjectArrayElement(output, 2, outgoing(env, result.observedStageProjection));
       check(env);
+    }
+    jsize index = 2;
+    for (const auto& path : result.removedDataPaths) {
+      auto bytes = outgoing(env, path);
+      env->SetObjectArrayElement(output, index++, bytes);
+      check(env);
+      env->DeleteLocalRef(bytes);
     }
     return static_cast<jobjectArray>(frame.popWithResult(output));
   } catch (const std::exception& error) {

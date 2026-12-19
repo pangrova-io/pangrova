@@ -19,9 +19,14 @@ import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
+import org.pangrova.protocol.v2.LanceWriteFragment;
 import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
+import org.pangrova.protocol.v2.TaskAttemptId;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Optional;
 
 /** Bounded typed data conversion for a trusted original publication callback, not an authenticator. */
@@ -102,13 +107,35 @@ public final class OrdinaryPublicationWire {
         if (proof.hasBaseManifest() != output.getOrdinaryFile().hasBaseManifest()
                 || (proof.hasBaseManifest()
                         && !proof.getBaseManifest().equals(output.getOrdinaryFile().getBaseManifest()))) {
-            throw new IllegalArgumentException("Ordinary proof differs from its original APPEND manifest");
+            throw new IllegalArgumentException("Ordinary proof differs from its original parent manifest");
         }
         var reservation = new SourcePublicationReservation(source, proof.getExecutionId(), proof.getCommitFingerprint(),
                 request.getReservation().getManifestRelativePath(), baseReference,
                 HexFormat.of().formatHex(proof.getExactRevisionScopeSha256().toByteArray()),
                 SourcePublicationReservation.WINNER_CHECKSUM_V3);
-        var winners = proof.getWinnersList().stream().map(value -> winner(source.datasetUri(), value)).toList();
+        boolean mutation = LanceOrdinaryPublication.updatesStableRows(output.getOperation());
+        if (mutation && (request.getFragmentsCount() != proof.getWinnersCount()
+                || !org.pangrova.protocol.catalog.LanceOrdinaryFilePlan.existingOperation(output))) {
+            throw new IllegalArgumentException("Ordinary mutation differs from its accepted winner cohort");
+        }
+        // Catalog order is stage/partition order. The original request can be in a different order.
+        var byAttempt = new HashMap<TaskAttemptId, Integer>();
+        if (mutation) {
+            for (int index = 0; index < request.getFragmentsCount(); index++) {
+                if (byAttempt.put(request.getFragments(index).getTaskAttempt(), index) != null) {
+                    throw new IllegalArgumentException("Duplicate original ordinary mutation winner");
+                }
+            }
+        }
+        var winners = new ArrayList<LanceOrdinaryPublication.Winner>();
+        for (var value : proof.getWinnersList()) {
+            var index = byAttempt.remove(value.getAttempt());
+            if (mutation && index == null) {
+                throw new IllegalArgumentException("Missing original ordinary mutation winner");
+            }
+            winners.add(winner(source.datasetUri(), value,
+                    mutation ? updatedRows(request, index, value) : List.of()));
+        }
         var publication = new LanceOrdinaryPublication(reservation, winners, proof.getTimestampMs(),
                 proof.hasBaseManifest() ? Optional.of(decodeReceipt(source.datasetUri(), proof.getBaseManifest()))
                         : Optional.empty(), output.getOperation());
@@ -126,7 +153,14 @@ public final class OrdinaryPublicationWire {
     /** Captures the original Native observation, if present, in the joined candidate identity. */
     public static OrdinaryInitialCandidate encodeCandidate(byte[] transaction, byte[] manifest, long rows,
             ByteString observedStageProjection) {
-        return requireCandidate(OrdinaryInitialCandidate.newBuilder().setManifest(ByteString.copyFrom(manifest))
+        return encodeCandidate(transaction, manifest, rows, observedStageProjection, List.of());
+    }
+
+    /** Removed parent DATA members are part of the original SDK response and recovery digest. */
+    public static OrdinaryInitialCandidate encodeCandidate(byte[] transaction, byte[] manifest, long rows,
+            ByteString observedStageProjection, List<String> removedDataPaths) {
+        return requireCandidate(OrdinaryInitialCandidate.newBuilder().addAllRemovedDataPaths(removedDataPaths)
+                .setManifest(ByteString.copyFrom(manifest))
                 .setTransaction(ByteString.copyFrom(transaction))
                 .setManifestSha256(ProtocolChecksums.sha256(manifest).getDigest())
                 .setTransactionSha256(ProtocolChecksums.sha256(transaction).getDigest()).setRows(rows)
@@ -138,14 +172,45 @@ public final class OrdinaryPublicationWire {
         return LanceOrdinaryFinalObjects.Candidate.requireValue(candidate);
     }
 
-    private static LanceOrdinaryPublication.Winner winner(String root, OriginalOrdinaryPublicationWinner value) {
+    /** Restore the ordered replacement prefix only from the exact original request bound to this proof. */
+    private static List<Long> updatedRows(PrepareDistributedWriteRequest request, int index,
+            OriginalOrdinaryPublicationWinner winner) {
+        var supplied = request.getFragments(index);
+        var output = request.getOutputBinding().getLance();
+        try {
+            var fragment = LanceWriteFragment.parseFrom(supplied.getCommitMetadata());
+            var transaction = fragment.getTransaction();
+            if (!supplied.getUnknownFields().asMap().isEmpty() || !fragment.getUnknownFields().asMap().isEmpty()
+                    || !ProtocolChecksums.sha256(supplied.getCommitMetadata()).equals(supplied.getSha256())
+                    || !supplied.getTaskAttempt().equals(winner.getAttempt())
+                    || !fragment.getTaskAttempt().equals(winner.getAttempt())
+                    || fragment.getOperation() != output.getOperation()
+                    || !fragment.getWriteId().equals(output.getWriteId())
+                    || !fragment.getDatasetUri().equals(output.getDatasetUri())
+                    || fragment.getReadVersion() != output.getExpectedReadVersion()
+                    || !fragment.getSchemaFenceSha256().equals(output.getSchemaFenceSha256().getDigest())
+                    || fragment.getRowsWritten() != winner.getRows()
+                    || fragment.getInputBytes() != winner.getInputBytes()
+                    || !transaction.getRelativeObjectKey().equals(winner.getTransaction().getRelativePath())
+                    || !transaction.getSha256().equals(winner.getTransaction().getContentSha256())
+                    || !transaction.getExactRevision().equals(winner.getTransaction().getRevision())) {
+                throw new IllegalArgumentException("Ordinary mutation proof differs from its original winner");
+            }
+            return fragment.getUpdatedRowIdsList();
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed original ordinary mutation winner", malformed);
+        }
+    }
+
+    private static LanceOrdinaryPublication.Winner winner(String root, OriginalOrdinaryPublicationWinner value,
+            List<Long> updatedRowIds) {
         if (!value.getUnknownFields().asMap().isEmpty() || !value.hasAttempt()
                 || !value.hasTransaction() || (value.getRows() == 0) != (value.getDataCount() == 0)) {
             throw new IllegalArgumentException("Ordinary winner differs from its actual closed receipt cohort");
         }
         return new LanceOrdinaryPublication.Winner(value.getAttempt(),
                 value.getDataList().stream().map(receipt -> decodeReceipt(root, receipt)).toList(),
-                decodeReceipt(root, value.getTransaction()), value.getRows(), value.getInputBytes());
+                decodeReceipt(root, value.getTransaction()), value.getRows(), value.getInputBytes(), updatedRowIds);
     }
 
     private static LanceReadObjectReceipt encodeReceipt(String root, ExactReceipt receipt) {

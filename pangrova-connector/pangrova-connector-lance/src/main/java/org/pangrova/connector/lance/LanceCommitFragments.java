@@ -6,6 +6,8 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.protocol.catalog.LanceOrdinaryFilePlan;
+import org.pangrova.protocol.catalog.LanceOrdinaryPublication;
+import org.pangrova.protocol.catalog.LanceOrdinaryTerminalWinners;
 import org.pangrova.protocol.catalog.NativeWriteBinder;
 import org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec;
 import org.pangrova.protocol.catalog.OriginalArrowInputReceiptCodec;
@@ -30,7 +32,11 @@ final class LanceCommitFragments {
 
     private LanceCommitFragments() {}
 
-    static long validate(LanceOutputHandle output, List<byte[]> fragments, DistributedWriteCommitContext context) {
+    record RowCounts(long written, long updated) {
+        long inserted() { return written - updated; }
+    }
+
+    static RowCounts validate(LanceOutputHandle output, List<byte[]> fragments, DistributedWriteCommitContext context) {
         if (fragments.isEmpty() || fragments.size() > MAX_FRAGMENTS) {
             throw new IllegalArgumentException("Lance write requires bounded nonempty winner fragments");
         }
@@ -41,9 +47,14 @@ final class LanceCommitFragments {
             throw new IllegalArgumentException("Lance winner differs from the original input allocation");
         }
         if (binding.hasOriginalInputAllocation()) {
-            return validateOriginalInput(output, binding, fragments, context);
+            return new RowCounts(validateOriginalInput(output, binding, fragments, context), 0);
         }
         boolean ordinary = binding.hasOrdinaryFile();
+        boolean mutation = output.allocation().operation().updatesStableRows();
+        if (mutation && !ordinary) {
+            throw new IllegalArgumentException("Stable row replacement requires ordinary winner evidence");
+        }
+        Set<Long> updated = new HashSet<>();
         if (ordinary && !binding.getOrdinaryFile().equals(LanceOrdinaryFilePlan.template(
                 output.nativeDatasetFileLimits().orElseThrow(), binding, output.nativeDatasetFileBaseRevision()))) {
             throw new IllegalArgumentException("Original ordinary winner differs from its exact output allocation");
@@ -59,13 +70,18 @@ final class LanceCommitFragments {
             }
             LanceWriteFragment fragment = parse(bytes);
             validateFragment(output, fragment, context, binding, ordinary);
+            LanceOrdinaryTerminalWinners.requireUpdatedRows(fragment, updated);
             var attempt = fragment.getTaskAttempt();
             if (!workUnits.add(attempt.getStageId() + ":" + attempt.getPartitionId())) {
                 throw new IllegalArgumentException("Lance winner fragments repeat a logical work unit");
             }
             rows = Math.addExact(rows, fragment.getRowsWritten());
+            if (updated.size() > output.table().rowCount()
+                    || mutation && rows > LanceOrdinaryPublication.MAX_MUTATION_ROWS) {
+                throw new IllegalArgumentException("Lance mutation exceeds parent cardinality or cohort limit");
+            }
         }
-        return rows;
+        return new RowCounts(rows, updated.size());
     }
 
     private static LanceWriteBinding validateHandle(LanceOutputHandle output, DistributedWriteCommitContext context) {

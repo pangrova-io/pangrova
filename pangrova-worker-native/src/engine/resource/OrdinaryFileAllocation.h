@@ -28,6 +28,15 @@ inline bool ordinaryReplacement(const protocol::v2::LanceWriteBinding& binding,
       (provider == pb::ExactObjectRevisionRef::PROVIDER_S3 || provider == pb::ExactObjectRevisionRef::PROVIDER_OSS);
 }
 
+inline bool ordinaryRowMutation(const protocol::v2::LanceWriteBinding& binding,
+    protocol::v2::ExactObjectRevisionRef::Provider provider) {
+  namespace pb = protocol::v2;
+  return (binding.operation() == pb::LANCE_WRITE_OPERATION_UPDATE ||
+          binding.operation() == pb::LANCE_WRITE_OPERATION_MERGE) &&
+      binding.schema_profile() == pb::LANCE_DATASET_SCHEMA_PROFILE_STANDARD &&
+      provider == pb::ExactObjectRevisionRef::PROVIDER_S3;
+}
+
 // Only the original attempt hash and the reserved ordinal define a file name.
 inline std::string ordinaryFileName(std::string_view attemptName, size_t ordinal) {
   if (ordinal >= kMaximumOrdinaryDataFiles) throw std::invalid_argument("Unknown original ordinary file ordinal");

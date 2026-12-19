@@ -112,6 +112,31 @@ class JdbcSourceMutationIssuanceIntegrationTest {
     private static final ByteString TRANSACTION = ByteString.copyFromUtf8("fixture-mutation-transaction");
 
     @Test
+    void joinedCreateCannotBeReplayedWithAReplacementDataList() throws Exception {
+        var fixture = fixture("changed-parent-ack");
+        try (var connection = fixture.source().getConnection()) {
+            var base = new SourceTableState(KEY, "table-id", ROOT, 1, 1, 0, 0, SCHEMA, new byte[]{1});
+            String scope = JdbcSourceNamespace.exactRevisionScope(connection, DEPLOYMENT, ROOT);
+            String fingerprint = "1".repeat(64);
+            var reservation = new SourcePublicationReservation(base, "initial", fingerprint,
+                    "_pangrova/prepared/" + fingerprint + ".manifest", Optional.empty(), scope);
+            var retained = JdbcSourcePreparationInvocations.originalOrdinary(connection, reservation).orElseThrow();
+            assertThat(retained.removedDataPaths()).isEmpty();
+            var original = retained.joined().orElseThrow();
+            JdbcSourcePreparationInvocations.acknowledge(connection, reservation, retained.issuance(), original);
+            assertThatThrownBy(() -> JdbcSourcePreparationInvocations.acknowledge(connection, reservation,
+                    retained.issuance(), original, ByteString.EMPTY, List.of("data/first.lance")))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("replay conflicts");
+            try (var update = connection.createStatement()) {
+                assertThatThrownBy(() -> update.executeUpdate("""
+                        UPDATE managed_source_prepare_invocations SET removed_data_paths=ARRAY['data/first.lance']
+                        WHERE execution_id='initial'
+                        """)).isInstanceOf(java.sql.SQLException.class).hasMessageContaining("ACK is immutable");
+            }
+        }
+    }
+
+    @Test
     void rowDeletionReopensExactOriginalSelectionAndJoinedBytesAfterOwnerChange() throws Exception {
         var setup = prepareRow("row-deletion");
         var fixture = setup.fixture();

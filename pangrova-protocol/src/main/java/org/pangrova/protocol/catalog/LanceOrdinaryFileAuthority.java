@@ -144,6 +144,7 @@ public interface LanceOrdinaryFileAuthority extends LanceSourceDefinitions.Ordin
     /** The existing original task request, with no new credentials, permissions or data payload. */
     final class Issued {
         private final String principal;
+        private final String writeMode;
         private final long maximumFileBytes;
         private final Checksum catalogFingerprint;
         private final TaskAdmissionSealRequest seal;
@@ -158,6 +159,7 @@ public interface LanceOrdinaryFileAuthority extends LanceSourceDefinitions.Ordin
             seal = CanonicalTaskAdmissionSeals.create(request);
             inventory = LanceOrdinaryFilePlan.inventory(request);
             principal = request.getSecurity().getPrincipal();
+            writeMode = request.getExecutionOptions().getWrite().getWriteMode();
             maximumFileBytes = LanceOrdinaryFilePlan.require(request).getMaximumFileBytes();
             var lance = request.getExecutionOptions().getWrite().getOutputBinding().getLance();
             catalogFingerprint = lance.getCatalog().getConfigurationFingerprint();
@@ -227,6 +229,7 @@ public interface LanceOrdinaryFileAuthority extends LanceSourceDefinitions.Ordin
         public WriteAuthorizationReceipt authority() { return authority; }
         public PhysicalWriteIssuance inventory() { return inventory; }
         public String principal() { return principal; }
+        public String writeMode() { return writeMode; }
         public String executionId() { return seal.getAttempt().getQueryOrJobId(); }
         public String taskId() { return seal.getAttempt().getTaskId(); }
         public String ownerId() { return seal.getAttempt().getExecutionOwner().getOwnerId(); }

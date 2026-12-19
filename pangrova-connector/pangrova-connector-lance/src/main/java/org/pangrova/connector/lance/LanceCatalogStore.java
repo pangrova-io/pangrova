@@ -281,11 +281,11 @@ final class LanceCatalogStore {
         return authority.reserve(state(output.table()), fragments, context);
     }
     Snapshot accept(LanceOutputHandle output, SourcePublicationReservation reservation,
-            PreparedSourcePublication publication, long writtenRows) {
+            PreparedSourcePublication publication, long insertedRows) {
         var base = output.table();
-        long expectedRows = output.allocation().operation()
-                == org.pangrova.connector.api.enums.NativeWriteOperation.APPEND
-                ? Math.addExact(base.rowCount(), writtenRows) : writtenRows;
+        var operation = output.allocation().operation();
+        long expectedRows = operation == org.pangrova.connector.api.enums.NativeWriteOperation.APPEND
+                || operation.updatesStableRows() ? Math.addExact(base.rowCount(), insertedRows) : insertedRows;
         if (publication.rows() != expectedRows) {
             throw new IllegalArgumentException("SDK manifest rows differ from winners");
         }

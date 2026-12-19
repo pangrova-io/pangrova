@@ -32,7 +32,9 @@ class LanceCommitFragmentsTest {
         var first = fragment(0);
         var second = fragment(1);
         assertThat(LanceCommitFragments.validate(output,
-                List.of(first.toByteArray(), second.toByteArray()), context(binding()))).isEqualTo(4);
+                List.of(first.toByteArray(), second.toByteArray()), context(binding())))
+                .isEqualTo(new LanceCommitFragments.RowCounts(4, 0));
+        assertRejected(first.toBuilder().addUpdatedRowIds(1).build());
         assertRejected(first.toBuilder().setContractVersion(1).build());
         assertRejected(first.toBuilder().setDatasetUri("s3://other/table.lance").build());
         assertRejected(first.toBuilder().setReadVersion(10).build());

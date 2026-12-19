@@ -14,7 +14,7 @@ plugins for additional formats.
 |---|---|---|---|
 | [Iceberg](iceberg.md) | `CREATE CATALOG ... USING iceberg` | ACID tables, snapshot travel, hidden partitioning, metadata tables | Format-version and metadata-table support vary; validate the exact table feature |
 | [Paimon](paimon.md) | `CREATE CATALOG ... USING paimon` | Streaming-oriented lake tables with merge engines and Paimon procedures | Merge/file policies and procedure coverage have explicit limits |
-| [Lance](lance.md) | `CREATE CATALOG ... USING lance` | Managed Lance datasets with Native dataset control | Requires Native Lance FFI. Stable-row DELETE, insert-only MERGE, published column DDL and COMPACT have deployment and snapshot requirements |
+| [Lance](lance.md) | `CREATE CATALOG ... USING lance` | Managed Lance datasets with Native dataset control | Requires Native Lance FFI. Stable-row DELETE, UPDATE, MERGE, published column DDL and COMPACT have deployment and snapshot requirements |
 
 ## Shared behavior
 

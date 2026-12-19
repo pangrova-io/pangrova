@@ -303,7 +303,8 @@ class LanceManagedBlobDeclarationTest {
                 .addObjects(receipt).setRowsWritten(1).setInputBytes(256).build();
         var context = new DistributedWriteCommitContext("execution", output.table().tenantId(), 0,
                 unbound.toByteArray(), "a".repeat(64), "fixture", LanceWriteReceiptFixtures.receipt(), null);
-        assertThat(LanceCommitFragments.validate(output, List.of(winner.toByteArray()), context)).isOne();
+        assertThat(LanceCommitFragments.validate(output, List.of(winner.toByteArray()), context))
+                .isEqualTo(new LanceCommitFragments.RowCounts(1, 0));
     }
 
     private static ConnectorSession session() {

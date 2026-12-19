@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag;
 
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.protocol.catalog.LanceOrdinaryFilePlan;
 import org.pangrova.protocol.catalog.LanceOssOverwriteQualification;
 import org.pangrova.protocol.rest.config.WriteConfig;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
@@ -27,7 +28,25 @@ public final class NativeWritePlacement {
     }
 
     Optional<Predicate<WorkerInfo>> forTask(WriteConfig config, String tenant, List<OperatorBinding> operators) {
-        if (config == null || !"OVERWRITE".equals(config.writeMode())) return Optional.empty();
+        if (config == null) return Optional.empty();
+        if (("UPDATE".equals(config.writeMode()) || "MERGE".equals(config.writeMode()))
+                && "LANCE".equalsIgnoreCase(config.fileFormat())) {
+            var binding = config.decodeOutputBinding().getLance();
+            if (!LanceOrdinaryFilePlan.matchesMode(binding, config.writeMode()) || !binding.hasOrdinaryFile()
+                    || !binding.hasBaseSnapshot() || !binding.getOrdinaryFile().hasBaseManifest()
+                    || binding.hasOriginalInputAllocation() || binding.hasOriginalInputTask()) {
+                throw new IllegalArgumentException("Stable row mutation requires its ordinary accepted parent");
+            }
+            var accepted = SourceSnapshotCodec.decode(binding.getBaseSnapshot(), binding.getCatalog());
+            if (!tenant.equals(accepted.tenant()) || !binding.getDatasetUri().equals(accepted.datasetUri())
+                    || binding.getExpectedReadVersion() != accepted.version()
+                    || !binding.getSchemaFenceSha256().equals(binding.getBaseSnapshot().getPhysicalSchemaSha256())) {
+                throw new IllegalArgumentException("Stable row mutation differs from its original source");
+            }
+            // The ordinary S3 terminal writer retains its regular task admission and custody.
+            return Optional.empty();
+        }
+        if (!"OVERWRITE".equals(config.writeMode())) return Optional.empty();
         var output = config.decodeOutputBinding();
         if (!output.hasLance() || !output.getLance().getDatasetUri().startsWith("oss://")) return Optional.empty();
         var binding = output.getLance();
