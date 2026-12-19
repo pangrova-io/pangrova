@@ -115,9 +115,9 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     verifySdk(endpoint, catalog.properties(), after, expected);
                     verifySql(sql, "", expected);
                     verifySql(sql, " FOR VERSION AS OF " + before.identity().snapshot(), expected);
-                    try (var skipped = sql.executeQuery("COMPACT lake.db.docs")) {
-                        assertThat(skipped.next()).isFalse();
-                    }
+                    // A skipped rewrite returns no JDBC result set. Check the durable terminal separately.
+                    assertThat(sql.execute("COMPACT lake.db.docs")).isFalse();
+                    assertThat(sql.getResultSet()).isNull();
                     assertThat(reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent()).isEqualTo(after);
                     verifyNoRewrite(db, selected.controlTableId());
                     verifySdk(endpoint, catalog.properties(), after, expected);

@@ -1145,14 +1145,39 @@ final class IndependentLocalProcesses implements AutoCloseable {
             if (workers.get(id) != process) {
                 throw new IllegalStateException("Stage recovery replaced its original Worker: " + id);
             }
-            var live = awaitRegistration(id, started, process);
-            var previous = original.get(id).request();
-            if (!previous.workerExecutionIdentity().equals(live.request().workerExecutionIdentity())
-                    || !previous.capabilityInventory().equals(live.request().capabilityInventory())) {
-                throw new IllegalStateException("Stage recovery changed the original Worker installation: " + id);
+            var previous = original.get(id);
+            // The new Coordinator can recover the durable registration on heartbeat. Demand
+            // a fresh ACK from its epoch and verify the exact installation it recovered.
+            var beat = awaitWorkerCapacity(id, started, process);
+            var response = JsonMapperFactory.shared().readValue(beat.response().get().body(),
+                    WorkerControlResponse.class);
+            long epoch = response.requireStatus("ok").requireCoordinatorEpoch();
+            if (epoch <= previous.coordinatorEpoch()
+                    || !previous.request().workerExecutionIdentity().equals(beat.request().workerExecutionIdentity())) {
+                throw new IllegalStateException("Stage recovery did not confirm the original Worker: " + id);
             }
-            awaitWorkerCapacity(id, live.receivedNanos(), process);
-            acceptedWorkers.put(id, live);
+            requireRetainedRegistration(previous.request());
+            acceptedWorkers.put(id, new RegisteredWorker(previous.request(), epoch, beat.receivedNanos()));
+        }
+    }
+
+    private void requireRetainedRegistration(WorkerRegistrationRequest original) throws java.sql.SQLException {
+        try (var connection = metadataDataSource().getConnection();
+                var query = connection.prepareStatement("""
+                        SELECT capability_inventory_proto, result_server_port, copy_task_tls_port
+                        FROM worker_registry WHERE worker_id=? AND admission_domain_id=? AND incarnation_id=?
+                        """)) {
+            query.setString(1, original.workerId());
+            query.setString(2, original.workerExecutionIdentity().admissionDomainId());
+            query.setString(3, original.workerExecutionIdentity().incarnationId());
+            try (var row = query.executeQuery()) {
+                if (!row.next() || !original.capabilityInventory().equals(row.getString(1))
+                        || original.resultServerPort() != row.getInt(2) || original.copyTaskTlsPort() != row.getInt(3)
+                        || row.next()) {
+                    throw new IllegalStateException("Stage recovery changed the Worker installation: "
+                            + original.workerId());
+                }
+            }
         }
     }
 
@@ -1906,19 +1931,20 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 });
     }
 
-    private void awaitWorkerCapacity(String id, long registrationNanos, OwnedProcess process) {
-        Awaitility.await("accepted actual resource heartbeat for " + id)
+    private ProcessStatusReportRelay.Heartbeat awaitWorkerCapacity(
+            String id, long registrationNanos, OwnedProcess process) {
+        return Awaitility.await("accepted actual resource heartbeat for " + id)
                 .pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(200))
                 .atMost(STARTUP_TIMEOUT).until(() -> {
                     requireAlive(process);
-                    return reports.heartbeats().stream().anyMatch(heartbeat ->
+                    return reports.heartbeats().stream().filter(heartbeat ->
                             heartbeat.receivedNanos() >= registrationNanos
                                     && id.equals(heartbeat.request().workerId())
                                     && heartbeat.request().availableMemoryBytes() > 0
                                     && "NONE".equals(heartbeat.request().memoryPressure())
                                     && heartbeat.response().get() != null
-                                    && heartbeat.response().get().statusCode() == 200);
-                });
+                                    && heartbeat.response().get().statusCode() == 200).findFirst().orElse(null);
+                }, Objects::nonNull);
     }
 
     private void awaitHealth(String role, OwnedProcess process, String host, int port) {

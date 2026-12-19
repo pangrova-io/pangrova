@@ -153,8 +153,10 @@ Worker run.
 
 A durable Worker compaction run is closed by its format, never by a Coordinator-side
 write. When the original plan proves that no group needs a rewrite, the format's own
-compaction authority records the durably issued empty page as the terminal receipt. A
-format that cannot record that terminal is refused before its plan is opened and before
+compaction authority records the durably issued empty page as the terminal receipt.
+For this skipped run, JDBC `Statement.execute` returns `false` and
+`getResultSet()` returns `null`. Use `execute` when the command may have no work.
+A format that cannot record that terminal is refused before its plan is opened and before
 any Worker action is issued, so its admitted run stays recoverable by a later qualified
 request instead of remaining permanently unsettled.
 
