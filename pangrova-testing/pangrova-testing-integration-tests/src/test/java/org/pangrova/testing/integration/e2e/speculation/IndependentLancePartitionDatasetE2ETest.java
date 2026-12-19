@@ -289,7 +289,11 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                         JOIN managed_source_exact_closure_receipts c ON c.fingerprint=w.fingerprint
                             AND c.object_key=w.object_key AND c.version_id=w.object_version
                             AND c.size_bytes=w.bytes AND c.content_sha256=encode(w.sha256,'hex')
+                        JOIN managed_source_objects owned ON owned.fingerprint=c.fingerprint
+                            AND owned.relative_path=c.relative_path AND owned.size_bytes=c.size_bytes
+                            AND owned.purpose='SOURCE' AND owned.cleanup_id IS NULL AND owned.deleted_at IS NULL
                         WHERE w.fingerprint=m.fingerprint AND w.state='VERIFIED'
+                            AND w.uri=m.dataset_uri||'/'||owned.relative_path
                             AND starts_with(w.uri,m.dataset_uri||'/_indices/')) AS retained_members
                 FROM managed_source_publications m
                 JOIN managed_source_exact_closure_seals s USING(fingerprint)

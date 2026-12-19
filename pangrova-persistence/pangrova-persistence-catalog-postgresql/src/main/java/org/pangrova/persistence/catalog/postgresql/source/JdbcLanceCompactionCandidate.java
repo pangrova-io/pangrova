@@ -52,6 +52,15 @@ final class JdbcLanceCompactionCandidate {
             LanceCompactionVerifiedClosure.Result proof) {
         var generated = proof.observation().generated().stream().map(Required::uri)
                 .collect(Collectors.toCollection(HashSet::new));
+        // The SDK observation counts only DATA files. The reconciled successor index also
+        // belongs to this publication and needs its own SOURCE rows before receipt admission.
+        proof.indexed().ifPresent(index -> {
+            for (var member : index.indexMembers()) {
+                if (!generated.add(member.uri())) {
+                    throw new IllegalStateException("Lance successor index aliases another generated object");
+                }
+            }
+        });
         var output = new ArrayList<SourceObjectPage.ObjectReference>();
         output.add(object(root, proof.finalMetadata().manifest()));
         output.add(object(root, proof.finalMetadata().transaction()));
