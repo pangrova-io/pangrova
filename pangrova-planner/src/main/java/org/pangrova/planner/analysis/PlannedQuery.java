@@ -27,6 +27,7 @@ import org.pangrova.planner.lineage.ColumnLineageExtractor;
 import org.pangrova.planner.security.ColumnMaskApplier;
 import org.pangrova.planner.security.RowFilterApplier;
 import org.pangrova.planner.stability.PlanHasher;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -409,6 +410,19 @@ public final class PlannedQuery {
                 : MergeMutationMode.COPY_ON_WRITE;
     }
 
+    /** An anti join against an older target cannot be committed as an append to a newer head. */
+    public void requireCurrentMergeTarget(ConnectorTableHandle current) {
+        if (!(plan instanceof TableModify modify) || modify.getOperation() != TableModify.Operation.MERGE) {
+            throw new IllegalArgumentException("Expected a protected MERGE target");
+        }
+        var original = PlanTable.selectedHandle(modify);
+        if ((current.requiresStableRowIdentity()
+                || original.filter(ConnectorTableHandle::requiresStableRowIdentity).isPresent())
+                && original.filter(current::equals).isEmpty()) {
+            throw new IllegalStateException("Stable MERGE target changed after protected compilation");
+        }
+    }
+
     /** Captures the original parsed MERGE actions only after the normal protected compilation. */
     public PlannedQuery withOriginalMergeActions(org.pangrova.parser.api.ast.statement.dml.MergeStatement statement) {
         if (!(plan instanceof org.apache.calcite.rel.logical.LogicalTableModify modify)
@@ -454,6 +468,12 @@ public final class PlannedQuery {
     }
 
     // ── Plan fragmentation ──
+
+    /** A file-only output grant cannot also authorize independent table scans. */
+    public PlannedQuery withIsolatedWriteInputs() {
+        var isolated = PlanFragmenter.isolateWriteInputs(plan);
+        return isolated == plan ? this : withPlan(isolated);
+    }
 
     public FragmentedPlan fragment(int parallelismOverride) {
         return PlanFragmenter.fragment(plan, parallelismOverride);

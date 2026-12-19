@@ -13,8 +13,9 @@ authority. The connector never opens its own JDBC connection.
 > **Status.** The adapter supports catalog/schema/table creation, snapshot-pinned reads,
 > `INSERT`, `INSERT OVERWRITE`, distributed writes with abort, and time travel to a published
 > version. Published column DDL and stable-row DELETE require an ordinary managed S3 table with exact revision
-> receipts and two independent Workers. Row-level `UPDATE`/`MERGE`, views, system tables, and table
-> maintenance are not supported by this adapter. See the
+> receipts and two independent Workers. Insert-only `MERGE` and `COMPACT` require qualified
+> Worker deployments. Matched mutations through `MERGE`, row-level `UPDATE`, views and
+> system tables are unavailable. See the
 > [Lance compatibility matrix](lance-compatibility.md) for pinned SDK and file-format boundaries.
 > The ordinary managed writer uses V2.0 file encoding. `MAP` columns, including Maps
 > nested in arrays or rows, are rejected at CREATE and write allocation because
@@ -175,7 +176,8 @@ SELECT * FROM lake_iceberg.sales.orders;
 | Distributed write commit | Yes | Reserved through the shared authority, finalized through the Native publication barrier, and idempotent per attempt |
 | Abort | Yes | An uncommitted attempt can be aborted with its exact durable journal context |
 | `DELETE` | Conditional | Published ordinary S3 tables with a bounded exact snapshot and stable IDs |
-| `UPDATE` / `MERGE` | No | Row replacement and merge actions are unsupported |
+| Insert-only `MERGE` | Conditional | Published ordinary S3 target with independent source and target reads |
+| `UPDATE` and matched `MERGE` | No | An overwrite would reassign stable IDs |
 | Column DDL before the first write | Yes | ADD, DROP, RENAME and exact CHANGE TYPE |
 | Published column DDL | Conditional | RENAME, DROP and nullable scalar ADD on exact managed S3 snapshots |
 | Views | No | View creation and replacement are unsupported |
@@ -196,6 +198,25 @@ The single rewrite group must identify the same index segment, field and
 object inventory throughout execution. A different contributor or an
 unqualified finalizer prevents publication.
 
+### Inserting missing rows on versioned S3
+
+For a published ordinary table, use a single unconditional `WHEN NOT MATCHED`
+clause to append source rows whose keys are absent in the selected target version.
+
+```sql
+MERGE INTO lake_lance.sales.records t
+USING lake_lance.sales.changes s ON t.id = s.id
+WHEN NOT MATCHED THEN INSERT (id, score, payload)
+VALUES (s.id, s.score, s.payload);
+```
+
+The deployment must authorize both table reads and the ordinary Native
+writer. The read stages deliver the selected rows through the exchange.
+A single writer performs the anti join and appends the unmatched rows.
+Existing rows keep their values and stable IDs. Supply distinct source
+keys if you need one new row per key. The statement does not deduplicate
+the source or update matched rows.
+
 ### Replacing all rows on versioned S3
 
 For an ordinary scalar table, use `INSERT OVERWRITE` with a complete set of
@@ -205,6 +226,11 @@ remain readable with `FOR VERSION AS OF`. The SDK assigns new field and row
 IDs even when a replacement has the same business key. An append to the
 replacement preserves these newly allocated IDs. This procedure does not
 apply to indexed datasets, vectors, managed Blobs or realtime event tables.
+
+On both S3 and OSS, a whole-table replacement allocates fresh row IDs.
+Permission to replace an OSS table therefore cannot authorize the engine
+to implement a row-level `DELETE`, `UPDATE` or matched `MERGE` through an
+overwrite. The stable-row `DELETE` path requires versioned S3.
 
 ### Managed Blob v2 on S3
 

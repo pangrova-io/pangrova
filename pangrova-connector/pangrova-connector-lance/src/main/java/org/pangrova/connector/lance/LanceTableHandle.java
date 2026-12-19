@@ -1,5 +1,6 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.enums.DeleteMutationMode;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -54,13 +55,18 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
     }
 
     @Override public boolean requiresStableRowIdentity() {
-        return version > 0 && datasetUri.startsWith("s3://")
+        return version > 0 && StorageObjectScope.remoteProvider(datasetUri).isPresent()
                 && !LanceManagedBlobDeclaration.declared(properties)
                 && !LanceRealtimeTableDeclaration.declared(properties);
     }
 
+    // Exact row deletion and index publication have a narrower scope than identity protection.
+    boolean publishedOrdinaryS3() {
+        return datasetUri.startsWith("s3://") && requiresStableRowIdentity();
+    }
+
     @Override public DeleteMutationMode plannedDeleteMode() {
-        return requiresStableRowIdentity() ? DeleteMutationMode.STABLE_ROWS : DeleteMutationMode.COPY_ON_WRITE;
+        return publishedOrdinaryS3() ? DeleteMutationMode.STABLE_ROWS : DeleteMutationMode.COPY_ON_WRITE;
     }
 
     @Override public List<LanceColumn> columns() { return List.copyOf(columns); }

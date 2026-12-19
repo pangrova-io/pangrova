@@ -227,6 +227,34 @@ final class PublishedLanceSchemaOracle {
         }
     }
 
+    static Map<Long, Long> mergeRows(DataSource database, String catalog, long version, S3Client s3, Path parent)
+            throws Exception {
+        var root = Files.createDirectory(parent.resolve(Long.toString(version)));
+        copySnapshot(database, catalog, version, s3, root);
+        var identities = new java.util.HashMap<Long, Long>();
+        try (var allocator = new RootAllocator(32L << 20);
+                var dataset = Dataset.open(allocator, root.toString(),
+                        new ReadOptions.Builder().setVersion(Math.toIntExact(version)).build());
+                var scan = dataset.newScan(new ScanOptions.Builder().columns(List.of("id", "score", "payload"))
+                        .withRowId(true).batchSize(2).build());
+                var batches = scan.scanBatches()) {
+            assertThat(dataset.version()).isEqualTo(version);
+            while (batches.loadNextBatch()) {
+                var batch = batches.getVectorSchemaRoot();
+                var ids = (org.apache.arrow.vector.UInt8Vector) batch.getVector("_rowid");
+                for (int row = 0; row < batch.getRowCount(); row++) {
+                    long key = (long) batch.getVector("id").getObject(row);
+                    assertThat(batch.getVector("score").getObject(row)).isEqualTo(key * 10);
+                    assertThat(batch.getVector("payload").getObject(row)).isEqualTo(key * 100);
+                    assertThat(ids.isNull(row)).isFalse();
+                    assertThat(identities.put(key, ids.get(row))).isNull();
+                }
+            }
+        }
+        assertThat(identities.values()).doesNotHaveDuplicates();
+        return Map.copyOf(identities);
+    }
+
     static void verifyDeletion(DataSource database, String catalog, long before, S3Client s3, Path parent)
             throws Exception {
         assertThat(before).isOne();

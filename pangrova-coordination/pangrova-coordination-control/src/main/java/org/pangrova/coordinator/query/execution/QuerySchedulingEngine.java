@@ -29,6 +29,7 @@ import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.LiteralValue;
 import org.pangrova.parser.api.ast.expression.BinaryExpression;
 import org.pangrova.parser.api.ast.statement.dml.DeleteStatement;
+import org.pangrova.parser.api.ast.statement.dml.MergeStatement;
 import org.pangrova.parser.api.enums.BinaryExpressionOperator;
 import org.pangrova.connector.api.metadata.StableRowDelete;
 import org.pangrova.coordinator.metadata.ConnectorWriteBindingFactory;
@@ -244,8 +245,15 @@ final class QuerySchedulingEngine {
             throw new IllegalStateException("Frozen FILE intent requires its original relational Native INSERT");
         }
         var admitted = ensureWriteContextRegistered(
-                session, ctx.dmlWriteContext().orElseThrow(), materialization, originalInput);
-        return dispatchByTopology(sm, session, plannedQuery, ctx, admitted).thenCompose(result -> {
+                session, write, materialization, originalInput,
+                statement instanceof MergeStatement ? Optional.of(plannedQuery) : Optional.empty());
+        var registered = writeCommitTracker.peekWriteState(session.queryId());
+        if (registered == null) {
+            throw new IllegalStateException("Distributed write output handle is not registered: " + session.queryId());
+        }
+        var dispatched = registered.outputHandle().nativeDatasetFileLimits().isPresent()
+                ? plannedQuery.withIsolatedWriteInputs() : plannedQuery;
+        return dispatchByTopology(sm, session, dispatched, ctx, admitted).thenCompose(result -> {
             var commit = requireWriteCompletion(sm, session.queryId(), result.taskId());
             deps.dagEngine().armDeadline(commit, deps.dagDispatchTimeoutMs(), () -> new PangrovaException(
                     PangrovaErrorCode.RUNTIME_TASK_FAILED,
@@ -270,12 +278,12 @@ final class QuerySchedulingEngine {
     /** The same reservation path owns both ordinary and qualified internal writes. */
     Optional<MaterializationScanScope> ensureWriteContextRegistered(QuerySession session, DmlWriteContext dmlCtx,
             Optional<MaterializationInsertAdmission.Prepared> materialization) {
-        return ensureWriteContextRegistered(session, dmlCtx, materialization, Optional.empty());
+        return ensureWriteContextRegistered(session, dmlCtx, materialization, Optional.empty(), Optional.empty());
     }
 
     private Optional<MaterializationScanScope> ensureWriteContextRegistered(QuerySession session,
             DmlWriteContext dmlCtx, Optional<MaterializationInsertAdmission.Prepared> materialization,
-            Optional<OriginalInputInsertAdmission> originalInput) {
+            Optional<OriginalInputInsertAdmission> originalInput, Optional<PlannedQuery> merge) {
         if (materialization.isPresent() && (!session.internalMaterializationExecution()
                 || !"INSERT".equals(dmlCtx.writeMode()) || session.stageImportWrite().isPresent())) {
             throw new IllegalArgumentException("Materialization admission requires its actual internal INSERT");
@@ -315,6 +323,7 @@ final class QuerySchedulingEngine {
                     catalog, schema, table);
             var tableHandle = org.pangrova.metadata.resolution.ConnectorTableLookup
                     .requireTableHandle(metadata, connectorSession, qualifiedName);
+            merge.ifPresent(compiled -> compiled.requireCurrentMergeTarget(tableHandle));
             tableControl.requireManagedForWrite(catalog, schema, table, dmlCtx.writeMode(),
                     tableControl.enforcing()
                             ? resolveTableIdentity(metadata, connectorSession, tableHandle)

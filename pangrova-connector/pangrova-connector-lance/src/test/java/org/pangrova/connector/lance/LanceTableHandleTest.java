@@ -29,6 +29,25 @@ class LanceTableHandleTest {
     }
 
     @Test
+    void ordinaryOssReplacementCannotStandInForStableRowMutation() {
+        var id = LanceColumn.from(new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column(
+                "id", PangrovaType.BIGINT));
+        var table = new LanceTableHandle("catalog", "tenant", new SchemaTableName("db", "items"), "table-id",
+                "oss://bucket/items", List.of(id), Map.of(), new byte[32], 1, 2, 5);
+
+        assertThat(table.requiresStableRowIdentity()).isTrue();
+        assertThat(table.plannedDeleteMode()).isEqualTo(DeleteMutationMode.COPY_ON_WRITE);
+        var session = LanceSplitManagerTest.session("tenant");
+        var metadata = new LanceMetadata("catalog", "oss://bucket", () -> {
+            throw new AssertionError("Unexpected access to S3 index authority");
+        }, java.util.Optional.empty());
+        assertThatThrownBy(() -> metadata.scalarIndexFieldId(session, table, 1, "id"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("S3 snapshot");
+        assertThatThrownBy(() -> metadata.officialIndexField(session, table, 1, "id"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("S3 snapshot");
+    }
+
+    @Test
     void capabilitiesAdvertiseWriteAndDeleteSupport() {
         assertThat(LanceTableHandle.CAPABILITIES.supportsWrite()).isTrue();
         assertThat(LanceTableHandle.CAPABILITIES.supportsDelete()).isTrue();

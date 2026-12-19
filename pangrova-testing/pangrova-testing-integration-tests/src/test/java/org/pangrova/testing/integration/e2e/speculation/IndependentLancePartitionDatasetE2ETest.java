@@ -575,6 +575,52 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void insertOnlyMergePreservesStableRowsAndHistory(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data");
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = versionedBucket(objects);
+            try {
+                processes.allowCatalog(CATALOG, "default");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
+                createLanceTable(processes, endpoint);
+                String changes = CATALOG + ".default.changes";
+                processes.command("CREATE TABLE " + changes + " (id BIGINT, score BIGINT, payload BIGINT)", FLIGHT);
+                processes.command("INSERT INTO " + changes
+                        + " VALUES (1, 10, 100), (2, 99, 999), (3, 30, 300)", FLIGHT);
+                processes.command("INSERT INTO " + SOURCE
+                        + " SELECT id, id * 10 AS score, id * 100 AS payload FROM " + changes + " WHERE id <= 2", FLIGHT);
+                var db = processes.metadataDataSource();
+                long before = acceptedVersion(db);
+                try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                    sql.execute("MERGE INTO " + SOURCE + " t USING " + changes + " s ON t.id = s.id "
+                            + "WHEN NOT MATCHED THEN INSERT (id, score, payload) VALUES (s.id, s.score, s.payload)");
+                }
+                assertThat(acceptedVersion(db)).isEqualTo(before + 1);
+                requireKeys(processes, "", 1L, 2L, 3L);
+                requireKeys(processes, " FOR VERSION AS OF " + before, 1L, 2L);
+                try (var s3 = client(endpoint)) {
+                    var original = PublishedLanceSchemaOracle.mergeRows(db, CATALOG, before, s3, oracle);
+                    var merged = PublishedLanceSchemaOracle.mergeRows(db, CATALOG, before + 1, s3, oracle);
+                    assertThat(original).containsOnlyKeys(1L, 2L);
+                    assertThat(merged).containsAllEntriesOf(original).containsOnlyKeys(1L, 2L, 3L);
+                }
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+                processes.stopWorkers();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Lance MERGE diagnostics retained at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
     void stableDeleteRetainsHistoricalRowsAcrossRepeatedMutations(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
         try (var objects = MinioContainer.create().withExposedPorts(9000)

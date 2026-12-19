@@ -685,7 +685,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     public int scalarIndexFieldId(ConnectorSession session, ConnectorTableHandle table, long version, String field) {
         var selected = requireTable(session, table);
         LanceSchemaEvolutionPlan.requireUserColumnName(field);
-        if (!selected.requiresStableRowIdentity() || selected.version() != version || selected.rowCount() <= 0
+        if (!selected.publishedOrdinaryS3() || selected.version() != version || selected.rowCount() <= 0
                 || selected.columns().stream().noneMatch(column -> column.name().equals(field)
                         && column.type() == org.pangrova.types.enums.PangrovaType.BIGINT)) {
             throw new IllegalArgumentException("B-tree requires the current nonempty S3 snapshot and a BIGINT field");
@@ -698,7 +698,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
             ConnectorTableHandle table, long version, String field) {
         var selected = requireTable(session, table);
         LanceSchemaEvolutionPlan.requireUserColumnName(field);
-        if (!selected.requiresStableRowIdentity() || selected.version() != version || selected.rowCount() <= 0) {
+        if (!selected.publishedOrdinaryS3() || selected.version() != version || selected.rowCount() <= 0) {
             throw new IllegalArgumentException("Official index requires the current nonempty S3 snapshot");
         }
         var specification = indexSpecification(selected, field);

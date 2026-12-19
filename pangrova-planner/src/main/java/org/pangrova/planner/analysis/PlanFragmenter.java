@@ -138,6 +138,18 @@ final class PlanFragmenter {
         return context.fragment(root, needsRetrievalReducer);
     }
 
+    static RelNode isolateWriteInputs(RelNode root) {
+        if (!(root instanceof TableModify modify) || modify.getOperation() != TableModify.Operation.INSERT
+                || !FragmentContext.containsDirectTableScan(modify.getInput())) {
+            return root;
+        }
+        if (FragmentContext.containsCorrelatedExecution(root)) {
+            throw new IllegalArgumentException("A file-only writer cannot own a correlated source scan");
+        }
+        var input = FragmentContext.enforceDistribution(modify.getInput(), PangrovaDistribution.SINGLETON);
+        return modify.copy(modify.getTraitSet(), List.of(input));
+    }
+
     static ShuffleType toShuffleType(RelDistribution.Type distributionType) {
         return switch (distributionType) {
             case BROADCAST_DISTRIBUTED -> ShuffleType.BROADCAST;
@@ -224,7 +236,7 @@ final class PlanFragmenter {
 
         // Published source revisions need a READ task with its own provider lease.
         // Keep the authorized predicates on the producer, and gather the complete
-        // rows before the single fenced writer evaluates ordered merge actions.
+        // rows before the single fenced writer evaluates the merge actions.
         private static RelNode isolateMutationReads(RelNode root) {
             if (!(root instanceof TableModify modify)) return root;
             RelNode input = modify.getInput();
@@ -236,17 +248,21 @@ final class PlanFragmenter {
                                 enforceDistribution(project.getInput(), PangrovaDistribution.SINGLETON)))
                         : enforceDistribution(input, PangrovaDistribution.SINGLETON);
             } else if (modify.getOperation() == TableModify.Operation.MERGE
-                    && PlanTable.mergeMutationMode(modify) == MergeMutationMode.ORDERED_ACTIONS) {
+                    && (PlanTable.mergeMutationMode(modify) == MergeMutationMode.ORDERED_ACTIONS
+                            || PlanTable.requiresStableRowIdentity(modify))) {
                 var project = PlanTable.originalMergeProjection(modify);
                 var join = (LogicalJoin) project.getInput();
                 var gathered = join.copy(join.getTraitSet(), List.of(
                         enforceDistribution(join.getLeft(), PangrovaDistribution.SINGLETON),
                         enforceDistribution(join.getRight(), PangrovaDistribution.SINGLETON)));
                 var projected = project.copy(project.getTraitSet(), List.of(gathered));
+                var isolated = modify.copy(modify.getTraitSet(), List.of(projected));
+                // An insert-only MERGE retains its native anti join. Its writer can read
+                // the exchange streams, but its output lease cannot read either table.
+                if (PlanTable.mergeMutationMode(modify) != MergeMutationMode.ORDERED_ACTIONS) return isolated;
                 // Lower before allocating exchange IDs. Every branch consumes its own
                 // immutable source and target streams, including key relocation.
-                return MergeMutationLowering.stage((LogicalTableModify)
-                        modify.copy(modify.getTraitSet(), List.of(projected)));
+                return MergeMutationLowering.stage((LogicalTableModify) isolated);
             } else {
                 return root;
             }

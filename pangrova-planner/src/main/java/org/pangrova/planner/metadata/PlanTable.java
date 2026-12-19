@@ -63,6 +63,10 @@ public final class PlanTable {
                 .orElse(DeleteMutationMode.COPY_ON_WRITE);
     }
 
+    public static boolean requiresStableRowIdentity(TableModify modify) {
+        return selectedHandle(modify).map(ConnectorTableHandle::requiresStableRowIdentity).orElse(false);
+    }
+
     public static MergeMutationMode mergeMutationMode(TableModify modify) {
         return selectedHandle(modify).map(ConnectorTableHandle::mergeMutationMode)
                 .orElse(MergeMutationMode.COPY_ON_WRITE);
@@ -88,7 +92,8 @@ public final class PlanTable {
         throw invalid("Protected MERGE requires a project over its source/target join");
     }
 
-    private static java.util.Optional<ConnectorTableHandle> selectedHandle(TableModify modify) {
+    /** Exact compiled target, including its version and table incarnation when supplied by the connector. */
+    public static java.util.Optional<ConnectorTableHandle> selectedHandle(TableModify modify) {
         var selected = require(modify).unwrap(MetadataResolvedTable.class);
         return selected == null ? java.util.Optional.empty() : selected.selectedReadBinding()
                 .map(org.pangrova.connector.api.metadata.table.ConnectorReadSelection::handle);
