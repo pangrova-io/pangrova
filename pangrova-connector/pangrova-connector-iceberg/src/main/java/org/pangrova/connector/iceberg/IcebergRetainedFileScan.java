@@ -184,7 +184,8 @@ public final class IcebergRetainedFileScan {
             var mappings = retainedMappings(table, schema);
             var seen = new HashSet<String>();
             long references = 0L;
-            try (var tasks = table.newScan().useSnapshot(retained.snapshot()).planFiles()) {
+            try (var tasks = IcebergManifestExecution.planFiles(
+                    table.newScan().useSnapshot(retained.snapshot()))) {
                 for (var task : tasks) {
                     references = Math.addExact(references, 1L + task.deletes().size());
                     planning.check(references);
@@ -258,7 +259,7 @@ public final class IcebergRetainedFileScan {
         var mappings = retainedMappings(table, scan.schema());
         var paths = new HashSet<String>();
         var selectedScan = scan;
-        return IcebergSplitSource.wholeFiles(source, selectedScan::planFiles, task -> {
+        return IcebergSplitSource.wholeFiles(source, () -> IcebergManifestExecution.planFiles(selectedScan), task -> {
             String uri = task.file().location();
             var member = retained.members().get(uri);
             if (member == null || !paths.add(uri)) {

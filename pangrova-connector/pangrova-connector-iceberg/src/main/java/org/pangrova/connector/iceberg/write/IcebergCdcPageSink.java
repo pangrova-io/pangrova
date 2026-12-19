@@ -2,6 +2,7 @@ package org.pangrova.connector.iceberg.write;
 
 import org.pangrova.protocol.catalog.enums.IcebergCdcSlotKind;
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
+import org.pangrova.connector.iceberg.IcebergManifestExecution;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.ContentFileParser;
 import org.apache.iceberg.DataFile;
@@ -388,7 +389,7 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
         IcebergManifestCompatibility.requireSelected(table, table.snapshot(handle.baseSnapshotId()));
         var scan = table.newScan().useSnapshot(handle.baseSnapshotId())
                 .filter(candidateFiles(removalKeys));
-        try (var tasks = scan.planFiles()) {
+        try (var tasks = IcebergManifestExecution.planFiles(scan)) {
             for (var task : tasks) {
                 if (Thread.currentThread().isInterrupted()) {
                     throw new IllegalStateException("Iceberg CDC snapshot scan interrupted");

@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg.write;
 
+import org.pangrova.connector.iceberg.IcebergManifestExecution;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
@@ -29,7 +30,8 @@ final class IcebergCompactionDeleteCoverage {
         for (var file : candidates) remaining.putIfAbsent(Identity.of(file), file);
         var selected = rewritten.stream().map(DataFile::location).collect(Collectors.toSet());
         checkpoint.run();
-        try (var tasks = table.newScan().useSnapshot(snapshot.snapshotId()).planFiles()) {
+        try (var tasks = IcebergManifestExecution.planFiles(
+                table.newScan().useSnapshot(snapshot.snapshotId()))) {
             for (var task : tasks) {
                 checkpoint.run();
                 if (!selected.contains(task.file().location())) {
@@ -61,7 +63,8 @@ final class IcebergCompactionDeleteCoverage {
         var actualData = new LinkedHashMap<String, DataFile>();
         var actualDeletes = new LinkedHashMap<IcebergDeleteTaskProof.FileIdentity, DeleteFile>();
         checkpoint.run();
-        try (var scan = table.newScan().useSnapshot(table.currentSnapshot().snapshotId()).planFiles()) {
+        try (var scan = IcebergManifestExecution.planFiles(
+                table.newScan().useSnapshot(table.currentSnapshot().snapshotId()))) {
             for (var task : scan) {
                 checkpoint.run();
                 var uri = task.file().location();

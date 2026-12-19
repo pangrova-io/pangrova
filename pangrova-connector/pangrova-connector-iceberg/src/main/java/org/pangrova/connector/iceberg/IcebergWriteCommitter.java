@@ -357,38 +357,7 @@ final class IcebergWriteCommitter {
             update.commit();
             return;
         }
-        // Filtering manifests can itself create replacement manifests. Both pools must respect
-        // the single full-file draft reservation held by this candidate's FileIO.
-        var manifests = new CommitThreadExecutor();
-        try {
-            update.scanManifestsWith(manifests);
-            update.writeManifestsWith(manifests, 1);
-            update.commit();
-        } finally {
-            manifests.shutdown();
-        }
-    }
-
-    /** Iceberg accepts an ExecutorService. Keep all submissions on the owning commit thread. */
-    private static final class CommitThreadExecutor extends java.util.concurrent.AbstractExecutorService {
-        private final Thread owner = Thread.currentThread();
-        private volatile boolean closed;
-
-        @Override public void execute(Runnable command) {
-            if (closed || Thread.currentThread() != owner) {
-                throw new java.util.concurrent.RejectedExecutionException("Outside the Iceberg commit owner");
-            }
-            command.run();
-        }
-
-        @Override public void shutdown() { closed = true; }
-        @Override public List<Runnable> shutdownNow() {
-            shutdown();
-            return List.of();
-        }
-        @Override public boolean isShutdown() { return closed; }
-        @Override public boolean isTerminated() { return closed; }
-        @Override public boolean awaitTermination(long timeout, java.util.concurrent.TimeUnit unit) { return closed; }
+        IcebergManifestExecution.commit(update);
     }
 
     private void commitAtomicDelete(Table icebergTable,

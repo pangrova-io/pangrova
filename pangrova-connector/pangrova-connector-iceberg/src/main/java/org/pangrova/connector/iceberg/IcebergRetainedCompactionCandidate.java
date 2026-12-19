@@ -130,7 +130,7 @@ public final class IcebergRetainedCompactionCandidate {
         if (rewrite != null) {
             rewrite.set(IcebergCompactionExecutor.COMPACTION_RUN, original.run().runId().toString());
             rewrite.set(SETTLEMENT, settled.settlementSha256());
-            rewrite.commit();
+            IcebergManifestExecution.commit(rewrite);
         }
         var next = IcebergPublicationMetadata.read(io, candidateUri);
         IcebergCompactionCandidate.requireCandidate(original.run(), base, next);

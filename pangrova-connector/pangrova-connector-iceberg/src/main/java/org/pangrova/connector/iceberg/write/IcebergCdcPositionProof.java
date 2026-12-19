@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg.write;
 
+import org.pangrova.connector.iceberg.IcebergManifestExecution;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
@@ -36,7 +37,8 @@ public final class IcebergCdcPositionProof {
         requireDescriptor(base, deleted);
         var positions = read(base, deleted);
         var remaining = new HashSet<>(positions.keySet());
-        try (var tasks = base.newScan().useSnapshot(base.currentSnapshot().snapshotId()).planFiles()) {
+        try (var tasks = IcebergManifestExecution.planFiles(
+                base.newScan().useSnapshot(base.currentSnapshot().snapshotId()))) {
             int files = 0;
             for (var task : tasks) {
                 if (++files > MAX_FILES) throw new IllegalArgumentException("Original CDC parent exceeds file bound");

@@ -216,7 +216,9 @@ Use absolute paths and an existing writable draft directory dedicated to
 each process and format. Allow 1 GiB per task for the draft spool.
 The Coordinator processes manifests serially within each original SDK
 commit. An overwrite can replace files from multiple prior appends
-without reserving a second full spool for the same commit. The
+without reserving a second full spool for the same commit. Retained scans
+and Worker compaction also process manifests on the calling thread to
+stay within the granted read streams. The
 deployment requires isolated connectors, durable metadata, authenticated
 tenancy, HA and registered file custody over mTLS.
 

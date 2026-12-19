@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg.write;
 
+import org.pangrova.connector.iceberg.IcebergManifestExecution;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.actions.SizeBasedFileRewritePlanner;
@@ -130,7 +131,8 @@ public final class IcebergCompactionGroupPlanner {
         IcebergCompactionOrderedTasks.Cursor source = null;
         try {
             checkpoint.run();
-            try (var tasks = table.newScan().useSnapshot(snapshot).planFiles()) {
+            try (var tasks = IcebergManifestExecution.planFiles(
+                    table.newScan().useSnapshot(snapshot))) {
                 for (var task : tasks) {
                     checkpoint.run();
                     byte[] wire = planner.prepare(task);

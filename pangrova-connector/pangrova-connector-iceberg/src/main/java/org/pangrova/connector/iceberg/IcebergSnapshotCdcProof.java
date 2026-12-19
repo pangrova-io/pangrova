@@ -86,7 +86,8 @@ final class IcebergSnapshotCdcProof {
         var tasksByPath = new HashMap<String, FileScanTask>();
         var budget = new IcebergAffectedKeyProof.ReadBudget();
         IcebergManifestCompatibility.requireSelected(table, table.snapshot(snapshot));
-        try (var tasks = table.newScan().useSnapshot(snapshot).planFiles()) {
+        try (var tasks = IcebergManifestExecution.planFiles(
+                table.newScan().useSnapshot(snapshot))) {
             for (FileScanTask task : tasks) {
                 // Keep the same total endpoint file/row/byte limits and the
                 // same Parquet/position-delete conditions as the original proof.

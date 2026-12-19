@@ -159,7 +159,8 @@ final class IcebergAffectedKeyProof {
         Map<Key, Row> rows = new HashMap<>();
         var budget = new ReadBudget();
         IcebergManifestCompatibility.requireSelected(table, table.snapshot(snapshot));
-        try (var tasks = table.newScan().useSnapshot(snapshot).planFiles()) {
+        try (var tasks = IcebergManifestExecution.planFiles(
+                table.newScan().useSnapshot(snapshot))) {
             for (FileScanTask task : tasks) {
                 budget.admit(task);
                 IcebergLogicalParquetReader.forEachWholeFile(table, task, record -> {
