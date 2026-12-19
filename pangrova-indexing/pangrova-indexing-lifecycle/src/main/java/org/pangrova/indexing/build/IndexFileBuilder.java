@@ -3,6 +3,7 @@ package org.pangrova.indexing.build;
 import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntent;
 import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntents;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.util.Iterator;
 import java.util.List;
@@ -49,8 +50,8 @@ final class IndexFileBuilder {
         try {
             acquired = Objects.requireNonNull(
                     reader.readColumns(file.filePath(), descriptor.columnNames()), "source cursor");
-            try (var cursor = acquired) {
-                rows = new CountingRows(cursor, cancelled);
+            try (var source = readDrain.trackClose(acquired)) {
+                rows = new CountingRows(acquired, cancelled);
                 try {
                     requireActive(cancelled);
                     data = provider.build(rows, descriptor.properties());
@@ -124,8 +125,17 @@ final class IndexFileBuilder {
             pending = true;
         }
 
+        // A positive isDrained() cannot override a failed close, even if the
+        // close exception was suppressed by an earlier strategy failure.
+        Closeable trackClose(ColumnValueReader.RowCursor cursor) {
+            return () -> {
+                cursor.close();
+                pending = false;
+            };
+        }
+
         void finish(boolean drained) {
-            unknown |= !drained;
+            unknown |= pending || !drained;
             pending = false;
         }
 

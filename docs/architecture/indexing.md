@@ -273,8 +273,10 @@ Scalar index snapshots are construction holds, separate from query-owned snapsho
 references. V126 persists an exact attempt-owned pin intent before the connector
 operation. A successful synchronous scalar build must exhaust each source cursor
 and seal the engine's wrapper against further row reads, then records durable drain evidence
-before releasing its build claim; an acquisition failure before reading can
-also record drain. The leader releases a drained hold only after the exact
+before releasing its build claim. An acquisition failure before reading can
+also record drain. A failed cursor close prevents the entire attempt from
+recording drain, even if the cursor reports itself drained or a later file
+closes successfully. The leader releases a drained hold only after the exact
 generation is durably published or terminal and the attempt no longer owns a
 claim. Release attempts are fenced and retried with a durable retry timestamp.
 An expired claim is not proof the reader has stopped; exceptional or legacy

@@ -152,7 +152,7 @@ class IndexBuildSnapshotPinTest {
         COMPLETE, PARTIAL_STRATEGY, SHORT_SOURCE, EXTRA_SOURCE, STRATEGY_FAILURE,
         CLOSE_FAILURE, HAS_NEXT_FAILURE, NEXT_FAILURE, OPEN_FAILURE, UNPROVEN_CLOSE,
         CANCEL_AFTER_OPEN, CANCEL_IN_NEXT, UNKNOWN_THEN_SUCCESS, POSITIVE_FAILURE_THEN_SUCCESS,
-        SWALLOWED_READ_FAILURE, WITNESS_FAILURE
+        SWALLOWED_READ_FAILURE, WITNESS_FAILURE, FAILED_CLOSE_THEN_SUCCESS, STRATEGY_AND_CLOSE_FAILURE
     }
 
     @ParameterizedTest
@@ -170,6 +170,7 @@ class IndexBuildSnapshotPinTest {
                 null, null, provider, null);
         var reader = scenarioReader(scenario, active, closed);
         boolean multiple = scenario == DrainScenario.UNKNOWN_THEN_SUCCESS
+                || scenario == DrainScenario.FAILED_CLOSE_THEN_SUCCESS
                 || scenario == DrainScenario.POSITIVE_FAILURE_THEN_SUCCESS;
         List<DataFileInfo> files = multiple
                 ? List.of(new DataFileInfo("first", 2, 10, "test"), new DataFileInfo("second", 2, 10, "test"))
@@ -218,6 +219,7 @@ class IndexBuildSnapshotPinTest {
                     return delegate.build(List.<List<Comparable<?>>>of().iterator(), props);
                 }
                 if (scenario == DrainScenario.STRATEGY_FAILURE
+                        || scenario == DrainScenario.STRATEGY_AND_CLOSE_FAILURE
                         || (scenario == DrainScenario.POSITIVE_FAILURE_THEN_SUCCESS && call == 1)) {
                     rows.next();
                     throw new IllegalStateException("ordinary strategy failure after a valid row");
@@ -303,6 +305,10 @@ class IndexBuildSnapshotPinTest {
             closes.incrementAndGet();
             if (scenario == DrainScenario.CLOSE_FAILURE) throw new IOException("cursor close failed");
             drained = scenario != DrainScenario.UNPROVEN_CLOSE;
+            if (scenario == DrainScenario.STRATEGY_AND_CLOSE_FAILURE
+                    || (scenario == DrainScenario.FAILED_CLOSE_THEN_SUCCESS && "first".equals(path))) {
+                throw new IOException("cursor close failed after reporting drain");
+            }
         }
     }
 
