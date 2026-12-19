@@ -103,6 +103,12 @@ public interface LanceCompactionAuthority {
         return StorageObjectScope.remoteProvider(table.location()).filter(StorageType.OSS::equals).isPresent();
     }
 
+    /** Discover only the current sealed source of an independently registered maintenance table. */
+    default Optional<SourceSnapshot> findOriginalOssMaintenanceHead(
+            SourceTableKey key, String registeredTableId, String registeredLocation) {
+        return Optional.empty();
+    }
+
     /** Reopen the current OSS maintenance source; not a public snapshot, file or retention grant. */
     default SourceSnapshot reopenOriginalOssMaintenanceSource(OssMaintenanceSource requested) {
         throw new UnsupportedOperationException("Original OSS maintenance source is not installed");

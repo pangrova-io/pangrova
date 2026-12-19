@@ -358,7 +358,8 @@ public final class ControlledTableMaintenance {
         var record = requireControlled(control, ref, MaintenanceOperation.COMPACT);
         var session = SessionContextConverter.toConnectorSession(context, ref.catalog(), ref.schema());
         var metadata = ConnectorTableLookup.getMetadata(catalogs, ref.catalog(), session);
-        var handle = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
+        var handle = WorkerCompactionStatement.lookup(metadata, session, record);
+        if (handle == null) throw missingMaintenanceTarget(ref);
         var identity = metadata.compactionTargetIdentity(session, handle).orElseThrow(() ->
                 new AccessDeniedException("Compaction status requires the registered table identity"));
         control.requireRetainedReadIdentity(record, identity, "COMPACTION STATUS");
@@ -445,13 +446,15 @@ public final class ControlledTableMaintenance {
         var policy = policyService.policyFor(table);
         var session = SessionContextConverter.toConnectorSession(systemContext(ref), ref.catalog(), ref.schema());
         var metadata = ConnectorTableLookup.getMetadata(catalogs, ref.catalog(), session);
-        var handle = metadata.getTableHandle(session, new SchemaTableName(ref.schema(), ref.table()));
-        if (handle == null) return Set.of();
-        var source = new WorkerCompactionStatement.Source(ref, table, metadata, session, handle);
-        var capabilities = metadata.getTableCapabilities(session, handle);
         var supported = EnumSet.noneOf(MaintenanceOperation.class);
         for (var operation : candidates) {
-            if (policy.allows(operation) && allowsAutomatic(control, source, capabilities, operation)) {
+            if (!policy.allows(operation)) continue;
+            var handle = operation.isCompaction()
+                    ? WorkerCompactionStatement.lookup(metadata, session, table)
+                    : metadata.getTableHandle(session, new SchemaTableName(ref.schema(), ref.table()));
+            if (handle == null) continue;
+            var source = new WorkerCompactionStatement.Source(ref, table, metadata, session, handle);
+            if (allowsAutomatic(control, source, metadata.getTableCapabilities(session, handle), operation)) {
                 supported.add(operation);
             }
         }
@@ -503,8 +506,11 @@ public final class ControlledTableMaintenance {
         boolean automatic = MODE_AUTOMATIC.equals(mode);
         // A write notification carries only a name. It cannot grant the system principal
         // the writer's tenant or guarantee that the table still exists at dispatch time.
-        ConnectorTableHandle handle = ConnectorTableLookup.resolveTableHandle(metadata, session, ref, automatic);
+        ConnectorTableHandle handle = operation.isCompaction()
+                ? WorkerCompactionStatement.lookup(metadata, session, record)
+                : ConnectorTableLookup.resolveTableHandle(metadata, session, ref, automatic);
         if (handle == null) {
+            if (!automatic) throw missingMaintenanceTarget(ref);
             LOG.info("event=automatic_maintenance_target_absent table={} operation={}", ref, operation);
             return List.of();
         }
@@ -727,6 +733,10 @@ public final class ControlledTableMaintenance {
             }
             throw releaseFailure;
         }
+    }
+
+    private static PangrovaException missingMaintenanceTarget(QualifiedTableName ref) {
+        return new PangrovaException(PangrovaErrorCode.METADATA_TABLE_NOT_FOUND, "Table not found: " + ref);
     }
 
     private TableControlRecord requireControlled(TableControlService control,

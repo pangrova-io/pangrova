@@ -279,6 +279,17 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     }
 
     @Override
+    public ConnectorTableHandle getCompactionTableHandle(ConnectorSession session, SchemaTableName table,
+            String registeredFormat, String registeredTableId, String registeredLocation) {
+        if (!warehouse.startsWith("oss://")) return getTableHandle(session, table);
+        if (!"LANCE".equals(registeredFormat) || registeredTableId == null || registeredLocation == null
+                || !registeredLocation.startsWith(warehouse + "/")) return null;
+        return store.get().findOriginalOssMaintenanceHead(catalog, LanceSessionIdentity.tenant(session), table,
+                registeredTableId, registeredLocation).filter(LanceMetadata::ordinaryPublishedCompaction)
+                .orElse(null);
+    }
+
+    @Override
     public boolean supportsQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
         return selectWorkerCompactionSource(session, table).isPresent();
     }

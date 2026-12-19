@@ -81,7 +81,14 @@ class LanceCompactionCandidateTest {
         var metadata = metadata(OSS, current, 2, observed);
         var session = LanceSplitManagerTest.session("tenant");
 
-        var source = metadata.selectWorkerCompactionSource(session, current).orElseThrow();
+        var handle = metadata.getCompactionTableHandle(session, current.table(), "LANCE",
+                current.tableId(), current.datasetUri());
+        assertThat(handle).isEqualTo(current);
+        assertThat(metadata.getCompactionTableHandle(session, current.table(), "LANCE",
+                "changed", current.datasetUri())).isNull();
+        assertThatThrownBy(() -> metadata.getTableHandle(session, current.table()))
+                .hasMessageContaining("ordinary snapshot path");
+        var source = metadata.selectWorkerCompactionSource(session, handle).orElseThrow();
         assertThat(source.identity()).isEqualTo(current.tableIdentity().orElseThrow());
         assertThat(source.version()).isEqualTo(LanceReadSelection.version(current));
         assertThat(source.recordedPlannerRequired()).isTrue();
@@ -102,7 +109,8 @@ class LanceCompactionCandidateTest {
         var authority = metadata(OSS, current, 0, observed);
 
         assertThat(authority.selectWorkerCompactionSource(session, current)).isEmpty();
-        assertThat(authority.selectWorkerCompactionSource(session, stale)).isEmpty();
+        assertThatThrownBy(() -> authority.selectWorkerCompactionSource(session, stale))
+                .hasMessageContaining("no longer current");
         assertThat(authority.requiresQualifiedWorkerCompaction(session, current)).isTrue();
         assertThatThrownBy(() -> authority.compactionTargetIdentity(session, stale))
                 .hasMessageContaining("no longer current");
@@ -120,8 +128,13 @@ class LanceCompactionCandidateTest {
         var compaction = (LanceCompactionAuthority) Proxy.newProxyInstance(
                 LanceCompactionAuthority.class.getClassLoader(), new Class<?>[] {LanceCompactionAuthority.class},
                 (proxy, method, args) -> {
-                    assertThat(method.getName()).isEqualTo("reopenOriginalOssMaintenanceSource");
                     assertThat(oss).isTrue();
+                    if (method.getName().equals("findOriginalOssMaintenanceHead")) {
+                        return args[0].equals(state.key()) && args[1].equals(state.tableId())
+                                && args[2].equals(state.datasetUri()) ? Optional.of(new SourceSnapshot(state, source))
+                                : Optional.empty();
+                    }
+                    assertThat(method.getName()).isEqualTo("reopenOriginalOssMaintenanceSource");
                     ((LanceCompactionAuthority.OssMaintenanceSource) args[0]).requireCurrent(state);
                     return new SourceSnapshot(state, source);
                 });
@@ -130,6 +143,7 @@ class LanceCompactionCandidateTest {
                     SourceExactClosureAuthority.class}, (proxy, method, args) -> switch (method.getName()) {
                         case "deployment" -> DEPLOYMENT;
                         case "load" -> {
+                            if (oss) throw new UnsupportedOperationException("unexpected ordinary snapshot path");
                             assertThat(args).containsExactly(state.key());
                             yield Optional.of(state);
                         }

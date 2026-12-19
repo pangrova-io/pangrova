@@ -528,7 +528,13 @@ public interface ConnectorMetadata
                 new WorkerCompactionSource(identity, token, !requiresQualifiedWorkerCompaction(session, table))));
     }
 
-    /** Physical identity for compaction authority rechecks and retained maintenance status. */
+    /** Resolves the registered maintenance table without granting an ordinary read or mutation. */
+    default ConnectorTableHandle getCompactionTableHandle(ConnectorSession session, SchemaTableName table,
+            String registeredFormat, String registeredTableId, String registeredLocation) {
+        return getTableHandle(session, table);
+    }
+
+    /** Physical identity for an already selected compaction-only handle. */
     default Optional<TableIdentity> compactionTargetIdentity(ConnectorSession session, ConnectorTableHandle table) {
         return getTableIdentity(session, table);
     }

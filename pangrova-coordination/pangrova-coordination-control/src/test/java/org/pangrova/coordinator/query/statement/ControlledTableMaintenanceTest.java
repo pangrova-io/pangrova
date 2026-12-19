@@ -664,6 +664,7 @@ class ControlledTableMaintenanceTest {
                 metadata.getTableHandle(session, new SchemaTableName("default", "orders")));
         metadata.maintenanceSource = new WorkerCompactionSource(identity("orders"), version(), true);
         metadata.version = () -> { throw new AssertionError("ordinary snapshot route opened"); };
+        metadata.maintenanceOnlyLookup = true;
 
         var bound = WorkerCompactionStatement.bind(registry, registry.tableControl(), source,
                 MaintenanceOperation.COMPACT, "manual").orElseThrow();
@@ -897,6 +898,17 @@ class ControlledTableMaintenanceTest {
         private boolean optionalWorkerCompaction;
         private WorkerCompactionSource maintenanceSource;
         private int maintenanceIdentityChecks;
+        private boolean maintenanceOnlyLookup;
+
+        @Override
+        public ConnectorTableHandle getCompactionTableHandle(ConnectorSession session, SchemaTableName table,
+                String format, String id, String location) {
+            if (!maintenanceOnlyLookup) return getTableHandle(session, table);
+            assertThat(format).isEqualTo("ICEBERG");
+            assertThat(id).isEqualTo(identity(table.table()).formatTableUuid());
+            assertThat(location).isEqualTo(identity(table.table()).location());
+            return new Handle(key(table));
+        }
         private Supplier<Optional<TableVersionToken>> version =
                 () -> Optional.of(TableVersionToken.of("ICEBERG", "uuid", "v1"));
 
@@ -912,6 +924,7 @@ class ControlledTableMaintenanceTest {
 
         @Override
         public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName name) {
+            if (maintenanceOnlyLookup) throw new AssertionError("ordinary table lookup opened");
             return tables.containsKey(key(name)) ? new Handle(key(name)) : null;
         }
 

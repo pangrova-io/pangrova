@@ -9,7 +9,6 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
-import org.pangrova.metadata.resolution.ConnectorTableLookup;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.table.api.enums.MaintenanceOperation;
@@ -67,10 +66,17 @@ final class WorkerCompactionStatement {
                     if (!descriptor.identity().equals(current.identity())) {
                         throw new IllegalStateException("Compaction catalog deployment changed after admission");
                     }
-                    var fresh = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
-                    control.requireActiveIdentity(
-                            source.record(), metadata.compactionTargetIdentity(session, fresh), operation.name());
+                    var fresh = lookup(metadata, session, source.record());
+                    control.requireActiveIdentity(source.record(), fresh == null ? Optional.empty()
+                            : metadata.compactionTargetIdentity(session, fresh), operation.name());
                 }));
+    }
+
+    static ConnectorTableHandle lookup(ConnectorMetadata metadata, ConnectorSession session,
+            TableControlRecord record) {
+        return metadata.getCompactionTableHandle(session,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName(record.schema(), record.table()),
+                record.format(), record.formatTableUuid(), record.formatLocation());
     }
 
     static List<TypedRow> rows(WorkerCompactionRunHost.Outcome outcome) {
