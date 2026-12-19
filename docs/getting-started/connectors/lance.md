@@ -139,6 +139,24 @@ GROUP BY region;
 - Reads fail closed when the table incarnation was dropped or replaced after the snapshot
   was selected.
 
+### Reading nested values on versioned S3
+
+In an ordinary managed V2.0 table, qualify a struct field with the
+table alias. Array indexes start at one. For example, if `payload` is
+`STRUCT(city VARCHAR, score INT)` and `nums` is `ARRAY(INT)`, use
+
+```sql
+SELECT r.nums[2], r.payload.city, r.id, r.nums[1]
+FROM lake_lance.sales.records AS r
+WHERE r.payload.score >= 4
+ORDER BY r.id;
+```
+
+The reader requests each selected top-level column with its complete
+nested structure. The SQL engine then applies field access, array indexes
+and filters. A null array element remains null in the result. To read a
+historical version, place `FOR VERSION AS OF 1` before `AS r`.
+
 ### Time travel
 
 ```sql
@@ -242,6 +260,12 @@ original values. With a single matched update you can add a match condition.
 When combining an update and an insert, use unconditional actions and a
 versioned source. Ambiguous matches, matched deletes, unpinned inputs and
 changes to the accepted target version fail the write.
+
+An `UPDATE` that matches no rows still publishes a new version of a
+previously published table. This also applies after deleting the last
+row. The visible rows and their logical IDs stay unchanged. A subsequent
+insert consumes fresh IDs, including when a `MERGE` inserts into the
+empty snapshot.
 
 The target must have an exact S3 manifest revision and inline row lineage.
 This path accepts up to 4,096 affected rows per statement, 256 affected

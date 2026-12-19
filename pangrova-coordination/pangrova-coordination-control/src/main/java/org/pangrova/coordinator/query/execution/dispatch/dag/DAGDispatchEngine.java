@@ -548,7 +548,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
             }
         }
         Set<Integer> activeIds = activeStageIds(state);
-        for (Stage downstream : state.dag().readyStageEntities(activeIds)) {
+        for (Stage downstream : readyDownstream(state.dag(), activeIds)) {
             if (state.cancelled().get() || atConcurrencyLimit(state)) {
                 return;
             }
@@ -561,6 +561,14 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                 && DAGCompletionEvaluator.allStagesFinished(state.dag())) {
             completeQuery(state);
         }
+    }
+
+    // A fast producer may signal readiness while the initial loop is still placing its
+    // siblings. Root issuance belongs to that loop, explicit probe release or stage retry.
+    // A downstream callback must never race them for the same Worker grants.
+    static List<Stage> readyDownstream(StageDAG dag, Set<Integer> activeIds) {
+        return dag.readyStageEntities(activeIds).stream()
+                .filter(stage -> !dag.edges().getOrDefault(stage.stageId(), List.of()).isEmpty()).toList();
     }
 
     private static Set<Integer> activeStageIds(DAGExecutionState state) {

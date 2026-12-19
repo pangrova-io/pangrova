@@ -17,7 +17,6 @@
 #include <arrow/type.h>
 #include <velox/vector/DecodedVector.h>
 #include <velox/vector/LazyVector.h>
-#include <unordered_set>
 
 #include "engine/columnar/CanonicalBatchStream.h"
 #include "engine/executor/driver/PlanExecutionDriver.h"
@@ -29,6 +28,7 @@
 #include "lance/LanceBatchWriter.h"
 #include "lance/LanceDatasetPublication.h"
 #include "lance/LanceOrdinaryFileStage.h"
+#include "lance/LanceOrdinaryNestedProjection.h"
 #include "lance/LanceOrdinaryVectorProjection.h"
 #include "engine/memory/ColumnarMemoryPool.h"
 #include "lance/LanceOrdinaryAcceptedManifest.h"
@@ -434,6 +434,18 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
   ArrowSchema* selected = &schema.schema;
   std::unique_ptr<lance::LanceOrdinaryVectorProjection> vectorProjection;
   std::shared_ptr<memory::ColumnarMemoryPool> vectorPool;
+  // Computed nested ROWs carry ordinal child names in Velox. Preserve the
+  // admitted target's DFS layout independently of the batch's internal aliases.
+  std::shared_ptr<arrow::Schema> namedSchema;
+  if (!output.realtime_event_schema &&
+      std::any_of(type->children().begin(), type->children().end(),
+          [](const auto& field) {
+            auto value = field;
+            while (value->isArray()) value = value->childAt(0);
+            return value->isRow();
+          })) {
+    namedSchema = velox::exportArrowRecordBatch(empty, pool.get())->schema();
+  }
   if (original.schema_profile() == pb::LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR) {
     auto physical = arrow::ImportSchema(&schema.schema);
     if (!physical.ok()) throw std::invalid_argument(physical.status().ToString());
@@ -507,16 +519,18 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
               || inputBytes > std::numeric_limits<uint64_t>::max() - bytes) {
             throw std::overflow_error("Ordinary writer observations exceed their bounds");
           }
-          if (vectorProjection) {
+          if (namedSchema || vectorProjection) {
             auto raw = arrow::ImportRecordBatch(&data.array, &data.schema);
             if (!raw.ok()) throw std::invalid_argument(raw.status().ToString());
-            auto bound = vectorProjection->bindStorage(*raw, vectorPool.get(), options.native_memory_bytes);
-            if (!bound.ok()) throw std::invalid_argument(bound.status().ToString());
-            // The SDK can retain the exported Arrow buffers after this callback.
-            // Retain the actual task allocator until the last buffer is released.
-            auto retained = memory::retainColumnarBatch(*bound, vectorPool);
+            auto named = namedSchema ? lance::bindOrdinaryNestedProjection(*raw, namedSchema) : *raw;
+            if (vectorProjection) {
+              auto bound = vectorProjection->bindStorage(named, vectorPool.get(), options.native_memory_bytes);
+              if (!bound.ok()) throw std::invalid_argument(bound.status().ToString());
+              // Keep the allocator alive for any vector buffers retained by the SDK.
+              named = memory::retainColumnarBatch(*bound, vectorPool);
+            }
             columnar::ArrowCData transformed;
-            auto exported = arrow::ExportRecordBatch(*retained, &transformed.array, &transformed.schema);
+            auto exported = arrow::ExportRecordBatch(*named, &transformed.array, &transformed.schema);
             if (!exported.ok()) throw std::invalid_argument(exported.ToString());
             stageOwner->write(transformed.array, transformed.schema);
           } else {

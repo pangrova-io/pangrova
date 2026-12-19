@@ -315,6 +315,12 @@ Note: the diagram above shows only the result path. Data from the Compute Worker
 
 ### Live split enumeration and published reads
 
+The Coordinator issues source stages from the initial scheduling loop,
+explicit probe releases and retries. Completion callbacks can schedule
+stages that depend on those sources. This keeps an empty input that
+finishes immediately from reserving resources on behalf of another
+source while the initial loop is still placing it.
+
 SQL `CHANGES BETWEEN SNAPSHOT` binds its range during authenticated compilation.
 The ordinary distributed planner applies projections, filters, ordering and limits
 to the selected connector delta. Workers read the split plan and stream results

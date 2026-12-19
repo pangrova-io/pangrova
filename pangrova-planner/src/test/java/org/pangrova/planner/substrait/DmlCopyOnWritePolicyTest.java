@@ -639,6 +639,44 @@ class DmlCopyOnWritePolicyTest {
     }
 
     @Test
+    void mergeInsertReadsDerivedSourceValuesExactlyOnce() {
+        for (boolean update : List.of(false, true)) {
+            String merge = "MERGE INTO target_rows t USING (SELECT id + 100 AS id, score AS tenant, tenant AS score "
+                    + "FROM source_rows) s ON t.id = s.id "
+                    + (update ? "WHEN MATCHED THEN UPDATE SET score = s.score " : "")
+                    + "WHEN NOT MATCHED THEN INSERT ";
+            for (String clause : List.of("(id, tenant, score) VALUES (s.id, s.tenant, s.score)",
+                    "(score, id, tenant) VALUES (s.score, s.id, s.tenant)")) {
+                var project = (LogicalProject) protectedPlan(merge + clause, false, false).getInput();
+                var join = (LogicalJoin) project.getInput();
+                assertThat(value(project.getProjects().get(0), join, 120L, 99L, 42L)).isEqualTo(120L);
+                assertThat(value(project.getProjects().get(1), join, 120L, 99L, 42L)).isEqualTo(99L);
+                assertThat(value(project.getProjects().get(2), join, 120L, 99L, 42L)).isEqualTo(42L);
+            }
+            var expression = (LogicalProject) protectedPlan(merge + "(id, tenant, score) "
+                    + "VALUES (s.id + 1, s.tenant, s.score)", false, false).getInput();
+            assertThat(value(expression.getProjects().get(0), expression.getInput(), 120L, 99L, 42L))
+                    .isEqualByComparingTo(java.math.BigDecimal.valueOf(121));
+        }
+    }
+
+    @Test
+    void mergeInsertMapsNestedSourceAliasesBeforeFillingColumnDefaults() {
+        for (String source : List.of(
+                "SELECT score, tenant, id FROM (SELECT id + 100 AS id, score, tenant FROM source_rows) q",
+                "SELECT MAX(score) AS score, MIN(tenant) AS tenant, id + 100 AS id FROM source_rows GROUP BY id")) {
+            var project = (LogicalProject) protectedPlan("MERGE INTO target_rows t USING (" + source
+                    + ") s ON t.id = s.id WHEN MATCHED THEN UPDATE SET score = s.score "
+                    + "WHEN NOT MATCHED THEN INSERT (score, id) VALUES (s.score, s.id)", false, false).getInput();
+            var join = (LogicalJoin) project.getInput();
+            assertThat(join.getLeft().getRowType().getFieldNames()).containsExactly("score", "tenant", "id");
+            assertThat(value(project.getProjects().get(0), join, 42L, 99L, 120L)).isEqualTo(120L);
+            assertThat(RexUtil.isNullLiteral(project.getProjects().get(1), true)).isTrue();
+            assertThat(value(project.getProjects().get(2), join, 42L, 99L, 120L)).isEqualTo(42L);
+        }
+    }
+
+    @Test
     void stableMergeChecksSingleMatchAndOrdersUnmatchedInsertsAfterUpdates() {
         for (boolean insert : List.of(false, true)) {
             var compiler = stableCompiler();

@@ -200,6 +200,47 @@ class DAGCapacityDeferralTest {
         }
     }
 
+    @Test
+    void fastRootCompletionCannotIssueSiblingsDuringInitialPlacement() throws Exception {
+        var cluster = RelOptCluster.create(new VolcanoPlanner(), new RexBuilder(new JavaTypeFactoryImpl()));
+        var fragment = new PlanFragment(LogicalValues.createOneRow(cluster), -1L, -1L);
+        var first = new StageNode(1, fragment, 1, "COMPUTE", List.of());
+        var placing = new StageNode(2, fragment, 1, "COMPUTE", List.of());
+        var sibling = new StageNode(3, fragment, 1, "COMPUTE", List.of());
+        var output = new StageNode(4, fragment, 1, "OUTPUT", List.of());
+        var roots = List.of(1, 2, 3);
+        var edges = roots.stream().map(id -> new StageEdge(id, 4, ShuffleType.SINGLETON, List.of(),
+                "exchange-" + id, 1, BatchSerde.BATCH_SERDE_ARROW_BATCH, true)).toList();
+        var dag = StageDAG.fromNodes(List.of(first, placing, sibling, output),
+                Map.of(4, roots), edges).withStages(QUERY);
+        var quick = dag.findStage(1).stateMachine();
+        var callback = new CompletableFuture<List<Integer>>();
+        quick.addStateChangeListener((id, old, current) -> {
+            if (current == StageState.FINISHED) {
+                callback.complete(DAGDispatchEngine.readyDownstream(dag, java.util.Set.of(1, 2)).stream()
+                        .map(stage -> stage.stageId()).toList());
+            }
+        });
+        quick.transitionTo(StageState.SCHEDULING);
+        quick.transitionTo(StageState.RUNNING);
+        dag.findStage(2).stateMachine().transitionTo(StageState.SCHEDULING);
+        CompletableFuture.runAsync(() -> {
+            quick.transitionTo(StageState.FLUSHING);
+            quick.transitionTo(StageState.FINISHED);
+        }).get(5, TimeUnit.SECONDS);
+        assertThat(dag.readyStageEntities(java.util.Set.of(1, 2))).containsExactly(dag.findStage(3));
+        assertThat(callback.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(dag.findStage(3).stateMachine().tryTransitionTo(StageState.SCHEDULING)).isTrue();
+        for (int id : List.of(2, 3)) {
+            var stage = dag.findStage(id).stateMachine();
+            stage.transitionTo(StageState.RUNNING);
+            stage.transitionTo(StageState.FLUSHING);
+            stage.transitionTo(StageState.FINISHED);
+        }
+        assertThat(DAGDispatchEngine.readyDownstream(dag, java.util.Set.copyOf(roots)))
+                .containsExactly(dag.findStage(4));
+    }
+
     private static StageDAG graph(boolean twoPartitions) {
         var cluster = RelOptCluster.create(new VolcanoPlanner(), new RexBuilder(new JavaTypeFactoryImpl()));
         var fragment = new PlanFragment(LogicalValues.createOneRow(cluster), -1L, -1L);

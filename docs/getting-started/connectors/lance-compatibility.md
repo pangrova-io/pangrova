@@ -98,7 +98,7 @@ full Rust/C++/JNI/package requalification.
 | Format or capability | Legacy 0.1 | V2.0 | V2.1 | Managed Pangrova status |
 |---|---|---|---|---|
 | Scalar columns | Fixture verified | Supported | Fixture verified | Managed create/append/overwrite uses V2.0; V2.1 scalar SDK readback does not qualify managed reads or writes |
-| `LIST` and `STRUCT` | Fixture verified | Fixture verified | Rejected by pinned SDK structural encoder | V2.0 Native/Java qualification remains open; V2.1 nested writes are not enabled |
+| `LIST` and `STRUCT` | Fixture verified | Conditional | Rejected by pinned SDK structural encoder | [Ordinary S3 V2.0](lance.md#reading-nested-values-on-versioned-s3) supports named struct fields and integer arrays across append and historical reads. The reader requests complete top-level columns. |
 | Arrow `MAP` | Rejected | Rejected | Rejected | Managed CREATE and write allocation reject `MAP`, including nested Maps, before publication; pinned SDK rejects `Map` |
 | Legacy blob-marked `LargeBinary` | Not qualified | Fixture verified | Not qualified | V2.0 file encoding can be produced independently; managed dataset publication rejects `blob_dataset_version` |
 | Blob v2 (`lance.blob.v2` extension) | Not supported | Not supported | Not supported | Separate [managed S3 writes and reads](lance.md#managed-blob-v2-on-s3) use the official V2.2 SDK outside the file versions shown here |

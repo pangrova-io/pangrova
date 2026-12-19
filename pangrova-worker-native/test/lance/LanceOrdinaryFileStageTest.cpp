@@ -5,6 +5,7 @@
 #include "lance/LanceDatasetPublication.h"
 #include "lance/LanceBlobCandidateVersion.h"
 #include "lance/LanceOrdinaryFileStage.h"
+#include "lance/LanceOrdinaryNestedProjection.h"
 #include "pangrova/protocol/v2/task.pb.h"
 
 #include <arrow/api.h>
@@ -16,6 +17,36 @@
 namespace pangrova::lance {
 namespace {
 namespace pb = protocol::v2;
+
+TEST(LanceOrdinaryFileStageTest, NestedProjectionOnlyRestoresCompleteComputedNames) {
+  const auto pair = [](const std::string& first, const std::string& second) {
+    return arrow::struct_({arrow::field(first, arrow::int32()), arrow::field(second, arrow::int32())});
+  };
+  const auto expected = pair("one", "two");
+  const auto computed = pair("field_0", "field_1");
+  const auto bind = [](const auto& actual, const auto& target) {
+    auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("payload", actual)}), 2,
+        {arrow::MakeArrayOfNull(actual, 2).ValueOrDie()});
+    return bindOrdinaryNestedProjection(batch, arrow::schema({arrow::field("payload", target)}));
+  };
+  EXPECT_NO_THROW(bind(expected, expected));
+  EXPECT_NO_THROW(bind(computed, expected));
+  const auto list = arrow::list(arrow::list(expected));
+  auto restored = bind(arrow::list(arrow::list(computed)), list);
+  EXPECT_TRUE(restored->column(0)->type()->Equals(list, true));
+  EXPECT_EQ(restored->column(0)->null_count(), 2);
+  EXPECT_THROW(bind(pair("two", "one"), expected), std::invalid_argument);
+  EXPECT_THROW(bind(pair("field_1", "field_0"), expected), std::invalid_argument);
+  EXPECT_THROW(bind(pair("one", "field_1"), expected), std::invalid_argument);
+  EXPECT_THROW(bind(pair("bad", "two"), expected), std::invalid_argument);
+  EXPECT_THROW(bind(arrow::list(pair("field_1", "field_0")), arrow::list(expected)), std::invalid_argument);
+  EXPECT_THROW(bind(arrow::list(arrow::int64()), arrow::list(arrow::int32())), std::invalid_argument);
+  EXPECT_THROW(bind(arrow::list(expected), expected), std::invalid_argument);
+  EXPECT_THROW(bind(arrow::struct_({arrow::field("one", arrow::int32())}), expected), std::invalid_argument);
+  const auto map = arrow::map(arrow::int32(), expected);
+  EXPECT_THROW(bind(map, map), std::invalid_argument);
+  EXPECT_THROW(bind(arrow::list(map), arrow::list(map)), std::invalid_argument);
+}
 
 TEST(LanceOrdinaryFileStageTest, OriginalStandardReplacementRequiresItsVersionedRemoteProvider) {
   pb::LanceWriteBinding binding;

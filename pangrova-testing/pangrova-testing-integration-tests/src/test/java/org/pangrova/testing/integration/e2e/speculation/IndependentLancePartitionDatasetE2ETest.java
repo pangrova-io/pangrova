@@ -704,8 +704,19 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     sql.execute("MERGE INTO " + SOURCE + " t USING " + changes + " s ON t.id = s.id "
                             + "WHEN MATCHED THEN UPDATE SET score = t.score + s.score");
                     assertThat(acceptedVersion(db)).isEqualTo(before + 3);
+                    processes.command("DELETE FROM " + SOURCE + " WHERE id = 10", FLIGHT);
+                    assertThat(acceptedVersion(db)).isEqualTo(before + 4);
+                    sql.execute("UPDATE " + SOURCE + " SET score = score + 6 WHERE id = 30");
+                    assertThat(acceptedVersion(db)).isEqualTo(before + 5);
+                    processes.command("INSERT INTO " + SOURCE + " VALUES (50, 5, 500)", FLIGHT);
+                    assertThat(acceptedVersion(db)).isEqualTo(before + 6);
+                    sql.execute("MERGE INTO " + SOURCE + " t USING (SELECT id + 100 AS id, score, payload FROM "
+                            + changes + ") s ON t.id = s.id WHEN MATCHED THEN UPDATE SET score = s.score "
+                            + "WHEN NOT MATCHED THEN INSERT (id, score, payload) VALUES (s.id, s.score, s.payload)");
+                    assertThat(acceptedVersion(db)).isEqualTo(before + 7);
                 }
-                requireKeys(processes, "", 10L, 20L, 30L, 40L);
+                requireKeys(processes, "", 20L, 30L, 40L, 50L, 120L, 140L);
+                requireKeys(processes, " FOR VERSION AS OF " + (before + 3), 10L, 20L, 30L, 40L);
                 requireKeys(processes, " FOR VERSION AS OF " + before, 10L, 20L, 30L);
                 try (var s3 = client(endpoint)) {
                     PublishedLanceSchemaOracle.verifyReplacements(db, CATALOG, before, s3, oracle);
@@ -714,6 +725,74 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.stopWorkers();
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Lance UPDATE diagnostics retained at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
+    void emptyUpdatesAndAmbiguousMergePreserveAcceptedRows(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data");
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = versionedBucket(objects);
+            try {
+                processes.allowCatalog(CATALOG, "default");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
+                createLanceTable(processes, endpoint);
+                var db = processes.metadataDataSource();
+                processes.command("INSERT INTO " + SOURCE + " VALUES (1, 10, 100)", FLIGHT);
+                long first = acceptedVersion(db);
+                try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                    sql.execute("UPDATE " + SOURCE + " SET score = 777 WHERE id = 999");
+                    assertThat(acceptedVersion(db)).isEqualTo(first + 1);
+                    requireKeys(processes, "", 1L);
+                    processes.command("DELETE FROM " + SOURCE + " WHERE id = 1", FLIGHT);
+                    assertThat(acceptedVersion(db)).isEqualTo(first + 2);
+                    requireKeys(processes, "");
+                    sql.execute("UPDATE " + SOURCE + " SET score = 777");
+                    assertThat(acceptedVersion(db)).isEqualTo(first + 3);
+                    requireKeys(processes, "");
+                    String changes = CATALOG + ".default.changes";
+                    processes.command("CREATE TABLE " + changes + " (id BIGINT, score BIGINT, payload BIGINT)", FLIGHT);
+                    processes.command("INSERT INTO " + changes + " VALUES (1, 110, 1100), (2, 120, 1200)", FLIGHT);
+                    String merge = "MERGE INTO " + SOURCE + " t USING ";
+                    String actions = " s ON t.id = s.id WHEN MATCHED THEN UPDATE SET score = s.score "
+                            + "WHEN NOT MATCHED THEN INSERT (payload, id, score) VALUES (s.payload, s.id, s.score)";
+                    sql.execute(merge + "(SELECT score, payload, id FROM "
+                            + "(SELECT id + 10 AS id, payload, score FROM " + changes + ") q)" + actions);
+                    assertThat(acceptedVersion(db)).isEqualTo(first + 4);
+                    requireKeys(processes, "", 11L, 12L);
+                    processes.command("INSERT INTO " + changes + " VALUES (11, 555, 1), (11, 777, 2)", FLIGHT);
+                    var rejected = processes.executeSql(merge + changes + actions, FLIGHT);
+                    assertThat(rejected.exitCode()).isNotZero();
+                    assertThat(rejected.errors()).containsAnyOf("duplicate or unordered stable mutation ID",
+                            "MERGE target row matched more than one source row");
+                    assertThat(acceptedVersion(db)).isEqualTo(first + 4);
+                    requireKeys(processes, "", 11L, 12L);
+                }
+                try (var s3 = client(endpoint)) {
+                    var original = PublishedLanceSchemaOracle.mergeRows(db, CATALOG, first, s3, oracle);
+                    assertThat(original).containsOnlyKeys(1L);
+                    assertThat(PublishedLanceSchemaOracle.mergeRows(db, CATALOG, first + 1, s3, oracle))
+                            .isEqualTo(original);
+                    for (long version : List.of(first + 2, first + 3)) {
+                        assertThat(PublishedLanceSchemaOracle.mergeRows(db, CATALOG, version, s3, oracle)).isEmpty();
+                    }
+                    var inserted = PublishedLanceSchemaOracle.mergeRows(db, CATALOG, first + 4, s3, oracle);
+                    assertThat(inserted).containsOnlyKeys(11L, 12L);
+                    assertThat(inserted.values()).doesNotContain(original.get(1L));
+                }
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+                processes.stopWorkers();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Lance ambiguous MERGE diagnostics retained at "
                         + processes.retainDiagnostics()));
                 throw failure;
             }
@@ -928,6 +1007,62 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
             assertThat(result.next()).isTrue();
             assertThat(result.getLong(1)).isEqualTo(8);
             assertThat(result.getLong(2)).isEqualTo(8);
+        }
+    }
+
+    @Test
+    void nestedStructAndListProjectionsRemainPinnedAcrossOrdinaryAppends() throws Exception {
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data");
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = versionedBucket(objects);
+            try {
+                processes.allowCatalog(CATALOG, "default");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
+                createLanceCatalog(processes, endpoint);
+                processes.command("CREATE TABLE " + SOURCE
+                        + " (id BIGINT, payload STRUCT(city VARCHAR, score INT), nums ARRAY(INT))", FLIGHT);
+                String insert = "INSERT INTO " + SOURCE + " VALUES ";
+                processes.command(insert + "(1, ROW(city => 'Tokyo', score => 4), ARRAY[11, 12]),"
+                        + "(2, ROW(city => 'Rome', score => 1), ARRAY[21, 22])", FLIGHT);
+                var db = processes.metadataDataSource();
+                long first = acceptedVersion(db);
+                assertThat(first).isPositive();
+                processes.command(insert + "(3, ROW(city => 'Paris', score => 7),"
+                        + " ARRAY[31, CAST(NULL AS INT)])", FLIGHT);
+                assertThat(acceptedVersion(db)).isEqualTo(first + 1);
+                try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                    String projection = "SELECT r.nums[2], r.payload.city, r.id, r.nums[1] FROM " + SOURCE;
+                    String filter = " AS r WHERE r.payload.score >= 4 ORDER BY r.id";
+                    for (String suffix : List.of(" FOR VERSION AS OF " + first, "")) {
+                        try (var result = sql.executeQuery(projection + suffix + filter)) {
+                            assertThat(result.next()).isTrue();
+                            assertThat(result.getInt(1)).isEqualTo(12);
+                            assertThat(result.getString(2)).isEqualTo("Tokyo");
+                            assertThat(result.getLong(3)).isOne();
+                            assertThat(result.getInt(4)).isEqualTo(11);
+                            if (suffix.isEmpty()) {
+                                assertThat(result.next()).isTrue();
+                                assertThat(result.getObject(1)).isNull();
+                                assertThat(result.getString(2)).isEqualTo("Paris");
+                                assertThat(result.getLong(3)).isEqualTo(3);
+                                assertThat(result.getInt(4)).isEqualTo(31);
+                            }
+                            assertThat(result.next()).isFalse();
+                        }
+                    }
+                }
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+                processes.stopWorkers();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Lance nested projection diagnostics retained at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
         }
     }
 

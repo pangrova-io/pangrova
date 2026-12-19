@@ -260,7 +260,7 @@ final class PublishedLanceSchemaOracle {
 
     static void verifyReplacements(DataSource database, String catalog, long before, S3Client s3, Path parent)
             throws Exception {
-        for (long version = before; version <= before + 3; version++) {
+        for (long version = before; version <= before + 7; version++) {
             var root = Files.createDirectory(parent.resolve(Long.toString(version)));
             copySnapshot(database, catalog, version, s3, root);
         }
@@ -270,26 +270,43 @@ final class PublishedLanceSchemaOracle {
                 import lance, sys
                 from pathlib import Path
                 assert lance.__version__ == "15.0.0"
-                original = {}
-                for i, (score, payload, inserted) in enumerate([(2, 200, None), (12, 200, None),
-                                                                (22, 222, 44), (44, 222, 88)]):
+                lineage, previous, expected = {}, {}, {}
+                changes = [
+                    {10: (1, 100), 20: (2, 200), 30: (3, 300)},
+                    {20: (12, 200)},
+                    {20: (22, 222), 40: (44, 444)},
+                    {20: (44, 222), 40: (88, 444)},
+                    {10: None},
+                    {30: (9, 300)},
+                    {50: (5, 500)},
+                    {120: (22, 222), 140: (44, 444)},
+                ]
+                for i, delta in enumerate(changes):
                     version = int(sys.argv[2]) + i
                     ds = lance.dataset(str(Path(sys.argv[1]) / str(version)))
                     assert ds.version == version
-                    rows = ds.scanner(columns=["id", "score", "payload"], with_row_id=True).to_table().to_pylist()
-                    expected = {10: (1, 100), 20: (score, payload), 30: (3, 300)}
-                    if inserted is not None:
-                        expected[40] = (inserted, 444)
+                    rows = ds.scanner(columns=["id", "score", "payload"], with_row_id=True,
+                                      with_row_address=True).to_table().to_pylist()
+                    for key, value in delta.items():
+                        if value is None:
+                            del expected[key]
+                        else:
+                            expected[key] = value
                     assert len(rows) == ds.count_rows() == len(expected), rows
                     assert {r["id"]: (r["score"], r["payload"]) for r in rows} == expected, rows
-                    ids = {r["id"]: r["_rowid"] for r in rows}
-                    assert len(set(ids.values())) == len(expected) and None not in ids.values(), ids
-                    assert original.items() <= ids.items(), (original, ids)
-                    original = ids
-                    print("Lance SDK", lance.__version__, "version", version, "identities", ids)
+                    addresses = {r["id"]: r["_rowaddr"] for r in rows}
+                    assert len(set(addresses.values())) == len(expected) and None not in addresses.values(), rows
+                    for row in rows:
+                        key, identity = row["id"], row["_rowid"]
+                        assert identity is not None and lineage.setdefault(key, identity) == identity, rows
+                        if key in previous:
+                            assert (previous[key] != addresses[key]) == (key in delta), (previous, addresses)
+                    assert len(set(lineage.values())) == len(lineage), lineage
+                    previous = addresses
+                    print("Lance SDK", lance.__version__, "version", version, "identities", lineage, addresses)
                 """, parent.toString(), Long.toString(before))
                 .redirectErrorStream(true).redirectOutput(report.toFile()).start();
-        checkedManifest(parent.resolve(Long.toString(before + 3)), report, process, false);
+        checkedManifest(parent.resolve(Long.toString(before + 7)), report, process, false);
     }
 
     static void verifyDeletion(DataSource database, String catalog, long before, S3Client s3, Path parent)

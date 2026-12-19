@@ -95,6 +95,11 @@ a `UNION ALL` source retains its own table access checks. If the target
 accepts only output files, separate read stages supply the source and
 target rows to the writer even on the first publication.
 
+An action references the columns returned by the source subquery. For
+example, if the subquery returns `id + 100 AS id` for a row with ID 20,
+both `ON t.id = s.id` and `INSERT (id) VALUES (s.id)` use 120. A separate
+expression in the action, such as `s.id + 1`, uses 120 as its input.
+
 `MERGE` rejects `TABLESAMPLE` in its input, including nested queries.
 Some writers read a source separately for each action. For example, a
 Lance update with an unmatched insert and an ordered primary-key change

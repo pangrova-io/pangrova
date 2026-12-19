@@ -11,6 +11,9 @@ import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.prepare.CalciteCatalogReader;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.logical.LogicalProject;
+import org.apache.calcite.sql.SqlInsert;
+import org.apache.calcite.sql.SqlMerge;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
@@ -450,7 +453,23 @@ public final class PangrovaPlanner {
                     new PlannerViewExpander(parserFactory, catalogReader, cluster, operatorTable),
                     validator, catalogReader, cluster,
                     StandardConvertletTable.INSTANCE,
-                    PlannerViewExpander.converterConfig());
+                    PlannerViewExpander.converterConfig()) {
+                @Override
+                protected RelNode convertColumnList(SqlInsert call, RelNode source) {
+                    var mapped = super.convertColumnList(call, source);
+                    // Calcite's MERGE inlines two INSERT projects. When column mapping is
+                    // an identity (or a rename), the builder elides the outer project.
+                    // Restore it so a derived USING project is never inlined a second time.
+                    if (validated instanceof SqlMerge merge && merge.getInsertCall() == call
+                            && source instanceof LogicalProject values && values.getInput() instanceof LogicalProject
+                            && mapped instanceof LogicalProject result && result.getInput() == values.getInput()) {
+                        var type = mapped.getRowType();
+                        return LogicalProject.create(mapped, List.of(), cluster.getRexBuilder().identityProjects(type),
+                                type);
+                    }
+                    return mapped;
+                }
+            };
             var root = converter.convertQuery(validated, false, true);
             // Calcite keeps ORDER BY expressions in the relational output until RelRoot projects visible fields.
             RelNode rel = SqlKind.QUERY.contains(root.kind) ? root.project() : root.rel;
