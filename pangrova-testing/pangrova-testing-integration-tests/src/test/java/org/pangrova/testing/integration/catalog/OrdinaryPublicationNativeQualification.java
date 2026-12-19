@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.coordinator.metadata.OrdinaryPublicationStorage;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceOrdinaryPublication;
 import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects;
 import org.pangrova.protocol.http.OrdinaryInitialCandidate;
@@ -51,6 +52,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Isolated real Worker JVM: original PG-issued task → Velox → two OSS versions → native final metadata candidate. */
 public final class OrdinaryPublicationNativeQualification {
@@ -147,6 +149,8 @@ public final class OrdinaryPublicationNativeQualification {
                             return;
                         }
 
+                        var originalCompaction = verifyExactCompactionSource(original, first.accepted());
+
                         // New original query/intent/attempt and independently enrolled control transport;
                         // the original format/Catalog and Worker process remain the same.
                         var append = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(db, original, first.accepted(),
@@ -159,6 +163,11 @@ public final class OrdinaryPublicationNativeQualification {
                             var second = publish(cohort, append, appendControl, OrdinaryPublicationNativeProducer.APPENDED_ROWS,
                                     Optional.of(first));
                             assertThat(second.accepted().version()).isEqualTo(2L);
+                            verifyExactCompactionSource(append, second.accepted());
+                            assertThatThrownBy(() ->
+                                    append.catalog().reopenOriginalOssMaintenanceSource(originalCompaction))
+                                    .isInstanceOf(IllegalStateException.class)
+                                    .hasMessageContaining("no longer current");
                             assertThat(second.members()).containsAll(first.members());
                             verifyRows(cohort, append, second, directory.resolve("second-accepted-oracle"), 2);
                             // Old immutable accepted membership is still reopenable after the later append.
@@ -185,6 +194,102 @@ public final class OrdinaryPublicationNativeQualification {
                     }
                 }
             }
+        }
+    }
+
+    /** Successful Native writes, not an injected catalog publication or authority receipt. */
+    public record CompactionInput(AcceptedSourceSnapshot original, AcceptedSourceSnapshot current,
+            List<ExactReceipt> originalData, List<ExactReceipt> currentData, List<Integer> rows) {
+        public CompactionInput {
+            originalData = List.copyOf(originalData);
+            currentData = List.copyOf(currentData);
+            rows = List.copyOf(rows);
+        }
+    }
+
+    /**
+     * Writes two genuine generations in the packaged Coordinator's isolated database and test bucket.
+     * The caller owns the existing test wire, database and runtime; this method enrolls only the fixture writer.
+     */
+    public static CompactionInput writeCompactionInput(DataSource db, Path directory, TestTlsAuthority ca,
+            OssVersionedObjectFixture wire, String tenant, String principal) throws Exception {
+        var actor = new LanceOrdinaryFileOwnerIntegrationTest.FixtureActor(tenant, principal);
+        var trust = TestHttpsEndpoint.trustContext(ca.root());
+        var physical = new OrdinaryPublicationStorage(
+                secret -> { throw new IllegalArgumentException("Unknown qualification secret"); },
+                () -> new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("fixture", "fixture"), trust));
+        long memory = 192L * 1024 * 1024;
+        var initialRows = OrdinaryPublicationNativeProducer.INITIAL_ROWS;
+        var appendRows = OrdinaryPublicationNativeProducer.APPENDED_ROWS;
+        try (var fixture = new ActualNativeTaskFixture(org.pangrova.worker.function.NativeFunctionConfig.DISABLED,
+                directory.resolve("seed-admission"), Files.createDirectory(directory.resolve("seed-spill")))) {
+            var process = fixture.admissionIncarnation().identity();
+            var worker = new LanceOrdinaryFileOwnerIntegrationTest.Worker("oss-compaction-seed",
+                    WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(process.ownershipDomainId())
+                            .setIncarnationId(process.incarnationId()).build());
+            var source = LanceOrdinaryFileOwnerIntegrationTest.original(db, wire.endpoint(), worker,
+                    descriptor -> OrdinaryPublicationNativeProducer.physicalFence(descriptor, actor),
+                    OrdinaryPublicationNativeProducer.inputPlan(initialRows), memory, physical,
+                    java.time.Duration.ofMinutes(10), null, List.of(new org.pangrova.connector.lance.LanceColumn("id",
+                            org.pangrova.types.enums.PangrovaType.INTEGER,
+                            org.pangrova.types.primitive.IntegerType.INSTANCE.getTypeSignature())),
+                    org.pangrova.common.enums.StorageType.OSS, actor);
+            var enrollment = new WorkerRegistrationIdentity(worker.id(), process.ownershipDomainId(),
+                    process.incarnationId());
+            var workers = new JdbcWorkerRegistry(db);
+            try (var custody = new OrdinaryFileCustodyTestTransport(ca, workers, enrollment, source.exchange());
+                    var deployment = new Deployment(source.descriptor())) {
+                NativeRuntime.nativeRegisterWriter(deployment.writer);
+                var resources = new ResourceManager(fixture.arbitrator(), new ThreadBudgetTracker(4, 2, 1),
+                        new SpillManager());
+                try (var manager = new TaskManager(new TaskManagerContext(custody.reporter(), fixture.executor(),
+                        new MemoryRefs(resources, fixture.nodePool(), null), fixture.transports(),
+                        java.util.concurrent.Executors.newSingleThreadExecutor()), worker.id(),
+                        fixture.admissionIncarnation(), TaskLifecycleMetrics.disabled())) {
+                    manager.requireControlEpochHandshake();
+                    var cohort = new Cohort(db, wire, deployment, fixture, manager, trust);
+                    var first = publish(cohort, source, custody, initialRows, Optional.empty());
+                    var next = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(db, source, first.accepted(),
+                            worker, OrdinaryPublicationNativeProducer.inputPlan(appendRows), memory, physical);
+                    try (var appendCa = new TestTlsAuthority(directory);
+                            var appendCustody = new OrdinaryFileCustodyTestTransport(appendCa, workers,
+                                    enrollment, next.exchange())) {
+                        var second = publish(cohort, next, appendCustody, appendRows, Optional.of(first));
+                        assertThat(second.members()).containsAll(first.members());
+                        assertThat(second.members().size()).isGreaterThan(first.members().size());
+                        verifyRows(cohort, source, first, directory.resolve("seed-first-oracle"), 2);
+                        verifyRows(cohort, next, second, directory.resolve("seed-current-oracle"), 2);
+                        return new CompactionInput(first.accepted(), second.accepted(), first.members(),
+                                second.members(), second.rows());
+                    }
+                }
+            } finally {
+                workers.unregister(enrollment);
+            }
+        }
+    }
+
+    /** Read the originally accepted versions back over the provider after the maintenance commit. */
+    public static void reopenHistoricalCompactionInput(DataSource db, Path directory, TestTlsAuthority ca,
+            String endpoint, CompactionInput input) throws Exception {
+        var current = input.current();
+        var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(db,
+                current.deployment(), ignored -> { throw new IllegalStateException("Historical probe is read only"); },
+                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
+                new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(),
+                new org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority(
+                        new org.pangrova.metadata.security.MetadataTableControlPolicyProjections()));
+        var credentials = new StaticCredentialsProvider("fixture", "fixture");
+        var location = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                AcceptedSourceSnapshot.REVISION_PROFILE, org.pangrova.common.enums.StorageType.OSS,
+                current.datasetUri(), endpoint, "cn-hangzhou", java.util.Map.of("access-key-id", "fixture",
+                        "secret-access-key", "fixture"), java.util.Map.of("path-style-access", "true", "sse-type", "AES256"));
+        try (var provider = new OssObjectStoreAccessorProvider(credentials, TestHttpsEndpoint.trustContext(ca.root()))) {
+            var objects = provider.accessor(location.profile());
+            OrdinaryAcceptedReadQualification.verify(authority, input.original(), input.originalData(), location,
+                    objects, directory.resolve("retained-original"), OrdinaryPublicationNativeProducer.INITIAL_ROWS);
+            OrdinaryAcceptedReadQualification.verify(authority, current, input.currentData(), location, objects,
+                    directory.resolve("retained-pre-compact"), input.rows());
         }
     }
 
@@ -435,6 +540,23 @@ public final class OrdinaryPublicationNativeQualification {
             }
         }
         return java.util.Objects.requireNonNull(candidateRef.get());
+    }
+
+    private static LanceCompactionAuthority.OssMaintenanceSource verifyExactCompactionSource(
+            LanceOrdinaryFileOwnerIntegrationTest.Original original, AcceptedSourceSnapshot accepted) {
+        var key = new SourceTableKey(accepted.tenant(), original.output().targetTable().orElseThrow());
+        var head = org.pangrova.connector.lance.OrdinaryPublicationAcceptanceProbe.reopenCurrentOss(
+                original.catalog(), original.output().table(), accepted).table();
+        assertThat(head.version()).isEqualTo(accepted.version());
+        var publication = SourceRetentionIdentity.from(accepted);
+        var table = new TableIdentity("LANCE", accepted.tableId(), accepted.datasetUri(), publication.schemaSha256());
+        var request = new LanceCompactionAuthority.OssMaintenanceSource(key, table,
+                LanceCompactionAuthority.version(accepted.tableId(), accepted.version(), head.revision()).token());
+        var reopened = original.catalog().reopenOriginalOssMaintenanceSource(request);
+        var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(original.descriptor());
+        assertThat(org.pangrova.protocol.source.SourceSnapshotCodec.encode(reopened.reference(), binding))
+                .isEqualTo(org.pangrova.protocol.source.SourceSnapshotCodec.encode(accepted, binding));
+        return request;
     }
 
     private static void verifyDatasetHold(LanceOrdinaryFileOwnerIntegrationTest.Original original,

@@ -67,20 +67,37 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         run(directory, "s3-official-text");
     }
 
+    @Test void ordinaryOssCompactionUsesTwoPackagedNativeWorkers(@TempDir Path directory) throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue("true".equals(System.getProperty("pangrova.e2e.local.isolated-connector-candidate")),
+                "The isolated OSS-linked classifier is not the stock image");
+        run(directory, "oss-compaction");
+    }
+
     private static void run(Path directory, String scenario) throws Exception {
         directory = directory.toRealPath();
         var roles = LocalRuntimeArtifacts.fromRequiredProperties();
         String test = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         var log = directory.resolve("ordinary-native-worker.log");
-        var child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+        boolean compaction = "oss-compaction".equals(scenario);
+        var command = new java.util.ArrayList<>(java.util.List.of(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-Xms128m", "-Xmx768m", "-XX:MaxDirectMemorySize=256m", "-Dio.netty.maxDirectMemory=0",
                 "--add-opens=java.base/java.nio=ALL-UNNAMED", "--add-opens=java.base/java.lang=ALL-UNNAMED",
                 "--add-opens=java.base/java.util=ALL-UNNAMED", "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
-                "-cp", roles.workerClasspath() + File.pathSeparator + test,
-                (scenario.startsWith("s3") ? S3OrdinaryPublicationNativeQualification.class
-                        : OrdinaryPublicationNativeQualification.class).getName(), directory.toString(),
-                roles.nativeSha256(), scenario, LocalRuntimeArtifacts.nativeEntry())
-                .redirectErrorStream(true).redirectOutput(log.toFile());
+                "-cp", roles.workerClasspath() + File.pathSeparator + test));
+        if (compaction) {
+            for (String property : java.util.List.of("pangrova.e2e.local.lib-dir", "pangrova.e2e.local.native-lib",
+                    "pangrova.e2e.local.jar-manifest", "pangrova.e2e.local.isolated-connector-candidate",
+                    "pangrova.e2e.dataset.test-source")) {
+                command.add("-D" + property + "=" + java.util.Objects.requireNonNull(System.getProperty(property)));
+            }
+        }
+        Class<?> launcher = compaction ? PackagedLanceOssCompactionQualification.class
+                : scenario.startsWith("s3") ? S3OrdinaryPublicationNativeQualification.class
+                        : OrdinaryPublicationNativeQualification.class;
+        command.addAll(java.util.List.of(launcher.getName(), directory.toString(), roles.nativeSha256(),
+                scenario, LocalRuntimeArtifacts.nativeEntry()));
+        var child = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
         if (scenario.startsWith("s3")) {
             // Add this fixture issuer only to the isolated Worker and preserve TLS peer verification.
             child.environment().put("PANGROVA_NATIVE_S3_CA_BUNDLE", directory.resolve("s3-test-ca.pem").toString());
@@ -89,7 +106,7 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         }
         var process = child.start();
         try {
-            assertThat(process.waitFor(8, TimeUnit.MINUTES)).as("linked original Worker completed").isTrue();
+            assertThat(process.waitFor(compaction ? 16 : 8, TimeUnit.MINUTES)).as("linked original Worker completed").isTrue();
             assertThat(process.exitValue()).withFailMessage(() -> {
                 try (var input = new RandomAccessFile(log.toFile(), "r")) {
                     int size = (int) Math.min(24 * 1024L, input.length());

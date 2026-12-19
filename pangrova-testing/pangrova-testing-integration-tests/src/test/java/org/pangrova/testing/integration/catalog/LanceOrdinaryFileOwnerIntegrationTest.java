@@ -258,9 +258,19 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         }
     }
 
+    record FixtureActor(String tenant, String principal) {
+        private static final FixtureActor DEFAULT = new FixtureActor("tenant", "alice");
+
+        FixtureActor {
+            if (tenant == null || tenant.isBlank() || principal == null || principal.isBlank()) {
+                throw new IllegalArgumentException("The original fixture needs its exact tenant and principal");
+            }
+        }
+    }
+
     record Original(CatalogDescriptor descriptor, LanceOutputHandle output, JdbcManagedSourceCatalog catalog,
             LanceOrdinaryFileAuthority.Original task,
-            ObjectLocation location, OrdinaryFileCustodyExchange exchange, Worker worker) {}
+            ObjectLocation location, OrdinaryFileCustodyExchange exchange, Worker worker, FixtureActor actor) {}
 
     /** Reuse one actual closed SDK encoding on an isolated real provider fixture. */
     public static void exercise(DataSource db, Path directory, Path sdkFile) throws Exception {
@@ -528,7 +538,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                         .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(com.google.protobuf.ByteString.copyFrom(
                                 HexFormat.of().parseHex(transaction.sha256()))))
-                .setTenantId("tenant").setWriteId(binding.getWriteId()).setTaskAttempt(attempt)
+                .setTenantId(original.actor().tenant()).setWriteId(binding.getWriteId()).setTaskAttempt(attempt)
                 .setExactRevision(ObjectRevisionCodec.encode(transaction.revision())).build();
         var fragment = LanceWriteFragment.newBuilder().setContractVersion(2).setDatasetUri(binding.getDatasetUri())
                 .setWriteId(binding.getWriteId()).setTaskAttempt(attempt).setOperation(binding.getOperation())
@@ -562,16 +572,18 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         var auth = original.task().authority();
         byte[] output = original.task().logicalOutput();
         long baseVersion = original.task().source().version();
+        var actor = original.actor();
         String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(execution,
-                "tenant", "lake", "db.docs", "INSERT", baseVersion, output, "alice", auth, null), winners);
+                actor.tenant(), "lake", "db.docs", "INSERT", baseVersion, output, actor.principal(), auth, null), winners);
         var intent = new WriteCommitEntry(execution, "lake", "db.docs", WriteCommitState.PENDING,
-                System.currentTimeMillis(), winners, "INSERT", fingerprint, "tenant", "alice", auth, baseVersion,
+                System.currentTimeMillis(), winners, "INSERT", fingerprint, actor.tenant(), actor.principal(),
+                auth, baseVersion,
                 output, fingerprint, owner.getOwnerId(), owner.getOwnerIncarnation(), owner.getFencingToken(),
                 null, null, null);
         var commitJournal = new JdbcWriteCommitJournal(db);
         assertThat(commitJournal.recordIntent(intent)).isEqualTo(WriteCommitState.PENDING);
-        var context = new DistributedWriteCommitContext(execution, "tenant", baseVersion, output, fingerprint,
-                "alice", auth, null, null);
+        var context = new DistributedWriteCommitContext(execution, actor.tenant(), baseVersion, output, fingerprint,
+                actor.principal(), auth, null, null);
         var reservation = original.catalog().reserve(original.task().source(), winners, context);
         assertThat(commitJournal.tryBeginPublication(intent, owner.getFencingToken())).isFalse();
         var replay = original.catalog().reserve(original.task().source(), winners, context);
@@ -766,6 +778,16 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
             org.pangrova.coordinator.metadata.OrdinaryPublicationStorage finalStorage, Duration ownerLease,
             org.pangrova.connector.api.metadata.NativeDatasetFileLimits limits, List<LanceColumn> columns,
             StorageType provider) throws Exception {
+        return original(db, endpoint, worker, schemaFence, plan, nativeMemory, finalStorage, ownerLease, limits,
+                columns, provider, FixtureActor.DEFAULT);
+    }
+
+    static Original original(DataSource db, String endpoint, Worker worker,
+            java.util.function.Function<CatalogDescriptor, byte[]> schemaFence,
+            io.substrait.proto.Plan plan, long nativeMemory,
+            org.pangrova.coordinator.metadata.OrdinaryPublicationStorage finalStorage, Duration ownerLease,
+            org.pangrova.connector.api.metadata.NativeDatasetFileLimits limits, List<LanceColumn> columns,
+            StorageType provider, FixtureActor actor) throws Exception {
         String warehouse = provider == StorageType.S3 ? "s3://bucket/warehouse" : WAREHOUSE;
         String prefix = "native.storage." + provider.name().toLowerCase(java.util.Locale.ROOT) + ".";
         var properties = new java.util.HashMap<String, String>(Map.of(
@@ -775,7 +797,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 prefix + "access-key", "fixture", prefix + "secret-key", "fixture"));
         if (provider == StorageType.OSS) properties.put(prefix + "sse-type", "AES256");
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
-                properties, "", Set.of("tenant"));
+                properties, "", Set.of(actor.tenant()));
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
         var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(), 1);
         String execution = UUID.randomUUID().toString();
@@ -786,19 +808,18 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
         String tableId = UUID.randomUUID().toString();
         String root = warehouse + "/" + tableId + ".lance";
-        var base = new LanceTableHandle("lake", "tenant", TABLE, tableId, root, columns, Map.of(),
+        var base = new LanceTableHandle("lake", actor.tenant(), TABLE, tableId, root, columns, Map.of(),
                 schemaFence.apply(descriptor), 0, 1, 0);
         var output = new LanceOutputHandle(base, new NativeWriteAllocation(root, NativeWriteOperation.CREATE, 0,
                 base.schemaFence(), UUID.randomUUID().toString(), "_pangrova/write-staging/original",
                 UUID.randomUUID().toString(), columns.stream().map(LanceColumn::name).toList()),
                 "INSERT", null, null, null, limits);
-        catalog.createSchema("tenant", "db");
+        catalog.createSchema(actor.tenant(), "db");
         // Isolated original managed metadata fixture. Public OSS definition CREATE remains unqualified.
-        provisionDefinition(db, deployment, output.nativeDatasetFileSource().orElseThrow());
-        registerTable(db, deployment, tableId, root);
+        provisionExactEmptyDefinition(db, deployment, output.nativeDatasetFileSource().orElseThrow());
         registerWorker(db, worker);
         return issueOriginal(db, descriptor, deployment, catalog, output, owner, worker, plan, nativeMemory, endpoint,
-                finalStorage == null ? null : finalStorage::transfer);
+                finalStorage == null ? null : finalStorage::transfer, actor);
     }
 
     @FunctionalInterface
@@ -828,7 +849,9 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(),
                 new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
         var previous = prior.output().table();
-        var current = catalog.load(prior.task().source().key()).orElseThrow();
+        var current = previous.datasetUri().startsWith("oss://")
+                ? OrdinaryPublicationAcceptanceProbe.reopenCurrentOss(catalog, previous, accepted).table()
+                : catalog.load(prior.task().source().key()).orElseThrow();
         var reopened = catalog.reopenOrdinaryAppendBase(current);
         var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor);
         assertThat(org.pangrova.protocol.source.SourceSnapshotCodec.encode(reopened.snapshot().reference(), binding))
@@ -846,13 +869,13 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         var provider = org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(base.datasetUri());
         String endpointKey = "native.storage." + provider.name().toLowerCase(java.util.Locale.ROOT) + ".endpoint";
         return issueOriginal(db, descriptor, deployment, catalog, output, owner, worker, plan, nativeMemory,
-                descriptor.properties().get(endpointKey), finalTransfer);
+                descriptor.properties().get(endpointKey), finalTransfer, prior.actor());
     }
 
     private static Original issueOriginal(DataSource db, CatalogDescriptor descriptor,
             SourceCatalogDeployment deployment, JdbcManagedSourceCatalog catalog, LanceOutputHandle output,
             ExecutionAnchor owner, Worker worker, io.substrait.proto.Plan plan, long nativeMemory, String endpoint,
-            FinalMetadataTransfer finalTransfer) throws Exception {
+            FinalMetadataTransfer finalTransfer, FixtureActor actor) throws Exception {
         String execution = owner.executionId();
         String root = output.table().datasetUri();
         var logical = ConnectorWriteBindingFactory.create(new ConnectorCatalogHandle(descriptor, codecConnector()),
@@ -867,13 +890,13 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                         AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())),
                 Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of()))));
         var tracker = new NativeWriteCommitTracker();
-        var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext("alice", "lake", "db",
-                "UTC", null, Map.of(), "tenant", null, execution));
+        var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext(actor.principal(), "lake", "db",
+                "UTC", null, Map.of(), actor.tenant(), null, execution));
         tracker.registerWriteContext(execution, "lake", output, session, logical.toByteArray(), authorization,
                 new WriteAllocationIntent("INSERT", Map.of()), null, null);
-        var task = task(logical, owner, worker, plan.toByteString(), nativeMemory);
+        var task = task(logical, owner, worker, plan.toByteString(), nativeMemory, actor);
         var original = tracker.originalOrdinaryFile(task);
-        issue(db, owner, worker, LanceOrdinaryFileAuthority.Issued.require(original));
+        issue(db, owner, worker, LanceOrdinaryFileAuthority.Issued.require(original), actor);
         var provider = org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(root);
         String region = provider == StorageType.S3 ? "us-east-1" : "cn-hangzhou";
         var options = provider == StorageType.S3 ? Map.of("path-style-access", "true")
@@ -892,7 +915,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
             if (finalTransfer == null) throw new IllegalStateException("No original final fixture owner");
             finalTransfer.transfer(descriptor, attempt, candidate);
         }, new org.pangrova.persistence.catalog.postgresql.source.JdbcLanceOrdinaryAcknowledgements(db)::retain);
-        return new Original(descriptor, output, catalog, original, location, exchange, worker);
+        return new Original(descriptor, output, catalog, original, location, exchange, worker, actor);
     }
 
     private static Connector codecConnector() {
@@ -908,51 +931,60 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         };
     }
 
-    private static void provisionDefinition(DataSource db, SourceCatalogDeployment deployment,
+    /**
+     * Test-only version-zero definition; never inserts a publication, object receipt or positive head.
+     * Real Native writing and the original catalog owner must produce every readable version.
+     */
+    static void provisionExactEmptyDefinition(DataSource db, SourceCatalogDeployment deployment,
             org.pangrova.connector.api.metadata.SourceTableState source) throws Exception {
-        try (var c = db.getConnection(); var insert = c.prepareStatement("""
-                INSERT INTO managed_source_heads VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """)) {
-            int i = 1;
-            insert.setString(i++, deployment.catalog());
-            insert.setString(i++, deployment.incarnation());
-            insert.setString(i++, source.key().tenant());
-            insert.setString(i++, source.key().table().schema());
-            insert.setString(i++, source.key().table().table());
-            insert.setString(i++, source.tableId());
-            insert.setString(i++, source.datasetUri());
-            insert.setLong(i++, source.generation());
-            insert.setLong(i++, source.revision());
-            insert.setLong(i++, source.version());
-            insert.setLong(i++, source.rows());
-            insert.setBytes(i++, source.schemaSha256());
-            insert.setBytes(i, source.payload());
-            insert.executeUpdate();
+        if (source.version() != 0 || source.rows() != 0 || source.revision() != 1 || source.generation() != 1) {
+            throw new IllegalArgumentException("Fixture only installs an unpublished original definition");
         }
-    }
-
-    private static void registerTable(DataSource db, SourceCatalogDeployment deployment, String table, String root)
-            throws Exception {
+        var key = source.key();
         var control = UUID.randomUUID();
         try (var c = db.getConnection()) {
             c.setAutoCommit(false);
+            try (var insert = c.prepareStatement("INSERT INTO managed_source_heads VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
+                int i = 1;
+                insert.setString(i++, deployment.catalog());
+                insert.setString(i++, deployment.incarnation());
+                insert.setString(i++, key.tenant());
+                insert.setString(i++, key.table().schema());
+                insert.setString(i++, key.table().table());
+                insert.setString(i++, source.tableId());
+                insert.setString(i++, source.datasetUri());
+                insert.setLong(i++, source.generation());
+                insert.setLong(i++, source.revision());
+                insert.setLong(i++, source.version());
+                insert.setLong(i++, source.rows());
+                insert.setBytes(i++, source.schemaSha256());
+                insert.setBytes(i, source.payload());
+                insert.executeUpdate();
+            }
             try (var insert = c.prepareStatement("""
                     INSERT INTO table_control_registry(table_id,catalog_name,schema_name,table_name,format,
                         format_table_uuid,format_location,ownership_mode,state,provenance,
                         catalog_incarnation_id,catalog_revision)
-                    VALUES(?,'lake','db','docs','LANCE',?,?,'MANAGED','ACTIVE','CREATED',?,1)
+                    VALUES(?,?,?,?,'LANCE',?,?,'MANAGED','ACTIVE','CREATED',?,?)
                     """)) {
                 insert.setObject(1, control);
-                insert.setString(2, table);
-                insert.setString(3, root);
-                insert.setString(4, deployment.incarnation());
+                insert.setString(2, deployment.catalog());
+                insert.setString(3, key.table().schema());
+                insert.setString(4, key.table().table());
+                insert.setString(5, source.tableId());
+                insert.setString(6, source.datasetUri());
+                insert.setString(7, deployment.incarnation());
+                insert.setLong(8, deployment.revision());
                 insert.executeUpdate();
             }
             try (var insert = c.prepareStatement("""
                     INSERT INTO table_control_name_reservation(catalog_name,schema_name,table_name,table_id)
-                    VALUES('lake','db','docs',?)
+                    VALUES(?,?,?,?)
                     """)) {
-                insert.setObject(1, control);
+                insert.setString(1, deployment.catalog());
+                insert.setString(2, key.table().schema());
+                insert.setString(3, key.table().table());
+                insert.setObject(4, control);
                 insert.executeUpdate();
             }
             c.commit();
@@ -979,7 +1011,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
     }
 
     private static TaskRequest task(WriteOutputBinding original, ExecutionAnchor owner, Worker worker,
-            com.google.protobuf.ByteString plan, long nativeMemory) {
+            com.google.protobuf.ByteString plan, long nativeMemory, FixtureActor actor) {
         var id = TaskAttemptId.newBuilder().setQueryOrJobId(owner.executionId()).setTaskId("ordinary-task-" + owner.executionId())
                 .setPlanEpoch(1).setControlEpoch(1).setFencingToken(owner.fencingToken())
                 .setWorkerExecutionIdentity(worker.identity())
@@ -989,7 +1021,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 .setDeadlineEpochMs(owner.expiresAt().minusSeconds(1).toEpochMilli()).setAttempt(id)
                 .setTaskKind(TaskKind.TASK_KIND_WRITE).setSubstraitPlan(plan)
                 .setSubstraitPlanChecksum(ProtocolChecksums.sha256(plan))
-                .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("alice"))
+                .setSecurity(SecurityContext.newBuilder().setTenantId(actor.tenant()).setPrincipal(actor.principal()))
                 .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("original-ordinary").setCpuSlots(1)
                         .setNativeMemoryBytes(nativeMemory).setSpillBytes(64 * MIB)
                         .setObjectStoreReadBytes(Math.addExact(65 * MIB,
@@ -1002,10 +1034,10 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
     }
 
     private static void issue(DataSource db, ExecutionAnchor owner, Worker worker,
-            LanceOrdinaryFileAuthority.Issued issued) {
+            LanceOrdinaryFileAuthority.Issued issued, FixtureActor actor) {
         var config = new StateJournalConfig("JDBC", "", 50, 20, 24, 50000);
         try (var journal = new JdbcQueryStateJournal(db, config)) {
-            var acceptance = QueryAcceptance.pending(new QueryAcceptanceRequest("alice", Sha256Digests.sha256Hex(
+            var acceptance = QueryAcceptance.pending(new QueryAcceptanceRequest(actor.principal(), Sha256Digests.sha256Hex(
                     owner.executionId().getBytes(java.nio.charset.StandardCharsets.UTF_8)), "b".repeat(64)), owner.executionId(), QueryAcceptance.DEFAULT_RETENTION_MS);
             journal.acceptFencedQuerySync(new QueryStateEvent(JournalEventContext.create(System.currentTimeMillis(),
                     owner.ownerId()), owner.executionId(), "INSERT ordinary", "{}", "QUEUED", null, acceptance), owner);

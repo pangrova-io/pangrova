@@ -11,7 +11,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Test-only launch description for the two actual packaged BTree compaction Workers. */
+/** Test-only launch description for the two actual packaged Lance compaction Workers. */
 record LocalLanceCompactionWorker(List<String> arguments, Map<String, Object> settings) {
     LocalLanceCompactionWorker {
         arguments = List.copyOf(arguments);
@@ -22,7 +22,7 @@ record LocalLanceCompactionWorker(List<String> arguments, Map<String, Object> se
             Path token, URI origin, int taskTlsPort, boolean producer, long indexedSpillBytes) throws IOException {
         if (!"https".equals(origin.getScheme()) || origin.getHost() == null || origin.getPort() <= 0
                 || taskTlsPort <= 0 || taskTlsPort > 65535
-                || (producer ? indexedSpillBytes <= 0 : indexedSpillBytes != 0)) {
+                || (indexedSpillBytes < 0 || (!producer && indexedSpillBytes != 0))) {
             throw new IllegalArgumentException("Expected exact private Lance fixture transport and role limits");
         }
         var cwd = root.toRealPath();
@@ -43,7 +43,7 @@ record LocalLanceCompactionWorker(List<String> arguments, Map<String, Object> se
         settings.put("worker.compaction.stage.peer-credential-file", token.toRealPath().toString());
         settings.put("worker.compaction.stage.directory",
                 Files.createDirectories(cwd.resolve(producer ? "producer-drafts" : "observer-drafts")).toString());
-        if (producer) {
+        if (indexedSpillBytes > 0) {
             settings.put("worker.compaction.lance-indexed-finalizer.spill-directory",
                     Files.createDirectories(cwd.resolve("producer-indexed-spill")).toString());
             settings.put("worker.compaction.lance-indexed-finalizer.spill-bytes", indexedSpillBytes);
