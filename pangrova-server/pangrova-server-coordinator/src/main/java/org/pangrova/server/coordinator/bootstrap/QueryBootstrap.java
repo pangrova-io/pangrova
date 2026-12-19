@@ -1345,29 +1345,38 @@ final class QueryBootstrap {
     }
 
     /** Resolve the current stream incarnation through its own fenced journal checkpoint. */
-    private java.util.Optional<TrainingDatasetsResource.HistorySource> retainedHistorySource(
-            QuerySession session, String stream) {
-        if (streamingBootstrap == null || writeCommitJournal == null) return java.util.Optional.empty();
+    private java.util.List<TrainingDatasetsResource.HistorySource> retainedHistorySources(
+            QuerySession session, String stream,
+            java.util.Optional<TrainingDatasetsResource.HistoryInterval> interval) {
+        if (streamingBootstrap == null || writeCommitJournal == null) return java.util.List.of();
         var described = streamingBootstrap.getDdlExecutor().describe(stream, session.tenantId())
                 .filter(state -> state.targetKind() == org.pangrova.common.enums.CdcTargetKind.EVENT_TABLE);
-        if (described.isEmpty()) return java.util.Optional.empty();
+        if (described.isEmpty()) return java.util.List.of();
         var state = described.orElseThrow();
         var table = org.pangrova.connector.api.metadata.table.QualifiedTableName.resolve(
                 java.util.List.of(state.targetTable().split("\\.")));
         var history = trainingDatasetReads.retainedHistoryAccess().orElseThrow();
-        return writeCommitJournal.findCommittedCdcCheckpoint(session.tenantId(), stream, state.checkpointId())
-                .filter(checkpoint -> checkpoint.cdcSource().streamId().equals(stream)
-                        && checkpoint.cdcSource().sourceEpoch().equals(state.checkpointId()))
-                .flatMap(checkpoint -> history.committedBase(session, table, checkpoint)
-                        .map(base -> new TrainingDatasetsResource.HistorySource(stream, table.catalog(), table.schema(),
-                                table.table(), base, checkpoint.queryId())));
+        var epoch = state.checkpointId();
+        var selected = history.committedBatches(session, table, stream, epoch, () -> interval
+                .map(bounds -> writeCommitJournal.committedCdcRange(session.tenantId(), stream, epoch,
+                        bounds.first(), bounds.last()))
+                .orElseGet(() -> writeCommitJournal.findCommittedCdcCheckpoint(session.tenantId(), stream, epoch)
+                        .stream().toList()));
+        if (streamingBootstrap.getDdlExecutor().describe(stream, session.tenantId())
+                .filter(current -> current.targetKind() == state.targetKind()
+                        && epoch.equals(current.checkpointId()) && state.targetTable().equals(current.targetTable()))
+                .isEmpty()) return java.util.List.of();
+        return selected.stream()
+                .map(batch -> new TrainingDatasetsResource.HistorySource(stream, table.catalog(), table.schema(),
+                        table.table(), batch.baseSnapshotId(), batch.executionId())).toList();
     }
 
     TrainingDatasetsResource trainingDatasetsResource() {
         if (trainingDatasetReads == null) return null;
         return new TrainingDatasetsResource(
                 trainingDatasetReads, moduleBootstrap.getTenantResolver(), new OtelExecutionTraceContextFactory(),
-                java.time.Clock.systemUTC(), config.physicalDatasetQualificationEnabled(), this::retainedHistorySource);
+                java.time.Clock.systemUTC(), config.physicalDatasetQualificationEnabled(),
+                this::retainedHistorySources);
     }
 
     org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource() {

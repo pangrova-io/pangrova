@@ -105,12 +105,14 @@ Narrowed forms:
   raise an unsupported-operation error.
 - **CLI streaming** renders bounded pages of the same result cursor.
 - **CLI training-dataset API** exposes `status`, `export`, `history-source`,
-  `history-head`, `history-enroll` and `history-export`. Export writes a
+  `history-range`, `history-head`, `history-enroll` and `history-export`. Export writes a
   new local IPC file for a complete retained snapshot or explicit materialized
   ordinal range. It does not expose an interactive Dataset cursor or manage an
   application checkpoint. Java and Python SDKs provide exact page, logical
   range and full snapshot streaming. JDBC exposes the same Java client via
-  `PangrovaConnection.trainingDatasets()`.
+  `PangrovaConnection.trainingDatasets()`. Python can materialize a
+  [committed event range](../../sql-reference/streaming.md#read-a-range-of-committed-event-batches)
+  as one Arrow IPC stream.
 - **JDBC prepared statements** substitute literals on the client side; no
   statement is prepared on the server.
 - **Python retry** now retries idempotent methods with exponential backoff on transient errors and 429/503 responses.

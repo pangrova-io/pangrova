@@ -5,6 +5,7 @@ import org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint;
 import org.pangrova.common.client.dataset.DatasetVersionId;
 import org.pangrova.common.crypto.Sha256Digests;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
@@ -22,6 +23,36 @@ final class DatasetHistoryWire {
         try {
             requireFields(node, Set.of("source", "history"));
             return new DatasetClient.RealtimeHead(source(node.get("source"), stream), version(node.get("history"), id));
+        } catch (IllegalArgumentException failure) {
+            throw DatasetMetadataWire.invalid();
+        }
+    }
+
+    static List<DatasetClient.HistorySource> range(byte[] body, String stream, Optional<String> first, String last) {
+        var node = DatasetReadWire.receipt(body);
+        try {
+            requireFields(node, Set.of("batchCount", "batches"));
+            var batches = node.get("batches");
+            if (!batches.isArray() || batches.isEmpty() || batches.size() > 64
+                    || exactLong(node.get("batchCount")) != batches.size()) throw malformed();
+            var result = new java.util.ArrayList<DatasetClient.HistorySource>();
+            var seen = new java.util.HashSet<String>();
+            for (var item : batches) {
+                requireFields(item, Set.of("ordinal", "source"));
+                var current = source(item.get("source"), stream);
+                if (exactLong(item.get("ordinal")) != result.size() || !seen.add(current.originalCommitExecutionId())) {
+                    throw malformed();
+                }
+                if (!result.isEmpty()) {
+                    var original = result.get(0);
+                    if (!original.catalog().equals(current.catalog()) || !original.schema().equals(current.schema())
+                            || !original.table().equals(current.table())) throw malformed();
+                }
+                result.add(current);
+            }
+            if (first.filter(id -> !id.equals(result.get(0).originalCommitExecutionId())).isPresent()
+                    || !last.equals(result.get(result.size() - 1).originalCommitExecutionId())) throw malformed();
+            return List.copyOf(result);
         } catch (IllegalArgumentException failure) {
             throw DatasetMetadataWire.invalid();
         }

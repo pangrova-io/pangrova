@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime
 from re import fullmatch
 from typing import BinaryIO
 from uuid import UUID
 
-from ._arrow_ipc import require_ipc_output, write_ipc_batches
+from ._arrow_ipc import CompleteIpcOutput, require_ipc_output, write_ipc_batches
 from .client import Client
 from .dataset import DatasetReadError, _check_expiry, _epoch_ms, _projection
 from .dataset_client import (
@@ -74,6 +75,39 @@ def retained_history_source(client: Client, stream: str, *, timeout: float | Non
         raise ValueError("Invalid stream name")
     _, source = client._request_json("GET", path, timeout=timeout)
     return _source(source, stream)
+
+
+def retained_history_range(client: Client, stream: str, *, last_execution_id: str,
+                           first_execution_id: str | None = None, timeout: float | None = None) -> tuple[HistorySource, ...]:
+    """Fetch an inclusive interval of up to 64 committed batches in durable order for one stream incarnation."""
+    path = "/v1/training-datasets/retained-history/sources/" + _component(stream) + "/range"
+    request = {"lastExecutionId": last_execution_id}
+    if first_execution_id is not None:
+        request["firstExecutionId"] = first_execution_id
+    if len(stream) > 256 or any(type(value) is not str or not value or value.strip() != value or len(value) > 256
+                                for value in request.values()):
+        raise ValueError("Invalid committed event interval")
+    _, response = client._request_json("POST", path, timeout=timeout, body=request)
+    _fields(response, "batchCount", "batches")
+    batches = response["batches"]
+    if (not isinstance(batches, list) or not 1 <= len(batches) <= 64
+            or integer(response["batchCount"], "batch count") != len(batches)):
+        raise ProtocolError("Incomplete committed event interval")
+    result = []
+    seen = set()
+    for ordinal, item in enumerate(batches):
+        _fields(item, "ordinal", "source")
+        source = _source(item["source"], stream)
+        if (integer(item["ordinal"], "batch ordinal") != ordinal or source.original_commit_execution_id in seen
+                or result and (source.catalog, source.schema, source.table)
+                != (result[0].catalog, result[0].schema, result[0].table)):
+            raise ProtocolError("Invalid committed event batch order or source")
+        result.append(source)
+        seen.add(source.original_commit_execution_id)
+    if ((first_execution_id is not None and result[0].original_commit_execution_id != first_execution_id)
+            or result[-1].original_commit_execution_id != last_execution_id):
+        raise ProtocolError("Committed event interval endpoints changed")
+    return tuple(result)
 
 
 def _source(source: dict, stream: str) -> HistorySource:
@@ -145,9 +179,14 @@ def export_history_stage_arrow_ipc(client: Client, history: RetainedHistory, out
                                    timeout: float | None = None) -> HistoryStageCandidate:
     """Write one whole stage. Discard the caller-owned draft if any part of the operation fails."""
     require_ipc_output(output)
+    return _read_stage(client, history, start, _dataset_deadline(timeout),
+                       lambda stream: write_ipc_batches(output, stream, stream.schema, schema_error=DatasetReadError))
+
+
+def _read_stage(client: Client, history: RetainedHistory, start: PhysicalDatasetCheckpoint | None,
+                deadline: float | None, consume) -> HistoryStageCandidate:
     if start is not None and (start.exhausted or start.confirmed_position != -1):
         raise ValueError("Expected a whole history stage start")
-    deadline = _dataset_deadline(timeout)
     _check_expiry(history.retention_until)
     _, receipt = client._request_json("POST", history._path() + "/open-stage",
                                       body={"manifestSha256": history.manifest_sha256,
@@ -171,7 +210,7 @@ def export_history_stage_arrow_ipc(client: Client, history: RetainedHistory, out
         with _open_dataset_query_stream(client, read_id, opened["resultEndpoint"], expires, deadline) as stream:
             if tuple(stream.schema.names) != history.columns:
                 raise ProtocolError("History stage differs from the enrolled projection")
-            rows = write_ipc_batches(output, stream, stream.schema, schema_error=DatasetReadError)
+            rows = consume(stream)
             if stream.terminal_status is None or stream.terminal_status.state != "FINISHED":
                 raise ProtocolError("History query did not finish")
     _check_expiry(expires)
@@ -199,3 +238,85 @@ def next_history_stage(client: Client, history: RetainedHistory, completed: Phys
     if successor.plan_sha256 != completed.plan_sha256 or successor.member_id == completed.member_id:
         raise ProtocolError("Invalid history successor")
     return successor
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryBatchCandidate:
+    """One complete batch in the caller-owned IPC draft, in journal order."""
+    source: HistorySource
+    history: RetainedHistory
+    stage_count: int
+    row_count: int
+    last_checkpoint: PhysicalDatasetCheckpoint
+
+
+def materialize_history_range_arrow_ipc(
+        client: Client, catalog: str, schema: str, name: str, first_version: int,
+        stream: str, definition: dict, output: BinaryIO, *, last_execution_id: str,
+        first_execution_id: str | None = None, timeout: float | None = None) -> tuple[HistoryBatchCandidate, ...]:
+    """Write one IPC stream of complete event batches. Allocate consecutive caller-owned read versions.
+
+    The output contains event rows in commit then sealed stage order. Publish the draft together with the
+    returned receipts only after success. On error discard the draft. Pinned versions can be reopened by
+    repeating the same interval and definition.
+    """
+    from pyarrow import NativeFile, ipc
+
+    require_ipc_output(output)
+    _version_path(catalog, schema, name, first_version)
+    if not isinstance(definition, dict) or "source_snapshots" in definition or "source_event_history" in definition:
+        raise ValueError("Only the Coordinator determines the history sources")
+    deadline = _dataset_deadline(timeout)
+    sources = retained_history_range(client, stream, last_execution_id=last_execution_id,
+                                     first_execution_id=first_execution_id, timeout=_remaining_timeout(deadline))
+    if first_version + len(sources) - 1 >= 2**63:
+        raise ValueError("History range exceeds available Dataset versions")
+    sink = output if isinstance(output, NativeFile) else CompleteIpcOutput(output)
+    results: list[HistoryBatchCandidate] = []
+    with ExitStack() as stack:
+        writer = None
+        expected = None
+
+        def append(stage):
+            nonlocal writer, expected
+            if writer is None:
+                expected = stage.schema
+                writer = stack.enter_context(ipc.new_stream(sink, expected))
+            if not stage.schema.equals(expected, check_metadata=True):
+                raise DatasetReadError("Event stage differs from the original Arrow schema")
+            rows = 0
+            for batch in stage:
+                _remaining_timeout(deadline)
+                if not batch.schema.equals(expected, check_metadata=True):
+                    raise DatasetReadError("Event batch differs from the original Arrow schema")
+                writer.write_batch(batch)
+                rows += batch.num_rows
+                del batch
+            return rows
+
+        for index, source in enumerate(sources):
+            table = ".".join((source.catalog, source.schema, source.table))
+            selected = dict(definition, source_snapshots={table: str(source.base_snapshot_id)})
+            history = enroll_retained_history(client, catalog, schema, name, first_version + index,
+                                              source.original_commit_execution_id, selected,
+                                              timeout=_remaining_timeout(deadline))
+            if results and (history.columns != results[0].history.columns
+                            or history.output_schema_sha256 != results[0].history.output_schema_sha256):
+                raise DatasetReadError("Committed batches have different output schemas")
+            start = None
+            seen: set[str] = set()
+            rows = 0
+            while True:
+                if len(seen) >= 500_000 or start is not None and start.member_id in seen:
+                    raise ProtocolError("History traversal repeated a stage or exceeded its manifest bound")
+                candidate = _read_stage(client, history, start, deadline, append)
+                seen.add(candidate.checkpoint.member_id)
+                rows += candidate.row_count
+                start = next_history_stage(client, history, candidate.checkpoint, timeout=_remaining_timeout(deadline))
+                if start is None:
+                    break
+            results.append(HistoryBatchCandidate(source, history, len(seen), rows, candidate.checkpoint))
+    _remaining_timeout(deadline)
+    for result in results:
+        _check_expiry(result.history.retention_until)
+    return tuple(results)

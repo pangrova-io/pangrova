@@ -7,8 +7,9 @@ import unittest
 
 from pangrova.dataset_history import (
     enroll_retained_history, export_history_stage_arrow_ipc, next_history_stage, pin_realtime_head,
-    retained_history_source,
+    retained_history_source, retained_history_range, materialize_history_range_arrow_ipc,
 )
+from pangrova.dataset import DatasetReadError
 from pangrova.dataset_physical import PhysicalDatasetCheckpoint
 from pangrova.errors import ProtocolError
 from pangrova.models import QueryStatus
@@ -92,6 +93,127 @@ class HistoryTest(unittest.TestCase):
         self.source["stream"] = "other"
         with self.assertRaises(ProtocolError):
             pin_realtime_head(*args, projection)
+
+    def _range(self):
+        last = dict(self.source, originalCommitExecutionId="a-last")
+        return {"batchCount": 2, "batches": [{"ordinal": 0, "source": self.source},
+                                              {"ordinal": 1, "source": last}]}
+
+    def test_range_rejects_missing_swapped_and_cross_table_receipts(self):
+        response = self._range()
+        self._request_json = lambda *args, **kwargs: (200, response)
+        for invalid in ({"batchCount": 1}, {"batches": list(reversed(self._range()["batches"]))},
+                        {"batches": self._range()["batches"][1:]}, {"batchCount": True}):
+            response = dict(self._range(), **invalid)
+            with self.assertRaises(ProtocolError):
+                retained_history_range(self, "stream", last_execution_id="a-last")
+        for key, changed in (("table", "other"), ("originalCommitExecutionId", "cdc-run"), ("stream", "other")):
+            response = self._range()
+            response["batches"][1]["source"][key] = changed
+            with self.assertRaises(ProtocolError):
+                retained_history_range(self, "stream", last_execution_id="a-last")
+        response = self._range()
+        with self.assertRaises(ProtocolError):
+            retained_history_range(self, "stream", first_execution_id="other", last_execution_id="a-last")
+
+    def test_materialization_uses_all_stages_in_commit_order_in_one_ipc_stream(self):
+        import pyarrow as pa
+
+        original = self._request_json
+        starts = []
+        enrolled = []
+        second = replace(self.start, member_id="e" * 64)
+        other_plan = replace(self.start, plan_sha256="f" * 64)
+        options = {"changed": False, "cycle": False}
+
+        def exchange(method, path, **kwargs):
+            body = kwargs.get("body")
+            if path.endswith("/range"):
+                self.assertEqual(body, {"firstExecutionId": "cdc-run", "lastExecutionId": "a-last"})
+                return 200, self._range()
+            version = 2 if "/versions/2/" in path else 1
+            if path.endswith("/retained-history"):
+                enrolled.append((version, body["originalCommitExecutionId"]))
+                self.assertEqual(body["definition"]["source_snapshots"], {"lake.db.source": "2"})
+                result = dict(self.publication, version=version)
+                if version == 2:
+                    result["manifestSha256"] = "9" * 64
+                    if options["changed"]:
+                        result["outputSchemaSha256"] = "8" * 64
+                return 200, result
+            if path.endswith("/open-stage"):
+                start = self.start if version == 1 else other_plan
+                if body["checkpointToken"] is not None:
+                    start = PhysicalDatasetCheckpoint.from_token(body["checkpointToken"])
+                starts.append((version, start.member_id))
+                return 200, {"read": dict(self.read, manifestSha256=body["manifestSha256"]),
+                             "checkpointToken": start.to_token()}
+            if path.endswith("/next-stage"):
+                completed = PhysicalDatasetCheckpoint.from_token(body["checkpointToken"])
+                following = None
+                if version == 1:
+                    if completed.member_id == self.start.member_id:
+                        following = second.to_token()
+                    elif options["cycle"]:
+                        following = self.start.to_token()
+                return 200, dict(self.successor, manifestSha256=body["manifestSha256"], complete=following is None,
+                                 planSha256=completed.plan_sha256, checkpointToken=following)
+            return original(method, path, **kwargs)
+
+        self._request_json = exchange
+
+        def read(endpoint, timeout):
+            value = f"{starts[-1][0]}-{starts[-1][1][0]}"
+            return pa.RecordBatchReader.from_batches(pa.schema([("event_id", pa.string())]),
+                                                      [pa.record_batch([[value]], names=["event_id"])])
+
+        self.open_result = read
+        definition = {"read_strategy": "SNAPSHOT"}
+
+        def materialize(output):
+            return materialize_history_range_arrow_ipc(self, "lake", "db", "training", 1, "stream",
+                                                       definition, output, first_execution_id="cdc-run",
+                                                       last_execution_id="a-last", timeout=30)
+
+        output = BytesIO()
+        result = materialize(output)
+        self.assertFalse(output.closed)
+        self.assertEqual(enrolled, [(1, "cdc-run"), (2, "a-last")])
+        self.assertEqual(definition, {"read_strategy": "SNAPSHOT"})
+        self.assertEqual([(item.stage_count, item.row_count) for item in result], [(2, 2), (1, 1)])
+        self.assertEqual(len([r for r in self.requests if r[0] == "DELETE"]), 3)
+        self.assertEqual(pa.ipc.open_stream(output.getvalue()).read_all().to_pydict(),
+                         {"event_id": ["1-b", "1-e", "2-b"]})
+
+        class ShortWrites(BytesIO):
+            def write(self, chunk):
+                return super().write(chunk[:3])
+
+        replay = ShortWrites()
+        self.assertEqual(materialize(replay), result)
+        self.assertEqual(replay.getvalue(), output.getvalue())
+        self.assertEqual(len([r for r in self.requests if r[0] == "DELETE"]), 6)
+
+        class BlockedWrites(BytesIO):
+            def write(self, chunk):
+                return 0
+
+        blocked = BlockedWrites()
+        with self.assertRaises(BlockingIOError):
+            materialize(blocked)
+        self.assertFalse(blocked.closed)
+        self.assertEqual(len([r for r in self.requests if r[0] == "DELETE"]), 7)
+        self.assertEqual(len(starts), 7)
+        options["changed"] = True
+        with self.assertRaises(DatasetReadError):
+            materialize(BytesIO())
+        options.update(changed=False, cycle=True)
+        with self.assertRaisesRegex(ProtocolError, "repeated"):
+            materialize(BytesIO())
+        options.update(cycle=False)
+        self.fail_close = True
+        with self.assertRaisesRegex(OSError, "cleanup rejected"):
+            materialize(BytesIO())
 
     def test_successor_is_a_whole_distinct_stage_in_the_same_plan(self):
         history = self._history()

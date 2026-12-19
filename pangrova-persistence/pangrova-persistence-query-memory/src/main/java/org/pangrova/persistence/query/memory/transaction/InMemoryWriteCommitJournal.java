@@ -26,7 +26,32 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
 
     private record StreamGeneration(String tenantId, String streamId, String sourceEpoch) {}
 
-    private final ConcurrentHashMap<StreamGeneration, CdcWriteCheckpoint> committedHeads = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<StreamGeneration, StreamCommits> committed = new ConcurrentHashMap<>();
+
+    private static final class StreamCommits {
+        private final java.util.ArrayList<CdcWriteCheckpoint> ordered = new java.util.ArrayList<>();
+        private final java.util.Map<String, Integer> positions = new java.util.HashMap<>();
+
+        synchronized void append(CdcWriteCheckpoint checkpoint) {
+            positions.put(checkpoint.queryId(), ordered.size());
+            ordered.add(checkpoint);
+        }
+
+        synchronized Optional<CdcWriteCheckpoint> head() {
+            return ordered.isEmpty() ? Optional.empty() : Optional.of(ordered.get(ordered.size() - 1));
+        }
+
+        synchronized List<CdcWriteCheckpoint> range(Optional<String> first, String last) {
+            int start = first.map(key -> positions.getOrDefault(key, -1)).orElse(0);
+            int end = positions.getOrDefault(last, -1);
+            if (start < 0 || end < start) return List.of();
+            if (end - start >= MAX_CDC_HISTORY_BATCHES) {
+                throw new IllegalArgumentException("CDC history range exceeds its batch bound");
+            }
+            return List.copyOf(ordered.subList(start, end + 1));
+        }
+    }
+
     private final java.util.Set<String> acknowledged = ConcurrentHashMap.newKeySet();
     private final java.util.Set<String> publicationStarts = ConcurrentHashMap.newKeySet();
 
@@ -77,10 +102,10 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
             if (existing.state() == WriteCommitState.ABORTED) {
                 throw new IllegalStateException("Cannot commit an aborted write intent: " + queryId);
             }
-            var committed = existing.state() == WriteCommitState.COMMITTED ? existing
+            var committedEntry = existing.state() == WriteCommitState.COMMITTED ? existing
                     : existing.withState(WriteCommitState.COMMITTED, System.currentTimeMillis());
-            retainReceipt(committed);
-            return committed;
+            retainReceipt(committedEntry);
+            return committedEntry;
         });
     }
 
@@ -193,9 +218,12 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
         }
         var stream = new StreamGeneration(entry.tenantId(), source.streamId(), source.sourceEpoch());
         // Publish in per-stream commit order. Replaying a previous receipt must never rewind the head.
-        committedHeads.compute(stream, (key, current) -> receipts.putIfAbsent(entry.queryId(), receipt) == null
-                ? new CdcWriteCheckpoint(entry.queryId(), entry.commitFingerprint(), entry.state(), source)
-                : current);
+        committed.compute(stream, (key, current) -> {
+            if (receipts.putIfAbsent(entry.queryId(), receipt) != null) return current;
+            var history = current == null ? new StreamCommits() : current;
+            history.append(new CdcWriteCheckpoint(entry.queryId(), entry.commitFingerprint(), entry.state(), source));
+            return history;
+        });
     }
 
     @Override
@@ -219,7 +247,15 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
     @Override
     public Optional<CdcWriteCheckpoint> findCommittedCdcCheckpoint(
             String tenantId, String streamId, String sourceEpoch) {
-        return Optional.ofNullable(committedHeads.get(new StreamGeneration(tenantId, streamId, sourceEpoch)));
+        var history = committed.get(new StreamGeneration(tenantId, streamId, sourceEpoch));
+        return history == null ? Optional.empty() : history.head();
+    }
+
+    @Override
+    public List<CdcWriteCheckpoint> committedCdcRange(String tenantId, String streamId, String sourceEpoch,
+            Optional<String> firstExecutionId, String lastExecutionId) {
+        var history = committed.get(new StreamGeneration(tenantId, streamId, sourceEpoch));
+        return history == null ? List.of() : history.range(firstExecutionId, lastExecutionId);
     }
 
     @Override

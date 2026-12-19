@@ -59,12 +59,12 @@ public final class TrainingDatasetsResource {
     private final Clock clock;
     private final boolean physicalQualificationEnabled;
 
-    private final java.util.function.BiFunction<QuerySession, String, Optional<HistorySource>> historySources;
+    private final HistoryDirectory historySources;
 
     /** Binds authenticated Dataset reads, optional qualification and the original stream journal lookup. */
     public TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
             ExecutionTraceContextFactory traces, Clock clock, boolean physicalQualificationEnabled,
-            java.util.function.BiFunction<QuerySession, String, Optional<HistorySource>> historySources) {
+            HistoryDirectory historySources) {
         this.historySources = java.util.Objects.requireNonNull(historySources);
         this.physicalQualificationEnabled = physicalQualificationEnabled;
         this.reads = java.util.Objects.requireNonNull(reads);
@@ -218,6 +218,59 @@ public final class TrainingDatasetsResource {
     public record HistorySource(String stream, String catalog, String schema, String table, long baseSnapshotId,
             String originalCommitExecutionId) {}
 
+    @FunctionalInterface
+    public interface HistoryDirectory {
+        List<HistorySource> select(QuerySession caller, String stream, Optional<HistoryInterval> interval);
+    }
+
+    /** Inclusive endpoints from authorized history discovery. Omit first to start at the original commit. */
+    public record HistoryInterval(Optional<String> first, String last) {}
+
+    public record HistoryBatch(int ordinal, HistorySource source) {}
+
+    public record HistoryRange(int batchCount, List<HistoryBatch> batches) {}
+
+    /** Returns an inclusive, bounded list of authorized batches from a single stream incarnation. */
+    @POST
+    @Path("/retained-history/sources/{stream}/range")
+    public Response historyRange(@PathParam("stream") String stream, JsonNode request,
+            @Context ContainerRequestContext context) {
+        var caller = session(context);
+        history();
+        requireStream(stream);
+        var bounds = historyInterval(request);
+        var selected = historySources.select(caller, stream, Optional.of(bounds));
+        return noStore(Response.ok(historyRange(bounds, selected))).build();
+    }
+
+    static HistoryRange historyRange(HistoryInterval bounds, List<HistorySource> selected) {
+        if (selected.isEmpty()
+                || bounds.first().filter(id -> !id.equals(selected.get(0).originalCommitExecutionId())).isPresent()
+                || !bounds.last().equals(selected.get(selected.size() - 1).originalCommitExecutionId())) {
+            throw new jakarta.ws.rs.NotFoundException("No matching committed event range is available");
+        }
+        return new HistoryRange(selected.size(), java.util.stream.IntStream.range(0, selected.size())
+                .mapToObj(index -> new HistoryBatch(index, selected.get(index))).toList());
+    }
+
+    static HistoryInterval historyInterval(JsonNode request) {
+        if (request == null || !request.isObject() || request.size() != (request.has("firstExecutionId") ? 2 : 1)
+                || !request.has("lastExecutionId")) {
+            throw new IllegalArgumentException("Expected only original event commit endpoints");
+        }
+        return new HistoryInterval(Optional.ofNullable(request.get("firstExecutionId"))
+                .map(TrainingDatasetsResource::executionId), executionId(request.get("lastExecutionId")));
+    }
+
+    private static String executionId(JsonNode value) {
+        String execution = value.textValue();
+        if (execution == null || execution.isBlank() || !execution.equals(execution.strip())
+                || execution.length() > 256) {
+            throw new IllegalArgumentException("Invalid original commit execution ID");
+        }
+        return execution;
+    }
+
     /** Authenticated discovery returns no offsets, provider configuration or physical object identities. */
     @GET
     @Path("/retained-history/sources/{stream}")
@@ -227,12 +280,17 @@ public final class TrainingDatasetsResource {
         return noStore(Response.ok(committedSource(caller, stream))).build();
     }
 
-    private HistorySource committedSource(QuerySession caller, String stream) {
+    private static void requireStream(String stream) {
         if (stream == null || stream.isBlank() || stream.length() > 256) {
             throw new IllegalArgumentException("Invalid event stream");
         }
-        return historySources.apply(caller, stream).orElseThrow(
-                () -> new jakarta.ws.rs.NotFoundException("No committed event source is available"));
+    }
+
+    private HistorySource committedSource(QuerySession caller, String stream) {
+        requireStream(stream);
+        var selected = historySources.select(caller, stream, Optional.empty());
+        if (selected.size() != 1) throw new jakarta.ws.rs.NotFoundException("No committed event source is available");
+        return selected.get(0);
     }
 
     record HistoryEnrollment(String executionId, String definition) {}
@@ -242,11 +300,8 @@ public final class TrainingDatasetsResource {
                 || !request.path("originalCommitExecutionId").isTextual() || !request.path("definition").isObject()) {
             throw new IllegalArgumentException("Expected the original commit execution ID and Dataset definition");
         }
-        String execution = request.get("originalCommitExecutionId").textValue();
-        if (execution.isBlank() || !execution.equals(execution.strip()) || execution.length() > 256) {
-            throw new IllegalArgumentException("Invalid original commit execution ID");
-        }
-        return new HistoryEnrollment(execution, request.get("definition").toString());
+        return new HistoryEnrollment(executionId(request.get("originalCommitExecutionId")),
+                request.get("definition").toString());
     }
 
     /** Resolves the committed source in the journal. Clients cannot supply a selector or a physical source. */

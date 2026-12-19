@@ -36,6 +36,18 @@ class CliDatasetHistoryTest {
     }
 
     @Test
+    void rangeRequiresExactEndpointsAndNoDatasetOverride() throws Exception {
+        var request = Files.writeString(directory.resolve("range.json"),
+                "{\"firstExecutionId\":\"z\",\"lastExecutionId\":\"a\"}");
+        var args = new String[]{"--dataset-action", "history-range", "--dataset-stream", "orders",
+                "--dataset-history-request", request.toString()};
+        var run = (PangrovaCli.HistoryRun) PangrovaCli.parseArgs(args).execution;
+        assertThat(run.command()).isEqualTo(new DatasetHistoryCommand.Range("orders", java.util.Optional.of("z"), "a"));
+        Files.writeString(request, "{\"lastExecutionId\":\"a\",\"offset\":5}");
+        assertThatThrownBy(() -> PangrovaCli.parseArgs(args)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void headRequiresAStreamAndExcludesAllCallerSelectors() throws Exception {
         var request = Files.writeString(directory.resolve("head.json"), "{\"definition\":{}}");
         var args = new String[]{"--dataset-action", "history-head", "--dataset-catalog", "lake",

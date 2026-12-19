@@ -204,6 +204,24 @@ class TrainingDatasetsResourceTest {
     }
 
     @Test
+    void intervalRequiresBothRequestedEndpointsAndNeverAcceptsStorageSelectors() {
+        var first = new TrainingDatasetsResource.HistorySource("orders", "lake", "db", "events", 2, "z");
+        var last = new TrainingDatasetsResource.HistorySource("orders", "lake", "db", "events", 2, "a");
+        var body = JsonMapperFactory.create().createObjectNode().put("lastExecutionId", "a");
+        assertThat(TrainingDatasetsResource.historyInterval(body).first()).isEmpty();
+        var interval = TrainingDatasetsResource.historyInterval(body.put("firstExecutionId", "z"));
+        var range = TrainingDatasetsResource.historyRange(interval, List.of(first, last));
+        assertThat(range.batchCount()).isEqualTo(2);
+        assertThat(range.batches()).extracting(TrainingDatasetsResource.HistoryBatch::ordinal).containsExactly(0, 1);
+        assertThatThrownBy(() -> TrainingDatasetsResource.historyRange(interval, List.of(last, first)))
+                .isInstanceOf(jakarta.ws.rs.NotFoundException.class);
+        assertThatThrownBy(() -> TrainingDatasetsResource.historyInterval(body.deepCopy().put("offset", 4)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetsResource.historyInterval(body.putNull("firstExecutionId")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void headSelectionOnlyUsesTheResolvedCheckpointAndItsOwnBase() throws Exception {
         var source = new TrainingDatasetsResource.HistorySource("orders", "lake", "db", "events", 2, "commit-1");
         var mapper = JsonMapperFactory.create();

@@ -194,6 +194,23 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             FROM write_commit_receipts
             WHERE tenant_id = ? AND cdc_stream_id = ? AND cdc_source_epoch = ? AND state IN ('PENDING', 'COMMITTED')
             """;
+    // Endpoints and intervening rows share one MVCC snapshot. Global ordinals can have gaps for
+    // rollbacks or other streams, so only membership within the fenced stream determines adjacency.
+    private static final String CDC_HISTORY = """
+            WITH commits AS NOT MATERIALIZED (
+                SELECT query_id, commit_fingerprint, state, cdc_stream_id, cdc_source_epoch, cdc_commit_ordinal,
+                    cdc_offset_ranges::text, cdc_event_time_evidence::text, cdc_watermark_policy_evidence::text,
+                    cdc_source_provider, cdc_source_incarnation
+                FROM write_commit_receipts
+                WHERE tenant_id = ? AND cdc_stream_id = ? AND cdc_source_epoch = ? AND state = 'COMMITTED'
+            )
+            SELECT * FROM commits
+            WHERE NOT EXISTS (SELECT 1 FROM commits WHERE cdc_commit_ordinal IS NULL)
+                AND (?::text IS NULL OR cdc_commit_ordinal >=
+                     (SELECT cdc_commit_ordinal FROM commits WHERE query_id = ?))
+                AND cdc_commit_ordinal <= (SELECT cdc_commit_ordinal FROM commits WHERE query_id = ?)
+            ORDER BY cdc_commit_ordinal ASC LIMIT ?
+            """;
     private static final String CHECKPOINT_ORDER = """
             ORDER BY (state = 'PENDING') DESC, cdc_commit_ordinal DESC NULLS LAST,
                      cdc_checkpoint_timestamp_ms DESC, query_id DESC LIMIT 1
@@ -858,6 +875,38 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                 CDC_RECEIPTS + "AND state = 'COMMITTED' AND cdc_commit_ordinal IS NOT NULL " + CHECKPOINT_ORDER);
     }
 
+    @Override
+    public List<CdcWriteCheckpoint> committedCdcRange(String tenantId, String streamId, String sourceEpoch,
+            Optional<String> firstExecutionId, String lastExecutionId) {
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(CDC_HISTORY)) {
+            statement.setString(1, tenantId);
+            statement.setString(2, streamId);
+            statement.setString(3, sourceEpoch);
+            statement.setString(4, firstExecutionId.orElse(null));
+            statement.setString(5, firstExecutionId.orElse(null));
+            statement.setString(6, lastExecutionId);
+            statement.setInt(7, MAX_CDC_HISTORY_BATCHES + 1);
+            try (var rows = statement.executeQuery()) {
+                var result = new ArrayList<CdcWriteCheckpoint>();
+                while (rows.next()) {
+                    if (result.size() == MAX_CDC_HISTORY_BATCHES) {
+                        throw new IllegalArgumentException("CDC history range exceeds its batch bound");
+                    }
+                    result.add(readCheckpoint(rows));
+                }
+                return List.copyOf(result);
+            }
+        } catch (SQLException failure) {
+            throw new JournalWriteException("Cannot resolve the committed CDC history range", failure,
+                    JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
+        }
+    }
+
+    private static CdcWriteCheckpoint readCheckpoint(ResultSet row) throws SQLException {
+        return new CdcWriteCheckpoint(row.getString("query_id"), row.getString("commit_fingerprint"),
+                WriteCommitState.valueOf(row.getString("state")), readCdcSource(row));
+    }
+
     private Optional<CdcWriteCheckpoint> checkpoint(String tenantId, String streamId, String sourceEpoch,
             String statementSql) {
         try (var connection = dataSource.getConnection();
@@ -866,9 +915,7 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             statement.setString(2, streamId);
             statement.setString(3, sourceEpoch);
             try (var result = statement.executeQuery()) {
-                return result.next() ? Optional.of(new CdcWriteCheckpoint(result.getString("query_id"),
-                        result.getString("commit_fingerprint"), WriteCommitState.valueOf(result.getString("state")),
-                        readCdcSource(result))) : Optional.empty();
+                return result.next() ? Optional.of(readCheckpoint(result)) : Optional.empty();
             }
         } catch (SQLException failure) {
             throw new JournalWriteException("Cannot resolve the durable CDC checkpoint", failure,

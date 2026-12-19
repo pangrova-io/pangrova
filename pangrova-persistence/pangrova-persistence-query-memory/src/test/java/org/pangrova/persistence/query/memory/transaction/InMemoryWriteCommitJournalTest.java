@@ -93,6 +93,31 @@ class InMemoryWriteCommitJournalTest {
         assertThat(journal.findCommittedCdcCheckpoint("tenant", "orders", "epoch-1").orElseThrow().queryId())
                 .isEqualTo(next.queryId());
         assertThat(journal.findCommittedCdcCheckpoint("tenant", "orders", "epoch-2")).isEmpty();
+        assertThat(journal.committedCdcRange("tenant", "orders", "epoch-1", Optional.empty(), next.queryId()))
+                .extracting(receipt -> receipt.queryId()).containsExactly(first.queryId(), next.queryId());
+        assertThat(journal.committedCdcRange("tenant", "orders", "epoch-1", Optional.of(next.queryId()),
+                first.queryId())).isEmpty();
+        assertThat(journal.committedCdcRange("other", "orders", "epoch-1", Optional.empty(), next.queryId()))
+                .isEmpty();
+    }
+
+    @Test
+    void committedRangeRejectsOverBudgetBeforeReturningAnySubset() {
+        var journal = new InMemoryWriteCommitJournal();
+        for (int i = 0; i <= 64; i++) {
+            var cdc = new CdcSourceCommitIdentity("orders", "epoch-1",
+                    List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, i, i + 1)),
+                    Optional.empty(), Optional.empty(), Optional.empty());
+            var current = intent("batch-" + i, cdc);
+            journal.recordIntent(current);
+            journal.markCommitted(current.queryId());
+        }
+        assertThatThrownBy(() -> journal.committedCdcRange("tenant", "orders", "epoch-1",
+                Optional.empty(), "batch-64")).isInstanceOf(IllegalArgumentException.class);
+        assertThat(journal.committedCdcRange("tenant", "orders", "epoch-1", Optional.of("batch-1"), "batch-64"))
+                .hasSize(64);
+        assertThat(journal.committedCdcRange("tenant", "orders", "epoch-1", Optional.of("absent"), "batch-64"))
+                .isEmpty();
     }
 
     @Test

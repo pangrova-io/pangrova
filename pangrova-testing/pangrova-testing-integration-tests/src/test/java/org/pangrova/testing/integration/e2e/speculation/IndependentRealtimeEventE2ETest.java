@@ -198,6 +198,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     await("pending successor before journal completion").atMost(Duration.ofSeconds(90))
                             .until(() -> CdcJournalCompletionFault.successorAwaitingCommit(reader));
                     assertThat(datasets.retainedHistorySource("orders_stream")).isEqualTo(source);
+                    assertThat(datasets.retainedHistoryRange("orders_stream", java.util.Optional.empty(),
+                            source.originalCommitExecutionId(), timeout)).containsExactly(source);
                     assertThat(CdcJournalCompletionFault.successorAwaitingCommit(reader)).isTrue();
                 } finally {
                     reader.rollback();
@@ -224,6 +226,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             assertThat(latest.originalCommitExecutionId()).isEqualTo(verifySuccessor(processes, original));
             retainOriginalVersions(s3);
             verifyCommittedHead(datasets, latest, definition, wal, timeout, processes, directory);
+            verifyCommittedRange(processes, datasets, source, latest, definition, wal, directory);
             var replay = new org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint(
                     candidate.checkpoint().planSha256(), candidate.checkpoint().memberId(), -1, false);
             draft.reset();
@@ -363,6 +366,48 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 .info("Realtime head execution={} event={} manifest={} plan={} member={}",
                         latest.originalCommitExecutionId(), wal.successorId(), head.history().manifestSha256(),
                         result.checkpoint().planSha256(), result.checkpoint().memberId());
+    }
+
+    private static void verifyCommittedRange(IndependentLocalProcesses processes,
+            org.pangrova.client.http.DatasetClient datasets, org.pangrova.client.http.DatasetClient.HistorySource first,
+            org.pangrova.client.http.DatasetClient.HistorySource last, Map<String, ?> definition,
+            OriginalWal wal, Path directory) throws Exception {
+        String start = first.originalCommitExecutionId();
+        String end = last.originalCommitExecutionId();
+        var timeout = Duration.ofSeconds(90);
+        assertThat(datasets.retainedHistoryRange("orders_stream", java.util.Optional.empty(), end, timeout))
+                .containsExactly(first, last);
+        assertThat(datasets.retainedHistoryRange("orders_stream", java.util.Optional.of(start), start, timeout))
+                .containsExactly(first);
+        try (var connection = processes.openJdbc()) {
+            var jdbc = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class).trainingDatasets();
+            assertThat(jdbc.retainedHistoryRange("orders_stream", java.util.Optional.of(start), end, timeout))
+                    .containsExactly(first, last);
+        }
+        var mapper = org.pangrova.common.json.JsonMapperFactory.shared();
+        var request = mapper.createObjectNode().put("firstExecutionId", start).put("lastExecutionId", end);
+        var file = Files.write(directory.resolve("range.json"), mapper.writeValueAsBytes(request));
+        var cli = processes.cliReceipt(List.of("--dataset-action", "history-range", "--dataset-stream", "orders_stream",
+                "--dataset-history-request", file.toString()), false);
+        assertThat(cli.isArray()).isTrue();
+        assertThat(cli.size()).isEqualTo(2);
+        assertThat(cli.get(0).path("originalCommitExecutionId").asText()).isEqualTo(start);
+        assertThat(cli.get(1).path("originalCommitExecutionId").asText()).isEqualTo(end);
+        var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+        var path = "/v1/training-datasets/retained-history/sources/orders_stream/range";
+        assertThat(api.request("POST", path, request.put("firstExecutionId", end).put("lastExecutionId", start))
+                .statusCode()).isEqualTo(404);
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python != null) {
+            var projection = new java.util.HashMap<>(definition);
+            projection.remove("source_snapshots");
+            var later = RECORD.replace("original event", "later event");
+            processes.verifyInstalledHistoryRange(Path.of(python), mapper.writeValueAsString(projection), start, end,
+                    wal.eventId(), org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                            RECORD.getBytes(StandardCharsets.UTF_8)),
+                    wal.successorId(), org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                            later.getBytes(StandardCharsets.UTF_8)));
+        }
     }
 
     private static void verifyFrozenRows(byte[] ipc, String eventId) throws Exception {

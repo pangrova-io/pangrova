@@ -320,23 +320,18 @@ public final class TrainingDatasetReadService {
         return historyRole.map(ignored -> new RetainedHistoryAccess());
     }
 
+    /** Minimal authorized selector for an original event batch, without broker or storage internals. */
+    public record CommittedBatch(String executionId, long baseSnapshotId) {}
+
     public final class RetainedHistoryAccess {
         private RetainedHistoryAccess() {}
 
-        /** Discovery discloses only the base version of the current authenticated event checkpoint. */
-        public Optional<Long> committedBase(QuerySession caller,
-                org.pangrova.connector.api.metadata.table.QualifiedTableName table,
-                org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint checkpoint) {
+        /** Authorize before the journal query and verify every receipt before returning any selector. */
+        public List<CommittedBatch> committedBatches(QuerySession caller,
+                org.pangrova.connector.api.metadata.table.QualifiedTableName table, String stream, String epoch,
+                Supplier<List<org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint>> lookup) {
             statements.authorizeHistorySource(caller, table);
-            if (checkpoint.state() != org.pangrova.persistence.query.api.enums.WriteCommitState.COMMITTED) {
-                return Optional.empty();
-            }
-            return originalHistoryReceipts.apply(checkpoint.queryId())
-                    .filter(receipt -> receipt.queryId().equals(checkpoint.queryId())
-                            && receipt.commitFingerprint().equals(checkpoint.commitFingerprint())
-                            && checkpoint.cdcSource().equals(receipt.cdcSource())
-                            && TrainingDatasetStatementService.matchesHistorySource(caller, table, receipt))
-                    .map(org.pangrova.persistence.query.api.commit.WriteCommitReceipt::baseSnapshotId);
+            return CommittedEventHistory.verify(caller, table, stream, epoch, lookup.get(), originalHistoryReceipts);
         }
 
         public CompletionStage<TrainingDatasetLifecycleStore.Version> enroll(

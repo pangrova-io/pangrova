@@ -31,6 +31,12 @@ sealed interface DatasetHistoryCommand {
         }
     }
 
+    record Range(String stream, Optional<String> first, String last) implements DatasetHistoryCommand {
+        @Override public java.util.List<DatasetClient.HistorySource> execute(DatasetClient client, Duration timeout) {
+            return client.retainedHistoryRange(stream, first, last, timeout);
+        }
+    }
+
     record Enrollment(DatasetVersionId id, String execution, Map<String, JsonNode> definition)
             implements DatasetHistoryCommand {
         public Enrollment {
@@ -89,17 +95,19 @@ sealed interface DatasetHistoryCommand {
     static DatasetHistoryCommand parse(Map<String, String> params) {
         String action = params.getOrDefault(ACTION, "");
         boolean source = action.equals("history-source");
+        boolean range = action.equals("history-range");
         boolean export = action.equals("history-export");
         boolean head = action.equals("history-head");
-        if (!source && !head && !export && !action.equals("history-enroll")) {
+        if (!source && !range && !head && !export && !action.equals("history-enroll")) {
             if (params.keySet().stream().anyMatch(OPTIONS::contains)) {
                 throw new IllegalArgumentException("History options require a Dataset history action");
             }
             return null;
         }
         var allowed = new java.util.HashSet<>(PangrovaCli.CONNECTION_OPTIONS);
-        if (source) {
+        if (source || range) {
             allowed.addAll(Set.of(ACTION, STREAM));
+            if (range) allowed.addAll(Set.of(REQUEST, "--query-timeout"));
         } else {
             allowed.addAll(DatasetMetadataCommand.OPTIONS);
             allowed.addAll(Set.of(REQUEST, "--query-timeout"));
@@ -113,9 +121,17 @@ sealed interface DatasetHistoryCommand {
             if (!allowed.contains(key)) throw new IllegalArgumentException("History action does not accept " + key);
         }
         if (source) return new Source(required(params, STREAM));
-        var id = DatasetMetadataCommand.parseId(params);
         var request = BoundedRequestInput.parse(Path.of(required(params, REQUEST)), MAX_REQUEST_BYTES,
                 JsonNode.class, "Dataset history");
+        if (range) {
+            if (!request.isObject() || request.size() != (request.has("firstExecutionId") ? 2 : 1)
+                    || !request.has("lastExecutionId")) {
+                throw new IllegalArgumentException("Expected only original event commit endpoints");
+            }
+            return new Range(required(params, STREAM), Optional.ofNullable(request.get("firstExecutionId"))
+                    .map(DatasetHistoryCommand::executionId), executionId(request.get("lastExecutionId")));
+        }
+        var id = DatasetMetadataCommand.parseId(params);
         var commit = request.path("originalCommitExecutionId");
         var body = request.path("definition");
         if (!body.isObject()) throw new IllegalArgumentException("Expected a Dataset definition");
@@ -137,6 +153,14 @@ sealed interface DatasetHistoryCommand {
             throw new IllegalArgumentException("Expected the start of a whole history stage");
         }
         return new Export(enrollment, Path.of(required(params, OUTPUT)), start);
+    }
+
+    private static String executionId(JsonNode node) {
+        String id = node.textValue();
+        if (id == null || id.isBlank() || !id.equals(id.strip()) || id.length() > 256) {
+            throw new IllegalArgumentException("Invalid original commit execution ID");
+        }
+        return id;
     }
 
     private static String required(Map<String, String> params, String key) {

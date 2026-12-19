@@ -97,6 +97,24 @@ public final class DatasetClient {
                 + streamPath(stream)), stream);
     }
 
+    /** Inclusive committed batches in durable order. Empty first starts at the stream generation's first batch. */
+    public List<HistorySource> retainedHistoryRange(String stream, Optional<String> firstExecutionId,
+            String lastExecutionId, Duration timeout) {
+        var body = new java.util.LinkedHashMap<String, String>();
+        firstExecutionId.ifPresent(first -> body.put("firstExecutionId", requireHistoryExecution(first)));
+        body.put("lastExecutionId", requireHistoryExecution(lastExecutionId));
+        String path = "/v1/training-datasets/retained-history/sources/" + streamPath(stream) + "/range";
+        return DatasetHistoryWire.range(transport.physicalMembers(path, body, new QueryObservation(timeout)),
+                stream, firstExecutionId, lastExecutionId);
+    }
+
+    private static String requireHistoryExecution(String id) {
+        if (id == null || id.isBlank() || !id.equals(id.strip()) || id.length() > 256) {
+            throw new IllegalArgumentException("Invalid commit execution ID");
+        }
+        return id;
+    }
+
     private static String streamPath(String stream) {
         if (stream == null || stream.isBlank() || stream.length() > 256 || stream.equals(".") || stream.equals("..")) {
             throw new IllegalArgumentException("Invalid event stream");
@@ -144,8 +162,7 @@ public final class DatasetClient {
     /** Enrolls the exact committed event source. An identical retry reopens the same private version. */
     public RetainedHistory enrollRetainedHistory(DatasetVersionId id, String executionId,
             Map<String, ?> definition, Duration timeout) {
-        if (executionId == null || executionId.isBlank() || !executionId.equals(executionId.strip())
-                || executionId.length() > 256) throw new IllegalArgumentException("Invalid commit execution ID");
+        requireHistoryExecution(executionId);
         var body = Map.of("originalCommitExecutionId", executionId, "definition", Map.copyOf(definition));
         var result = transport.open(transport.current(), versionPath(id) + "/retained-history",
                 body, new QueryObservation(timeout));

@@ -234,6 +234,51 @@ request may select a different commit. To reopen an earlier selection,
 use its recorded execution ID and base snapshot with the explicit
 history API below.
 
+### Read a range of committed event batches
+
+Use execution IDs from authorized history discovery as inclusive boundaries.
+POST to `/v1/training-datasets/retained-history/sources/{stream}/range`
+with a required `lastExecutionId` and an optional `firstExecutionId`.
+Omitting the first ID starts at the first committed receipt of the current
+stream generation. The response contains `batchCount` and `batches`, each
+with a zero-based `ordinal` and a `source` suitable for explicit enrollment.
+Java and JDBC expose `datasets.retainedHistoryRange(stream, first, last, timeout)`,
+where `first` is an `Optional<String>`. The [CLI](../getting-started/clients/cli.md#list-committed-batches)
+prints the ordered list of sources.
+
+Each request covers up to 64 batches. A larger interval fails without
+returning a partial list. Choose closer recorded boundaries to narrow it.
+Unknown or reversed boundaries, changes of physical source, and discontinuous
+ranges within the same topic partition produce no readable interval.
+Discovery requires the same table read and metadata access as head selection.
+It provides no storage grants. Each subsequent enrollment and stage read
+checks the original authorization and retained S3 object versions.
+
+The Python client can write every stage to one Arrow IPC stream. Use the same
+definition as a head request, with no source selector. Reserve consecutive
+Dataset versions starting at `first_version`, one per batch. The code below
+uses a writable, unpublished `draft` and the two original execution IDs
+saved by the application.
+
+```python
+from pangrova.dataset_history import materialize_history_range_arrow_ipc
+
+receipts = materialize_history_range_arrow_ipc(
+    client, "events_catalog", "default", "orders_range", 1,
+    "orders_stream", definition, draft,
+    first_execution_id=first_id, last_execution_id=last_id, timeout=180,
+)
+```
+
+Rows appear in journal commit order and then in each batch's sealed
+stage order. The stream contains the selected event projection. Reconstructing
+current table state from change events requires a separate operation.
+Each receipt identifies the source, pinned read version, stage count,
+observed rows and final checkpoint. Publish the completed draft together
+with its receipts. On any failure discard the draft. The individual versions
+already pinned remain subject to normal retention. Repeating the same
+interval and definition can reopen them.
+
 ### Freeze a committed event batch for training
 
 This private API requires both roles to have the independent S3 history

@@ -138,6 +138,17 @@ public interface WriteCommitJournal extends WriteCommitOutbox {
      */
     Optional<CdcWriteCheckpoint> findCommittedCdcCheckpoint(String tenantId, String streamId, String sourceEpoch);
 
+    /** Maximum number of complete receipts in one immutable history range. Never truncate at this bound. */
+    int MAX_CDC_HISTORY_BATCHES = 64;
+
+    /**
+     * A closed interval in durable commit order, within one tenant and one stream generation.
+     * An absent lower bound starts at the first committed receipt. Unknown, pending or reversed
+     * endpoints yield no interval. Never infer the order from offsets or timestamps.
+     */
+    List<CdcWriteCheckpoint> committedCdcRange(String tenantId, String streamId, String sourceEpoch,
+            Optional<String> firstExecutionId, String lastExecutionId);
+
     /**
      * Replays PENDING entries only for executions atomically claimed by the
      * recovering process.

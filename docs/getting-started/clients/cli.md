@@ -81,6 +81,7 @@ verification to connect a client.
 | `--media-version`, `--media-row-id` | — | Positive version and nonnegative stable row ID |
 | `--media-manifest`, `--media-offset`, `--media-length`, `--media-output` | — | Required for reads. Use the descriptor digest, zero-based byte offset, positive byte count and a new output path. |
 | `--dataset-action history-source` / `--dataset-stream <name>` | — | Discover the original commit execution ID of a retained stream |
+| `--dataset-action history-range` / `--dataset-stream <name>` | — | List a closed interval of committed batches using `--dataset-history-request` |
 | `--dataset-action history-head` / `--dataset-stream <name>` | — | Pin the latest committed batch to a separate read version |
 | `--dataset-action history-enroll` / `--dataset-history-request <path>` | — | Enroll or reopen one exact retained Dataset version |
 | `--dataset-action history-export` / `--dataset-checkpoint <token>` | — | Export one complete retained stage. Supply the same request file and a new `--dataset-output`. Omit the checkpoint for the first stage. |
@@ -213,6 +214,22 @@ as the top-level `originalCommitExecutionId` and restore
 `definition.source_snapshots` using the returned qualified table name
 and decimal `source.baseSnapshotId` as a string. This keeps the export
 bound to the recorded commit as ingestion continues.
+
+### List committed batches
+
+Save the required `lastExecutionId` and optional `firstExecutionId` in
+`range.json`. Use execution IDs returned by `history-source`. Both endpoints
+are included. Omitting the first starts at the current generation's first
+commit. The [range API](../../sql-reference/streaming.md#read-a-range-of-committed-event-batches)
+rejects requests over 64 batches.
+
+```bash
+bin/pangrova-cli.sh --dataset-action history-range --dataset-stream orders_stream \
+  --dataset-history-request range.json
+```
+
+The JSON array contains authorized sources in commit order. Use each
+source with its own read version for enrollment and export.
 
 ### Read a frozen event history
 

@@ -1753,6 +1753,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 name, definition, execution, event, recordDigest, manifest, plan, member);
     }
 
+    void verifyInstalledHistoryRange(Path python, String definition, String first, String last,
+            String firstEvent, String firstDigest, String lastEvent, String lastDigest) throws Exception {
+        verifyInstalledClient(python, "retained_history.py",
+                "History Python range batches=2 stages=2 rows=2 manifests=[a-f0-9]{64},[a-f0-9]{64}",
+                "orders_range", definition, first, last, firstEvent, firstDigest, lastEvent, lastDigest);
+    }
+
     void verifyInstalledPhysicalClient(Path python, String manifest, String plan, int rows) throws Exception {
         verifyInstalledClient(python, "physical_dataset.py",
                 "Dataset Python manifest=" + manifest + " plan=" + plan + " members=[0-9]+ rows=" + rows + " torch=.+");

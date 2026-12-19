@@ -11,6 +11,7 @@ import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
+import org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint;
 import org.pangrova.persistence.query.api.commit.WriteCommitReceipt;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec;
@@ -64,6 +65,46 @@ class RealtimeHistoryOriginalCallerTest {
         assertTrue(role.supports(inventory));
         assertEquals(128L * 1024 * 1024, role.grant().physicalReadBytes());
         assertEquals(NativeRealtimeHistoryReadCodec.MAX_DECODED_BYTES, role.grant().nativeMemoryBytes());
+    }
+
+    @Test
+    void committedIntervalRequiresOnePhysicalSourceAndContiguousOffsetsEvenWithInterleavedPartitions() {
+        var caller = new QuerySession("history-range", Map.of(),
+                new UserIdentity("owner", Set.of(), Map.of(), Instant.EPOCH), "tenant", Optional.empty(),
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(), false,
+                java.util.OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+        var name = new QualifiedTableName("lake", "raw", "events");
+        var first = batch("z", 0, 5, "source", "tenant");
+        var second = batch("b", 1, 0, "source", "tenant");
+        var last = batch("a", 0, 6, "source", "tenant");
+        var valid = List.of(first, second, last);
+        assertEquals(List.of("z", "b", "a"), verify(caller, name, valid).stream()
+                .map(TrainingDatasetReadService.CommittedBatch::executionId).toList());
+        for (var invalid : List.of(first, batch("a", 0, 7, "source", "tenant"),
+                batch("a", 0, 4, "source", "tenant"), batch("a", 0, 6, "different", "tenant"),
+                batch("a", 0, 6, "source", "other"))) {
+            assertTrue(verify(caller, name, List.of(first, second, invalid)).isEmpty());
+        }
+        assertTrue(verify(caller, new QualifiedTableName("lake", "raw", "other"), valid).isEmpty());
+    }
+
+    private static List<TrainingDatasetReadService.CommittedBatch> verify(QuerySession caller, QualifiedTableName table,
+            List<WriteCommitReceipt> receipts) {
+        var selected = receipts.stream().map(receipt -> new CdcWriteCheckpoint(receipt.queryId(),
+                receipt.commitFingerprint(), receipt.state(), receipt.cdcSource())).toList();
+        return CommittedEventHistory.verify(caller, table, "stream", "checkpoint", selected,
+                id -> receipts.stream().filter(receipt -> receipt.queryId().equals(id)).findFirst());
+    }
+
+    private static WriteCommitReceipt batch(String id, int partition, long start, String physical, String tenant) {
+        var range = new CdcSourceCommitIdentity.OffsetRange("events", partition, start, start + 1);
+        var evidence = new CdcCommitEventTimeEvidence("events", List.of(
+                new CdcCommitEventTimeEvidence.RangeEvidence(range, 1, 0, 1, 1, Optional.empty(), Optional.empty())));
+        var source = new CdcSourceCommitIdentity("stream", "checkpoint", List.of(range), Optional.of(evidence),
+                Optional.empty(), Optional.of(new CdcSourceIncarnation("kafka", physical)));
+        return new WriteCommitReceipt(id, tenant, "lake", "raw.events", RealtimeCdcOutputHandle.MODE, 2,
+                Sha256Digests.sha256Hex(id), WriteCommitState.COMMITTED, 1000, false, true, source, null);
     }
 
     @Test

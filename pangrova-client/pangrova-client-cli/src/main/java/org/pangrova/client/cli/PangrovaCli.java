@@ -103,6 +103,7 @@ public final class PangrovaCli {
         out.println("  --media-table NAME --media-column NAME --media-version N --media-row-id N");
         out.println("  read --media-manifest SHA256 --media-offset N --media-length N --media-output FILE");
         out.println("History: --dataset-action history-source --dataset-stream NAME");
+        out.println("  history-range --dataset-stream NAME --dataset-history-request FILE");
         out.println("  history-head --dataset-stream NAME --dataset-history-request FILE");
         out.println("  history-enroll|history-export --dataset-history-request FILE");
         out.println("  history-export --dataset-output FILE [--dataset-checkpoint TOKEN]");

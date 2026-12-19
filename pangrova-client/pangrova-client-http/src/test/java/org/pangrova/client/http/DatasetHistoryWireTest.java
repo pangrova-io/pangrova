@@ -50,6 +50,34 @@ class DatasetHistoryWireTest {
     }
 
     @Test
+    void rangeRejectsMissingReorderedOrSubstitutedBatches() throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var source = mapper.createObjectNode().put("stream", "orders").put("catalog", "lake")
+                .put("schema", "events").put("table", "orders").put("baseSnapshotId", 2)
+                .put("originalCommitExecutionId", "z");
+        var body = mapper.createObjectNode().put("batchCount", 2);
+        var batches = body.putArray("batches");
+        batches.addObject().put("ordinal", 0).set("source", source);
+        var last = source.deepCopy().put("originalCommitExecutionId", "a");
+        var second = batches.addObject().put("ordinal", 1);
+        second.set("source", last);
+        assertThat(DatasetHistoryWire.range(mapper.writeValueAsBytes(body), "orders", Optional.of("z"), "a"))
+                .extracting(DatasetClient.HistorySource::originalCommitExecutionId).containsExactly("z", "a");
+        assertThatThrownBy(() -> DatasetHistoryWire.range(mapper.writeValueAsBytes(body), "orders",
+                Optional.empty(), "z")).isInstanceOf(PangrovaProtocolException.class);
+        second.put("ordinal", 2);
+        assertThatThrownBy(() -> DatasetHistoryWire.range(mapper.writeValueAsBytes(body), "orders",
+                Optional.empty(), "a")).isInstanceOf(PangrovaProtocolException.class);
+        second.put("ordinal", 1);
+        last.put("table", "another");
+        assertThatThrownBy(() -> DatasetHistoryWire.range(mapper.writeValueAsBytes(body), "orders",
+                Optional.empty(), "a")).isInstanceOf(PangrovaProtocolException.class);
+        batches.remove(1);
+        assertThatThrownBy(() -> DatasetHistoryWire.range(mapper.writeValueAsBytes(body), "orders",
+                Optional.empty(), "z")).isInstanceOf(PangrovaProtocolException.class);
+    }
+
+    @Test
     void admissionChecksTheExactStageBeforeReturningAnEndpoint() {
         var first = new DatasetPhysicalCheckpoint(PLAN, MEMBER, -1, false);
         var stage = new DatasetHistoryWire.Stage(VERSION, Optional.of(first));

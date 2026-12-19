@@ -316,6 +316,8 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
             assertThat(journal.findCommittedCdcCheckpoint("tenant-a", "orders", "orders-v1").orElseThrow().queryId())
                     .isEqualTo(second.queryId());
             JdbcWriteCommitJournal.commitPublication(owner, last, publication);
+            assertThat(journal.committedCdcRange("tenant-a", "orders", "orders-v1",
+                    Optional.empty(), last.queryId())).isEmpty();
             owner.commit();
             JdbcWriteCommitJournal.commitPublication(owner, first, publication);
             owner.commit();
@@ -329,6 +331,18 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
         assertThat(reopened.findCdcCheckpoint("tenant-a", "orders", "orders-v1"))
                 .isEqualTo(reopened.findCommittedCdcCheckpoint("tenant-a", "orders", "orders-v1"));
         assertThat(reopened.getEntry(last.queryId()).orElseThrow().timestampMs()).isEqualTo(1000);
+        assertThat(reopened.committedCdcRange("tenant-a", "orders", "orders-v1", Optional.empty(), last.queryId()))
+                .extracting(CdcWriteCheckpoint::queryId)
+                .containsExactly(first.queryId(), second.queryId(), last.queryId());
+        assertThat(reopened.committedCdcRange("tenant-a", "orders", "orders-v1",
+                Optional.of(second.queryId()), second.queryId())).extracting(CdcWriteCheckpoint::queryId)
+                .containsExactly(second.queryId());
+        assertThat(reopened.committedCdcRange("tenant-a", "orders", "orders-v1",
+                Optional.of(last.queryId()), first.queryId())).isEmpty();
+        assertThat(reopened.committedCdcRange("tenant-b", "orders", "orders-v1",
+                Optional.empty(), last.queryId())).isEmpty();
+        assertThat(reopened.committedCdcRange("tenant-a", "orders", "orders-v2",
+                Optional.empty(), last.queryId())).isEmpty();
         try (var connection = dataSource.getConnection(); var update = connection.prepareStatement("""
                 UPDATE write_commit_receipts SET cdc_commit_ordinal=cdc_commit_ordinal+10 WHERE query_id=?
                 """)) {
@@ -336,6 +350,25 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
             assertThatThrownBy(update::executeUpdate).isInstanceOf(java.sql.SQLException.class)
                     .hasMessageContaining("Write commit receipt is immutable");
         }
+    }
+
+    @Test
+    void committedCdcRangeRejectsOverBudgetInsteadOfTruncating() throws Exception {
+        for (int i = 0; i <= 64; i++) {
+            var source = new CdcSourceCommitIdentity("orders", "orders-v1", List.of(
+                    new CdcSourceCommitIdentity.OffsetRange("source", 0, i, i + 1)),
+                    Optional.empty(), Optional.empty(), Optional.of(ObservedCdcCheckpointFixture.source("orders-v1")));
+            if (i == 0) ObservedCdcCheckpointFixture.initialize(dataSource, source);
+            var current = pending("batch-" + i, 1000, source);
+            journal.recordIntent(current);
+            journal.markCommitted(current.queryId());
+        }
+        assertThatThrownBy(() -> journal.committedCdcRange("tenant-a", "orders", "orders-v1",
+                Optional.empty(), "batch-64")).isInstanceOf(IllegalArgumentException.class);
+        assertThat(journal.committedCdcRange("tenant-a", "orders", "orders-v1", Optional.of("batch-1"), "batch-64"))
+                .hasSize(64);
+        assertThat(journal.committedCdcRange("tenant-a", "orders", "orders-v1", Optional.of("absent"), "batch-64"))
+                .isEmpty();
     }
 
     @Test
