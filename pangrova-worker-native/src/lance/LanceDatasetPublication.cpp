@@ -939,6 +939,10 @@ proto::PrepareSchemaEvolutionResult LanceDatasetPublication::prepareSchemaEvolut
     const proto::PrepareSchemaEvolutionRequest& request, const std::string& storageBinding) {
   validateMutationSource(request);
   require(request.has_rename_field() || request.has_drop_field() ||
+      (request.has_change_column_type() &&
+       request.operation() == proto::SCHEMA_EVOLUTION_OPERATION_CHANGE_COLUMN_TYPE &&
+       request.column_names_size() == 1 && request.new_field_schema().empty() &&
+       request.column_names(0) == request.change_column_type().source_name()) ||
       (request.has_add_nullable_field() &&
        request.operation() == proto::SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN &&
        request.column_names_size() == 1 && request.new_field_schema().empty()),
@@ -958,7 +962,9 @@ proto::PrepareSchemaEvolutionResult LanceDatasetPublication::prepareSchemaEvolut
   proto::PrepareSchemaEvolutionResult result;
   const bool parsed = response.len <= kMaxMetadataBytes && result.ParseFromArray(response.data, response.len);
   lance_ffi_buffer_free(response);
-  require(parsed, "Schema mutation returned an invalid candidate envelope");
+  require(parsed && request.has_change_column_type() == !result.rewrite_data().empty() &&
+      result.rewrite_data().size() <= 512 * 1024,
+      "Schema mutation returned an invalid bounded candidate or DATA file");
   validateMutationCandidate(request, result);
   return result;
 }
@@ -1023,6 +1029,13 @@ Result observeMutation(const Request& request, const std::string& storageBinding
 
 proto::ObserveSchemaMutationResult LanceDatasetPublication::observeSchemaMutation(
     const proto::ObserveSchemaMutationRequest& request, const std::string& storageBinding) {
+  const auto& preparation = request.preparation();
+  require(preparation.has_change_column_type() == request.has_candidate_data() &&
+      (!request.has_candidate_data() ||
+       (checksum(request.candidate_data().content_sha256()) &&
+        request.candidate_data().relative_path() ==
+            "data/" + preparation.source().intent().transaction_uuid() + ".lance")),
+      "Schema observation differs from its allocated DATA file");
   auto result = observeMutation<proto::ObserveSchemaMutationRequest, proto::ObserveSchemaMutationResult>(
       request, storageBinding, lance_ffi_observe_schema_mutation);
   const auto& original = request.preparation();
@@ -1032,9 +1045,13 @@ proto::ObserveSchemaMutationResult LanceDatasetPublication::observeSchemaMutatio
           canonical(result.rename_field()) == canonical(original.rename_field())) ||
        (original.has_drop_field() && result.has_drop_field() &&
           canonical(result.drop_field()) == canonical(original.drop_field())) ||
+       (original.has_change_column_type() && result.has_change_column_type() &&
+          canonical(result.change_column_type()) == canonical(original.change_column_type()) &&
+          result.candidate().members_size() == 1 &&
+          result.candidate().members(0).relative_path() == request.candidate_data().relative_path()) ||
        (original.has_add_nullable_field() && result.has_add_nullable_field() &&
           canonical(result.add_nullable_field()) == canonical(original.add_nullable_field()))),
-      "Schema observation differs from its original metadata-only operation");
+      "Schema observation differs from its original typed operation");
   return result;
 }
 

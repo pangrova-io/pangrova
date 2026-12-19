@@ -5702,6 +5702,14 @@ file {
     field { name: "field_allocation_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldAllocationId" }
   }
   message_type {
+    name: "LanceChangeColumnType"
+    field { name: "field_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "fieldId" }
+    field { name: "source_name" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceName" }
+    field { name: "arrow_field_schema" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "arrowFieldSchema" }
+    field { name: "allocated_field_id" number: 4 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "allocatedFieldId" }
+    field { name: "field_allocation_id" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldAllocationId" }
+  }
+  message_type {
     name: "LanceMutationCandidate"
     field { name: "source_manifest_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "sourceManifestSha256" }
     field { name: "candidate_manifest_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "candidateManifestSha256" }
@@ -5750,6 +5758,7 @@ file {
     field { name: "rename_field" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRenameField" oneof_index: 0 json_name: "renameField" }
     field { name: "drop_field" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceDropField" oneof_index: 0 json_name: "dropField" }
     field { name: "add_nullable_field" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceAddNullableField" oneof_index: 0 json_name: "addNullableField" }
+    field { name: "change_column_type" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceChangeColumnType" oneof_index: 0 json_name: "changeColumnType" }
     oneof_decl { name: "change" }
   }
   message_type {
@@ -5759,6 +5768,7 @@ file {
     field { name: "new_version" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "newVersion" }
     field { name: "sdk_joined" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
     field { name: "candidate" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceMutationCandidate" json_name: "candidate" }
+    field { name: "rewrite_data" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "rewriteData" }
   }
   message_type {
     name: "ObserveSchemaMutationRequest"
@@ -5770,6 +5780,7 @@ file {
     field { name: "execution_owner" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
     field { name: "control_epoch" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
     field { name: "deadline_epoch_ms" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "candidate_data" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "candidateData" }
   }
   message_type {
     name: "ObserveRowDeletionRequest"
@@ -5822,6 +5833,7 @@ file {
     field { name: "rename_field" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRenameField" oneof_index: 0 json_name: "renameField" }
     field { name: "drop_field" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceDropField" oneof_index: 0 json_name: "dropField" }
     field { name: "add_nullable_field" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceAddNullableField" oneof_index: 0 json_name: "addNullableField" }
+    field { name: "change_column_type" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceChangeColumnType" oneof_index: 0 json_name: "changeColumnType" }
     field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
     oneof_decl { name: "change" }
   }
@@ -6200,6 +6212,7 @@ file {
     value { name: "SCHEMA_EVOLUTION_OPERATION_DROP_COLUMN" number: 1 }
     value { name: "SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN" number: 2 }
     value { name: "SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN" number: 3 }
+    value { name: "SCHEMA_EVOLUTION_OPERATION_CHANGE_COLUMN_TYPE" number: 4 }
   }
   options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
   syntax: "proto3"

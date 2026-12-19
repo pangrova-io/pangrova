@@ -168,7 +168,11 @@ public final class SourceMutationEvidence {
             return row != null ? row.getDeadlineEpochMs() : event.getDeadlineEpochMs();
         }
         public String fingerprint() { return source().getIntent().getPublicationIntentId(); }
+        /** Only additions and physical rewrites allocate a new field identity. */
         public Optional<String> fieldAllocationId() {
+            if (schema != null && schema.hasChangeColumnType()) {
+                return Optional.of(schema.getChangeColumnType().getFieldAllocationId());
+            }
             return schema != null && schema.hasAddNullableField()
                     ? Optional.of(schema.getAddNullableField().getFieldAllocationId()) : Optional.empty();
         }
@@ -250,6 +254,17 @@ public final class SourceMutationEvidence {
 
         /** Require independently observed physical outputs to match the original SDK bytes. */
         public void requireSchemaOutputProof(LanceSchemaEvolutionCandidateProof proof) {
+            if (schema == null || proof.rewrittenData().isPresent() != !schema.getRewriteData().isEmpty()) {
+                throw new IllegalArgumentException("Schema output set differs from the joined mutation");
+            }
+            proof.rewrittenData().ifPresent(data -> {
+                String root = proof.intent().base().reference().datasetUri();
+                if (!data.uri().equals(root + "/" + SourceMutationOutput.rewritePath(candidate.getIntent()))
+                        || data.revision().sizeBytes() != schema.getRewriteData().size()
+                        || !Sha256Digests.matchesSha256(schema.getRewriteData().toByteArray(), data.sha256())) {
+                    throw new IllegalArgumentException("Original rewrite bytes differ from the observed DATA");
+                }
+            });
             var manifest = proof.targetManifest();
             var txn = proof.targetTransaction();
             var hex = HexFormat.of();

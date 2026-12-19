@@ -598,6 +598,69 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void publishedIntegerWideningRewritesTheOriginalFileAndPreservesEveryRowIdentity(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data");
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = versionedBucket(objects);
+            try {
+                processes.allowCatalog(CATALOG, "default");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
+                createLanceCatalog(processes, endpoint);
+                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, score INTEGER)", FLIGHT);
+                processes.command("INSERT INTO " + SOURCE
+                        + " VALUES (1, -2147483647), (2, CAST(NULL AS INTEGER)), (3, 2147483647)", FLIGHT);
+                var db = processes.metadataDataSource();
+                long original = acceptedVersion(db);
+                assertThat(original).isPositive();
+                processes.command("ALTER TABLE " + SOURCE + " ALTER COLUMN score TYPE BIGINT", FLIGHT);
+                assertThat(acceptedVersion(db)).isEqualTo(original + 1);
+                processes.enrollOrdinaryWorkers();
+                processes.command("INSERT INTO " + SOURCE + " VALUES (4, 4294967297)", FLIGHT);
+                assertThat(acceptedVersion(db)).isEqualTo(original + 2);
+                try (var s3 = client(endpoint)) {
+                    PublishedLanceSchemaOracle.verifyWidening(db, CATALOG, original, s3, oracle);
+                }
+                try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                    try (var rows = sql.executeQuery("SELECT id, score FROM " + SOURCE
+                            + " FOR VERSION AS OF " + original + " ORDER BY id")) {
+                        assertThat(rows.getMetaData().getColumnType(2)).isEqualTo(java.sql.Types.INTEGER);
+                        assertThat(rows.next()).isTrue();
+                        assertThat(rows.getInt(2)).isEqualTo(-2147483647);
+                        assertThat(rows.next()).isTrue();
+                        assertThat(rows.getObject(2)).isNull();
+                        assertThat(rows.next()).isTrue();
+                        assertThat(rows.getInt(2)).isEqualTo(Integer.MAX_VALUE);
+                        assertThat(rows.next()).isFalse();
+                    }
+                    try (var rows = sql.executeQuery("SELECT score FROM " + SOURCE + " ORDER BY id")) {
+                        assertThat(rows.getMetaData().getColumnType(1)).isEqualTo(java.sql.Types.BIGINT);
+                        for (Long expected : java.util.Arrays.asList(-2147483647L, null, 2147483647L, 4294967297L)) {
+                            assertThat(rows.next()).isTrue();
+                            assertThat(rows.getObject(1)).isEqualTo(expected);
+                        }
+                        assertThat(rows.next()).isFalse();
+                    }
+                }
+                verifyScalarClients(processes, "SELECT score FROM " + SOURCE
+                        + " FOR VERSION AS OF " + (original + 1) + " WHERE id = ?", 1, -2147483647L);
+                verifyScalarClients(processes, 4, 4294967297L);
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+                processes.stopWorkers();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Lance type change diagnostics retained at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
     void publishedAlterPreservesHistoryAndAllocatesBeyondDroppedFields(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
         try (var objects = MinioContainer.create().withExposedPorts(9000)

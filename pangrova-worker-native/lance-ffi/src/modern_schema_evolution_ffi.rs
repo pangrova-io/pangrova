@@ -17,11 +17,18 @@ pub(crate) fn decode_nullable_change(
     request: &PrepareSchemaEvolutionRequest,
     change: &LanceAddNullableField,
 ) -> Result<arrow_schema::FieldRef, String> {
-    let bytes = &change.arrow_field_schema;
-    if request.operation != SchemaEvolutionOperation::AddNullColumn as i32
-        || !request.new_field_schema.is_empty() || change.allocated_field_id < 0
-        || change.field_allocation_id.len() != 64
-        || !change.field_allocation_id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    if request.operation != SchemaEvolutionOperation::AddNullColumn as i32 {
+        return Err("Expected a nullable field addition".into());
+    }
+    decode_allocated_field(request, &change.arrow_field_schema, change.allocated_field_id,
+        &change.field_allocation_id)
+}
+
+pub(crate) fn decode_allocated_field(request: &PrepareSchemaEvolutionRequest, bytes: &[u8],
+    allocated_field_id: i32, allocation: &str,
+) -> Result<arrow_schema::FieldRef, String> {
+    if !request.new_field_schema.is_empty() || allocated_field_id < 0 || allocation.len() != 64
+        || !allocation.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         || bytes.len() < 8 || bytes.len() > 64 * 1024 || !bytes.starts_with(&[0xff; 4])
     {
         return Err("Schema addition requires its bounded typed field allocation".into());
@@ -48,6 +55,7 @@ pub(crate) fn decode_nullable_change(
 enum QualifiedChange<'a> {
     Project(i32, &'a str, Option<&'a str>),
     Add(i32, arrow_schema::FieldRef),
+    Widen(&'a crate::canonical::pangrova::protocol::v2::LanceChangeColumnType),
 }
 
 #[no_mangle]
@@ -79,6 +87,7 @@ pub unsafe extern "C" fn lance_ffi_prepare_schema_evolution(
                 if request.operation == SchemaEvolutionOperation::DropColumn as i32
                     && request.column_names.iter().map(String::as_str).eq([change.source_name.as_str()]) =>
                 QualifiedChange::Project(change.field_id, change.source_name.as_str(), None),
+            Some(Change::ChangeColumnType(change)) => QualifiedChange::Widen(change),
             Some(Change::AddNullableField(change)) =>
                 QualifiedChange::Add(change.allocated_field_id, decode_nullable_change(&request, change)?),
             _ => return Err("Schema mutation field operation is not qualified".into()),
@@ -93,7 +102,15 @@ pub unsafe extern "C" fn lance_ffi_prepare_schema_evolution(
                 request.security.as_ref().ok_or("Schema mutation requires security")?,
                 &request.dataset_uri, request.version, digest32(manifest_sha256.as_ref())?).await?;
             let timestamp = u128::from(source.intent.timestamp_epoch_nanos);
+            let mut data = Vec::new();
             let change = match qualified {
+                QualifiedChange::Widen(field) => {
+                    let (rewrite, bytes) = source.session.prepare_type_change(&request, field,
+                        &source.intent.publication_intent_id, source.transaction_id, timestamp)
+                        .await.map_err(|error| error.to_string())?;
+                    data = bytes;
+                    Ok(rewrite)
+                }
                 QualifiedChange::Project(field_id, name, target) => source.session.prepare_schema_field_change(
                     field_id, name, target, &source.intent.publication_intent_id, source.transaction_id, timestamp).await,
                 QualifiedChange::Add(field_id, field) => source.session.prepare_nullable_schema_field(
@@ -101,7 +118,8 @@ pub unsafe extern "C" fn lance_ffi_prepare_schema_evolution(
             }.map_err(|error| error.to_string())?;
             let frozen = change.freeze_in_memory(source.candidate_budget).await.map_err(|error| error.to_string())?;
             if frozen.version != version { return Err("SDK candidate version differs from accepted source".into()); }
-            candidate_evidence(frozen, &source.intent)
+            let (txn, result) = candidate_evidence(frozen, &source.intent)?;
+            Ok((txn, result, data))
         })?;
         let result = PrepareSchemaEvolutionResult {
             transaction_bytes: prepared.0,
@@ -109,6 +127,7 @@ pub unsafe extern "C" fn lance_ffi_prepare_schema_evolution(
             new_version: version,
             sdk_joined: true,
             candidate: Some(prepared.1),
+            rewrite_data: prepared.2,
         };
         unsafe { *out_result = into_c_buffer(result.encode_to_vec()) };
         Ok(0)
@@ -164,6 +183,17 @@ pub unsafe extern "C" fn lance_ffi_observe_schema_mutation(
                 candidate_receipt, range).await?;
             let transaction_object = open_receipt(&store, &root, &reference.exact_revision_scope_sha256,
                 transaction_receipt, range).await?;
+            if let Some(Change::ChangeColumnType(change)) = preparation.change.as_ref() {
+                let receipt = request.candidate_data.as_ref().ok_or("Missing original rewritten DATA")?;
+                let path = format!("data/{}.lance", accepted.transaction_id);
+                if receipt.relative_path != path { return Err("Different type-change DATA identity".into()); }
+                let data = open_receipt(&store, &root, &reference.exact_revision_scope_sha256, receipt, range).await?;
+                return accepted.session.observe_type_change(preparation, change, base_receipt,
+                    candidate_object, candidate_receipt.clone(), transaction_object,
+                    transaction_receipt.clone(), request.candidate_version, data, receipt).await
+                    .map_err(|error| error.to_string());
+            }
+            if request.candidate_data.is_some() { return Err("Unexpected schema DATA".into()); }
             accepted.session.observe_schema_mutation(preparation, base_receipt,
                 candidate_object, candidate_receipt.clone(), transaction_object,
                 transaction_receipt.clone(), request.candidate_version).await

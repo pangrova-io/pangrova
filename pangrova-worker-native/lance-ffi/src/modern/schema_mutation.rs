@@ -6,7 +6,7 @@ use lance::{dataset::builder::DatasetBuilder, session::Session};
 use lance_file::reader::FileReaderOptions;
 use crate::modern_snapshot_change::{prepare_field_project, prepare_nullable_field, PreparedSnapshotChange};
 
-fn simple_user_name(name: &str) -> bool {
+pub(super) fn simple_user_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 1024
         && name.as_bytes()[0].is_ascii_alphabetic()
         && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')

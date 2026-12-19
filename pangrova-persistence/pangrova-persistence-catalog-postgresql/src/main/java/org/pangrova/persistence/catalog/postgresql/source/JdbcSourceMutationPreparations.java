@@ -91,7 +91,8 @@ final class JdbcSourceMutationPreparations {
         var wire = readWire(connection, reservation);
         if (wire.isEmpty()) return Optional.empty();
         var original = wire.orElseThrow();
-        if (!java.util.Set.of("RENAME_COLUMN", "DROP_COLUMN", "ADD_NULL_COLUMN").contains(original.operation())) {
+        if (!java.util.Set.of("RENAME_COLUMN", "DROP_COLUMN", "ADD_NULL_COLUMN", "CHANGE_COLUMN_TYPE")
+                .contains(original.operation())) {
             throw new IllegalArgumentException("Expected schema mutation");
         }
         var request = Request.reopenSchema(intent, original.request());

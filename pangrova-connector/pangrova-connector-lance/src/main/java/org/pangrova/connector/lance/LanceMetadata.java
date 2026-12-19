@@ -585,6 +585,11 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
 
     @Override public void changeColumnType(ConnectorSession session, ConnectorTableHandle table,
             ConnectorTableMetadata.Column column, Map<String, String> structuralProperties) {
+        var selected = requireTable(session, table);
+        if (selected.version() > 0) {
+            publishedAlter(session, selected).changeType(column, structuralProperties);
+            return;
+        }
         var current = unpublished(session, table);
         if (current.columns().stream().noneMatch(value -> value.name().equals(column.name()))) {
             throw new IllegalArgumentException("Lance CHANGE TYPE requires an existing column");

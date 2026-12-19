@@ -1,5 +1,8 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -27,6 +30,7 @@ import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.NativeSchemaMutationObservationCodec;
 import org.pangrova.protocol.catalog.SourceExactClosureAck;
@@ -266,20 +270,108 @@ class JdbcSourceExactClosuresIntegrationTest {
         assertSchemaMutationV259(MigratedPostgres.create());
     }
 
-    /** Actual PostgreSQL and AWS SDK HTTPS fixture; Native manifest bytes only are contract fixtures. */
+    @Test
+    void typeChangeRecoversExactlyThreeOutputsAndRetainsOnlyReplacementData() throws Exception {
+        assertSchemaMutation(MigratedPostgres.create(), true);
+    }
+
+    /** Actual PostgreSQL and AWS SDK HTTPS fixture. Native responses are wire fixtures. */
     static void assertSchemaMutationV259(javax.sql.DataSource source) throws Exception {
+        assertSchemaMutation(source, false);
+    }
+
+    private static void assertSchemaMutation(javax.sql.DataSource source, boolean rewrite) throws Exception {
         var directory = java.nio.file.Files.createTempDirectory("mutation-outputs");
         try (var provider = new S3VersionedMultipartFixture(directory, "bucket", "");
                 var ignored = provider.trustInIsolatedJvm()) {
-            assertSchemaMutationV263(source, provider);
+            assertSchemaMutation(source, provider, rewrite);
         }
     }
 
-    private static void assertSchemaMutationV263(javax.sql.DataSource source, S3VersionedMultipartFixture provider)
-            throws Exception {
+    private static void assertSchemaMutation(javax.sql.DataSource source, S3VersionedMultipartFixture provider,
+            boolean rewrite) throws Exception {
         var location = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.S3, ROOT,
                 provider.endpoint(), "us-east-1", Map.of(), Map.of("path-style-access", "true"));
-        String exactScope = location.revisionScopeSha256();
+        var chain = seedMutation(source, provider, location.revisionScopeSha256(), rewrite);
+        var ownerStore = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(source);
+        var duration = java.time.Duration.ofMinutes(5);
+        String execution = "schema-mutation-v259";
+        var owner = new java.util.concurrent.atomic.AtomicReference<>(ownerStore.tryAcquire(
+                execution, "coordinator", "process", duration).orElseThrow());
+        var guardChecks = new java.util.concurrent.atomic.AtomicInteger();
+        var catalog = mutationCatalog(source, owner, guardChecks);
+        var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
+        assertThat(base.reference().membershipId()).isEqualTo(chain.appended().membershipId());
+        var target = new SourceTableState(KEY, "table-id", ROOT, 1, 4, 3, 4, digestBytes("new-schema"),
+                new byte[]{2});
+        SourceSchemaEvolutionIntent.Change change = rewrite
+                ? new SourceSchemaEvolutionIntent.ChangeColumnType(7, "label",
+                        new Schema(List.of(Field.nullable("label", new ArrowType.Int(64, true))))
+                                .serializeAsMessage(), 8)
+                : new SourceSchemaEvolutionIntent.RenameColumn(7, "label", "category");
+        var intent = new SourceSchemaEvolutionIntent(execution, base, target, change);
+        String fingerprint = Sha256Digests.sha256Hex("mutation intent");
+        var joined = issueMutation(catalog, intent, owner.get(), fingerprint);
+        var kinds = rewrite
+                ? List.of(SourceMutationOutputKind.TRANSACTION, SourceMutationOutputKind.MANIFEST,
+                        SourceMutationOutputKind.DATA)
+                : List.of(SourceMutationOutputKind.TRANSACTION, SourceMutationOutputKind.MANIFEST);
+        if (rewrite) {
+            rejectWrongRewritePath(source, SourceMutationOutput.expected(joined, SourceMutationOutputKind.DATA));
+        } else {
+            assertThatThrownBy(() -> SourceMutationOutput.expected(joined, SourceMutationOutputKind.DATA))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        var outputs = transferMutation(catalog, provider, location, intent, joined, kinds);
+        var originalOwner = owner.get();
+        assertThat(ownerStore.yield(originalOwner)).isTrue();
+        owner.set(ownerStore.tryAcquire(execution, "coordinator", "recovered", duration).orElseThrow());
+        assertThat(catalog.reopenSchemaEvolutionIntent(execution, base).orElseThrow().change()).isEqualTo(change);
+        var recovered = catalog.reopenSchemaMutation(intent).orElseThrow();
+        assertThat(recovered.request()).isEqualTo(joined.request());
+        assertThat(recovered.joined()).isEqualTo(joined.joined());
+        try (var clientOwner = mutationProvider()) {
+            var storage = clientOwner.accessor(location.profile());
+            for (var kind : kinds) {
+                var output = SourceMutationOutput.expected(recovered, kind);
+                var exact = ReservedObjectTransfer.recoverAcknowledged(storage, location, output.relativePath(),
+                        new MutationReservation(catalog, intent, recovered, output));
+                assertThat(outputs).contains(output.verified(exact.revision(), exact.sha256()));
+            }
+        }
+        assertThat(provider.requests().stream().filter(r -> "PUT".equals(r.method())).count()).isEqualTo(kinds.size());
+        assertThat(provider.currentObjects()).hasSize(kinds.size());
+        Optional<ExactReceipt> data = rewrite ? Optional.of(outputs.get(2)) : Optional.empty();
+        var proof = observeMutation(catalog, intent, recovered, owner.get(), outputs, data);
+        var accepted = catalog.adoptSchemaMutation(intent, recovered, proof);
+        assertThat(accepted.reference().membershipId()).isEqualTo(fingerprint);
+        assertThat(catalog.load(KEY).orElseThrow().schemaSha256()).containsExactly(target.schemaSha256());
+        assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(3);
+        assertThat(catalog.acceptedExactClosure(accepted.reference()).orElseThrow().dataMembershipSha256())
+                .isEqualTo(rewrite ? membership(List.of(data.orElseThrow())) : chain.appendSeal().dataMembershipSha256());
+        assertThat(catalog.acceptedExactClosure(base.reference()).orElseThrow()).isEqualTo(chain.appendSeal());
+        assertThat(catalog.adoptSchemaMutation(intent, recovered, proof).reference().membershipId())
+                .isEqualTo(fingerprint);
+        assertThat(guardChecks.get()).isGreaterThan(3);
+        try (var connection = source.getConnection()) {
+            assertThat(count(connection, "managed_source_mutation_preparations")).isOne();
+            assertThat(count(connection, "managed_source_mutation_outputs")).isEqualTo(kinds.size());
+            try (var query = connection.prepareStatement("""
+                    SELECT ordinary_append_mutation_parent(p),object_count
+                    FROM managed_source_publications p WHERE fingerprint=?
+                    """)) {
+                query.setString(1, fingerprint);
+                try (var row = query.executeQuery()) {
+                    assertThat(row.next()).isTrue();
+                    assertThat(row.getBoolean(1)).isTrue();
+                    assertThat(row.getInt(2)).isEqualTo(kinds.size());
+                }
+            }
+        }
+    }
+
+    private static Chain seedMutation(javax.sql.DataSource source, S3VersionedMultipartFixture provider,
+            String exactScope, boolean rewrite) throws Exception {
         Chain chain;
         try (var connection = source.getConnection()) {
             connection.setAutoCommit(false);
@@ -304,16 +396,17 @@ class JdbcSourceExactClosuresIntegrationTest {
                 statement.execute("INSERT INTO tenant_user_memberships VALUES ('schema-user','tenant','MEMBER')");
             }
             assertThat(JdbcSourceNamespace.exactRevisionScope(connection, DEPLOYMENT, ROOT)).isEqualTo(exactScope);
-            chain = createAppend(connection, exactScope);
+            chain = createVersionTwo(connection, exactScope, JdbcSourcePreparationInvocations::acknowledge,
+                    !rewrite);
             connection.commit();
         }
-        var ownerStore = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(source);
-        var duration = java.time.Duration.ofMinutes(5);
-        String execution = "schema-mutation-v259";
-        var owner = new java.util.concurrent.atomic.AtomicReference<>(ownerStore.tryAcquire(
-                execution, "coordinator", "process", duration).orElseThrow());
-        var guardChecks = new java.util.concurrent.atomic.AtomicInteger();
-        var catalog = new JdbcManagedSourceCatalog(source, DEPLOYMENT, ignored -> owner.get(),
+        return chain;
+    }
+
+    private static JdbcManagedSourceCatalog mutationCatalog(javax.sql.DataSource source,
+            java.util.concurrent.atomic.AtomicReference<ExecutionAnchor> owner,
+            java.util.concurrent.atomic.AtomicInteger guardChecks) {
+        return new JdbcManagedSourceCatalog(source, DEPLOYMENT, ignored -> owner.get(),
                 new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
                 new org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority() {
                     @Override public List<org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot>
@@ -330,38 +423,33 @@ class JdbcSourceExactClosuresIntegrationTest {
                     guardChecks.incrementAndGet();
                     return java.util.Set.of("fixture");
                 });
-        var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
-        assertThat(base.reference().membershipId()).isEqualTo(chain.appended().membershipId());
-        var target = new SourceTableState(KEY, "table-id", ROOT, 1, 4, 3, 4, digestBytes("new-schema"),
-                new byte[]{2});
-        var rename = new org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent.RenameColumn(
-                7, "label", "category");
-        var intent = new org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent(execution, base, target,
-                rename);
+    }
+
+    private static SourceSchemaMutationAuthority.Issued issueMutation(JdbcManagedSourceCatalog catalog,
+            SourceSchemaEvolutionIntent intent, ExecutionAnchor owner, String fingerprint) throws Exception {
+        var base = intent.base();
+        var execution = intent.executionId();
+        boolean rewrite = intent.change() instanceof SourceSchemaEvolutionIntent.ChangeColumnType;
         var catalogWire = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("scope")
                 .setConnectorProvider("lance").setCatalogIncarnationId("instance").setCatalogRevision(1)
                 .setConfigurationFingerprint(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(
                         digestBytes("catalog"))).build();
-        String fingerprint = Sha256Digests.sha256Hex("mutation intent");
         String transactionUuid = "8fa7bc7a-c1cf-4fd3-a480-8fadb8dbf988";
         var frozenIdentity = org.pangrova.protocol.v2.LanceMutationIntent.newBuilder()
                 .setPublicationIntentId(fingerprint).setTransactionUuid(transactionUuid)
                 .setTimestampEpochNanos(1_800_000_000_000_000_000L).build();
         var sourceWire = org.pangrova.protocol.catalog.NativeDatasetMutationCodec.bind(
                 base.reference(), catalogWire, catalog, frozenIdentity);
-        var request = org.pangrova.protocol.v2.PrepareSchemaEvolutionRequest.newBuilder()
+        var builder = org.pangrova.protocol.v2.PrepareSchemaEvolutionRequest.newBuilder()
                 .setCatalog(catalogWire).setSource(sourceWire).setDatasetUri(ROOT).setVersion(2)
                 .setManifestSha256(sourceWire.getAcceptedSnapshot().getManifestSha256())
                 .setSecurity(org.pangrova.protocol.v2.SecurityContext.newBuilder().setTenantId("tenant")
                         .setPrincipal("schema-user"))
                 .setExecutionId(execution).setExecutionOwner(org.pangrova.protocol.v2.ExecutionOwnerIdentity
-                        .newBuilder().setOwnerId(owner.get().ownerId()).setOwnerIncarnation(owner.get().ownerIncarnation())
-                        .setFencingToken(owner.get().fencingToken()))
-                .setControlEpoch(1).setDeadlineEpochMs(owner.get().expiresAt().toEpochMilli())
-                .setOperation(org.pangrova.protocol.v2.SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN)
-                .addAllColumnNames(List.of("label", "category")).setRenameField(
-                        org.pangrova.protocol.v2.LanceRenameField.newBuilder().setFieldId(7)
-                                .setSourceName("label").setTargetName("category")).build();
+                        .newBuilder().setOwnerId(owner.ownerId()).setOwnerIncarnation(owner.ownerIncarnation())
+                        .setFencingToken(owner.fencingToken()))
+                .setControlEpoch(1).setDeadlineEpochMs(owner.expiresAt().toEpochMilli());
+        var request = NativeDatasetMutationCodec.bindSchemaChange(builder, intent).build();
         var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName("scope", "db", "records");
         var permission = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec.encode(
                 org.pangrova.security.api.authorization.DeferredAuthorizationScope.raw(
@@ -383,20 +471,28 @@ class JdbcSourceExactClosuresIntegrationTest {
                         manifestBytes.toByteArray())).setIntent(frozenIdentity)
                 .setTransactionSha256(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(
                         transactionBytes.toByteArray())).setTransactionRelativePath(transactionPath).build();
+        var dataBytes = rewrite ? com.google.protobuf.ByteString.copyFromUtf8("fixture rewritten DATA")
+                : com.google.protobuf.ByteString.EMPTY;
         var result = org.pangrova.protocol.v2.PrepareSchemaEvolutionResult.newBuilder().setCandidate(candidate)
+                .setRewriteData(dataBytes)
                 .setManifestSha256(request.getManifestSha256()).setTransactionBytes(transactionBytes)
                 .setNewVersion(3).setSdkJoined(true).build();
         var joined = catalog.joinSchemaMutation(intent, issued, result);
         assertThat(catalog.reopenSchemaMutation(intent).orElseThrow().joined()).contains(result);
         assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(2);
+        return joined;
+    }
 
+    private static List<ExactReceipt> transferMutation(JdbcManagedSourceCatalog catalog,
+            S3VersionedMultipartFixture provider, ObjectLocation location, SourceSchemaEvolutionIntent intent,
+            SourceSchemaMutationAuthority.Issued joined, List<SourceMutationOutputKind> kinds) throws Exception {
         var outputs = new ArrayList<ExactReceipt>();
         try (var clientOwner = mutationProvider()) {
             var storage = clientOwner.accessor(location.profile());
-            for (var kind : List.of(SourceMutationOutputKind.TRANSACTION, SourceMutationOutputKind.MANIFEST)) {
-                var output = SourceMutationOutput.expected(joined, kind);
-                var bytes = kind == SourceMutationOutputKind.MANIFEST ? manifestBytes : transactionBytes;
-                var transfer = outputTransfer(catalog, intent, joined, output, storage, location, bytes);
+            for (var kind : kinds) {
+                var frozen = SourceMutationOutput.frozenSchema(joined, kind);
+                var output = frozen.output();
+                var transfer = outputTransfer(catalog, intent, joined, output, storage, location, frozen.bytes());
                 var direct = provider.historicalObject(output.target().objectKey(), transfer.revision().versionId())
                         .orElseThrow();
                 assertThat(direct.sha256()).isEqualTo(output.sha256());
@@ -409,35 +505,29 @@ class JdbcSourceExactClosuresIntegrationTest {
                 outputs.add(output.verified(transfer.revision(), transfer.sha256()));
             }
         }
-        var originalOwner = owner.get();
-        assertThat(ownerStore.yield(originalOwner)).isTrue();
-        owner.set(ownerStore.tryAcquire(execution, "coordinator", "recovered", duration).orElseThrow());
-        var recovered = catalog.reopenSchemaMutation(intent).orElseThrow();
-        assertThat(recovered.request()).isEqualTo(request);
-        assertThat(recovered.joined()).contains(result);
-        try (var clientOwner = mutationProvider()) {
-            var storage = clientOwner.accessor(location.profile());
-            for (var kind : SourceMutationOutputKind.values()) {
-                var output = SourceMutationOutput.expected(recovered, kind);
-                var exact = ReservedObjectTransfer.recoverAcknowledged(storage, location, output.relativePath(),
-                        new MutationReservation(catalog, intent, recovered, output));
-                assertThat(outputs).contains(output.verified(exact.revision(), exact.sha256()));
-            }
-        }
-        assertThat(provider.requests().stream().filter(r -> "PUT".equals(r.method())).count()).isEqualTo(2);
-        assertThat(provider.currentObjects()).hasSize(2);
+        return outputs;
+    }
+
+    private static org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof observeMutation(
+            JdbcManagedSourceCatalog catalog, SourceSchemaEvolutionIntent intent,
+            SourceSchemaMutationAuthority.Issued recovered, ExecutionAnchor owner, List<ExactReceipt> outputs,
+            Optional<ExactReceipt> data) {
+        var request = recovered.request();
+        var sourceWire = request.getSource();
+        var target = intent.target();
+        boolean rewrite = data.isPresent();
         var transaction = outputs.get(0);
         var manifest = outputs.get(1);
         // Explicit Native wire fixture: the provider outputs above are actual SDK-authored exact versions;
         // manifest interpretation is deliberately not claimed as an actual Native runtime observation.
         var current = org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder()
-                .setOwnerId(owner.get().ownerId()).setOwnerIncarnation(owner.get().ownerIncarnation())
-                .setFencingToken(owner.get().fencingToken()).build();
+                .setOwnerId(owner.ownerId()).setOwnerIncarnation(owner.ownerIncarnation())
+                .setFencingToken(owner.fencingToken()).build();
         assertThat(recovered.firstDispatch()).isFalse();
-        var observation = NativeSchemaMutationObservationCodec.bind(recovered, manifest, transaction, current,
-                2, owner.get().expiresAt().toEpochMilli());
+        var observation = NativeSchemaMutationObservationCodec.bind(recovered, manifest, transaction, data,
+                current, 2, owner.expiresAt().toEpochMilli());
         var fieldCodec = ProtocolChecksums.sha256("fixture-field-codec".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        var semantics = ProtocolChecksums.sha256("string".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var semantics = ProtocolChecksums.sha256(digestBytes(rewrite ? "int32" : "string"));
         var before = LanceObservedMutationManifest.newBuilder().setVersion(2).setRows(4)
                 .setSchemaSha256(sourceWire.getAcceptedSnapshot().getPhysicalSchemaSha256())
                 .setManifest(sourceWire.getExactReceipts().getManifest()).setFieldCodecSha256(fieldCodec)
@@ -448,32 +538,45 @@ class JdbcSourceExactClosuresIntegrationTest {
                         .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(com.google.protobuf.ByteString.copyFrom(target.schemaSha256())))
                 .setManifest(observation.getCandidateManifest()).setFieldCodecSha256(fieldCodec)
-                .addFields(LanceObservedSchemaField.newBuilder().setFieldId(7).setParentFieldId(-1)
-                        .setName("category").setSemanticSha256(semantics));
+                .addFields(LanceObservedSchemaField.newBuilder().setFieldId(rewrite ? 8 : 7).setParentFieldId(-1)
+                        .setName(rewrite ? "label" : "category")
+                        .setSemanticSha256(rewrite ? ProtocolChecksums.sha256(digestBytes("int64")) : semantics));
         for (var member : sourceWire.getExactReceipts().getObjectsList()) {
             var selected = LanceObservedMutationMember.newBuilder().setRelativePath(member.getRelativePath())
                     .setBytes(member.getRevision().getSizeBytes());
             before.addMembers(selected);
-            after.addMembers(selected);
+            if (!rewrite) after.addMembers(selected);
+        }
+        if (rewrite) {
+            var replacement = observation.getCandidateData();
+            after.addMembers(LanceObservedMutationMember.newBuilder().setRelativePath(replacement.getRelativePath())
+                    .setBytes(replacement.getRevision().getSizeBytes()));
         }
         var observed = ObserveSchemaMutationResult.newBuilder()
                 .setJoinedResponseSha256(observation.getJoinedResponseSha256()).setBase(before).setCandidate(after)
-                .setTransaction(observation.getCandidateTransaction()).setRenameField(request.getRenameField())
-                .setSdkJoined(true).build();
-        var proof = NativeSchemaMutationObservationCodec.proof(intent, recovered, observation, observed, catalog);
-        var accepted = catalog.adoptSchemaMutation(intent, recovered, proof);
-        assertThat(accepted.reference().membershipId()).isEqualTo(fingerprint);
-        assertThat(catalog.load(KEY).orElseThrow().schemaSha256()).containsExactly(target.schemaSha256());
-        assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(3);
-        assertThat(catalog.acceptedExactClosure(accepted.reference()).orElseThrow().dataMembershipSha256())
-                .isEqualTo(chain.appendSeal().dataMembershipSha256());
-        assertThat(catalog.acceptedExactClosure(base.reference()).orElseThrow()).isEqualTo(chain.appendSeal());
-        assertThat(catalog.adoptSchemaMutation(intent, recovered, proof).reference().membershipId())
-                .isEqualTo(fingerprint);
-        assertThat(guardChecks.get()).isGreaterThan(3);
-        try (var connection = source.getConnection()) {
-            assertThat(count(connection, "managed_source_mutation_preparations")).isOne();
-            assertThat(count(connection, "managed_source_mutation_outputs")).isEqualTo(2);
+                .setTransaction(observation.getCandidateTransaction()).setSdkJoined(true);
+        if (rewrite) {
+            observed.setChangeColumnType(request.getChangeColumnType());
+        } else {
+            observed.setRenameField(request.getRenameField());
+        }
+        return NativeSchemaMutationObservationCodec.proof(intent, recovered, observation, observed.build(), catalog);
+    }
+
+    private static void rejectWrongRewritePath(javax.sql.DataSource source, SourceMutationOutput data)
+            throws Exception {
+        try (var connection = source.getConnection();
+                var insert = connection.prepareStatement("""
+                        INSERT INTO managed_source_mutation_outputs
+                            (fingerprint,kind,relative_path,provider,scope_sha256,object_key,bytes,sha256)
+                        VALUES(?,'DATA','data/other.lance','S3',?,'warehouse/table.lance/data/other.lance',?,?)
+                        """)) {
+            insert.setString(1, data.fingerprint());
+            insert.setString(2, data.target().scopeSha256());
+            insert.setLong(3, data.target().sizeBytes());
+            insert.setString(4, data.sha256());
+            assertThatThrownBy(insert::executeUpdate)
+                    .hasMessageContaining("Replacement DATA requires its original type allocation and transaction");
         }
     }
 
@@ -555,16 +658,22 @@ class JdbcSourceExactClosuresIntegrationTest {
 
     private static Chain createAppend(Connection connection, String scope, FixtureAcknowledger receipts)
             throws Exception {
+        return createVersionTwo(connection, scope, receipts, true);
+    }
+
+    private static Chain createVersionTwo(Connection connection, String scope, FixtureAcknowledger receipts,
+            boolean append) throws Exception {
         var firstData = receipt("data/a-initial.lance", "fixture-data-initial", 13, scope);
         var addedData = receipt("data/b-appended.lance", "fixture-data-appended", 17, scope);
         var initial = physicalCandidate(0, Optional.empty(), "1", false, firstData, 0, 2);
         sealFixture(connection, initial, List.of(firstData), receipts);
         var firstSeal = verifyAccepted(connection, initial.header().candidate(), List.of(firstData));
-        var appended = physicalCandidate(1, Optional.of(initial.header().candidate()), "2", true, addedData, 2, 4);
-        sealFixture(connection, appended, List.of(firstData, addedData), receipts);
-        var appendSeal = verifyAccepted(connection, appended.header().candidate(), List.of(firstData, addedData));
+        var appended = physicalCandidate(1, Optional.of(initial.header().candidate()), "2", append, addedData, 2, 4);
+        var members = append ? List.of(firstData, addedData) : List.of(addedData);
+        sealFixture(connection, appended, members, receipts);
+        var appendSeal = verifyAccepted(connection, appended.header().candidate(), members);
         assertThat(count(connection, "managed_source_exact_closure_receipts")).isEqualTo(4);
-        assertThat(count(connection, "managed_source_exact_closure_members")).isEqualTo(3);
+        assertThat(count(connection, "managed_source_exact_closure_members")).isEqualTo(append ? 3 : 2);
         return new Chain(initial.header().candidate(), appended.header().candidate(), firstData, addedData,
                 firstSeal, appendSeal);
     }

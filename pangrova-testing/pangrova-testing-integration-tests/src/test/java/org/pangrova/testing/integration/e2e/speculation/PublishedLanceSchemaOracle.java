@@ -47,6 +47,71 @@ final class PublishedLanceSchemaOracle {
         assertThat(added.get(2)).isGreaterThan(java.util.Collections.max(original));
     }
 
+    private record Identity(long stable, long address) {}
+
+    static void verifyWidening(DataSource db, String catalog, long original, S3Client s3, Path parent)
+            throws Exception {
+        var identities = new java.util.HashMap<Long, Identity>();
+        List<Integer> oldIds = List.of();
+        List<Integer> newIds = List.of();
+        for (int offset = 0; offset <= 2; offset++) {
+            long version = original + offset;
+            var root = Files.createDirectory(parent.resolve(Long.toString(version)));
+            copySnapshot(db, catalog, version, s3, root);
+            try (var allocator = new RootAllocator(32L << 20);
+                    var dataset = Dataset.open(allocator, root.toString(),
+                            new ReadOptions.Builder().setVersion(Math.toIntExact(version)).build());
+                    var scan = dataset.newScan(new ScanOptions.Builder().columns(List.of("id", "score"))
+                            .withRowId(true).withRowAddress(true).batchSize(2).build());
+                    var batches = scan.scanBatches()) {
+                assertThat(dataset.version()).isEqualTo(version);
+                var fields = dataset.getLanceSchema().fields();
+                assertThat(fields).extracting(LanceField::getName).containsExactly("id", "score");
+                var ids = fields.stream().map(LanceField::getId).toList();
+                if (offset == 0) {
+                    oldIds = ids;
+                } else if (offset == 1) {
+                    newIds = ids;
+                    assertThat(ids.get(0)).isEqualTo(oldIds.get(0));
+                    assertThat(ids.get(1)).isGreaterThan(java.util.Collections.max(oldIds));
+                } else {
+                    assertThat(ids).isEqualTo(newIds);
+                }
+                var seen = new java.util.HashSet<Long>();
+                while (batches.loadNextBatch()) {
+                    var batch = batches.getVectorSchemaRoot();
+                    var scores = batch.getVector("score");
+                    assertThat(scores.getField().getType()).isEqualTo(
+                            new org.apache.arrow.vector.types.pojo.ArrowType.Int(offset == 0 ? 32 : 64, true));
+                    for (int row = 0; row < batch.getRowCount(); row++) {
+                        var key = (Long) batch.getVector("id").getObject(row);
+                        assertThat(seen.add(key)).isTrue();
+                        var identity = new Identity((Long) batch.getVector("_rowid").getObject(row),
+                                (Long) batch.getVector("_rowaddr").getObject(row));
+                        if (offset == 0 || key == 4L) {
+                            assertThat(identities.values()).doesNotContain(identity);
+                            assertThat(identities.put(key, identity)).isNull();
+                        } else {
+                            assertThat(identity).isEqualTo(identities.get(key));
+                        }
+                        if (key == 2L) {
+                            assertThat(scores.isNull(row)).isTrue();
+                        } else {
+                            long value = ((Number) scores.getObject(row)).longValue();
+                            long expected = key == 1L ? -2147483647L : key == 3L ? 2147483647L : 4294967297L;
+                            assertThat(value).isEqualTo(expected);
+                        }
+                    }
+                }
+                assertThat(seen).containsExactlyInAnyOrderElementsOf(
+                        offset == 2 ? List.of(1L, 2L, 3L, 4L) : List.of(1L, 2L, 3L));
+            }
+        }
+        assertThat(identities.values()).extracting(Identity::stable).doesNotHaveDuplicates();
+        assertThat(identities.values()).extracting(Identity::address).doesNotHaveDuplicates();
+        verifyTransactions(db, catalog, original, original + 2, s3);
+    }
+
     record BtreeSnapshot(Path manifest, LanceBtreeRowsOracle.Snapshot contents) {
         Map<Long, LanceBtreeRowsOracle.Row> rows() { return contents.rows(); }
 

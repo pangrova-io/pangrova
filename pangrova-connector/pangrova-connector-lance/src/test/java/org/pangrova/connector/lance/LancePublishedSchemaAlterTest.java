@@ -42,6 +42,24 @@ class LancePublishedSchemaAlterTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("reserved");
     }
 
+    @Test
+    void publishedWideningRetainsColumnOrderAndRejectsUnsupportedConversions() {
+        var original = table();
+        var columns = List.of(original.columns().get(0),
+                LanceColumn.from(new ConnectorTableMetadata.Column("score", PangrovaType.INTEGER)));
+        var accepted = new LanceTableHandle(original.catalog(), original.tenantId(), original.table(),
+                original.tableId(), original.datasetUri(), columns, original.properties(), original.schemaFence(),
+                original.version(), original.revision(), original.rowCount());
+        var target = new ConnectorTableMetadata.Column("score", PangrovaType.BIGINT);
+        org.assertj.core.api.Assertions.assertThat(LanceSchemaEvolutionPlan.widen(accepted, target).columns())
+                .containsExactlyElementsOf(original.columns());
+        assertThatThrownBy(() -> LanceSchemaEvolutionPlan.widen(original, target))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> LanceSchemaEvolutionPlan.widen(accepted,
+                new ConnectorTableMetadata.Column("score", PangrovaType.SMALLINT)))
+                .isInstanceOf(UnsupportedOperationException.class);
+    }
+
     private static LanceTableHandle table() {
         var columns = List.of(RetainedLogicalRowIdentity.FIELD_NAME, "score").stream()
                 .map(name -> LanceColumn.from(new ConnectorTableMetadata.Column(name, PangrovaType.BIGINT))).toList();

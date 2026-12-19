@@ -823,6 +823,16 @@ message LanceAddNullableField {
   string field_allocation_id = 3;
 }
 
+// A single top-level nullable INT32 to INT64 cast. The original field
+// identity and its fresh non-reusable destination are verified independently.
+message LanceChangeColumnType {
+  int32 field_id = 1;
+  string source_name = 2;
+  bytes arrow_field_schema = 3;
+  int32 allocated_field_id = 4;
+  string field_allocation_id = 5;
+}
+
 // Exact candidate bytes are evidence to be adopted by the catalog, never an
 // accepted snapshot. The accepted source digest cannot stand in for candidate
 // manifest digest, even for metadata-only evolution.
@@ -876,6 +886,7 @@ message PrepareSchemaEvolutionRequest {
     LanceRenameField rename_field = 14;
     LanceDropField drop_field = 15;
     LanceAddNullableField add_nullable_field = 16;
+    LanceChangeColumnType change_column_type = 17;
   }
 }
 
@@ -884,6 +895,7 @@ enum SchemaEvolutionOperation {
   SCHEMA_EVOLUTION_OPERATION_DROP_COLUMN = 1;
   SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN = 2;
   SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN = 3;
+  SCHEMA_EVOLUTION_OPERATION_CHANGE_COLUMN_TYPE = 4;
 }
 
 message PrepareSchemaEvolutionResult {
@@ -892,11 +904,14 @@ message PrepareSchemaEvolutionResult {
   uint64 new_version = 3;
   bool sdk_joined = 4;
   LanceMutationCandidate candidate = 5;
+  // CHANGE COLUMN TYPE only. One closed V2.0 file (at most 512 KiB),
+  // reserved under data/<transaction_uuid>.lance by the original owner.
+  bytes rewrite_data = 6;
 }
 
 
 // Read-only reopen of the exact original SDK candidate after the host verifies both
-// frozen metadata outputs. A new current execution lease may observe, but never
+// frozen metadata outputs and any cast DATA. A current execution lease may observe, but never
 // regenerate, a prior joined preparation. No publication authority is returned.
 message ObserveSchemaMutationRequest {
   PrepareSchemaEvolutionRequest preparation = 1;
@@ -907,6 +922,8 @@ message ObserveSchemaMutationRequest {
   ExecutionOwnerIdentity execution_owner = 6;
   uint64 control_epoch = 7;
   uint64 deadline_epoch_ms = 8;
+  // Required only for a type change after exact provider readback.
+  LanceReadObjectReceipt candidate_data = 9;
 }
 
 // Read-only independent observation of the original joined bounded inline row deletion.
@@ -961,6 +978,7 @@ message ObserveSchemaMutationResult {
     LanceRenameField rename_field = 5;
     LanceDropField drop_field = 6;
     LanceAddNullableField add_nullable_field = 8;
+    LanceChangeColumnType change_column_type = 9;
   }
   bool sdk_joined = 7;
 }

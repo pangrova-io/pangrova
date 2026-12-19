@@ -475,6 +475,9 @@ impl Fixture {
             Change::DropField(change) => (SchemaEvolutionOperation::DropColumn, vec![change.source_name.clone()]),
             Change::AddNullableField(_) => (SchemaEvolutionOperation::AddNullColumn,
                 vec![target.fields().last().unwrap().name().clone()]),
+            // This V2.2 fixture preserves every DATA member. Widening is
+            // qualified separately on a V2.0 ordinary writer and replaces DATA.
+            Change::ChangeColumnType(_) => panic!("Metadata-only fixture cannot rewrite DATA"),
         };
         let request = PrepareSchemaEvolutionRequest {
             catalog: retained.reference.catalog.clone(), security: Some(self.security.clone()),
@@ -502,6 +505,7 @@ impl Fixture {
         // The original preparation handle is closed. Independent observation
         // sees only the two provider-acknowledged historical outputs.
         let observation = ObserveSchemaMutationRequest {
+            candidate_data: None,
             preparation: Some(request), joined_response_sha256: Some(checksum(&prepared_bytes)),
             candidate_manifest: Some(manifest.clone()), candidate_transaction: Some(transaction.clone()),
             candidate_version: prepared.new_version, execution_owner: Some(self.owner.clone()),
@@ -542,6 +546,7 @@ impl Fixture {
                 assert!(added.semantic_sha256.is_some());
                 fields.push(added.clone());
             }
+            Change::ChangeColumnType(_) => unreachable!("Rejected before the metadata-only request"),
         }
         assert_eq!(after.fields, fields);
         let target_hash = digest(legacy_digest(target.as_ref()).unwrap());

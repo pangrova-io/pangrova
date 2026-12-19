@@ -21,7 +21,7 @@ import java.util.Objects;
 import java.util.Optional;
 import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 
-/** The two immutable metadata outputs of one already joined bounded mutation, never a publication grant.
+/** The immutable outputs of one already joined bounded mutation, never a publication grant.
  * Inline SDK deletion carriers are part of the manifest bytes, not a second storage object.
  */
 public record SourceMutationOutput(String fingerprint, SourceMutationOutputKind kind, String root, String relativePath,
@@ -65,6 +65,14 @@ public record SourceMutationOutput(String fingerprint, SourceMutationOutputKind 
         var candidate = NativeDatasetMutationCodec.requireCandidate(issued.request(), result);
         requireOriginal(issued.reservation(), issued.request().getExecutionId(), issued.request().getCatalog(),
                 issued.request().getSource());
+        if (kind == SourceMutationOutputKind.DATA) {
+            if (!issued.request().hasChangeColumnType()) {
+                throw new IllegalArgumentException("Only a joined type rewrite produces a DATA object");
+            }
+            return freeze(issued.reservation(), kind, rewritePath(candidate.getIntent()),
+                    result.getRewriteData(), org.pangrova.protocol.checksum.ProtocolChecksums.sha256(
+                            result.getRewriteData().toByteArray()));
+        }
         return frozen(issued.reservation(), candidate, result.getTransactionBytes(), kind);
     }
 
@@ -103,6 +111,9 @@ public record SourceMutationOutput(String fingerprint, SourceMutationOutputKind 
 
     private static Frozen frozen(SourcePublicationReservation base, LanceMutationCandidate candidate,
             ByteString transaction, SourceMutationOutputKind kind) {
+        if (kind == SourceMutationOutputKind.DATA) {
+            throw new IllegalArgumentException("Metadata-only mutation does not authorize a DATA output");
+        }
         var path = kind == SourceMutationOutputKind.MANIFEST
                 ? base.manifestRelativePath() : candidate.getTransactionRelativePath();
         if (kind == SourceMutationOutputKind.TRANSACTION && !path.equals("_transactions/" + base.base().version() + "-"
@@ -112,6 +123,15 @@ public record SourceMutationOutput(String fingerprint, SourceMutationOutputKind 
         var bytes = kind == SourceMutationOutputKind.MANIFEST ? candidate.getCandidateManifestBytes() : transaction;
         var hash = kind == SourceMutationOutputKind.MANIFEST
                 ? candidate.getCandidateManifestSha256() : candidate.getTransactionSha256();
+        return freeze(base, kind, path, bytes, hash);
+    }
+
+    static String rewritePath(org.pangrova.protocol.v2.LanceMutationIntent intent) {
+        return "data/" + intent.getTransactionUuid() + ".lance";
+    }
+
+    private static Frozen freeze(SourcePublicationReservation base, SourceMutationOutputKind kind, String path,
+            ByteString bytes, org.pangrova.protocol.v2.Checksum hash) {
         var root = base.base().datasetUri();
         var uri = URI.create(root + "/" + path);
         var target = new ExactObjectRevision.Target(

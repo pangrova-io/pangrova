@@ -107,6 +107,32 @@ record LancePublishedSchemaAlter(LanceCatalogStore store, NativeDatasetControlPl
         }
     }
 
+    void changeType(ConnectorTableMetadata.Column column, Map<String, String> structuralProperties) {
+        requireSimpleName(column.name());
+        if (column.fieldId().isPresent() || !structuralProperties.isEmpty()) {
+            throw new IllegalArgumentException("Type change cannot supply field IDs or structural properties");
+        }
+        var next = LanceSchemaEvolutionPlan.widen(selected, column);
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            var base = accepted();
+            var intent = store.reopenSchemaEvolutionIntent(owner.queryId(), base)
+                    .map(original -> LanceSchemaEvolutionPlan.recoverWidening(original, base, column, next))
+                    .orElseGet(() -> {
+                        var original = fields(base);
+                        int id = original.fields().stream().filter(field -> field.name().equals(column.name()))
+                                .findFirst().orElseThrow().fieldId();
+                        int allocated = original.nextFieldId().orElseThrow(() -> new UnsupportedOperationException(
+                                "Published type change requires the original SDK field boundary"));
+                        var change = LanceSchemaEvolutionPlan.observeWidening(session, control,
+                                owner.queryId(), base, column, next, id, allocated);
+                        store.recordSchemaEvolutionIntent(change);
+                        return change;
+                    });
+            publish(session, control, intent);
+        }
+    }
+
     private SourceSchemaEvolutionIntent reserve(String executionId, LanceCatalogStore.Snapshot base,
             ConnectorTableMetadata.Column column) {
         int id = fields(base).nextFieldId().orElseThrow(() -> new UnsupportedOperationException(

@@ -28,7 +28,7 @@ final class JdbcSourceMutationIntents {
             + "base_manifest_size,base_naming_scheme,base_revision_scope_sha256,base_payload_sha256,"
             + "target_version,target_revision,target_schema_sha256,target_payload,row_count,operation,"
             + "field_id,source_name,target_name,target_row_count,selected_row_ids,"
-            + "field_arrow_schema,field_allocation_id";
+            + "field_arrow_schema,field_allocation_id,allocated_field_id";
     private static final String INSERT_COLUMNS = COLUMNS + ",owner_id,owner_incarnation,owner_token";
     private static final String VALUES = String.join(",", Collections.nCopies(INSERT_COLUMNS.split(",").length, "?"));
     private static final String BASE_MATCH = "execution_id=? AND catalog_name=? AND catalog_incarnation=? "
@@ -42,47 +42,53 @@ final class JdbcSourceMutationIntents {
             + "AND row_count=? AND operation=? AND field_id IS NOT DISTINCT FROM ? "
             + "AND source_name IS NOT DISTINCT FROM ? AND target_name IS NOT DISTINCT FROM ? "
             + "AND target_row_count IS NOT DISTINCT FROM ? AND selected_row_ids IS NOT DISTINCT FROM ? "
-            + "AND field_arrow_schema IS NOT DISTINCT FROM ? AND field_allocation_id IS NOT DISTINCT FROM ?";
+            + "AND field_arrow_schema IS NOT DISTINCT FROM ? AND field_allocation_id IS NOT DISTINCT FROM ? "
+            + "AND allocated_field_id IS NOT DISTINCT FROM ?";
 
     private record Intent(String executionId, SourceSnapshot base, SourceTableState target,
             String operation, Integer fieldId, String sourceName, String targetName, List<Long> stableIds,
-            byte[] fieldSchema, String fieldAllocationId) {
+            byte[] fieldSchema, String fieldAllocationId, Integer allocatedFieldId) {
         static Intent schema(SourceSchemaEvolutionIntent source) {
             var change = source.change();
             if (change instanceof SourceSchemaEvolutionIntent.RenameColumn rename) {
                 return new Intent(source.executionId(), source.base(), source.target(), "RENAME_COLUMN",
-                        rename.fieldId(), rename.sourceName(), rename.targetName(), List.of(), null, null);
+                        rename.fieldId(), rename.sourceName(), rename.targetName(), List.of(), null, null, null);
             }
             if (change instanceof SourceSchemaEvolutionIntent.DropColumn drop) {
                 return new Intent(source.executionId(), source.base(), source.target(), "DROP_COLUMN",
-                        drop.fieldId(), drop.sourceName(), null, List.of(), null, null);
+                        drop.fieldId(), drop.sourceName(), null, List.of(), null, null, null);
             }
             if (change instanceof SourceSchemaEvolutionIntent.AddNullableColumn addition) {
                 return new Intent(source.executionId(), source.base(), source.target(), "ADD_NULL_COLUMN",
                         addition.fieldId(), null, addition.targetName(), List.of(), addition.arrowFieldSchema(),
-                        source.fieldAllocationId());
+                        source.fieldAllocationId(), null);
+            }
+            if (change instanceof SourceSchemaEvolutionIntent.ChangeColumnType rewrite) {
+                return new Intent(source.executionId(), source.base(), source.target(), "CHANGE_COLUMN_TYPE",
+                        rewrite.fieldId(), rewrite.sourceName(), null, List.of(), rewrite.arrowFieldSchema(),
+                        source.fieldAllocationId(), rewrite.allocatedFieldId());
             }
             throw new IllegalArgumentException("Unsupported schema evolution intent");
         }
 
         static Intent index(LanceScalarIndexProposal index) {
             return new Intent(index.executionId(), index.source(), index.target(), "CREATE_SCALAR_INDEX",
-                    index.fieldId(), index.fieldName(), index.indexName(), List.of(), null, null);
+                    index.fieldId(), index.fieldName(), index.indexName(), List.of(), null, null, null);
         }
 
         static Intent officialIndex(LanceOfficialIndexProposal index) {
             return new Intent(index.executionId(), index.source(), index.target(), "CREATE_OFFICIAL_INDEX",
-                    index.fieldId(), index.fieldName(), index.indexName(), List.of(), null, null);
+                    index.fieldId(), index.fieldName(), index.indexName(), List.of(), null, null, null);
         }
 
         static Intent event(SourceRealtimeEventInitializationIntent initialization) {
             return new Intent(initialization.executionId(), initialization.base(), initialization.target(),
-                    "INITIALIZE_REALTIME_EVENT", null, null, null, List.of(), null, null);
+                    "INITIALIZE_REALTIME_EVENT", null, null, null, List.of(), null, null, null);
         }
 
         static Intent rows(SourceRowDeletionIntent deletion) {
             return new Intent(deletion.executionId(), deletion.base(), deletion.target(), "DELETE_ROWS",
-                    null, null, null, deletion.stableRowIds(), null, null);
+                    null, null, null, deletion.stableRowIds(), null, null, null);
         }
     }
 
@@ -198,9 +204,10 @@ final class JdbcSourceMutationIntents {
         var table = base.table();
         SourceSchemaEvolutionIntent result;
         try (var statement = connection.prepareStatement("SELECT target_version,target_revision,target_schema_sha256,"
-                + "target_payload,operation,field_id,source_name,target_name,field_arrow_schema "
+                + "target_payload,operation,field_id,source_name,target_name,field_arrow_schema,allocated_field_id "
                 + "FROM managed_source_mutation_intents WHERE " + BASE_MATCH
-                + " AND operation IN ('RENAME_COLUMN','DROP_COLUMN','ADD_NULL_COLUMN') FOR SHARE")) {
+                + " AND operation IN ('RENAME_COLUMN','DROP_COLUMN','ADD_NULL_COLUMN','CHANGE_COLUMN_TYPE')"
+                + " FOR SHARE")) {
             bindBase(statement, executionId, base);
             try (var row = statement.executeQuery()) {
                 if (!row.next()) {
@@ -212,6 +219,9 @@ final class JdbcSourceMutationIntents {
                             row.getString("source_name"), row.getString("target_name"));
                     case "DROP_COLUMN" -> new SourceSchemaEvolutionIntent.DropColumn(field,
                             row.getString("source_name"));
+                    case "CHANGE_COLUMN_TYPE" -> new SourceSchemaEvolutionIntent.ChangeColumnType(field,
+                            row.getString("source_name"), row.getBytes("field_arrow_schema"),
+                            row.getInt("allocated_field_id"));
                     case "ADD_NULL_COLUMN" -> new SourceSchemaEvolutionIntent.AddNullableColumn(field,
                             row.getString("target_name"), row.getBytes("field_arrow_schema"));
                     default -> throw new IllegalStateException(
@@ -357,6 +367,7 @@ final class JdbcSourceMutationIntents {
         }
         statement.setBytes(parameter++, intent.fieldSchema());
         statement.setString(parameter++, intent.fieldAllocationId());
+        statement.setObject(parameter++, intent.allocatedFieldId(), java.sql.Types.INTEGER);
         return parameter;
     }
 }

@@ -20,7 +20,7 @@ import java.util.Objects;
 import java.util.Optional;
 import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 
-/** One immutable metadata output lifecycle for schema and inline-row mutations. */
+/** One immutable output lifecycle for schema and inline-row mutations. */
 final class SourceMutationOutputWriter {
     private final OutputPlan plan;
     private final ObjectStoreAccessor storage;
@@ -144,13 +144,15 @@ final class SourceMutationOutputWriter {
         }
     }
 
-    record Outputs(ExactReceipt manifest, ExactReceipt transaction) {}
+    record Outputs(ExactReceipt manifest, ExactReceipt transaction, Optional<ExactReceipt> data) {}
 
     Outputs stage() throws IOException {
         // The official SDK transaction is persisted before the newly prepared immutable manifest.
+        var data = plan instanceof SchemaPlan schema && schema.original().request().hasChangeColumnType()
+                ? Optional.of(stage(SourceMutationOutputKind.DATA)) : Optional.<ExactReceipt>empty();
         var transaction = stage(SourceMutationOutputKind.TRANSACTION);
         var manifest = stage(SourceMutationOutputKind.MANIFEST);
-        return new Outputs(manifest, transaction);
+        return new Outputs(manifest, transaction, data);
     }
 
     private ExactReceipt stage(SourceMutationOutputKind kind) throws IOException {

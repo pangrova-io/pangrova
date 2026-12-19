@@ -40,6 +40,7 @@ public final class NativeDatasetMutationCodec {
     public static final long MAX_METADATA_BYTES = 8L * 1024 * 1024;
     public static final long MAX_PHYSICAL_ROWS = 4096;
     public static final long MAX_DECODED_BYTES = 64L * 1024 * 1024;
+    static final int MAX_REWRITE_BYTES = 512 * 1024;
     public static final long MAX_CANDIDATE_BYTES = 8L * 1024 * 1024;
 
     private NativeDatasetMutationCodec() {}
@@ -168,17 +169,36 @@ public final class NativeDatasetMutationCodec {
         }
         if (intent.change() instanceof SourceSchemaEvolutionIntent.AddNullableColumn addition) {
             byte[] declaration = addition.arrowFieldSchema();
-            requireNullableField(addition, declaration);
+            requireNullableField(addition.fieldId(), addition.targetName(), declaration);
             return builder.setOperation(SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN)
                     .addColumnNames(addition.targetName()).setAddNullableField(LanceAddNullableField.newBuilder()
                             .setAllocatedFieldId(addition.fieldId()).setFieldAllocationId(intent.fieldAllocationId())
                             .setArrowFieldSchema(ByteString.copyFrom(declaration)));
         }
+        if (intent.change() instanceof SourceSchemaEvolutionIntent.ChangeColumnType change) {
+            requireWidenedField(change);
+            return builder.setOperation(SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_CHANGE_COLUMN_TYPE)
+                    .addColumnNames(change.sourceName())
+                    .setChangeColumnType(org.pangrova.protocol.v2.LanceChangeColumnType.newBuilder()
+                            .setFieldId(change.fieldId()).setSourceName(change.sourceName())
+                            .setAllocatedFieldId(change.allocatedFieldId())
+                            .setFieldAllocationId(intent.fieldAllocationId())
+                            .setArrowFieldSchema(ByteString.copyFrom(change.arrowFieldSchema())));
+        }
         throw new IllegalArgumentException("Unsupported typed schema evolution");
     }
 
-    private static void requireNullableField(SourceSchemaEvolutionIntent.AddNullableColumn addition, byte[] bytes) {
-        requireField(addition.fieldId(), addition.targetName());
+    private static void requireWidenedField(SourceSchemaEvolutionIntent.ChangeColumnType change) {
+        requireField(change.fieldId(), change.sourceName());
+        var type = requireNullableField(change.allocatedFieldId(), change.sourceName(), change.arrowFieldSchema());
+        if (!type.equals(new org.apache.arrow.vector.types.pojo.ArrowType.Int(64, true))) {
+            throw new IllegalArgumentException("Type change requires a signed BIGINT declaration");
+        }
+    }
+
+    private static org.apache.arrow.vector.types.pojo.ArrowType requireNullableField(
+            int id, String name, byte[] bytes) {
+        requireField(id, name);
         var framing = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         if (bytes.length < 8 || framing.getInt() != MessageSerializer.IPC_CONTINUATION_TOKEN
                 || framing.getInt() != bytes.length - 8) {
@@ -191,10 +211,11 @@ public final class NativeDatasetMutationCodec {
                 throw new IllegalArgumentException("Nullable field requires a single Arrow field declaration");
             }
             var field = schema.getFields().get(0);
-            if (!addition.targetName().equals(field.getName()) || !field.isNullable() || !field.getChildren().isEmpty()
+            if (!name.equals(field.getName()) || !field.isNullable() || !field.getChildren().isEmpty()
                     || field.getDictionary() != null || !field.getMetadata().isEmpty()) {
                 throw new IllegalArgumentException("Nullable field declaration differs from its ordinary typed intent");
             }
+            return field.getType();
         } catch (IOException failure) {
             throw new IllegalArgumentException("Invalid nullable Arrow field declaration", failure);
         }
@@ -233,9 +254,25 @@ public final class NativeDatasetMutationCodec {
                 }
             }
             case ADD_NULLABLE_FIELD -> nullableChange(request);
+            case CHANGE_COLUMN_TYPE -> typeChange(request);
             default -> throw new IllegalArgumentException("Schema evolution needs a typed field operation");
         }
         return source;
+    }
+
+    static SourceSchemaEvolutionIntent.ChangeColumnType typeChange(PrepareSchemaEvolutionRequest request) {
+        var field = request.getChangeColumnType();
+        if (!request.hasChangeColumnType() || !field.getUnknownFields().asMap().isEmpty()
+                || request.getOperation() != SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_CHANGE_COLUMN_TYPE
+                || !request.getColumnNamesList().equals(List.of(field.getSourceName()))
+                || !request.getNewFieldSchema().isEmpty() || !Sha256Digests.isSha256Hex(field.getFieldAllocationId())
+                || field.getArrowFieldSchema().size() > 64 * 1024) {
+            throw new IllegalArgumentException("Expected one original field and one bounded replacement");
+        }
+        var change = new SourceSchemaEvolutionIntent.ChangeColumnType(field.getFieldId(), field.getSourceName(),
+                field.getArrowFieldSchema().toByteArray(), field.getAllocatedFieldId());
+        requireWidenedField(change);
+        return change;
     }
 
     static SourceSchemaEvolutionIntent.AddNullableColumn nullableChange(PrepareSchemaEvolutionRequest request) {
@@ -250,7 +287,7 @@ public final class NativeDatasetMutationCodec {
         byte[] declaration = field.getArrowFieldSchema().toByteArray();
         var change = new SourceSchemaEvolutionIntent.AddNullableColumn(
                 field.getAllocatedFieldId(), request.getColumnNames(0), declaration);
-        requireNullableField(change, declaration);
+        requireNullableField(change.fieldId(), change.targetName(), declaration);
         return change;
     }
 
@@ -290,6 +327,12 @@ public final class NativeDatasetMutationCodec {
         if (!result.getUnknownFields().asMap().isEmpty()
                 || !result.getManifestSha256().equals(result.getCandidate().getSourceManifestSha256())) {
             throw new IllegalArgumentException("Schema mutation response digest differs from original source");
+        }
+        long bytes = result.getRewriteData().size();
+        if (request.hasChangeColumnType() != (bytes > 0) || bytes > MAX_REWRITE_BYTES
+                || bytes + result.getCandidate().getCandidateManifestBytes().size()
+                        + result.getTransactionBytes().size() > MAX_CANDIDATE_BYTES) {
+            throw new IllegalArgumentException("Schema rewrite differs from its original output budget or operation");
         }
         return result.getCandidate();
     }

@@ -334,8 +334,8 @@ final class JdbcSourceExactClosures {
         }
     }
 
-    /** Metadata-only mutation retains the exact original complete data rows and actual joined result digest. */
-    static void adoptUnchangedSchemaClosure(Connection connection, SourcePublicationReservation reservation,
+    /** Metadata changes retain the entire accepted closure. A type rewrite must replace its only DATA. */
+    static void adoptSchemaClosure(Connection connection, SourcePublicationReservation reservation,
             PreparedSourcePublication prepared, SourcePrepareInvocation invocation, byte[] responseDigest,
             org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof proof) throws SQLException {
         requireTransaction(connection);
@@ -345,8 +345,9 @@ final class JdbcSourceExactClosures {
         }
         var base = reservation.baseSnapshot().orElseThrow();
         var original = accepted(connection, base).orElseThrow();
+        boolean unchanged = proof.dataMembershipSha256().equals(original.dataMembershipSha256());
         if (!original.equals(proof.acceptedBase()) || proof.dataObjects() != original.dataObjects()
-                || !proof.dataMembershipSha256().equals(original.dataMembershipSha256())) {
+                || proof.rewrittenData().isPresent() == unchanged) {
             throw new IllegalStateException("Schema candidate differs from the durable original data closure");
         }
         JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
@@ -363,19 +364,34 @@ final class JdbcSourceExactClosures {
         }
         insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(),
                 proof.targetManifest());
+        if (proof.rewrittenData().isPresent()) {
+            var data = proof.rewrittenData().orElseThrow();
+            var selected = List.of(new Required(data.uri(), data.revision().sizeBytes()));
+            verifyClosure(reservation, selected.iterator(), List.of(data).iterator(), proof.dataObjects(),
+                    proof.dataMembershipSha256());
+            String path = relativePath(reservation.base().datasetUri(), data);
+            insertOwnedReceipt(connection, reservation.fingerprint(), path, data);
+            insertMember(connection, reservation.fingerprint(), path, reservation.fingerprint());
+        } else {
+            inheritSchemaMembers(connection, reservation.fingerprint(), base.membershipId(), original.dataObjects());
+        }
+        insertSeal(connection, reservation, invocation, responseDigest, proof.dataObjects(),
+                proof.dataMembershipSha256());
+    }
+
+    private static void inheritSchemaMembers(Connection connection, String fingerprint, String base, long count)
+            throws SQLException {
         try (var insert = connection.prepareStatement("""
                 INSERT INTO managed_source_exact_closure_members(fingerprint,relative_path,receipt_fingerprint)
                 SELECT ?,relative_path,receipt_fingerprint FROM managed_source_exact_closure_members
                 WHERE fingerprint=?
                 """)) {
-            insert.setString(1, reservation.fingerprint());
-            insert.setString(2, base.membershipId());
-            if (insert.executeLargeUpdate() != original.dataObjects()) {
+            insert.setString(1, fingerprint);
+            insert.setString(2, base);
+            if (insert.executeLargeUpdate() != count) {
                 throw new IllegalStateException("Schema mutation original dependency count differs");
             }
         }
-        insertSeal(connection, reservation, invocation, responseDigest, original.dataObjects(),
-                original.dataMembershipSha256());
     }
 
     /** Empty event table: the independently observed inline MemWAL has no DATA or INDEX file members. */

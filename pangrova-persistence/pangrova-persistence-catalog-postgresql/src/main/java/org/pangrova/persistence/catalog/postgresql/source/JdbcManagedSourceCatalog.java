@@ -2415,6 +2415,17 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             JdbcSourceMutationOutputs.requireVerified(connection,
                     original.expectedSchemaOutput(SourceMutationOutputKind.TRANSACTION),
                     proof.targetTransaction());
+            if (proof.rewrittenData().isPresent()
+                    != (intent.change() instanceof SourceSchemaEvolutionIntent.ChangeColumnType)) {
+                throw new IllegalArgumentException("Schema intent and replacement DATA evidence differ");
+            }
+            Optional<SourceObjectPage.ObjectReference> data = Optional.empty();
+            if (proof.rewrittenData().isPresent()) {
+                var output = original.expectedSchemaOutput(SourceMutationOutputKind.DATA);
+                JdbcSourceMutationOutputs.requireVerified(connection, output, proof.rewrittenData().orElseThrow());
+                data = Optional.of(new SourceObjectPage.ObjectReference(output.relativePath(),
+                        output.target().sizeBytes(), SourceObjectPurpose.SOURCE));
+            }
             var next = intent.target();
             var reference = new AcceptedSourceSnapshot(deployment, next.key().tenant(), next.tableId(),
                     next.generation(), next.datasetUri(), next.version(), reservation.manifestRelativePath(),
@@ -2433,9 +2444,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             }
             requireCurrentSchemaMutationBase(connection, intent);
             var prepared = registerMutationOutputs(connection, reservation, reference, next.rows(),
-                    proof.targetManifest(), proof.targetTransaction(), result.transactionRelativePath());
+                    proof.targetManifest(), proof.targetTransaction(), result.transactionRelativePath(), data);
             var responseDigest = result.digest();
-            JdbcSourceExactClosures.adoptUnchangedSchemaClosure(connection, reservation, prepared,
+            JdbcSourceExactClosures.adoptSchemaClosure(connection, reservation, prepared,
                     original.invocation(), responseDigest, proof);
             JdbcSourceMutationPreparations.retainTransaction(connection, original,
                     result.transactionRelativePath(), proof.targetTransaction());
@@ -2481,7 +2492,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireCurrentObservationOwner(observation, expected);
             JdbcSourceMutationPreparations.retainRowObservation(connection, original, observation);
             var prepared = registerMutationOutputs(connection, reservation, reference, next.rows(), proof.manifest(),
-                    proof.transaction(), result.transactionRelativePath());
+                    proof.transaction(), result.transactionRelativePath(), Optional.empty());
             JdbcSourceExactClosures.adoptInlineRowClosure(connection, reservation, prepared, original.invocation(),
                     result.digest(), observation);
             JdbcSourceMutationPreparations.retainTransaction(connection, original,
@@ -2503,12 +2514,14 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     private PreparedSourcePublication registerMutationOutputs(Connection connection,
             SourcePublicationReservation reservation, AcceptedSourceSnapshot reference, long rows,
-            ExactReceipt manifest, ExactReceipt transaction, String transactionPath) throws SQLException {
-        var objects = List.of(new SourceObjectPage.ObjectReference(reservation.manifestRelativePath(),
+            ExactReceipt manifest, ExactReceipt transaction, String transactionPath,
+            Optional<SourceObjectPage.ObjectReference> data) throws SQLException {
+        var metadata = List.of(new SourceObjectPage.ObjectReference(reservation.manifestRelativePath(),
                         manifest.revision().sizeBytes(), SourceObjectPurpose.SOURCE),
                 new SourceObjectPage.ObjectReference(transactionPath,
-                        transaction.revision().sizeBytes(), SourceObjectPurpose.SOURCE))
-                .stream().sorted(java.util.Comparator.comparing(SourceObjectPage.ObjectReference::relativePath))
+                        transaction.revision().sizeBytes(), SourceObjectPurpose.SOURCE));
+        var objects = java.util.stream.Stream.concat(metadata.stream(), data.stream())
+                .sorted(java.util.Comparator.comparing(SourceObjectPage.ObjectReference::relativePath))
                 .toList();
         byte[] inventory = SourceObjectPage.digest(objects);
         var prepared = new PreparedSourcePublication(reference, rows, objects.size(), inventory,
@@ -3632,7 +3645,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             }
             requireCurrentRealtimeBase(connection, intent.base());
             var prepared = registerMutationOutputs(connection, reservation, reference, 0, outputs.manifest(),
-                    outputs.transaction(), result.transactionRelativePath());
+                    outputs.transaction(), result.transactionRelativePath(), Optional.empty());
             JdbcSourceMutationPreparations.retainTransaction(connection, original,
                     result.transactionRelativePath(), outputs.transaction());
             JdbcSourceExactClosures.adoptRealtimeEventClosure(connection, original, prepared, retained);

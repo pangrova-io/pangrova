@@ -11,7 +11,7 @@ import org.pangrova.protocol.v2.PrepareSchemaEvolutionResult;
 import java.util.Objects;
 import java.util.Optional;
 
-/** Private metadata-only mutation extension of the existing exact source publication authority. */
+/** Private schema mutation extension of the existing exact source publication authority. */
 public interface SourceSchemaMutationAuthority {
     /**
      * One original issuance; a reopened request retains the same bytes and original Worker identity.
@@ -51,7 +51,7 @@ public interface SourceSchemaMutationAuthority {
     Optional<SourceMutationOutput.Recorded> inspectSchemaOutput(SourceSchemaEvolutionIntent intent, Issued issued,
             SourceMutationOutput output);
 
-    /** Recover or reserve one of the two exact frozen outputs; no arbitrary target selection. */
+    /** Recover or reserve an exact frozen output; no arbitrary target selection. */
     SourceMutationOutput.Recorded reserveSchemaOutput(SourceSchemaEvolutionIntent intent, Issued issued,
             SourceMutationOutput output);
 

@@ -10,7 +10,7 @@ import java.util.HexFormat;
 import java.util.Objects;
 
 /**
- * Exact requested metadata-only evolution of an accepted source.
+ * Exact requested schema evolution of an accepted source.
  * This intent is not an accepted manifest, physical field-ID proof, write authorization or retention grant.
  * A qualified producer and the ordinary publication barrier must separately prove the target before visibility.
  */
@@ -18,7 +18,7 @@ import java.util.Objects;
 public record SourceSchemaEvolutionIntent(String executionId, SourceSnapshot base, SourceTableState target,
         Change change) {
 
-    public sealed interface Change permits RenameColumn, DropColumn, AddNullableColumn {
+    public sealed interface Change permits RenameColumn, DropColumn, AddNullableColumn, ChangeColumnType {
         int fieldId();
     }
 
@@ -78,6 +78,34 @@ public record SourceSchemaEvolutionIntent(String executionId, SourceSnapshot bas
         }
     }
 
+    /** A rewrite retires one physical field and allocates a fresh persistent ID at the same logical position. */
+    public record ChangeColumnType(int fieldId, String sourceName, byte[] arrowFieldSchema,
+            int allocatedFieldId) implements Change {
+        public ChangeColumnType {
+            if (fieldId < 0 || allocatedFieldId <= fieldId || !validText(sourceName)
+                    || RetainedLogicalRowIdentity.FIELD_NAME.equalsIgnoreCase(sourceName)
+                    || arrowFieldSchema == null || arrowFieldSchema.length == 0
+                    || arrowFieldSchema.length > 64 * 1024) {
+                throw new IllegalArgumentException("Type change requires the original field and a fresh allocation");
+            }
+            arrowFieldSchema = arrowFieldSchema.clone();
+        }
+
+        @Override public byte[] arrowFieldSchema() { return arrowFieldSchema.clone(); }
+
+        @Override
+        public boolean equals(Object other) {
+            return this == other || other instanceof ChangeColumnType that
+                    && fieldId == that.fieldId && allocatedFieldId == that.allocatedFieldId
+                    && sourceName.equals(that.sourceName) && Arrays.equals(arrowFieldSchema, that.arrowFieldSchema);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(fieldId, sourceName, allocatedFieldId, Arrays.hashCode(arrowFieldSchema));
+        }
+    }
+
     public SourceSchemaEvolutionIntent {
         Objects.requireNonNull(base);
         Objects.requireNonNull(target);
@@ -94,18 +122,27 @@ public record SourceSchemaEvolutionIntent(String executionId, SourceSnapshot bas
      * It is a reservation identifier, not a Native schema observation or grant.
      */
     public String fieldAllocationId() {
-        if (!(change instanceof AddNullableColumn addition)) {
-            throw new IllegalStateException("Only nullable-field addition reserves a new field identity");
+        if (change instanceof ChangeColumnType rewrite) {
+            return allocation("pangrova-source-type-rewrite-v1:" + rewrite.fieldId(),
+                    rewrite.allocatedFieldId(), rewrite.sourceName(), rewrite.arrowFieldSchema());
         }
+        if (change instanceof AddNullableColumn addition) {
+            return allocation("pangrova-source-nullable-field-allocation-v1",
+                    addition.fieldId(), addition.targetName(), addition.arrowFieldSchema());
+        }
+        throw new IllegalStateException("The selected operation does not reserve a new field identity");
+    }
+
+    private String allocation(String domain, int id, String name, byte[] schema) {
         var reference = base.reference();
         var digest = Sha256Digests.sha256();
-        for (String part : new String[] {"pangrova-source-nullable-field-allocation-v1", executionId,
+        for (String part : new String[] {domain, executionId,
             reference.deployment().catalog(), reference.deployment().incarnation(),
             Long.toString(reference.deployment().revision()), reference.tenant(), reference.tableId(),
             reference.datasetUri(), Long.toString(reference.generation()), reference.membershipId(),
             Long.toString(reference.version()), HexFormat.of().formatHex(reference.manifestSha256()),
-            Integer.toString(addition.fieldId()), addition.targetName(),
-            Sha256Digests.sha256Hex(addition.arrowFieldSchema()), HexFormat.of().formatHex(target.schemaSha256()),
+            Integer.toString(id), name,
+            Sha256Digests.sha256Hex(schema), HexFormat.of().formatHex(target.schemaSha256()),
             Sha256Digests.sha256Hex(target.payload())}) {
             Sha256Digests.updateUtf8Frame(digest, part);
         }

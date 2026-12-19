@@ -132,6 +132,76 @@ final class LanceSchemaEvolutionPlan {
         throw new IllegalArgumentException("Published schema differs from its original physical fence");
     }
 
+    static Declaration widen(LanceTableHandle table, ConnectorTableMetadata.Column column) {
+        var old = table.columns().stream().filter(value -> value.name().equals(column.name())).findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("Unknown Lance column"));
+        var replacement = LanceColumn.from(column);
+        if (old.type() != PangrovaType.INTEGER || replacement.type() != PangrovaType.BIGINT
+                || table.columns().stream().anyMatch(value -> value.type() != PangrovaType.INTEGER
+                        && value.type() != PangrovaType.BIGINT)
+                || table.rowCount() < 1
+                || table.rowCount() > org.pangrova.protocol.catalog.NativeDatasetMutationCodec.MAX_PHYSICAL_ROWS) {
+            throw new UnsupportedOperationException(
+                    "Published Lance type change requires an INTEGER to BIGINT widening on 1 to 4096 rows");
+        }
+        return new Declaration(table.columns().stream().map(value -> value.equals(old) ? replacement : value).toList(),
+                table.properties());
+    }
+
+    static SourceSchemaEvolutionIntent recoverWidening(SourceSchemaEvolutionIntent previous,
+            LanceCatalogStore.Snapshot base, ConnectorTableMetadata.Column column, Declaration next) {
+        if (!(previous.change() instanceof SourceSchemaEvolutionIntent.ChangeColumnType change)
+                || !change.sourceName().equals(column.name())
+                || !MessageDigest.isEqual(previous.target().payload(), intent(previous.executionId(), base,
+                        change, previous.target().schemaSha256(), next).target().payload())) {
+            throw new IllegalArgumentException("Type change differs from the original allocation");
+        }
+        return previous;
+    }
+
+    static SourceSchemaEvolutionIntent observeWidening(ConnectorSession session, NativeDatasetControlPlane control,
+            String executionId, LanceCatalogStore.Snapshot base, ConnectorTableMetadata.Column column,
+            Declaration next, int id, int allocated) {
+        var current = base.table().columns().stream().map(LanceColumn::metadata).toList();
+        var before = control.inputSchema(session, current, NativeDatasetSchemaProfile.STANDARD);
+        var after = control.inputSchema(session, next.columns().stream().map(LanceColumn::metadata).toList(),
+                NativeDatasetSchemaProfile.STANDARD);
+        var oldSchema = OriginalArrowInputAllocationCodec.openSchema(before.arrowSchemaIpc());
+        var newSchema = OriginalArrowInputAllocationCodec.openSchema(after.arrowSchemaIpc());
+        if (!MessageDigest.isEqual(before.physicalSchemaSha256(), base.table().schemaFence())
+                || !oldSchema.getCustomMetadata().equals(newSchema.getCustomMetadata())
+                || oldSchema.getFields().size() != current.size() || newSchema.getFields().size() != current.size()) {
+            throw new IllegalArgumentException("Type change requires the original ordered Arrow schema");
+        }
+        Field changed = null;
+        for (int i = 0; i < current.size(); i++) {
+            var original = oldSchema.getFields().get(i);
+            var target = newSchema.getFields().get(i);
+            if (!original.getName().equals(current.get(i).name()) || !target.getName().equals(original.getName())) {
+                throw new IllegalArgumentException("Type change moved a physical field");
+            }
+            if (original.getName().equals(column.name())) {
+                requireSignedField(original, 32);
+                requireSignedField(target, 64);
+                changed = target;
+            } else if (!original.equals(target)) {
+                throw new IllegalArgumentException("Type change altered an unrelated field");
+            }
+        }
+        if (changed == null) throw new IllegalArgumentException("Missing original field");
+        var change = new SourceSchemaEvolutionIntent.ChangeColumnType(id, column.name(),
+                new Schema(List.of(changed)).serializeAsMessage(), allocated);
+        return intent(executionId, base, change, after.physicalSchemaSha256(), next);
+    }
+
+    private static void requireSignedField(Field field, int width) {
+        if (!field.isNullable() || !field.getChildren().isEmpty() || !field.getMetadata().isEmpty()
+                || field.getDictionary() != null
+                || !field.getType().equals(new org.apache.arrow.vector.types.pojo.ArrowType.Int(width, true))) {
+            throw new IllegalArgumentException("Type change requires an ordinary nullable signed integer");
+        }
+    }
+
     static SourceSchemaEvolutionIntent observeNullableAddition(ConnectorSession session,
             NativeDatasetControlPlane control, String executionId, LanceCatalogStore.Snapshot accepted,
             ConnectorTableMetadata.Column column, int fieldId) {

@@ -228,7 +228,7 @@ SELECT * FROM lake_iceberg.sales.orders;
 | Insert-only `MERGE` | Conditional | Published ordinary S3 target with independent source and target reads |
 | `UPDATE` and matched `MERGE` | Conditional | Bounded replacements on published ordinary scalar S3 tables with no index or one eligible B-tree |
 | Column DDL before the first write | Yes | ADD, DROP, RENAME and exact CHANGE TYPE |
-| Published column DDL | Conditional | RENAME, DROP and nullable scalar ADD on exact managed S3 snapshots |
+| Published column DDL | Conditional | RENAME, DROP, nullable scalar ADD and bounded INTEGER to BIGINT on exact managed S3 snapshots |
 | Views | No | View creation and replacement are unsupported |
 | Maintenance | Conditional | `COMPACT` requires an independently qualified Worker deployment. `OPTIMIZE`, `VACUUM`, and local connector procedures are unavailable |
 | System tables | No | `$snapshots`, `$files`, and similar suffixes are not served |
@@ -618,9 +618,24 @@ ALTER TABLE records ALTER COLUMN payload TYPE BIGINT;
 INSERT INTO records VALUES (1, 10, 100);
 ```
 
-After the first publication, `ALTER COLUMN ... TYPE` is unsupported even if
-the table is empty. Managed Blob and realtime event tables keep their original
-schema from creation, including before the first write.
+After publication, an ordinary managed S3 table can widen a nullable
+`INTEGER` column to `BIGINT` when its single fragment contains one data file,
+1 to 4,096 rows and only ordinary signed INTEGER or BIGINT columns. Both the
+original file and the replacement must fit within 512 KiB. Indexes, deletion
+vectors, other casts and empty published tables are outside this operation.
+Managed Blob and realtime event tables retain their original column types.
+
+```sql
+CREATE TABLE counters (id BIGINT, reading INTEGER);
+INSERT INTO counters VALUES (1, 10);
+ALTER TABLE counters ALTER COLUMN reading TYPE BIGINT;
+INSERT INTO counters VALUES (2, 4294967297);
+```
+
+The replacement file is written under the original transaction identity and
+read back at its exact version before publication. The logical column keeps
+its position and receives a fresh physical field ID. Historical snapshots keep
+the original INTEGER data. Existing row IDs and row addresses are preserved.
 
 For an ordinary managed table on versioned S3, use the current table definition and
 a principal with ALTER and unfiltered, unmasked SELECT on the original user columns.

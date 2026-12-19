@@ -47,7 +47,8 @@ final class SchemaMutationDispatcher {
         var observationLease = leases.get();
         observationLease.requireCurrent().run();
         var observation = NativeSchemaMutationObservationCodec.bind(original, outputs.manifest(),
-                outputs.transaction(), observationLease.owner(), observationLease.epoch(), observationLease.deadline());
+                outputs.transaction(), outputs.data(), observationLease.owner(), observationLease.epoch(),
+                observationLease.deadline());
         var response = client.call(observerEndpoint.apply(URI.create(original.invocation().workerEndpoint())),
                 command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION, observation),
                 observationLease.deadline());

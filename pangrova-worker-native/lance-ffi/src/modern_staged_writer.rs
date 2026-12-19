@@ -537,7 +537,7 @@ impl ModernStagedWriter {
     }
 }
 
-fn ordinary_column_map(fields: &[i32], columns: &[i32]) -> Result<BTreeMap<u32, u32>> {
+pub(crate) fn ordinary_column_map(fields: &[i32], columns: &[i32]) -> Result<BTreeMap<u32, u32>> {
     if fields.len() != columns.len() {
         return Err(Error::invalid_input(
             "Ordinary physical field map is incomplete",

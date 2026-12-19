@@ -186,6 +186,39 @@ class LanceSchemaEvolutionCandidateProofTest {
                 change, OLD_FIELDS, fields)).hasMessageContaining("retained field tree");
     }
 
+    @Test
+    void wideningReplacesExactlyOneOriginalObjectAndKeepsUnrelatedFieldIdentity() {
+        var fixture = fixture();
+        var source = fixture.intent().base();
+        var schema = new Schema(List.of(Field.nullable("key", new ArrowType.Int(64, true))));
+        var change = new SourceSchemaEvolutionIntent.ChangeColumnType(0, "key", schema.serializeAsMessage(), 7);
+        var intent = new SourceSchemaEvolutionIntent("rename", source, fixture.intent().target(), change);
+        var data = List.of(fixture.data().get(1));
+        var inputs = closure(data);
+        var seal = CatalogObjectMembership.verifyExact(SCOPE, inputs.selected(), inputs.receipts());
+        var accepted = new AcceptedSourceClosure(SourceRetentionIdentity.from(source.reference()),
+                fixture.baseManifest(), seal.objectCount(SCOPE), seal.digest(SCOPE));
+        var original = new ManifestEvidence(1, 3, OLD_SCHEMA, fixture.baseManifest(), FIELD_CODEC,
+                OLD_FIELDS.subList(0, 2));
+        var replacement = new FieldEvidence(7, -1, "key", Sha256Digests.sha256Hex("new semantics"));
+        var updated = new ManifestEvidence(2, 3, NEW_SCHEMA, fixture.target(), FIELD_CODEC,
+                List.of(replacement, OLD_FIELDS.get(1)));
+        var output = receipt("data/target.lance", "issued", 512, Sha256Digests.sha256Hex("new data"));
+        var proof = LanceSchemaEvolutionCandidateProof.verify(intent, fixture.reservation(),
+                new BaseObservation(original, accepted, closure(data)),
+                new CandidateObservation(updated, fixture.transaction(), change, closure(List.of(output))));
+        assertThat(proof.rewrittenData()).contains(output);
+        assertThat(proof.dataMembershipSha256()).isNotEqualTo(accepted.dataMembershipSha256());
+        for (var invalid : List.of(data, List.of(data.get(0), output), List.<ExactReceipt>of())) {
+            assertThatThrownBy(() -> LanceSchemaEvolutionCandidateProof.verify(intent, fixture.reservation(),
+                    new BaseObservation(original, accepted, closure(data)),
+                    new CandidateObservation(updated, fixture.transaction(), change, closure(invalid))))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> LanceSchemaEvolutionCandidateProof.requireRewriteLineage(change,
+                original.fields(), List.of(replacement, NEW_FIELDS.get(1)))).isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static Fixture fixture() {
         var deployment = new SourceCatalogDeployment("catalog", "incarnation", 1);
         var key = new SourceTableKey("tenant", new SchemaTableName("db", "table"));

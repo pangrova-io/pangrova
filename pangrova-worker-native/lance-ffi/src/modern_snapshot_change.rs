@@ -1417,7 +1417,7 @@ pub(crate) fn build_ordinary_rewrite(
     )
 }
 
-fn build_ordinary_change_with_mark(
+pub(crate) fn build_ordinary_change_with_mark(
     original: &Manifest,
     source_manifest_sha256: [u8; 32],
     operation: Operation,

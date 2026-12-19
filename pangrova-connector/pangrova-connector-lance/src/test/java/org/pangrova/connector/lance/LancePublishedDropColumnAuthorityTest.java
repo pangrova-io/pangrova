@@ -301,10 +301,10 @@ class LancePublishedDropColumnAuthorityTest {
         // Exclude them so a preserved intent compares equal across both schemas.
         String exclusions = historical
                 ? "'target_row_count'-'selected_row_ids'"
-                : "'target_row_count'-'selected_row_ids'-'field_arrow_schema'-'field_allocation_id'";
+                : "'target_row_count'-'selected_row_ids'-'field_arrow_schema'-'field_allocation_id'-'allocated_field_id'";
         try (var connection = source.getConnection(); var query = connection.prepareStatement(
                 "SELECT (to_jsonb(i)-" + exclusions + ")::text FROM " + table
-                        + " i WHERE execution_id=?")) {
+                        + " i WHERE execution_id=?" + (historical ? "" : " AND allocated_field_id IS NULL"))) {
             query.setString(1, executionId);
             try (var row = query.executeQuery()) {
                 assertThat(row.next()).isTrue();

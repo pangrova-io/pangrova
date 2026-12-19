@@ -150,6 +150,39 @@ class NativeDatasetMutationCodecTest {
     }
 
     @Test
+    void wideningRequiresFreshIdentitySignedTargetAndExactlyOneBoundedReplacement() throws Exception {
+        var source = source();
+        var field = Field.nullable("quality", new ArrowType.Int(64, true));
+        var wire = org.pangrova.protocol.v2.LanceChangeColumnType.newBuilder()
+                .setSourceName("quality").setFieldId(1).setAllocatedFieldId(8).setFieldAllocationId(CANDIDATE_INTENT)
+                .setArrowFieldSchema(ByteString.copyFrom(new Schema(List.of(field)).serializeAsMessage())).build();
+        var request = PrepareSchemaEvolutionRequest.newBuilder().setCatalog(CATALOG).setSecurity(SECURITY)
+                .setDatasetUri(ROOT).setVersion(3).setManifestSha256(source.getAcceptedSnapshot().getManifestSha256())
+                .setSource(source).setOperation(SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_CHANGE_COLUMN_TYPE)
+                .addColumnNames("quality").setChangeColumnType(wire).build();
+        var reopened = PrepareSchemaEvolutionRequest.parseFrom(request.toByteArray());
+        assertThat(NativeDatasetMutationCodec.requireRequest(reopened).version()).isEqualTo(3);
+        for (var wrong : List.of(wire.toBuilder().setSourceName("other"), wire.toBuilder().setAllocatedFieldId(1),
+                wire.toBuilder().setFieldAllocationId("invalid"), wire.toBuilder().setArrowFieldSchema(
+                        ByteString.copyFrom(new Schema(List.of(Field.nullable("quality",
+                                new ArrowType.Int(64, false)))).serializeAsMessage())))) {
+            assertThatThrownBy(() -> NativeDatasetMutationCodec.requireRequest(
+                    reopened.toBuilder().setChangeColumnType(wrong).build())).isInstanceOf(IllegalArgumentException.class);
+        }
+        var candidate = candidate(source);
+        var result = PrepareSchemaEvolutionResult.newBuilder().setCandidate(candidate)
+                .setManifestSha256(candidate.getSourceManifestSha256()).setNewVersion(4).setSdkJoined(true)
+                .setTransactionBytes(ByteString.copyFromUtf8("txn")).build();
+        assertThatThrownBy(() -> NativeDatasetMutationCodec.requireCandidate(request, result))
+                .isInstanceOf(IllegalArgumentException.class);
+        var full = result.toBuilder().setRewriteData(ByteString.copyFrom(new byte[512 * 1024])).build();
+        assertThat(NativeDatasetMutationCodec.requireCandidate(request, full)).isEqualTo(candidate);
+        assertThatThrownBy(() -> NativeDatasetMutationCodec.requireCandidate(request,
+                full.toBuilder().setRewriteData(ByteString.copyFrom(new byte[512 * 1024 + 1])).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void nullableAllocationRequiresOneBoundedArrowDeclarationWithTheOriginalNameAndOperation() {
         var source = source();
         var field = Field.nullable("quality", new ArrowType.Int(64, true));

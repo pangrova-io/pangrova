@@ -26,7 +26,8 @@ public final class NativeSchemaMutationObservationCodec {
 
     /** Bind only exact already verified original outputs, not latest object metadata. */
     public static ObserveSchemaMutationRequest bind(SourceSchemaMutationAuthority.Issued issued,
-            ExactReceipt manifest, ExactReceipt transaction, ExecutionOwnerIdentity owner, long epoch, long deadline) {
+            ExactReceipt manifest, ExactReceipt transaction, Optional<ExactReceipt> data,
+            ExecutionOwnerIdentity owner, long epoch, long deadline) {
         var result = issued.joined().orElseThrow();
         var manifestOutput = SourceMutationOutput.expected(issued, SourceMutationOutputKind.MANIFEST);
         var txnOutput = SourceMutationOutput.expected(issued, SourceMutationOutputKind.TRANSACTION);
@@ -34,13 +35,20 @@ public final class NativeSchemaMutationObservationCodec {
                 || !txnOutput.verified(transaction.revision(), transaction.sha256()).equals(transaction)) {
             throw new IllegalArgumentException("Observation differs from original verified SDK outputs");
         }
-        var request = ObserveSchemaMutationRequest.newBuilder().setPreparation(issued.request())
+        var builder = ObserveSchemaMutationRequest.newBuilder().setPreparation(issued.request())
                 .setJoinedResponseSha256(ProtocolChecksums.sha256(result.toByteArray()))
                 .setCandidateVersion(result.getNewVersion()).setExecutionOwner(owner)
                 .setControlEpoch(epoch).setDeadlineEpochMs(deadline)
                 .setCandidateManifest(NativeDatasetReadReceiptCodec.encodeObject(manifestOutput.root(), manifest))
-                .setCandidateTransaction(NativeDatasetReadReceiptCodec.encodeObject(txnOutput.root(), transaction))
-                .build();
+                .setCandidateTransaction(NativeDatasetReadReceiptCodec.encodeObject(txnOutput.root(), transaction));
+        data.ifPresent(receipt -> {
+            var output = SourceMutationOutput.expected(issued, SourceMutationOutputKind.DATA);
+            if (!output.verified(receipt.revision(), receipt.sha256()).equals(receipt)) {
+                throw new IllegalArgumentException("Rewrite observation differs from the joined DATA object");
+            }
+            builder.setCandidateData(NativeDatasetReadReceiptCodec.encodeObject(output.root(), receipt));
+        });
+        var request = builder.build();
         requireRequest(request);
         return request;
     }
@@ -58,6 +66,20 @@ public final class NativeSchemaMutationObservationCodec {
                 request.getDeadlineEpochMs(), request.getCandidateVersion(), request.getJoinedResponseSha256(),
                 request.getCandidateManifest(), request.getCandidateTransaction(),
                 preparation.getSource().getIntent()));
+        if (preparation.hasChangeColumnType() != request.hasCandidateData()) {
+            throw new IllegalArgumentException("Mutation output set differs from the original request");
+        }
+        if (request.hasCandidateData()) {
+            var data = NativeDatasetReadReceiptCodec.decodeObject(source.datasetUri(), request.getCandidateData());
+            data.toMembershipReceipt(new CatalogObjectMembership.Scope(source.exactRevisionScopeSha256(),
+                    source.datasetUri()));
+            if (!request.getCandidateData().getRelativePath().equals(
+                    SourceMutationOutput.rewritePath(preparation.getSource().getIntent()))
+                    || data.revision().sizeBytes() <= 0
+                    || data.revision().sizeBytes() > NativeDatasetMutationCodec.MAX_REWRITE_BYTES) {
+                throw new IllegalArgumentException("Invalid original rewrite path or size");
+            }
+        }
         return source;
     }
 
@@ -92,16 +114,32 @@ public final class NativeSchemaMutationObservationCodec {
         var candidateMembers = NativeMutationObservationFacts.required(source, result.getCandidate());
         var selected = original(source, request);
         var scope = new CatalogObjectMembership.Scope(source.exactRevisionScopeSha256(), source.datasetUri());
-        for (var members : List.of(baseMembers, candidateMembers)) {
-            var membership = CatalogObjectMembership.verifyExact(scope, members.iterator(),
-                    selected.objects().iterator());
-            if (!membership.digest(scope).equals(selected.completeMembershipSha256())) {
-                throw new IllegalArgumentException("Observed schema dependencies differ from accepted closure");
+        var membership = CatalogObjectMembership.verifyExact(scope, baseMembers.iterator(),
+                selected.objects().iterator());
+        if (!membership.digest(scope).equals(selected.completeMembershipSha256())) {
+            throw new IllegalArgumentException("Observed schema dependencies differ from accepted closure");
+        }
+        var replacement = CatalogObjectMembership.verifyExact(scope, candidateMembers.iterator(),
+                candidateReceipts(source, request, selected).iterator());
+        if (request.hasCandidateData()) {
+            if (base.rows() < 1 || base.rows() > preparation.getSource().getPhysicalRowBudget()
+                    || membership.objectCount(scope) != 1 || replacement.objectCount(scope) != 1
+                    || baseMembers.get(0).uri().equals(candidateMembers.get(0).uri())) {
+                throw new IllegalArgumentException("Rewrite requires a new single-file dependency");
             }
+        } else if (!replacement.digest(scope).equals(selected.completeMembershipSha256())) {
+            throw new IllegalArgumentException("Metadata-only schema change altered the accepted closure");
         }
         return new Observed(base, candidate,
                 NativeDatasetReadReceiptCodec.decodeObject(source.datasetUri(), result.getTransaction()), change,
                 baseMembers, candidateMembers);
+    }
+
+    private static List<ExactReceipt> candidateReceipts(AcceptedSourceSnapshot source,
+            ObserveSchemaMutationRequest request, NativeDatasetReadReceiptCodec.SelectedReadReceipts selected) {
+        return request.hasCandidateData()
+                ? List.of(NativeDatasetReadReceiptCodec.decodeObject(source.datasetUri(), request.getCandidateData()))
+                : selected.objects();
     }
 
     private static SourceSchemaEvolutionIntent.Change observedChange(
@@ -120,6 +158,12 @@ public final class NativeSchemaMutationObservationCodec {
             var field = result.getDropField();
             var change = new SourceSchemaEvolutionIntent.DropColumn(field.getFieldId(), field.getSourceName());
             LanceSchemaEvolutionCandidateProof.requireDropLineage(change, base.fields(), candidate.fields());
+            return change;
+        }
+        if (original.hasChangeColumnType() && result.hasChangeColumnType()
+                && original.getChangeColumnType().equals(result.getChangeColumnType())) {
+            var change = NativeDatasetMutationCodec.typeChange(original);
+            LanceSchemaEvolutionCandidateProof.requireRewriteLineage(change, base.fields(), candidate.fields());
             return change;
         }
         if (original.hasAddNullableField() && result.hasAddNullableField()
@@ -147,6 +191,13 @@ public final class NativeSchemaMutationObservationCodec {
                         ProtocolChecksums.sha256(issued.joined().orElseThrow().toByteArray()))) {
             throw new IllegalArgumentException("Observation belongs to another durable original response");
         }
+        if (request.hasCandidateData()) {
+            var expected = SourceMutationOutput.expected(issued, SourceMutationOutputKind.DATA);
+            var data = NativeDatasetReadReceiptCodec.decodeObject(expected.root(), request.getCandidateData());
+            if (!expected.verified(data.revision(), data.sha256()).equals(data)) {
+                throw new IllegalArgumentException("Observed DATA differs from the original joined operation");
+            }
+        }
         var observed = observe(request, result);
         var source = requireRequest(request);
         var selected = original(source, request);
@@ -161,6 +212,7 @@ public final class NativeSchemaMutationObservationCodec {
                 new BaseObservation(observed.base(), closure,
                         new Closure(observed.baseMembers().iterator(), selected.objects().iterator())),
                 new CandidateObservation(observed.candidate(), observed.transaction(), observed.change(),
-                        new Closure(observed.candidateMembers().iterator(), selected.objects().iterator())));
+                        new Closure(observed.candidateMembers().iterator(),
+                                candidateReceipts(source, request, selected).iterator())));
     }
 }
