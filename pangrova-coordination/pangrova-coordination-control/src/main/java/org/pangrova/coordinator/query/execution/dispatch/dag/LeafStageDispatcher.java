@@ -731,7 +731,7 @@ final class LeafStageDispatcher {
             var request = stampMaterialization(input.execution(), TaskRequestFactory.buildDmlWriteRequest(
                     new TaskRequestFactory.DmlWriteTask(
                             input.session(), prepared.stagePlan(),
-                            dmlResourceGrant(limit), sources, taskBindings,
+                            dmlResourceGrant(input, limit), sources, taskBindings,
                             taskSplits, input.writeConfig(),
                             taskTimeoutSeconds, attempt)));
             input.synchronousInsert().ifPresent(proof -> proof.requireTask(request.taskRequest()));
@@ -770,13 +770,11 @@ final class LeafStageDispatcher {
                 : request;
     }
 
-    private static org.pangrova.protocol.v2.StageResourceGrant dmlResourceGrant(
-            org.pangrova.protocol.v2.StageResourceGrant limit) {
-        long memory = Math.min(limit.getNativeMemoryBytes(), MAX_DML_MEMORY_BYTES);
-        return limit.toBuilder()
-                .setNativeMemoryBytes(memory)
-                .setCandidateBytes(Math.min(limit.getCandidateBytes(), memory))
-                .build();
+    private static StageResourceGrant dmlResourceGrant(LeafDispatch input, StageResourceGrant limit) {
+        long heap = input.execution() instanceof StageExecutionContext.Live live
+                ? live.sdkWrite().map(plan -> plan.workerHeapBytes()).orElse(0L) : 0L;
+        return org.pangrova.coordinator.scheduler.placement.TaskMemoryGrant.forWrite(
+                limit, heap, MAX_DML_MEMORY_BYTES);
     }
 
     void populateDispatchRecords(

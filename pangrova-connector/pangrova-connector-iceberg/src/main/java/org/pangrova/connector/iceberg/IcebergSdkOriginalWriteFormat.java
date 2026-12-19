@@ -31,6 +31,10 @@ import java.util.UUID;
 /** Actual SDK implementation of the independent private issued APPEND/OVERWRITE role. */
 @Internal
 public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWriteFormat {
+    @Override public long requiredWorkerHeapBytes() {
+        return IcebergIssuedWorkerResources.requiredHeapBytes();
+    }
+
     @Override public boolean supportsInitialSeed(
             org.pangrova.connector.api.metadata.table.ConnectorTableMetadata definition) {
         return IcebergInitialMetadata.supports(definition);

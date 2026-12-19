@@ -26,6 +26,9 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTrans
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergOriginalSdkWriteFormat;
+import org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt;
+import org.pangrova.protocol.catalog.IcebergEmptyAppendReceipt;
+import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 import org.pangrova.protocol.catalog.IcebergOriginalWriteIntent;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
@@ -107,7 +110,8 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
         var current = current(descriptor, tenant);
         var selected = parent(current, tenant, handle, OptionalLong.empty());
         return new OriginalSdkWritePlan(owner, tenant, output.toByteString(), request ->
-                unchecked(format -> format.allocateWorker(request, selected.declaration(), selected.parent())));
+                unchecked(format -> format.allocateWorker(request, selected.declaration(), selected.parent())),
+                false, unchecked(IcebergOriginalSdkWriteFormat::requiredWorkerHeapBytes));
     }
 
     IcebergOriginalReadExchange readExchange(Function<String, SubmitTaskRequest> requests,
@@ -333,27 +337,43 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
     public void verifySelectedWriteReceipt(CatalogDescriptor descriptor, String tenant,
             ConnectorOutputTableHandle handle, TaskRequest original,
             org.pangrova.protocol.rest.data.WriteResultDescriptor result) {
-        if (!"INSERT".equals(handle.writeMode())) return;
         if (!qualifies(descriptor, tenant) || !handle.requiresOriginalSdkPublication() || original == null
                 || original.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE
-                || !"INSERT".equals(original.getExecutionOptions().getWrite().getWriteMode())
+                || !handle.writeMode().equals(original.getExecutionOptions().getWrite().getWriteMode())
+                || !tenant.equals(original.getSecurity().getTenantId())
+                || !CatalogExecutionBindingFactory.from(descriptor).equals(original.getExecutionOptions().getWrite()
+                        .getOutputBinding().getConnector().getCatalog())
                 || result == null || !result.commitFragments().isEmpty()) {
-            throw new IllegalArgumentException("Selected original Iceberg APPEND requires its exact task receipt");
+            throw new IllegalArgumentException("Selected Iceberg write requires its exact original task");
         }
+        var allocation = reopenTask(original).allocation();
+        var table = handle.targetTable().orElseThrow();
+        var identity = handle.tableIdentity().filter(value ->
+                ConnectorFormat.ICEBERG.formatName().equals(value.format())).orElseThrow();
+        if (!allocation.tableUuid().equals(UUID.fromString(identity.formatTableUuid()))
+                || !allocation.scope().tableRoot().equals(identity.location())
+                || !allocation.schema().equals(table.schema()) || !allocation.table().equals(table.table())
+                || allocation.baseSnapshot() != handle.writeBaseSnapshotId().orElseThrow()) {
+            throw new IllegalArgumentException("Selected Iceberg write differs from its original table or snapshot");
+        }
+        var operation = switch (handle.writeMode()) {
+            case "INSERT" -> IcebergPublicationOperation.APPEND;
+            case "OVERWRITE" -> IcebergPublicationOperation.WHOLE_TABLE_OVERWRITE;
+            default -> throw new IllegalArgumentException("Unsupported original Iceberg write");
+        };
         byte[] metadata = result.commitMetadata();
-        var operation = org.pangrova.protocol.catalog.enums.IcebergPublicationOperation.APPEND;
-        org.pangrova.protocol.v2.TaskAdmissionSealRequest sealed;
-        if (org.pangrova.protocol.catalog.IcebergEmptyAppendReceipt.isEnvelope(metadata)) {
-            var receipt = org.pangrova.protocol.catalog.IcebergEmptyAppendReceipt.decode(metadata);
-            receipt.requireOperation(operation);
-            sealed = receipt.seal();
-        } else {
-            var receipt = org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt.decode(metadata);
-            receipt.requireOperation(operation);
-            sealed = receipt.seal();
+        if (metadata == null || metadata.length == 0) {
+            throw new IllegalArgumentException("Missing selected Iceberg write receipt");
         }
-        if (!org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(original).equals(sealed)) {
-            throw new IllegalArgumentException("Selected Iceberg APPEND receipt differs from its original task");
+        if (IcebergEmptyAppendReceipt.isEnvelope(metadata)) {
+            if (operation != IcebergPublicationOperation.APPEND
+                    || !java.util.Arrays.equals(metadata, IcebergEmptyAppendReceipt.issued(allocation).encode())) {
+                throw new IllegalArgumentException("Empty Iceberg receipt differs from its original allocation");
+            }
+        } else {
+            var receipt = IcebergWorkerWriteReceipt.decode(metadata);
+            receipt.requireOperation(operation);
+            receipt.requireAllocation(allocation);
         }
     }
 

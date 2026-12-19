@@ -225,6 +225,20 @@ Iceberg writes. Each task also requires its own durable admission. This
 role leaves CDC disabled. Missing all role arguments leaves the writer
 disabled. Partial arguments prevent startup.
 
+The original writer accepts unpartitioned Iceberg v2 Parquet tables.
+Before publication the Coordinator reconstructs the issued task allocation
+for each append or whole-table overwrite. A different table, base snapshot,
+tenant, operation or object allocation invalidates the selected receipt.
+An empty append must carry the exact issued empty receipt. Each writer
+reserves 68 MiB of the admitted task memory for the SDK metadata decoder
+and four read windows. The remaining budget must cover the Native writer
+and the serialized output queue.
+
+A query that selected the empty table before its first append keeps that
+empty view only while the original CREATE reservation and table identity
+are retained. New reads select the published snapshot. The retained empty
+view cannot be used as the current parent of another append.
+
 ## Authoritative Paimon writes
 
 To enable issued SDK writes on an active Paimon serving catalog with

@@ -21,13 +21,28 @@ public final class TaskMemoryGrant {
                 .setShuffleBufferBytes(buffer);
     }
 
+    /** Split an admitted writer budget without borrowing from shuffle or adding unreserved capacity. */
+    public static StageResourceGrant forWrite(StageResourceGrant grant, long requiredHeap, long maxNative) {
+        if (requiredHeap < 0 || maxNative <= 0 || grant.getJvmHeapBytes() < 0) {
+            throw new IllegalArgumentException("Invalid writer memory bounds");
+        }
+        long heap = Math.max(requiredHeap, grant.getJvmHeapBytes());
+        long transfer = heap - grant.getJvmHeapBytes();
+        if (grant.getNativeMemoryBytes() <= transfer) {
+            throw new IllegalArgumentException("Worker budget cannot fund SDK heap and Native writer");
+        }
+        long nativeBytes = Math.min(maxNative, grant.getNativeMemoryBytes() - transfer);
+        return grant.toBuilder().setNativeMemoryBytes(nativeBytes).setJvmHeapBytes(heap)
+                .setCandidateBytes(Math.min(grant.getCandidateBytes(), nativeBytes)).build();
+    }
+
     /** Returns the complete byte charge for placement and in-flight accounting. */
     public static long totalBytes(StageResourceGrant grant) {
         long nativeBytes = grant.getNativeMemoryBytes();
         long bufferBytes = grant.getShuffleBufferBytes();
-        if (nativeBytes < 0 || bufferBytes < 0) {
+        if (nativeBytes < 0 || bufferBytes < 0 || grant.getJvmHeapBytes() < 0) {
             throw new IllegalArgumentException("Task memory grant exceeds signed byte accounting");
         }
-        return Math.addExact(nativeBytes, bufferBytes);
+        return Math.addExact(Math.addExact(nativeBytes, bufferBytes), grant.getJvmHeapBytes());
     }
 }

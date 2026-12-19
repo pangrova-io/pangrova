@@ -128,6 +128,12 @@ final class IcebergOriginalAppendCohortFixture {
                             .isEqualTo(input.isEmpty());
                     runtime.verifySelectedWriteReceipt(descriptor, "tenant", handle, original.request(),
                             new org.pangrova.protocol.rest.data.WriteResultDescriptor(winner, List.of()));
+                    if (!winners.isEmpty()) {
+                        var stale = new org.pangrova.protocol.rest.data.WriteResultDescriptor(winners.get(0), List.of());
+                        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                                runtime.verifySelectedWriteReceipt(descriptor, "tenant", handle, original.request(), stale))
+                                .isInstanceOf(IllegalArgumentException.class);
+                    }
                     finish(taskJournal, planned, original, "FINISHED");
                     winners.add(winner);
                 }

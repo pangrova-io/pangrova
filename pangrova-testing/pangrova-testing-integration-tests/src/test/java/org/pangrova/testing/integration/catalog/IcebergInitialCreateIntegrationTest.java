@@ -156,6 +156,7 @@ public final class IcebergInitialCreateIntegrationTest {
             assertThat(output.requiresOriginalSdkPublication()).isTrue();
             assertThat(output.writeBaseSnapshotId().orElseThrow()).isEqualTo(-1);
             assertThat(output.tableIdentity().orElseThrow().formatTableUuid()).isEqualTo(empty.uuid());
+            var originalSeed = host.initialIcebergWriteSeed(key).orElseThrow();
             var captured = IcebergOriginalEmptyReadFixture.capture(connector, session, key.table());
             var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), seed.identity().tableRoot());
             var appendRoles = new PluginConnectorHandleFactory(parent, ignored -> "fixture",
@@ -169,6 +170,7 @@ public final class IcebergInitialCreateIntegrationTest {
             } finally {
                 appendRoles.shutdown();
             }
+            assertThat(host.retainedIcebergInitialSeed(key)).contains(originalSeed);
             IcebergOriginalEmptyReadFixture.verifyAfterFirstAppend(connector, session, key.table(), captured);
         } finally {
             connector.shutdown();

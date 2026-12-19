@@ -35,6 +35,20 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * workers are excluded.
  */
 class DefaultWorkerSelectorMemoryFitTest {
+    @org.junit.jupiter.api.Test
+    void sdkHeapComesFromTheWriterBudgetAndKeepsTheOutputQueue() {
+        var limit = TaskMemoryGrant.serializedOutput(128L << 20).setCandidateBytes(80L << 20).build();
+        var writer = TaskMemoryGrant.forWrite(limit, 68L << 20, 256L << 20);
+        assertThat(writer.getJvmHeapBytes()).isEqualTo(68L << 20);
+        assertThat(writer.getNativeMemoryBytes()).isEqualTo(28L << 20);
+        assertThat(writer.getCandidateBytes()).isEqualTo(28L << 20);
+        assertThat(writer.getShuffleBufferBytes()).isEqualTo(32L << 20);
+        assertThat(TaskMemoryGrant.totalBytes(writer)).isEqualTo(TaskMemoryGrant.totalBytes(limit));
+        assertThat(TaskMemoryGrant.forWrite(writer, 68L << 20, 256L << 20)).isEqualTo(writer);
+        assertThatThrownBy(() -> TaskMemoryGrant.forWrite(limit, 96L << 20, 256L << 20))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
 
     private static final long MIN_TASK_MEMORY_BYTES = 64L * 1024 * 1024;
 

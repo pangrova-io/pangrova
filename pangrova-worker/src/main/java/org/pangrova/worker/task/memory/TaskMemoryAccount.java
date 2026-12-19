@@ -42,10 +42,11 @@ public final class TaskMemoryAccount {
         return request.taskRequest().getResourceGrant().getNativeMemoryBytes();
     }
 
-    /** Qualified JVM compaction uses a complete up-front working-set reservation, not Native growth. */
+    /** Qualified SDK writing and JVM compaction use a complete up-front working-set reservation, not Native growth. */
     public long requestedJvmHeapReservationBytes() {
-        if (request.taskRequest().getTaskKind()
-                == org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE) {
+        var kind = request.taskRequest().getTaskKind();
+        if (kind == org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE
+                || kind == org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE) {
             return request.taskRequest().getResourceGrant().getJvmHeapBytes();
         }
         return 0;
@@ -57,7 +58,7 @@ public final class TaskMemoryAccount {
 
     long takeReservedJvmHeap() { return reservedJvmHeap.getAndSet(0); }
 
-    String jvmReservationKey() { return "compact-heap:" + taskId; }
+    String jvmReservationKey() { return "task-heap:" + taskId; }
 
     String bufferReservationKey() { return "buffer:" + taskId; }
 

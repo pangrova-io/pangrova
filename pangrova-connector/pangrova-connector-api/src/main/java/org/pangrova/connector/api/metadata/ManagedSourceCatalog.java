@@ -41,6 +41,9 @@ public interface ManagedSourceCatalog {
         return Optional.empty();
     }
 
+    /** Recheck a previously captured empty read against its original durable CREATE ownership. */
+    Optional<IcebergInitialWriteSeed> retainedIcebergInitialSeed(SourceTableKey key);
+
     /** Records an exact Dataset owner without mutating SDK metadata or granting object deletion. */
     default void pinIcebergRetainedOwner(SourceTableKey key, RetainedIcebergSnapshot.Identity publication,
             org.pangrova.connector.api.index.SnapshotPinOwner owner) {

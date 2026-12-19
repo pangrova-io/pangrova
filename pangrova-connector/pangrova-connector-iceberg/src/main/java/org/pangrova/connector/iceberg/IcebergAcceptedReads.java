@@ -68,7 +68,17 @@ final class IcebergAcceptedReads {
     Optional<org.pangrova.connector.api.metadata.IcebergInitialWriteSeed> initialWriteSeed(
             ConnectorSession session, IcebergTableHandle handle) {
         if (handle.snapshotId().isPresent()) return Optional.empty();
-        var selected = initialWriteSeed(session, new SchemaTableName(handle.schemaName(), handle.tableName()));
+        var name = new SchemaTableName(handle.schemaName(), handle.tableName());
+        var selected = authority.flatMap(owner -> {
+            var key = sessionKey(session, owner, name);
+            var retained = owner.retainedIcebergInitialSeed(key);
+            retained.ifPresent(seed -> {
+                if (!seed.key().equals(key) || !owner.deployment().equals(seed.catalog().deployment())) {
+                    throw new SecurityException("Iceberg empty read belongs to a different deployment");
+                }
+            });
+            return retained;
+        });
         selected.ifPresent(seed -> {
             if (!seed.tableRoot().equals(handle.tableLocation())
                     || !seed.metadataUri().equals(handle.metadataFileLocation())) {
@@ -186,6 +196,13 @@ final class IcebergAcceptedReads {
     }
 
     Optional<RetainedIcebergSnapshot> lookup(ConnectorSession session, IcebergTableHandle handle) {
+        // Never resolve a captured empty CREATE handle to the latest positive snapshot.
+        if (handle.snapshotId().isEmpty() && initialWriteSeed(session, handle).isPresent()) {
+            if (handle.properties().containsKey(MEMBERSHIP_PROPERTY)) {
+                throw new IllegalArgumentException("An empty CREATE cannot carry positive snapshot membership");
+            }
+            return Optional.empty();
+        }
         var selected = lookup(session, new SchemaTableName(handle.schemaName(), handle.tableName()),
                 handle.snapshotId().stream().mapToLong(Long::longValue).findFirst());
         String expected = handle.properties().get(MEMBERSHIP_PROPERTY);
@@ -237,12 +254,12 @@ final class IcebergAcceptedReads {
 
     private void requireSeedRetained(ConnectorSession caller,
             org.pangrova.connector.api.metadata.IcebergInitialWriteSeed seed) {
-        var current = initialWriteSeed(caller, seed.key().table());
-        if (current.isPresent() && current.orElseThrow().equals(seed)) return;
-        var head = lookup(caller, seed.key().table(), OptionalLong.empty()).orElseThrow();
-        if (!head.tableUuid().equals(seed.tableUuid()) || !head.tableRoot().equals(seed.tableRoot())
-                || !head.catalog().deployment().equals(seed.catalog().deployment())
-                || !seed.metadata().equals(head.members().get(seed.metadataUri()))) {
+        // A later snapshot need not list the original empty metadata. Its CREATE
+        // reservation is the authority for a read that was captured before the first append.
+        var owner = authority.orElseThrow();
+        if (!sessionKey(caller, owner, seed.key().table()).equals(seed.key())
+                || !owner.deployment().equals(seed.catalog().deployment())
+                || owner.retainedIcebergInitialSeed(seed.key()).filter(seed::equals).isEmpty()) {
             throw new IllegalStateException("Original Iceberg empty view lost its retained seed");
         }
     }

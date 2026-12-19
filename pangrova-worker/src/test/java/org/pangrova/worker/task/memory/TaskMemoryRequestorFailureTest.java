@@ -27,6 +27,33 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class TaskMemoryRequestorFailureTest {
 
     @Test
+    void issuedWriterReservesAndReleasesHeapSeparatelyFromNativeAndOutput() {
+        var arbitrator = new MemoryArbitrator(256, 0);
+        var node = new RootMemoryPool("root", 256).createNodePool("node", 256);
+        var requestor = new TaskMemoryRequestor(arbitrator, node);
+        var request = CanonicalTaskRequestTestFixture.builder(
+                        "writer", "write-query", 1, 0, TaskKind.TASK_KIND_WRITE, new byte[0])
+                .setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
+                        .setGrantId("writer:grant").setNativeMemoryBytes(80).setShuffleBufferBytes(32)
+                        .setJvmHeapBytes(68).setCpuSlots(1))
+                .build();
+        var account = new TaskMemoryAccount("writer", SubmitTaskRequest.from(request));
+        requestor.requestMemoryForTask(account);
+        requestor.requestBufferMemory(account);
+        assertThat(account.reservedJvmHeap()).isEqualTo(68);
+        assertThat(account.requestedNativeMemoryBytes()).isEqualTo(80);
+        assertThat(arbitrator.getUsedMemory()).isEqualTo(100);
+        assertThat(node.getUsedBytes()).isEqualTo(100);
+        requestor.releaseTaskMemory(account);
+        requestor.releaseTaskMemory(account);
+        assertThat(node.getUsedBytes()).isEqualTo(32);
+        requestor.releaseBufferMemory(account);
+        assertThat(node.getUsedBytes()).isZero();
+        assertThat(arbitrator.getUsedMemory()).isZero();
+        assertThat(node.getDoubleReleaseCount()).isZero();
+    }
+
+    @Test
     void spillFailureReleasesThePendingNativeAndNodeReservation() {
         var fixture = new AllocationFixture(new MemoryArbitrator(100, 0));
         var cause = new IOException("spill volume unavailable");

@@ -19,15 +19,19 @@ public final class OriginalSdkWritePlan {
     private final boolean singleWriter;
     private String singleOriginalAllocation;
 
-    /** Creates a write plan bound to its original execution, tenant and connector output. */
-    public OriginalSdkWritePlan(ExecutionAnchor owner, String tenant, ByteString output,
-            Function<TaskRequest, OriginalSdkWriteAdmission> allocation) {
-        this(owner, tenant, output, allocation, false);
-    }
+    private final long workerHeapBytes;
 
     /** A format-owned immutable single-writer declaration retains its ordinary original task policy. */
     public OriginalSdkWritePlan(ExecutionAnchor owner, String tenant, ByteString output,
             Function<TaskRequest, OriginalSdkWriteAdmission> allocation, boolean singleWriter) {
+        this(owner, tenant, output, allocation, singleWriter, 0);
+    }
+
+    /** Bind a connector's JVM working set to every writer in this query. */
+    public OriginalSdkWritePlan(ExecutionAnchor owner, String tenant, ByteString output,
+            Function<TaskRequest, OriginalSdkWriteAdmission> allocation, boolean singleWriter, long workerHeapBytes) {
+        if (workerHeapBytes < 0) throw new IllegalArgumentException("Negative SDK worker heap");
+        this.workerHeapBytes = workerHeapBytes;
         this.singleWriter = singleWriter;
         this.owner = Objects.requireNonNull(owner);
         this.tenant = Objects.requireNonNull(tenant);
@@ -37,6 +41,8 @@ public final class OriginalSdkWritePlan {
             throw new IllegalArgumentException("Expected tenant and exact SDK output");
         }
     }
+
+    public long workerHeapBytes() { return workerHeapBytes; }
 
     void requireQuery(String queryId, String tenantId) {
         if (!owner.executionId().equals(queryId) || !tenant.equals(tenantId)) {

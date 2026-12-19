@@ -15,6 +15,9 @@ import java.util.Objects;
 /** Explicit private original SDK write role. Iceberg SDK classes remain inside the format loader. */
 @Internal
 public interface IcebergOriginalSdkWriteFormat {
+    /** JVM workspace reserved per issued writer before its task seal is calculated. */
+    long requiredWorkerHeapBytes();
+
     /** Existing ordinary DDL for other shapes is not implicitly promoted to the original seed role. */
     default boolean supportsInitialSeed(org.pangrova.connector.api.metadata.table.ConnectorTableMetadata definition) {
         return false;

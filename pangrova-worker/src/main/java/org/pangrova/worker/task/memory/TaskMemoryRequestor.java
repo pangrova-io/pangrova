@@ -16,7 +16,7 @@ public final class TaskMemoryRequestor {
         this.nodePool = nodePool;
     }
 
-    /** Reserves the complete JVM working set for a compaction stage. */
+    /** Reserves the complete JVM working set for an admitted SDK write or compaction stage. */
     public void requestMemoryForTask(TaskMemoryAccount account) {
         long bytes = account.requestedJvmHeapReservationBytes();
         if (bytes > 0) {

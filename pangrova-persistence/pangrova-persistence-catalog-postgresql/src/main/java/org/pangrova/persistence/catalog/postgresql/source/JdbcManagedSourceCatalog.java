@@ -1375,6 +1375,13 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
+    public Optional<org.pangrova.connector.api.metadata.IcebergInitialWriteSeed> retainedIcebergInitialSeed(
+            SourceTableKey key) {
+        return transaction(c -> JdbcIcebergInitialSeedReads.historical(c, deployment, key)
+                .map(JdbcIcebergInitialSeedReads.Seed::view));
+    }
+
+    @Override
     public Optional<org.pangrova.connector.api.metadata.IcebergInitialWriteSeed> initialIcebergWriteSeed(
             SourceTableKey key) {
         return transaction(c -> JdbcIcebergInitialSeedReads.current(c, deployment, key)

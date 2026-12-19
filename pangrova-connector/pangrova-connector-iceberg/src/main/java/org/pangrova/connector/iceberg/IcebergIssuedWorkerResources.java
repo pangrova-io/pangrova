@@ -25,6 +25,11 @@ import java.util.Objects;
 final class IcebergIssuedWorkerResources implements ConnectorPageSinkProvider {
     private static final int WINDOW_BYTES = 1024 * 1024;
     private static final int STREAMS = 4;
+
+    static long requiredHeapBytes() {
+        return Math.addExact(IcebergPublicationMetadata.MAX_METADATA_BYTES, (long) WINDOW_BYTES * STREAMS);
+    }
+
     private final TaskRequest request;
     private final OriginalSdkWriteAdmission.Iceberg original;
     private final IcebergOutputTableHandle handle;
@@ -83,9 +88,7 @@ final class IcebergIssuedWorkerResources implements ConnectorPageSinkProvider {
         long effective = Math.min(IcebergReservedFileIO.Limits.boundedSpool(configuredSpool, grant.getSpillBytes()),
                 Math.min(write, read - input));
         // The existing bounded metadata decoder and its active read windows must both fit this task.
-        long metadataWorkspace = Math.addExact(
-                IcebergPublicationMetadata.MAX_METADATA_BYTES, (long) WINDOW_BYTES * STREAMS);
-        if (input > read || effective <= 0 || metadataWorkspace > grant.getJvmHeapBytes()) {
+        if (input > read || effective <= 0 || requiredHeapBytes() > grant.getJvmHeapBytes()) {
             throw new IllegalArgumentException("Original Iceberg task lacks its exact input and readback budget");
         }
         return new IcebergReservedFileIO.Limits(effective, effective, WINDOW_BYTES, STREAMS);
