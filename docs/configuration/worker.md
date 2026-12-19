@@ -164,6 +164,12 @@ published. Delivery is cooperative: the Worker reports `CANCELLED` only after th
 lease has actually closed, and a cancellation request is safe to repeat or to
 deliver while the lease is already being retired.
 
+In an isolated installation, the host and plugin must load the same
+Iceberg stage and Lance recorded planning interfaces. Keep the runtime
+and connector artifacts from the same release. The SDK implementations
+remain private to each connector. Discovery alone does not qualify a
+Worker for a stage.
+
 A Native rewrite role transfers its staged output through the object-store accessor
 providers installed in this Worker process. The deployment therefore owns one accessor
 factory, hands it to the stage backend, and retires it with that backend. Only the
