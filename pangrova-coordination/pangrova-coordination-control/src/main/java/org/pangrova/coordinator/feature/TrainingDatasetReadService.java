@@ -341,6 +341,13 @@ public final class TrainingDatasetReadService {
             return enrollRetainedRealtimeHistory(statement, caller, originalCommitExecutionId);
         }
 
+        /** Explicit mutation. A normal history read never changes the live source. */
+        public CompletionStage<HistoryBaseMerge> mergeBase(Key key, String manifestSha256, QuerySession caller) {
+            var role = requireHistoryRole();
+            return runDatasetMetadataQuery(caller, "REALTIME MERGE RETAINED BASE", submitMetadataWrite,
+                    (session, expiry) -> mergeOriginalHistory(key, manifestSha256, session, expiry, role));
+        }
+
         public CompletionStage<OpenedRealtimeHistoryStage> openStage(Key key, String manifestSha256,
                 Optional<DatasetPhysicalSplitPlan.Checkpoint> from, QuerySession caller) {
             return openRetainedRealtimeHistoryStage(key, manifestSha256, from, caller);
@@ -1040,6 +1047,49 @@ public final class TrainingDatasetReadService {
                             org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec.MAX_METADATA_BYTES);
                     return statements.publishRealtimeHistoryCandidate(key, session, planner, limits);
                 });
+    }
+
+    /** The response identifies the joined publication, never the upload or observation alone. */
+    public record HistoryBaseMerge(String executionId, long baseVersion, long publishedVersion, long rows) {}
+
+    private HistoryBaseMerge mergeOriginalHistory(Key key, String manifestSha256, QuerySession session,
+            Instant expiry, HistoryReadRole role) {
+        var maintenance = statements.authorizeHistoryMerge(key, session, manifestSha256);
+        var history = maintenance.history();
+        var planner = historyPlanner(history.descriptor());
+        if (!(planner instanceof org.pangrova.protocol.catalog.RealtimeMergeAuthority.Publisher publisher)) {
+            throw new IllegalStateException("Realtime publication is unavailable on the retained deployment");
+        }
+        var selection = history.selection();
+        var grant = role.grant();
+        var placement = workerPlacement.get().bindStagePlacement(session.tenantId());
+        var worker = selectPageCandidate(placement, session.tenantId(), grant.physicalReadBytes(),
+                role::supports, candidate -> candidate.workerExecutionIdentity() != null,
+                resource -> resource.getNativeMemoryBytes() >= grant.nativeMemoryBytes());
+        var writer = new RealtimeEventHistoryAuthority.HistoryReadTarget(worker.workerId(),
+                worker.workerExecutionIdentity().toProto(), worker.capabilityInventory());
+        long horizon = history.read().version().definition().retentionUntil().toEpochMilli();
+        long deadline = Math.min(horizon,
+                Math.min(clock.instant().plus(timeout).toEpochMilli(), expiry.toEpochMilli()));
+        var limits = new NativeDatasetReadReceiptPort.ReadPlanningLimits(deadline,
+                NativeRealtimeHistoryReadCodec.MAX_METADATA_BYTES);
+        var columns = org.pangrova.connector.api.metadata.RealtimeCdcEventSchema.names();
+        var frozen = planner.observeRetainedRealtimeEventStage(history.connector(), selection, "", columns,
+                limits, grant, writer, horizon).orElseThrow(
+                        () -> new IllegalStateException("No original committed stage to materialize"));
+        if (!frozen.nextStageSha256().isEmpty()) {
+            throw new IllegalStateException("Realtime base maintenance requires exactly one retained stage");
+        }
+        var successor = maintenance.metadata().realtimeMergeTarget(history.connector(), selection.key(),
+                selection.base(), frozen.original().rows());
+        var admitted = recheckPageWorker(placement, worker, grant.physicalReadBytes()).grant();
+        if (admitted.getNativeMemoryBytes() < grant.nativeMemoryBytes()) {
+            throw new IllegalStateException("Realtime merge exceeds the current Worker memory grant");
+        }
+        var published = publisher.mergeRetainedBase(history.connector(), selection, frozen, successor, writer,
+                grant, limits);
+        return new HistoryBaseMerge(session.queryId(), selection.base().version(), published.table().version(),
+                published.table().rows());
     }
 
     private RealtimeEventHistoryAuthority.ReadPlanner historyPlanner(CatalogDescriptor descriptor) {

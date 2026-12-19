@@ -77,7 +77,7 @@ pb::LanceRealtimeHistoryObserveRequest request(const pb::RuntimeCommand& command
       value.stage().rows() > 0 && value.stage().rows() <= 10'000 &&
       value.observed_members_size() + 2 <= 256 && command.worker_local_storage_bindings_size() == 1);
   const auto& accepted = value.stage().accepted_base();
-  require(known(accepted) && accepted.has_catalog() && accepted.version() == 2 &&
+  require(known(accepted) && accepted.has_catalog() && (accepted.version() == 2 || accepted.version() == 3) &&
       accepted.dataset_uri().starts_with("s3://") && accepted.exact_revision_scope_sha256().size() == 32 &&
       !value.security().principal().empty() && !value.security().tenant_id().empty() &&
       accepted.tenant_id() == value.security().tenant_id());

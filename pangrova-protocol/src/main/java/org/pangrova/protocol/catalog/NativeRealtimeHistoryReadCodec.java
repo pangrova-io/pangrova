@@ -72,7 +72,7 @@ public final class NativeRealtimeHistoryReadCodec {
             CatalogExecutionBinding catalog) {
         requireStageExtent(stage);
         var source = SourceSnapshotCodec.decode(stage.getAcceptedBase(), catalog);
-        if (source.version() != 2 || !source.datasetUri().startsWith("s3://")
+        if ((source.version() != 2 && source.version() != 3) || !source.datasetUri().startsWith("s3://")
                 || !Sha256Digests.isSha256Hex(source.exactRevisionScopeSha256())) {
             throw new IllegalArgumentException("Original event history requires its exact qualified S3 base");
         }
@@ -198,6 +198,9 @@ public final class NativeRealtimeHistoryReadCodec {
         var manifest = requireManifest(source, wire.getManifest());
         var stage = decode(source, wire.getStage().getStagedFragment());
         var original = members(source, wire.getStage(), wire.getMembersList());
+        if (source.version() == 3) {
+            requireBaseMembers(source.version(), wire.getMembersList(), MAX_METADATA_BYTES - source.manifestSize());
+        }
         if (!Sha256Digests.equalSha256(cohort(source, original),
                 NativeDatasetReadReceiptCodec.digest(wire.getPhysicalCohortSha256()))) {
             throw new IllegalArgumentException("Retained history read differs from its exact physical membership");
@@ -220,16 +223,28 @@ public final class NativeRealtimeHistoryReadCodec {
             throw new IllegalArgumentException("Retained event observation differs from its original grant");
         }
         members(source, stage, request.getObservedMembersList());
-        var transactions = request.getObservedMembersList().stream()
+        requireBaseMembers(source.version(), request.getObservedMembersList(),
+                request.getMetadataBytes() - manifest.revision().sizeBytes());
+        return source;
+    }
+
+    static void requireBaseMembers(long version, List<LanceRealtimeHistoryPhysicalMember> roster,
+            long remainingMetadata) {
+        var transactions = roster.stream()
                 .filter(member -> member.getReceipt().getRelativePath().startsWith("_transactions/")).toList();
         if (transactions.size() != 1 || !transactions.get(0).getFormatMetadata()
                 || !transactions.get(0).getReceipt().getRelativePath().matches(
-                        "_transactions/1-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.txn")
+                        "_transactions/" + (version - 1)
+                            + "-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.txn")
                 || transactions.get(0).getReceipt().getRevision().getSizeBytes()
-                        > request.getMetadataBytes() - manifest.revision().sizeBytes()) {
+                        > remainingMetadata) {
             throw new IllegalArgumentException("Original realtime transaction requires its exact catalog receipt");
         }
-        return source;
+        var data = roster.stream().filter(item -> item.getReceipt().getRelativePath().startsWith("data/")).toList();
+        if (data.size() != (version == 2 ? 0 : 1) || data.stream().anyMatch(member -> member.getFormatMetadata()
+                || !member.getReceipt().getRelativePath().matches("data/[^/]+\\.lance"))) {
+            throw new IllegalArgumentException("Realtime history lacks its exact accepted base data");
+        }
     }
 
     private static void requireObservationOwner(LanceRealtimeHistoryObserveRequest request) {
@@ -253,7 +268,8 @@ public final class NativeRealtimeHistoryReadCodec {
                 || request.getMetadataBytes() > MAX_METADATA_BYTES || request.getNativeMemoryBytes() <= 0
                 || request.getNativeMemoryBytes() > MAX_DECODED_BYTES
                 || request.getPhysicalReadBytes() <= 0 || request.getPhysicalReadBytes() > MAX_READ_BYTES
-                || (!workerLocal && request.getObservedMembersCount() != 1)) {
+                || (!workerLocal && request.getObservedMembersCount()
+                    != request.getStage().getAcceptedBase().getVersion() - 1)) {
             throw new IllegalArgumentException("Retained event observation requires its original bounded query owner");
         }
     }

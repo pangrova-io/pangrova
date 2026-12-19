@@ -28,6 +28,7 @@
 #include "lance/NativeDatasetControl.h"
 #include "lance/NativeScalarIndexControl.h"
 #include "lance/NativeOfficialIndexControl.h"
+#include "lance/NativeRealtimeMergeControl.h"
 #include "lance/NativeRealtimeEventControl.h"
 #include "lance/NativeRealtimeHistoryControl.h"
 #include "command/flight/FlightServerRegistry.h"
@@ -1100,6 +1101,13 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
       resp = cmd.command_type() == proto::RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION
           ? NativeRealtimeEventControl::prepareInitialization(cmd, globalVeloxMemoryGovernor())
           : NativeRealtimeEventControl::observeInitialization(cmd);
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_REALTIME_MERGE:
+      if (executor_handle != 0) {
+        resp = errorResponse("Realtime merge requires its original Worker maintenance role");
+        break;
+      }
+      resp = lance::NativeRealtimeMergeControl::execute(cmd, globalVeloxMemoryGovernor());
       break;
     case proto::RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE:
       if (executor_handle != 0) {

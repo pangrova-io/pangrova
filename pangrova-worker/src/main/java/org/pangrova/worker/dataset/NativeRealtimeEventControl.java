@@ -7,6 +7,7 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.LanceRealtimeEventPublishRequest;
+import org.pangrova.protocol.v2.LanceRealtimeMergeRequest;
 import org.pangrova.protocol.v2.LanceRealtimeEventPublishResult;
 import org.pangrova.protocol.v2.LanceRealtimeEventStoreObserveRequest;
 import org.pangrova.protocol.v2.LanceRealtimeEventStoreObserveResult;
@@ -49,6 +50,7 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener allocation;
     private final OriginalProof authority;
+    private final NativeRealtimeMergeControl merge;
     private boolean closed;
 
     /** Uses the installed original registered proof and shared Native allocation owner. */
@@ -60,6 +62,8 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
         this.catalogs = Objects.requireNonNull(catalogs);
         this.allocation = Objects.requireNonNull(allocation);
         this.authority = Objects.requireNonNull(authority);
+        this.merge = new NativeRealtimeMergeControl(catalogs, allocation, authority, this::requireMergeFence,
+                tasks::scheduleControlCleanup);
     }
 
     /** No envelope, original-proof, catalog lease or resource grant can be supplied by a generic external caller. */
@@ -67,6 +71,19 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
         requireOriginalEnvelope(command);
         return publish ? publish(command, command.getPayload().unpack(LanceRealtimeEventPublishRequest.class))
                 : observe(command, command.getPayload().unpack(LanceRealtimeEventStoreObserveRequest.class));
+    }
+
+    synchronized byte[] executeMerge(RuntimeCommand command) throws InvalidProtocolBufferException {
+        requireOriginalEnvelope(command);
+        return merge.execute(command);
+    }
+
+    private void requireMergeFence(LanceRealtimeMergeRequest request) {
+        var plan = request.getPlan();
+        var worker = request.hasObserve() ? request.getObserve().getObserverWorkerId() : plan.getTargetWorkerId();
+        var identity = request.hasObserve() ? request.getObserve().getObserverWorker() : plan.getTargetWorker();
+        requireMaintenanceFence(plan.getExecutionId(), plan.getExecutionOwner(), plan.getControlEpoch(),
+                worker, identity, plan.getDeadlineEpochMs());
     }
 
     private void requireOriginalEnvelope(RuntimeCommand command) {
@@ -85,7 +102,7 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
         if (prepare) {
             var request = command.getPayload().unpack(PrepareRealtimeEventInitializationRequest.class);
             NativeRealtimeEventInitializationCodec.requireRequest(request);
-            requireInitializationFence(request.getExecutionId(), request.getExecutionOwner(), request.getControlEpoch(),
+            requireMaintenanceFence(request.getExecutionId(), request.getExecutionOwner(), request.getControlEpoch(),
                     request.getTargetWorkerId(), request.getTargetWorker(), request.getDeadlineEpochMs());
             authority.requireOriginal(command, request.getDeadlineEpochMs());
             var base = request.getSource().getAcceptedSnapshot();
@@ -101,7 +118,7 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
                     var result = response(command, response).getPayload()
                             .unpack(PrepareRealtimeEventInitializationResult.class);
                     NativeRealtimeEventInitializationCodec.requireCandidate(request, result);
-                    requireInitializationFence(request.getExecutionId(), request.getExecutionOwner(),
+                    requireMaintenanceFence(request.getExecutionId(), request.getExecutionOwner(),
                             request.getControlEpoch(), request.getTargetWorkerId(), request.getTargetWorker(),
                             request.getDeadlineEpochMs());
                     return response;
@@ -113,7 +130,7 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
         var request = command.getPayload().unpack(ObserveRealtimeEventInitializationRequest.class);
         NativeRealtimeEventInitializationCodec.requireObservationRequest(request);
         var original = request.getPreparation();
-        requireInitializationFence(original.getExecutionId(), request.getExecutionOwner(), request.getControlEpoch(),
+        requireMaintenanceFence(original.getExecutionId(), request.getExecutionOwner(), request.getControlEpoch(),
                 request.getTargetWorkerId(), request.getTargetWorker(), request.getDeadlineEpochMs());
         authority.requireOriginal(command, request.getDeadlineEpochMs());
         var base = original.getSource().getAcceptedSnapshot();
@@ -129,7 +146,7 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
                 var result = response(command, response).getPayload()
                         .unpack(ObserveRealtimeEventInitializationResult.class);
                 NativeRealtimeEventInitializationCodec.requireObservationResult(request, result);
-                requireInitializationFence(original.getExecutionId(), request.getExecutionOwner(),
+                requireMaintenanceFence(original.getExecutionId(), request.getExecutionOwner(),
                         request.getControlEpoch(), request.getTargetWorkerId(), request.getTargetWorker(),
                         request.getDeadlineEpochMs());
                 return response;
@@ -139,7 +156,7 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
         }
     }
 
-    private void requireInitializationFence(String executionId, org.pangrova.protocol.v2.ExecutionOwnerIdentity owner,
+    private void requireMaintenanceFence(String executionId, org.pangrova.protocol.v2.ExecutionOwnerIdentity owner,
             long epoch, String worker, WorkerExecutionIdentity identity, long deadline) {
         requireTarget(worker, identity, deadline);
         taskAuthority.verifyControlEpochForAdmission(epoch);
@@ -269,7 +286,7 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
         taskAuthority.verifyExecutionOwnerForControl(request.getExecutionId(), request.getCurrentOwner());
     }
 
-    private static byte[] callNative(RuntimeCommand command, CatalogControlLease lease) {
+    static byte[] callNative(RuntimeCommand command, CatalogControlLease lease) {
         return NativeRuntime.nativeCommand(0, command.toBuilder()
                 .addWorkerLocalStorageBindings(lease.storageBinding()).build().toByteArray());
     }
@@ -286,7 +303,8 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
             // The SDK diagnostic can contain object names or provider configuration.
             // Return only the local operation and the bounded protocol classification.
             String failure = response.hasError() && !response.getSuccess() && !response.hasPayload()
-                    && "native-realtime-event-control".equals(response.getError().getFailedComponent())
+                    && ("native-realtime-event-control".equals(response.getError().getFailedComponent())
+                        || "native-realtime-merge".equals(response.getError().getFailedComponent()))
                     ? response.getError().getErrorClass().name() : "INVALID_RESPONSE";
             throw new IllegalStateException("Original Native event outcome remains unconfirmed for "
                     + command.getCommandType().name() + " (" + failure + ")");
@@ -296,5 +314,6 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
 
     @Override public synchronized void close() {
         closed = true;
+        merge.close();
     }
 }

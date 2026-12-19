@@ -232,6 +232,15 @@ final class TaskDrainExecutor {
         }
     }
 
+    Runnable scheduleControlCleanup(long deadlineEpochMs, Runnable cleanup) {
+        var scheduler = cleanupExecutor;
+        if (draining || scheduler == null) throw new IllegalStateException("No active Worker cleanup owner");
+        long delay = Math.max(0, deadlineEpochMs - System.currentTimeMillis());
+        var timer = scheduler.scheduleWithFixedDelay(cleanup, delay, TimeUnit.SECONDS.toMillis(1),
+                TimeUnit.MILLISECONDS);
+        return () -> timer.cancel(false);
+    }
+
     void startPeriodicCleanup(
             ScheduledExecutorService executor,
             Duration retention,

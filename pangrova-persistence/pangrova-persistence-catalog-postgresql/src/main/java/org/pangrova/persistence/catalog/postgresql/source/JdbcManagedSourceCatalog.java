@@ -64,6 +64,7 @@ import org.pangrova.protocol.catalog.SourceMutationEvidence.Response;
 import org.pangrova.protocol.catalog.RealtimeEventInitializationEvidence;
 import org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority;
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
+import org.pangrova.protocol.catalog.RealtimeMergeAuthority;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
@@ -136,7 +137,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         org.pangrova.protocol.catalog.PaimonCompactionAuthority.Provider, IcebergCompactionAdmission.Provider,
         LanceCompactionAuthority, LanceCompactionAuthority.Provider, LanceOrdinaryFileAuthority,
         LanceScalarIndexAuthority, LanceOfficialIndexAuthority, SourceRealtimeEventInitializationAuthority,
-        RealtimeEventHistoryAuthority, StageFileSnapshotAuthority {
+        RealtimeEventHistoryAuthority, StageFileSnapshotAuthority, RealtimeMergeAuthority.Provider {
     private static final String HEAD_KEY = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
         + "AND schema_name=? AND table_name=?";
     private static final int RESERVATION_GENERATION_PARAMETER = 11;
@@ -3295,6 +3296,198 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         JdbcSourceObjectRegistrar.register(connection, deployment, reservation, prepared,
                 new SourceObjectPage(0, "", objects, inventory, true));
         return prepared;
+    }
+
+    /** Separately enrolled Worker maintenance; regular COMPACT cannot acquire a merge issuance. */
+    @Override
+    public RealtimeMergeAuthority realtimeMergeAuthority() {
+        return new RealtimeMerge();
+    }
+
+    private final class RealtimeMerge implements RealtimeMergeAuthority {
+        private <T> T withPlan(Generation generation, boolean create, SqlOperation<T> action) {
+            var plan = generation.preparation();
+            var owner = currentOwner.apply(plan.executionId());
+            return sourceMutationTransaction(plan.executionId(), generation.source(), owner, c -> {
+                JdbcRealtimeMergeCalls.requireLease(plan, owner);
+                var base = generation.source().table();
+                requireBase(head(c, base.key(), true), base);
+                guard.requireRealtimeMergeAuthority(c, plan.principal(), base.key(),
+                        generation.authorizationScope().toByteArray());
+                requireInput(c, generation);
+                var original = JdbcRealtimeMergeCalls.original(c, plan);
+                if (original.isEmpty()) {
+                    if (!create) throw new IllegalStateException("Missing original realtime merge enrollment");
+                    var reservation = generation.reservation();
+                    insertMutationReservation(c, reservation, owner);
+                    JdbcSourceExactClosures.enroll(c, deployment, reservation);
+                    JdbcRealtimeMergeCalls.register(c, generation);
+                } else {
+                    var stored = original.orElseThrow();
+                    if (!Arrays.equals(stored.scope(), generation.authorizationScope().toByteArray())
+                            || !Arrays.equals(stored.target(), generation.target().payload())) {
+                        throw new IllegalStateException("Realtime merge differs from its original target or scope");
+                    }
+                }
+                requireScopedReservation(c, generation.reservation());
+                if (!"PREPARING".equals(requireReservation(c, generation.reservation(), false))) {
+                    throw new IllegalStateException("Realtime merge has no pending publication");
+                }
+                return action.execute(c);
+            });
+        }
+
+        private void requireInput(Connection c, Generation generation) throws SQLException {
+            var selection = generation.selection();
+            var base = generation.source().reference();
+            var held = JdbcRetainedSourceSnapshotAuthority.byPublication(c, deployment,
+                    new JdbcRetainedSourceSnapshotAuthority.Hold(selection.key(), selection.owner(),
+                            RetainedSourceSnapshotOperation.VALIDATE),
+                    SourceRetentionIdentity.from(base), retainedReads());
+            var initialized = JdbcRealtimeEventAcceptedSource.initialized(c, deployment, base);
+            var original = new JdbcRetainedRealtimeEventStages.Selection(selection.key(), base, selection.owner(),
+                    selection.commitFingerprint(), selection.stream(), selection.checkpoint(), selection.source());
+            var page = JdbcRetainedRealtimeEventStages.read(c, original, "", 1);
+            if (!initialized.key().equals(selection.key()) || !sameReference(held.reference(), base)
+                    || !page.nextStageSha256().isEmpty() || page.stages().size() != 1) {
+                throw new IllegalStateException("Realtime merge must use the exact original singleton event stage");
+            }
+            var accepted = JdbcSourceExactClosures.accepted(c, base).orElseThrow();
+            generation.requireInput(retainedEventStage(page.stages().get(0)), initialized.transaction(),
+                    accepted.manifest());
+        }
+
+        @Override
+        public Issued issueCommand(Generation generation, Command command, String endpoint) {
+            command.requireGeneration(generation);
+            var owner = currentOwner.apply(command.executionId());
+            return withPlan(generation, command.preparing(), c ->
+                    JdbcRealtimeMergeCalls.issue(c, generation, command, endpoint, owner));
+        }
+
+        @Override
+        public void joinCommand(Generation generation, Reply reply) {
+            reply.command().requireGeneration(generation);
+            withPlan(generation, false, c -> {
+                JdbcRealtimeMergeCalls.join(c, generation, reply);
+                return null;
+            });
+        }
+
+        @Override
+        public void requireCommandProof(Command plan) {
+            var base = plan.source();
+            var owner = currentOwner.apply(plan.executionId());
+            transaction(c -> {
+                AuthorizationTransactionGate.lockPublication(c);
+                requireExecutionOwner(c, owner);
+                JdbcRealtimeMergeCalls.requireLease(plan, owner);
+                guard.requireCatalog(c, base.tenant());
+                var key = JdbcRealtimeEventAcceptedSource.requireInitialized(c, deployment, base);
+                var current = head(c, key, true);
+                var accepted = retainedSnapshot(c, current);
+                if (!sameReference(base, accepted.reference())) {
+                    throw new IllegalStateException("Original realtime base changed before Worker entry");
+                }
+                var original = JdbcRealtimeMergeCalls.original(c, plan).orElseThrow();
+                guard.requireRealtimeMergeAuthority(c, plan.principal(), key, original.scope());
+                var reservation = mutationReservation(plan.executionId(), accepted,
+                        plan.fingerprint());
+                requireScopedReservation(c, reservation);
+                var call = JdbcRealtimeMergeCalls.lookup(c, plan).orElseThrow();
+                if (!"PREPARING".equals(requireReservation(c, reservation, false)) || call.reply().isPresent()) {
+                    throw new IllegalStateException("Original realtime merge command has already joined");
+                }
+                JdbcSourcePreparationInvocations.requirePendingIndex(c, call.invocation(), owner);
+                requireExecutionOwner(c, owner);
+                return null;
+            });
+        }
+
+        @Override
+        public SourceMutationOutput.Transfer mergeMetadata(Prepared prepared) {
+            return new MetadataTransfer(prepared);
+        }
+
+        private final class MetadataTransfer implements SourceMutationOutput.Transfer {
+            private final Prepared prepared;
+
+            MetadataTransfer(Prepared prepared) {
+                this.prepared = prepared;
+            }
+
+            private <T> T access(SourceMutationOutput output, SqlOperation<T> operation) {
+                return withPlan(prepared.generation(), false, c -> {
+                    var original = JdbcRealtimeMergeCalls.prepared(c, prepared.generation());
+                    if (!original.sameResult(prepared)
+                            || !original.frozen(output.kind()).output().equals(output)) {
+                        throw new IllegalArgumentException("Realtime output differs from its original metadata");
+                    }
+                    return operation.execute(c);
+                });
+            }
+            @Override public SourceMutationOutput.Frozen frozen(SourceMutationOutputKind kind) {
+                return prepared.frozen(kind);
+            }
+            @Override public Optional<SourceMutationOutput.Recorded> inspect(SourceMutationOutput output) {
+                return access(output, c -> JdbcSourceOutputSlots.REALTIME.read(c, output));
+            }
+            @Override public SourceMutationOutput.Recorded reserve(SourceMutationOutput output) {
+                return access(output, c -> JdbcSourceOutputSlots.REALTIME.reserve(c, output));
+            }
+            @Override public void start(SourceMutationOutput output) {
+                access(output, c -> {
+                    JdbcSourceOutputSlots.REALTIME.start(c, output);
+                    return null;
+                });
+            }
+            @Override public void acknowledge(SourceMutationOutput output, ExactObjectRevision revision) {
+                access(output, c -> {
+                    JdbcSourceOutputSlots.REALTIME.acknowledge(c, output, revision);
+                    return null;
+                });
+            }
+            @Override public ExactObjectRevision acknowledged(SourceMutationOutput output) {
+                return access(output, c -> JdbcSourceOutputSlots.REALTIME.acknowledged(c, output));
+            }
+            @Override public ExactReceipt confirm(SourceMutationOutput output,
+                    ExactObjectRevision revision, String digest) {
+                return access(output, c -> JdbcSourceOutputSlots.REALTIME.confirm(c, output, revision, digest));
+            }
+        }
+
+        @Override public SourceSnapshot adoptMerge(Generation generation) {
+            return withPlan(generation, false, c -> {
+                var prepared = JdbcRealtimeMergeCalls.prepared(c, generation);
+                var outputs = JdbcRealtimeMergeCalls.outputs(c, prepared, true);
+                var observer = JdbcRealtimeMergeCalls.observer(c, prepared, outputs);
+                JdbcRealtimeMergeCalls.lookup(c, prepared.retirement()).orElseThrow().reply().orElseThrow();
+                var next = generation.target();
+                var reservation = generation.reservation();
+                var manifest = outputs.manifest();
+                var candidate = new AcceptedSourceSnapshot(deployment, next.key().tenant(), next.tableId(),
+                        next.generation(), next.datasetUri(), next.version(), reservation.manifestRelativePath(),
+                        java.util.HexFormat.of().parseHex(manifest.sha256()), next.schemaSha256(),
+                        manifest.revision().sizeBytes(), generation.source().reference().namingScheme(),
+                        generation.fingerprint(), deployment.revision(), reservation.exactRevisionScopeSha256());
+                var objects = List.of(SourceMutationOutputKind.MANIFEST, SourceMutationOutputKind.TRANSACTION,
+                        SourceMutationOutputKind.DATA).stream().map(kind -> kind == SourceMutationOutputKind.DATA
+                                ? prepared.data() : prepared.frozen(kind).output())
+                        .map(slot -> new SourceObjectPage.ObjectReference(slot.relativePath(),
+                                slot.target().sizeBytes(), SourceObjectPurpose.SOURCE))
+                        .sorted(java.util.Comparator.comparing(SourceObjectPage.ObjectReference::relativePath))
+                        .toList();
+                byte[] inventory = SourceObjectPage.digest(objects);
+                var publication = new PreparedSourcePublication(candidate, next.rows(), objects.size(), inventory,
+                        generation.source().reference().membershipId());
+                JdbcSourceObjectRegistrar.register(c, deployment, reservation, publication,
+                        new SourceObjectPage(0, "", objects, inventory, true));
+                JdbcSourceExactClosures.adoptRealtimeMerge(c, reservation, publication, outputs, observer);
+                acceptCandidate(c, reservation, publication, next);
+                updateMutationHead(c, generation.source().table(), next);
+                return new SourceSnapshot(next, candidate);
+            });
+        }
     }
 
     @Override public void requireRealtimeInitializationProof(RealtimeEventInitializationEvidence.CommandProof proof) {

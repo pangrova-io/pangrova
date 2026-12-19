@@ -697,6 +697,11 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
                 this::removeCoordinatorIndex);
     }
 
+    /** Run a non-blocking local drain on the Worker cleanup timer until its original owner cancels it. */
+    public Runnable scheduleControlCleanup(long deadlineEpochMs, Runnable cleanup) {
+        return drainExecutor.scheduleControlCleanup(deadlineEpochMs, cleanup);
+    }
+
     void removeCoordinatorIndex(TaskInfo info) {
         admissionControl.completed(info);
     }

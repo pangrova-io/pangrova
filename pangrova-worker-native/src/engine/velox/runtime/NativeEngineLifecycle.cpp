@@ -18,6 +18,7 @@
 #include "lance/LanceBlobStageOwner.h"
 #include "lance/NativeScalarIndexControl.h"
 #include "lance/NativeOfficialIndexControl.h"
+#include "lance/NativeRealtimeMergeControl.h"
 #include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/capability/BuiltinFunctionRegistration.h"
 #include "capabilities/capability/FunctionCatalogPublication.h"
@@ -182,6 +183,7 @@ void NativeEngineLifecycle::initialize(const NativeRuntimeConfig& config,
   lance::LanceBlobStageOwner::instance().activate();
   lance::NativeScalarIndexControl::activate();
   lance::NativeOfficialIndexControl::activate();
+  lance::NativeRealtimeMergeControl::activate();
   lock.unlock();
   retirement.retire();
 
@@ -217,6 +219,7 @@ void NativeEngineLifecycle::initialize(const NativeRuntimeConfig& config, Execut
   lance::LanceBlobStageOwner::instance().activate();
   lance::NativeScalarIndexControl::activate();
   lance::NativeOfficialIndexControl::activate();
+  lance::NativeRealtimeMergeControl::activate();
   lock.unlock();
   retirement.retire();
 
@@ -652,6 +655,7 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
   // The stage owner must stop admitting local transfers before its executor
   // handles and the memory bridge that backs them disappear.
   lance::LanceBlobStageOwner::instance().drain();
+  lance::NativeRealtimeMergeControl::drain();
   lance::NativeOfficialIndexControl::drain();
   lance::NativeScalarIndexControl::drain();
   drain();

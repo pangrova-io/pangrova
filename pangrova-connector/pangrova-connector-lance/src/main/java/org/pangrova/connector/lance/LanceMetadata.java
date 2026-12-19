@@ -21,6 +21,9 @@ import org.pangrova.connector.api.metadata.RealtimeCdcWriteMetadata;
 import org.pangrova.connector.api.metadata.RealtimeCdcPublicationControl;
 import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.StableRowDelete;
 import org.pangrova.connector.api.metadata.SourceScalarIndexIntent;
@@ -251,6 +254,56 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
                 captured.state(), captured.snapshotId(), captured.sourceIdentity(), captured.schemaIdentity(),
                 Optional.empty(), Optional.empty());
         return Optional.of(new RealtimeHistoryBase(selection, publication));
+    }
+
+    @Override
+    public RealtimeMergeTarget realtimeMergeTarget(ConnectorSession session, SourceTableKey key,
+            AcceptedSourceSnapshot base, long rows) {
+        LanceSessionIdentity.requireTenant(session, key.tenant());
+        if (!base.tenant().equals(key.tenant()) || !base.deployment().catalog().equals(catalog)
+                || controlPlane.isEmpty() || !base.datasetUri().startsWith(warehouse + "/")) {
+            throw new IllegalArgumentException("Realtime merge requires the same tenant and serving catalog");
+        }
+        var authority = store.get();
+        var current = requireTable(session, authority.load(catalog, key.tenant(), key.table()));
+        if (!current.table().equals(key.table()) || current.version() != 2 || current.rowCount() != 0) {
+            throw new IllegalStateException("Realtime merge requires the original empty initialized table");
+        }
+        var selected = authority.loadSnapshot(current);
+        if (!selected.table().equals(current)) {
+            throw new IllegalStateException("Realtime merge source differs from the current table");
+        }
+        return realtimeSuccessor(selected, base, rows);
+    }
+
+    static RealtimeMergeTarget realtimeSuccessor(LanceCatalogStore.Snapshot selected,
+            AcceptedSourceSnapshot base, long rows) {
+        var table = selected.table();
+        var actual = selected.reference();
+        if (rows < 1 || rows > org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.MAX_STAGE_ROWS
+                || table.version() != 2 || table.rowCount() != 0
+                || !table.datasetUri().startsWith("s3://")
+                || !LanceRealtimeTableDeclaration.declared(table.properties())
+                || !LanceRealtimeCdcOutputHandle.exactColumns(table)
+                || !table.catalog().equals(actual.deployment().catalog()) || !table.tenantId().equals(actual.tenant())
+                || !table.tableId().equals(actual.tableId()) || !table.datasetUri().equals(actual.datasetUri())
+                || actual.generation() != 1 || actual.version() != 2
+                || !java.util.Arrays.equals(table.schemaFence(), actual.schemaSha256())
+                || !actual.deployment().equals(base.deployment()) || !actual.tenant().equals(base.tenant())
+                || !actual.tableId().equals(base.tableId()) || actual.generation() != base.generation()
+                || !actual.datasetUri().equals(base.datasetUri()) || actual.manifestSize() != base.manifestSize()
+                || !actual.namingScheme().equals(base.namingScheme())
+                || actual.acceptedOriginRevision() != base.acceptedOriginRevision()
+                || actual.exactRevisionScopeSha256().isEmpty()
+                || !actual.exactRevisionScopeSha256().equals(base.exactRevisionScopeSha256())
+                || !SourceRetentionIdentity.from(actual).equals(SourceRetentionIdentity.from(base))) {
+            throw new IllegalArgumentException("Realtime merge differs from its exact initialized source or budget");
+        }
+        var target = new LanceTableHandle(table.catalog(), table.tenantId(), table.table(), table.tableId(),
+                table.datasetUri(), table.columns(), table.properties(), table.schemaFence(),
+                3, Math.addExact(table.revision(), 1), rows);
+        return new RealtimeMergeTarget(new SourceSnapshot(LanceCatalogStore.state(table), actual),
+                LanceCatalogStore.state(target));
     }
 
     @Override

@@ -143,6 +143,7 @@ enum RuntimeCommandType {
   // Process-local drain only; never an externally admitted control command.
   RUNTIME_COMMAND_TYPE_DRAIN_LANCE_OFFICIAL_INDEX_LOCAL = 56;
   RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE = 57;
+  RUNTIME_COMMAND_TYPE_LANCE_REALTIME_MERGE = 58;
 }
 
 // Read-only format observation of an already selected immutable external manifest.
@@ -1263,3 +1264,76 @@ message LanceOfficialIndexReadControlRequest {
   WorkerExecutionIdentity target_worker = 8;
 }
 
+
+// Private original first-generation event merge. The registered Worker host
+// revalidates each invocation against the same issued catalog operation.
+// A prepared stage is local only. Only its reserved SDK-authored data member
+// may enter the provider, never event Arrow bytes in a control message.
+message LanceRealtimeMergePlan {
+  LanceRealtimeHistoryReadSelection selection = 1;
+  LanceMutationIntent intent = 2;
+  bytes committed_fingerprint = 3;
+  SecurityContext security = 4;
+  string execution_id = 5;
+  ExecutionOwnerIdentity execution_owner = 6;
+  uint64 control_epoch = 7;
+  string target_worker_id = 8;
+  WorkerExecutionIdentity target_worker = 9;
+  uint64 deadline_epoch_ms = 10;
+  uint64 physical_read_bytes = 11;
+  uint64 metadata_bytes = 12;
+  uint64 native_memory_bytes = 13;
+  uint64 data_bytes = 14;
+  uint64 observation_bytes = 15;
+}
+
+message LanceRealtimeMergeData {
+  string relative_path = 1;
+  uint64 size_bytes = 2;
+  bytes sha256 = 3;
+}
+
+message LanceRealtimeMergePrepared {
+  bytes plan_sha256 = 1;
+  LanceMutationCandidate candidate = 2;
+  bytes transaction_bytes = 3;
+  LanceRealtimeMergeData data = 4;
+  uint64 requested_read_bytes = 5;
+  bool sdk_joined = 6;
+  uint64 candidate_version = 7;
+}
+
+message LanceRealtimeMergePut {
+  bytes preparation_sha256 = 1;
+  string reservation_id = 2;
+  LanceRealtimeMergeData data = 3;
+}
+
+message LanceRealtimeMergeObservation {
+  bytes preparation_sha256 = 1;
+  LanceReadObjectReceipt manifest = 2;
+  LanceReadObjectReceipt transaction = 3;
+  LanceReadObjectReceipt data = 4;
+  string observer_worker_id = 5;
+  WorkerExecutionIdentity observer_worker = 6;
+}
+
+message LanceRealtimeMergeRequest {
+  LanceRealtimeMergePlan plan = 1;
+  oneof operation {
+    bool prepare = 2;
+    LanceRealtimeMergePut put = 3;
+    LanceRealtimeMergeObservation observe = 4;
+    bytes retire_preparation_sha256 = 5;
+  }
+}
+
+message LanceRealtimeMergeResult {
+  bytes request_sha256 = 1;
+  oneof outcome {
+    LanceRealtimeMergePrepared prepared = 2;
+    LanceReadObjectReceipt acknowledged = 3;
+    uint64 observed_read_bytes = 4;
+    bool retired = 5;
+  }
+}

@@ -214,6 +214,23 @@ final class JdbcCatalogWriteGuard {
     /** Preserve the original CREATE INDEX contract: SELECT and ALTER on the same untransformed table. */
     void requireScalarIndexAuthority(Connection connection, String principal,
             org.pangrova.connector.api.metadata.SourceTableKey key, byte[] encoded) throws SQLException {
+        requireUnfilteredSelectAndAlter(connection, principal, key, encoded);
+    }
+
+    void requireRealtimeMergeAuthority(Connection connection, String principal,
+            org.pangrova.connector.api.metadata.SourceTableKey key, byte[] encoded) throws SQLException {
+        var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                deployment.catalog(), key.table().schema(), key.table().table());
+        var columns = java.util.Set.copyOf(org.pangrova.connector.api.metadata.RealtimeCdcEventSchema.names());
+        var expected = DeferredAuthorizationScope.raw(table, columns, table);
+        if (!java.util.Arrays.equals(encoded, DeferredAuthorizationScopeCodec.encode(expected))) {
+            throw new IllegalArgumentException("Realtime merge requires raw access to the complete event schema");
+        }
+        requireUnfilteredSelectAndAlter(connection, principal, key, encoded);
+    }
+
+    private void requireUnfilteredSelectAndAlter(Connection connection, String principal,
+            org.pangrova.connector.api.metadata.SourceTableKey key, byte[] encoded) throws SQLException {
         var scope = DeferredAuthorizationScopeCodec.decode(encoded);
         var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
                 deployment.catalog(), key.table().schema(), key.table().table());
@@ -228,7 +245,7 @@ final class JdbcCatalogWriteGuard {
                         || permission.observedPolicy().rowFilter().isPresent()
                         || permission.observedPolicy().columnMasks().values().stream()
                                 .anyMatch(java.util.Optional::isPresent))) {
-            throw new IllegalArgumentException("Scalar index requires exact untransformed SELECT and ALTER authority");
+            throw new IllegalArgumentException("Maintenance requires exact untransformed SELECT and ALTER authority");
         }
         JdbcTenantStore.requireDeferredTenant(connection, principal, key.tenant(), scope);
         writeAuthority.requireCurrent(connection, principal, scope);

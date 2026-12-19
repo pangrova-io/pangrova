@@ -872,3 +872,5 @@ pub(crate) mod tests;
 
 #[path = "modern/realtime_history_read_ffi.rs"]
 mod realtime_history_read;
+#[cfg(test)]
+pub(crate) use realtime_history_read::realtime_merge::fixture_ffi;

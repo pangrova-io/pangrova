@@ -181,6 +181,8 @@ class JdbcRealtimeEventStageAuthorityTest {
                 anchor.fencingToken(), null, null, source);
         var journal = new org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal(db);
         assertThat(journal.recordIntent(intent)).isEqualTo(org.pangrova.persistence.query.api.enums.WriteCommitState.PENDING);
+        requirePendingBlocksMerge(db, base);
+        requirePublicationSharesTheOriginalBase(db, anchor.executionId());
         var joined = org.pangrova.protocol.v2.TaskReport.newBuilder().setAttempt(request.getAttempt())
                 .setState(org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED)
                 .setReportOrigin(org.pangrova.protocol.v2.TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED)
@@ -228,18 +230,17 @@ class JdbcRealtimeEventStageAuthorityTest {
                 .isEqualTo(org.pangrova.persistence.query.api.enums.WriteCommitState.PENDING);
 
         verifyTerminalReceipt(db, request, claim, authority, verified, journal, intent);
-        verifyRetainedHistory(db, base, anchor, models, fingerprint, ranges,
-                request.getCdcIngest().getWrite().getConnector().getCatalog());
+        verifyRetainedHistory(db, base, anchor, models, fingerprint, ranges);
     }
 
     private static void verifyRetainedHistory(DataSource db, AcceptedSourceSnapshot base,
             org.pangrova.execution.api.ownership.ExecutionAnchor anchor,
             org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority models, String fingerprint,
-            List<org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange> ranges,
-            CatalogExecutionBinding originalCatalog) throws Exception {
+            List<org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange> ranges) throws Exception {
         var key = new org.pangrova.connector.api.metadata.SourceTableKey("tenant",
                 new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "records"));
         var owner = org.pangrova.connector.api.index.SnapshotPinOwner.forTrainingDataset("b".repeat(64));
+        verifyMergePermissions(db, key, models);
         var identity = org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(base);
         // Actual catalog-owned original source pin, not a second staging or read authority.
         var catalog = new JdbcManagedSourceCatalog(db, base.deployment(), ignored -> anchor,
@@ -261,6 +262,10 @@ class JdbcRealtimeEventStageAuthorityTest {
             assertThat(stages).extracting(item -> item.extent().firstOffset())
                     .containsExactlyInAnyOrder(ranges.get(0).startOffset(), ranges.get(1).startOffset());
             assertThat(stages).extracting(item -> item.terminal().shardVersion()).containsExactlyInAnyOrder(2L, 3L);
+            var inventory = JdbcRetainedRealtimeEventStages.read(connection, selection, "", 2);
+            assertThat(inventory.stages()).containsExactlyElementsOf(stages);
+            assertThat(inventory.nextStageSha256()).isEmpty();
+            assertThat(stages).extracting(item -> item.terminal().writerEpoch()).containsExactlyInAnyOrder(1L, 2L);
             assertThat(stages).extracting(item -> item.original().versionId()).doesNotHaveDuplicates();
             assertThat(stages).extracting(JdbcRetainedRealtimeEventStages.Stage::originalObjectReadBytes)
                     .containsOnly(128L);
@@ -269,28 +274,38 @@ class JdbcRealtimeEventStageAuthorityTest {
         var retained = new org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.Selection(key, base, owner,
                 fingerprint, "events", "event-checkpoint",
                 new CdcSourceIncarnation("fixture", "actual-source-incarnation"));
-        var page = catalog.readRetainedEventStagePage(retained, "", 2);
-        page.requireSelection(retained, "", 2,
-                org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ReadPlanningLimits.standard());
-        assertThat(page.stages()).extracting(
-                org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.Stage::shardVersion)
-                .containsExactlyInAnyOrder(2L, 3L);
-        assertThat(page.stages()).extracting(
-                org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.Stage::writerEpoch)
-                .containsExactlyInAnyOrder(1L, 2L);
-        assertThat(page.nextStageSha256()).isEmpty();
-        for (var originalStage : page.stages()) {
-            var wire = org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec.stage(
-                    retained, originalStage, originalCatalog);
-            var observed = org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec.requireStage(
-                    wire, originalCatalog);
-            assertThat(observed.membershipId()).isEqualTo(base.membershipId());
-            assertThat(wire.getShardVersion()).isEqualTo(originalStage.shardVersion());
-            assertThat(wire.getWriterEpoch()).isEqualTo(originalStage.writerEpoch());
-            assertThat(wire.getStagedFragment().getRevision().getVersionId())
-                    .isEqualTo(originalStage.original().versionId());
-        }
+        // This physical APPEND has four ordinary rows. Its retained stages cannot confer the
+        // original MemWAL initialization. A real initialized page is verified in IndependentRealtimeEventE2ETest.
+        assertThatThrownBy(() -> catalog.readRetainedEventStagePage(retained, "", 2))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("empty original source closure");
         catalog.unpinRetainedSnapshot(key, identity, owner);
+    }
+
+    private static void verifyMergePermissions(DataSource db,
+            org.pangrova.connector.api.metadata.SourceTableKey key,
+            org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority models) throws Exception {
+        var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName("scope", "db", "records");
+        var columns = java.util.Set.copyOf(RealtimeCdcEventSchema.names());
+        var scope = org.pangrova.security.api.authorization.DeferredAuthorizationScope.raw(table, columns, table);
+        var grant = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec.encode(scope);
+        var partial = org.pangrova.security.api.authorization.DeferredAuthorizationScope.raw(
+                table, java.util.Set.of("event_id"), table);
+        var subset = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec.encode(partial);
+        var checked = new java.util.concurrent.atomic.AtomicInteger();
+        var guard = new JdbcCatalogWriteGuard(DEPLOYMENT, models, (connection, principal, current) -> {
+            assertThat(principal).isEqualTo("writer");
+            assertThat(current.permissions()).isEqualTo(scope.permissions());
+            checked.incrementAndGet();
+            return java.util.Set.of();
+        });
+        try (var connection = db.getConnection()) {
+            connection.setAutoCommit(false);
+            assertThatThrownBy(() -> guard.requireRealtimeMergeAuthority(connection, "writer", key, subset))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("complete event schema");
+            guard.requireRealtimeMergeAuthority(connection, "writer", key, grant);
+            assertThat(checked.get()).isOne();
+            connection.rollback();
+        }
     }
 
     private static void verifyTerminalReceipt(DataSource db, TaskRequest request,
@@ -334,10 +349,16 @@ class JdbcRealtimeEventStageAuthorityTest {
                 .containsExactly(2L, 3L);
         assertThat(terminal).extracting(item -> item.terminal().orElseThrow().writerEpoch())
                 .containsExactly(1L, 2L);
+        // Both shard PUTs can have succeeded before the source checkpoint advances.
+        requirePendingBlocksMerge(db, base);
         requireCommitSharesTheOriginalBase(db, anchor.executionId());
         for (int attempt = 0; attempt < 2; attempt++) {
             assertThat(journal.recordTerminalOutcome(intent, anchor.fencingToken(),
                     org.pangrova.persistence.query.api.enums.WriteCommitState.COMMITTED)).isTrue();
+        }
+        try (var c = db.getConnection(); var check = c.prepareStatement("SELECT require_drained_realtime_base(?)")) {
+            check.setString(1, base.membershipId());
+            assertThat(check.execute()).isTrue();
         }
         assertThat(journal.committedCdcRange("tenant", "events", "event-checkpoint", java.util.Optional.empty(),
                 anchor.executionId())).extracting(item -> item.commitFingerprint()).containsExactly(fingerprint);
@@ -366,6 +387,46 @@ class JdbcRealtimeEventStageAuthorityTest {
                 update.setString(1, anchor.executionId());
                 assertThatThrownBy(update::executeUpdate).isInstanceOf(java.sql.SQLException.class)
                         .hasMessageContaining("Write commit receipt is immutable");
+            }
+        }
+    }
+
+    private static void requirePendingBlocksMerge(DataSource db, AcceptedSourceSnapshot base) throws Exception {
+        // The maintenance guard takes only the original membership. An unrelated stream
+        // on this base is equally blocking, while other bases remain independent.
+        try (var c = db.getConnection(); var check = c.prepareStatement("SELECT require_drained_realtime_base(?)")) {
+            check.setString(1, "0".repeat(64));
+            assertThat(check.execute()).isTrue();
+            check.setString(1, base.membershipId());
+            assertThatThrownBy(check::execute).isInstanceOf(java.sql.SQLException.class)
+                    .hasMessageContaining("cannot supersede a pending event");
+        }
+    }
+
+    private static void requirePublicationSharesTheOriginalBase(DataSource db, String execution) throws Exception {
+        try (var maintenance = db.getConnection(); var writer = db.getConnection();
+                var head = maintenance.createStatement(); var change = writer.createStatement();
+                var claim = writer.prepareStatement("""
+                        UPDATE write_commit_journal SET publication_started=true WHERE query_id=? AND state='PENDING'
+                        """)) {
+            maintenance.setAutoCommit(false);
+            writer.setAutoCommit(false);
+            claim.setString(1, execution);
+            try {
+                head.execute("SELECT 1 FROM managed_source_heads WHERE table_name='records' FOR UPDATE");
+                change.execute("SET LOCAL lock_timeout='200ms'");
+                assertThatThrownBy(claim::executeUpdate).isInstanceOfSatisfying(java.sql.SQLException.class,
+                        failure -> assertThat(failure.getSQLState()).isEqualTo("55P03"));
+                writer.rollback();
+                maintenance.rollback();
+                assertThat(change.executeUpdate("""
+                        UPDATE managed_source_heads SET visible_version=visible_version+1 WHERE table_name='records'
+                        """)).isOne();
+                assertThatThrownBy(claim::executeUpdate).isInstanceOf(java.sql.SQLException.class)
+                        .hasMessageContaining("Pending realtime event base is no longer current");
+            } finally {
+                writer.rollback();
+                maintenance.rollback();
             }
         }
     }

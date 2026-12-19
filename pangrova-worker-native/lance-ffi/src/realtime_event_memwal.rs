@@ -28,7 +28,7 @@ use crate::{canonical::pangrova::protocol::v2::AcceptedSourceSnapshotRef,
     modern_managed, storage::StorageContext};
 
 const EVENT_KEY: &str = "event_id";
-const MAX_EVENTS: usize = 10_000;
+pub(crate) const MAX_EVENTS: usize = 10_000;
 const POINT_LOOKUP_KEYS: usize = 128;
 const MAX_EVENT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -506,7 +506,7 @@ fn event_id(provider: &str, incarnation: &str, topic: &str, partition: i32,
     format!("{:x}", digest.finalize())
 }
 
-fn event_positions(batch: &RecordBatch, memory_bytes: usize, shard: Uuid) -> Result<BTreeMap<&str, usize>> {
+pub(crate) fn event_positions(batch: &RecordBatch, memory_bytes: usize, shard: Uuid) -> Result<BTreeMap<&str, usize>> {
     if batch.num_rows() > MAX_EVENTS || batch.get_array_memory_size() > memory_bytes {
         return Err(invalid("Realtime event batch exceeds its original decoded grant"));
     }
@@ -735,7 +735,7 @@ fn emit_source_order(batches: &[RecordBatch], ordered: &[(usize, usize, usize)],
     Ok(())
 }
 
-fn compare_row(expected: &RecordBatch, expected_row: usize, actual: &RecordBatch,
+pub(crate) fn compare_row(expected: &RecordBatch, expected_row: usize, actual: &RecordBatch,
     actual_row: usize) -> Result<()> {
     let expected_schema = expected.schema();
     if actual.num_columns() != expected.num_columns() {

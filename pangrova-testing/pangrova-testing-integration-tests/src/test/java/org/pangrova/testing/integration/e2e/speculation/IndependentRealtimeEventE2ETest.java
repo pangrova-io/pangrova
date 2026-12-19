@@ -8,6 +8,21 @@ import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
+import org.pangrova.common.cdc.CdcSourceIncarnation;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.metadata.security.MetadataTableControlPolicyProjections;
+import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec;
+import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
+import org.pangrova.protocol.v2.PrepareRealtimeEventInitializationRequest;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.junit.jupiter.api.Test;
@@ -61,6 +76,18 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
     @Test
     void publishesTheAdmittedKafkaRecordBeforeAcknowledgingItsOffset(
             @org.junit.jupiter.api.io.TempDir Path directory) throws Exception {
+        runFromOriginalCommit(directory, Scenario.RETAINED_HISTORY);
+    }
+
+    @Test
+    void mergesOneCommittedShardIntoAnIndependentlyReopenedBase(
+            @org.junit.jupiter.api.io.TempDir Path directory) throws Exception {
+        runFromOriginalCommit(directory, Scenario.MERGE_BASE);
+    }
+
+    private enum Scenario { RETAINED_HISTORY, MERGE_BASE }
+
+    private void runFromOriginalCommit(Path directory, Scenario scenario) throws Exception {
         try (var kafka = new KafkaContainer(DockerImageName.parse("confluentinc/cp-kafka:7.6.0"));
                 var objects = MinioContainer.create().withExposedPorts(9000)
                         .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
@@ -94,7 +121,9 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     var wal = verifyOriginalEvent(s3, original);
                     processes.useVerifiedRealtimeResults(createId, original.fingerprint(), original.shard(),
                             original.version(), original.writerEpoch(), original.request(), wal.sha256());
-                    processes.restartQueryCoordinatorAfterCrash(() ->
+                    // Drain membership traffic during the forced outage and require both original
+                    // Worker incarnations to acknowledge the successor Coordinator before recovery.
+                    processes.restartStageCoordinatorKeepingWorkers(() ->
                             CdcJournalCompletionFault.dropCompletionTrigger(processes));
                     await("successor confirms the original frozen shard and acknowledges one offset")
                             .atMost(Duration.ofSeconds(120)).untilAsserted(() ->
@@ -105,7 +134,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     var unpinned = processes.executeSql("SELECT event_id FROM " + TABLE, GRPC_TLS);
                     assertThat(unpinned.exitCode()).isNotZero();
                     assertThat(unpinned.errors() + unpinned.output()).contains("immutable retained shard selection");
-                    verifyFrozenHistory(processes, s3, original, wal, broker, directory);
+                    verifyFrozenHistory(processes, s3, original, wal, broker, directory, scenario);
+                    if (scenario == Scenario.MERGE_BASE) return;
                     sendRecord(broker, RECORD.replace("original event", "x".repeat(131072)), 3);
                     await("over-budget event fences its revision without a fourth commit")
                             .atMost(Duration.ofSeconds(90)).untilAsserted(() -> verifyQuotaFence(processes));
@@ -168,8 +198,71 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         }
     }
 
+    /** Reopen the actual original catalog page using the existing Dataset hold after the sidecar head changed. */
+    private static void verifyOriginalCatalogPage(IndependentLocalProcesses processes, Receipt original)
+            throws Exception {
+        var db = processes.metadataDataSource();
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT r.tenant_id,r.cdc_stream_id,r.cdc_source_epoch,r.cdc_source_provider,r.cdc_source_incarnation,
+                       h.owner_namespace,h.owner_generation,h.owner_attempt,m.request_bytes,m.transaction_version_id,
+                       s.object_version,r.realtime_merge_base,p.manifest_sha256,p.schema_sha256
+                FROM write_commit_receipts r
+                JOIN managed_source_retained_snapshot_pins h ON h.fingerprint=r.realtime_merge_base
+                    AND h.tenant_id=r.tenant_id AND h.released_at IS NULL
+                JOIN managed_source_publications p ON p.fingerprint=h.fingerprint
+                JOIN managed_source_mutation_preparations m ON m.fingerprint=h.fingerprint
+                JOIN write_commit_reserved_objects s ON s.execution_id=r.query_id AND s.realtime_event_slot IS NOT NULL
+                WHERE r.commit_fingerprint=? AND r.query_id=? AND r.state='COMMITTED'
+                    AND h.owner_namespace LIKE 'training-dataset:%' AND h.published_version=2
+                """)) {
+            query.setString(1, original.fingerprint());
+            query.setString(2, original.execution());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                var binding = PrepareRealtimeEventInitializationRequest.parseFrom(row.getBytes("request_bytes"))
+                        .getCatalog();
+                var deployment = new SourceCatalogDeployment(binding.getCatalogName(),
+                        binding.getCatalogIncarnationId(), binding.getCatalogRevision());
+                var key = new SourceTableKey(row.getString("tenant_id"), new SchemaTableName("default", "orders"));
+                var pin = new SnapshotPinOwner(row.getString("owner_namespace"), row.getInt("owner_generation"),
+                        row.getString("owner_attempt")).requireTrainingDataset();
+                var catalog = new JdbcManagedSourceCatalog(db, deployment,
+                        ignored -> { throw new AssertionError("History read requested a mutation lease"); },
+                        new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(),
+                        new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
+                var identity = new SourceRetentionIdentity(2, row.getString("realtime_merge_base"),
+                        HexFormat.of().formatHex(row.getBytes("manifest_sha256")),
+                        HexFormat.of().formatHex(row.getBytes("schema_sha256")));
+                var base = catalog.validateRetainedSnapshot(key, identity, pin).reference();
+                assertThat(base.membershipId()).isEqualTo(row.getString("realtime_merge_base"));
+                var retained = new RealtimeEventHistoryAuthority.Selection(key, base, pin, original.fingerprint(),
+                        row.getString("cdc_stream_id"), row.getString("cdc_source_epoch"),
+                        new CdcSourceIncarnation(row.getString("cdc_source_provider"),
+                                row.getString("cdc_source_incarnation")));
+                var page = catalog.readRetainedEventStagePage(retained, "", 2);
+                page.requireSelection(retained, "", 2, NativeDatasetReadReceiptPort.ReadPlanningLimits.standard());
+                assertThat(page.nextStageSha256()).isEmpty();
+                assertThat(page.transaction().revision().versionId())
+                        .isEqualTo(row.getString("transaction_version_id"));
+                assertThat(page.stages()).hasSize(1);
+                var stage = page.stages().get(0);
+                assertThat(stage.shardVersion()).isEqualTo(original.version());
+                assertThat(stage.writerEpoch()).isEqualTo(original.writerEpoch());
+                assertThat(stage.original().versionId()).isEqualTo(row.getString("object_version"));
+                var wire = NativeRealtimeHistoryReadCodec.stage(retained, stage, binding);
+                var observed = NativeRealtimeHistoryReadCodec.requireStage(wire, binding);
+                assertThat(observed.membershipId()).isEqualTo(base.membershipId());
+                assertThat(wire.getShardVersion()).isEqualTo(stage.shardVersion());
+                assertThat(wire.getWriterEpoch()).isEqualTo(stage.writerEpoch());
+                assertThat(wire.getStagedFragment().getRevision().getVersionId())
+                        .isEqualTo(stage.original().versionId());
+                assertThat(row.next()).isFalse();
+            }
+        }
+    }
+
     private static void verifyFrozenHistory(IndependentLocalProcesses processes, S3Client s3, Receipt original,
-            OriginalWal wal, String broker, Path directory) throws Exception {
+            OriginalWal wal, String broker, Path directory, Scenario scenario) throws Exception {
         var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
         var path = "/v1/training-datasets/events_catalog/default/orders_frozen/versions/1/retained-history";
         var mapper = org.pangrova.common.json.JsonMapperFactory.shared();
@@ -199,6 +292,26 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             assertThat(datasets.enrollRetainedHistory(id, source.originalCommitExecutionId(), definition, timeout))
                     .isEqualTo(version);
             assertThat(api.request("POST", path + "/head/orders_stream", body).statusCode()).isEqualTo(400);
+            verifyOriginalCatalogPage(processes, original);
+            if (scenario == Scenario.MERGE_BASE) {
+                var bad = mapper.createObjectNode().put("manifestSha256", version.manifestSha256())
+                        .put("baseVersion", 2);
+                assertThat(api.request("POST", path + "/merge-base", bad).statusCode()).isEqualTo(400);
+                var merged = datasets.mergeRetainedHistoryBase(version, timeout);
+                assertThat(merged.baseVersion()).isEqualTo(2);
+                assertThat(merged.publishedVersion()).isEqualTo(3);
+                assertThat(merged.rows()).isOne();
+                RealtimeBaseOracle.verify(s3, processes.metadataDataSource(), directory,
+                        merged.executionId(), wal.eventId(), original.shard());
+                var bytes = new java.io.ByteArrayOutputStream();
+                var historical = datasets.exportHistoryStageArrowIpc(version, java.util.Optional.empty(),
+                        java.nio.channels.Channels.newChannel(bytes), timeout);
+                assertThat(historical.rowCount()).isOne();
+                assertThat(historical.indexProgress().baseVersion()).isEqualTo(2);
+                verifyFrozenRows(bytes.toByteArray(), wal.eventId());
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+                return;
+            }
             var committedPage = interruptFirstPublication(processes, api, path, version.manifestSha256());
             var draft = new java.io.ByteArrayOutputStream();
             var candidate = datasets.exportHistoryStageArrowIpc(version, java.util.Optional.empty(),

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint;
 import org.pangrova.common.client.dataset.DatasetVersionId;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.net.UriComponents;
 
 import java.util.List;
 import java.util.Optional;
@@ -16,9 +17,46 @@ import static org.pangrova.client.http.DatasetMetadataWire.text;
 
 /** Whole immutable stages have no ordinal position, public snapshot status or ordinary SQL fallback. */
 final class DatasetHistoryWire {
+    private static final long MAX_MERGE_ROWS = 10_000;
     private static final int MAX_INDEXED_SSTABLES = 254 / 4;
 
     private DatasetHistoryWire() {}
+
+    static String sourcePath(String stream) {
+        return "/v1/training-datasets/retained-history/sources/" + streamPath(stream);
+    }
+
+    static String streamPath(String stream) {
+        if (stream == null || stream.isBlank() || stream.length() > 256 || stream.equals(".") || stream.equals("..")) {
+            throw new IllegalArgumentException("Invalid event stream");
+        }
+        return UriComponents.encode(stream);
+    }
+
+    static java.util.Map<String, String> rangeRequest(Optional<String> firstExecutionId, String lastExecutionId) {
+        var body = new java.util.LinkedHashMap<String, String>();
+        firstExecutionId.ifPresent(first -> body.put("firstExecutionId", requireHistoryExecution(first)));
+        body.put("lastExecutionId", requireHistoryExecution(lastExecutionId));
+        return body;
+    }
+
+    static DatasetClient.HistoryBaseMerge merge(byte[] body) {
+        try {
+            var node = DatasetMetadataWire.tree(body);
+            requireFields(node, Set.of("executionId", "baseVersion", "publishedVersion", "rows"));
+            var merged = new DatasetClient.HistoryBaseMerge(text(node.get("executionId")),
+                    exactLong(node.get("baseVersion")), exactLong(node.get("publishedVersion")),
+                    exactLong(node.get("rows")));
+            if (!java.util.UUID.fromString(merged.executionId()).toString().equals(merged.executionId())
+                    || merged.baseVersion() != 2 || merged.publishedVersion() != 3
+                    || merged.rows() < 1 || merged.rows() > MAX_MERGE_ROWS) {
+                throw malformed();
+            }
+            return merged;
+        } catch (java.io.IOException | IllegalArgumentException failure) {
+            throw DatasetReadWire.invalid("Invalid merge receipt. The publication outcome is unknown");
+        }
+    }
 
     static String requireHistoryExecution(String id) {
         if (id == null || id.isBlank() || !id.equals(id.strip()) || id.length() > 256) {

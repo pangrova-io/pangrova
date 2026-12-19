@@ -96,6 +96,12 @@ public final class WorkerRealtimeEventPublisher {
         this.authority = Objects.requireNonNull(authority);
     }
 
+    /** The same registered event channel; independent catalog authorization is required for every merge call. */
+    public WorkerRealtimeMerge mergeControl() {
+        return new WorkerRealtimeMerge(dependencies, client, worker ->
+                qualification.eligible(worker) && readyForPrivateControl.test(worker));
+    }
+
     /** Only an independently qualified active registered Native Worker can perform this separate operation. */
     public boolean qualified() {
         return qualification.qualified(dependencies.workers().get());

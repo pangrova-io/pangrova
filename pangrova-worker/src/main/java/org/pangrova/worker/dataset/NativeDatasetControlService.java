@@ -218,6 +218,10 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         command.getCommandType() == RuntimeCommandType
                             .RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION);
             }
+            if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_REALTIME_MERGE) {
+                if (realtimeEvents == null) throw new IllegalStateException("No qualified original event control");
+                return realtimeEvents.executeMerge(command);
+            }
             if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE) {
                 if (realtimeHistory == null) {
                     throw new IllegalStateException("No qualified original retained event read owner");

@@ -569,6 +569,43 @@ LanceCSelectedPartition* lance_ffi_selected_realtime_history_open(LanceCSelected
 int32_t lance_ffi_realtime_history_observe(LanceCSelectedReadTask* task,
     const uint8_t* canonical_request, size_t request_len,
     LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out_result);
+// Private first-generation event merge. Prepare borrows the exact original
+// read owners and returns metadata valid only until close. No provider write.
+typedef struct LanceCRealtimeMergeStage LanceCRealtimeMergeStage;
+typedef struct LanceCRealtimeMergeSlice {
+  const uint8_t* bytes;
+  size_t length;
+} LanceCRealtimeMergeSlice;
+typedef struct LanceCRealtimeMergeInput {
+  LanceCRealtimeMergeSlice selection;
+  LanceCRealtimeMergeSlice intent;
+  uint8_t committed[32];
+  uint64_t read_bytes;
+  uint64_t data_bytes;
+  uint64_t observation_bytes;
+} LanceCRealtimeMergeInput;
+typedef struct LanceCRealtimeMergeSummary {
+  LanceCRealtimeMergeSlice manifest;
+  LanceCRealtimeMergeSlice transaction;
+  LanceCRealtimeMergeSlice relative;
+  uint64_t data_bytes;
+  uint8_t data_sha256[32];
+} LanceCRealtimeMergeSummary;
+LanceCRealtimeMergeStage* lance_ffi_realtime_merge_prepare(LanceCSelectedReadTask* task,
+    const LanceCRealtimeMergeInput* request, LanceCJoinedReadOwner* owners, size_t count,
+    const char* spill_parent, LanceCRealtimeMergeSummary* summary);
+int32_t lance_ffi_realtime_merge_read(LanceCRealtimeMergeStage* stage, uint64_t offset,
+    uint8_t* destination, size_t count);
+// Exactly one rewind after the host has inspected all reserved content.
+int32_t lance_ffi_realtime_merge_begin_transfer(LanceCRealtimeMergeStage* stage,
+    uint64_t size, const uint8_t (*digest)[32]);
+// Always consumes the handle, including a failed retirement.
+int32_t lance_ffi_realtime_merge_close(LanceCRealtimeMergeStage* stage);
+// Append three fresh joined owners after the original roster. Receipts are
+// canonical LanceReadObjectReceipt bytes in manifest, transaction, data order.
+int32_t lance_ffi_realtime_merge_observe(LanceCSelectedReadTask* task,
+    const LanceCRealtimeMergeInput* request, LanceCJoinedReadOwner* owners, size_t count,
+    const LanceCRealtimeMergeSlice (*outputs)[3]);
 // Original full accepted base schema. Each next batch contains exactly
 // the frozen physical projection in its original order. Before and after
 // each schema/next, host checks its original lease active; cached Arrow

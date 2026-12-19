@@ -309,6 +309,59 @@ with its receipts. On any failure discard the draft. The individual versions
 already pinned remain subject to normal retention. Repeating the same
 interval and definition can reopen them.
 
+### First-generation maintenance boundary
+
+The dataset owner can explicitly publish the first base from a frozen event
+batch. Send `POST /v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/retained-history/merge-base`
+with the single JSON field `manifestSha256` from the retained history response.
+The dataset version in the path identifies the freeze. The server resolves the
+source table, commit, storage versions and Workers. Extra fields are rejected.
+
+On success the response includes `executionId`, `baseVersion` (2),
+`publishedVersion` (3) and `rows`. Keep the execution ID for reconciliation.
+Do not repeat the request after a timeout. Verify the original publication
+with the operator before attempting any further maintenance. The existing
+frozen history continues to refer to version 2.
+
+Choose one client for each publication. With a Java retained history handle,
+call `rest.trainingDatasets().mergeRetainedHistoryBase(history, Duration.ofMinutes(2))`.
+With the Python SDK, import `merge_retained_history_base` from
+`pangrova.dataset_history` and call
+`merge_retained_history_base(client, history, timeout=120)`.
+Both clients send a single request.
+
+The private S3 maintenance operation accepts one committed, data-bearing batch
+on an empty, initialized version 2 event table. It requires an active source
+hold, unfiltered table `SELECT` and `ALTER`, and two distinct enrolled Workers.
+The selected batch must contain one complete stage of at most 10,000 events.
+The SDK must find a single complete generation with exactly those rows.
+
+One Worker prepares a private file of at most 64 MiB. The catalog reserves
+its exact name, size and digest before upload. A second Worker opens the
+original object versions for the candidate manifest, transaction and data,
+and compares every event against the committed stage. A missing response
+leaves the operation unconfirmed. Reissuing a storage write could create a
+second object version and is blocked.
+
+After the original deadline, the Worker waits for any local SDK call to finish
+and discards the expired plan's private spill. It releases the memory grant and
+catalog lease only after local cleanup succeeds. This leaves remote versions
+and the durable operation status unchanged. Local cleanup cannot authorize
+publication or another upload.
+
+The catalog requires a joined local retirement before the version 3 switch.
+It locks the original head and checks for later batches across every stream
+on that base. A pending event write on the same base also blocks the switch,
+including a write whose shard has reached storage but whose source checkpoint
+is still pending. A writer cannot start publication with a superseded base.
+Ordinary `COMPACT`, history exports and checkpoint reads do not schedule
+this private operation. A successful export alone gives no publication rights.
+
+To inspect the version 3 transaction, use the official Lance Python SDK
+15.0.0 and call `dataset.read_transaction(3)`. The update should reference
+version 2 and identify the compacted shard. The Java 0.39.0 SDK can scan
+the rows but cannot decode this transaction’s MemWAL compaction marker.
+
 ### Freeze a committed event batch for training
 
 This private API requires both roles to have the independent S3 history

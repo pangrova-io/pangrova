@@ -41,6 +41,7 @@ import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
 import org.pangrova.protocol.catalog.SourceRowDeletionAuthority;
 import org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority;
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
+import org.pangrova.protocol.catalog.RealtimeMergeAuthority;
 import org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
@@ -153,7 +154,8 @@ import org.slf4j.LoggerFactory;
 
 /** Catalog-owner metadata control implemented by authenticated Native Worker RPC. */
 public final class WorkerNativeDatasetControl implements NativeDatasetControlPlane, NativeDatasetReadReceiptPort,
-        org.pangrova.connector.api.metadata.RealtimeCdcPublicationControl, RealtimeEventHistoryAuthority.ReadPlanner {
+        org.pangrova.connector.api.metadata.RealtimeCdcPublicationControl, RealtimeEventHistoryAuthority.ReadPlanner,
+        RealtimeMergeAuthority.Publisher {
     private static final Logger LOG = LoggerFactory.getLogger(WorkerNativeDatasetControl.class);
 
     /** Late-bound process services, unavailable until query ownership and discovery have started. */
@@ -2209,6 +2211,58 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             return Optional.of(new RealtimeEventHistoryAuthority.FrozenStage(stage, frozen, page.nextStageSha256()));
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new NativeDatasetControlRpcException("Original event history observation is unconfirmed", malformed);
+        }
+    }
+
+    @Override
+    public SourceSnapshot mergeRetainedBase(ConnectorSession session, RealtimeEventHistoryAuthority.Selection original,
+            RealtimeEventHistoryAuthority.FrozenStage frozen,
+            org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RealtimeMergeTarget successor,
+            RealtimeEventHistoryAuthority.HistoryReadTarget writer,
+            RealtimeEventHistoryAuthority.HistoryReadGrant grant, ReadPlanningLimits limits) {
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            limits.requireCurrent();
+            if (!(sourceCatalog instanceof RealtimeMergeAuthority.Provider provider)
+                    || !frozen.nextStageSha256().isEmpty()
+                    || frozen.original().rows() > RealtimeEventHistoryAuthority.MAX_STAGE_ROWS
+                    || !original.base().datasetUri().startsWith("s3://")) {
+                throw new IllegalStateException("Expected one committed stage on the original managed S3 deployment");
+            }
+            var publisher = realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified).orElseThrow(
+                    () -> new IllegalStateException("Original realtime event publication is not qualified"));
+            var context = retainedReadOwner(session, original.key(), original.owner(), original.base());
+            var name = original.key().table();
+            var table = new QualifiedTableName(catalog.name(), name.schema(), name.table());
+            var columns = org.pangrova.connector.api.metadata.RealtimeCdcEventSchema.names();
+            var scope = DeferredAuthorizationScope.raw(table, Set.copyOf(columns), table);
+            var plan = org.pangrova.protocol.v2.LanceRealtimeMergePlan.newBuilder()
+                    .setSelection(frozen.selection()).setIntent(newMutationIdentity())
+                    .setCommittedFingerprint(frozen.selection().getStage().getCommitFingerprint())
+                    .setSecurity(context.security()).setExecutionId(query.queryId()).setExecutionOwner(context.owner())
+                    .setControlEpoch(context.epoch()).setTargetWorkerId(writer.workerId())
+                    .setTargetWorker(writer.identity())
+                    .setDeadlineEpochMs(Math.min(context.deadline(), limits.deadlineEpochMs()))
+                    .setMetadataBytes(limits.metadataBytes()).setNativeMemoryBytes(grant.nativeMemoryBytes())
+                    .setPhysicalReadBytes(grant.physicalReadBytes()).setDataBytes(grant.nativeMemoryBytes())
+                    .setObservationBytes(grant.physicalReadBytes()).build();
+            var generation = new RealtimeMergeAuthority.Generation(original, successor.source(), successor.target(),
+                    plan, ByteString.copyFrom(DeferredAuthorizationScopeCodec.encode(scope)));
+            Runnable current = () -> {
+                limits.requireCurrent();
+                requireOwner(context.fencer(), context.anchor(), query.queryId());
+                currentRealtimeHistoryWorker(writer);
+                if (query.isClosed() || dependencies.controlEpoch().getAsLong() != context.epoch()
+                        || System.currentTimeMillis() >= plan.getDeadlineEpochMs()) {
+                    throw new IllegalStateException("Realtime merge execution is no longer current");
+                }
+            };
+            current.run();
+            return mutationStorage.orElseThrow().executeRealtime(catalog, original.base(), (storage, location) ->
+                    publisher.mergeControl().materialize(generation, provider.realtimeMergeAuthority(), storage,
+                            location, current));
+        } catch (java.io.IOException failure) {
+            throw new NativeDatasetControlRpcException("Realtime base publication is unconfirmed", failure);
         }
     }
 

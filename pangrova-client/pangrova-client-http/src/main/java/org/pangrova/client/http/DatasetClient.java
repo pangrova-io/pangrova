@@ -96,8 +96,7 @@ public final class DatasetClient {
 
     /** Selects the current committed checkpoint of the tenant's stream for explicit enrollment. */
     public HistorySource retainedHistorySource(String stream) {
-        return DatasetHistoryWire.source(transport.version("/v1/training-datasets/retained-history/sources/"
-                + streamPath(stream)), stream);
+        return DatasetHistoryWire.source(transport.version(DatasetHistoryWire.sourcePath(stream)), stream);
     }
 
     /** Inclusive committed batches in durable order. Empty first starts at the stream generation's first batch. */
@@ -108,19 +107,10 @@ public final class DatasetClient {
 
     private List<HistorySource> retainedHistoryRange(String stream, Optional<String> firstExecutionId,
             String lastExecutionId, QueryObservation budget) {
-        var body = new java.util.LinkedHashMap<String, String>();
-        firstExecutionId.ifPresent(first -> body.put("firstExecutionId", requireHistoryExecution(first)));
-        body.put("lastExecutionId", requireHistoryExecution(lastExecutionId));
-        String path = "/v1/training-datasets/retained-history/sources/" + streamPath(stream) + "/range";
+        var body = DatasetHistoryWire.rangeRequest(firstExecutionId, lastExecutionId);
+        String path = DatasetHistoryWire.sourcePath(stream) + "/range";
         return DatasetHistoryWire.range(transport.physicalMembers(path, body, budget),
                 stream, firstExecutionId, lastExecutionId);
-    }
-
-    private static String streamPath(String stream) {
-        if (stream == null || stream.isBlank() || stream.length() > 256 || stream.equals(".") || stream.equals("..")) {
-            throw new IllegalArgumentException("Invalid event stream");
-        }
-        return UriComponents.encode(stream);
     }
 
     /** The source selected at the journal lookup and its immutable, independently readable stages. */
@@ -136,9 +126,8 @@ public final class DatasetClient {
             throw new IllegalArgumentException("Only the Coordinator selects the committed head");
         }
         var body = Map.of("definition", Map.copyOf(definition));
-        var path = versionPath(id) + "/retained-history/head/" + streamPath(stream);
-        var result = transport.open(transport.current(), path,
-                body, new QueryObservation(timeout));
+        var path = versionPath(id) + "/retained-history/head/" + DatasetHistoryWire.streamPath(stream);
+        var result = transport.open(transport.current(), path, body, new QueryObservation(timeout));
         return DatasetHistoryWire.head(result, id, stream);
     }
 
@@ -173,6 +162,16 @@ public final class DatasetClient {
         var result = transport.open(transport.current(), versionPath(id) + "/retained-history",
                 body, budget);
         return DatasetHistoryWire.version(result, id);
+    }
+
+    public record HistoryBaseMerge(String executionId, long baseVersion, long publishedVersion, long rows) {}
+
+    /** Explicitly merge the frozen source once. Never resubmit automatically after an uncertain outcome. */
+    public HistoryBaseMerge mergeRetainedHistoryBase(RetainedHistory history, Duration timeout) {
+        if (System.currentTimeMillis() >= history.retentionUntilEpochMs()) throw DatasetReadWire.expired();
+        var body = Map.of("manifestSha256", history.manifestSha256());
+        return DatasetHistoryWire.merge(transport.open(transport.current(), history.path() + "/merge-base",
+                body, new QueryObservation(timeout)));
     }
 
     /** Frozen PK and Bloom membership of one shard version. Compare versions only in the same shard scope. */

@@ -802,6 +802,13 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             }
             role = realtimeEvents;
         }
+        if (command.getCommandType() == org.pangrova.protocol.v2.RuntimeCommandType
+                .RUNTIME_COMMAND_TYPE_LANCE_REALTIME_MERGE) {
+            var request = role.mergeControl().requirePeer(workerId, peer, command);
+            var source = org.pangrova.protocol.catalog.NativeRealtimeMergeCodec.requireRequest(request).source();
+            catalogAuthority(source.deployment()).realtimeMergeAuthority().requireMergeProof(request);
+            return command;
+        }
         return role.requireProof(workerId, peer, command);
     }
 
@@ -812,8 +819,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         }
         var control = new WorkerNativeDatasetControl(
                 catalog, dependencies, client, sourceCatalog(catalog), secrets,
-                Optional.empty(), Optional.empty(), Optional.empty(), this::currentOriginalOssBlobReadRelease,
-                this::currentOfficialIndexQualification);
+                Optional.ofNullable(realtimeEvents), Optional.empty(), Optional.empty(),
+                this::currentOriginalOssBlobReadRelease, this::currentOfficialIndexQualification);
         control.installQualifiedOssSelectedRead(this::currentOriginalOssSelectedRead);
         return Optional.of(control);
     }

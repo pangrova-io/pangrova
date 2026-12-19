@@ -92,6 +92,19 @@ class OriginalOwnedStageSlot final {
     return true;
   }
 
+  // Local expiry is neither a durable retirement proof nor a runtime shutdown.
+  // A failed constructor can leave only the original identity. A lost response
+  // can leave no stage at all. Neither case authorizes a second prepare.
+  void discardExpired(const Identity& original) {
+    std::lock_guard lock(mutex_);
+    if (original_ && original_ != original) throw std::logic_error(Messages::missingOwner);
+    if (stage_) {
+      retiring_ = true;
+      stage_->retire();
+    }
+    clear();
+  }
+
   // Called by the runtime before its memory and filesystem owners are torn
   // down. A failed explicit retirement remains owned for the next drain;
   // closure of this process is not a durable publication or deletion receipt.

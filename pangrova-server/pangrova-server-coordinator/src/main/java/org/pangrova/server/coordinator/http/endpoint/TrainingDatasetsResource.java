@@ -153,14 +153,9 @@ public final class TrainingDatasetsResource {
     public void openSnapshot(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
             @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
             @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
-        if (request == null || !request.isObject() || request.size() != 1
-                || !request.path("manifestSha256").isTextual()
-                || !request.path("manifestSha256").asText().matches("[0-9a-f]{64}")) {
-            throw new IllegalArgumentException("Snapshot read requires exact logical manifestSha256 only");
-        }
+        String manifestSha = requestManifest(request);
         var session = session(context);
         var key = key(session, catalog, schema, name, version);
-        String manifestSha = request.path("manifestSha256").asText();
         var selected = reads.describe(key, session);
         if (selected.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT
                 || selected.state() != TrainingDatasetState.PUBLISHED
@@ -360,6 +355,25 @@ public final class TrainingDatasetsResource {
 
     record HistoryStage(TrainingDatasetReadService.OpenedSnapshot read, String checkpointToken,
             NativeRealtimeHistoryReadCodec.IndexProgress indexProgress) {}
+
+    static String requestManifest(JsonNode request) {
+        var digest = request == null ? null : request.path("manifestSha256").textValue();
+        if (!Sha256Digests.isSha256Hex(digest) || request.size() != 1) {
+            throw new IllegalArgumentException("Expected only the published manifestSha256");
+        }
+        return digest;
+    }
+
+    /** Explicit private maintenance of the source already bound to the retained dataset. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/retained-history/merge-base")
+    public void mergeHistoryBase(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        var session = session(context);
+        history().mergeBase(key(session, catalog, schema, name, version), requestManifest(request), session)
+                .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+    }
 
     static PhysicalRequest parseHistoryStage(JsonNode request, boolean completed) {
         var scope = parsePhysical(request, false);

@@ -34,6 +34,19 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TrainingDatasetsResourceTest {
+
+    @Test
+    void mergeRequiresOnlyTheOriginalManifest() {
+        var request = JsonMapperFactory.create().createObjectNode().put("manifestSha256", "a".repeat(64));
+        assertThat(TrainingDatasetsResource.requestManifest(request)).isEqualTo("a".repeat(64));
+        assertThatThrownBy(() -> TrainingDatasetsResource.requestManifest(null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetsResource.requestManifest(request.deepCopy().put("workerId", "other")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetsResource.requestManifest(request.deepCopy().put("manifestSha256", "x")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static final String BODY = """
             {"catalog":"lake","schema":"training","name":"samples","version":1,
              "manifestSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

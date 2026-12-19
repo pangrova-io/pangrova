@@ -1796,7 +1796,35 @@ public final class TrainingDatasetStatementService {
             org.pangrova.metadata.api.catalog.CatalogDescriptor descriptor,
             org.pangrova.protocol.v2.CatalogExecutionBinding catalog) {}
 
+    private record HistoryBinding(RetainedHistoryRead history,
+            TrainingDatasetSourceRetention.SourceContext source) {}
+
     RetainedHistoryRead retainedHistoryRead(Key key, QuerySession caller, String manifestSha256) {
+        return bindRetainedHistory(key, caller, manifestSha256).history();
+    }
+
+    record HistoryMaintenance(RetainedHistoryRead history,
+            org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata metadata) {}
+
+    HistoryMaintenance authorizeHistoryMerge(Key key, QuerySession caller, String manifestSha256) {
+        var binding = bindRetainedHistory(key, caller, manifestSha256);
+        var context = binding.source();
+        var name = context.selector().name();
+        var actor = caller.userIdentity();
+        authorizeHistorySource(caller, name);
+        access.checkCanAlterTable(actor, name.catalog(), name.schema(), name.table());
+        var masks = access.getColumnMasks(actor, name.catalog(), name.schema(), name.table());
+        if (access.getRowFilter(actor, name.catalog(), name.schema(), name.table()).isPresent()
+                || org.pangrova.connector.api.metadata.RealtimeCdcEventSchema.names().stream()
+                        .anyMatch(column -> masks.mask(column).isPresent())) {
+            throw invalid("Realtime base maintenance requires unfiltered, unmasked access to every event column");
+        }
+        var metadata = context.deployment().queryCatalog(context.connector()).metadata();
+        context.deployment().verifyCurrent();
+        return new HistoryMaintenance(binding.history(), metadata);
+    }
+
+    private HistoryBinding bindRetainedHistory(Key key, QuerySession caller, String manifestSha256) {
         var logical = requireOwner(key, caller);
         var version = requireVersion(key);
         var compiled = compileRetainedHistory(key, caller, logical, version);
@@ -1815,9 +1843,10 @@ public final class TrainingDatasetStatementService {
                 compiled.definition().query(), compiled.intent(), compiled.relation(), compiled.members(),
                 ownerValidator, logical);
         var descriptor = compiled.context().context().deployment().descriptor();
-        return new RetainedHistoryRead(read, compiled.context().restore(compiled.selector()), compiled.selector(),
-                compiled.context().context().connector(), descriptor,
+        var history = new RetainedHistoryRead(read, compiled.context().restore(compiled.selector()),
+                compiled.selector(), compiled.context().context().connector(), descriptor,
                 org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor));
+        return new HistoryBinding(history, compiled.context().context());
     }
 
     /**

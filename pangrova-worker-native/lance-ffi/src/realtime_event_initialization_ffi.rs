@@ -244,7 +244,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_observe_realtime_event_initialization(
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         canonical::pangrova::protocol::v2::{
@@ -261,7 +261,7 @@ mod tests {
     use std::{ffi::{c_void, CString}, sync::atomic::{AtomicUsize, Ordering}, time::{SystemTime, UNIX_EPOCH}};
 
     const VERSION: &str = "original-fixture-version";
-    const SCOPE: [u8; 32] = [42; 32];
+    pub(crate) const SCOPE: [u8; 32] = [42; 32];
 
     struct FixtureRead {
         bytes: Vec<u8>,
@@ -299,18 +299,18 @@ mod tests {
         owner.closed.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn owners(bytes: &[&[u8]], closed: &Arc<AtomicUsize>) -> Vec<LanceCJoinedReadOwner> {
+    pub(crate) fn owners(bytes: &[&[u8]], closed: &Arc<AtomicUsize>) -> Vec<LanceCJoinedReadOwner> {
         bytes.iter().map(|bytes| LanceCJoinedReadOwner {
             owner: Box::into_raw(Box::new(FixtureRead { bytes: bytes.to_vec(), closed: closed.clone() })).cast(),
             stat: Some(stat), read: Some(read), cancel: Some(cancel), close: Some(close),
         }).collect()
     }
 
-    fn checksum(digest: [u8; 32]) -> Checksum {
+    pub(crate) fn checksum(digest: [u8; 32]) -> Checksum {
         Checksum { algorithm: Algorithm::Sha256 as i32, digest: digest.to_vec() }
     }
 
-    fn receipt(provider: Provider, relative: &str, bytes: &[u8]) -> LanceReadObjectReceipt {
+    pub(crate) fn receipt(provider: Provider, relative: &str, bytes: &[u8]) -> LanceReadObjectReceipt {
         LanceReadObjectReceipt {
             relative_path: relative.into(),
             revision: Some(ExactObjectRevisionRef {

@@ -20,6 +20,9 @@ use crate::{
     realtime_event_memwal::{OriginalFragmentExtent, RetainedEventCursor},
 };
 
+#[path = "realtime_merge_ffi.rs"]
+pub(super) mod realtime_merge;
+
 const MAX_STAGE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EVENT_ROWS: u64 = 10_000;
 
@@ -42,7 +45,7 @@ fn decode_history(task: &LanceCSelectedReadTask, stage: &LanceRealtimeHistorySta
     bytes: u64) -> Result<OriginalHistory> {
     let accepted = stage.accepted_base.as_ref().ok_or("Missing original retained event base")?;
     let root = exact_managed_root(accepted)?;
-    if !accepted.dataset_uri.starts_with("s3://") || accepted.version != 2
+    if !accepted.dataset_uri.starts_with("s3://") || !matches!(accepted.version, 2 | 3)
         || stage.commit_fingerprint.len() != 32 || stage.stage_sha256.len() != 32
         || stage.shard_id.len() != 16 || stage.shard_version == 0 || stage.writer_epoch == 0
         || !require_named(&stage.event_store_incarnation) || !require_named(&stage.source_provider)

@@ -666,6 +666,26 @@ void runOriginalScalarStageLifetime() {
       "same original exact retirement acknowledgement replay");
   const OriginalScalarStageIdentity next{"another actual original execution"};
   slot.prepare(next, [&] { return std::make_unique<LocalSealedStage>(path); });
+  bool rejected = false;
+  try {
+    slot.discardExpired(current);
+  } catch (const std::logic_error&) {
+    rejected = true;
+  }
+  require(rejected && slot.observe(next).has_value(), "stale expiry cannot discard a different live owner");
+  slot.discardExpired(next);
+  require(!std::filesystem::exists(path), "deadline releases only the local spill");
+  require(!slot.retireWithProof(next, "missing durable acknowledgement", verify),
+      "local expiry cannot produce a durable retirement");
+  try {
+    slot.prepare(current, []() -> std::unique_ptr<LocalSealedStage> {
+      throw std::runtime_error("injected stage construction failure");
+    });
+    throw std::logic_error("expected an unconfirmed preparation");
+  } catch (const std::runtime_error&) {
+    slot.discardExpired(current);
+  }
+  slot.prepare(next, [&] { return std::make_unique<LocalSealedStage>(path); });
   slot.drain();
   require(!std::filesystem::exists(path), "runtime drains its next actual owned stage");
 }

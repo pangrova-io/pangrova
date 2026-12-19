@@ -394,6 +394,28 @@ final class JdbcSourceExactClosures {
         }
     }
 
+    static void adoptRealtimeMerge(Connection c, SourcePublicationReservation reservation,
+            PreparedSourcePublication prepared, JdbcRealtimeMergeCalls.Outputs outputs,
+            org.pangrova.protocol.catalog.RealtimeMergeAuthority.Issued observer) throws SQLException {
+        requireTransaction(c);
+        String inheritance = requireReservation(c, prepared.candidate().deployment(), reservation);
+        requireAcceptedBase(c, reservation);
+        JdbcSourceObjectRegistrar.requireHeader(c, reservation, prepared, true);
+        if (!enrolled(c, reservation) || !sameMembership(inheritance, prepared.inheritedMembership())
+                || !inheritance.equals(baseMembership(reservation))) {
+            throw new IllegalStateException("Original realtime merge differs from its accepted base closure");
+        }
+        var digest = observer.reply().orElseThrow().digest();
+        JdbcSourcePreparationInvocations.requireJoinedResponse(c, observer.invocation(), digest);
+        var scope = scope(reservation);
+        var data = outputs.data();
+        String membership = CatalogObjectMembership.retained(scope,
+                List.of(data.toMembershipReceipt(scope)).iterator()).digest(scope);
+        var selected = new Required(data.uri(), data.revision().sizeBytes());
+        admitReceiptClosure(c, reservation, observer.invocation(), outputs.manifest(), 1, membership,
+                List.of(selected).iterator(), List.of(data).iterator(), inheritance, digest);
+    }
+
     /** Empty event table: the independently observed inline MemWAL has no DATA or INDEX file members. */
     static void adoptRealtimeEventClosure(Connection connection,
             org.pangrova.protocol.catalog.SourceMutationEvidence.Issuance original,

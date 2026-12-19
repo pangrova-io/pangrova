@@ -129,6 +129,21 @@ public interface ConnectorSnapshotMetadata {
         }
     }
 
+    /** Resolve the current exact accepted base and encode a successor without publishing it. */
+    default RealtimeMergeTarget realtimeMergeTarget(ConnectorSession session, SourceTableKey key,
+            AcceptedSourceSnapshot base, long rows) {
+        throw new UnsupportedOperationException("Connector does not support realtime base materialization");
+    }
+
+    /** The catalog must still verify the original input, grants, exact outputs and head before publication. */
+    @Experimental
+    record RealtimeMergeTarget(SourceSnapshot source, SourceTableState target) {
+        public RealtimeMergeTarget {
+            java.util.Objects.requireNonNull(source, "source");
+            java.util.Objects.requireNonNull(target, "target");
+        }
+    }
+
     /** Original admitted same-source held-media definition; this is metadata, not a public scan grant. */
     default Optional<OriginalRetainedMediaSelection> originalRetainedMediaSelection(
             ConnectorSession session, ConnectorTableHandle table) {

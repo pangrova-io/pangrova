@@ -99,6 +99,37 @@ def _fields(value: dict, *keys: str) -> None:
         raise ProtocolError("Unexpected retained history receipt fields")
 
 
+@dataclass(frozen=True, slots=True)
+class HistoryBaseMerge:
+    execution_id: str
+    base_version: int
+    published_version: int
+    rows: int
+
+
+def merge_retained_history_base(client: Client, history: RetainedHistory, *,
+                                timeout: float | None = None) -> HistoryBaseMerge:
+    """Request one explicit merge. A missing receipt must never trigger automatic resubmission."""
+    if not isinstance(history, RetainedHistory):
+        raise ValueError("Expected an enrolled retained history")
+    _check_expiry(history.retention_until)
+    _, receipt = client._request_json("POST", history._path() + "/merge-base", timeout=timeout,
+                                      body={"manifestSha256": history.manifest_sha256})
+    _fields(receipt, "executionId", "baseVersion", "publishedVersion", "rows")
+    merged = HistoryBaseMerge(text(receipt["executionId"], "execution ID"),
+                              integer(receipt["baseVersion"], "base version"),
+                              integer(receipt["publishedVersion"], "published version"),
+                              integer(receipt["rows"], "row count"))
+    try:
+        canonical = str(UUID(merged.execution_id))
+    except ValueError as exc:
+        raise ProtocolError("Invalid merge execution ID") from exc
+    if (canonical != merged.execution_id or merged.base_version != 2 or merged.published_version != 3
+            or not 1 <= merged.rows <= 10_000):
+        raise ProtocolError("Invalid merge receipt. The publication outcome is unknown")
+    return merged
+
+
 def retained_history_source(client: Client, stream: str, *, timeout: float | None = None) -> HistorySource:
     """Discover the authorized original committed checkpoint of one stream."""
     path = "/v1/training-datasets/retained-history/sources/" + _component(stream)

@@ -22,12 +22,12 @@ import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 
 /** One immutable output lifecycle for schema and inline-row mutations. */
 final class SourceMutationOutputWriter {
-    private final OutputPlan plan;
+    private final SourceMutationOutput.Transfer plan;
     private final ObjectStoreAccessor storage;
     private final ObjectLocation location;
     private final Runnable checkpoint;
 
-    private SourceMutationOutputWriter(OutputPlan plan, ObjectStoreAccessor storage,
+    private SourceMutationOutputWriter(SourceMutationOutput.Transfer plan, ObjectStoreAccessor storage,
             ObjectLocation location, Runnable checkpoint) {
         this.plan = Objects.requireNonNull(plan);
         this.storage = Objects.requireNonNull(storage);
@@ -56,18 +56,13 @@ final class SourceMutationOutputWriter {
                 storage, location, checkpoint);
     }
 
-    private interface OutputPlan {
-        SourceMutationOutput.Frozen frozen(SourceMutationOutputKind kind);
-        Optional<SourceMutationOutput.Recorded> inspect(SourceMutationOutput output);
-        SourceMutationOutput.Recorded reserve(SourceMutationOutput output);
-        void start(SourceMutationOutput output);
-        void acknowledge(SourceMutationOutput output, ExactObjectRevision revision);
-        ExactObjectRevision acknowledged(SourceMutationOutput output);
-        ExactReceipt confirm(SourceMutationOutput output, ExactObjectRevision revision, String digest);
+    static SourceMutationOutputWriter merge(SourceMutationOutput.Transfer metadata, ObjectStoreAccessor storage,
+            ObjectLocation location, Runnable checkpoint) {
+        return new SourceMutationOutputWriter(metadata, storage, location, checkpoint);
     }
 
     private record SchemaPlan(SourceSchemaMutationAuthority authority, SourceSchemaEvolutionIntent intent,
-            Issued original) implements OutputPlan {
+            Issued original) implements SourceMutationOutput.Transfer {
         @Override public SourceMutationOutput.Frozen frozen(SourceMutationOutputKind kind) {
             return SourceMutationOutput.frozenSchema(original, kind);
         }
@@ -92,7 +87,7 @@ final class SourceMutationOutputWriter {
     }
 
     private record RowPlan(SourceRowDeletionAuthority authority, SourceRowDeletionIntent intent,
-            SourceRowDeletionAuthority.Issued original) implements OutputPlan {
+            SourceRowDeletionAuthority.Issued original) implements SourceMutationOutput.Transfer {
         @Override public SourceMutationOutput.Frozen frozen(SourceMutationOutputKind kind) {
             return SourceMutationOutput.frozenRowDeletion(
                     original.reservation(), original.request(), original.joined().orElseThrow(), kind);
@@ -119,7 +114,7 @@ final class SourceMutationOutputWriter {
 
     private record EventPlan(SourceRealtimeEventInitializationAuthority authority,
             SourceRealtimeEventInitializationIntent intent, SourceMutationEvidence.Issuance original)
-            implements OutputPlan {
+            implements SourceMutationOutput.Transfer {
         @Override public SourceMutationOutput.Frozen frozen(SourceMutationOutputKind kind) {
             return original.frozenEventOutput(kind);
         }

@@ -6106,6 +6106,73 @@ file {
     field { name: "target_worker_id" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "targetWorkerId" }
     field { name: "target_worker" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "targetWorker" }
   }
+  message_type {
+    name: "LanceRealtimeMergePlan"
+    field { name: "selection" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeHistoryReadSelection" json_name: "selection" }
+    field { name: "intent" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceMutationIntent" json_name: "intent" }
+    field { name: "committed_fingerprint" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "committedFingerprint" }
+    field { name: "security" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "execution_id" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "target_worker_id" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "targetWorkerId" }
+    field { name: "target_worker" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "targetWorker" }
+    field { name: "deadline_epoch_ms" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "physical_read_bytes" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "physicalReadBytes" }
+    field { name: "metadata_bytes" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBytes" }
+    field { name: "native_memory_bytes" number: 13 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "nativeMemoryBytes" }
+    field { name: "data_bytes" number: 14 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "dataBytes" }
+    field { name: "observation_bytes" number: 15 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "observationBytes" }
+  }
+  message_type {
+    name: "LanceRealtimeMergeData"
+    field { name: "relative_path" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "relativePath" }
+    field { name: "size_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "sizeBytes" }
+    field { name: "sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sha256" }
+  }
+  message_type {
+    name: "LanceRealtimeMergePrepared"
+    field { name: "plan_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "planSha256" }
+    field { name: "candidate" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceMutationCandidate" json_name: "candidate" }
+    field { name: "transaction_bytes" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "transactionBytes" }
+    field { name: "data" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeMergeData" json_name: "data" }
+    field { name: "requested_read_bytes" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "requestedReadBytes" }
+    field { name: "sdk_joined" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+    field { name: "candidate_version" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "candidateVersion" }
+  }
+  message_type {
+    name: "LanceRealtimeMergePut"
+    field { name: "preparation_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "preparationSha256" }
+    field { name: "reservation_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "reservationId" }
+    field { name: "data" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeMergeData" json_name: "data" }
+  }
+  message_type {
+    name: "LanceRealtimeMergeObservation"
+    field { name: "preparation_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "preparationSha256" }
+    field { name: "manifest" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "manifest" }
+    field { name: "transaction" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "transaction" }
+    field { name: "data" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "data" }
+    field { name: "observer_worker_id" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "observerWorkerId" }
+    field { name: "observer_worker" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "observerWorker" }
+  }
+  message_type {
+    name: "LanceRealtimeMergeRequest"
+    field { name: "plan" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeMergePlan" json_name: "plan" }
+    field { name: "prepare" number: 2 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 0 json_name: "prepare" }
+    field { name: "put" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeMergePut" oneof_index: 0 json_name: "put" }
+    field { name: "observe" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeMergeObservation" oneof_index: 0 json_name: "observe" }
+    field { name: "retire_preparation_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "retirePreparationSha256" }
+    oneof_decl { name: "operation" }
+  }
+  message_type {
+    name: "LanceRealtimeMergeResult"
+    field { name: "request_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestSha256" }
+    field { name: "prepared" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeMergePrepared" oneof_index: 0 json_name: "prepared" }
+    field { name: "acknowledged" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" oneof_index: 0 json_name: "acknowledged" }
+    field { name: "observed_read_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "observedReadBytes" }
+    field { name: "retired" number: 5 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 0 json_name: "retired" }
+    oneof_decl { name: "outcome" }
+  }
   enum_type {
     name: "RuntimeCommandType"
     value { name: "RUNTIME_COMMAND_TYPE_UNSPECIFIED" number: 0 }
@@ -6165,6 +6232,7 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_OFFICIAL_INDEX_READ_PLAN" number: 55 }
     value { name: "RUNTIME_COMMAND_TYPE_DRAIN_LANCE_OFFICIAL_INDEX_LOCAL" number: 56 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE" number: 57 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_REALTIME_MERGE" number: 58 }
     reserved_range { start: 2 end: 2 }
     reserved_name: "RUNTIME_COMMAND_TYPE_UPDATE_RESOURCE_GRANT"
   }

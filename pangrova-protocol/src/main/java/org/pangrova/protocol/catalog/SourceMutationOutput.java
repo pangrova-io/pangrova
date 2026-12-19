@@ -26,6 +26,18 @@ import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
  */
 public record SourceMutationOutput(String fingerprint, SourceMutationOutputKind kind, String root, String relativePath,
         ExactObjectRevision.Target target, String sha256) {
+    /** One bounded immutable SDK slot under its existing original publication transaction. */
+    public interface Transfer {
+        Frozen frozen(SourceMutationOutputKind kind);
+        Optional<Recorded> inspect(SourceMutationOutput output);
+        Recorded reserve(SourceMutationOutput output);
+        void start(SourceMutationOutput output);
+        void acknowledge(SourceMutationOutput output, ExactObjectRevision revision);
+        ExactObjectRevision acknowledged(SourceMutationOutput output);
+        CatalogObjectMembership.ExactReceipt confirm(SourceMutationOutput output,
+                ExactObjectRevision revision, String digest);
+    }
+
     public SourceMutationOutput {
         if (!Sha256Digests.isSha256Hex(fingerprint) || !Sha256Digests.isSha256Hex(sha256)
                 || relativePath.startsWith("/") || target.sizeBytes() <= 0) {
@@ -109,7 +121,7 @@ public record SourceMutationOutput(String fingerprint, SourceMutationOutputKind 
         }
     }
 
-    private static Frozen frozen(SourcePublicationReservation base, LanceMutationCandidate candidate,
+    static Frozen frozen(SourcePublicationReservation base, LanceMutationCandidate candidate,
             ByteString transaction, SourceMutationOutputKind kind) {
         if (kind == SourceMutationOutputKind.DATA) {
             throw new IllegalArgumentException("Metadata-only mutation does not authorize a DATA output");

@@ -7,6 +7,7 @@ import unittest
 
 from pangrova.dataset_history import (
     enroll_retained_history, export_history_stage_arrow_ipc, next_history_stage, pin_realtime_head,
+    merge_retained_history_base, HistoryBaseMerge,
     retained_history_source, retained_history_range, materialize_history_range_arrow_ipc,
 )
 from pangrova.dataset import DatasetReadError
@@ -61,6 +62,39 @@ class HistoryTest(unittest.TestCase):
         source = retained_history_source(self, "stream")
         return enroll_retained_history(self, "lake", "db", "training", 1, source.original_commit_execution_id,
                                        {"source_snapshots": {"lake.db.source": str(source.base_snapshot_id)}})
+
+    def test_merge_requires_exact_transition_and_never_replays(self):
+        history = self._history()
+        self.requests.clear()
+        receipt = {"executionId": self.read_id, "baseVersion": 2, "publishedVersion": 3, "rows": 10_000}
+        expected = ("POST", "/v1/training-datasets/lake/db/training/versions/1/retained-history/merge-base",
+                    {"body": {"manifestSha256": history.manifest_sha256}, "timeout": 15})
+
+        def post(method, path, **options):
+            self.requests.append((method, path, options))
+            if result is None:
+                raise TimeoutError("response lost")
+            return 200, result
+
+        self._request_json = post
+        result = receipt
+        self.assertEqual(merge_retained_history_base(self, history, timeout=15),
+                         HistoryBaseMerge(self.read_id, 2, 3, 10_000))
+        self.assertEqual(self.requests, [expected])
+        for result in (receipt | {"extra": False}, receipt | {"baseVersion": 1},
+                       receipt | {"publishedVersion": 4}, receipt | {"executionId": "invalid"},
+                       receipt | {"executionId": self.read_id.upper()}, receipt | {"rows": True},
+                       receipt | {"rows": 0}, receipt | {"rows": 10_001}, receipt | {"rows": 1.0},
+                       {key: value for key, value in receipt.items() if key != "rows"}, None):
+            with self.subTest(result=result):
+                self.requests.clear()
+                with self.assertRaises(TimeoutError if result is None else ProtocolError):
+                    merge_retained_history_base(self, history, timeout=15)
+                self.assertEqual(self.requests, [expected])
+        self.requests.clear()
+        with self.assertRaises(DatasetReadError):
+            merge_retained_history_base(self, replace(history, retention_until=datetime.now(timezone.utc)))
+        self.assertFalse(self.requests)
 
     def test_exact_source_and_version(self):
         self.assertEqual(self._history().columns, ("event_id",))

@@ -28,6 +28,9 @@ use crate::{
     storage_sdk::scoped_lance_store,
 };
 
+#[path = "realtime_event_merge.rs"]
+pub(crate) mod merge;
+
 const SYSTEM_INDEX: &str = "__lance_mem_wal";
 const BASE_URI: &str = "pangrova-exact://selected/";
 const HASH_CHUNK_BYTES: u64 = 64 * 1024;
@@ -65,6 +68,8 @@ pub(crate) struct RetainedEventRequirement {
 /// Only the SDK datasets opened from the fixed selected manifest locations.
 #[derive(Debug)]
 struct ExactSstableCache {
+    owner: Arc<ExactReadOnlyStore>,
+    single_generation: Option<u64>,
     datasets: HashMap<String, Arc<Dataset>>,
 }
 
@@ -265,10 +270,11 @@ async fn open_exact_dataset(history: &mut PhysicalHistory, session: Arc<Session>
         }
     } else {
         require_event_lance_schema(&manifest.schema)?;
-        if version != 2 || !manifest.fragments.is_empty() || !manifest.uses_stable_row_ids()
+        if !matches!(version, 2 | 3) || (version == 2 && !manifest.fragments.is_empty())
+            || (version == 3 && manifest.fragments.len() != 1) || !manifest.uses_stable_row_ids()
             || index.len() != 1 || index[0].name != SYSTEM_INDEX
             || !index[0].fields.is_empty() {
-            return Err(invalid("Retained event base is not the original empty MemWAL v2"));
+            return Err(invalid("Retained event base differs from the admitted MemWAL profile"));
         }
     }
     let resolver = Arc::new(CatalogReadResolver::new(root.clone(), location));
@@ -366,7 +372,7 @@ async fn open_history(root: &Path, base_location: &ManifestLocation,
     let session = Arc::new(Session::new(0, cache_bytes,
         Arc::new(ObjectStoreRegistry::empty())));
     let base = open_exact_dataset(&mut history, session.clone(), root,
-        BASE_URI.to_owned(), &base_location.path, 2, None, Some(base_location)).await?;
+        BASE_URI.to_owned(), &base_location.path, base_location.version, None, Some(base_location)).await?;
     let logical = Schema::from(base.schema());
     let storage_schema = relax_non_pk_nullability(&schema_with_tombstone(&logical),
         &["event_id".to_owned()]);
@@ -376,7 +382,24 @@ async fn open_history(root: &Path, base_location: &ManifestLocation,
         return Err(invalid("Original retained event directory differs from its accepted index"));
     }
     let mut requirements = Vec::new();
-    require_transaction(&mut history, root, base.manifest(), &mut requirements).await?;
+    if base.version_id() == 3 {
+        if details.compacted_sstables.len() != 1 || details.compacted_sstables[0].shard_id.is_nil() {
+            return Err(invalid("Merged realtime base lacks its original exact generation"));
+        }
+        // The original catalog has both receipts. Never turn either one
+        // into a mutable head lookup in the provider dependency planner.
+        merge::require_base_members(&mut history, root, base.manifest()).await?;
+    } else {
+        if !details.compacted_sstables.is_empty() {
+            return Err(invalid("Initial realtime base cannot hide compacted generations"));
+        }
+        let transaction = base.manifest().transaction_file.as_deref()
+            .ok_or_else(|| invalid("Original realtime initialization lacks its transaction"))?;
+        let path = root.clone().join("_transactions").join(leaf(transaction)?);
+        // The initialization sidecar was independently sealed by the same
+        // catalog publication as the base. Never discover a replacement head.
+        history.require(&path, None, true).await?;
+    }
     let shard_path = shard_manifest_path(root, &grant.directory, &grant.shard)
         .join(manifest_filename(grant.shard_version));
     history.require_or_plan(&shard_path, None, true, &mut requirements).await?;
@@ -415,7 +438,8 @@ async fn open_history(root: &Path, base_location: &ManifestLocation,
         return missing(&history, requirements);
     }
     history.require_complete()?;
-    Ok(HistoryOpen::Ready { base, cache: Arc::new(ExactSstableCache { datasets: cache }) })
+    Ok(HistoryOpen::Ready { base, cache: Arc::new(ExactSstableCache { datasets: cache, owner: history.owner,
+        single_generation: (shard.sstables.len() == 1).then(|| shard.sstables[0].generation) }) })
 }
 
 async fn stream_history(root: &Path, base_location: &ManifestLocation,
@@ -437,7 +461,7 @@ impl SnapshotReadSession {
     fn retained_event_inventory(&self, task: &Arc<JoinedReadTask>,
         mut physical: HashMap<Path, RetainedEventObject>, grant: &RetainedEventReadGrant)
         -> Result<(ManifestLocation, HashMap<Path, RetainedEventObject>)> {
-        if self.manifest.version != 2 || !self.objects.receipts.is_empty()
+        if !matches!(self.manifest.version, 2 | 3) || !self.objects.receipts.is_empty()
             || grant.decoded_bytes > self.decoded_budget || grant.extent.rows as u64 > self.row_budget {
             return Err(invalid("Original retained event read exceeds its accepted base grant"));
         }
@@ -593,6 +617,11 @@ pub(crate) async fn fixture_stream_history(dataset: &Dataset, root: &Path,
     // lends only an independently observed exact receipt when the SDK asks
     // for its fixed name (never discover a later shard or list a directory).
     let mut selected = HashMap::from([(base.clone(), inventory[&base].clone())]);
+    assert!(open_history(root, &location, selected.clone(), grant, 4 << 20).await.is_err());
+    let transaction = dataset.manifest().transaction_file.as_deref()
+        .ok_or_else(|| invalid("Fixture initialization lacks its original transaction"))?;
+    let path = root.clone().join("_transactions").join(leaf(transaction)?);
+    selected.insert(path.clone(), inventory[&path].clone());
     let mut complete = false;
     for _ in 0..4 {
         match open_history(root, &location, selected.clone(), grant, 4 << 20).await? {
@@ -620,6 +649,9 @@ pub(crate) async fn fixture_stream_history(dataset: &Dataset, root: &Path,
     }
     let proof = stream_history(root, &location, selected.clone(), grant, 4 << 20,
         expected.clone(), output).await?;
+    crate::modern_selected_read_ffi::fixture_ffi(root, &location, selected.clone(), grant, expected.clone())
+        .await.map_err(invalid)?;
+    merge::qualify_candidate(root, &location, selected.clone(), grant, expected.clone()).await?;
     let HistoryOpen::Ready { base, cache } = open_history(root, &location, selected,
         grant, 4 << 20).await? else {
         return Err(invalid("Fixed SDK fixture cursor has no complete roster"));
