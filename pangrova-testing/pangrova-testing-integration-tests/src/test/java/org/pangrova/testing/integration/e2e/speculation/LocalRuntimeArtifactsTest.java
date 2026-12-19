@@ -271,6 +271,21 @@ class LocalRuntimeArtifactsTest {
     }
 
     @Test
+    void identicalRoleCopiesCannotAuthorizeAChangedWorkerArchive() throws Exception {
+        var roleBundle = libDirectory.resolve("worker").resolve(bundle.getFileName());
+        assertThat(hash(roleBundle)).isEqualTo(hash(bundle));
+        LocalRuntimeArtifacts.fromRequiredProperties();
+
+        writeJar(roleBundle, Map.of(nativeEntry, new byte[] {1, 2, 3}));
+        assertThatThrownBy(LocalRuntimeArtifacts::fromRequiredProperties)
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("frozen SHA-256 manifest");
+        refreshManifest();
+        assertThatThrownBy(LocalRuntimeArtifacts::fromRequiredProperties)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Stale canonical Native resource in " + roleBundle);
+    }
+
+    @Test
     void refusesStaleCanonicalNativeEntryEvenWithUpdatedManifest() throws Exception {
         writeJar(worker, Map.of(nativeEntry, "stale-native".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
         refreshManifest();

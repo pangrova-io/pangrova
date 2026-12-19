@@ -8,8 +8,11 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
@@ -128,15 +131,19 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
             inventory.add(executable);
             shuffleExecutable = Optional.of(executable);
         }
-        verifyManifest(inventory, manifestPath);
-        verifyNativeEntries(jars, bundle, nativeEntry, expected);
+        var archiveHashes = verifyManifest(inventory, manifestPath);
+        // One invocation has a single canonical entry and expected JNI hash. Role copies of the
+        // same verified archive can share the decompression work, never the manifest check.
+        Set<String> verifiedNativeArchives = new HashSet<>();
+        verifyNativeEntries(jars, bundle, nativeEntry, expected, archiveHashes, verifiedNativeArchives);
         Path workerBundle = unique(workerJars, "pangrova-native-bundle-",
                 "-" + platform.classifier() + ".jar");
-        verifyNativeEntries(workerJars, workerBundle, nativeEntry, expected);
+        verifyNativeEntries(workerJars, workerBundle, nativeEntry, expected, archiveHashes, verifiedNativeArchives);
         if (privateRoles) {
             Path standaloneBundle = unique(standaloneJars, "pangrova-native-bundle-",
                     "-" + platform.classifier() + ".jar");
-            verifyNativeEntries(standaloneJars, standaloneBundle, nativeEntry, expected);
+            verifyNativeEntries(standaloneJars, standaloneBundle, nativeEntry, expected,
+                    archiveHashes, verifiedNativeArchives);
         }
         return new LocalRuntimeArtifacts(classpath(coordinatorJars), classpath(workerJars),
                 cli, shuffleExecutable, manifestPath, coordinatorPlugins, workerPlugins, manifestHash, nativeHash);
@@ -198,16 +205,22 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
         }
     }
 
-    private static void verifyManifest(List<Path> jars, Path manifest) throws Exception {
+    private static Map<Path, String> verifyManifest(List<Path> jars, Path manifest) throws Exception {
         List<String> actual = new ArrayList<>();
-        for (Path jar : jars) actual.add(hash(jar) + "  " + manifest.getParent().relativize(jar));
+        Map<Path, String> hashes = new HashMap<>();
+        for (Path jar : jars) {
+            String digest = hash(jar);
+            hashes.put(jar, digest);
+            actual.add(digest + "  " + manifest.getParent().relativize(jar));
+        }
         if (!Files.readAllLines(manifest).equals(actual)) {
             throw new IllegalStateException("Runtime JARs differ from the frozen SHA-256 manifest");
         }
+        return Map.copyOf(hashes);
     }
 
     private static void verifyNativeEntries(List<Path> jars, Path bundle, String nativeEntry,
-                                            byte[] expected) throws Exception {
+            byte[] expected, Map<Path, String> archiveHashes, Set<String> verifiedNativeArchives) throws Exception {
         int matchingEntries = 0;
         for (Path jar : jars) {
             String name = jar.getFileName().toString();
@@ -225,6 +238,9 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
                 }
                 if (entry == null) continue;
                 matchingEntries++;
+                String archiveHash = archiveHashes.get(jar);
+                if (archiveHash == null) throw new IllegalStateException("Native archive missing from manifest: " + jar);
+                if (verifiedNativeArchives.contains(archiveHash)) continue;
                 byte[] actual;
                 try (var input = zip.getInputStream(entry)) {
                     actual = digest(input);
@@ -232,6 +248,7 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
                 if (!Arrays.equals(expected, actual)) {
                     throw new IllegalStateException("Stale canonical Native resource in " + jar);
                 }
+                verifiedNativeArchives.add(archiveHash);
             }
         }
         if (matchingEntries == 0) {
