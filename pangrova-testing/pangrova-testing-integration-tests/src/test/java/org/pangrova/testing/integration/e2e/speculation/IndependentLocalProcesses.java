@@ -388,6 +388,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return directory;
     }
 
+    void configureIcebergScalarArtifacts() {
+        if (!indexing || coordinator != null || artifactRoot != null) {
+            throw new IllegalStateException("An indexed Iceberg fleet requires an unset artifact destination");
+        }
+        artifactRoot = "s3://fixture-bucket/warehouse/indexes";
+    }
+
     /** Normal artifact configuration within the existing source warehouse, without a qualification launcher. */
     void configureLocalMaterializedArtifactRoot() throws IOException {
         if (coordinator != null || artifactRoot != null) {

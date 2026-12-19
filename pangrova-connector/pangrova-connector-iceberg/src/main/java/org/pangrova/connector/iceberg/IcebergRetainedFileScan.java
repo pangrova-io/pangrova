@@ -108,11 +108,11 @@ public final class IcebergRetainedFileScan {
         }
     }
 
-    private record TableView(BaseTable table, IcebergRetainedFileIO io) implements AutoCloseable {
+    record TableView(BaseTable table, IcebergRetainedFileIO io) implements AutoCloseable {
         @Override public void close() { io.close(); }
     }
 
-    private static TableView openTable(RetainedIcebergSnapshot retained,
+    static TableView openTable(RetainedIcebergSnapshot retained,
             Supplier<ObjectStoreAccessorProvider> stores) throws IOException {
         var catalog = retained.catalog();
         if (!catalog.allowedTenants().isEmpty() && !catalog.allowedTenants().contains(retained.key().tenant())) {

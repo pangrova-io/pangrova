@@ -44,6 +44,26 @@ public interface ManagedSourceCatalog {
     /** Recheck a previously captured empty read against its original durable CREATE ownership. */
     Optional<IcebergInitialWriteSeed> retainedIcebergInitialSeed(SourceTableKey key);
 
+    /** Bind an existing scalar build attempt to its accepted Iceberg publication. */
+    default void pinIcebergScalarOwner(SourceTableKey key, RetainedIcebergSnapshot.Identity publication,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner,
+            org.pangrova.connector.api.metadata.table.PhysicalSourceOwner physical) {
+        throw new UnsupportedOperationException("Iceberg scalar source retention is unsupported");
+    }
+
+    /** Confirm that the existing release claim names exactly this accepted scalar source. */
+    default void verifyIcebergScalarRelease(SourceTableKey key, RetainedIcebergSnapshot.Identity publication,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner,
+            org.pangrova.connector.api.metadata.table.PhysicalSourceOwner physical) {
+        throw new UnsupportedOperationException("Iceberg scalar source release is unsupported");
+    }
+
+    /** Enumerate physical holds for the authenticated table, optionally restricted to one index. */
+    default List<org.pangrova.connector.api.index.SnapshotPinReference> icebergScalarPins(
+            SourceTableKey key, Optional<String> index) {
+        throw new UnsupportedOperationException("Iceberg scalar source retention is unsupported");
+    }
+
     /** Records an exact Dataset owner without mutating SDK metadata or granting object deletion. */
     default void pinIcebergRetainedOwner(SourceTableKey key, RetainedIcebergSnapshot.Identity publication,
             org.pangrova.connector.api.index.SnapshotPinOwner owner) {

@@ -446,6 +446,11 @@ public interface ConnectorMetadata
         return java.util.Optional.empty();
     }
 
+    /** Scope independent index operations to the authenticated catalog session. */
+    default java.util.Optional<ConnectorIndexCapabilities> getScopedIndexSupport(ConnectorSession session) {
+        return getIndexSupport();
+    }
+
     /** Non-index snapshot retention is bound to the current connector session. */
     default java.util.Optional<org.pangrova.connector.api.metadata.SnapshotPinProvider> getRetainedSnapshotPinProvider(
             ConnectorSession session) {

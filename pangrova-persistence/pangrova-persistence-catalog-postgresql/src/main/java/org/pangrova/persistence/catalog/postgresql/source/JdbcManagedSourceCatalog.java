@@ -4168,6 +4168,27 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override public void pinIcebergScalarOwner(SourceTableKey key, RetainedIcebergSnapshot.Identity publication,
+            SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.PhysicalSourceOwner physical) {
+        transaction(c -> {
+            JdbcIcebergScalarPins.bind(c, deployment, key, publication, owner, physical, false);
+            return null;
+        });
+    }
+
+    @Override public void verifyIcebergScalarRelease(SourceTableKey key, RetainedIcebergSnapshot.Identity publication,
+            SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.PhysicalSourceOwner physical) {
+        transaction(c -> {
+            JdbcIcebergScalarPins.bind(c, deployment, key, publication, owner, physical, true);
+            return null;
+        });
+    }
+
+    @Override public List<org.pangrova.connector.api.index.SnapshotPinReference> icebergScalarPins(
+            SourceTableKey key, Optional<String> index) {
+        return transaction(c -> JdbcIcebergScalarPins.list(c, deployment, key, index));
+    }
+
     @Override public void pinIcebergRetainedOwner(SourceTableKey key, RetainedIcebergSnapshot.Identity publication,
             SnapshotPinOwner owner) {
         transaction(connection -> {

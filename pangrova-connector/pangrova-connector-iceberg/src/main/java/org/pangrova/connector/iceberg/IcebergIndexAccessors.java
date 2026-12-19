@@ -56,10 +56,22 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
     private final IcebergNativeIndexEvaluator nativeIndexEvaluator;
     private final IcebergCommitNotifier notifier;
     private final IcebergAcceptedReads reads;
+    private final ConnectorSession session;
 
     IcebergIndexAccessors(Catalog catalog, FileIO fileIO,
                           IcebergNativeIndexEvaluator nativeIndexEvaluator,
                           IcebergCommitNotifier notifier, IcebergAcceptedReads reads) {
+        this(catalog, fileIO, nativeIndexEvaluator, notifier, reads, null);
+    }
+
+    IcebergIndexAccessors forSession(ConnectorSession caller) {
+        return new IcebergIndexAccessors(catalog, fileIO, nativeIndexEvaluator, notifier, reads,
+                Objects.requireNonNull(caller));
+    }
+
+    private IcebergIndexAccessors(Catalog catalog, FileIO fileIO, IcebergNativeIndexEvaluator nativeIndexEvaluator,
+            IcebergCommitNotifier notifier, IcebergAcceptedReads reads, ConnectorSession session) {
+        this.session = session;
         this.catalog = catalog;
         this.fileIO = fileIO;
         this.nativeIndexEvaluator = nativeIndexEvaluator;
@@ -70,6 +82,17 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
     private boolean ordinary(IcebergTableHandle handle) {
         return !handle.capabilities().equals(IcebergTableHandle.RETAINED_READ_CAPABILITIES)
                 && !reads.hasReceiptBackedPublication(new SchemaTableName(handle.schemaName(), handle.tableName()));
+    }
+
+    private Optional<IcebergRetainedIndexSnapshot> retained(ConnectorReadSelection source) {
+        if (session == null || !(source.handle() instanceof IcebergTableHandle handle)
+                || source.state() != ReadSnapshotState.SNAPSHOT || source.physicalOwner().isEmpty()
+                || source.schemaIdentity().isEmpty() || handle.incrementalRange().isPresent()
+                || !handle.properties().containsKey(IcebergAcceptedReads.MEMBERSHIP_PROPERTY)) {
+            return Optional.empty();
+        }
+        var name = new SchemaTableName(handle.schemaName(), handle.tableName());
+        return Optional.of(new IcebergRetainedIndexSnapshot(reads, session, name));
     }
 
     @Override
@@ -83,6 +106,8 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
     @Override
     public Optional<ColumnValueReader> getColumnValueReader(
             ConnectorReadSelection source, List<SnapshotDataFile> requestedFiles) {
+        var accepted = retained(source);
+        if (accepted.isPresent()) return Optional.of(accepted.orElseThrow().reader(source, requestedFiles));
         if (!(source.handle() instanceof IcebergTableHandle handle) || !ordinary(handle)
                 || source.state() != ReadSnapshotState.SNAPSHOT || source.schemaIdentity().isEmpty()
                 || handle.incrementalRange().isPresent()) {
@@ -98,6 +123,8 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
 
     @Override
     public Optional<List<SnapshotDataFile>> selectedScalarFiles(ConnectorReadSelection source) {
+        var accepted = retained(source);
+        if (accepted.isPresent()) return Optional.of(accepted.orElseThrow().files(source));
         if (!(source.handle() instanceof IcebergTableHandle handle) || !ordinary(handle)
                 || (source.state() != ReadSnapshotState.SNAPSHOT && source.state() != ReadSnapshotState.EMPTY)
                 || source.schemaIdentity().isEmpty() || handle.incrementalRange().isPresent()) {
@@ -112,6 +139,8 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
 
     @Override
     public Optional<PhysicalSourceOwner> validateSelectedSourceOwner(ConnectorReadSelection source) {
+        var accepted = retained(source);
+        if (accepted.isPresent()) return Optional.of(accepted.orElseThrow().owner(source));
         if (!(source.handle() instanceof IcebergTableHandle handle) || !ordinary(handle)
                 || source.physicalOwner().isEmpty()
                 || (source.state() != ReadSnapshotState.EMPTY && source.state() != ReadSnapshotState.SNAPSHOT)
@@ -188,22 +217,25 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
     public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(
             String schemaName, String tableName) {
         var name = new SchemaTableName(schemaName, tableName);
-        if (reads.hasReceiptBackedPublication(name)) return Optional.empty();
+        if (reads.hasReceiptBackedPublication(name)) {
+            return session == null ? Optional.empty()
+                    : Optional.of(new IcebergRetainedIndexSnapshot(reads, session, name));
+        }
         return Optional.of(new IcebergSnapshotAwareMetadata(catalog, schemaName, tableName,
                 () -> reads.requireOrdinaryTable(name)));
     }
 
     @Override
     public Optional<SnapshotPinProvider> getSnapshotPinProvider() {
-        return Optional.of(new IcebergSnapshotPinProvider(catalog, reads, null));
+        return Optional.of(new IcebergSnapshotPinProvider(catalog, reads, session));
     }
 
-    SnapshotPinProvider retainedSnapshotPinProvider(ConnectorSession session) {
-        return new IcebergSnapshotPinProvider(catalog, reads, session);
+    SnapshotPinProvider retainedSnapshotPinProvider(ConnectorSession caller) {
+        return new IcebergSnapshotPinProvider(catalog, reads, caller);
     }
 
-    SnapshotPinProvider datasetSourceHoldPinProvider(ConnectorSession session) {
-        return new IcebergSnapshotPinProvider(catalog, reads, Objects.requireNonNull(session), true);
+    SnapshotPinProvider datasetSourceHoldPinProvider(ConnectorSession caller) {
+        return new IcebergSnapshotPinProvider(catalog, reads, Objects.requireNonNull(caller), true);
     }
 
     @Override

@@ -89,6 +89,23 @@ migration of previously acquired holds, already-issued asynchronous writes,
 or physical reclamation.
 
 
+### Scalar index snapshots on managed S3 tables
+
+For a receipt-backed, delete-free Parquet snapshot, configure
+`indexing.base-path` as a dedicated directory below the same S3 warehouse.
+For example, use `s3://fixture-bucket/warehouse/indexes` with a warehouse
+at `s3://fixture-bucket/warehouse`. The catalog's scoped file service
+rejects local paths and paths outside the warehouse.
+
+A scalar build such as `CREATE INDEX idx_id ON lake.db.docs (id) USING HASH`
+uses the authenticated catalog session and the exact accepted file versions.
+The construction attempt holds the original publication fingerprint and
+physical table identity. It leaves the Iceberg metadata pointer unchanged.
+After `COMPACT`, a new build uses the rewritten files. The earlier attempt
+keeps its own hold until its readers drain and the index lifecycle authorizes
+release. Dropping one index does not expire the older table snapshot or
+release another build's hold.
+
 ### Index snapshots on ordinary Iceberg tables
 
 An index build keeps its own Iceberg snapshot tag. After `COMPACT`, an

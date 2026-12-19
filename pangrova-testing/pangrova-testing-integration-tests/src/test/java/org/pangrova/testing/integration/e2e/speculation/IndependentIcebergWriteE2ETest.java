@@ -56,6 +56,11 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void scalarIndexesRetainIndependentPublicationsAcrossCompaction(@TempDir Path reports) throws Exception {
+        verifyInstalledFormats(reports, Fleet.INDEX);
+    }
+
+    @Test
     void sharedListenerAdmitsBothRewritesOnTheSameWorkerProcesses(@TempDir Path reports) throws Exception {
         verifyInstalledFormats(reports, Fleet.SHARED);
     }
@@ -117,7 +122,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         }
     }
 
-    private enum Fleet { ICEBERG, SHARED, CONCURRENT, RECOVERY }
+    private enum Fleet { ICEBERG, SHARED, CONCURRENT, RECOVERY, INDEX }
 
     private static void verifyInstalledFormats(Path reports, Fleet fleet) throws Exception {
         verifyInstalledFormats(reports, fleet, ignored -> { });
@@ -132,6 +137,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
             try {
                 configure.accept(processes);
                 processes.allowCatalog("lake", "db");
+                if (fleet == Fleet.INDEX) processes.configureIcebergScalarArtifacts();
                 if (mixed) processes.allowCatalog("keyed", "db");
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
@@ -214,6 +220,26 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     verifySdk(endpoint, catalog.properties(), second, 7L, 9L, 11L);
                     verifySql(sql, "", 7L, 9L, 11L);
                     verifySql(sql, " FOR VERSION AS OF " + first.identity().snapshot(), 7L, 9L);
+                    if (fleet == Fleet.INDEX) {
+                        var source = reads.parent(catalog.deployment(), key, OptionalLong.empty());
+                        var pins = new IcebergScalarCompactionAssertions(db, sql);
+                        var before = pins.build("idx_before", "HASH", second.identity().snapshot());
+                        var run = compact(sql, 2, 1);
+                        verifyCompaction(db, source.controlTableId(), run, 1);
+                        var after = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
+                        assertThat(after.identity().sequence()).isEqualTo(second.identity().sequence() + 1);
+                        var compacted = pins.build("idx_after", "BLOOM_FILTER", after.identity().snapshot());
+                        assertThat(compacted).isNotEqualTo(before);
+                        pins.verify("idx_before", before, second.identity().snapshot());
+                        pins.verify("idx_after", compacted, after.identity().snapshot());
+                        verifySql(sql, "", 7L, 9L, 11L);
+                        verifySql(sql, " FOR VERSION AS OF " + second.identity().snapshot(), 7L, 9L, 11L);
+                        sql.execute("DROP INDEX idx_before ON lake.db.docs");
+                        pins.verify("idx_after", compacted, after.identity().snapshot());
+                        verifySql(sql, " FOR VERSION AS OF " + second.identity().snapshot(), 7L, 9L, 11L);
+                        verifySdk(endpoint, catalog.properties(), after, 7L, 9L, 11L);
+                        return;
+                    }
                     sql.execute("INSERT OVERWRITE lake.db.docs VALUES (17), (19)");
                     var third = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                     assertThat(third.identity().sequence()).isEqualTo(3);

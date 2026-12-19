@@ -48,7 +48,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 final class IcebergServingReadFixture {
     private IcebergServingReadFixture() {}
 
-    private static JdbcManagedSourceCatalog authority(DataSource db,
+    static JdbcManagedSourceCatalog authority(DataSource db,
             IcebergWriteObjectAuthorityIntegrationTest.Fixture first) {
         return new JdbcManagedSourceCatalog(db, first.declaration().deployment(), ignored -> first.owner(),
                 new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(),

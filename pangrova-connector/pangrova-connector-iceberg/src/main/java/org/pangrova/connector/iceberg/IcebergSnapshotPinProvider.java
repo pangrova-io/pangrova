@@ -93,6 +93,13 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public void validateSnapshotPin(String catalogName, String schemaName, String tableName,
                                     String snapshotToken, SnapshotPinOwner owner) {
+        if (accepted(catalogName, schemaName, tableName)) {
+            if (!getSnapshotPinsForIndex(catalogName, schemaName, tableName, owner.indexId())
+                    .contains(new SnapshotPinReference(snapshotToken, owner))) {
+                throw new SnapshotExpiredException(snapshotToken, "No matching Iceberg scalar publication hold");
+            }
+            return;
+        }
         Table table;
         try {
             table = load(schemaName, tableName);
@@ -117,15 +124,34 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
         }
     }
 
+    private boolean accepted(String catalogName, String schema, String table) {
+        if (!reads.hasReceiptBackedPublication(new SchemaTableName(schema, table))) return false;
+        if (retainedSession == null || !retainedSession.getCatalog().equals(java.util.Optional.of(catalogName))
+                || !retainedSession.getSchema().equals(java.util.Optional.of(schema))) {
+            throw new SecurityException("Iceberg scalar retention requires its authorized catalog and schema");
+        }
+        return true;
+    }
+
     @Override
     public void pinScalarSnapshot(String catalogName, String schema, String table, String snapshot,
             SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
+        if (accepted(catalogName, schema, table)) {
+            reads.scalarHold(retainedSession, new SchemaTableName(schema, table), snapshotId(snapshot), owner,
+                    physicalOwner, false);
+            return;
+        }
         mutate(schema, table, () -> pin(guardedPhysicalTable(schema, table, physicalOwner), snapshot, owner));
     }
 
     @Override
     public void unpinScalarSnapshot(String catalogName, String schema, String table, String snapshot,
             SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
+        if (accepted(catalogName, schema, table)) {
+            reads.scalarHold(retainedSession, new SchemaTableName(schema, table), snapshotId(snapshot), owner,
+                    physicalOwner, true);
+            return;
+        }
         mutate(schema, table, () -> unpin(guardedPhysicalTable(schema, table, physicalOwner), snapshot, owner));
     }
 
@@ -230,12 +256,20 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
 
     @Override
     public List<String> getPinnedSnapshots(String catalogName, String schemaName, String tableName) {
+        if (accepted(catalogName, schemaName, tableName)) {
+            return reads.scalarPins(retainedSession, new SchemaTableName(schemaName, tableName),
+                    java.util.Optional.empty()).stream().map(SnapshotPinReference::snapshotToken).distinct().toList();
+        }
         return checkedSnapshotTokens(load(schemaName, tableName)).stream().distinct().toList();
     }
 
     @Override
     public List<SnapshotPinReference> getSnapshotPinsForIndex(
             String catalogName, String schemaName, String tableName, String indexId) {
+        if (accepted(catalogName, schemaName, tableName)) {
+            return reads.scalarPins(retainedSession, new SchemaTableName(schemaName, tableName),
+                    java.util.Optional.of(indexId));
+        }
         Table table = load(schemaName, tableName);
         List<SnapshotPinReference> result = new ArrayList<>();
         String prefix = SnapshotPinTags.indexPrefix(indexId);

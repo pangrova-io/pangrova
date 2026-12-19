@@ -135,6 +135,29 @@ final class IcebergAcceptedReads {
         return owner.retireIcebergRetainedOwner(sessionKey(session, owner, name), snapshot, table, pin, uncertain);
     }
 
+    void scalarHold(ConnectorSession session, SchemaTableName name, long snapshot,
+            SnapshotPinOwner pin, org.pangrova.connector.api.metadata.table.PhysicalSourceOwner physical,
+            boolean release) {
+        var selected = lookup(session, name, OptionalLong.of(snapshot)).orElseThrow();
+        var owner = authority.orElseThrow();
+        if (release) owner.verifyIcebergScalarRelease(selected.key(), selected.identity(), pin, physical);
+        else owner.pinIcebergScalarOwner(selected.key(), selected.identity(), pin, physical);
+    }
+
+    java.util.List<org.pangrova.connector.api.index.SnapshotPinReference> scalarPins(ConnectorSession session,
+            SchemaTableName name, Optional<String> index) {
+        var owner = authority.orElseThrow();
+        return owner.icebergScalarPins(sessionKey(session, owner, name), index);
+    }
+
+    IcebergRetainedFileScan.TableView openIndexTable(RetainedIcebergSnapshot selected) {
+        try {
+            return IcebergRetainedFileScan.openTable(selected, stores);
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Cannot open the original Iceberg scalar source", failure);
+        }
+    }
+
     boolean hasReceiptBackedPublication(SchemaTableName name) {
         return authority.map(owner -> owner.hasReceiptBackedIcebergPublication(name)).orElse(false);
     }

@@ -629,6 +629,11 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
+    public Optional<ConnectorIndexCapabilities> getScopedIndexSupport(ConnectorSession session) {
+        return Optional.of(indexAccessors.forSession(session));
+    }
+
+    @Override
     public Set<RetainedSnapshotUse> retainedSnapshotUses(ConnectorSession session, ConnectorReadSelection selected) {
         if (selected.handle() instanceof IcebergTableHandle && selected.state() == ReadSnapshotState.SNAPSHOT
                 && selected.handle().incrementalRange().isEmpty()) {

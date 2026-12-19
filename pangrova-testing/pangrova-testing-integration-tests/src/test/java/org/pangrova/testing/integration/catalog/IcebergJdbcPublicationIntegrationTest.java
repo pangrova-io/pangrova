@@ -210,10 +210,19 @@ public class IcebergJdbcPublicationIntegrationTest {
         historicalRows(first, retained.members(), wire::provider, spool, retained.snapshot(), values);
         var finalSpool = finishCompaction ? Optional.of(Files.createDirectory(spool.resolve("compact-final")))
                 : Optional.<Path>empty();
+        var oldIndex = finishCompaction && fileCount == 2
+                ? IcebergScalarIndexHold.acquire(db, first, retained.snapshot(), "prior", 2) : null;
         var rewrite = IcebergRetainedCompactionPlanningFixture.verify(db, first, retained, wire, fileCount,
                 nativeRuntime, finalSpool);
         if (finishCompaction && fileCount > 1) {
             var compact = rewrite.orElseThrow();
+            if (oldIndex != null) {
+                var latest = IcebergScalarIndexHold.acquire(db, first, compact.terminal().snapshotId(), "next", 1);
+                oldIndex.checkBoth(latest);
+                oldIndex.release();
+                latest.checkAlone();
+                latest.release();
+            }
             verifyCompactionPublication(db, first, retained, wire, spool, compact);
         } else {
             assertThat(rewrite).isEmpty();

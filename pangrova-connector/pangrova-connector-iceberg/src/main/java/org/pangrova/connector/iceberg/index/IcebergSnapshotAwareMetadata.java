@@ -115,7 +115,8 @@ public final class IcebergSnapshotAwareMetadata implements SnapshotAwareMetadata
         return relation(loadTable(), leftSnapshotId, rightSnapshotId);
     }
 
-    private SnapshotRelation relation(Table table, String leftSnapshotId, String rightSnapshotId) {
+    /** Compare two snapshots within an already authenticated immutable table view. */
+    public static SnapshotRelation relation(Table table, String leftSnapshotId, String rightSnapshotId) {
         validateSnapshotExists(table, leftSnapshotId);
         validateSnapshotExists(table, rightSnapshotId);
         if (leftSnapshotId.equals(rightSnapshotId)) {
