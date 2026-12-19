@@ -1,6 +1,6 @@
 package org.pangrova.server.worker.bootstrap;
 
-import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.protocol.catalog.enums.OriginalSdkWriter;
 import org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification;
 import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
@@ -48,10 +48,10 @@ public final class PangrovaWorkerMain {
             validateProductionConfig(config);
             var workerArtifact = VerifiedRoleDeployment.runningArtifact(PangrovaWorkerMain.class);
             var history = VerifiedRealtimeDeployment.workerHistory(args, workerArtifact);
-            var paimon = VerifiedSdkWriteDeployment.worker(ConnectorFormat.PAIMON, args, workerArtifact)
+            var paimon = VerifiedSdkWriteDeployment.worker(OriginalSdkWriter.PAIMON_211, args, workerArtifact)
                     .map(role -> new org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole(
                             role.drafts(), 1024L * 1024 * 1024, role.qualification()));
-            var iceberg = VerifiedSdkWriteDeployment.worker(ConnectorFormat.ICEBERG, args, workerArtifact)
+            var iceberg = VerifiedSdkWriteDeployment.worker(OriginalSdkWriter.ICEBERG_112, args, workerArtifact)
                     .map(role -> new org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole(
                             role.drafts(), 1024L * 1024 * 1024, role.qualification()));
             var lancePlanner = LancePlanningReleaseDeployment.load(args);

@@ -1,6 +1,6 @@
 package org.pangrova.server.bootstrap;
 
-import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.protocol.catalog.enums.OriginalSdkWriter;
 import org.pangrova.protocol.catalog.OriginalSdkWriteQualification;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -13,23 +13,23 @@ import java.util.Set;
 
 /** Independent startup evidence for authoritative original SDK catalog writes on both packaged roles. */
 public final class VerifiedSdkWriteDeployment {
-    private static TrustedReleaseRole role(ConnectorFormat format) {
-        return switch (format) {
-            case PAIMON -> TrustedReleaseRole.PAIMON_ORIGINAL_SDK_WRITE;
-            case ICEBERG -> TrustedReleaseRole.ICEBERG_ORIGINAL_SDK_WRITE;
-            default -> throw new IllegalArgumentException("Unsupported original SDK writer " + format);
+    private static TrustedReleaseRole role(OriginalSdkWriter writer) {
+        return switch (writer) {
+            case PAIMON_211 -> TrustedReleaseRole.PAIMON_ORIGINAL_SDK_WRITE;
+            case ICEBERG_112 -> TrustedReleaseRole.ICEBERG_ORIGINAL_SDK_WRITE;
         };
     }
 
-    private static String flag(ConnectorFormat format, String suffix) {
-        return "--" + format.connectorId() + "-write-" + suffix;
+    private static String flag(OriginalSdkWriter writer, String suffix) {
+        return "--" + writer.connectorId() + "-write-" + suffix;
     }
 
     private final OriginalSdkWriteQualification qualification;
     private final Path drafts;
 
-    private VerifiedSdkWriteDeployment(ConnectorFormat format, TrustedReleaseEvidence.VerifiedRole proof, Path drafts) {
-        this.qualification = new OriginalSdkWriteQualification(format, proof.acceptance().cohorts(),
+    private VerifiedSdkWriteDeployment(OriginalSdkWriter writer,
+            TrustedReleaseEvidence.VerifiedRole proof, Path drafts) {
+        this.qualification = new OriginalSdkWriteQualification(writer, proof.acceptance().cohorts(),
                 proof.observedArtifacts().inventorySha256());
         this.drafts = drafts;
     }
@@ -39,41 +39,41 @@ public final class VerifiedSdkWriteDeployment {
     public Path drafts() { return drafts; }
 
     /** Verify the running Coordinator against independent write evidence. */
-    public static Optional<VerifiedSdkWriteDeployment> coordinator(ConnectorFormat format,
+    public static Optional<VerifiedSdkWriteDeployment> coordinator(OriginalSdkWriter writer,
             String[] args, Path runningCoordinator)
             throws IOException, GeneralSecurityException {
-        if (VerifiedRoleDeployment.argument(args, flag(format, "coordinator-artifact")).isPresent()) {
-            throw new IllegalArgumentException(format + " writes require the running Coordinator");
+        if (VerifiedRoleDeployment.argument(args, flag(writer, "coordinator-artifact")).isPresent()) {
+            throw new IllegalArgumentException(writer + " writes require the running Coordinator");
         }
-        return load(format, args, Optional.of(runningCoordinator), Optional.empty());
+        return load(writer, args, Optional.of(runningCoordinator), Optional.empty());
     }
 
     /** Verify the running Worker and provisioned Coordinator artifact together. */
-    public static Optional<VerifiedSdkWriteDeployment> worker(ConnectorFormat format,
+    public static Optional<VerifiedSdkWriteDeployment> worker(OriginalSdkWriter writer,
             String[] args, Path runningWorker)
             throws IOException, GeneralSecurityException {
-        var coordinator = VerifiedRoleDeployment.argument(args, flag(format, "coordinator-artifact"));
-        return load(format, args, coordinator, Optional.of(runningWorker));
+        var coordinator = VerifiedRoleDeployment.argument(args, flag(writer, "coordinator-artifact"));
+        return load(writer, args, coordinator, Optional.of(runningWorker));
     }
 
-    private static Optional<VerifiedSdkWriteDeployment> load(ConnectorFormat format, String[] args,
+    private static Optional<VerifiedSdkWriteDeployment> load(OriginalSdkWriter writer, String[] args,
             Optional<Path> coordinator,
             Optional<Path> worker) throws IOException, GeneralSecurityException {
-        var key = VerifiedRoleDeployment.argument(args, flag(format, "trust-key"));
-        var manifest = VerifiedRoleDeployment.argument(args, flag(format, "release"));
-        var directory = VerifiedRoleDeployment.argument(args, flag(format, "drafts"));
+        var key = VerifiedRoleDeployment.argument(args, flag(writer, "trust-key"));
+        var manifest = VerifiedRoleDeployment.argument(args, flag(writer, "release"));
+        var directory = VerifiedRoleDeployment.argument(args, flag(writer, "drafts"));
         if (key.isEmpty() && manifest.isEmpty() && directory.isEmpty()
                 && (worker.isEmpty() || coordinator.isEmpty())) return Optional.empty();
         if (key.isEmpty() || manifest.isEmpty() || directory.isEmpty() || coordinator.isEmpty()) {
-            throw new IllegalArgumentException("Incomplete independent write deployment for " + format);
+            throw new IllegalArgumentException("Incomplete independent write deployment for " + writer);
         }
         var drafts = directory.orElseThrow().toRealPath();
         if (!Files.isDirectory(drafts) || !Files.isWritable(drafts)) {
-            throw new IllegalArgumentException("Expected an owned writable draft directory for " + format);
+            throw new IllegalArgumentException("Expected an owned writable draft directory for " + writer);
         }
-        var expectedRole = role(format);
+        var expectedRole = role(writer);
         var proof = VerifiedRoleDeployment.verify(key.orElseThrow(), manifest.orElseThrow(),
                 coordinator.orElseThrow(), worker, Set.of(expectedRole)).get(expectedRole);
-        return Optional.of(new VerifiedSdkWriteDeployment(format, proof, drafts));
+        return Optional.of(new VerifiedSdkWriteDeployment(writer, proof, drafts));
     }
 }

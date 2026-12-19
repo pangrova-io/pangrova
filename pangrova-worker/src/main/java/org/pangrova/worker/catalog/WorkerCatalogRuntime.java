@@ -1,6 +1,6 @@
 package org.pangrova.worker.catalog;
 
-import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.protocol.catalog.enums.OriginalSdkWriter;
 import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.common.api.annotation.Internal;
@@ -94,7 +94,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     @Internal
     public record OriginalPaimonRole(Path drafts, long spoolLimit, OriginalSdkWriteQualification qualification) {
         public OriginalPaimonRole {
-            if (qualification.format() != ConnectorFormat.PAIMON) {
+            if (qualification.writer() != OriginalSdkWriter.PAIMON_211) {
                 throw new IllegalArgumentException("Expected Paimon write qualification");
             }
             if (drafts == null || !drafts.isAbsolute() || spoolLimit <= 0) {
@@ -108,7 +108,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     @Internal
     public record OriginalIcebergRole(Path drafts, long spoolLimit, OriginalSdkWriteQualification qualification) {
         public OriginalIcebergRole {
-            if (qualification.format() != ConnectorFormat.ICEBERG) {
+            if (qualification.writer() != OriginalSdkWriter.ICEBERG_112) {
                 throw new IllegalArgumentException("Expected Iceberg write qualification");
             }
             if (drafts == null || !drafts.isAbsolute() || spoolLimit <= 0) {

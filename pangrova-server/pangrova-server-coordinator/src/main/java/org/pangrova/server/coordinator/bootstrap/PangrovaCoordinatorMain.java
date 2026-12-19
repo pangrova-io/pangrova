@@ -19,6 +19,7 @@ import org.pangrova.server.bootstrap.VerifiedRealtimeDeployment;
 import org.pangrova.server.bootstrap.VerifiedSdkWriteDeployment;
 import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
 import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.protocol.catalog.enums.OriginalSdkWriter;
 import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
 import org.pangrova.protocol.catalog.LanceGeneratedSourceQualification;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
@@ -73,9 +74,11 @@ public final class PangrovaCoordinatorMain {
             logSecurityPosture(pangrovaConfig);
             var coordinatorArtifact = VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class);
             var release = loadRelease(args, coordinatorArtifact);
-            var paimon = VerifiedSdkWriteDeployment.coordinator(ConnectorFormat.PAIMON, args, coordinatorArtifact)
+            var paimon = VerifiedSdkWriteDeployment.coordinator(
+                    OriginalSdkWriter.PAIMON_211, args, coordinatorArtifact)
                     .map(role -> new PaimonOriginalSdkWriteDeployment(role.qualification()::supports, role.drafts()));
-            var iceberg = VerifiedSdkWriteDeployment.coordinator(ConnectorFormat.ICEBERG, args, coordinatorArtifact)
+            var iceberg = VerifiedSdkWriteDeployment.coordinator(
+                    OriginalSdkWriter.ICEBERG_112, args, coordinatorArtifact)
                     .map(role -> new IcebergOriginalSdkWriteDeployment(role.qualification()::supports,
                             role.drafts(), 1024L * 1024 * 1024));
             CoordinatorBootstrap bootstrap = configuredBootstrap(pangrovaConfig, config, paimon, iceberg, release);

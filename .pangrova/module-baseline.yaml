@@ -4383,6 +4383,7 @@ artifacts:
         - pangrova-security-api
       test:
         - pangrova-common
+        - pangrova-protocol
     exportedPackages:
       - org.pangrova.server.bootstrap
       - org.pangrova.server.bootstrap.enums

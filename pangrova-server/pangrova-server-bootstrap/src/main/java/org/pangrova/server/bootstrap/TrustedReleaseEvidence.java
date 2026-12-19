@@ -1,6 +1,6 @@
 package org.pangrova.server.bootstrap;
 
-import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.protocol.catalog.enums.OriginalSdkWriter;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.server.bootstrap.enums.ExternalMetadataReleaseCohort;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
@@ -151,10 +151,10 @@ public final class TrustedReleaseEvidence {
             }
             if (role == TrustedReleaseRole.PAIMON_ORIGINAL_SDK_WRITE
                     || role == TrustedReleaseRole.ICEBERG_ORIGINAL_SDK_WRITE) {
-                var format = role == TrustedReleaseRole.PAIMON_ORIGINAL_SDK_WRITE
-                        ? ConnectorFormat.PAIMON : ConnectorFormat.ICEBERG;
+                var writer = role == TrustedReleaseRole.PAIMON_ORIGINAL_SDK_WRITE
+                        ? OriginalSdkWriter.PAIMON_211 : OriginalSdkWriter.ICEBERG_112;
                 if (!cohorts.stream().allMatch(token ->
-                        org.pangrova.protocol.catalog.OriginalSdkWriteQualification.valid(format, token))) {
+                        org.pangrova.protocol.catalog.OriginalSdkWriteQualification.valid(writer, token))) {
                     throw new IllegalArgumentException("Unexpected issued write cohorts for " + role);
                 }
             }
