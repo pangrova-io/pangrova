@@ -89,6 +89,20 @@ migration of previously acquired holds, already-issued asynchronous writes,
 or physical reclamation.
 
 
+### Index snapshots on ordinary Iceberg tables
+
+An index build keeps its own Iceberg snapshot tag. After `COMPACT`, an
+index on the previous snapshot can still read that snapshot while a new
+generation binds to the rewritten files. Releasing the old generation
+allows a later `expire_snapshots` call to expire that snapshot if no other
+reference protects it.
+
+Keep the tags managed by Pangrova unchanged. For a managed pin the tag
+must identify the original snapshot and carry the full retention period
+set by Pangrova. Discovery, reuse, release and snapshot expiration reject a
+branch in place of that tag, a missing retention setting or a shortened
+lifetime. This mechanism applies to ordinary SDK tables only.
+
 ### Catalog Types
 
 | Type | Description | Required Properties |

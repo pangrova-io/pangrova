@@ -230,7 +230,7 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
 
     @Override
     public List<String> getPinnedSnapshots(String catalogName, String schemaName, String tableName) {
-        return snapshotTokens(schemaName, tableName).stream().distinct().toList();
+        return checkedSnapshotTokens(load(schemaName, tableName)).stream().distinct().toList();
     }
 
     @Override
@@ -241,7 +241,7 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
         String prefix = SnapshotPinTags.indexPrefix(indexId);
         for (var entry : table.refs().entrySet()) {
             String tag = entry.getKey();
-            if (!tag.startsWith(prefix) || !entry.getValue().isTag()) {
+            if (!tag.startsWith(prefix)) {
                 continue;
             }
             SnapshotPinTags.DecodedSnapshotPin decoded = SnapshotPinTags.decode(tag, indexId);
@@ -251,17 +251,19 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
                         new SnapshotPinOwner(indexId, decoded.generation(), decoded.attemptId())));
                 continue;
             }
-            throw new IllegalStateException("Unqualified snapshot pin tag requires reconciliation: " + indexId);
+            if (entry.getValue().isTag()) {
+                throw new IllegalStateException("Unqualified snapshot pin tag requires reconciliation: " + indexId);
+            }
         }
         return result.stream().distinct().toList();
     }
 
-    private List<String> snapshotTokens(String schemaName, String tableName) {
-        Table table = load(schemaName, tableName);
+    /** Check the exact expiration base before the SDK can discard any owner reference. */
+    static List<String> checkedSnapshotTokens(Table table) {
         List<String> result = new ArrayList<>();
         for (var entry : table.refs().entrySet()) {
             String tag = entry.getKey();
-            if (!tag.startsWith(SnapshotPinTags.PREFIX) || !entry.getValue().isTag()) {
+            if (!tag.startsWith(SnapshotPinTags.PREFIX)) {
                 continue;
             }
             SnapshotPinTags.DecodedSnapshotPin decoded = SnapshotPinTags.decodeAny(tag);
@@ -272,7 +274,9 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
             }
             // Unknown tags have no owner evidence, but their actual SDK snapshot
             // reference remains retained. Never infer a token from the tag name.
-            result.add(Long.toString(entry.getValue().snapshotId()));
+            if (entry.getValue().isTag()) {
+                result.add(Long.toString(entry.getValue().snapshotId()));
+            }
         }
         return List.copyOf(result);
     }
@@ -313,6 +317,9 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     private static void requireExactTag(SnapshotRef ref, long snapshotId, String tag) {
         if (!ref.isTag() || ref.snapshotId() != snapshotId) {
             throw new IllegalStateException("Iceberg index pin " + tag + " differs from its snapshot");
+        }
+        if (!Long.valueOf(Long.MAX_VALUE).equals(ref.maxRefAgeMs())) {
+            throw new IllegalStateException("Iceberg index pin " + tag + " lacks independent retention");
         }
     }
 }

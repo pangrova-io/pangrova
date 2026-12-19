@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.types.value.TypedRow;
@@ -13,6 +14,7 @@ import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.io.DataWriter;
@@ -129,6 +131,46 @@ class IcebergMaintenanceProceduresTest {
         assertThat(row.getLong("files_produced")).isZero();
         assertThat(row.getLong("delete_files_removed")).isZero();
         assertThat(row.getLong("duration_ms")).isGreaterThanOrEqualTo(0L);
+    }
+
+    @Test
+    void compactAndExpireRespectBothIndexGenerationsOnDisk() throws IOException {
+        initCatalog();
+        String name = "indexed_compaction";
+        String target = NAMESPACE + "." + name;
+        Table table = createTable(name);
+        for (int i = 1; i <= 5; i++) {
+            writeDataFile(table, i);
+        }
+        long original = table.currentSnapshot().snapshotId();
+        var pins = metadata.getIndexSupport().orElseThrow().getSnapshotPinProvider().orElseThrow();
+        var previous = new SnapshotPinOwner("index-1", 0, "attempt-1");
+        var current = new SnapshotPinOwner("index-1", 1, "attempt-2");
+        pins.pinSnapshot(CATALOG_NAME, NAMESPACE, name, Long.toString(original), previous);
+        var result = metadata.executeProcedure(SESSION, "compact", Map.of("arg0", target)).get(0);
+        assertThat(result.getLong("files_compacted")).isEqualTo(5L);
+        assertThat(result.getLong("files_produced")).isOne();
+        table.refresh();
+        long compacted = table.currentSnapshot().snapshotId();
+        assertThat(compacted).isNotEqualTo(original);
+        pins.pinSnapshot(CATALOG_NAME, NAMESPACE, name, Long.toString(compacted), current);
+
+        var expiration = Map.of("arg0", target, "arg1", "1", "arg2", Long.toString(System.currentTimeMillis() + 1000));
+        var first = metadata.executeProcedure(SESSION, "expire_snapshots", expiration).get(0);
+        assertThat(first.getLong("expired_snapshots")).isEqualTo(4L);
+        table.refresh();
+        for (long snapshot : List.of(original, compacted)) {
+            try (var rows = IcebergGenerics.read(table).useSnapshot(snapshot).build()) {
+                assertThat(rows).extracting(row -> row.getField("id"))
+                        .containsExactlyInAnyOrder(0L, 0L, 0L, 0L, 0L, 1L, 1L, 1L, 1L, 2L, 2L, 2L, 3L, 3L, 4L);
+            }
+        }
+        pins.unpinSnapshot(CATALOG_NAME, NAMESPACE, name, Long.toString(original), previous);
+        var second = metadata.executeProcedure(SESSION, "expire_snapshots", expiration).get(0);
+        assertThat(second.getLong("expired_snapshots")).isOne();
+        table.refresh();
+        assertThat(table.snapshot(original)).isNull();
+        pins.validateSnapshotPin(CATALOG_NAME, NAMESPACE, name, Long.toString(compacted), current);
     }
 
     // -- expire_snapshots ------------------------------------------------------
