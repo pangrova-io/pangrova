@@ -157,6 +157,22 @@ nested structure. The SQL engine then applies field access, array indexes
 and filters. A null array element remains null in the result. To read a
 historical version, place `FOR VERSION AS OF 1` before `AS r`.
 
+When a `CASE` returns a named row, field access applies to the selected
+branch. For example, this query returns `101` for a record with `id = 1`
+and `score = 4`, and `202` for `id = 2` and `score = 1`.
+
+```sql
+SELECT g.item.adjusted_id
+FROM (
+  SELECT r.id, CASE
+    WHEN r.payload.score >= 4 THEN ROW(adjusted_id => r.id + 100, city => r.payload.city)
+    ELSE ROW(adjusted_id => r.id + 200, city => r.payload.city)
+  END AS item
+  FROM lake_lance.sales.records AS r
+) AS g
+ORDER BY g.id;
+```
+
 ### Reading rows in a specified order
 
 Use `STABLE_TAKE` on a published ordinary S3 snapshot if you already know

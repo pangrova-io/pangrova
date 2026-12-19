@@ -1372,6 +1372,17 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     String projection = "SELECT r.nums[2], r.payload.city, r.id, r.nums[1] FROM " + SOURCE;
                     String filter = " AS r WHERE r.payload.score >= 4 ORDER BY r.id";
                     for (String suffix : List.of(" FOR VERSION AS OF " + first, "")) {
+                        String computed = "SELECT g.item.adjusted_id FROM (SELECT r.id, CASE "
+                                + "WHEN r.payload.score >= 4 THEN "
+                                + "ROW(adjusted_id => r.id + 100, city => r.payload.city) "
+                                + "ELSE ROW(adjusted_id => r.id + 200, city => r.payload.city) END AS item FROM "
+                                + SOURCE + suffix + " AS r) g ORDER BY g.id";
+                        try (var result = sql.executeQuery(computed)) {
+                            var adjusted = new ArrayList<Long>();
+                            while (result.next()) adjusted.add(result.getLong(1));
+                            assertThat(adjusted).isEqualTo(suffix.isEmpty()
+                                    ? List.of(101L, 202L, 103L) : List.of(101L, 202L));
+                        }
                         try (var result = sql.executeQuery(projection + suffix + filter)) {
                             assertThat(result.next()).isTrue();
                             assertThat(result.getInt(1)).isEqualTo(12);

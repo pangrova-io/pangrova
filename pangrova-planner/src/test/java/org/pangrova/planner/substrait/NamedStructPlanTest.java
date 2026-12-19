@@ -31,6 +31,20 @@ class NamedStructPlanTest {
                 .isNotEmpty();
     }
 
+    @Test void fieldOfComputedRowRetainsItsCaseExpressionOnTheWire() throws Exception {
+        var plan = planner().plan("SELECT g.item.snapshot_id FROM (SELECT CASE WHEN spec = 1 "
+                + "THEN ROW(snapshot_id => id + 1, spec_id => spec) "
+                + "ELSE ROW(snapshot_id => id + 2, spec_id => spec) END AS item FROM source) g");
+        var bytes = new SubstraitPlanSerializer().serialize(new SubstraitConverter().convert(plan.plan()));
+        var wire = io.substrait.proto.Plan.parseFrom(bytes);
+        var field = wire.getRelations(0).getRoot().getInput().getProject().getExpressions(0).getSelection();
+
+        assertThat(field.hasRootReference()).isFalse();
+        assertThat(field.getExpression().hasIfThen()).isTrue();
+        assertThat(field.getDirectReference().hasStructField()).isTrue();
+        assertThat(field.getDirectReference().getStructField().getField()).isZero();
+    }
+
     @Test void mixedFieldsKeepPositionalNamesAndNullability() {
         var plan = planner().plan("SELECT STRUCT(named => id, spec) AS value FROM source");
         var type = plan.plan().getRowType().getFieldList().get(0).getType();
