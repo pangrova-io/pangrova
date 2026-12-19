@@ -41,6 +41,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class FlightResultIpcExportTest {
     private static final long DICTIONARY_ID = 37;
@@ -316,6 +317,38 @@ class FlightResultIpcExportTest {
                 var fetcher = new FlightResultFetcher();
                 var target = FileChannel.open(output, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
             assertThat(fetcher.exportArrowIpc(endpoint(server), deadline(), target)).isZero();
+        }
+        try (var allocator = new RootAllocator(WINDOW); var input = Files.newInputStream(output);
+                var reader = new ArrowStreamReader(input, allocator)) {
+            assertThat(reader.getVectorSchemaRoot().getSchema().getFields()).extracting(Field::getName)
+                    .containsExactly("empty_id");
+            assertThat(reader.loadNextBatch()).isFalse();
+        }
+    }
+
+    @Test
+    void unknownCardinalityStagesPreserveEmptySchemaAndExactPageConstraints(@TempDir Path directory) throws Exception {
+        Path output = directory.resolve("empty-stages.arrow");
+        try (var allocator = new RootAllocator(WINDOW);
+                var server = FlightServer.builder(allocator, Location.forGrpcInsecure("127.0.0.1", 0),
+                        new EmptyProducer(allocator)).build().start();
+                var fetcher = new FlightResultFetcher();
+                var target = FileChannel.open(output, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            try (var sequence = fetcher.openArrowIpcSequence(target, List.of("empty_id"))) {
+                assertThat(sequence.appendStage(endpoint(server), deadline())).isZero();
+                assertThat(sequence.appendStage(endpoint(server), deadline())).isZero();
+                sequence.finish();
+            }
+            assertThat(target.isOpen()).isTrue();
+            try (var sequence = fetcher.openArrowIpcSequence(target, List.of("empty_id"))) {
+                assertThatThrownBy(() -> sequence.append(endpoint(server), deadline(), 1))
+                        .hasMessageContaining("row count");
+                assertThatThrownBy(sequence::finish).isInstanceOf(IllegalStateException.class);
+            }
+            try (var sequence = fetcher.openArrowIpcSequence(target, List.of("other"))) {
+                assertThatThrownBy(() -> sequence.appendStage(endpoint(server), deadline()))
+                        .hasMessageContaining("projection");
+            }
         }
         try (var allocator = new RootAllocator(WINDOW); var input = Files.newInputStream(output);
                 var reader = new ArrowStreamReader(input, allocator)) {

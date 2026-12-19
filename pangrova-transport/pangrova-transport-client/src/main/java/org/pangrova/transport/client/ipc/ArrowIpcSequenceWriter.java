@@ -31,8 +31,8 @@ public final class ArrowIpcSequenceWriter implements AutoCloseable {
         allocator = owner.newChildAllocator("flight-ipc-sequence", 0, owner.getLimit());
     }
 
-    /** Writes a borrowed Arrow batch and its dictionaries using the sequence-owned allocator. */
-    public void write(VectorSchemaRoot source, DictionaryProvider sourceDictionaries) throws IOException {
+    /** Starts or validates the schema, including a Flight stage with no record batches. */
+    public void acceptSchema(VectorSchemaRoot source, DictionaryProvider sourceDictionaries) throws IOException {
         if (root == null) {
             root = VectorSchemaRoot.create(source.getSchema(), allocator);
             loader = new VectorLoader(root);
@@ -46,6 +46,11 @@ public final class ArrowIpcSequenceWriter implements AutoCloseable {
                     source.getSchema(), sourceDictionaries);
             refreshDictionaries(sourceDictionaries, identifiers);
         }
+    }
+
+    /** Writes a borrowed Arrow batch and its dictionaries using the sequence-owned allocator. */
+    public void write(VectorSchemaRoot source, DictionaryProvider sourceDictionaries) throws IOException {
+        acceptSchema(source, sourceDictionaries);
         // Arrow-native buffers enter one reusable root, never decoded Java rows.
         // Release their retained references before asking the previous stream for another batch.
         try (var batch = new VectorUnloader(source).getRecordBatch()) {
@@ -95,7 +100,7 @@ public final class ArrowIpcSequenceWriter implements AutoCloseable {
     /** Completes the one IPC stream without assuming ownership of its output channel. */
     public void finish() throws IOException {
         if (writer == null) {
-            throw new IllegalStateException("Arrow IPC sequence did not receive a nonempty page");
+            throw new IllegalStateException("Arrow IPC sequence did not receive a schema");
         }
         writer.end();
     }

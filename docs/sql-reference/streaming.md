@@ -254,11 +254,22 @@ Discovery requires the same table read and metadata access as head selection.
 It provides no storage grants. Each subsequent enrollment and stage read
 checks the original authorization and retained S3 object versions.
 
-The Python client can write every stage to one Arrow IPC stream. Use the same
-definition as a head request, with no source selector. Reserve consecutive
-Dataset versions starting at `first_version`, one per batch. The code below
-uses a writable, unpublished `draft` and the two original execution IDs
-saved by the application.
+Java, JDBC, the CLI and Python can write every stage to one Arrow IPC stream.
+Use the same definition as a head request, with no source selector. Reserve
+consecutive Dataset versions, one per batch. The examples below use a writable,
+unpublished draft and two original execution IDs saved by the application.
+
+For Java, obtain `datasets` from the HTTP client or JDBC connection. Supply
+a new writable byte channel. The client leaves the channel open.
+
+```java
+var firstVersion = new DatasetVersionId("events_catalog", "default", "orders_range", 1);
+var receipts = datasets.exportHistoryRangeArrowIpc(
+        firstVersion, "orders_stream", Optional.of(firstId), lastId,
+        definition, draft, Duration.ofSeconds(180));
+```
+
+For Python, supply a writable binary stream.
 
 ```python
 from pangrova.dataset_history import materialize_history_range_arrow_ipc
@@ -270,8 +281,10 @@ receipts = materialize_history_range_arrow_ipc(
 )
 ```
 
-Rows appear in journal commit order and then in each batch's sealed
-stage order. The stream contains the selected event projection. Reconstructing
+One deadline covers discovery, enrollment, Flight reads and stage traversal.
+The client verifies each stage's schema, including stages with zero rows.
+Each read must finish and its close must succeed before the next stage opens.
+Rows appear in journal commit order and then in each batch's sealed stage order. The stream contains the selected event projection. Reconstructing
 current table state from change events requires a separate operation.
 Each receipt identifies the source, pinned read version, stage count,
 observed rows and final checkpoint. Publish the completed draft together

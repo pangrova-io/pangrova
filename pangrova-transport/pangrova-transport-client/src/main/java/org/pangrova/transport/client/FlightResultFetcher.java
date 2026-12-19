@@ -201,6 +201,8 @@ public final class FlightResultFetcher implements AutoCloseable {
     /** One caller-owned draft across independently opened, sequential exact result pages. */
     public interface IpcSequence extends AutoCloseable {
         long append(ResultEndpoint endpoint, long deadlineEpochMs, long exactRows) throws IOException;
+        /** Append a full admitted stage whose observed cardinality can be zero or unknown before Flight. */
+        long appendStage(ResultEndpoint endpoint, long deadlineEpochMs) throws IOException;
         void finish() throws IOException;
         @Override void close();
     }
@@ -247,8 +249,25 @@ public final class FlightResultFetcher implements AutoCloseable {
             if (exactRows <= 0) {
                 throw new IllegalArgumentException("Arrow IPC sequence page must be nonempty");
             }
+            return transfer(endpoint, deadlineEpochMs, OptionalLong.of(exactRows));
+        }
+
+        @Override
+        public long appendStage(ResultEndpoint endpoint, long deadlineEpochMs) throws IOException {
+            requireWritable();
+            return transfer(endpoint, deadlineEpochMs, OptionalLong.empty());
+        }
+
+        private long transfer(ResultEndpoint endpoint, long deadlineEpochMs, OptionalLong expected) throws IOException {
             try (var cursor = openCursor(endpoint, deadlineEpochMs, false, null)) {
-                return cursor.writeArrowBatches(new IpcExpectation(columns, OptionalLong.of(exactRows)), writer::write);
+                var expectation = new IpcExpectation(columns, expected);
+                long rows = cursor.writeArrowBatches(expectation, writer::write);
+                if (rows == 0) {
+                    // A schema-only stage must still participate in schema agreement, including an empty first stage.
+                    writer.acceptSchema(cursor.root, cursor.stream.getDictionaryProvider());
+                    cursor.requireDeadline();
+                }
+                return rows;
             } catch (IOException | RuntimeException | Error failure) {
                 failed = true;
                 throw failure;

@@ -82,6 +82,7 @@ verification to connect a client.
 | `--media-manifest`, `--media-offset`, `--media-length`, `--media-output` | — | Required for reads. Use the descriptor digest, zero-based byte offset, positive byte count and a new output path. |
 | `--dataset-action history-source` / `--dataset-stream <name>` | — | Discover the original commit execution ID of a retained stream |
 | `--dataset-action history-range` / `--dataset-stream <name>` | — | List a closed interval of committed batches using `--dataset-history-request` |
+| `--dataset-action history-materialize` / `--dataset-stream <name>` | — | Export all stages of a committed interval to a single new IPC file |
 | `--dataset-action history-head` / `--dataset-stream <name>` | — | Pin the latest committed batch to a separate read version |
 | `--dataset-action history-enroll` / `--dataset-history-request <path>` | — | Enroll or reopen one exact retained Dataset version |
 | `--dataset-action history-export` / `--dataset-checkpoint <token>` | — | Export one complete retained stage. Supply the same request file and a new `--dataset-output`. Omit the checkpoint for the first stage. |
@@ -228,8 +229,25 @@ bin/pangrova-cli.sh --dataset-action history-range --dataset-stream orders_strea
   --dataset-history-request range.json
 ```
 
-The JSON array contains authorized sources in commit order. Use each
-source with its own read version for enrollment and export.
+The JSON array contains authorized sources in commit order.
+
+To export the entire interval into one Arrow IPC file, add a `definition`
+object to the range request. Use the same projection and retention as for
+`history-head`. Omit source selectors. Save it as `materialize.json`.
+Reserve consecutive Dataset versions starting at `--dataset-version`, one
+per batch, and supply a new output path.
+
+```bash
+bin/pangrova-cli.sh --dataset-action history-materialize --dataset-stream orders_stream \
+  --dataset-catalog events_catalog --dataset-schema default --dataset-name orders_range \
+  --dataset-version 1 --dataset-history-request materialize.json --dataset-output orders.arrow
+```
+
+The CLI publishes the file after every stage has finished and closed.
+The receipt includes `batches` in commit order, the file length in `bytes`
+and its `sha256`. Each batch identifies its source, immutable read version,
+stage and row counts, and final checkpoint. Repeating an identical export
+to a new path reuses the original versions until retention expires.
 
 ### Read a frozen event history
 

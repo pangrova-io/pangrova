@@ -124,7 +124,7 @@ class HistoryTest(unittest.TestCase):
         enrolled = []
         second = replace(self.start, member_id="e" * 64)
         other_plan = replace(self.start, plan_sha256="f" * 64)
-        options = {"changed": False, "cycle": False}
+        options = {"changed": False, "cycle": False, "repeated": False}
 
         def exchange(method, path, **kwargs):
             body = kwargs.get("body")
@@ -135,9 +135,11 @@ class HistoryTest(unittest.TestCase):
             if path.endswith("/retained-history"):
                 enrolled.append((version, body["originalCommitExecutionId"]))
                 self.assertEqual(body["definition"]["source_snapshots"], {"lake.db.source": "2"})
+                self.assertEqual(body["definition"]["lineage"], ["lake.db.source"])
                 result = dict(self.publication, version=version)
                 if version == 2:
-                    result["manifestSha256"] = "9" * 64
+                    if not options["repeated"]:
+                        result["manifestSha256"] = "9" * 64
                     if options["changed"]:
                         result["outputSchemaSha256"] = "8" * 64
                 return 200, result
@@ -168,7 +170,7 @@ class HistoryTest(unittest.TestCase):
                                                       [pa.record_batch([[value]], names=["event_id"])])
 
         self.open_result = read
-        definition = {"read_strategy": "SNAPSHOT"}
+        definition = {"read_strategy": "SNAPSHOT", "lineage": ["lake.db.source"]}
 
         def materialize(output):
             return materialize_history_range_arrow_ipc(self, "lake", "db", "training", 1, "stream",
@@ -179,7 +181,7 @@ class HistoryTest(unittest.TestCase):
         result = materialize(output)
         self.assertFalse(output.closed)
         self.assertEqual(enrolled, [(1, "cdc-run"), (2, "a-last")])
-        self.assertEqual(definition, {"read_strategy": "SNAPSHOT"})
+        self.assertEqual(definition, {"read_strategy": "SNAPSHOT", "lineage": ["lake.db.source"]})
         self.assertEqual([(item.stage_count, item.row_count) for item in result], [(2, 2), (1, 1)])
         self.assertEqual(len([r for r in self.requests if r[0] == "DELETE"]), 3)
         self.assertEqual(pa.ipc.open_stream(output.getvalue()).read_all().to_pydict(),
@@ -187,11 +189,13 @@ class HistoryTest(unittest.TestCase):
 
         class ShortWrites(BytesIO):
             def write(self, chunk):
+                definition["lineage"][0] = "changed while writing"
                 return super().write(chunk[:3])
 
         replay = ShortWrites()
         self.assertEqual(materialize(replay), result)
         self.assertEqual(replay.getvalue(), output.getvalue())
+        definition["lineage"][0] = "lake.db.source"
         self.assertEqual(len([r for r in self.requests if r[0] == "DELETE"]), 6)
 
         class BlockedWrites(BytesIO):
@@ -204,7 +208,11 @@ class HistoryTest(unittest.TestCase):
         self.assertFalse(blocked.closed)
         self.assertEqual(len([r for r in self.requests if r[0] == "DELETE"]), 7)
         self.assertEqual(len(starts), 7)
-        options["changed"] = True
+        options["repeated"] = True
+        with self.assertRaisesRegex(ProtocolError, "same history publication"):
+            materialize(BytesIO())
+        self.assertEqual(len(starts), 9)
+        options.update(repeated=False, changed=True)
         with self.assertRaises(DatasetReadError):
             materialize(BytesIO())
         options.update(changed=False, cycle=True)

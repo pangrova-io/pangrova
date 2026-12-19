@@ -21,6 +21,22 @@ class DatasetHistoryWireTest {
             "4".repeat(64), 10000);
 
     @Test
+    void rangeEnrollmentFreezesOneDefinitionBeforeSelectingEachAuthorizedSource() {
+        var lineage = JsonMapperFactory.shared().createArrayNode().add("lake.events.orders");
+        var definition = new DatasetHistoryWire.RangeDefinition(java.util.Map.of("lineage", lineage));
+        lineage.add("changed");
+        var source = new DatasetClient.HistorySource("orders", "lake", "events", "orders", 2, "exec");
+        var selected = definition.select(source);
+        assertThat(selected.get("source_snapshots")).isEqualTo(java.util.Map.of("lake.events.orders", "2"));
+        ((com.fasterxml.jackson.databind.node.ArrayNode) selected.get("lineage")).add("mutable");
+        assertThat(definition.select(source).get("lineage").toString()).isEqualTo("[\"lake.events.orders\"]");
+        for (String selector : List.of("source_snapshots", "source_event_history")) {
+            assertThatThrownBy(() -> new DatasetHistoryWire.RangeDefinition(java.util.Map.of(selector, "changed")))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void onlyTheRequestedStreamAndExactLogicalVersionCanBeEnrolled() throws Exception {
         var mapper = JsonMapperFactory.create();
         var source = mapper.createObjectNode().put("stream", "orders").put("catalog", "lake")

@@ -393,20 +393,82 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         assertThat(cli.size()).isEqualTo(2);
         assertThat(cli.get(0).path("originalCommitExecutionId").asText()).isEqualTo(start);
         assertThat(cli.get(1).path("originalCommitExecutionId").asText()).isEqualTo(end);
+        var projection = new java.util.HashMap<>(definition);
+        projection.remove("source_snapshots");
+        verifyRangeExports(processes, datasets, projection, wal, directory, start, end);
         var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
         var path = "/v1/training-datasets/retained-history/sources/orders_stream/range";
         assertThat(api.request("POST", path, request.put("firstExecutionId", end).put("lastExecutionId", start))
                 .statusCode()).isEqualTo(404);
         String python = System.getProperty("pangrova.e2e.dataset.python");
         if (python != null) {
-            var projection = new java.util.HashMap<>(definition);
-            projection.remove("source_snapshots");
             var later = RECORD.replace("original event", "later event");
             processes.verifyInstalledHistoryRange(Path.of(python), mapper.writeValueAsString(projection), start, end,
                     wal.eventId(), org.pangrova.common.crypto.Sha256Digests.sha256Hex(
                             RECORD.getBytes(StandardCharsets.UTF_8)),
                     wal.successorId(), org.pangrova.common.crypto.Sha256Digests.sha256Hex(
                             later.getBytes(StandardCharsets.UTF_8)));
+        }
+    }
+
+    private static void verifyRangeExports(IndependentLocalProcesses processes,
+            org.pangrova.client.http.DatasetClient datasets, Map<String, ?> projection, OriginalWal wal, Path directory,
+            String first, String last) throws Exception {
+        var id = new org.pangrova.common.client.dataset.DatasetVersionId("events_catalog", "default", "orders_range", 1);
+        var draft = new java.io.ByteArrayOutputStream();
+        var timeout = Duration.ofSeconds(120);
+        var selected = datasets.exportHistoryRangeArrowIpc(id, "orders_stream", java.util.Optional.of(first), last,
+                projection, java.nio.channels.Channels.newChannel(draft), timeout);
+        assertThat(selected).extracting(batch -> batch.source().originalCommitExecutionId()).containsExactly(first, last);
+        assertThat(selected).extracting(batch -> batch.history().id().version()).containsExactly(1L, 2L);
+        assertThat(selected).allSatisfy(batch -> {
+            assertThat(batch.rowCount()).isOne();
+            assertThat(batch.stageCount()).isOne();
+            assertThat(batch.lastCheckpoint().exhausted()).isTrue();
+        });
+        var bytes = draft.toByteArray();
+        verifyRangeRows(bytes, wal);
+        try (var connection = processes.openJdbc()) {
+            var jdbc = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class).trainingDatasets();
+            draft.reset();
+            var replay = jdbc.exportHistoryRangeArrowIpc(id, "orders_stream", java.util.Optional.empty(), last,
+                    projection, java.nio.channels.Channels.newChannel(draft), timeout);
+            assertThat(replay).isEqualTo(selected);
+            verifyRangeRows(draft.toByteArray(), wal);
+        }
+        var mapper = org.pangrova.common.json.JsonMapperFactory.shared();
+        var json = mapper.writeValueAsBytes(Map.of(
+                "firstExecutionId", first, "lastExecutionId", last, "definition", projection));
+        var request = Files.write(directory.resolve("materialize.json"), json);
+        var output = directory.resolve("committed-range.arrow");
+        var cli = processes.cliReceipt(List.of("--dataset-action", "history-materialize", "--dataset-stream",
+                "orders_stream", "--dataset-catalog", id.catalog(), "--dataset-schema", id.schema(),
+                "--dataset-name", id.name(), "--dataset-version", "1", "--dataset-history-request",
+                request.toString(), "--dataset-output", output.toString()), true);
+        assertThat(cli.path("batches")).isEqualTo(mapper.readTree(mapper.writeValueAsBytes(selected)));
+        var file = Files.readAllBytes(output);
+        assertThat(cli.path("bytes").asLong()).isEqualTo(file.length);
+        assertThat(cli.path("sha256").asText()).isEqualTo(org.pangrova.common.crypto.Sha256Digests.sha256Hex(file));
+        verifyRangeRows(file, wal);
+    }
+
+    private static void verifyRangeRows(byte[] bytes, OriginalWal wal) throws Exception {
+        try (var allocator = new RootAllocator(8L * 1024 * 1024);
+                var reader = new ArrowStreamReader(new ByteArrayInputStream(bytes), allocator)) {
+            var ids = new java.util.ArrayList<String>();
+            var digests = new java.util.ArrayList<String>();
+            while (reader.loadNextBatch()) {
+                var root = reader.getVectorSchemaRoot();
+                for (int i = 0; i < root.getRowCount(); i++) {
+                    ids.add(root.getVector("event_id").getObject(i).toString());
+                    digests.add(root.getVector("source_record_sha256").getObject(i).toString());
+                }
+            }
+            assertThat(ids).containsExactly(wal.eventId(), wal.successorId());
+            var later = RECORD.replace("original event", "later event");
+            assertThat(digests).containsExactly(
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(RECORD.getBytes(StandardCharsets.UTF_8)),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(later.getBytes(StandardCharsets.UTF_8)));
         }
     }
 

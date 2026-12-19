@@ -18,6 +18,26 @@ import static org.pangrova.client.http.DatasetMetadataWire.text;
 final class DatasetHistoryWire {
     private DatasetHistoryWire() {}
 
+    /** Take a deep copy before discovery so every enrollment uses the same projection and retention. */
+    static final class RangeDefinition {
+        private final JsonNode frozen;
+
+        RangeDefinition(java.util.Map<String, ?> definition) {
+            frozen = org.pangrova.common.json.JsonMapperFactory.shared().valueToTree(definition);
+            if (!frozen.isObject() || frozen.has("source_snapshots") || frozen.has("source_event_history")) {
+                throw new IllegalArgumentException("Only the Coordinator selects the committed history sources");
+            }
+        }
+
+        java.util.Map<String, Object> select(DatasetClient.HistorySource source) {
+            var selected = new java.util.LinkedHashMap<String, Object>();
+            frozen.properties().forEach(field -> selected.put(field.getKey(), field.getValue().deepCopy()));
+            var table = String.join(".", source.catalog(), source.schema(), source.table());
+            selected.put("source_snapshots", java.util.Map.of(table, Long.toString(source.baseSnapshotId())));
+            return selected;
+        }
+    }
+
     static DatasetClient.RealtimeHead head(byte[] body, DatasetVersionId id, String stream) {
         var node = DatasetReadWire.receipt(body);
         try {

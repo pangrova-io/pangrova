@@ -39,6 +39,7 @@ import java.util.function.Function;
 
 /** Exact logical Dataset metadata and explicitly admitted, bounded result reads on one REST client owner. */
 public final class DatasetClient {
+    private static final int MAX_HISTORY_STAGES = 500_000;
     private final DatasetTransport transport;
     private final ReadAccess reads;
 
@@ -100,11 +101,16 @@ public final class DatasetClient {
     /** Inclusive committed batches in durable order. Empty first starts at the stream generation's first batch. */
     public List<HistorySource> retainedHistoryRange(String stream, Optional<String> firstExecutionId,
             String lastExecutionId, Duration timeout) {
+        return retainedHistoryRange(stream, firstExecutionId, lastExecutionId, new QueryObservation(timeout));
+    }
+
+    private List<HistorySource> retainedHistoryRange(String stream, Optional<String> firstExecutionId,
+            String lastExecutionId, QueryObservation budget) {
         var body = new java.util.LinkedHashMap<String, String>();
         firstExecutionId.ifPresent(first -> body.put("firstExecutionId", requireHistoryExecution(first)));
         body.put("lastExecutionId", requireHistoryExecution(lastExecutionId));
         String path = "/v1/training-datasets/retained-history/sources/" + streamPath(stream) + "/range";
-        return DatasetHistoryWire.range(transport.physicalMembers(path, body, new QueryObservation(timeout)),
+        return DatasetHistoryWire.range(transport.physicalMembers(path, body, budget),
                 stream, firstExecutionId, lastExecutionId);
     }
 
@@ -162,10 +168,15 @@ public final class DatasetClient {
     /** Enrolls the exact committed event source. An identical retry reopens the same private version. */
     public RetainedHistory enrollRetainedHistory(DatasetVersionId id, String executionId,
             Map<String, ?> definition, Duration timeout) {
+        return enrollRetainedHistory(id, executionId, definition, new QueryObservation(timeout));
+    }
+
+    private RetainedHistory enrollRetainedHistory(DatasetVersionId id, String executionId,
+            Map<String, ?> definition, QueryObservation budget) {
         requireHistoryExecution(executionId);
         var body = Map.of("originalCommitExecutionId", executionId, "definition", Map.copyOf(definition));
         var result = transport.open(transport.current(), versionPath(id) + "/retained-history",
-                body, new QueryObservation(timeout));
+                body, budget);
         return DatasetHistoryWire.version(result, id);
     }
 
@@ -176,6 +187,18 @@ public final class DatasetClient {
     public HistoryStageCandidate exportHistoryStageArrowIpc(RetainedHistory history,
             Optional<DatasetPhysicalCheckpoint> from, WritableByteChannel output, Duration timeout) throws IOException {
         requireOutput(output);
+        return readHistoryStage(history, from, new QueryObservation(timeout),
+                (endpoint, deadline) -> reads.ipc().export(endpoint, deadline, output, history.columns(),
+                        OptionalLong.empty()));
+    }
+
+    @FunctionalInterface
+    private interface StageWriter {
+        long append(ResultEndpoint endpoint, long deadline) throws IOException;
+    }
+
+    private HistoryStageCandidate readHistoryStage(RetainedHistory history, Optional<DatasetPhysicalCheckpoint> from,
+            QueryObservation budget, StageWriter writer) throws IOException {
         if (from.isPresent() && (from.get().exhausted() || from.get().confirmedPosition() != -1)) {
             throw new IllegalArgumentException("Expected a whole retained history stage start");
         }
@@ -184,23 +207,93 @@ public final class DatasetClient {
                 .put("checkpointToken", from.map(DatasetPhysicalCheckpoint::token).orElse(null));
         var stage = new DatasetHistoryWire.Stage(history, from);
         var admission = admit(Instant.ofEpochMilli(history.retentionUntilEpochMs()), history.path() + "/open-stage",
-                body, stage::decode, node -> node.path("read"), new QueryObservation(timeout), this::closePhysicalRead);
-        long rows = exportIpc(admission, () -> reads.ipc().export(admission.endpoint(), admission.deadlineEpochMillis(),
-                output, history.columns(), OptionalLong.empty()));
+                body, stage::decode, node -> node.path("read"), budget, this::closePhysicalRead);
+        long rows = exportIpc(admission, () -> writer.append(admission.endpoint(), admission.deadlineEpochMillis()));
         return new HistoryStageCandidate(stage.completed(), rows);
     }
 
     /** Returns the next sealed stage start, or empty only for an explicit end of the same physical plan. */
     public Optional<DatasetPhysicalCheckpoint> nextHistoryStage(RetainedHistory history,
             DatasetPhysicalCheckpoint completed, Duration timeout) {
+        return nextHistoryStage(history, completed, new QueryObservation(timeout));
+    }
+
+    private Optional<DatasetPhysicalCheckpoint> nextHistoryStage(RetainedHistory history,
+            DatasetPhysicalCheckpoint completed, QueryObservation budget) {
         if (!completed.exhausted() || completed.confirmedPosition() != -1) {
             throw new IllegalArgumentException("Expected a complete retained history stage");
         }
         if (System.currentTimeMillis() >= history.retentionUntilEpochMs()) throw DatasetReadWire.expired();
         var body = Map.of("manifestSha256", history.manifestSha256(), "checkpointToken", completed.token());
-        var result = transport.open(transport.current(), history.path() + "/next-stage", body,
-                new QueryObservation(timeout));
+        var result = transport.open(transport.current(), history.path() + "/next-stage", body, budget);
         return DatasetHistoryWire.successor(result, history, completed);
+    }
+
+    /** A complete batch in the caller-owned IPC draft, in durable commit order. */
+    public record HistoryBatchCandidate(HistorySource source, RetainedHistory history,
+            int stageCount, long rowCount, DatasetPhysicalCheckpoint lastCheckpoint) {}
+
+    /**
+     * Streams every stage of an inclusive committed interval into a single IPC draft under one deadline.
+     * Reserve consecutive versions starting at firstVersion and supply a definition without source selectors.
+     * Publish the draft and returned receipts only together. On any failure discard the caller-owned draft.
+     */
+    public List<HistoryBatchCandidate> exportHistoryRangeArrowIpc(DatasetVersionId firstVersion, String stream,
+            Optional<String> firstExecutionId, String lastExecutionId, Map<String, ?> definition,
+            WritableByteChannel output, Duration timeout) throws IOException {
+        requireOutput(output);
+        var budget = new QueryObservation(timeout);
+        var frozen = new DatasetHistoryWire.RangeDefinition(definition);
+        var sources = retainedHistoryRange(stream, firstExecutionId, lastExecutionId, budget);
+        if (firstVersion.version() > Long.MAX_VALUE - (sources.size() - 1)) {
+            throw new IllegalArgumentException("History range exceeds available Dataset versions");
+        }
+        var batches = new java.util.ArrayList<HistoryBatchCandidate>();
+        var manifests = new java.util.HashSet<String>();
+        var initial = enrollBatch(firstVersion, sources.get(0), frozen, budget);
+        try (var sequence = reads.sequences().open(output, initial.columns())) {
+            for (var source : sources) {
+                var id = new DatasetVersionId(firstVersion.catalog(), firstVersion.schema(), firstVersion.name(),
+                        firstVersion.version() + batches.size());
+                var history = batches.isEmpty() ? initial : enrollBatch(id, source, frozen, budget);
+                if (!history.columns().equals(initial.columns())
+                        || !history.outputSchemaSha256().equals(initial.outputSchemaSha256())
+                        || !manifests.add(history.manifestSha256())) {
+                    throw DatasetReadWire.invalid("Expected distinct history publications with the same schema");
+                }
+                batches.add(appendHistoryBatch(source, history, budget, sequence));
+            }
+            sequence.finish();
+        }
+        budget.checkActive();
+        for (var batch : batches) {
+            if (System.currentTimeMillis() >= batch.history().retentionUntilEpochMs()) throw DatasetReadWire.expired();
+        }
+        return List.copyOf(batches);
+    }
+
+    private RetainedHistory enrollBatch(DatasetVersionId id, HistorySource source,
+            DatasetHistoryWire.RangeDefinition frozen, QueryObservation budget) {
+        return enrollRetainedHistory(id, source.originalCommitExecutionId(), frozen.select(source), budget);
+    }
+
+    private HistoryBatchCandidate appendHistoryBatch(HistorySource source, RetainedHistory history,
+            QueryObservation budget, FlightResultFetcher.IpcSequence sequence) throws IOException {
+        var seen = new java.util.HashSet<String>();
+        var start = Optional.<DatasetPhysicalCheckpoint>empty();
+        long rows = 0;
+        while (true) {
+            if (seen.size() >= MAX_HISTORY_STAGES || start.isPresent() && seen.contains(start.get().memberId())) {
+                throw DatasetReadWire.invalid("History traversal repeated a stage or exceeded its manifest bound");
+            }
+            var candidate = readHistoryStage(history, start, budget, sequence::appendStage);
+            seen.add(candidate.checkpoint().memberId());
+            rows = Math.addExact(rows, candidate.rowCount());
+            start = nextHistoryStage(history, candidate.checkpoint(), budget);
+            if (start.isEmpty()) {
+                return new HistoryBatchCandidate(source, history, seen.size(), rows, candidate.checkpoint());
+            }
+        }
     }
 
     /** Returns one selected logical version, not a read lease or physical data grant. */

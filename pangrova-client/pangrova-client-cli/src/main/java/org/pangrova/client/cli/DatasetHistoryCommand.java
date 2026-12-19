@@ -37,6 +37,30 @@ sealed interface DatasetHistoryCommand {
         }
     }
 
+    record RangeReceipt(java.util.List<DatasetClient.HistoryBatchCandidate> batches, long bytes, String sha256) {}
+
+    record Materialize(DatasetVersionId id, Range range, Map<String, JsonNode> definition, Path output)
+            implements DatasetHistoryCommand {
+        public Materialize {
+            definition = copyDefinition(definition);
+        }
+
+        @Override public Map<String, JsonNode> definition() {
+            return copyDefinition(definition);
+        }
+
+        @Override public RangeReceipt execute(DatasetClient client, Duration timeout) throws IOException {
+            try (var file = new PrivateResultFile(output)) {
+                var batches = client.exportHistoryRangeArrowIpc(id, range.stream(), range.first(), range.last(),
+                        definition(), file, timeout);
+                var integrity = file.seal();
+                var receipt = new RangeReceipt(batches, integrity.bytes(), integrity.sha256());
+                file.publish();
+                return receipt;
+            }
+        }
+    }
+
     record Enrollment(DatasetVersionId id, String execution, Map<String, JsonNode> definition)
             implements DatasetHistoryCommand {
         public Enrollment {
@@ -94,65 +118,82 @@ sealed interface DatasetHistoryCommand {
 
     static DatasetHistoryCommand parse(Map<String, String> params) {
         String action = params.getOrDefault(ACTION, "");
-        boolean source = action.equals("history-source");
-        boolean range = action.equals("history-range");
-        boolean export = action.equals("history-export");
-        boolean head = action.equals("history-head");
-        if (!source && !range && !head && !export && !action.equals("history-enroll")) {
-            if (params.keySet().stream().anyMatch(OPTIONS::contains)) {
-                throw new IllegalArgumentException("History options require a Dataset history action");
-            }
-            return null;
-        }
         var allowed = new java.util.HashSet<>(PangrovaCli.CONNECTION_OPTIONS);
-        if (source || range) {
-            allowed.addAll(Set.of(ACTION, STREAM));
-            if (range) allowed.addAll(Set.of(REQUEST, "--query-timeout"));
-        } else {
-            allowed.addAll(DatasetMetadataCommand.OPTIONS);
-            allowed.addAll(Set.of(REQUEST, "--query-timeout"));
-            if (head) allowed.add(STREAM);
+        switch (action) {
+            case "history-source" -> allowed.addAll(Set.of(ACTION, STREAM));
+            case "history-range" -> allowed.addAll(Set.of(ACTION, STREAM, REQUEST, "--query-timeout"));
+            case "history-head", "history-enroll", "history-export", "history-materialize" -> {
+                allowed.addAll(DatasetMetadataCommand.OPTIONS);
+                allowed.addAll(Set.of(REQUEST, "--query-timeout"));
+                if (action.equals("history-head") || action.equals("history-materialize")) allowed.add(STREAM);
+                if (action.equals("history-export") || action.equals("history-materialize")) {
+                    allowed.addAll(DatasetExportCommand.READ_OPTIONS);
+                    allowed.add(OUTPUT);
+                }
+                if (action.equals("history-export")) allowed.add(CHECKPOINT);
+            }
+            default -> {
+                if (params.keySet().stream().anyMatch(OPTIONS::contains)) {
+                    throw new IllegalArgumentException("History options require a Dataset history action");
+                }
+                return null;
+            }
         }
-        if (export) {
-            allowed.addAll(Set.of(CHECKPOINT, OUTPUT));
-            allowed.addAll(DatasetExportCommand.READ_OPTIONS);
-        }
+        return parseAllowed(params, action, allowed);
+    }
+
+    private static DatasetHistoryCommand parseAllowed(Map<String, String> params, String action, Set<String> allowed) {
         for (String key : params.keySet()) {
             if (!allowed.contains(key)) throw new IllegalArgumentException("History action does not accept " + key);
         }
-        if (source) return new Source(required(params, STREAM));
+        if (action.equals("history-source")) return new Source(required(params, STREAM));
         var request = BoundedRequestInput.parse(Path.of(required(params, REQUEST)), MAX_REQUEST_BYTES,
                 JsonNode.class, "Dataset history");
-        if (range) {
-            if (!request.isObject() || request.size() != (request.has("firstExecutionId") ? 2 : 1)
-                    || !request.has("lastExecutionId")) {
-                throw new IllegalArgumentException("Expected only original event commit endpoints");
-            }
-            return new Range(required(params, STREAM), Optional.ofNullable(request.get("firstExecutionId"))
-                    .map(DatasetHistoryCommand::executionId), executionId(request.get("lastExecutionId")));
-        }
+        if (action.equals("history-range")) return endpoints(params, request, 0);
         var id = DatasetMetadataCommand.parseId(params);
-        var commit = request.path("originalCommitExecutionId");
         var body = request.path("definition");
         if (!body.isObject()) throw new IllegalArgumentException("Expected a Dataset definition");
         var definition = new LinkedHashMap<String, JsonNode>();
         body.properties().forEach(field -> definition.put(field.getKey(), field.getValue()));
-        if (head) {
+        if (action.equals("history-materialize")) {
+            if (body.has("source_snapshots") || body.has("source_event_history")) {
+                throw new IllegalArgumentException("Only the Coordinator selects the committed history sources");
+            }
+            return new Materialize(id, endpoints(params, request, 1), definition, Path.of(required(params, OUTPUT)));
+        }
+        if (action.equals("history-head")) {
             if (request.size() != 1 || body.has("source_snapshots")) {
                 throw new IllegalArgumentException("Only the Coordinator selects the committed head");
             }
             return new Head(id, required(params, STREAM), definition);
         }
+        var enrollment = enrollment(id, request, definition);
+        return action.equals("history-export") ? export(params, enrollment) : enrollment;
+    }
+
+    private static Enrollment enrollment(DatasetVersionId id, JsonNode request, Map<String, JsonNode> definition) {
+        var commit = request.path("originalCommitExecutionId");
         if (request.size() != 2 || !commit.isTextual() || commit.textValue().isBlank()) {
             throw new IllegalArgumentException("Expected originalCommitExecutionId and a Dataset definition");
         }
-        var enrollment = new Enrollment(id, commit.textValue(), definition);
-        if (!export) return enrollment;
+        return new Enrollment(id, executionId(commit), definition);
+    }
+
+    private static Export export(Map<String, String> params, Enrollment enrollment) {
         var start = Optional.ofNullable(params.get(CHECKPOINT)).map(DatasetPhysicalCheckpoint::fromToken);
         if (start.isPresent() && (start.get().exhausted() || start.get().confirmedPosition() != -1)) {
             throw new IllegalArgumentException("Expected the start of a whole history stage");
         }
         return new Export(enrollment, Path.of(required(params, OUTPUT)), start);
+    }
+
+    private static Range endpoints(Map<String, String> params, JsonNode request, int extraFields) {
+        if (!request.isObject() || request.size() != extraFields + (request.has("firstExecutionId") ? 2 : 1)
+                || !request.has("lastExecutionId")) {
+            throw new IllegalArgumentException("Expected original event commit endpoints");
+        }
+        return new Range(required(params, STREAM), Optional.ofNullable(request.get("firstExecutionId"))
+                .map(DatasetHistoryCommand::executionId), executionId(request.get("lastExecutionId")));
     }
 
     private static String executionId(JsonNode node) {

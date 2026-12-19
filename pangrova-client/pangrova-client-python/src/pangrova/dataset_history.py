@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
 from re import fullmatch
@@ -267,12 +268,16 @@ def materialize_history_range_arrow_ipc(
     if not isinstance(definition, dict) or "source_snapshots" in definition or "source_event_history" in definition:
         raise ValueError("Only the Coordinator determines the history sources")
     deadline = _dataset_deadline(timeout)
+    # A borrowed output can call application code while the current stage is streaming.
+    # Freeze nested inputs before discovery so later batches cannot silently change projections.
+    frozen = deepcopy(definition)
     sources = retained_history_range(client, stream, last_execution_id=last_execution_id,
                                      first_execution_id=first_execution_id, timeout=_remaining_timeout(deadline))
     if first_version + len(sources) - 1 >= 2**63:
         raise ValueError("History range exceeds available Dataset versions")
     sink = output if isinstance(output, NativeFile) else CompleteIpcOutput(output)
     results: list[HistoryBatchCandidate] = []
+    manifests: set[str] = set()
     with ExitStack() as stack:
         writer = None
         expected = None
@@ -296,10 +301,13 @@ def materialize_history_range_arrow_ipc(
 
         for index, source in enumerate(sources):
             table = ".".join((source.catalog, source.schema, source.table))
-            selected = dict(definition, source_snapshots={table: str(source.base_snapshot_id)})
+            selected = dict(frozen, source_snapshots={table: str(source.base_snapshot_id)})
             history = enroll_retained_history(client, catalog, schema, name, first_version + index,
                                               source.original_commit_execution_id, selected,
                                               timeout=_remaining_timeout(deadline))
+            if history.manifest_sha256 in manifests:
+                raise ProtocolError("Different event batches returned the same history publication")
+            manifests.add(history.manifest_sha256)
             if results and (history.columns != results[0].history.columns
                             or history.output_schema_sha256 != results[0].history.output_schema_sha256):
                 raise DatasetReadError("Committed batches have different output schemas")

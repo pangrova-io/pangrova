@@ -48,6 +48,42 @@ class CliDatasetHistoryTest {
     }
 
     @Test
+    void materializationRequiresADraftAndExcludesEverySourceOverride() throws Exception {
+        var request = Files.writeString(directory.resolve("range.json"),
+                "{\"lastExecutionId\":\"a\",\"definition\":{}}");
+        var args = new String[]{"--dataset-action", "history-materialize", "--dataset-catalog", "lake",
+                "--dataset-schema", "raw", "--dataset-name", "events", "--dataset-version", "7",
+                "--dataset-history-request", request.toString(), "--dataset-stream", "orders",
+                "--dataset-output", directory.resolve("draft.arrow").toString()};
+        var run = (PangrovaCli.HistoryRun) PangrovaCli.parseArgs(args).execution;
+        var command = (DatasetHistoryCommand.Materialize) run.command();
+        assertThat(command.id().version()).isEqualTo(7);
+        assertThat(command.range()).isEqualTo(new DatasetHistoryCommand.Range("orders", java.util.Optional.empty(), "a"));
+        assertThatThrownBy(() -> PangrovaCli.parseArgs(java.util.Arrays.copyOf(args, args.length - 2)))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (String key : List.of("source_snapshots", "source_event_history")) {
+            Files.writeString(request, "{\"lastExecutionId\":\"a\",\"definition\":{\"" + key + "\":{}}}");
+            assertThatThrownBy(() -> PangrovaCli.parseArgs(args)).isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(command.output()).doesNotExist();
+    }
+
+    @Test
+    void discoveryAndMaterializationNeverAcceptStageReplayOptions() throws Exception {
+        var request = Files.writeString(directory.resolve("range.json"),
+                "{\"lastExecutionId\":\"a\",\"definition\":{}}");
+        for (String action : List.of("history-range", "history-materialize", "history-head", "history-enroll")) {
+            var args = new String[]{"--dataset-action", action, "--dataset-history-request", request.toString(),
+                    "--dataset-checkpoint", "invalid"};
+            assertThatThrownBy(() -> PangrovaCli.parseArgs(args)).isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("--dataset-checkpoint");
+        }
+        Files.writeString(request, "{\"originalCommitExecutionId\":\" z\",\"definition\":{}}");
+        assertThatThrownBy(() -> parse(request, "--dataset-output", "draft.arrow"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("execution ID");
+    }
+
+    @Test
     void headRequiresAStreamAndExcludesAllCallerSelectors() throws Exception {
         var request = Files.writeString(directory.resolve("head.json"), "{\"definition\":{}}");
         var args = new String[]{"--dataset-action", "history-head", "--dataset-catalog", "lake",
