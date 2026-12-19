@@ -1071,6 +1071,8 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('ref: ${{ github.event.pull_request.base.sha }}', job)
         self.assertIn('[[ "$(git -C jmh-base rev-parse HEAD)" == "$BASE_SHA" ]]', job)
         self.assertIn('(cd jmh-base && mvn "${benchmark_args[@]}")', job)
+        self.assertNotIn('-Dmaven.test.skip', job)
+        self.assertIn('-am -DskipTests)', job)
         self.assertIn('measure "jmh-base/$jar" base', job)
         self.assertIn('measure "$jar" candidate', job)
         self.assertIn('-foe true', job)

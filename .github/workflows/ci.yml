@@ -644,8 +644,8 @@ jobs:
         run: |
           [[ "$(git -C jmh-base rev-parse HEAD)" == "$BASE_SHA" ]]
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
-          benchmark_args=(-B package -pl pangrova-testing/pangrova-testing-benchmark -am
-                          -DskipTests -Dmaven.test.skip=true)
+          # The testing kit consumes the protocol native-capture JAR attached at test-compile.
+          benchmark_args=(-B package -pl pangrova-testing/pangrova-testing-benchmark -am -DskipTests)
           (cd jmh-base && mvn "${benchmark_args[@]}")
           mvn "${benchmark_args[@]}"
 
