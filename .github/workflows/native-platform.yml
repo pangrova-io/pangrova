@@ -28,6 +28,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -45,6 +47,8 @@ jobs:
     if: ${{ !cancelled() && !inputs.sdk-only }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Native fixture JDK
         uses: actions/setup-java@v6
@@ -147,67 +151,23 @@ jobs:
             pangrova-macos-native-ccache-v1-${{ runner.arch }}-
 
       - name: Setup native build environment
-        run: |
-          set -o pipefail
-          report_failure() {
-            local log="$1" title="$2" escaped
-            {
-              printf '### %s\n```text\n' "$title"
-              df -h /
-              uname -a
-              free -m 2>/dev/null || vm_stat
-              tail -n 160 "$log"
-              printf '```\n'
-            } >> "$GITHUB_STEP_SUMMARY"
-            # Logs need admin, and GitHub caps annotations per step. Escape the
-            # entire tail into one annotation so the actual error stays visible.
-            escaped="$({ df -h /; uname -a; free -m 2>/dev/null || vm_stat; \
-              printf '%s\n' '--- last command lines ---'; tail -n 25 "$log"; \
-              printf '%s\n' '--- error diagnostics ---'; \
-              grep -E -i 'error:|fatal error|CMake Error|undefined reference|ld: |cannot find|No space left|Killed|ninja: build stopped|command not found|Failed to|FAILED:' "$log" \
-                | tail -n 80 || true; } \
-              | sed -e 's/%/%25/g' -e 's/\r/%0D/g' \
-              | awk 'length {printf "%s%%0A", $0}')"
-            printf '::error::%s\n' "${escaped:0:60000}"
-          }
-          # The same macOS runner built or restored and verified these exact outputs.
-          # Linux retains its existing bootstrap. Do not skip any Native tests.
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            export SKIP_DEPS=1 SKIP_VELOX=1
-          fi
-          if ! bash -x ./pangrova-worker-native/bin/setup-native-build-env.sh 2>&1 \
-              | tee "$RUNNER_TEMP/native-setup.log"; then
-            report_failure "$RUNNER_TEMP/native-setup.log" "Native setup failed"
-            exit 1
-          fi
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-setup
+          title: Native setup failed
+          command: |
+            # macOS already verified both outputs on this runner.
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              export SKIP_DEPS=1 SKIP_VELOX=1
+            fi
+            bash -x ./pangrova-worker-native/bin/setup-native-build-env.sh
 
       - name: Build required Lance C FFI
-        run: |
-          set -o pipefail
-          report_failure() {
-            local log="$1" title="$2" escaped
-            {
-              printf '### %s\n```text\n' "$title"
-              df -h /
-              uname -a
-              free -m 2>/dev/null || vm_stat
-              tail -n 160 "$log"
-              printf '```\n'
-            } >> "$GITHUB_STEP_SUMMARY"
-            escaped="$({ df -h /; uname -a; free -m 2>/dev/null || vm_stat; \
-              printf '%s\n' '--- last command lines ---'; tail -n 25 "$log"; \
-              printf '%s\n' '--- error diagnostics ---'; \
-              grep -E -i 'error:|fatal error|CMake Error|undefined reference|ld: |cannot find|No space left|Killed|ninja: build stopped|command not found|Failed to|FAILED:' "$log" \
-                | tail -n 80 || true; } \
-              | sed -e 's/%/%25/g' -e 's/\r/%0D/g' \
-              | awk 'length {printf "%s%%0A", $0}')"
-            printf '::error::%s\n' "${escaped:0:60000}"
-          }
-          if ! bash -x ./pangrova-worker-native/bin/build-lance-ffi.sh 2>&1 \
-              | tee "$RUNNER_TEMP/native-lance.log"; then
-            report_failure "$RUNNER_TEMP/native-lance.log" "Lance FFI build failed"
-            exit 1
-          fi
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-lance
+          title: Lance FFI build failed
+          command: bash -x ./pangrova-worker-native/bin/build-lance-ffi.sh
 
       - name: CMake configure
         uses: ./.github/actions/run-native-step
@@ -385,6 +345,7 @@ jobs:
         with:
           name: native-library-${{ fromJSON(inputs.platform).name }}
           path: pangrova-worker-native/build/libpangrova_native.*
+          if-no-files-found: error
           retention-days: 1
 
       - name: Stage Java Native test runtime
@@ -409,6 +370,7 @@ jobs:
         with:
           name: native-bundle-${{ fromJSON(inputs.platform).classifier }}
           path: pangrova-native-bundle/target/pangrova-native-bundle-*-${{ fromJSON(inputs.platform).classifier }}.jar
+          if-no-files-found: error
           retention-days: 1
 
       # The canonical build above remains unchanged. Link the already pinned

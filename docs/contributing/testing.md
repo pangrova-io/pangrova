@@ -144,3 +144,27 @@ define actual selection. Do not infer coverage or performance gates from
 historical diagrams. Inspect the exact first failure and retain revision,
 test counts, skips, fixture versions, environmental limitations and measured
 results. Full qualification remains separate from the closest regression.
+
+### Reading a pull request run
+
+Start with **Validation result**. Its dependencies show which checks ran.
+Open **Select validation scope** to inspect the inputs. A failed, cancelled,
+missing or skipped required job blocks the result.
+
+| Change or failure | Where to look |
+|---|---|
+| Repository policy, doc references or behaviour | **Repository tooling checks** also runs dead-stub detection for runtime changes. |
+| Documentation or site changes | **Website publication and links** builds the site and checks TypeScript. Pages deployment uses the same build steps on `main`. |
+| Lance compatibility | The SDK job compares its checkout with the commit that passed both protocol descriptor checks. |
+| CLI packaging or static analysis | JDK 17 runs the packaged CLI against a local HTTP session. Java static analysis checks positive and negative SpotBugs filter matches. |
+| Independent process tests | The production job runs each tagged selection in isolation and installs the tested Python 3.12 wheel for its SQL and Flight probes. |
+
+When adding an isolated test, apply `@Tag("native-runtime-owner")` to the
+specific method or to the entire class if all its tests require a separate
+process. Update the corresponding image or linked OSS selection and run
+`RegressionSelectionTest`. Keep the other methods in the ordinary reactor.
+
+JMH builds the base and candidate on one runner and can start as soon as the
+Iceberg dependency check passes. The TPC transport check waits for the CLI
+artifact. Scheduled measurements use dedicated hardware. For a manual run,
+select the default branch and configure `TPC_BENCHMARK_CONFIG_DIR` first.

@@ -35,6 +35,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Public Stage/import/SQL/Flight through independent production services and real versioned MinIO. */
 @E2ETest
 @Tag("multimodal-storage")
+@Tag("native-runtime-owner")
 class IndependentStageStoragePilotE2ETest extends ContainerTestBase {
     private record Deployment(java.util.UUID stageId, java.util.UUID destinationId) {}
 

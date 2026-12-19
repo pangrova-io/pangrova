@@ -168,7 +168,7 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertFalse(re.search(r'^    (branches|branches-ignore|paths|paths-ignore):',
                                    pull_request, re.MULTILINE))
         self.assertNotIn('pull_request_target:', events)
-        self.assertIn("if: github.event_name == 'pull_request'", workflow)
+        self.assertIn('if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then', workflow)
         self.assertIn('BASE_SHA: ${{ github.event.pull_request.base.sha }}', workflow)
         self.assertIn('HEAD_SHA: ${{ github.event.pull_request.head.sha }}', workflow)
         self.assertIn('--base-ref "$BASE_SHA" --head-ref "$HEAD_SHA"', workflow)
@@ -331,10 +331,14 @@ class StructuralPolicyTest(unittest.TestCase):
         workflow = ((ROOT / '.github/workflows/ci.yml').read_text() +
                     (ROOT / '.github/workflows/native-platform.yml').read_text())
         self.assertNotIn("awk 'length {print \"::error::\"", workflow)
-        self.assertEqual(workflow.count('report_failure() {'), 3)
-        self.assertEqual(workflow.count('awk \'length {printf "%s%%0A", $0}\''), 3)
-        self.assertEqual(workflow.count("'--- error diagnostics ---'"), 3)
-        self.assertIn('setup-native-build-env.sh 2>&1', workflow)
+        action = (ROOT / '.github/actions/run-native-step/action.yml').read_text()
+        self.assertNotIn('report_failure() {', workflow)
+        self.assertIn('log: tooling-tests', workflow)
+        self.assertIn('tail -n 160 "$log"', action)
+        self.assertIn('tail -n 25 "$log"', action)
+        self.assertIn('printf "%s%%0A", $0', action)
+        self.assertIn("'--- error diagnostics ---'", action)
+        self.assertIn('setup-native-build-env.sh', workflow)
 
     def test_asan_prepares_dependencies_without_building_release_velox(self):
         native = (WORKFLOWS / 'native-platform.yml').read_text().split('  native-build:\n', 1)[1]
@@ -378,6 +382,14 @@ class StructuralPolicyTest(unittest.TestCase):
             'Build Velox and Arrow Flight from verified prerequisites': (
                 'macos-native-sdk', 'macOS Native SDK build failed',
                 'SKIP_DEPS=1 PANGROVA_NATIVE_BUILD_PHASE=prepared-velox bash pangrova-worker-native/bin/setup-native-build-env.sh'),
+            'Setup native build environment': (
+                'native-setup', 'Native setup failed',
+                '# macOS already verified both outputs on this runner.\n'
+                'if [[ "$RUNNER_OS" == macOS ]]; then\nexport SKIP_DEPS=1 SKIP_VELOX=1\nfi\n'
+                'bash -x ./pangrova-worker-native/bin/setup-native-build-env.sh'),
+            'Build required Lance C FFI': (
+                'native-lance', 'Lance FFI build failed',
+                'bash -x ./pangrova-worker-native/bin/build-lance-ffi.sh'),
             'CMake configure': (
                 'native-configure', 'CMake configure failed',
                 'source ~/.pangrova/env.sh\ncmake --preset dev-release'),
@@ -583,9 +595,9 @@ class StructuralPolicyTest(unittest.TestCase):
                                workflow.split('\njobs:\n', 1)[1], re.MULTILINE | re.DOTALL))
         self.assertIn("needs.change-scope.outputs.linux_native", jobs['linux-native'])
         self.assertIn("needs.change-scope.outputs.native == 'true'", jobs['native-build'])
-        self.assertIn('needs: [linux-native, iceberg-sdk]', jobs['java-build'])
+        self.assertIn('needs: [change-scope, linux-native, iceberg-sdk]', jobs['java-build'])
         regression = jobs['production-regression']
-        self.assertIn('needs: [change-scope, iceberg-sdk, linux-native, production-image]', regression)
+        self.assertIn('needs: [change-scope, iceberg-sdk, linux-native, production-image, python-sdk]', regression)
         self.assertIn("needs.linux-native.result == 'success'", regression)
         self.assertNotIn('needs.native-sanitizers', regression)
         self.assertIn("'native-build', 'native-sanitizers'", jobs['validation'])
@@ -664,6 +676,17 @@ class PythonScopeTest(unittest.TestCase):
         self.assertIn('jmh-benchmarks, python-sdk]', aggregate)
 
 class RuntimeScopeTest(unittest.TestCase):
+    def test_runtime_gate_changes_select_their_consumers(self):
+        for script in ('stage-java-native-test-runtime.sh', 'prepare-e2e-ai-image.py',
+                       'record-feature-acceptance.py', 'run-oss-materialized-qualification.sh',
+                       'check-native-boundaries.sh', 'check-native-includes.py',
+                       'check-jni-declaration-symmetry.py', 'jni-symbol-symmetry.sh'):
+            with self.subTest(script=script):
+                paths = ['.pangrova/scripts/' + script]
+                self.assertTrue(scope.needs_runtime(paths))
+                self.assertTrue(scope.needs_native_checks(paths))
+                self.assertTrue(scope.needs_python_sdk(paths))
+
     def test_native_fixture_bootstrap_selects_native_checks(self):
         for path in ('.pangrova/scripts/setup-macos-native-test-docker.sh',
                      '.pangrova/scripts/setup-macos-native-test-docker.yaml',
@@ -1043,7 +1066,8 @@ class RuntimeScopeTest(unittest.TestCase):
 
     def test_jmh_compares_real_base_and_candidate_measurements(self):
         workflow = (WORKFLOWS / 'ci.yml').read_text()
-        job = workflow.split('  jmh-benchmarks:\n', 1)[1].split('\n  dead-stub-detection:', 1)[0]
+        job = workflow.split('  jmh-benchmarks:\n', 1)[1].split('\n  lint:', 1)[0]
+        self.assertIn('needs: [change-scope, iceberg-sdk]', job)
         self.assertIn('ref: ${{ github.event.pull_request.base.sha }}', job)
         self.assertIn('[[ "$(git -C jmh-base rev-parse HEAD)" == "$BASE_SHA" ]]', job)
         self.assertIn('(cd jmh-base && mvn "${benchmark_args[@]}")', job)
@@ -1150,17 +1174,18 @@ class WorkflowPolicyTest(unittest.TestCase):
                       benchmark)
 
     def result(self, runtime='false', performance='false', native=None, pr=True, overrides=None,
-               python_sdk=None, absent=()):
+               python_sdk=None, lance_sdk=None, website='false', absent=()):
         # Execute the workflow's actual final-check program with synthetic GitHub
         # results. This verifies skip/failure semantics without copying its logic.
         final_job = self.workflow.split('  validation:\n', 1)[1]
         program = textwrap.dedent(final_job.split("python3 - <<'PY'\n", 1)[1].rsplit('          PY', 1)[0])
         jobs = {name: {'result': 'success'} for name in
-                ['change-scope', 'lint', 'doc-consistency', 'dead-stub-detection',
+                ['change-scope', 'lint', 'website', 'lance-sdk',
                  'iceberg-sdk', 'static-analysis', 'linux-native', 'native-build', 'java-build', 'native-sanitizers',
                  'production-image', 'production-regression', 'tpch-performance', 'jmh-benchmarks', 'python-sdk']}
-        jobs['change-scope']['outputs'] = {'runtime': runtime, 'performance': performance,
+        jobs['change-scope']['outputs'] = {'runtime': runtime, 'performance': performance, 'website': website,
                                          'native': runtime if native is None else native,
+                                         'lance_sdk': str(not pr).lower() if lance_sdk is None else lance_sdk,
                                          'python_sdk': runtime if python_sdk is None else python_sdk}
         for name, result in (overrides or {}).items():
             jobs[name]['result'] = result
@@ -1169,6 +1194,58 @@ class WorkflowPolicyTest(unittest.TestCase):
         return subprocess.run([sys.executable, '-c', program], capture_output=True,
                               text=True, env={**os.environ, 'RESULTS': json.dumps(jobs),
                                               'PR_EVENT': str(pr).lower()})
+
+    def test_aggregate_covers_every_direct_job_and_lance_selection(self):
+        body, aggregate = self.workflow.split('  validation:\n', 1)
+        jobs = re.findall(r'^  ([a-z][a-z0-9-]*):$', body.split('\njobs:\n', 1)[1], re.MULTILINE)
+        needs = re.search(r'needs: \[([^\]]+)\]', aggregate).group(1)
+        self.assertCountEqual([name.strip() for name in needs.split(',')], jobs)
+        self.assertIn('if: always()', aggregate)
+        for name in jobs:
+            with self.subTest(job=name):
+                self.assertNotEqual(self.result(runtime='true', performance='true', lance_sdk='true', website='true',
+                                                absent=(name,)).returncode, 0)
+        for result in ('failure', 'cancelled', 'skipped', 'unexpected'):
+            self.assertNotEqual(self.result(runtime='true', lance_sdk='true',
+                                            overrides={'lance-sdk': result}).returncode, 0)
+        self.assertEqual(self.result(runtime='true', lance_sdk='true').returncode, 0)
+        self.assertEqual(self.result(overrides={'lance-sdk': 'skipped'}).returncode, 0)
+        self.assertNotEqual(self.result(lance_sdk='').returncode, 0)
+        self.assertNotEqual(self.result(runtime='true', native='false', lance_sdk='true').returncode, 0)
+        self.assertNotEqual(self.result(runtime='true', pr=False, lance_sdk='false').returncode, 0)
+        self.assertNotEqual(self.result(runtime='true', pr=False, performance='').returncode, 0)
+
+    def test_repository_gates_share_a_runner_and_remain_mandatory(self):
+        lint = self.workflow.split('  lint:\n', 1)[1].split('  lance-sdk:\n', 1)[0]
+        self.assertEqual(lint.count('actions/checkout@'), 1)
+        self.assertNotIn('continue-on-error', lint)
+        for command in ('check-doc-class-refs.sh', 'check-doc-behaviour-coverage.py', 'detect-dead-stubs.sh'):
+            self.assertEqual(self.workflow.count(command), 1)
+            step = next(s for s in lint.split('      - ') if command in s)
+            self.assertIn('!cancelled()', step)
+            self.assertEqual("needs.change-scope.outputs.runtime == 'true'" in step, command == 'detect-dead-stubs.sh')
+
+    def test_website_changes_require_the_shared_site_build_without_deployment(self):
+        for name in ('website/src/pages/home.tsx', 'docs/index.md', '.github/actions/verify-website/action.yml',
+                     '.github/workflows/deploy-website.yml'):
+            self.assertTrue(scope.needs_website([name]))
+            self.assertFalse(scope.needs_runtime([name]))
+        self.assertFalse(scope.needs_website(['README.md']))
+        for result in ('skipped', 'failure', 'cancelled'):
+            self.assertNotEqual(self.result(website='true', overrides={'website': result}).returncode, 0)
+        self.assertNotEqual(self.result(website='').returncode, 0)
+        self.assertEqual(self.result(overrides={'website': 'skipped'}).returncode, 0)
+        site = self.workflow.split('  website:\n', 1)[1].split('  python-sdk:', 1)[0]
+        deploy = (WORKFLOWS / 'deploy-website.yml').read_text()
+        self.assertIn("github.event_name == 'pull_request' && needs.change-scope.outputs.website == 'true'", site)
+        self.assertNotIn('  pull_request:', deploy)
+        self.assertNotIn('pages: write', self.workflow)
+        self.assertNotIn('deploy-pages', self.workflow)
+        for workflow in (site, deploy):
+            self.assertIn('uses: ./.github/actions/verify-website', workflow)
+        build = (ROOT / '.github/actions/verify-website/action.yml').read_text()
+        for command in ('pnpm install --frozen-lockfile', 'pnpm build', 'pnpm run typecheck'):
+            self.assertIn('run: ' + command, build)
 
     def test_docs_can_skip_only_unselected_checks(self):
         result = self.result(overrides={'iceberg-sdk': 'skipped', 'linux-native': 'skipped', 'native-build': 'skipped',

@@ -119,10 +119,11 @@ record. No Maven repository or source checkout is required for launch.
 The Coordinator classpath includes the generation metadata codec for table declarations
 and the security codec for revalidating durable authorization scopes.
 
-The pipeline still runs complete reusable CI before packaging. macOS archives
-reuse the exact tested same-run Native classifier and raw library. Linux retains
-the pinned self-contained production Docker build and ABI checks rather than
-substituting the dev-release Native binary. Each extracted platform archive
+The pipeline runs complete reusable CI before packaging. macOS archives
+reuse the exact tested same-run Native classifier and raw library. Linux builds
+each architecture on a matching native runner. The pipeline verifies the runner
+architecture before the pinned production Docker build and ABI checks.
+Each extracted platform archive
 checks the packaged Java entry points. Separate JVMs invoke the Worker Native
 loader using the Worker and Standalone classpaths because Standalone starts an
 embedded Worker. The Coordinator classpath excludes the Native classifier.

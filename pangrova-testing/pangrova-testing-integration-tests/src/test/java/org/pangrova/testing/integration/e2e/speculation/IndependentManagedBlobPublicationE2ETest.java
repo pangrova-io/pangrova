@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.client.dataset.DatasetBlobWindow;
 import org.pangrova.common.client.dataset.DatasetVersionId;
@@ -38,6 +39,7 @@ import static org.awaitility.Awaitility.await;
 
 /** Independent packaged Coordinator, Native Workers, actual versioned S3 and managed source journal. */
 @E2ETest
+@Tag("native-runtime-owner")
 class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
     private static final String BUCKET = "managed-blob-fixture";
     private static final String CATALOG = ManagedBlobQualificationMain.CATALOG;

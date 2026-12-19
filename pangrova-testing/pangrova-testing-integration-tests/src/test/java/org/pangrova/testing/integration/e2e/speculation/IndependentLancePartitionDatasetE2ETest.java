@@ -14,6 +14,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.sql.DataSource;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -41,6 +42,7 @@ import static org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers.PHYSI
 
 /** Independent real managed Lance SDK, versioned S3-compatible storage, Native Worker and Flight qualification. */
 @E2ETest
+@Tag("native-runtime-owner")
 class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     private static final ResultProtocol FLIGHT = ResultProtocol.GRPC_TLS;
     private static final String CATALOG = "lance_physical";

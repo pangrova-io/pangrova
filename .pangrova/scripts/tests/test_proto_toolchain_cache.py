@@ -73,17 +73,27 @@ class ProtoToolchainCacheTest(unittest.TestCase):
             self.assertNotEqual(failed.returncode, 0)
             self.assertEqual("xx", (work / "calls").read_text())
 
-    def test_both_workflows_save_only_after_original_descriptor_gates(self):
-        for filename, gate in (("ci.yml", "Proto descriptor binary and semantic gates"),
-                               ("lance-sdk-compatibility.yml", "Verify both descriptors at this exact checkout")):
-            job = (ROOT / ".github/workflows" / filename).read_text()
-            restore = job.index("uses: ./.github/actions/prepare-proto-toolchain")
-            verify = job.index(gate, restore)
-            save = job.index("uses: actions/cache/save@v6", verify)
-            self.assertLess(restore, verify)
-            self.assertLess(verify, save)
-            self.assertIn("success() &&", job[verify:save])
-            self.assertIn("proto-descriptor-diff.sh", job[verify:save])
+    def test_one_verified_descriptor_gate_feeds_the_lance_checkout(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        lance = (ROOT / ".github/workflows/lance-sdk-compatibility.yml").read_text()
+        lint, sdk = ci.split("  lint:\n", 1)[1].split("  lance-sdk:\n", 1)
+        sdk = sdk.split("  static-analysis:\n", 1)[0]
+        restore = lint.index("uses: ./.github/actions/prepare-proto-toolchain")
+        verify = lint.index("bash .pangrova/scripts/proto-descriptor-diff.sh", restore)
+        semantic = lint.index("bash .pangrova/scripts/tests/proto-descriptor-semantic-test.sh", verify)
+        identity = lint.index('test "$sha" = "$GITHUB_SHA"', semantic)
+        receipt = lint.index('echo "sha=$sha" >> "$GITHUB_OUTPUT"', identity)
+        save = lint.index("uses: actions/cache/save@v6", receipt)
+        self.assertIn("success() &&", lint[receipt:save])
+        self.assertIn("protocol_sha: ${{ steps.protocol.outputs.sha }}", lint)
+        self.assertIn("needs: [change-scope, lint]", sdk)
+        self.assertIn("if: needs.change-scope.outputs.lance_sdk == 'true'", sdk)
+        self.assertIn("uses: ./.github/workflows/lance-sdk-compatibility.yml", sdk)
+        self.assertIn("verified-sha: ${{ needs.lint.outputs.protocol_sha }}", sdk)
+        self.assertNotIn("prepare-proto-toolchain", lance)
+        self.assertIn("VERIFIED_SHA: ${{ inputs.verified-sha }}", lance)
+        self.assertLess(lance.index('test "$(git rev-parse HEAD)" = "$VERIFIED_SHA"'),
+                        lance.index('bash pangrova-worker-native/bin/build-lance-ffi.sh'))
         self.assertNotIn("restore-keys:", ACTION.read_text())
         self.assertIn('"${MAVEN_BIN}" -C -q',
                       (ROOT / ".pangrova/scripts/proto-descriptor-diff.sh").read_text())

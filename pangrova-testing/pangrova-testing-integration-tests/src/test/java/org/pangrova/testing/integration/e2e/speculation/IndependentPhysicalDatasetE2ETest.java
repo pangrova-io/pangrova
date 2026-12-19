@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import javax.sql.DataSource;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.enums.ResultProtocol;
@@ -38,6 +39,7 @@ import static org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers.PHYSI
 
 /** Independent packaged Coordinator, Native Worker, versioned object service and actual Flight. */
 @E2ETest
+@Tag("native-runtime-owner")
 class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
     private static final String SOURCE = "lake.db.docs";
     private static final String DATASET = "spec_catalog.default.physical_dataset";

@@ -4,6 +4,7 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.client.dataset.DatasetRangeRequest;
 import org.pangrova.common.client.dataset.DatasetVersionId;
@@ -39,6 +40,7 @@ import static org.awaitility.Awaitility.await;
 
 /** Actual independent Native generation and Flight range reader, with public single-source materializations. */
 @E2ETest
+@Tag("native-runtime-owner")
 class IndependentMaterializedDatasetE2ETest extends ContainerTestBase {
     private static final ResultProtocol FLIGHT = ResultProtocol.GRPC_TLS;
     private static final String FIRST = MaterializedDatasetQualificationMain.FIRST;

@@ -1,12 +1,23 @@
 package org.pangrova.testing.testkit;
 
+import com.sun.source.tree.AssignmentTree;
+import com.sun.source.tree.ClassTree;
+import com.sun.source.tree.ExpressionTree;
+import com.sun.source.tree.LiteralTree;
+import com.sun.source.tree.MethodTree;
+import com.sun.source.tree.ModifiersTree;
+import com.sun.source.util.JavacTask;
 import org.junit.jupiter.api.Test;
 import org.w3c.dom.Element;
 
-import java.nio.file.Path;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 
+import javax.tools.ToolProvider;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.xpath.XPathFactory;
@@ -67,17 +78,64 @@ class RegressionSelectionTest {
                 .map(step -> (String) step.get("run")).findFirst().orElseThrow();
         String ossQualification = Files.readString(
                 ROOT.resolve(".pangrova/scripts/run-oss-materialized-qualification.sh"));
-        var ownerTag = java.util.regex.Pattern.compile(
-                "@(?:org\\.junit\\.jupiter\\.api\\.)?Tag\\s*\\(\\s*\"native-runtime-owner\"\\s*\\)");
-        try (var sources = Files.walk(ROOT.resolve(
-                "pangrova-testing/pangrova-testing-integration-tests/src/test/java"))) {
+        var linked = selectors(ossQualification);
+        assertThat(linked).containsExactlyInAnyOrder("IndependentOssMaterializedDatasetE2ETest",
+                "IndependentLanceOrdinaryPublicationE2ETest", "IndependentOssManagedBlobPublicationE2ETest",
+                "IndependentIcebergCompactionE2ETest");
+        var owners = runtimeOwnerSelectors();
+        assertThat(owners).containsAll(linked);
+        owners.removeAll(linked);
+        // This one S3 case also qualifies the actual image. The full class requires the OSS-linked classifier.
+        owners.add("IndependentLanceOrdinaryPublicationE2ETest"
+                + "#actualIndependentNativeWorkersReadPartialScalarCoverageWithoutMissingOriginalRows");
+        assertThat(selectors(isolatedRun)).containsExactlyInAnyOrderElementsOf(owners);
+    }
+
+    private static List<String> selectors(String script) {
+        var loop = java.util.regex.Pattern.compile("for suite in (.+?); do").matcher(normalizeCommands(script));
+        assertThat(loop.find()).as("isolated Maven suite loop").isTrue();
+        return List.of(loop.group(1).replace("'", "").split(" "));
+    }
+
+    private static List<String> runtimeOwnerSelectors() throws IOException {
+        var owners = new ArrayList<String>();
+        var compiler = ToolProvider.getSystemJavaCompiler();
+        try (var files = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8);
+             var sources = Files.walk(ROOT.resolve(
+                     "pangrova-testing/pangrova-testing-integration-tests/src/test/java"))) {
+            var candidates = new ArrayList<Path>();
             for (var source : sources.filter(path -> path.toString().endsWith("Test.java")).toList()) {
-                if (!ownerTag.matcher(Files.readString(source)).find()) continue;
-                String owner = source.getFileName().toString().replace(".java", "");
-                assertThat(isolatedRun + ossQualification)
-                        .as("isolated Native CI selection for %s", owner).contains(owner);
+                if (Files.readString(source).contains("native-runtime-owner")) candidates.add(source);
+            }
+            var task = (JavacTask) compiler.getTask(null, files, null, List.of("-proc:none"), null,
+                    files.getJavaFileObjectsFromPaths(candidates));
+            for (var unit : task.parse()) {
+                for (var declaration : unit.getTypeDecls()) {
+                    if (!(declaration instanceof ClassTree type)) continue;
+                    String name = type.getSimpleName().toString();
+                    if (isOwner(type.getModifiers())) owners.add(name);
+                    for (var member : type.getMembers()) {
+                        if (member instanceof MethodTree method && isOwner(method.getModifiers())) {
+                            owners.add(name + "#" + method.getName());
+                        }
+                    }
+                }
             }
         }
+        return owners;
+    }
+
+    private static boolean isOwner(ModifiersTree modifiers) {
+        for (var annotation : modifiers.getAnnotations()) {
+            String name = annotation.getAnnotationType().toString();
+            if (!name.equals("Tag") && !name.equals("org.junit.jupiter.api.Tag")) continue;
+            ExpressionTree argument = annotation.getArguments().get(0);
+            if (argument instanceof AssignmentTree assignment) argument = assignment.getExpression();
+            if (argument instanceof LiteralTree literal && "native-runtime-owner".equals(literal.getValue())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Test
@@ -164,9 +222,9 @@ class RegressionSelectionTest {
                 "docker image save \"$PANGROVA_E2E_IMAGE\"",
                 "image-id=$image_id", "artifact=production-image-$GITHUB_RUN_ATTEMPT",
                 "name: ${{ steps.build.outputs.artifact }}");
-        assertThat(production).contains("needs: [change-scope, iceberg-sdk, linux-native, production-image]",
+        assertThat(production).contains("needs: [change-scope, iceberg-sdk, linux-native, production-image, python-sdk]",
                         "needs.iceberg-sdk.result == 'success'", "needs.linux-native.result == 'success'",
-                        "needs.production-image.result == 'success'",
+                        "needs.production-image.result == 'success'", "needs.python-sdk.result == 'success'",
                         "name: ${{ needs.production-image.outputs.artifact }}", "digest-mismatch: error",
                         "EXPECTED_IMAGE_ID: ${{ needs.production-image.outputs.image-id }}",
                         "docker image load --input",
@@ -202,6 +260,7 @@ class RegressionSelectionTest {
         assertThat(regression).contains("-Pnative-runtime,full-regression verify")
                 .doesNotContain("-Dtest=", "-DskipTests", "-Dmaven.test.skip");
         assertThat(isolated).contains("-Dtest=\"$suite\" -DfailIfNoTests=true test", "-Dpangrova.e2e.excludedGroups=none");
+        assertThat(isolated).contains("-Dpangrova.e2e.dataset.python=\"$PANGROVA_TESTED_PYTHON\"");
         for (var invocation : List.of(capture, regression, isolated)) {
             // Limit the evidence to this step's Maven execution, not a later artifact command.
             int maven = invocation.indexOf("mvn -B -Pnative-runtime,full-regression");

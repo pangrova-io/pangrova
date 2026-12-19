@@ -100,3 +100,9 @@ assert Path(pangrova.__file__).resolve().is_relative_to(Path(sys.prefix).resolve
 print(f"Installed SDK {metadata.version('pangrova')}; Arrow {pyarrow.__version__}")
 PY
 run_contract_tests "$flight" -I
+
+# Export only the wheel whose installed contracts have just passed.
+if [[ -n "${PANGROVA_TESTED_WHEEL_DIR:-}" ]]; then
+    mkdir "$PANGROVA_TESTED_WHEEL_DIR"
+    cp "$wheel" "$PANGROVA_TESTED_WHEEL_DIR/"
+fi

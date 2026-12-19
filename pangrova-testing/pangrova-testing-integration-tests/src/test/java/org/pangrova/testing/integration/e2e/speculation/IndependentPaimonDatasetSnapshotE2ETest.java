@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import javax.sql.DataSource;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.enums.ResultProtocol;
@@ -60,6 +61,7 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
     @TempDir Path drafts;
 
     @Test
+    @Tag("native-runtime-owner")
     void qualifiedS3SnapshotHistoryMatchesOriginalSdkReceiptsAcrossPackagedProcesses() throws Exception {
         try (var minio = minioFixture();
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {

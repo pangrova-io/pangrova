@@ -46,9 +46,11 @@ runs:
                    .workflow_run.repository_id == .workflow_run.head_repository_id) |
             .workflow_run.id') || runs=""
         for run in $runs; do
-          path=$(api "repos/$GITHUB_REPOSITORY/actions/runs/$run" \
+          source_run=$(api "repos/$GITHUB_REPOSITORY/actions/runs/$run" \
             --jq 'select(.head_branch == "main" and (.event == "push" or .event == "schedule" or
-                   .event == "workflow_dispatch")) | .path') || continue
+                   .event == "workflow_dispatch")) | [.path, .head_sha] | @tsv') || continue
+          IFS=$'\t' read -r path revision <<< "$source_run"
+          [[ "$run" =~ ^[0-9]+$ && "$revision" =~ ^[0-9a-f]{40}$ ]] || continue
           case "$path" in
             .github/workflows/ci.yml|.github/workflows/native-deps-baseline.yml) ;;
             *) continue ;;
@@ -58,6 +60,7 @@ runs:
                      (.expires_at | fromdateiso8601) > (now + 86400)) | .id") || continue
           if [[ "$archive" =~ ^[0-9]+$ ]]; then
             echo "run=$run" >> "$GITHUB_OUTPUT"
+            echo "revision=$revision" >> "$GITHUB_OUTPUT"
             echo "SDK inputs and toolchain match the retained artifact from run $run."
             exit 0
           fi
@@ -78,7 +81,21 @@ runs:
     - name: Verify and restore the selected Native SDK
       if: steps.cached-sdk.outputs.run != ''
       shell: bash
-      run: bash .pangrova/scripts/macos-native-stage.sh restore-cached sdk "$RUNNER_TEMP/macos-sdk"
+      env:
+        SOURCE_RUN: ${{ steps.cached-sdk.outputs.run }}
+        SOURCE_REVISION: ${{ steps.cached-sdk.outputs.revision }}
+      run: |
+        set -euo pipefail
+        sdk="$RUNNER_TEMP/macos-sdk"
+        # The SDK is indexed after local verification, independently of unrelated CI jobs.
+        if [[ "$(grep '^stage=' "$sdk/identity.txt")" != "stage=sdk" ||
+              "$(grep '^run=' "$sdk/identity.txt")" != "run=$SOURCE_RUN" ||
+              "$(grep '^revision=' "$sdk/identity.txt")" != "revision=$SOURCE_REVISION" ]] ||
+           ! grep -Eq '^[0-9a-f]{64}  prefix\.tar\.gz$' "$sdk/prefix.sha256"; then
+          echo "::error::Retained SDK source identity or archive receipt does not match"
+          exit 1
+        fi
+        bash .pangrova/scripts/macos-native-stage.sh restore-cached sdk "$RUNNER_TEMP/macos-sdk"
 
     - name: Release local cached SDK archive after verified restore
       if: steps.cached-sdk.outputs.run != ''

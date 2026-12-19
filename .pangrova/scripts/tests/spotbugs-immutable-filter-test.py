@@ -68,6 +68,7 @@ public final class ImmutableFilterBoundary {
         command(jitter, policy, "delayForAttemptWithJitter", "(II)Ljava/time/Duration;", "PREDICTABLE_RANDOM", false);
         command(jitter, policy, "delayForAttemptWithJitter", "(I)Ljava/lang/String;", "PREDICTABLE_RANDOM", false);
         command(jitter, policy, "delayForAttemptWithJitter", "(I)Ljava/time/Duration;", "HARD_CODE_KEY", false);
+        Filter full = Filter.parseFilter(args[6]);
         for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of(args[4]))) {
             String[] part = line.split("\\\\|", -1);
             Filter borrowed = Filter.parseFilter(part[0]);
@@ -87,6 +88,17 @@ public final class ImmutableFilterBoundary {
             check(borrowed, owner, method, params, result, field, type,
                     bug.equals("EI_EXPOSE_REP") ? "EI_EXPOSE_REP2" : "EI_EXPOSE_REP", false);
             check(borrowed, owner, method, params, result, field, type, "HARD_CODE_KEY", false);
+            if (owner.equals("org.pangrova.connector.paimon.PaimonSplitManager")) {
+                String catalog = "Lorg/apache/paimon/catalog/Catalog;";
+                String registry = "Lorg/pangrova/connector/paimon/PaimonSplitRegistry;";
+                String name = "Ljava/lang/String;";
+                for (Filter boundary : java.util.List.of(borrowed, full)) {
+                    check(boundary, owner, method, name + catalog + registry, result, field, type, bug, true);
+                    check(boundary, owner, method, catalog + registry, result, field, type, bug, false);
+                    check(boundary, owner, method, catalog + name + registry, result, field, type, bug, false);
+                    check(boundary, owner, method, params, result, "catalogName", name, bug, false);
+                }
+            }
         }
         verifyJdbcForwards(args[5], args[6]);
         verifyImmutableAccessors(args[7], args[6]);
@@ -461,7 +473,7 @@ def main():
         table = 'org.apache.paimon.table.Table'
         io = 'org.apache.paimon.fs.FileIO'
         metadata_params = ','.join((catalog, 'java.lang.String', splits))
-        split_params = ','.join((catalog, splits))
+        split_params = ','.join(('java.lang.String', catalog, splits))
         borrowed_constructors = [
             ('PaimonIncrementalScanCapability', catalog, 'catalog', catalog),
             ('PaimonMetadata', metadata_params, 'catalog', catalog),
@@ -727,7 +739,8 @@ def main():
     print('PASS: exact immutable hash classified; this Match rejects 8 changed-type/method/field/class/bug cases.')
     print('PASS: exact keytool runner classified; this Match rejects 7 class/method/signature/bug changes.')
     print('PASS: exact non-security retry jitter classified; this Match rejects 7 owner/method/signature/bug changes.')
-    print('PASS: Exact Paimon borrowed-service declarations verified; each Match rejects 9 signature/field/type/bug changes.')
+    print('PASS: Each Paimon Match rejects 9 signature/field/type/bug changes. Isolated and full filters '
+          'also reject the old and reordered split manager constructors and the catalogName field.')
     print('PASS: five migrated catalog ownership classifications match current constructors and reject 9 changed boundaries.')
     print('PASS: 21 exact JDBC forwarding/Artifact methods classified; each rejects 7 changed boundaries, Artifact also in full filter.')
     print('PASS: complete filter does not exclude PreparedStatement SQL construction or Boolean-null finding.')

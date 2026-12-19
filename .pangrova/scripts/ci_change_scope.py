@@ -50,27 +50,79 @@ def is_documentation(name):
     if "/src/main/" in f"/{name}" or "/src/test/" in f"/{name}":
         return False
     return (PurePosixPath(name).suffix.lower() in {".md", ".rst", ".adoc"}
-            or name.startswith(("docs/", "website/", ".github/ISSUE_TEMPLATE/"))
+            or name.startswith(("docs/", "website/", ".github/ISSUE_TEMPLATE/", ".github/actions/verify-website/"))
             or name in {".github/CODEOWNERS", ".github/dependabot.yml", ".gitignore"})
+
+
+def needs_website(paths):
+    return any(name.startswith(("docs/", "website/", ".github/actions/verify-website/"))
+               or name in {".github/workflows/deploy-website.yml", ".github/workflows/ci.yml",
+                           ".pangrova/scripts/ci_change_scope.py"} for name in paths)
+
+
+def needs_lance_sdk(paths):
+    """Keep the official SDK and ABI probes on their production and gate inputs."""
+    for name in paths:
+        if name.startswith(("pangrova-worker-native/lance-ffi/",
+                            "pangrova-worker-native/filesystem-transport/",
+                            "pangrova-protocol/src/main/proto/",
+                            "pangrova-protocol/src/main/proto-imports/",
+                            ".pangrova/scripts/proto-descriptors/",
+                            ".github/actions/prepare-proto-toolchain/")):
+            return True
+        if name in {"pangrova-worker-native/src/lance/LanceBlobInputLimits.h",
+                    "pangrova-worker-native/src/lance/LanceOrdinaryFileStage.h",
+                    "pangrova-worker-native/src/engine/columnar/FixedVectorArrayProjection.h",
+                    "pangrova-worker-native/src/engine/memory/ArrowBufferOwnership.h",
+                    "pangrova-worker-native/bin/build-lance-ffi.sh",
+                    "pangrova-worker-native/bin/lance-ffi-provenance.py",
+                    ".pangrova/scripts/proto-descriptor-diff.sh",
+                    ".pangrova/scripts/ProtoDescriptorManifest.java",
+                    ".github/actions/setup-native-build/install-pinned-rust-toolchain.py",
+                    ".github/workflows/lance-sdk-compatibility.yml",
+                    ".github/workflows/ci.yml",
+                    ".pangrova/scripts/ci_change_scope.py",
+                    "pom.xml"}:
+            return True
+        # Match the original basename.* inputs without traversing subdirectories.
+        directory, _, filename = name.rpartition("/")
+        if directory == "pangrova-worker-native/src/lance" and filename.startswith((
+                "LanceBlobInputReader.", "LanceBlobInputProjection.", "LanceBlobInputSpool.")):
+            return True
+        if directory == "pangrova-worker-native/src/engine/resource" and filename.startswith((
+                "VerifiedTabularRangeReader.", "OrderedTabularChunkWriter.",
+                "BoundedTabularOutputStream.", "FileContentIdentity.")):
+            return True
+    return False
 
 
 def needs_runtime(paths):
     for name in paths:
+        # The SDK gate also owns documentation and fixtures inside its input trees.
+        if needs_lance_sdk([name]):
+            return True
         if is_documentation(name):
             continue
         # These tools have their own checks in the lightweight lint job.
         if (name == ".pangrova/setup.sh" or name.startswith(".pangrova/scripts/")) and not name.startswith((
-                ".pangrova/scripts/ci_change_scope.py",
+                ".pangrova/scripts/tests/packaged-cli-runtime-test.py",
+                ".pangrova/scripts/tests/spotbugs-immutable-filter-test.py",
+                ".pangrova/scripts/tests/checkstyle-boundaries-test.py",
+                ".pangrova/scripts/stage-java-native-test-runtime.sh",
                 ".pangrova/scripts/stage-production-regression-native.sh",
+                ".pangrova/scripts/prepare-e2e-ai-image.py",
+                ".pangrova/scripts/record-feature-acceptance.py",
+                ".pangrova/scripts/run-oss-materialized-qualification.sh",
+                ".pangrova/scripts/check-native-boundaries.sh",
+                ".pangrova/scripts/check-native-includes.py",
+                ".pangrova/scripts/check-jni-declaration-symmetry.py",
+                ".pangrova/scripts/jni-symbol-symmetry.sh",
                 ".pangrova/scripts/record-native-capability-capture.py",
                 ".pangrova/scripts/verify-iceberg-release.sh",
                 ".pangrova/scripts/iceberg-release.sha512",
                 ".pangrova/scripts/setup-macos-native-test-docker.",
                 ".pangrova/scripts/macos-native-stage.",
                 ".pangrova/scripts/linux-asan-stage.sh",
-                ".pangrova/scripts/proto-descriptors/",
-                ".pangrova/scripts/proto-descriptor-diff.sh",
-                ".pangrova/scripts/ProtoDescriptorManifest.java",
                 ".pangrova/scripts/tests/proto-descriptor-semantic-test.sh")):
             continue
         if name.startswith("config/checkstyle/") or name.startswith("config/spotbugs/"):
@@ -149,11 +201,13 @@ def needs_python_sdk(paths):
         for name in paths)
 
 
-def emit_scope(*, runtime, native, performance, python_sdk):
+def emit_scope(*, runtime, native, performance, python_sdk, lance_sdk, website):
+    print(f"website={str(website).lower()}")
     print(f"runtime={str(runtime).lower()}")
     print(f"native={str(native).lower()}")
     print(f"performance={str(performance).lower()}")
     print(f"python_sdk={str(python_sdk).lower()}")
+    print(f"lance_sdk={str(lance_sdk).lower()}")
     print('linux_native=' + json.dumps(NATIVE_PLATFORMS[0], separators=(',', ':')))
     platforms = NATIVE_PLATFORMS[1:] if native else []
     print('native_matrix=' + json.dumps(platforms, separators=(',', ':')))
@@ -167,7 +221,7 @@ def main():
     parser.add_argument("--head-ref", default="HEAD")
     args = parser.parse_args()
     if args.full:
-        emit_scope(runtime=True, native=True, performance=False, python_sdk=True)
+        emit_scope(runtime=True, native=True, performance=False, python_sdk=True, lance_sdk=True, website=False)
         return 0
     if not args.base_ref:
         parser.error("--base-ref is required unless --full is used")
@@ -184,7 +238,8 @@ def main():
         print(f"Cannot determine CI change scope: {error}", file=sys.stderr)
         return 1
     emit_scope(runtime=needs_runtime(paths), native=needs_native_checks(paths),
-               performance=needs_performance(paths), python_sdk=needs_python_sdk(paths))
+               performance=needs_performance(paths), python_sdk=needs_python_sdk(paths),
+               lance_sdk=needs_lance_sdk(paths), website=needs_website(paths))
     return 0
 
 
