@@ -626,9 +626,8 @@ final class QueryBootstrap {
                 java.time.Duration.ofSeconds(config.queryRetentionSeconds()),
                 java.time.Duration.ofSeconds(config.queryCleanupIntervalSeconds()));
         startSpeculationScheduler();
-        selfIntelligence = new SelfIntelligenceBootstrap(
-                moduleBootstrap, schedulerExecutor(), embeddingModelRegistry);
-        selfIntelligence.initialize(queryExecutionBootstrap);
+        selfIntelligence = new SelfIntelligenceBootstrap(moduleBootstrap, schedulerExecutor());
+        selfIntelligence.initialize();
         selfIntelligence.wireIntoQueryDispatcher(queryDispatcher);
         runtimeFactory.configureTenantAdmission(queryManager, workerManager);
         if (moduleBootstrap != null) {

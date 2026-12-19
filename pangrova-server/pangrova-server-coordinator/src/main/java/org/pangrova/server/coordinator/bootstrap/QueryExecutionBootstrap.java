@@ -396,6 +396,9 @@ final class QueryExecutionBootstrap {
     /** Registers metadata tasks whose wiring depends on optional modules. */
     private void registerOptionalMetadataTasks(IndexingBootstrap indexing, CtasTask ctas,
             AtomicReference<QueryDispatcher> queryDispatcherRef) {
+        if (embeddingModelRegistry != null) {
+            EmbeddingModelTaskRegistrar.register(metadataFactory, embeddingModelRegistry, requireWorkerManager());
+        }
         if (semanticViewStore != null) {
             registerSemanticViewTasks(metadataFactory, semanticViewStore);
         }
@@ -697,19 +700,6 @@ final class QueryExecutionBootstrap {
     }
 
     RemoteTaskDispatcher remoteTaskDispatcher() { return remoteTaskDispatcher; }
-
-    /**
-     * Registers embedding model DDL tasks (CREATE/ALTER/DROP/SHOW EMBEDDING MODEL) into the
-     * metadata execution factory. Called after the embedding model registry is initialized.
-     */
-    void registerEmbeddingModelTasks(
-            org.pangrova.ai.control.embedding.EmbeddingModelRegistry registry) {
-        if (metadataFactory == null || registry == null) {
-            return;
-        }
-        EmbeddingModelTaskRegistrar.register(
-                metadataFactory, registry, requireWorkerManager());
-    }
 
     private WorkerManager requireWorkerManager() {
         return java.util.Objects.requireNonNull(

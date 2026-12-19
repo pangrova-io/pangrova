@@ -2600,7 +2600,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                     new org.pangrova.persistence.indexing.postgresql.build.JdbcIndexBuildClaimRepository(stateStoreDataSource),
                     metadataBootstrap.catalogRegistry(),
                     METRICS_PROVIDER, currentAccessControl);
-            sharedGeneratedValueCoordinator.activateCatalogs(
+            sharedGeneratedValueCoordinator.bindCommitSubscription(
                     sharedIndexingBootstrap.registerDurableCommitProcessor(sharedGeneratedValueCoordinator));
             sharedIndexingBootstrap.onLeaderElected();
             var indexExecutor = sharedIndexingBootstrap.getDdlExecutor();

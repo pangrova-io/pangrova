@@ -80,8 +80,7 @@ public class CatalogRegistry implements CatalogReadAccess {
     private final java.util.Set<String> registering = ConcurrentHashMap.newKeySet();
     // A querying authority can retain metadata from this particular handle after a revision change.
     private final Map<CatalogHandle, Integer> queryLeases = new IdentityHashMap<>();
-    // Listeners registered on an incarnation follow its revisions, never a different deployment.
-    private final Map<String, List<CommitListener>> commitListeners = new HashMap<>();
+    private CommitSubscription commitSubscription;
     // Obsolete handles still borrowed by queries. Unleased handles transfer to the retirement queue.
     private final Set<CatalogHandle> retired = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
     private final CatalogRetirementQueue retirements = new CatalogRetirementQueue();
@@ -395,7 +394,6 @@ public class CatalogRegistry implements CatalogReadAccess {
             throw new CatalogBackendException("Catalog deployment changed before drop: " + name);
         }
         catalogs.remove(name);
-        commitListeners.remove(handle.getDescriptor().incarnationId());
         markRetired(handle);
         dispatchEvent(new MetadataEvent.CatalogDroppedEvent(name));
         return handle;
@@ -447,14 +445,50 @@ public class CatalogRegistry implements CatalogReadAccess {
         return catalogs.get(name);
     }
 
-    /** Binds an acknowledged event subscription to the deployment, including subsequent revisions. */
-    public synchronized void registerCommitListener(String catalog, CommitListener listener) {
-        var handle = getCatalog(catalog);
-        String incarnation = handle.getDescriptor().incarnationId();
-        var listeners = commitListeners.computeIfAbsent(incarnation, ignored -> new ArrayList<>());
-        if (!listeners.contains(listener)) {
-            handle.registerCommitListener(listener);
-            listeners.add(listener);
+    /** Install the durable commit sink before any newly opened serving handle is made visible. */
+    public synchronized CommitSubscription subscribeToCommits(CommitListener listener) {
+        if (commitSubscription != null) {
+            throw new IllegalStateException("A durable catalog commit subscription is already installed");
+        }
+        var subscription = new CommitSubscription(java.util.Objects.requireNonNull(listener, "listener"));
+        for (var handle : catalogs.values()) {
+            subscription.attach(handle);
+        }
+        commitSubscription = subscription;
+        return subscription;
+    }
+
+    /** Admission follows the actual handle that acknowledged the sink, including replacement and read-through. */
+    public final class CommitSubscription implements AutoCloseable {
+        private final CommitListener listener;
+        private final Set<CatalogHandle> attached = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+
+        private CommitSubscription(CommitListener listener) {
+            this.listener = listener;
+        }
+
+        private void attach(CatalogHandle handle) {
+            if (handle.getDescriptor().type() != CatalogType.CONNECTOR) return;
+            try {
+                handle.registerCommitListener(listener);
+                attached.add(handle);
+            } catch (UnsupportedOperationException unsupported) {
+                LOG.debug("event=commit_listener_unsupported catalog={}", handle.getDescriptor().name());
+            }
+        }
+
+        public boolean covers(String catalog) {
+            synchronized (CatalogRegistry.this) {
+                return commitSubscription == this && attached.contains(catalogs.get(catalog));
+            }
+        }
+
+        @Override
+        public void close() {
+            synchronized (CatalogRegistry.this) {
+                if (commitSubscription == this) commitSubscription = null;
+                attached.clear();
+            }
         }
     }
 
@@ -526,6 +560,7 @@ public class CatalogRegistry implements CatalogReadAccess {
 
     /** Transfers an evicted handle exactly once, preserving existing query leases. */
     private synchronized void markRetired(CatalogHandle handle) {
+        if (commitSubscription != null) commitSubscription.attached.remove(handle);
         if (queryLeases.containsKey(handle)) {
             retired.add(handle);
         } else {
@@ -646,7 +681,7 @@ public class CatalogRegistry implements CatalogReadAccess {
     public void shutdown() {
         healthMonitor.stop();
         synchronized (this) {
-            commitListeners.clear();
+            if (commitSubscription != null) commitSubscription.close();
             catalogs.values().forEach(this::markRetired);
             catalogs.clear();
             privateMetadata.clear();
@@ -769,9 +804,6 @@ public class CatalogRegistry implements CatalogReadAccess {
                 privateMetadata.remove(name);
                 if (current != null) {
                     catalogs.remove(name);
-                    if (!current.getDescriptor().incarnationId().equals(descriptor.incarnationId())) {
-                        commitListeners.remove(current.getDescriptor().incarnationId());
-                    }
                     markRetired(current);
                     replaced.add(current);
                 }
@@ -800,7 +832,6 @@ public class CatalogRegistry implements CatalogReadAccess {
                 CatalogHandle handle = catalogs.remove(localName);
                 boolean privateRemoved = privateMetadata.remove(localName) != null;
                 if (handle != null) {
-                    commitListeners.remove(handle.getDescriptor().incarnationId());
                     markRetired(handle);
                     replaced.add(handle);
                 }
@@ -927,8 +958,11 @@ public class CatalogRegistry implements CatalogReadAccess {
             privateMetadata.put(descriptor.name(), descriptor.identity());
             return;
         }
-        CatalogHandle handle = createHandle(descriptor);
-        catalogs.put(descriptor.name(), handle);
+        // A subscription installed between opening and publishing must see this handle.
+        synchronized (this) {
+            CatalogHandle handle = createHandle(descriptor);
+            catalogs.put(descriptor.name(), handle);
+        }
     }
 
     private synchronized CatalogHandle createHandle(CatalogDescriptor descriptor) {
@@ -941,9 +975,7 @@ public class CatalogRegistry implements CatalogReadAccess {
             case FEDERATION -> createFederationHandle(descriptor);
         };
         try {
-            for (var listener : commitListeners.getOrDefault(descriptor.incarnationId(), List.of())) {
-                handle.registerCommitListener(listener);
-            }
+            if (commitSubscription != null) commitSubscription.attach(handle);
             return handle;
         } catch (RuntimeException | Error failure) {
             abandonHandle(handle, failure);

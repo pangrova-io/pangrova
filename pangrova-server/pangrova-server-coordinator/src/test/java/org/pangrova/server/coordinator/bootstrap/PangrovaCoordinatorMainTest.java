@@ -46,6 +46,19 @@ class PangrovaCoordinatorMainTest {
     }
 
     @Test
+    void embeddingCatalogRequiresAnExplicitOptInAndDurableMetadata() {
+        assertThat(PangrovaCoordinatorMain.buildBootstrapConfig(
+                PangrovaConfiguration.fromYaml(Map.of())).embeddingEnabled()).isFalse();
+        var enabled = PangrovaCoordinatorMain.buildBootstrapConfig(
+                PangrovaConfiguration.fromYaml(Map.of("embedding.enabled", "true")));
+        assertThat(enabled.embeddingEnabled()).isTrue();
+        assertThat(enabled.indexingEnabled()).isFalse();
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.buildBootstrapConfig(
+                PangrovaConfiguration.fromYaml(Map.of("embedding.enabled", "true", "metadata.enabled", "false"))))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("metadata.enabled");
+    }
+
+    @Test
     void buildBootstrapConfig_rejectsTenancyWithoutAuthentication() {
         PangrovaConfiguration noSecurity = PangrovaConfiguration.fromYaml(
                 Map.of("tenant.enabled", "true"));

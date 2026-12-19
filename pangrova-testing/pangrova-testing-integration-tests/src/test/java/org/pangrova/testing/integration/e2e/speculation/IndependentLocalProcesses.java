@@ -312,6 +312,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return nodeName + "-process-coordinator";
     }
 
+    void allowModel(String model) {
+        security.allowModel(model);
+    }
+
     void allowCatalog(String catalog, String... additionalSchemas) {
         security.allowCatalog(catalog, additionalSchemas);
     }
@@ -2259,6 +2263,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 tls.root(), shuffleMode, remoteShuffle == null ? advertisedAddress.getHostAddress() : "localhost",
                 coordinatorJdbcUrl(), security.hostLdapUrl(), indexing,
                 artifactRoot == null ? workspace.resolve("indexes") : artifactRoot)
+                + (functions.configForPlugin("ai-inference").isEmpty() ? "" : "embedding.enabled: true\n")
+                + (indexing && !functions.configForPlugin("ai-inference").isEmpty()
+                        ? "indexing.commit-listener.enabled: true\n" : "")
                 + (realtime || artifactRoot != null && artifactRoot.startsWith("s3://")
                         ? "coordinator.training-dataset.source-read.max-bytes-per-task: 67108864\n" : "")
                 + (realtime ? "coordinator.cdc.event-stage.read.max-bytes-per-task: 67108864\n"

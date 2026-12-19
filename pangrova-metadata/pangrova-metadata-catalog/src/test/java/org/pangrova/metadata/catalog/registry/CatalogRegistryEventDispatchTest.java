@@ -167,7 +167,8 @@ class CatalogRegistryEventDispatchTest {
                 CatalogState.ACTIVE, Map.of(), "", Set.of("owner"));
         try {
             reg.register(original);
-            reg.registerCommitListener(original.name(), event -> {});
+            var subscription = reg.subscribeToCommits(event -> {});
+            assertThat(subscription.covers(original.name())).isTrue();
             var handle = reg.retainForQuery(original.name());
             assertThat(catchThrowable(() -> reg.requireVisibleDescriptor(original.name(), "other")))
                     .isInstanceOf(org.pangrova.metadata.api.exception.CatalogAccessDeniedException.class);
@@ -182,10 +183,62 @@ class CatalogRegistryEventDispatchTest {
             assertThat(reg.getCatalog(original.name())).isNotSameAs(handle);
             assertThat(closed).isEmpty();
             assertThat(subscribed).containsExactly(1L, 2L);
+            assertThat(subscription.covers(original.name())).isTrue();
             reg.releaseFromQuery(handle);
             assertThat(closed).containsExactly(1L);
             reg.unregister(original.name(), "owner");
             assertThat(closed).containsExactly(1L, 2L);
+            assertThat(subscription.covers(original.name())).isFalse();
+        } finally {
+            reg.shutdown();
+        }
+    }
+
+    @Test
+    void lateCommitSubscriptionTracksOnlyAcknowledgedServingHandles() {
+        var store = new InMemoryStore();
+        var registered = new java.util.ArrayList<String>();
+        var reg = new CatalogRegistry(memoryTableStores(), store,
+                descriptor -> new org.pangrova.metadata.connector.ConnectorCatalogHandle(descriptor,
+                        new CatalogRegistryConstructorInjectionTest.NoOpConnector() {
+                            @Override public void registerCommitListener(
+                                    org.pangrova.connector.api.index.CommitListener ignored) {
+                                if (descriptor.provider().equals("read-only")) throw new UnsupportedOperationException();
+                                if (descriptor.provider().equals("broken")) throw new IllegalStateException("broken");
+                                registered.add(descriptor.incarnationId());
+                            }
+                        }), null, null);
+        try {
+            var subscription = reg.subscribeToCommits(event -> {});
+            assertThat(catchThrowable(() -> reg.subscribeToCommits(event -> {})))
+                    .isInstanceOf(IllegalStateException.class);
+            var first = new CatalogDescriptor("late", CatalogType.CONNECTOR, "events",
+                    CatalogState.ACTIVE, Map.of(), "", Set.of());
+            reg.register(first);
+            assertThat(subscription.covers("late")).isTrue();
+            assertThat(registered).containsExactly(first.incarnationId());
+            reg.unregister("late");
+            assertThat(subscription.covers("late")).isFalse();
+            reg.register(new CatalogDescriptor("late", CatalogType.CONNECTOR, "read-only",
+                    CatalogState.ACTIVE, Map.of(), "", Set.of()));
+            assertThat(subscription.covers("late")).isFalse();
+            assertThat(catchThrowable(() -> reg.register(new CatalogDescriptor("failure", CatalogType.CONNECTOR,
+                    "broken", CatalogState.ACTIVE, Map.of(), "", Set.of())))).hasMessageContaining("broken");
+            assertThat(subscription.covers("failure")).isFalse();
+
+            var loaded = new CatalogDescriptor("peer", CatalogType.CONNECTOR, "events",
+                    CatalogState.ACTIVE, Map.of(), "", Set.of());
+            store.saveCatalogDescriptor(loaded);
+            reg.getCatalog("peer");
+            assertThat(subscription.covers("peer")).isTrue();
+            subscription.close();
+            assertThat(subscription.covers("peer")).isFalse();
+            try (var next = reg.subscribeToCommits(event -> {})) {
+                subscription.close();
+                assertThat(next.covers("peer")).isTrue();
+                assertThat(next.covers("late")).isFalse();
+            }
+            assertThat(registered).containsExactly(first.incarnationId(), loaded.incarnationId(), loaded.incarnationId());
         } finally {
             reg.shutdown();
         }

@@ -90,7 +90,7 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
     private ScheduledExecutorService schemaEvolutionScheduler;
     private IndexMetadataStore metadataStore;
     private ConnectorAccessorResolver accessorResolver;
-    private volatile java.util.Set<String> commitListenerCatalogs = java.util.Set.of();
+    private CatalogRegistry.CommitSubscription commitSubscription;
 
     // Stuck build recovery (periodic)
     private StuckBuildRecovery stuckBuildRecovery;
@@ -297,7 +297,7 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
         ddlExecutor = new IndexDdlExecutor(ddlDeps, accessControl);
         // Register external callbacks only after local resources are initialized.
         if (config.commitListenerEnabled()) {
-            registerCommitListeners(accessorResolver, catalogRegistry);
+            commitSubscription = catalogRegistry.subscribeToCommits(commitHandler);
         } else {
             LOG.info("event=commit_listener_skipped reason=disabled_by_config");
         }
@@ -611,23 +611,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
         artifactPublisher.start();
     }
 
-    private void registerCommitListeners(
-            ConnectorAccessorResolver resolver,
-            CatalogRegistry catalogRegistry) {
-        java.util.Set<String> registered = new java.util.HashSet<>();
-        for (String catalogName : catalogRegistry.listCatalogNames()) {
-            try {
-                resolver.registerCommitListener(catalogName, commitHandler);
-                registered.add(catalogName);
-                LOG.info("event=commit_listener_registered catalog={}", catalogName);
-            } catch (UnsupportedOperationException unsupported) {
-                LOG.debug("event=commit_listener_skip catalog={} reason={}",
-                        catalogName, unsupported.getMessage());
-            }
-        }
-        commitListenerCatalogs = java.util.Set.copyOf(registered);
-    }
-
     /** Returns the split filter for query-time integration. */
     public IndexSplitFilter getSplitFilter() { return splitFilter; }
 
@@ -672,15 +655,11 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
      * Registers an idempotent processor on the existing durable commit-log barrier.
      * Connector callbacks continue to perform one operation only: append the event.
      */
-    public java.util.Set<String> registerDurableCommitProcessor(
+    public java.util.function.Predicate<String> registerDurableCommitProcessor(
             org.pangrova.connector.api.index.CommitListener additional) {
-        if (commitHandler == null || accessorResolver == null || additional == null) {
-            return java.util.Set.of();
-        }
+        if (commitHandler == null || commitSubscription == null) return ignored -> false;
         commitHandler.registerDurableCommitProcessor(additional);
-        LOG.info("event=durable_commit_processor_registered catalogs={}",
-                commitListenerCatalogs);
-        return java.util.Set.copyOf(commitListenerCatalogs);
+        return commitSubscription::covers;
     }
 
     /** Returns the build coordinator for auto-rebuild triggers. */
@@ -730,6 +709,7 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                 ResourceCloser.present(stuckBuildRecoveryScheduler, ScheduledExecutorService::shutdownNow),
                 ResourceCloser.present(garbageCollector, resource -> closeResource("GarbageCollector", resource)),
                 ResourceCloser.present(cacheInvalidationScheduler, ScheduledExecutorService::shutdownNow),
+                ResourceCloser.present(commitSubscription, CatalogRegistry.CommitSubscription::close),
                 ResourceCloser.present(commitHandler, resource -> closeResource("CommitHandler", resource)),
                 ResourceCloser.present(splitFilter, resource -> closeResource("SplitFilter", resource)),
                 ResourceCloser.present(buildCoordinator, resource -> closeResource("BuildCoordinator", resource)),

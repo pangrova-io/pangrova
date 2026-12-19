@@ -592,7 +592,7 @@ connections.
 
 Feature flags control which subsystem modules are active. They are shared
 between `coordinator.yml` and `worker.yml` where noted. All default to `true`
-except `security.enabled`, `tenant.enabled` and `indexing.enabled`.
+except `security.enabled`, `tenant.enabled`, `embedding.enabled` and `indexing.enabled`.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -600,6 +600,7 @@ except `security.enabled`, `tenant.enabled` and `indexing.enabled`.
 | `resilience.enabled` | bool | `true` | Enable the resilience module (circuit breaker, retry) |
 | `streaming.enabled` | bool | `true` | Enable the streaming module |
 | `tenant.enabled` | bool | `false` | Enable the multi-tenant module; requires authenticated user identities |
+| `embedding.enabled` | bool | `false` | Enable the durable SQL embedding model catalog. Requires metadata and PostgreSQL. |
 | `indexing.enabled` | bool | `false` | Enable the indexing module; configure `indexing.base-path` before enabling it |
 | `indexing.base-path` | string | — (required when indexing is enabled) | Durable scalar `.idx` and Native artifact staging root; PostgreSQL stores only descriptors, mappings and manifests |
 | `indexing.build.thread-pool-size` / `parallelism` / `batch-flush-size` | int | `4` / `4` / `500` | Scalar builder threads, per-index file concurrency and mapping batch size |

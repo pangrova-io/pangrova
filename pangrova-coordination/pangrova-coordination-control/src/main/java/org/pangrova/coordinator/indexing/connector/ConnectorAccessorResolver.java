@@ -291,18 +291,6 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
         return metadata.listDataFiles(catalogName, schemaName, tableName);
     }
 
-    /**
-     * Registers a commit listener with the connector for the given catalog.
-     *
-     * @param catalogName catalog name
-     * @param listener    the commit listener to register
-     */
-    public void registerCommitListener(
-            String catalogName,
-            org.pangrova.connector.api.index.CommitListener listener) {
-        catalogRegistry.registerCommitListener(catalogName, listener);
-    }
-
     /** Resolves current metadata and identity under the exact authorized connector scope. */
     public org.pangrova.indexing.evolution.IndexSchemaEvolutionHandler.SchemaObservation resolveTableObservation(
             String catalogName, String schemaName, String tableName) {

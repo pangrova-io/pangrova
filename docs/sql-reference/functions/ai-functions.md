@@ -650,6 +650,17 @@ Embedding models must be registered before use with `AI_EMBED` or auto-embedding
 
 ### CREATE EMBEDDING MODEL
 
+Set `embedding.enabled: true` on the Coordinator and keep
+`metadata.enabled: true` with a PostgreSQL metadata store. The catalog is
+disabled by default. Configure the matching deployment on each eligible
+Worker before creating the model. For asynchronous generated columns,
+set `indexing.enabled: true`, `indexing.commit-listener.enabled: true`
+and `indexing.base-path` on the Coordinator. Use a maintenance-capable
+Coordinator and an artifact root accessible to the Workers. A generated
+page requests a 1 GiB memory grant. A Worker must have this much
+unreserved memory for the scheduler to dispatch that page. Grant
+`MANAGE_MODEL` for DDL and `USAGE_MODEL` to callers that invoke the model.
+
 **Synopsis:**
 
 ```sql

@@ -57,6 +57,7 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     private PostgreSQLContainer<?> ownedPostgres;
     private final String queryPeerKey = newQueryPeerKey();
     private final PGSimpleDataSource dataSource = new PGSimpleDataSource();
+    private final LinkedHashSet<String> models = new LinkedHashSet<>();
     private final LinkedHashSet<String> catalogs = new LinkedHashSet<>(List.of("spec_catalog"));
     private final LinkedHashSet<String> schemas = new LinkedHashSet<>(List.of("default"));
     private final GenericContainer<?> ldap;
@@ -137,6 +138,11 @@ final class ProcessSecurityAuthority implements AutoCloseable {
         concurrentQueries = 1;
     }
 
+    void allowModel(String model) {
+        if (storageCreated) throw new IllegalStateException("Process permissions are already initialized");
+        models.add(model);
+    }
+
     void allowCatalog(String catalog, String... additionalSchemas) {
         if (storageCreated) throw new IllegalStateException("Process permissions are already initialized");
         catalogs.add(catalog);
@@ -180,6 +186,11 @@ final class ProcessSecurityAuthority implements AutoCloseable {
         roles.createRole(Role.of("spec_process_operator"));
         roles.grantRoleToUser(UserRoleAssignment.of(USER, "spec_process_operator"));
         var grants = new JdbcGrantStore(dataSource);
+        for (String model : models) {
+            for (var privilege : List.of(Privilege.MANAGE_MODEL, Privilege.USAGE_MODEL)) {
+                grants.addGrant(PrivilegeGrant.of("spec_process_operator", privilege, "MODEL", model, null, null, null));
+            }
+        }
         for (String catalog : catalogs) {
             grants.addGrant(PrivilegeGrant.of("spec_process_operator", Privilege.ALL, "CATALOG", catalog, "*", "*", null));
         }

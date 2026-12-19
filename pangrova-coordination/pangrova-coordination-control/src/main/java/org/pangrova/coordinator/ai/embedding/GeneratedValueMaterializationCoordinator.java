@@ -37,7 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Control-plane bridge from table writes to durable generated-value builds.
@@ -55,7 +55,7 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
     private final WriteCommitJournal writeJournal;
     private final GeneratedWriteAuthorityResolver writeAuthorityResolver;
     private final SynchronousGeneratedWritePolicy synchronousPolicy;
-    private volatile Set<String> registeredCatalogs = Set.of();
+    private volatile Predicate<String> registeredCatalogs = ignored -> false;
 
     /** Binds the original journal, catalog and model authority database to generated maintenance. */
     public GeneratedValueMaterializationCoordinator(
@@ -131,13 +131,9 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
         return buildService.cancelOwnedBuilds(target, column, now);
     }
 
-    /** Validates an ASYNC write before any connector mutation begins. */
-    public void activateCatalogs(Set<String> catalogNames) {
-        Objects.requireNonNull(catalogNames, "catalogNames must not be null");
-        if (catalogNames.stream().anyMatch(name -> name == null || name.isBlank())) {
-            throw new IllegalArgumentException("catalog names must not be blank");
-        }
-        registeredCatalogs = Set.copyOf(catalogNames);
+    /** Consult the durable commit sink for the currently serving catalog on every admission and replay. */
+    public void bindCommitSubscription(Predicate<String> subscription) {
+        registeredCatalogs = Objects.requireNonNull(subscription, "subscription");
     }
 
     /** Rejects definitions without a durable listener or an exact supported Native model/materializer. */
@@ -234,7 +230,7 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
     private void requireRegistered(QualifiedTableName table, GeneratedColumnSet definitions, String operation) {
         Objects.requireNonNull(table, "table must not be null");
         GeneratedColumnMetadataCodec.validate(definitions);
-        if (!registeredCatalogs.contains(table.catalog())) {
+        if (!registeredCatalogs.test(table.catalog())) {
             throw new PangrovaException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
                     operation + " targets generated columns in catalog '" + table.catalog()
                             + "', but no durable connector commit listener is registered for that catalog");
@@ -255,7 +251,7 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
     /** Compiles one exact connector commit into idempotent Native work pages. */
     @Override
     public void onCommit(CommitEvent event) {
-        if (!registeredCatalogs.contains(event.catalogName())) {
+        if (!registeredCatalogs.test(event.catalogName())) {
             throw new IllegalStateException(
                     "Generated-value commit received from an unregistered catalog: "
                             + event.catalogName());

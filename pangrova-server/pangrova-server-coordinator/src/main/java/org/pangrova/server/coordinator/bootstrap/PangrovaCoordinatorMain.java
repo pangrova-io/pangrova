@@ -399,6 +399,10 @@ public final class PangrovaCoordinatorMain {
                 config.getInt(CoordinatorOptions.WORKER_MAX_RETRY),
                 config.getString(CoordinatorOptions.PLACEMENT_PROVIDER),
                 config.getBoolean(CoordinatorOptions.QUERY_ADAPTIVE_ENABLED));
+        if (config.getBoolean(CoordinatorOptions.EMBEDDING_ENABLED)
+                && !config.getBoolean(CoordinatorOptions.METADATA_ENABLED)) {
+            throw new IllegalArgumentException("embedding.enabled requires metadata.enabled");
+        }
         boolean indexingEnabled = config.getBoolean(CoordinatorOptions.INDEXING_ENABLED);
         String indexBasePath = config.getString(CoordinatorOptions.INDEX_BASE_PATH);
         if (indexBasePath == null || indexBasePath.isBlank()) {
@@ -507,7 +511,8 @@ public final class PangrovaCoordinatorMain {
                 config.getBoolean(CoordinatorOptions.TENANT_ENABLED),
                 config.getBoolean(CoordinatorOptions.OPERATIONS_ENABLED),
                 config.getBoolean(CoordinatorOptions.SPECULATION_ENABLED),
-                false, config.getBoolean(CoordinatorOptions.INDEXING_ENABLED), false, false,
+                false, config.getBoolean(CoordinatorOptions.INDEXING_ENABLED),
+                config.getBoolean(CoordinatorOptions.EMBEDDING_ENABLED), false,
                 shuffleMode, shuffleEndpoints, provider, settings);
     }
 

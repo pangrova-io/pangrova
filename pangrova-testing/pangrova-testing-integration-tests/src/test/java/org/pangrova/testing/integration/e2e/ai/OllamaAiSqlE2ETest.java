@@ -13,8 +13,6 @@
  */
 package org.pangrova.testing.integration.e2e.ai;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -30,10 +28,6 @@ import org.pangrova.testing.integration.e2e.PangrovaE2ETestBase;
 import org.pangrova.testing.integration.e2e.file.S3FileDeployment;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
 
@@ -42,7 +36,6 @@ import static org.awaitility.Awaitility.await;
 import static org.pangrova.testing.integration.e2e.ai.SharedAiProvider.DOCUMENT_PREFIX;
 import static org.pangrova.testing.integration.e2e.ai.SharedAiProvider.EMBEDDING_DIMENSION;
 import static org.pangrova.testing.integration.e2e.ai.SharedAiProvider.EMBEDDING_LOGICAL_MODEL;
-import static org.pangrova.testing.integration.e2e.ai.SharedAiProvider.EMBEDDING_PROVIDER_MODEL;
 import static org.pangrova.testing.integration.e2e.ai.SharedAiProvider.LOGICAL_MODEL;
 import static org.pangrova.testing.integration.e2e.ai.SharedAiProvider.QUERY_PREFIX;
 
@@ -60,11 +53,6 @@ import static org.pangrova.testing.integration.e2e.ai.SharedAiProvider.QUERY_PRE
 @ResourceLock(S3FileDeployment.CREDENTIAL_LOCK)
 @DisplayName("Ollama AI SQL full-chain E2E")
 class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
-
-    private static final ObjectMapper MAPPER = new ObjectMapper();
-    private static final HttpClient HTTP = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(10))
-            .build();
 
     @BeforeAll
     static void registerRealEmbeddingModel() {
@@ -395,6 +383,7 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
             var initial = GeneratedSqlPublicationAssertions.requireColumnPublished(
                     stateStoreDataSource(), table, "embedding");
             requirePublishedStatus(qualified, initial.snapshot());
+            long firstGenerationCalls = embeddingRequestCount();
             executeDml("INSERT INTO " + qualified + " (id, content) VALUES (2, 'second committed value')");
             await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(250)).untilAsserted(() -> {
                 var next = GeneratedSqlPublicationAssertions.requireColumnPublished(
@@ -405,6 +394,10 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
             var next = GeneratedSqlPublicationAssertions.requireColumnPublished(
                     stateStoreDataSource(), table, "embedding", 2);
             requirePublishedStatus(qualified, next.snapshot());
+            // The first source object is unchanged. Count actual Ollama requests before the direct oracle call.
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(embeddingRequestCount())
+                    .as("only the new source object should need a provider request")
+                    .isEqualTo(firstGenerationCalls + 1));
             var rows = executeQuery("SELECT id, embedding FROM " + qualified + " ORDER BY id");
             assertThat(rows).hasSize(2);
             assertEmbedding(rows.get(0).get("embedding"), expected);
@@ -544,33 +537,7 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
     }
 
     private static float[] directEmbedding(String input) throws Exception {
-        var body = MAPPER.createObjectNode();
-        body.put("model", EMBEDDING_PROVIDER_MODEL);
-        body.putArray("input").add(input);
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(endpoint("/v1/embeddings")))
-                .timeout(Duration.ofSeconds(120))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(MAPPER.writeValueAsString(body)))
-                .build();
-        HttpResponse<String> response = HTTP.send(
-                request, HttpResponse.BodyHandlers.ofString());
-        assertThat(response.statusCode())
-                .as("direct Ollama embedding request: %s", response.body())
-                .isEqualTo(200);
-        JsonNode data = MAPPER.readTree(response.body()).path("data");
-        assertThat(data.isArray()).isTrue();
-        assertThat(data).hasSize(1);
-        assertThat(data.get(0).path("index").asInt()).isZero();
-        JsonNode coordinates = data.get(0).path("embedding");
-        assertThat(coordinates.isArray()).isTrue();
-        assertThat(coordinates).hasSize(EMBEDDING_DIMENSION);
-        float[] result = new float[EMBEDDING_DIMENSION];
-        for (int i = 0; i < result.length; i++) {
-            result[i] = (float) coordinates.get(i).asDouble();
-            assertThat(Float.isFinite(result[i])).isTrue();
-        }
-        return result;
+        return sharedAiProvider().directEmbedding(input);
     }
 
     private static void assertEmbedding(ColumnValue value, float[] expected) {

@@ -236,7 +236,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
                 org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication,
                 TableWriteAuthorityFixture.create());
-        coordinator.activateCatalogs(Set.of("lake"));
+        coordinator.bindCommitSubscription("lake"::equals);
         String fingerprint = GeneratedAuthorityTestFixtures.recordCommit(journal, scope);
         String later = GeneratedAuthorityTestFixtures.recordCommit(journal, scope, "second-generated-write");
         var event = new CommitEvent(TENANT, "lake", "sales", "documents", List.of(), List.of(), Instant.now(),
@@ -595,7 +595,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                         ModelAuthorityFixtures.models(),
                 new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
                 org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication, TableWriteAuthorityFixture.create());
-        coordinator.activateCatalogs(Set.of("lake"));
+        coordinator.bindCommitSubscription("lake"::equals);
         bindCompiler(service);
 
         coordinator.requireWriteAdmission(
@@ -651,7 +651,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                         ModelAuthorityFixtures.models(),
                 new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
                 org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication, TableWriteAuthorityFixture.create());
-        coordinator.activateCatalogs(Set.of("lake"));
+        coordinator.bindCommitSubscription("lake"::equals);
         var compilations = new AtomicInteger();
         service.bindSourceCompiler(selectedCompiler((sql, actor) -> {
             compilations.incrementAndGet();
@@ -686,7 +686,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 ModelAuthorityFixtures.models(),
                 new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
                 org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication, TableWriteAuthorityFixture.create());
-        coordinator.activateCatalogs(Set.of("lake"));
+        coordinator.bindCommitSubscription("lake"::equals);
         AtomicInteger dispatches = new AtomicInteger();
         var factory = new PlanExecutionFactory(new PlanExecutionFactoryContext(
                 (state, session, statement) -> {
@@ -747,7 +747,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                         ModelAuthorityFixtures.models(),
                 new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
                 org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication, TableWriteAuthorityFixture.create());
-        coordinator.activateCatalogs(Set.of("lake"));
+        coordinator.bindCommitSubscription("lake"::equals);
         GeneratedColumnSet sync = definitions().toBuilder()
                 .setDefinitions(0, definitions().getDefinitions(0).toBuilder()
                         .setExecutionMode(ExecutionMode.EXECUTION_MODE_SYNC))

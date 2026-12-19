@@ -190,6 +190,14 @@ names are rejected before dispatch.
 
 ## Durable build flow
 
+The indexing service subscribes to connector commits through the catalog
+registry. The registry installs the same durable sink on existing serving
+handles and on each new or reloaded connector before exposing it to queries.
+Generated writes require the current handle to have acknowledged that sink.
+Dropping a catalog revokes its admission immediately. Reusing the name or
+changing the provider requires a fresh registration. A connector without
+commit notifications can still serve ordinary reads.
+
 <!-- behaviour: index.build-claim-ownership -->
 
 1. Index DDL stores an `IndexDescriptor` in `BUILDING` state.

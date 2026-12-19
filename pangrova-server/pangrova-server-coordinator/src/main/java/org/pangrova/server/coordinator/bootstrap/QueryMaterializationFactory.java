@@ -79,10 +79,9 @@ final class QueryMaterializationFactory {
                 org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication,
                 CoordinatorTableWriteAuthority.create(), dependencies.synchronousGeneratedWrites()
                         .orElseGet(SynchronousGeneratedWritePolicy::unavailable));
-        var registeredCatalogs = indexing.registerDurableCommitProcessor(coordinator);
-        coordinator.activateCatalogs(registeredCatalogs);
+        coordinator.bindCommitSubscription(indexing.registerDurableCommitProcessor(coordinator));
         indexing.registerGeneratedSnapshotCleanup(service::cleanupDrainedSnapshotPins);
-        LOG.info("event=generated_value_materialization_wired catalogs={}", registeredCatalogs);
+        LOG.info("event=generated_value_materialization_wired");
         return coordinator;
     }
 

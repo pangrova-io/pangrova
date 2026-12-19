@@ -83,6 +83,7 @@ Role and shared options are declared in `org.pangrova.config.constants`. Domain-
 | `resilience.enabled` | `true` | Resilience module |
 | `streaming.enabled` | `true` | Streaming module |
 | `tenant.enabled` | `false` | Multi-tenant module; requires authenticated security (not NOOP) |
+| `embedding.enabled` | `false` | SQL embedding model catalog backed by durable metadata |
 | `indexing.enabled` | `false` | Indexing module |
 | `operations.enabled` | `true` | Operations module |
 | `observability.enabled` | `true` | Observability module |

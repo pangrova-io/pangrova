@@ -112,7 +112,7 @@ class SynchronousGeneratedReleaseIntegrationTest extends org.pangrova.testing.te
         var coordinator = new GeneratedValueMaterializationCoordinator(registry, service, db,
                 new JdbcWriteCommitJournal(db), ModelAuthorityFixtures.models(), new PostgresDeferredTenantAuthority(),
                 AuthorizationTransactionGate::lockPublication, TableWriteAuthorityFixture.create(), policy);
-        coordinator.activateCatalogs(Set.of("lake"));
+        coordinator.bindCommitSubscription("lake"::equals);
         var actor = new QuerySession("fixture-create", Map.of("catalog", "lake", "schema", "sales"),
                 new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
                 new OtelExecutionTraceContextFactory().capture(),

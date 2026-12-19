@@ -186,6 +186,12 @@ public final class CoordinatorOptions {
             .withDescription("Enable tenant isolation; requires authenticated user identities")
             .build();
 
+    public static final ConfigOption<Boolean> EMBEDDING_ENABLED = ConfigOptions.key("embedding.enabled")
+            .booleanType()
+            .defaultValue(false)
+            .withDescription("Enable the durable SQL embedding model catalog")
+            .build();
+
     public static final ConfigOption<Boolean> INDEXING_ENABLED = ConfigOptions.key("indexing.enabled")
             .booleanType()
             .defaultValue(false)
