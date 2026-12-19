@@ -8,6 +8,8 @@ import org.pangrova.protocol.source.IcebergEqualityReadContract;
 import org.pangrova.protocol.source.IcebergMixedReadContract;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import java.util.function.Consumer;
 import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
@@ -25,24 +27,28 @@ public final class NativeIcebergEqualityReadQualification {
     private static final int KEY_ACCOUNTING_OVERHEAD_BYTES = 64;
 
     private final CurrentOwner owner;
+    private final Optional<Consumer<TaskAdmissionSealRequest>> externalProof;
     private final Optional<IcebergEqualityReadQualification> qualification;
     private final Optional<IcebergMixedReadQualification> mixedQualification;
 
     /** Binds the verified release to the Native inventory registered by the same process. */
     public NativeIcebergEqualityReadQualification(CurrentOwner owner,
             IcebergEqualityReadQualification qualification, CapabilityInventory registered) {
-        this(owner, Optional.of(qualification), Optional.empty(), registered);
+        this(owner, Optional.of(qualification), Optional.empty(), registered, Optional.empty());
     }
 
     /** Installs a separate signed mixed cohort; an equality-only proof is not accepted here. */
     public NativeIcebergEqualityReadQualification(CurrentOwner owner,
-            IcebergMixedReadQualification qualification, CapabilityInventory registered) {
-        this(owner, Optional.empty(), Optional.of(qualification), registered);
+            IcebergMixedReadQualification qualification, CapabilityInventory registered,
+            Consumer<TaskAdmissionSealRequest> externalProof) {
+        this(owner, Optional.empty(), Optional.of(qualification), registered, Optional.of(externalProof));
     }
 
     private NativeIcebergEqualityReadQualification(CurrentOwner owner,
             Optional<IcebergEqualityReadQualification> qualification,
-            Optional<IcebergMixedReadQualification> mixedQualification, CapabilityInventory registered) {
+            Optional<IcebergMixedReadQualification> mixedQualification, CapabilityInventory registered,
+            Optional<Consumer<TaskAdmissionSealRequest>> externalProof) {
+        this.externalProof = externalProof;
         this.owner = Objects.requireNonNull(owner);
         this.qualification = qualification;
         this.mixedQualification = mixedQualification;
@@ -108,24 +114,23 @@ public final class NativeIcebergEqualityReadQualification {
         }
     }
 
-    /**
-     * Projects Worker-local fields only for an existing admitted operation; no network intake calls this yet.
-     * The caller must own the typed validated network admission before passing its original submission.
-     */
-    TaskRequest prepareOriginallyAdmittedExternal(
+    /** Require both the registered Worker cohort and current durable SELECT before resolving any secret. */
+    public TaskRequest prepareOriginallyAdmittedExternal(
             org.pangrova.protocol.rest.task.ValidatedTaskSubmission admitted, WorkerCatalogRuntime catalogs) {
         var original = admitted.submission().taskRequest();
         requireCurrent(original);
         var role = mixedQualification.orElseThrow(
                 () -> new IllegalStateException("No independently qualified external Iceberg mixed READ owner"));
         var source = role.requireOriginalExternalTask(original, owner.workerExecutionIdentity());
-        byte[] originalDigest = CanonicalTaskAdmissionSeals.digest(original);
+        var seal = CanonicalTaskAdmissionSeals.create(original);
+        externalProof.orElseThrow().accept(seal);
+        requireCurrent(original);
         try (var lease = catalogs.leaseExternalIcebergOssRead(original, source, () -> requireCurrent(original))) {
             var storage = lease.storageBinding();
             requireReadOnly(storage);
             requireCurrent(original);
             var local = QualifiedIcebergEqualityRead.newBuilder()
-                    .setTaskSha256(ByteString.copyFrom(originalDigest))
+                    .setTaskSha256(seal.getCanonicalRequestChecksum().getDigest())
                     .setScopeSha256(source.getExactSourceRevision().getScopeSha256())
                     .setMaximumDecodedKeys(IcebergMixedReadQualification.MAXIMUM_EQUALITY_KEYS)
                     .setMaximumEncodedKeyBytes(IcebergMixedReadQualification.MAXIMUM_EQUALITY_KEY_BYTES)

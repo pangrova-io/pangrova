@@ -169,7 +169,7 @@ public final class WorkerTaskBootstrap {
                     refs.nativeCapabilityInventory());
             ordinaryFileOwner.installIcebergMixedRead(
                     new org.pangrova.worker.catalog.NativeIcebergEqualityReadQualification(
-                            tm.currentAdmissionOwner(), role, actual));
+                            tm.currentAdmissionOwner(), role, actual, reporter::requireExternalIcebergProof));
         });
         installPaimonSnapshotHistoryQualification(config.workerId(), refs, ordinaryFileOwner, tm);
         refs.originalOssSelectedQualification().ifPresent(role -> {

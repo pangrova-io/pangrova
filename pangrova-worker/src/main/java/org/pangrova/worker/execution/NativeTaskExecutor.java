@@ -266,8 +266,13 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         return createWithTaskControl(admission, new NativeMultipartCallbacks(controls.apply(request)));
     }
 
-    private org.pangrova.protocol.v2.TaskRequest prepareLocalStorage(
-            org.pangrova.protocol.v2.TaskRequest request) {
+    private TaskRequest prepareLocalStorage(ValidatedTaskSubmission admission) {
+        var request = admission.submission().taskRequest();
+        if (request.getSplitsList().stream().anyMatch(split -> split.hasExternalIcebergRead())) {
+            return java.util.Optional.ofNullable(icebergMixedRead).orElseThrow(() ->
+                    new IllegalStateException("Missing original external Iceberg Worker qualification"))
+                    .prepareOriginallyAdmittedExternal(admission, catalogRuntime);
+        }
         if (request.getSplitsList().stream().anyMatch(
                 org.pangrova.protocol.catalog.PaimonAcceptedSnapshotReadContract::isCandidate)) {
             return java.util.Optional.ofNullable(paimonSnapshotHistory).orElseThrow(() ->
@@ -339,7 +344,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         }
         var owner = prepareCreation(request);
         try {
-            var local = prepareLocalStorage(request);
+            var local = prepareLocalStorage(admission);
             if (hasCopyInput) {
                 owner.copyReadBudget = new org.pangrova.worker.copy.CopyTaskReadBudget(
                         request.getResourceGrant().getObjectStoreReadBytes());

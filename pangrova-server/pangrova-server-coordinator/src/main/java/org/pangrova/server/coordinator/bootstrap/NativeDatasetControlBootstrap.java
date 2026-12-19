@@ -228,7 +228,9 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             return !closed && mixed != null
                     && worker.healthState() == org.pangrova.scheduler.api.enums.HealthState.ACTIVE
                     && mixed.inventoryMatches(worker.capabilityInventory())
-                    && mixed.supports(source, tenant, worker.workerExecutionIdentity());
+                    && (source.hasExternalIcebergRead()
+                        ? mixed.supportsExternal(source, tenant, worker.workerExecutionIdentity())
+                        : mixed.supports(source, tenant, worker.workerExecutionIdentity()));
         }
         var installed = icebergEqualityRead;
         return !closed && installed != null

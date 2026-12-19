@@ -43,7 +43,9 @@ class SelectedOssPackagedStartupTest {
     }
 
     @Test
-    void stagedReleaseTimesOutAndNeverAcceptsAnAliasedManifest(@TempDir Path directory) throws Exception {
+    void stagedReleaseTimesOutAndNeverAcceptsAnAliasedManifest(@TempDir Path temporary) throws Exception {
+        // macOS exposes the test root through /var. Supply its canonical parent, as production requires.
+        var directory = temporary.toRealPath();
         var trust = Files.write(directory.resolve("trust.der"), new byte[] {1});
         var manifest = directory.resolve("release.json");
         var home = WorkerDatasetReleaseDeployment.requireProtectedInputDirectory(trust, manifest);

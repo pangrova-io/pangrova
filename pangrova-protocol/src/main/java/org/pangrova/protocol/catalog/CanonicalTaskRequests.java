@@ -188,7 +188,14 @@ public final class CanonicalTaskRequests {
         validateHistorySourceManifest(request);
         validateCopySourceStagingCommand(request);
         requireSecurityContext(request.getSecurity());
-        requireTaskReadersSupported(request);
+        if (request.getSplitsList().stream().anyMatch(split -> split.hasExternalIcebergRead())) {
+            // Only the exact external task envelope can enter the dedicated registered Worker route.
+            // General storage readers and retained exports still reject this registration.
+            PaimonAcceptedSnapshotReadContract.requireTask(request);
+            IcebergMixedReadQualification.requireExternalAdmissionShape(request);
+        } else {
+            requireTaskReadersSupported(request);
+        }
         requireKnownTraceContext(request.getTraceContext());
         boolean compact = request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE;
         if (!compact && request.getResourceGrant().hasCompactionNativeSort()) {

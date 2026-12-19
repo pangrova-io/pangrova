@@ -124,7 +124,8 @@ final class HttpBootstrap {
                                 coordinatorBootstrap.ordinaryFileExchange(),
                                 coordinatorBootstrap.originalPaimonReadExchange(),
                                 coordinatorBootstrap.originalIcebergReadExchange(),
-                                java.util.Optional.of(coordinatorBootstrap.generationMultipart()));
+                                java.util.Optional.of(coordinatorBootstrap.generationMultipart()),
+                                coordinatorBootstrap.externalIcebergProof());
                     }));
             httpServer.bind();
             return httpServer.getPort();

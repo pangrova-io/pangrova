@@ -210,9 +210,25 @@ public final class SplitFetcher {
             var owner = org.pangrova.connector.api.metadata.ConnectorMetadataScope.require(
                     session.getQueryAuthority().orElseThrow());
             try (var operation = owner.enterOperation()) {
-                owner.requireProtectedExternalRead(session, desc.relationAuthority().base(),
-                        protectedBinding.orElseThrow());
-                throw new UnsupportedOperationException("External Iceberg requires its qualified Native dispatch");
+                var selection = protectedBinding.orElseThrow();
+                var key = desc.relationAuthority().base();
+                owner.requireProtectedExternalRead(session, key, selection);
+                var override = snapshotOverrides.get(org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors
+                        .tableKey(desc.catalogName(), desc.schemaName(), desc.tableName()));
+                if (materialization.isPresent() || context.snapshotReadFence().isPresent()
+                        || (override != null && selection.snapshotId().orElseThrow() != override)) {
+                    throw new SecurityException("External Iceberg requires the protected original SELECT");
+                }
+                if (desc.constraint() == Constraint.NONE) return;
+                var splits = registry.planExternalIcebergRead(key, session, selection,
+                        stage.forSource(stage.remainingSplits() - sink.count(), FileGranularity.WHOLE_OBJECT));
+                sink.checkLimits((long) sink.count() + splits.size(), stage.deadlineNanos());
+                for (var split : splits) {
+                    sink.checkItem(stage.deadlineNanos());
+                    owner.requireProtectedExternalRead(session, key, selection);
+                    sink.accept(split);
+                }
+                return;
             }
         }
         var expectedCatalog = materialization.map(scope ->

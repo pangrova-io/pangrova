@@ -22,6 +22,8 @@ import java.util.Set;
 @Internal
 public record IcebergMixedReadQualification(Set<String> cohorts, String acceptanceSha256,
         String nativeInventorySha256) {
+    public static final String EXTERNAL_PROOF_PATH = "/v1/task/external-iceberg-read/proof";
+    public static final int MAXIMUM_SEAL_BYTES = 64 * 1024;
     public static final long MAXIMUM_POSITION_ROWS = 16_384;
     public static final long MAXIMUM_EQUALITY_KEYS = IcebergEqualityReadQualification.V1_KEYS;
     public static final long MAXIMUM_EQUALITY_KEY_BYTES = IcebergEqualityReadQualification.V1_KEY_BYTES;
@@ -37,6 +39,11 @@ public record IcebergMixedReadQualification(Set<String> cohorts, String acceptan
                 || !Sha256Digests.isSha256Hex(nativeInventorySha256)) {
             throw new IllegalArgumentException("Expected independent retained Iceberg mixed READ acceptance");
         }
+    }
+
+    /** A managed-only release cannot install the private external proof route. */
+    public boolean hasExternalCohorts() {
+        return cohorts.stream().anyMatch(value -> validCohort(value, EXTERNAL_PREFIX));
     }
 
     private static boolean validCohort(String key, String prefix) {

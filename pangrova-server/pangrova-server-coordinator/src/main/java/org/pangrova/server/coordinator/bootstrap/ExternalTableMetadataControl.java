@@ -168,27 +168,51 @@ final class ExternalTableMetadataControl {
             CatalogDescriptor catalog) {
         if (!"iceberg".equals(catalog.provider())
                 || !catalog.properties().containsKey("external_read_root")) return Optional.empty();
-        return Optional.of(new ExternalIcebergReadDiscovery() {
-            @Override
-            public Optional<ExternalIcebergReadSnapshot> find(ConnectorSession session, SchemaTableName table,
-                    ConnectorReadDiscovery.SelectCheck check) {
-                try {
-                    return readIcebergHint(catalog, session, table, check);
-                } catch (IOException failure) {
-                    throw new UncheckedIOException("Cannot reselect the original external Iceberg registry", failure);
-                }
-            }
+        return Optional.of(new FrozenDiscovery(catalog));
+    }
 
-            @Override
-            public ConnectorReadSelection bindDeclaration(ConnectorSession session, SchemaTableName table,
-                    ConnectorReadDiscovery.SelectCheck check, ExternalIcebergReadSnapshot selected) {
-                try {
-                    return readIcebergDeclaration(catalog, session, table, check, selected);
-                } catch (IOException failure) {
-                    throw new UncheckedIOException("Cannot bind the original external Iceberg declaration", failure);
-                }
+    private final class FrozenDiscovery implements ExternalIcebergReadDiscovery {
+        private final CatalogDescriptor catalog;
+
+        FrozenDiscovery(CatalogDescriptor catalog) { this.catalog = catalog; }
+
+        @Override
+        public Optional<ExternalIcebergReadSnapshot> find(ConnectorSession session, SchemaTableName table,
+                ConnectorReadDiscovery.SelectCheck check) {
+            try {
+                return readIcebergHint(catalog, session, table, check);
+            } catch (IOException failure) {
+                throw new UncheckedIOException("Cannot reselect the original external Iceberg registry", failure);
             }
-        });
+        }
+
+        @Override
+        public ExternalTableMetadataFormat.FrozenRead plan(ConnectorSession session, SchemaTableName table,
+                ConnectorReadDiscovery.SelectCheck check, ConnectorReadSelection selection,
+                SplitPlanningBudget budget) {
+            var frozen = find(session, table, check).orElseThrow(
+                    () -> new IllegalStateException("Missing original external Iceberg registration"));
+            if (selection.snapshotId().orElse(0) != frozen.snapshot()
+                    || !ExternalIcebergReadSnapshot.hasRegistration(selection, frozen.registrationSha256())) {
+                throw new SecurityException("External Iceberg registration changed before split planning");
+            }
+            TrustedExternalIcebergReadPlanning.Budget signed;
+            try (var artifact = acquireFormat(catalog.provider())) {
+                signed = resolvedBudget(frozen, artifact.requireIsolatedArtifactIdentity());
+            }
+            return readUnchecked(() -> planFrozenIcebergRead(catalog, session, table, check, frozen,
+                    selection.handle(), budget, signed.footerBytes(), signed.planningBytes()));
+        }
+
+        @Override
+        public ConnectorReadSelection bindDeclaration(ConnectorSession session, SchemaTableName table,
+                ConnectorReadDiscovery.SelectCheck check, ExternalIcebergReadSnapshot selected) {
+            try {
+                return readIcebergDeclaration(catalog, session, table, check, selected);
+            } catch (IOException failure) {
+                throw new UncheckedIOException("Cannot bind the original external Iceberg declaration", failure);
+            }
+        }
     }
 
     Optional<ExternalSourceRegistrationService> forCatalog(CatalogDescriptor catalog) {

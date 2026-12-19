@@ -270,6 +270,29 @@ task consumes the gathered rows through exchange inputs. It does not open
 those source files under the output allocation.
 Compaction and snapshot history require separate roles.
 
+## External Iceberg reads on OSS
+
+For a registered Iceberg v2 Parquet snapshot with mixed position and equality
+deletes, configure all three release proofs before issuing a SQL `SELECT`.
+
+* The Coordinator uses `--external-metadata-trust-key`, `--external-metadata-release`,
+  `--external-metadata-observation-budget` and `--external-iceberg-inventory-directory`
+  for registration. Keep the signed object inventory in a protected directory.
+* Supply `--external-iceberg-planning-release` under the same trust key. The
+  `ICEBERG_V161_OSS_READ_PLANNING` proof binds the registration digest and isolated
+  planner to separate declaration and planning byte limits. The footer limit
+  counts against the planning limit.
+* Install matching `ICEBERG_RETAINED_MIXED_READ` evidence for the external
+  registration and Worker identity using `--dataset-release` and
+  `--dataset-trust-key` on both roles. The Worker also checks
+  `--dataset-coordinator-artifact` against the signed release.
+
+Use authenticated tenancy and the internal mutual TLS file control listener.
+The Worker confirms the original task seal with the Coordinator before resolving
+OSS credentials. A changed registration, expired attempt, mismatched inventory
+or missing proof fails the read. Registration alone grants no execution rights.
+The external proof applies only to the original bounded READ task.
+
 ## Qualified Paimon compaction
 
 The distributed Paimon COMPACT deployment is opt-in through the Coordinator role

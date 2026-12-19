@@ -225,6 +225,39 @@ public class CatalogRegistry implements CatalogReadAccess {
                 check, selected);
     }
 
+    /** Plan the protected original registration without acquiring a mutable serving catalog. */
+    @Internal
+    public java.util.List<org.pangrova.connector.api.metadata.ConnectorSplit> planExternalIcebergRead(
+            org.pangrova.connector.api.metadata.table.QualifiedTableName key,
+            org.pangrova.connector.api.session.ConnectorSession session,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection,
+            org.pangrova.connector.api.metadata.SplitPlanningBudget budget) {
+        var owner = org.pangrova.connector.api.metadata.ConnectorMetadataScope.require(
+                session.getQueryAuthority().orElseThrow());
+        org.pangrova.connector.api.metadata.ConnectorReadDiscovery.SelectCheck check = (caller, table) -> {
+            if (!key.equals(table)) throw new SecurityException("External read table changed during planning");
+            owner.requireProtectedExternalRead(caller, table, selection);
+        };
+        check.require(session, key);
+        var descriptor = requireVisibleDescriptor(key.catalog(), session.getProperties().get("tenant_id"));
+        if (connectorHandleFactory == null) throw new IllegalStateException("Missing external Iceberg planner");
+        var discovery = connectorHandleFactory.externalIcebergReadDiscovery(descriptor).orElseThrow(
+                () -> new IllegalStateException("Selected Iceberg catalog no longer exposes its original role"));
+        var plan = discovery.plan(session,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName(key.schema(), key.table()),
+                check, selection, budget);
+        check.require(session, key);
+        var actual = plan.selection();
+        if (!selection.sourceIdentity().equals(actual.sourceIdentity())
+                || !selection.snapshotId().equals(actual.snapshotId())
+                || !selection.schemaIdentity().equals(actual.schemaIdentity())
+                || !descriptor.equals(requireVisibleDescriptor(
+                        key.catalog(), session.getProperties().get("tenant_id")))) {
+            throw new SecurityException("External Iceberg selection changed during planning");
+        }
+        return plan.splits();
+    }
+
     /** Only the trusted selected-source qualifier may inspect a verified nonserving declaration. */
     @Internal
     public CatalogDescriptor requireRetainedSourceDescriptor(String name, String tenant) {

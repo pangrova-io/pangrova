@@ -6,6 +6,7 @@ import org.pangrova.worker.jni.OrdinaryFileTransport;
 
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
+import org.pangrova.protocol.catalog.IcebergMixedReadQualification;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -479,6 +480,36 @@ public final class RemoteTaskStatusReporter implements TaskStatusReporter, AutoC
                         "Original durable official index proof did not confirm its exact command");
             }
         });
+    }
+
+    /** The private proof is scoped to this original task and must complete before its own deadline. */
+    public void requireExternalIcebergProof(org.pangrova.protocol.v2.TaskAdmissionSealRequest seal) {
+        var file = fileTransport;
+        long remaining = seal.getDeadlineEpochMs() - System.currentTimeMillis();
+        if (file == null || progressClosed || internalAuthSecret == null || internalAuthSecret.isBlank()
+                || remaining <= 0 || seal.getSerializedSize() > IcebergMixedReadQualification.MAXIMUM_SEAL_BYTES
+                || file.client().httpClient().followRedirects() != HttpClient.Redirect.NEVER) {
+            throw new IllegalStateException("No live external Iceberg private proof transport");
+        }
+        var request = postRequest(file.origin() + IcebergMixedReadQualification.EXTERNAL_PROOF_PATH,
+                HttpRequest.BodyPublishers.ofByteArray(seal.toByteArray()))
+                .timeout(Duration.ofMillis(remaining)).build();
+        var pending = file.client().httpClient().sendAsync(request, HttpResponse.BodyHandlers.discarding());
+        try {
+            var reply = pending.get(remaining, TimeUnit.MILLISECONDS);
+            if (reply.statusCode() != java.net.HttpURLConnection.HTTP_NO_CONTENT
+                    || !request.uri().equals(reply.uri()) || progressClosed || fileTransport != file
+                    || System.currentTimeMillis() >= seal.getDeadlineEpochMs()) {
+                throw new IllegalStateException("Original external Iceberg READ was not confirmed");
+            }
+        } catch (InterruptedException interrupted) {
+            pending.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted external Iceberg proof", interrupted);
+        } catch (ExecutionException | TimeoutException failure) {
+            pending.cancel(true);
+            throw new IllegalStateException("Unavailable external Iceberg proof", failure);
+        }
     }
 
     /** The same registered transport, independent Iceberg original metadata port. */

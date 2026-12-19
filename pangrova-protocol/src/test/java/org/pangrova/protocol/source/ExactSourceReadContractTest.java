@@ -539,6 +539,10 @@ class ExactSourceReadContractTest {
                 java.util.Set.of(IcebergMixedReadQualification.externalCohort(external, tenant, worker)),
                 "a".repeat(64), "b".repeat(64));
 
+        assertThat(externalRole.hasExternalCohorts()).isTrue();
+        assertThat(managedRole.hasExternalCohorts()).isFalse();
+        assertThatCode(() -> CanonicalTaskRequests.validateForAdmission(request.build()))
+                .doesNotThrowAnyException();
         assertThat(externalRole.requireOriginalExternalTask(request.build(), worker)).isEqualTo(external);
         assertThat(externalRole.supports(managed, tenant, worker)).isFalse();
         assertThat(managedRole.supportsExternal(external, tenant, worker)).isFalse();
@@ -560,6 +564,8 @@ class ExactSourceReadContractTest {
                 .hasMessageContaining("accepted Worker cohort");
         var combined = request.clone().addSplits(managed);
         combined.getResourceGrantBuilder().setObjectStoreReadBytes(6 * SIZE);
+        assertThatThrownBy(() -> CanonicalTaskRequests.validateForAdmission(combined.build()))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> externalRole.requireOriginalExternalTask(combined.build(), worker))
                 .hasMessageContaining("original retained source");
     }

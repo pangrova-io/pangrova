@@ -1466,6 +1466,16 @@ public final class CoordinatorBootstrap {
                 tracker::getTaskRequest, tracker::getWorkerForTask));
     }
 
+    java.util.Optional<org.pangrova.server.coordinator.http.endpoint.ExternalIcebergIssuedReadProofResource
+            .OriginalRead> externalIcebergProof() {
+        if (icebergMixedRead == null || !icebergMixedRead.hasExternalCohorts()) return java.util.Optional.empty();
+        if (releasePolicies.externalMetadata().readPlanning().isEmpty()) {
+            throw new IllegalStateException("External Iceberg reads require signed frozen planning");
+        }
+        var verifier = query.externalIcebergVerifier(icebergMixedRead, externalMetadataControl().orElseThrow());
+        return java.util.Optional.of(verifier::requireOriginal);
+    }
+
     DataSource metadataDataSource() { return metadataDataSource; }
     QueryBootstrap.DatasetQualificationServices datasetQualificationServices() {
         return query.datasetQualificationServices();

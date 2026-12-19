@@ -23,9 +23,11 @@ import java.util.Objects;
 @Path(ExternalIcebergIssuedReadProofResource.PATH)
 @Consumes(TaskStatusWire.MEDIA_TYPE)
 public final class ExternalIcebergIssuedReadProofResource {
-    public static final String PATH = "/v1/task/external-iceberg-read/proof";
+    public static final String PATH =
+            org.pangrova.protocol.catalog.IcebergMixedReadQualification.EXTERNAL_PROOF_PATH;
     private static final String TLS_CERTIFICATES = "jakarta.servlet.request.X509Certificate";
-    private static final int MAX_SEAL_BYTES = 64 * 1024;
+    private static final int MAX_SEAL_BYTES =
+            org.pangrova.protocol.catalog.IcebergMixedReadQualification.MAXIMUM_SEAL_BYTES;
     private final int privatePort;
     private final RegisteredWorkerCertificates enrollment;
     private final OriginalRead verifier;

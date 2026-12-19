@@ -98,16 +98,15 @@ class OrdinaryFileDeploymentTest {
                 originalAttempt.set(attempt);
                 return Optional.empty();
             });
-            var control = OrdinaryFileDeployment.control(OrdinaryFileDeployment.readRoster(file), endpoint, registered,
-                    new CoordinatorBootstrapConfig.WorkerHealthConfig(60_000, 120_000, 1_000), exchange,
-                    Optional.empty(), Optional.empty(), Optional.of(multipart));
             var delivered = new AtomicReference<TaskAdmissionSealRequest>();
             ExternalIcebergIssuedReadProofResource.OriginalRead proof = (peer, seal) -> {
                 assertThat(peer).isEqualTo(worker.registrationIdentity());
                 delivered.set(seal); // Fixture proves routing only, not original task/role/registry qualification.
             };
-            var selectedControl = enableProof ? new CoordinatorHttpServer.FileControl(
-                    control.port(), control.tls(), control.custody(), Optional.of(proof)) : control;
+            var selectedControl = OrdinaryFileDeployment.control(OrdinaryFileDeployment.readRoster(file),
+                    endpoint, registered, new CoordinatorBootstrapConfig.WorkerHealthConfig(60_000, 120_000, 1_000),
+                    exchange, Optional.empty(), Optional.empty(), Optional.of(multipart),
+                    enableProof ? Optional.of(proof) : Optional.empty());
             var context = new CoordinatorHttpServerContext(receiver, null, null, auth, null, null,
                     null, null, null, null, token, null, null, null, null, null, null, null, null, null, null, null, null);
             var server = new CoordinatorHttpServer(new InetSocketAddress("localhost", 0), context,
@@ -170,7 +169,7 @@ class OrdinaryFileDeploymentTest {
                 assertThat(delivered.get()).isNull();
                 assertThat(http.send(callback, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(403);
                 assertThat(originalAttempt.get()).isNull();
-                assertThat(control.custody().verifiedPeers().apply(client)).isEmpty();
+                assertThat(selectedControl.custody().verifiedPeers().apply(client)).isEmpty();
             } finally {
                 server.stop();
             }
