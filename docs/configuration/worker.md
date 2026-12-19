@@ -242,7 +242,7 @@ expose it only to Coordinator nodes. A nonzero port without transport TLS is
 rejected during configuration.
 
 The same private listener hosts qualified Lance compaction planning and
-finalization. On those Workers, leaving all `worker.file.*` settings unset
+finalization. On those Workers, keeping the packaged `worker.file.*` defaults
 starts the listener without installing COPY stage endpoints. If you also
 configure FILE storage, supply the staging root and a managed COPY provider.
 

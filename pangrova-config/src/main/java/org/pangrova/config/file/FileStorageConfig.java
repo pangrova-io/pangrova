@@ -65,6 +65,15 @@ public record FileStorageConfig(Map<String, String> properties) {
                 .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, Map.Entry::getValue));
     }
 
+    /** Packaged YAML includes empty provider keys and tuning defaults even with FILE disabled. */
+    public boolean hasStorageSettings() {
+        return FileStorageOptions.all().stream().anyMatch(option -> {
+            var value = properties.get(option.key().substring("worker.".length()));
+            return value != null && !value.isBlank()
+                    && (!option.hasDefaultValue() || !value.equals(option.defaultValue().toString()));
+        });
+    }
+
     public Optional<String> stagingRoot() {
         return Optional.ofNullable(properties.get("file.storage-staging-root")).filter(s -> !s.isBlank());
     }

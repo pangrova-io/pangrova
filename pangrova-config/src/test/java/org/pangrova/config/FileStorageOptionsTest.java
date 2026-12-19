@@ -39,6 +39,7 @@ class FileStorageOptionsTest {
         var source = PangrovaConfiguration.fromYaml(Map.of("worker.copy.task-tls-port", "8443"));
         assertThat(FileStorageConfig.from(source)).isEqualTo(FileStorageConfig.unconfigured());
         var partial = PangrovaConfiguration.fromYaml(Map.of("worker.file.storage.s3.region", "us-east-1"));
+        assertThat(FileStorageConfig.from(partial).hasStorageSettings()).isTrue();
         assertThat(FileStorageConfig.from(partial).properties()).containsEntry("file.storage.s3.region", "us-east-1");
     }
 
@@ -71,6 +72,7 @@ class FileStorageOptionsTest {
         var storage = FileStorageConfig.from(PangrovaConfiguration.fromYaml(values));
         assertThat(storage.providerProperties()).containsEntry("file.storage-backend", "")
                 .containsEntry("file.storage.s3.prefix", "pangrova/ai-files");
+        assertThat(storage.hasStorageSettings()).isFalse();
         assertThat(storage.stageImportMaxBytes()).isEqualTo(5L * 1024 * 1024 * 1024);
     }
 

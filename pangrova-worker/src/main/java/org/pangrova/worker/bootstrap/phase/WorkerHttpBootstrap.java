@@ -162,7 +162,7 @@ public final class WorkerHttpBootstrap {
         if (exact.isEmpty()) {
             // The private task listener also hosts the original Lance planner and finalizer.
             // An installed maintenance role does not authorize COPY or imply a FILE store.
-            if (config.fileStorageConfig().properties().isEmpty()
+            if (!config.fileStorageConfig().hasStorageSettings()
                     && (refs.lanceFinalization().isPresent() || refs.lanceRecordedPlanning().isPresent())) {
                 return null;
             }

@@ -728,7 +728,8 @@ public final class ControlledTableMaintenance {
         var fresh = WorkerCompactionStatement.lookup(source.metadata(), source.session(), current);
         if (fresh == null) throw missingMaintenanceTarget(source.name());
         var rebound = WorkerCompactionStatement.bind(catalogs, control,
-                new WorkerCompactionStatement.Source(source.name(), current, source.metadata(), source.session(), fresh),
+                new WorkerCompactionStatement.Source(source.name(), current, source.metadata(),
+                        source.session(), fresh),
                 selected.operation(), selected.mode(), requireActive).orElseThrow();
         if (!selected.version().equals(rebound.version()) || !selected.physical().equals(rebound.physical())) {
             throw new IllegalStateException("Worker compaction physical source changed during observation");

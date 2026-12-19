@@ -126,7 +126,9 @@ class WorkerHttpBootstrapTest {
                 defaults.heartbeatIntervalMs(), false, null, defaults.resourceConfig(),
                 defaults.resultRetentionSeconds(), false, defaults.registrationRetryConfig(), "localhost", "fixture",
                 defaults.shuffleMode(), defaults.cacheConfig(), "localhost", "localhost",
-                NativeFunctionConfig.DISABLED, tls, defaults.admissionStateDirectory(), FileStorageConfig.unconfigured());
+                NativeFunctionConfig.DISABLED, tls, defaults.admissionStateDirectory(),
+                FileStorageConfig.from(org.pangrova.config.PangrovaConfiguration.fromYaml(
+                        Map.of("worker.file.storage-backend", "", "worker.file.storage-staging-root", ""))));
         var refs = new WorkerComponentRefs();
         assertThatThrownBy(() -> WorkerHttpBootstrap.copyStageLeases(configured, refs))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("requires a staging root");
