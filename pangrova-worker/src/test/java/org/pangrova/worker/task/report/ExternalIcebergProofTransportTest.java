@@ -65,7 +65,7 @@ class ExternalIcebergProofTransportTest {
                             seal.toBuilder().setDeadlineEpochMs(1).build())).isInstanceOf(IllegalStateException.class);
                     assertThat(count.get()).isZero();
                     assertThatThrownBy(() -> reporter.requireExternalIcebergProof(seal))
-                            .isInstanceOf(IllegalStateException.class).hasMessageContaining("was not confirmed");
+                            .isInstanceOf(IllegalStateException.class).hasMessageContaining("was not confirmed (HTTP 403)");
                     assertThat(received.get()).containsExactly(seal.toByteArray());
                     status.set(204);
                     reporter.requireExternalIcebergProof(seal);

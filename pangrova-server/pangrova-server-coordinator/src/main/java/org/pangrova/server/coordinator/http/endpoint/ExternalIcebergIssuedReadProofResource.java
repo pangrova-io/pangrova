@@ -25,6 +25,8 @@ import java.util.Objects;
 public final class ExternalIcebergIssuedReadProofResource {
     public static final String PATH =
             org.pangrova.protocol.catalog.IcebergMixedReadQualification.EXTERNAL_PROOF_PATH;
+    private static final org.slf4j.Logger LOG =
+            org.slf4j.LoggerFactory.getLogger(ExternalIcebergIssuedReadProofResource.class);
     private static final String TLS_CERTIFICATES = "jakarta.servlet.request.X509Certificate";
     private static final int MAX_SEAL_BYTES =
             org.pangrova.protocol.catalog.IcebergMixedReadQualification.MAXIMUM_SEAL_BYTES;
@@ -100,9 +102,19 @@ public final class ExternalIcebergIssuedReadProofResource {
             verifier.requireOriginal(peer, seal);
             return Response.noContent().build();
         } catch (SecurityException forbidden) {
+            logRejection(seal, forbidden);
             return Response.status(Response.Status.FORBIDDEN).build();
         } catch (IllegalStateException | IllegalArgumentException unavailable) {
+            logRejection(seal, unavailable);
             return Response.status(Response.Status.CONFLICT).build();
         }
+    }
+
+    private static void logRejection(TaskAdmissionSealRequest seal, RuntimeException failure) {
+        // Do not log the source URI, declaration, credentials or exception text.
+        var at = java.util.Arrays.stream(failure.getStackTrace())
+                .filter(site -> !"denied".equals(site.getMethodName())).findFirst().orElse(null);
+        LOG.warn("event=external_iceberg_proof_rejected taskId={} error={} site={}",
+                seal.getAttempt().getTaskId(), failure.getClass().getSimpleName(), at);
     }
 }

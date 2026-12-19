@@ -500,7 +500,8 @@ public final class RemoteTaskStatusReporter implements TaskStatusReporter, AutoC
             if (reply.statusCode() != java.net.HttpURLConnection.HTTP_NO_CONTENT
                     || !request.uri().equals(reply.uri()) || progressClosed || fileTransport != file
                     || System.currentTimeMillis() >= seal.getDeadlineEpochMs()) {
-                throw new IllegalStateException("Original external Iceberg READ was not confirmed");
+                throw new IllegalStateException("Original external Iceberg READ was not confirmed (HTTP "
+                        + reply.statusCode() + ")");
             }
         } catch (InterruptedException interrupted) {
             pending.cancel(true);
