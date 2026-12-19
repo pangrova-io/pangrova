@@ -36,6 +36,7 @@ public record OriginalSdkWriteQualification(ConnectorFormat format, Set<String> 
                 && Sha256Digests.isSha256Hex(token.substring(prefix.length()));
     }
 
+    /** Reject other providers before comparing the exact tenant and catalog revision. */
     public boolean supports(CatalogExecutionBinding catalog, String tenant) {
         if (!format.connectorId().equals(catalog.getConnectorProvider())) {
             throw new IllegalArgumentException("Wrong provider for signed SDK writer");

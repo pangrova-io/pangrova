@@ -58,16 +58,19 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     sdk.initialize("lake", catalog.properties());
                     sdk.createNamespace(Namespace.of("db"));
                 }
-                java.sql.SQLException refusal;
-                try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-                    refusal = org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
-                            () -> sql.execute(CREATE));
-                    assertThat(refusal.getMessage()).contains("createTable not supported");
-                }
-                processes.enrollIcebergWrites("lake", Files.writeString(
-                        reports.resolve("unqualified-create.txt"), refusal.getMessage()));
-                var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
+                // Ordinary Iceberg DDL is available without the issued-write role. It cannot
+                // mint the managed original write parent used by the new writer.
                 var reads = new JdbcIcebergOriginalWriteReads(db);
+                var ordinary = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "ordinary"));
+                try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                    sql.execute(CREATE.replace("db.docs", "db.ordinary"));
+                }
+                var refusal = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                        () -> reads.parent(catalog.deployment(), ordinary, OptionalLong.empty()));
+                assertThat(refusal.getMessage()).contains("No original accepted Iceberg write parent");
+                processes.enrollIcebergWrites("lake", Files.writeString(
+                        reports.resolve("ordinary-create.txt"), refusal.getMessage()));
+                var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
                 processes.command(CREATE, ResultProtocol.GRPC_TLS);
                 var empty = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                 assertThat(empty.initial()).isTrue();
