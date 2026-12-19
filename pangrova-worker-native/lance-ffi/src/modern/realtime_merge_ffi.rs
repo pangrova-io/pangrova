@@ -181,9 +181,9 @@ pub(crate) unsafe extern "C" fn lance_ffi_realtime_merge_begin_transfer(stage: *
 #[no_mangle]
 pub(crate) unsafe extern "C" fn lance_ffi_realtime_merge_close(stage: *mut LanceCRealtimeMergeStage) -> i32 {
     ffi(-1, || {
-        if stage.is_null() { return Err("Missing realtime merge owner".into()); }
-        let held = unsafe { Box::from_raw(stage) };
+        let held = unsafe { stage.as_ref() }.ok_or("Missing realtime merge owner")?;
         held.candidate.retire().map_err(|error| error.to_string())?;
+        drop(unsafe { Box::from_raw(stage) });
         Ok(0)
     })
 }
@@ -330,7 +330,9 @@ fn exercise_ffi(selection: Vec<u8>, deadline: u64, committed: [u8; 32], data: Ve
     };
     let task = lance_ffi_selected_read_task_open(deadline, MAX_EVENT_ROWS, 4 << 20, 4 << 20);
     assert!(!task.is_null());
-    let parent = CString::new(std::env::temp_dir().to_string_lossy().as_bytes()).unwrap();
+    let spill = std::env::temp_dir().join(format!("realtime-merge-{uuid}"));
+    std::fs::create_dir(&spill).unwrap();
+    let parent = CString::new(spill.to_string_lossy().as_bytes()).unwrap();
     let mut bytes = data.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let mut callbacks = owners(&bytes, &closed);
     let mut summary = MaybeUninit::uninit();
@@ -373,7 +375,15 @@ fn exercise_ffi(selection: Vec<u8>, deadline: u64, committed: [u8; 32], data: Ve
     }
     assert_eq!(uploaded, output);
     assert_eq!(transfer(&summary.data_sha256), -1);
+    // Simulate an outstanding file reader. A failed close must keep the
+    // original spill alive after that reader joins, until the owner retries.
+    let reader = unsafe { (*stage).candidate.data.clone() };
+    assert_eq!(unsafe { lance_ffi_realtime_merge_close(stage) }, -1);
+    assert!(error().contains("data transfers have not joined"));
+    drop(reader);
+    assert_eq!(std::fs::read_dir(&spill).unwrap().count(), 1);
     assert_eq!(unsafe { lance_ffi_realtime_merge_close(stage) }, 0);
+    std::fs::remove_dir(&spill).unwrap();
     let receipts = [
         receipt(Provider::S3, &format!("_pangrova/prepared/{id}.manifest"), &manifest).encode_to_vec(),
         receipt(Provider::S3, &format!("_transactions/2-{uuid}.txn"), &transaction).encode_to_vec(),

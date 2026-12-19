@@ -599,7 +599,7 @@ int32_t lance_ffi_realtime_merge_read(LanceCRealtimeMergeStage* stage, uint64_t 
 // Exactly one rewind after the host has inspected all reserved content.
 int32_t lance_ffi_realtime_merge_begin_transfer(LanceCRealtimeMergeStage* stage,
     uint64_t size, const uint8_t (*digest)[32]);
-// Always consumes the handle, including a failed retirement.
+// Only success consumes the handle. On failure the original owner must retry local close only.
 int32_t lance_ffi_realtime_merge_close(LanceCRealtimeMergeStage* stage);
 // Append three fresh joined owners after the original roster. Receipts are
 // canonical LanceReadObjectReceipt bytes in manifest, transaction, data order.

@@ -71,7 +71,8 @@ class LanceRealtimeMergeStage final {
 
   void close() {
     requireLive();
-    if (lance_ffi_realtime_merge_close(stage_.release()) != 0) fail("close");
+    if (lance_ffi_realtime_merge_close(stage_.get()) != 0) fail("close");
+    (void)stage_.release();
   }
 
   static void observe(LanceCSelectedReadTask& task, const LanceCRealtimeMergeInput& request,
