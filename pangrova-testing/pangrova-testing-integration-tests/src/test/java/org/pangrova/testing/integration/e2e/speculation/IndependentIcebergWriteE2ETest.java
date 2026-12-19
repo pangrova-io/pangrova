@@ -100,18 +100,27 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     var before = selected.parent();
                     Long[] expected = {17L, 19L, 20L, 21L, 22L, 23L};
                     verifySdk(endpoint, catalog.properties(), before, expected);
+                    verifySql(sql, "", expected);
+                    java.util.UUID run;
                     try (var receipt = sql.executeQuery("COMPACT lake.db.docs")) {
                         assertThat(receipt.next()).isTrue();
+                        run = java.util.UUID.fromString(receipt.getString("task_id"));
                         assertThat(receipt.getLong("files_compacted")).isEqualTo(5);
                         assertThat(receipt.getLong("files_produced")).isEqualTo(1);
                         assertThat(receipt.next()).isFalse();
                     }
                     var after = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                     assertThat(after.identity().sequence()).isEqualTo(before.identity().sequence() + 1);
-                    verifyCompaction(db, selected.controlTableId());
+                    verifyCompaction(db, selected.controlTableId(), run);
                     verifySdk(endpoint, catalog.properties(), after, expected);
                     verifySql(sql, "", expected);
                     verifySql(sql, " FOR VERSION AS OF " + before.identity().snapshot(), expected);
+                    try (var skipped = sql.executeQuery("COMPACT lake.db.docs")) {
+                        assertThat(skipped.next()).isFalse();
+                    }
+                    assertThat(reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent()).isEqualTo(after);
+                    verifyNoRewrite(db, selected.controlTableId());
+                    verifySdk(endpoint, catalog.properties(), after, expected);
                 }
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Iceberg write diagnostics at "
@@ -121,7 +130,26 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifyCompaction(javax.sql.DataSource db, java.util.UUID table) throws java.sql.SQLException {
+    private static void verifyNoRewrite(javax.sql.DataSource db, java.util.UUID table) throws java.sql.SQLException {
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
+                SELECT a.run_id, i.task_id FROM iceberg_compaction_admissions a
+                  JOIN table_control_maintenance_run r ON r.run_id=a.run_id
+                  LEFT JOIN compaction_group_worker_issuances i ON i.run_id=a.run_id
+                 WHERE r.table_id=? AND r.state='SKIPPED'
+                """)) {
+            statement.setObject(1, table);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString("task_id")).isNull();
+                org.slf4j.LoggerFactory.getLogger(IndependentIcebergWriteE2ETest.class).info(
+                        "Iceberg COMPACT run={} skipped without issuance", rows.getString("run_id"));
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
+    private static void verifyCompaction(javax.sql.DataSource db, java.util.UUID table, java.util.UUID run)
+            throws java.sql.SQLException {
         try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
                 SELECT a.run_id, i.task_id, i.worker_id, i.drained_at, r.state
                   FROM iceberg_compaction_admissions a
@@ -132,6 +160,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
             statement.setObject(1, table);
             try (var rows = statement.executeQuery()) {
                 assertThat(rows.next()).isTrue();
+                assertThat(rows.getObject("run_id", java.util.UUID.class)).isEqualTo(run);
                 assertThat(rows.getString("state")).isEqualTo("SUCCEEDED");
                 assertThat(rows.getObject("drained_at")).isNotNull();
                 org.slf4j.LoggerFactory.getLogger(IndependentIcebergWriteE2ETest.class).info(
