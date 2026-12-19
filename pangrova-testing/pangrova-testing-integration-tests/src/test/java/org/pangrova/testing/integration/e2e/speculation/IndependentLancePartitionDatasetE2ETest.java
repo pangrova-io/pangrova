@@ -269,12 +269,13 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
             reports.put(role, report);
         }
         var ports = processes.restartWithIndexedLanceCompaction(CATALOG, reports);
-        processes.command("COMPACT " + SOURCE, FLIGHT);
-        return verifyOriginalBtreeCompactionReceipt(processes.metadataDataSource(), indexedVersion + 1, ports);
+        var receipt = processes.query("COMPACT " + SOURCE, FLIGHT);
+        return verifyOriginalBtreeCompactionReceipt(processes.metadataDataSource(), indexedVersion + 1, ports,
+                receipt.output());
     }
 
     private static AcceptedBtreeRemap verifyOriginalBtreeCompactionReceipt(DataSource database, long version,
-            IndependentLocalProcesses.CompactionPorts ports) throws Exception {
+            IndependentLocalProcesses.CompactionPorts ports, String output) throws Exception {
         try (var connection = database.getConnection(); var query = connection.prepareStatement("""
                 SELECT r.run_id, encode(m.manifest_sha256, 'hex') AS manifest_digest,
                        encode(m.exact_objects_sha256, 'hex') AS objects_digest,
@@ -317,6 +318,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 assertThat(row.next()).isTrue();
                 assertThat(URI.create(row.getString("producer_endpoint")).getPort()).isEqualTo(ports.producer());
                 assertThat(URI.create(row.getString("observer_endpoint")).getPort()).isEqualTo(ports.observer());
+                assertThat(output).contains(row.getString("run_id"));
                 var successor = UUID.fromString(row.getString("successor"));
                 assertThat(row.getString("reserved_segment")).isEqualTo(successor.toString());
                 int members = row.getInt("reserved_members");

@@ -61,13 +61,14 @@ public final class PackagedLanceOssCompactionQualification {
                         LanceIndexedCompactionFixtureManifest.Cohort.ORDINARY_OSS);
                 assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
                         processes.pid("local-worker-2"), ProcessHandle.current().pid())).hasSize(4);
-                processes.command("COMPACT lake.db.docs", ResultProtocol.GRPC_TLS);
+                var first = processes.query("COMPACT lake.db.docs", ResultProtocol.GRPC_TLS);
                 var terminal = acceptedRun(processes.metadataDataSource(), input.current().version() + 1, ports);
+                assertThat(first.output()).contains(terminal.toString());
                 var status = processes.query("CALL lake.system.compaction_status('db.docs','" + terminal + "')",
                         ResultProtocol.GRPC_TLS);
                 assertThat(status.output()).contains(terminal.toString(), "SUCCEEDED");
-                processes.command("COMPACT lake.db.docs", ResultProtocol.GRPC_TLS);
-                verifySuccessorRun(processes, terminal, input.current().version() + 1, ports);
+                var next = processes.query("COMPACT lake.db.docs", ResultProtocol.GRPC_TLS);
+                verifySuccessorRun(processes, terminal, input.current().version() + 1, ports, next.output());
                 verifyHistoricalVersions(input, wire);
                 OrdinaryPublicationNativeQualification.reopenHistoricalCompactionInput(
                         processes.metadataDataSource(), root, ca, wire.endpoint(), input);
@@ -127,7 +128,7 @@ public final class PackagedLanceOssCompactionQualification {
     }
 
     private static void verifySuccessorRun(IndependentLocalProcesses processes, UUID first, long firstVersion,
-            IndependentLocalProcesses.CompactionPorts ports) throws Exception {
+            IndependentLocalProcesses.CompactionPorts ports, String output) throws Exception {
         var database = processes.metadataDataSource();
         UUID runId;
         String state;
@@ -155,6 +156,7 @@ public final class PackagedLanceOssCompactionQualification {
                 assertThat(row.next()).isFalse();
             }
         }
+        assertThat(output).contains(runId.toString());
         if ("SUCCEEDED".equals(state)) {
             assertThat(acceptedRun(database, firstVersion + 1, ports)).isEqualTo(runId);
         }
