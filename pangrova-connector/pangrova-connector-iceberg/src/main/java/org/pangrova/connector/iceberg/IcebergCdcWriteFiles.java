@@ -130,6 +130,6 @@ final class IcebergCdcWriteFiles {
         mutation.deletes().forEach(delta::addDeletes);
         IcebergDistributedCommitMarker.apply(delta, context);
         IcebergSnapshotDeclarations.apply(delta, handle);
-        delta.commit();
+        IcebergWriteCommitter.commitSnapshot(delta, handle);
     }
 }

@@ -14,6 +14,7 @@ import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotUpdate;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
@@ -324,7 +325,7 @@ final class IcebergWriteCommitter {
         files.forEach(append::appendFile);
         IcebergDistributedCommitMarker.apply(append, context);
         IcebergSnapshotDeclarations.apply(append, handle);
-        append.commit();
+        commitSnapshot(append, handle);
     }
 
     private void commitAtomicOverwrite(Table icebergTable,
@@ -348,7 +349,43 @@ final class IcebergWriteCommitter {
         var overwrite = IcebergOverwriteCommit.build(table, handle, files);
         IcebergDistributedCommitMarker.apply(overwrite, context);
         IcebergSnapshotDeclarations.apply(overwrite, handle);
-        overwrite.commit();
+        commitSnapshot(overwrite, handle);
+    }
+
+    static void commitSnapshot(SnapshotUpdate<?> update, IcebergOutputTableHandle handle) {
+        if (!handle.requiresOriginalSdkPublication()) {
+            update.commit();
+            return;
+        }
+        // Filtering manifests can itself create replacement manifests. Both pools must respect
+        // the single full-file draft reservation held by this candidate's FileIO.
+        var manifests = new CommitThreadExecutor();
+        try {
+            update.scanManifestsWith(manifests);
+            update.writeManifestsWith(manifests, 1);
+            update.commit();
+        } finally {
+            manifests.shutdown();
+        }
+    }
+
+    /** Iceberg accepts an ExecutorService. Keep all submissions on the owning commit thread. */
+    private static final class CommitThreadExecutor extends java.util.concurrent.AbstractExecutorService {
+        private final Thread owner = Thread.currentThread();
+        private volatile boolean closed;
+
+        @Override public void execute(Runnable command) {
+            if (closed || Thread.currentThread() != owner) {
+                throw new java.util.concurrent.RejectedExecutionException("Outside the Iceberg commit owner");
+            }
+            command.run();
+        }
+
+        @Override public void shutdown() { closed = true; }
+        @Override public List<Runnable> shutdownNow() { shutdown(); return List.of(); }
+        @Override public boolean isShutdown() { return closed; }
+        @Override public boolean isTerminated() { return closed; }
+        @Override public boolean awaitTermination(long timeout, java.util.concurrent.TimeUnit unit) { return closed; }
     }
 
     private void commitAtomicDelete(Table icebergTable,

@@ -213,7 +213,10 @@ To enable original Iceberg SDK writes on a serving JDBC catalog, configure
 `--iceberg-write-trust-key`, `--iceberg-write-release` and
 `--iceberg-write-drafts` on the Coordinator and each participating Worker.
 Use absolute paths and an existing writable draft directory dedicated to
-each process and format. Allow 1 GiB per task for the draft spool. The
+each process and format. Allow 1 GiB per task for the draft spool.
+The Coordinator processes manifests serially within each original SDK
+commit. An overwrite can replace files from multiple prior appends
+without reserving a second full spool for the same commit. The
 deployment requires isolated connectors, durable metadata, authenticated
 tenancy, HA and registered file custody over mTLS.
 
