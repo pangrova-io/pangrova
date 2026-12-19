@@ -232,9 +232,10 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     assertThat(rows.getLong(1)).isEqualTo(expectedScores.get(probeId));
                     assertThat(rows.next()).isFalse();
                 }
+                var clients = verifyScalarClients(processes, probeId, expectedScores.get(probeId));
                 assertThat(reader.forwardingFailures()).isEmpty();
                 assertThat(peer.forwardingFailures()).isEmpty();
-                verifySelectedIndex(reader, peer, db, selected, "id", List.of(), remappedSegment, probeId);
+                verifySelectedIndex(reader, peer, db, selected, "id", clients, remappedSegment, probeId);
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Lance B-tree diagnostics retained at "
@@ -818,6 +819,33 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         await("unconsumed Native partition endpoint closes and drains").atMost(Duration.ofSeconds(60))
                 .untilAsserted(() -> assertThat(IndependentPaimonDatasetSnapshotE2ETest.readState(
                         processes.metadataDataSource(), ProcessSecurityAuthority.TENANT, readId)).isEqualTo("DRAINED"));
+    }
+
+    private static List<String> verifyScalarClients(IndependentLocalProcesses processes, long probeId,
+            long expected) throws Exception {
+        String sql = "SELECT score FROM " + SOURCE + " WHERE id = ?";
+        List<Object> bindings = List.of(probeId);
+        var ids = new ArrayList<String>();
+        long deadline = System.currentTimeMillis() + Duration.ofMinutes(1).toMillis();
+        try (var http = processes.coordinatorClientBuilder().build()) {
+            var read = http.beginQuery(sql, bindings, Map.of());
+            ids.add(read.submission().queryId());
+            try (var rows = http.openResult(ProcessQueryResults.awaitResult(read, deadline), deadline)) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.value(0)).isEqualTo(expected);
+                assertThat(rows.next()).isFalse();
+            }
+        }
+        var cli = processes.requireSuccessfulExecution(
+                processes.executeSql(sql, FLIGHT, Duration.ofMinutes(1), Map.of(), bindings),
+                org.pangrova.common.enums.ResultDisposition.STREAM, FLIGHT);
+        ids.add(cli.queryId());
+        assertThat(IndependentLocalProcesses.outputRows(cli.output())).containsExactly(List.of(Long.toString(expected)));
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python != null) {
+            ids.add(processes.verifyInstalledSqlBinding(Path.of(python), sql, bindings, expected));
+        }
+        return ids;
     }
 
     private static List<String> verifySearchClients(IndependentLocalProcesses processes, String search,

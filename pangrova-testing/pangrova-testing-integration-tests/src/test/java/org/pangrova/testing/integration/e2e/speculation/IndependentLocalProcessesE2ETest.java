@@ -455,7 +455,7 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
                 ResultDisposition.STREAM, ResultProtocol.GRPC_TLS);
         assertThat(IndependentLocalProcesses.outputRows(cli.output())).containsExactly(List.of("45"));
         String python = System.getProperty("pangrova.e2e.dataset.python");
-        if (python != null) processes.verifyInstalledSqlBinding(java.nio.file.Path.of(python), sql);
+        if (python != null) processes.verifyInstalledSqlBinding(java.nio.file.Path.of(python), sql, parameters, 45);
         org.slf4j.LoggerFactory.getLogger(IndependentLocalProcessesE2ETest.class)
                 .info("Bound score HTTP={} CLI={} table={} expected=45", queryId, cli.queryId(), orders);
     }
