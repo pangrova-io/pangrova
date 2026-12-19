@@ -122,6 +122,64 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void qualitySqlDoesNotFollowAReusedTableName() throws Exception {
+        String name = "quality_reuse_" + UUID.randomUUID().toString().replace("-", "");
+        String table = "spec_catalog.default." + name;
+        String create = "CREATE TABLE " + table + " (id BIGINT)";
+        String define = "CREATE DATA QUALITY RULE positive ON " + table + " CHECK (id > 0) SEVERITY ERROR";
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            processes.command(create, ResultProtocol.GRPC_TLS);
+            String previousTable;
+            long previousRule;
+            try (var rule = sql.executeQuery(define)) {
+                assertThat(rule.next()).isTrue();
+                previousTable = rule.getString("table_id");
+                previousRule = rule.getLong("rule_id");
+            }
+            processes.command("DROP TABLE " + table, ResultProtocol.GRPC_TLS);
+            processes.command(create, ResultProtocol.GRPC_TLS);
+            processes.command("INSERT INTO " + table + " VALUES (7),(-2)", ResultProtocol.GRPC_TLS);
+            for (String command : List.of("SHOW DATA QUALITY RULES ON ", "RUN DATA QUALITY CHECK ON ")) {
+                try (var rows = sql.executeQuery(command + table)) {
+                    assertThat(rows.next()).as(command + table).isFalse();
+                }
+            }
+
+            String currentTable;
+            long currentRule;
+            try (var rule = sql.executeQuery(define)) {
+                assertThat(rule.next()).isTrue();
+                currentTable = rule.getString("table_id");
+                currentRule = rule.getLong("rule_id");
+                assertThat(currentTable).isNotEqualTo(previousTable);
+                assertThat(currentRule).isNotEqualTo(previousRule);
+            }
+            try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
+                var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+                var snapshot = source.currentSnapshot();
+                List<Long> ids = new ArrayList<>();
+                try (var rows = org.apache.iceberg.data.IcebergGenerics.read(source)
+                        .useSnapshot(snapshot.snapshotId()).build()) {
+                    for (var row : rows) ids.add(row.get(0, Long.class));
+                }
+                assertThat(ids).containsExactlyInAnyOrder(7L, -2L);
+                var queryId = verifyQualityClient(sql, table, currentRule, currentTable, ids.size(),
+                        ids.stream().filter(id -> id <= 0).count());
+                try (var input = source.io().newInputFile(snapshot.manifestListLocation()).newStream()) {
+                    org.slf4j.LoggerFactory.getLogger(IndependentLocalProcessesE2ETest.class).info(
+                            "event=quality_reused_name_verified queryId={} previousTable={} tableId={} "
+                                    + "previousRule={} ruleId={} snapshot={} manifestSha256={}",
+                            queryId, previousTable, currentTable, previousRule, currentRule, snapshot.snapshotId(),
+                            org.pangrova.common.crypto.Sha256Digests.sha256Hex(input.readAllBytes()));
+                }
+            }
+        } catch (Exception | Error failure) {
+            failure.addSuppressed(new IllegalStateException("Quality diagnostics: " + processes.retainDiagnostics()));
+            throw failure;
+        }
+    }
+
+    @Test
     void qualitySqlUsesIndependentNativeWorkersAndReopensRulesAgainstTheSdkOracle() throws Exception {
         String name = "quality_rows_" + UUID.randomUUID().toString().replace("-", "");
         String tableName = "spec_catalog.default." + name;

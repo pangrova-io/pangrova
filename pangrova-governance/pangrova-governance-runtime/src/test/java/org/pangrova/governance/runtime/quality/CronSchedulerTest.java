@@ -319,7 +319,9 @@ class CronSchedulerTest {
         assertThat(executed).hasValue(1);
         var rescheduled = withTimerBinding(scheduled, "30 * * * *", scheduled.executionIdentity(), table);
         store.saveRule(rescheduled);
-        assertThat(handler.handleRunRule(rescheduled.ruleId(), rescheduled.executionIdentity(), table)).isPresent();
+        assertThat(handler.handleRunCheck(() -> new GovernanceStatementHandler.RuleScope(
+                rescheduled.catalogName(), rescheduled.schemaName(), rescheduled.tableName(),
+                table, rescheduled.executionIdentity()))).hasSize(1);
         assertThat(executed).hasValue(2);
     }
 

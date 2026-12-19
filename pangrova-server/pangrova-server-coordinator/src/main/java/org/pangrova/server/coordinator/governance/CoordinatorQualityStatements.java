@@ -8,6 +8,7 @@ import org.pangrova.governance.api.quality.DataQualityRule;
 import org.pangrova.governance.api.quality.QualityExecutionIdentity;
 import org.pangrova.governance.api.quality.QualityReadRequest;
 import org.pangrova.governance.runtime.GovernanceContext;
+import org.pangrova.governance.runtime.quality.GovernanceStatementHandler.RuleScope;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.parser.api.ast.statement.DataQualityStatement;
 import org.pangrova.parser.format.AstPrinter;
@@ -20,7 +21,6 @@ import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.tenant.ResolvedTenantContext;
 import org.pangrova.security.tenant.TenantResolver;
-import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.types.value.ColumnValue;
@@ -78,7 +78,7 @@ public final class CoordinatorQualityStatements {
         var rule = new DataQualityRule(RULE_IDS.nextLong(1L, Long.MAX_VALUE),
                 statement.ruleName(), target.catalog(), target.schema(), target.table(), expression,
                 Severity.valueOf(statement.severity()), statement.message().orElse(null), true,
-                statement.schedule().orElse(null), now, now, identity(context.session()), target.tableId());
+                statement.schedule().orElse(null), now, now, target.owner(), target.tableId());
         governance.statementHandler().handleCreateRule(rule);
         governance.cronScheduler().scheduleRule(rule);
         return rules(List.of(rule), StatementCategory.DDL);
@@ -86,27 +86,22 @@ public final class CoordinatorQualityStatements {
 
     private StatementResult show(DataQualityStatement.Show statement, StatementExecutionContext context) {
         var target = authorize(statement, context.session());
-        return rules(ownedRules(target, context.session()), StatementCategory.SHOW);
+        return rules(governance.statementHandler().handleShowRules(target), StatementCategory.SHOW);
     }
 
     private StatementResult run(DataQualityStatement.Run statement, StatementExecutionContext context) {
-        var target = authorize(statement, context.session());
-        var rows = ownedRules(target, context.session()).stream().filter(DataQualityRule::enabled).map(rule -> {
-            authorize(statement, context.session());
-            var result = governance.statementHandler()
-                    .handleRunRule(rule.ruleId(), identity(context.session()), target.tableId())
-                    .orElseThrow(() -> new IllegalStateException("Quality rule changed before the requested check"));
-            return TypedRow.builder().putLong("rule_id", result.ruleId()).putString("rule_name", result.ruleName())
-                    .putString("table_id", result.tableId().toString())
-                    .put("passed", new ColumnValue.BooleanValue(result.passed()))
-                    .putLong("total_rows", result.totalRows()).putLong("failed_rows", result.failedRows())
-                    .putLong("execution_time_ms", result.executionTimeMs())
-                    .putString("error_message", result.errorMessage()).build();
-        }).toList();
+        var rows = governance.statementHandler().handleRunCheck(() -> authorize(statement, context.session()))
+                .stream().map(result -> TypedRow.builder()
+                        .putLong("rule_id", result.ruleId()).putString("rule_name", result.ruleName())
+                        .putString("table_id", result.tableId().toString())
+                        .put("passed", new ColumnValue.BooleanValue(result.passed()))
+                        .putLong("total_rows", result.totalRows()).putLong("failed_rows", result.failedRows())
+                        .putLong("execution_time_ms", result.executionTimeMs())
+                        .putString("error_message", result.errorMessage()).build()).toList();
         return new StatementResult(rows, CHECK_COLUMNS, null, StatementCategory.MAINTENANCE, CHECK_TYPES);
     }
 
-    private TableControlRecord authorize(DataQualityStatement statement, QuerySession session) {
+    private RuleScope authorize(DataQualityStatement statement, QuerySession session) {
         PermissionChecker.check(statement, session, access);
         if (tenants == null) throw new AccessDeniedException("Quality SQL requires tenant resolution");
         var resolved = tenants.resolve(session.userIdentity()).filter(ResolvedTenantContext::isActive)
@@ -114,17 +109,10 @@ public final class CoordinatorQualityStatements {
                         new AccessDeniedException("Quality SQL requires current active tenant membership"));
         var target = StatementTableTargets.resolve(statement, session);
         catalogs.requireVisibleDescriptor(target.catalog(), resolved.tenantId());
-        return catalogs.tableGovernance().requireAssignableTable(target.catalog(), target.schema(), target.table());
-    }
-
-    private List<DataQualityRule> ownedRules(TableControlRecord table, QuerySession session) {
-        var owner = identity(session);
-        return governance.statementHandler().handleShowRules(table.catalog(), table.schema(), table.table()).stream()
-                .filter(rule -> owner.equals(rule.executionIdentity())).toList();
-    }
-
-    private static QualityExecutionIdentity identity(QuerySession session) {
-        return new QualityExecutionIdentity(session.userIdentity().principal(), session.tenantId());
+        var table = catalogs.tableGovernance().requireAssignableTable(
+                target.catalog(), target.schema(), target.table());
+        return new RuleScope(table.catalog(), table.schema(), table.table(), table.tableId(),
+                new QualityExecutionIdentity(session.userIdentity().principal(), resolved.tenantId()));
     }
 
     private static StatementResult rules(List<DataQualityRule> rules, StatementCategory category) {

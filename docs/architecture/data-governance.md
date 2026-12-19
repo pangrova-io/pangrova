@@ -35,8 +35,8 @@ UUID currently found at its name is not a supported migration.
 These ownership checks do not qualify actual data evaluation or candidate-write
 validation. Production bootstrap rejects attempted checks without an authorized
 data-plane query runner; definition validity cannot produce a passing result.
-Supplying the Native runner and validating the actual write candidate remain open
-implementation requirements.
+The installed Native runner reads committed data. Validation against an unpublished
+write candidate remains open.
 
 ## Quality read contract and execution identity
 
@@ -45,6 +45,13 @@ disables definitions without an execution subject; an authorized administrative
 operation must assign that subject before re-enabling them. The store persists
 replacement identities across restarts. An identity is not an authorization grant:
 the execution adapter must recheck current privileges and policies.
+
+`SHOW DATA QUALITY RULES` and `RUN DATA QUALITY CHECK` select only rules owned
+by the current principal in the active tenant. The authorized catalog, schema,
+table name and stable table UUID must match each selected rule. Before each
+manual check the coordinator repeats authorization and reloads that rule by ID.
+A changed target, owner or definition stops the statement before that rule runs.
+Results of earlier completed checks remain in the audit history.
 
 `QualityReadRequest` carries catalog, schema, table, stable table UUID, predicate and COUNTS/SAMPLES
 separately. The integration-test fixture `QualityReadSql`
