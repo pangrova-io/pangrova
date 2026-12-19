@@ -75,7 +75,8 @@ public final class JdbcQualityRuleStore implements IdentityQualityRuleStore {
             "SELECT * FROM quality_rules WHERE enabled = TRUE";
 
     private static final String SQL_DELETE_RULE =
-            "DELETE FROM quality_rules WHERE rule_id = ?";
+            "DELETE FROM quality_rules WHERE rule_id=? AND table_id IS NOT DISTINCT FROM ? "
+                    + "AND rule_name=? AND execution_principal=? AND execution_tenant=? AND updated_at=?";
 
     private static final String SQL_INSERT_RESULT =
             "INSERT INTO quality_check_results (result_id, rule_id, rule_name, table_name, "
@@ -248,16 +249,19 @@ public final class JdbcQualityRuleStore implements IdentityQualityRuleStore {
         }
     }
 
-    /**
-     * Deletes a quality rule by its ID.
-     *
-     * @param ruleId the rule identifier
-     * @return {@code true} if a rule was deleted, {@code false} if no rule existed
-     */
-    public boolean deleteRule(long ruleId) {
+    /** The rule identity and previously measured results outlive the active definition. */
+    @Override
+    public boolean deleteRule(DataQualityRule selected) {
+        var owner = Objects.requireNonNull(selected.executionIdentity(), "executionIdentity");
+        long ruleId = selected.ruleId();
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(SQL_DELETE_RULE)) {
             ps.setLong(1, ruleId);
+            ps.setObject(2, selected.tableId());
+            ps.setString(3, selected.ruleName());
+            ps.setString(4, owner.principal());
+            ps.setString(5, owner.tenantId());
+            ps.setTimestamp(6, Timestamp.from(selected.updatedAt()));
             int deleted = ps.executeUpdate();
             if (deleted > 0) {
                 LOG.info("event=quality_rule_deleted ruleId={}", ruleId);

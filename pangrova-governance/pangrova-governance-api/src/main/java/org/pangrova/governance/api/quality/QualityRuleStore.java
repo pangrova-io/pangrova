@@ -12,6 +12,8 @@ import java.util.Optional;
 public interface QualityRuleStore {
     void saveRule(DataQualityRule rule);
     void createRule(DataQualityRule rule);
+    /** Remove only the selected rule under its captured table, name, execution owner and revision. */
+    boolean deleteRule(DataQualityRule selected);
     Optional<DataQualityRule> getRule(long ruleId);
     List<DataQualityRule> getRulesForTable(String catalogName, String schemaName, String tableName);
     List<DataQualityRule> getAllEnabledRules();

@@ -58,6 +58,7 @@ class PangrovaParserFactoryTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"CREATE DATA QUALITY RULE positive ON lake.db.orders CHECK (amount > 0) SEVERITY ERROR",
+            "DROP DATA QUALITY RULE positive ON lake.db.orders",
             "SHOW DATA QUALITY RULES ON lake.db.orders", "RUN DATA QUALITY CHECK ON lake.db.orders"})
     void qualityStatementsKeepTheirConcreteOperatorAndTarget(String sql) {
         SqlNode node = factory.parseToSqlNode(sql);

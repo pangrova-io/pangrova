@@ -501,6 +501,13 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
     }
 
     @Override
+    public Statement visitDropDataQualityRuleStatement(PangrovaSqlParser.DropDataQualityRuleStatementContext ctx) {
+        var rule = ctx.dropDataQualityRule();
+        return new org.pangrova.parser.api.ast.statement.DataQualityStatement.Drop(
+                extractIdentifierText(rule.ruleName), visitQualifiedName(rule.qualifiedName()));
+    }
+
+    @Override
     public Statement visitShowDataQualityRulesStatement(PangrovaSqlParser.ShowDataQualityRulesStatementContext ctx) {
         return new org.pangrova.parser.api.ast.statement.DataQualityStatement.Show(
                 visitQualifiedName(ctx.showDataQualityRules().qualifiedName()));

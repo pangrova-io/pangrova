@@ -35,6 +35,7 @@ public final class PangrovaOperatorTable {
     public static final SqlFunction SHOW_SCHEMAS = createOp("SHOW_SCHEMAS");
     public static final SqlFunction SHOW_TABLES = createOp("SHOW_TABLES");
     public static final SqlFunction DESCRIBE_TABLE = createOp("DESCRIBE_TABLE");
+    public static final SqlFunction DROP_DATA_QUALITY_RULE = createOp("DROP_DATA_QUALITY_RULE");
     public static final SqlFunction CREATE_DATA_QUALITY_RULE = createOp("CREATE_DATA_QUALITY_RULE");
     public static final SqlFunction SHOW_DATA_QUALITY_RULES = createOp("SHOW_DATA_QUALITY_RULES");
     public static final SqlFunction RUN_DATA_QUALITY_CHECK = createOp("RUN_DATA_QUALITY_CHECK");

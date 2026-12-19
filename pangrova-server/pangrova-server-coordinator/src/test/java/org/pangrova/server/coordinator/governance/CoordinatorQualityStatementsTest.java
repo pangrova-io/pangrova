@@ -193,6 +193,25 @@ class CoordinatorQualityStatementsTest extends ContainerTestBase {
     }
 
     @Test
+    void onlyTheAuthorizedCreatorCanDropAndReplaceAScheduledRule() {
+        String create = "CREATE DATA QUALITY RULE positive ON " + target()
+                + " CHECK (amount > 0) SEVERITY ERROR SCHEDULE '*/5 * * * *'";
+        String drop = "DROP DATA QUALITY RULE positive ON " + target();
+        execute(create, "alice");
+        long original = result.rows().get(0).getLong("rule_id");
+        assertThatThrownBy(() -> execute(drop, "bob")).hasMessageContaining("No matching quality rule");
+        assertThatThrownBy(() -> execute(drop, "mallory"))
+                .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+        execute(drop, "alice");
+        assertThat(result.rows().get(0).getLong("rule_id")).isEqualTo(original);
+        assertThatThrownBy(() -> execute(drop, "alice")).hasMessageContaining("No matching quality rule");
+        execute("SHOW DATA QUALITY RULES ON " + target(), "alice");
+        assertThat(result.rows()).isEmpty();
+        execute(create, "alice");
+        assertThat(result.rows().get(0).getLong("rule_id")).isNotEqualTo(original);
+    }
+
+    @Test
     void failedWarningQueryCannotPublishUnmeasuredZeroCounts() throws Exception {
         execute("CREATE DATA QUALITY RULE unavailable ON " + target()
                 + " CHECK (missing_column > 0) SEVERITY WARNING", "alice");

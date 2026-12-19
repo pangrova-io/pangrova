@@ -24,7 +24,7 @@ public final class StatementClassifier {
                     PUBLISH_TRAINING_DATASET, RETIRE_TRAINING_DATASET, CREATE_STAGE, ALTER_STAGE,
                     DROP_STAGE, CREATE_VOLUME, ALTER_VOLUME, DROP_VOLUME,
                     GRANT_PRIVILEGE, REVOKE_PRIVILEGE, CANCEL_BACKFILL,
-                    CREATE_DATA_QUALITY_RULE -> StatementCategory.DDL;
+                    CREATE_DATA_QUALITY_RULE, DROP_DATA_QUALITY_RULE -> StatementCategory.DDL;
             case SET_SESSION -> StatementCategory.SESSION;
             case INSERT, INSERT_OVERWRITE, INSERT_SELECT, DELETE, UPDATE, MERGE -> StatementCategory.DML;
             case EXPLAIN -> StatementCategory.EXPLAIN;

@@ -142,6 +142,7 @@ class QualityScheduleDiscoveryTest {
 
         @Override public void saveRule(DataQualityRule rule) { rows.put(rule.ruleId(), rule); }
         @Override public void createRule(DataQualityRule rule) { saveRule(rule); }
+        @Override public boolean deleteRule(DataQualityRule rule) { return rows.remove(rule.ruleId(), rule); }
         @Override public Optional<DataQualityRule> getRule(long id) { return Optional.ofNullable(rows.get(id)); }
         @Override public List<DataQualityRule> getRulesForTable(String catalog, String schema, String table) {
             throw new AssertionError("Discovery must use the bounded API");

@@ -82,7 +82,8 @@ public final class PermissionChecker {
             var target = StatementTableTargets.resolve(stmt, context);
             checkReservedDynamicTableGeneration(stmt, target);
             accessControl.checkCanSelectFromTable(user, target.catalog(), target.schema(), target.table());
-            if (stmt instanceof org.pangrova.parser.api.ast.statement.DataQualityStatement.Create) {
+            if (stmt instanceof org.pangrova.parser.api.ast.statement.DataQualityStatement.Create
+                    || stmt instanceof org.pangrova.parser.api.ast.statement.DataQualityStatement.Drop) {
                 accessControl.checkCanAlterTable(user, target.catalog(), target.schema(), target.table());
             }
             return;

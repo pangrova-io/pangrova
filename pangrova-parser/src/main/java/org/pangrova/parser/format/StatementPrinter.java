@@ -225,6 +225,11 @@ final class StatementPrinter {
                         s -> semanticFeaturePrinter.printShowSemanticViews((ShowSemanticViewsStatement) s)),
                 Map.entry(org.pangrova.parser.api.ast.statement.DataQualityStatement.Create.class,
                         s -> printQualityRule((org.pangrova.parser.api.ast.statement.DataQualityStatement.Create) s)),
+                Map.entry(org.pangrova.parser.api.ast.statement.DataQualityStatement.Drop.class, s -> {
+                    var rule = (org.pangrova.parser.api.ast.statement.DataQualityStatement.Drop) s;
+                    return "DROP DATA QUALITY RULE " + printer.quote(rule.ruleName())
+                            + " ON " + printer.printId(rule.tableName());
+                }),
                 Map.entry(org.pangrova.parser.api.ast.statement.DataQualityStatement.Show.class,
                         s -> "SHOW DATA QUALITY RULES ON " + printer.printId(
                                 ((org.pangrova.parser.api.ast.statement.DataQualityStatement.Show) s).tableName())),

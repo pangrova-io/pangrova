@@ -269,14 +269,14 @@ SELECT * FROM system.lineage.path(
 
 
 
-> **SQL surface:** `CREATE DATA QUALITY RULE`, `SHOW DATA QUALITY RULES ON`
-> and `RUN DATA QUALITY CHECK ON` are parsed and registered in the ordinary
+> **SQL commands** include `CREATE DATA QUALITY RULE`, `DROP DATA QUALITY RULE`,
+> `SHOW DATA QUALITY RULES ON` and `RUN DATA QUALITY CHECK ON` in the ordinary
 > Coordinator statement dispatcher. Governance requires the durable metadata
 > datasource. Every command requires current active tenant membership and SELECT
-> permission; CREATE also requires ALTER TABLE. SHOW and RUN expose only rules
-> owned by the caller's principal and tenant, not another principal's evaluation.
-> CREATE uses strict insertion and a unique name per stable table UUID; a duplicate
-> cannot overwrite the existing rule. A schedule must be a valid five-field UNIX
+> permission. CREATE and DROP also require ALTER TABLE. SHOW, RUN and DROP
+> apply only to rules owned by the caller's principal and tenant. Rule names
+> are unique within each tenant and stable table UUID. A duplicate cannot
+> overwrite an existing rule. A schedule must be a valid five-field UNIX
 > cron expression. Predicates are row-level scalar expressions; aggregates and
 > windows are rejected before persistence. Unbound parameters cannot be persisted.
 >
@@ -326,7 +326,16 @@ SHOW DATA QUALITY RULES ON iceberg.sales.orders;
 
 -- Manually run checks
 RUN DATA QUALITY CHECK ON iceberg.sales.orders;
+
+-- Remove the scheduled rule and keep its recorded measurements
+DROP DATA QUALITY RULE order_customer_present ON iceberg.sales.orders;
 ```
+
+DROP returns the removed definition. It checks the table UUID, owner, tenant,
+rule ID, name and revision before deleting the active definition. A missing
+rule and a rule owned by someone else produce the same error. New checks
+stop and any previously started check can finish recording its results.
+Creating the same name again assigns a new rule ID.
 
 ### 4.3 Quality Rule Storage
 

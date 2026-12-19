@@ -34,6 +34,17 @@ public sealed interface DataQualityStatement extends Statement {
         @Override public StatementType type() { return StatementType.CREATE_DATA_QUALITY_RULE; }
     }
 
+    record Drop(String ruleName, Identifier tableName) implements DataQualityStatement {
+        public Drop {
+            if (ruleName == null || ruleName.isBlank() || ruleName.length() > 512) {
+                throw new IllegalArgumentException("A quality rule name of up to 512 characters is required");
+            }
+            Objects.requireNonNull(tableName, "tableName");
+        }
+
+        @Override public StatementType type() { return StatementType.DROP_DATA_QUALITY_RULE; }
+    }
+
     record Show(Identifier tableName) implements DataQualityStatement {
         public Show { Objects.requireNonNull(tableName, "tableName"); }
         @Override public StatementType type() { return StatementType.SHOW_DATA_QUALITY_RULES; }

@@ -25,9 +25,10 @@ class DataQualityParserTest {
     }
 
     @Test
-    void allThreeStatementsRoundTripWithoutReservingNewIdentifierWords() {
+    void allStatementsRoundTripWithoutReservingNewIdentifierWords() {
         for (String sql : List.of("CREATE DATA QUALITY RULE rule ON catalog.db.quality CHECK (amount IS NOT NULL) "
                         + "SEVERITY WARNING", "SHOW DATA QUALITY RULES ON catalog.db.quality",
+                "DROP DATA QUALITY RULE \"quality.rule\" ON TABLE catalog.db.quality",
                 "RUN DATA QUALITY CHECK ON catalog.db.quality")) {
             var statement = parser.parse(sql);
             assertThat(statement).isInstanceOf(DataQualityStatement.class);
@@ -40,6 +41,7 @@ class DataQualityParserTest {
     @Test
     void rejectsStatementEscapesMissingSeverityAndUnknownSeverity() {
         for (String sql : List.of("CREATE DATA QUALITY RULE rule ON db.orders CHECK (id > 0); DROP TABLE db.orders",
+                "DROP DATA QUALITY RULE rule", "DROP DATA QUALITY RULE rule ON db.orders; DROP TABLE db.orders",
                 "CREATE DATA QUALITY RULE rule ON db.orders CHECK (id > 0)",
                 "CREATE DATA QUALITY RULE rule ON db.orders CHECK (id > 0) SEVERITY SILENT")) {
             assertThatThrownBy(() -> parser.parse(sql)).isInstanceOf(RuntimeException.class);

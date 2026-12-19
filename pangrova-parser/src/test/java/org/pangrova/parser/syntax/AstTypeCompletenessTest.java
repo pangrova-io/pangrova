@@ -174,6 +174,7 @@ class AstTypeCompletenessTest {
     private static String switchOnStatementType(StatementType type) {
         return switch (type) {
             case CREATE_DATA_QUALITY_RULE -> "quality-create";
+            case DROP_DATA_QUALITY_RULE -> "quality-drop";
             case SHOW_DATA_QUALITY_RULES -> "quality-show";
             case RUN_DATA_QUALITY_CHECK -> "quality-run";
             case QUERY -> "query";

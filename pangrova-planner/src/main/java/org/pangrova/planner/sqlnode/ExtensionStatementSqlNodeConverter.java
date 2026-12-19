@@ -117,6 +117,10 @@ final class ExtensionStatementSqlNodeConverter {
                     rule.message().isPresent() ? str(rule.message().orElseThrow()) : SqlLiteral.createNull(POS),
                     rule.schedule().isPresent() ? str(rule.schedule().orElseThrow()) : SqlLiteral.createNull(POS));
         });
+        map.put(org.pangrova.parser.api.ast.statement.DataQualityStatement.Drop.class, s -> {
+            var rule = (org.pangrova.parser.api.ast.statement.DataQualityStatement.Drop) s;
+            return ext(PangrovaOperatorTable.DROP_DATA_QUALITY_RULE, str(rule.ruleName()), id(rule.tableName()));
+        });
         map.put(org.pangrova.parser.api.ast.statement.DataQualityStatement.Show.class, s ->
                 ext(PangrovaOperatorTable.SHOW_DATA_QUALITY_RULES,
                         id(((org.pangrova.parser.api.ast.statement.DataQualityStatement.Show) s).tableName())));

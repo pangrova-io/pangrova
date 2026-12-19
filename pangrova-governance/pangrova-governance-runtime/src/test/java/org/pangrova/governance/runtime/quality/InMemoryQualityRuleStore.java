@@ -44,6 +44,11 @@ public final class InMemoryQualityRuleStore implements QualityRuleStore {
         rules.put(rule.ruleId(), rule);
     }
 
+    @Override
+    public boolean deleteRule(DataQualityRule selected) {
+        return rules.remove(selected.ruleId(), selected);
+    }
+
     private static String tenant(DataQualityRule rule) {
         return rule.executionIdentity() == null ? null : rule.executionIdentity().tenantId();
     }

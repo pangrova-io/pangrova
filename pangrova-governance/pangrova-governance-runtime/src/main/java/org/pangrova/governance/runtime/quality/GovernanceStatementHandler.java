@@ -42,7 +42,7 @@ public class GovernanceStatementHandler {
                 rule.ruleName(), rule.tableName());
     }
 
-    /** The caller and stable table resolved by authorization of a SHOW or RUN statement. */
+    /** The caller and stable table resolved by authorization of a quality statement. */
     public record RuleScope(String catalog, String schema, String table, UUID tableId,
                             QualityExecutionIdentity owner) {
         public RuleScope {
@@ -67,6 +67,17 @@ public class GovernanceStatementHandler {
                 .filter(rule -> scope.owner().equals(rule.executionIdentity())).toList();
         owned.forEach(scope::requireTarget);
         return owned;
+    }
+
+    /** A missing rule and a rule owned by another principal have the same outcome. */
+    public DataQualityRule handleDropRule(Supplier<RuleScope> authorize, String name) {
+        RuleScope scope = authorize.get();
+        var selected = handleShowRules(scope).stream().filter(rule -> rule.ruleName().equals(name))
+                .findFirst().orElseThrow(() -> new IllegalArgumentException("No matching quality rule"));
+        if (!scope.equals(authorize.get()) || !ruleStore.deleteRule(selected)) {
+            throw new AccessDeniedException("Quality rule changed before deletion");
+        }
+        return selected;
     }
 
     /** Reauthorize each read and reload the exact definition selected for this RUN. */

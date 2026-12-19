@@ -106,7 +106,10 @@ class JdbcQualityRuleStoreIntegrationTest extends ContainerTestBase {
         assertThat(first.observedIds()).containsExactly(11L, 22L);
         assertThat(first.rules()).extracting(DataQualityRule::enabled).containsExactly(true, false);
 
-        assertThat(writer.deleteRule(44L)).isTrue();
+        var original = writer.getRule(44L).orElseThrow();
+        writer.saveRule(rule(44, "last", true, now, now.plusSeconds(1)));
+        assertThat(writer.deleteRule(original)).isFalse();
+        assertThat(writer.deleteRule(writer.getRule(44L).orElseThrow())).isTrue();
         var retired = reader.schedulingPage(first.lastVisited(), 44L, 2);
         assertThat(retired.lastVisited()).isEqualTo(44L);
         assertThat(retired.observedIds()).isEmpty();

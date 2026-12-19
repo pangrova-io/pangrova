@@ -67,6 +67,9 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
                     assertThat(hidden.next()).isFalse();
                 }
                 org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.execute(
+                        "DROP DATA QUALITY RULE positive ON " + table))
+                        .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("No matching quality rule");
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.execute(
                         "INSERT INTO " + table + " VALUES (4)"))
                         .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("Write blocked by quality rules")
                         .hasMessageNotContaining("positive").hasMessageNotContaining("> 100")
@@ -107,6 +110,61 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
             }
             assertThat(owners).containsExactlyInAnyOrderEntriesOf(java.util.Map.of(
                     ProcessSecurityAuthority.TENANT, localId, ProcessSecurityAuthority.SECOND_TENANT, peerId));
+        }
+        verifyRuleRemoval(processes, name, tableId, localId, peerId);
+    }
+
+    private static void verifyRuleRemoval(IndependentLocalProcesses processes, String name, UUID tableId,
+            long localId, long peerId) throws Exception {
+        String table = "spec_catalog.default." + name;
+        String dropId;
+        String writeId;
+        try (var connection = processes.openSecondTenantJdbc(); var peer = connection.createStatement()) {
+            try (var dropped = peer.executeQuery("DROP DATA QUALITY RULE positive ON " + table)) {
+                assertThat(dropped.next()).isTrue();
+                assertThat(dropped.getLong("rule_id")).isEqualTo(peerId);
+                assertThat(dropped.next()).isFalse();
+            }
+            var jdbc = peer.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class);
+            dropId = jdbc.lastAcceptedSubmission().orElseThrow().queryId();
+            try (var remaining = peer.executeQuery("SHOW DATA QUALITY RULES ON " + table)) {
+                assertThat(remaining.next()).isFalse();
+            }
+            peer.execute("INSERT INTO " + table + " VALUES (5)");
+            writeId = jdbc.lastAcceptedSubmission().orElseThrow().queryId();
+        }
+        try (var connection = processes.metadataDataSource().getConnection();
+                var query = connection.prepareStatement("""
+                        SELECT (SELECT count(*) FROM quality_check_results WHERE table_id=? AND rule_id=?),
+                               (SELECT count(*) FROM quality_rules WHERE table_id=? AND rule_id=?),
+                               (SELECT count(*) FROM quality_rules WHERE table_id=? AND rule_id=?)
+                        """)) {
+            query.setObject(1, tableId);
+            query.setLong(2, peerId);
+            query.setObject(3, tableId);
+            query.setLong(4, peerId);
+            query.setObject(5, tableId);
+            query.setLong(6, localId);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).as("previous checks retained").isEqualTo(3);
+                assertThat(rows.getInt(2)).as("retired peer rule").isZero();
+                assertThat(rows.getInt(3)).as("other tenant rule").isOne();
+            }
+        }
+        try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
+            var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+            var snapshot = source.currentSnapshot();
+            try (var rows = org.apache.iceberg.data.IcebergGenerics.read(source)
+                    .useSnapshot(snapshot.snapshotId()).build()) {
+                assertThat(rows).extracting(row -> row.get(0, Long.class)).containsExactlyInAnyOrder(1L, 2L, 5L);
+            }
+            try (var input = source.io().newInputFile(snapshot.manifestListLocation()).newStream()) {
+                org.slf4j.LoggerFactory.getLogger(IndependentQualityAdmissionE2ETest.class).info(
+                        "event=quality_drop_verified drop={} write={} tableId={} rule={} snapshot={} manifestSha256={}",
+                        dropId, writeId, tableId, peerId, snapshot.snapshotId(),
+                        org.pangrova.common.crypto.Sha256Digests.sha256Hex(input.readAllBytes()));
+            }
         }
     }
 

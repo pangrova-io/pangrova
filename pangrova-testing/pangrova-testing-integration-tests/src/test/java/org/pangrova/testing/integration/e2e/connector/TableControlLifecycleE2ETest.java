@@ -353,7 +353,7 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
             }
         } finally {
             configureWriteQualityGate(null);
-            persisted.deleteRule(ruleId);
+            assertThat(rules.deleteRule(rules.getRule(ruleId).orElseThrow())).isTrue();
             sqlRunner.executeDdl("DROP TABLE " + source);
         }
     }

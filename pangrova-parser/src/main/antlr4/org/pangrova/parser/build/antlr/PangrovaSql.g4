@@ -73,6 +73,7 @@ statement
     | showMaterializationDependencies #showMaterializationDependenciesStatement
     | showMaterializationGcHistory   #showMaterializationGcHistoryStatement
     | createDataQualityRule          #createDataQualityRuleStatement
+    | dropDataQualityRule            #dropDataQualityRuleStatement
     | showDataQualityRules           #showDataQualityRulesStatement
     | runDataQualityCheck            #runDataQualityCheckStatement
     | createIndex                    #createIndexStatement
@@ -822,6 +823,10 @@ createDataQualityRule
     : CREATE DATA QUALITY RULE ruleName=identifier ON TABLE? qualifiedName
       CHECK LPAREN expression RPAREN SEVERITY severity=identifier
       (MESSAGE message=STRING_LITERAL)? (SCHEDULE schedule=STRING_LITERAL)?
+    ;
+
+dropDataQualityRule
+    : DROP DATA QUALITY RULE ruleName=identifier ON TABLE? qualifiedName
     ;
 
 showDataQualityRules

@@ -71,6 +71,7 @@ public final class CoordinatorQualityStatements {
             Function<ExecutionAnchor, QualityRuleExecutor> readers) {
         var commands = new CoordinatorQualityStatements(governance, catalogs, tenants, access, readers);
         factory.registerTask(DataQualityStatement.Create.class, commands::create);
+        factory.registerTask(DataQualityStatement.Drop.class, commands::drop);
         factory.registerTask(DataQualityStatement.Show.class, commands::show);
         factory.registerTask(DataQualityStatement.Run.class, commands::run);
     }
@@ -89,6 +90,13 @@ public final class CoordinatorQualityStatements {
         governance.statementHandler().handleCreateRule(rule);
         governance.cronScheduler().scheduleRule(rule);
         return rules(List.of(rule), StatementCategory.DDL);
+    }
+
+    private StatementResult drop(DataQualityStatement.Drop statement, StatementExecutionContext context) {
+        var removed = governance.statementHandler().handleDropRule(
+                () -> authorize(statement, context.session()), statement.ruleName());
+        governance.cronScheduler().cancelRule(removed.ruleId());
+        return rules(List.of(removed), StatementCategory.DDL);
     }
 
     private StatementResult show(DataQualityStatement.Show statement, StatementExecutionContext context) {
