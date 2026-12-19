@@ -228,7 +228,7 @@ final class QueryBootstrap {
     private boolean workerCompactionClosed;
     private java.util.concurrent.ScheduledFuture<?> workerCompactionExpiryPoll;
 
-    private PaimonCompactionRecoveryRuntime compactionRecovery;
+    private WorkerCompactionRecoveryRuntime compactionRecovery;
 
     /** Supplies the initialized Coordinator owners to the explicitly qualified Lance deployment. */
     synchronized LanceRecordedCompactionDeployment.Runtime lanceCompactionRuntime(
@@ -266,10 +266,13 @@ final class QueryBootstrap {
             throw new IllegalStateException("Qualified compaction recovery composition is unavailable");
         }
         var catalogs = metadataBootstrap.catalogRegistry();
-        compactionRecovery = new PaimonCompactionRecoveryRuntime(coordinationService,
+        var paimon = new PaimonCompactionRecoveryRuntime(coordinationService,
                 moduleBootstrap.getDistributedLease(), catalogs.tableMaintenance(), catalogs.tableControl(),
                 new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionRecoveryRetirement(
                         metadataDataSource), factory, deployment);
+        compactionRecovery = new WorkerCompactionRecoveryRuntime(coordinationService,
+                new org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergCompactionRecoveryRetirement(
+                        metadataDataSource), paimon);
         recoveredTaskDrains.installCompactionRecovery(compactionRecovery);
     }
 

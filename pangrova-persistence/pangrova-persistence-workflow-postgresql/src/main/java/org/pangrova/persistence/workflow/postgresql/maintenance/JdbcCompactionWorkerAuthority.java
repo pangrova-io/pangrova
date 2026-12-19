@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
+import org.pangrova.persistence.table.postgresql.maintenance.JdbcWorkerCompactionFence;
 import org.pangrova.persistence.query.postgresql.state.JdbcTaskIssuanceTransaction;
 import org.pangrova.connector.api.compaction.codec.CompactionPlanPageCodec;
 import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
@@ -219,6 +220,7 @@ public final class JdbcCompactionWorkerAuthority implements CompactionWorkerTask
             connection.setAutoCommit(false);
             try {
                 requireGroup(connection, work);
+                JdbcWorkerCompactionFence.requireCurrent(connection, work.attempt().plan().run());
                 // An existing exact association is immutable, including its first drain.
                 Boolean pending = find(connection, work, issuanceEventId, workerId, request, sealSha, attemptSha,
                         canonicalRequest);

@@ -83,9 +83,22 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
     static void verifyOriginalWorkerPage(DataSource dataSource, MaintenanceOperation operation) throws Exception {
         var source = new TableVersionToken("fixture", "1");
         var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1, source.token());
+        var anchor = new JdbcExecutionAnchorStore(dataSource).tryAcquire(run.runId().toString(),
+                "leader", "coordinator-incarnation", Duration.ofMinutes(5)).orElseThrow();
+        try (var connection = dataSource.getConnection(); var lease = connection.prepareStatement("""
+                INSERT INTO distributed_lease(lease_key,holder_id,epoch,acquired_at,expires_at,version)
+                VALUES(?,'leader',1,clock_timestamp(),clock_timestamp()+interval '5 minutes',1)
+                """)) {
+            lease.setString(1, "table-maintenance:" + run.tableId());
+            lease.executeUpdate();
+        }
         new JdbcTableControlMaintenanceStore(dataSource).createRun(new TableMaintenanceRun(run.runId(), run.tableId(),
                 operation, "MANUAL", MaintenanceRunState.RUNNING, source.token(), "",
-                Map.of("compaction_execution", "WORKER", "maintenance_tenant", "tenant"),
+                Map.of("compaction_execution", "WORKER", "maintenance_tenant", "tenant",
+                        "lease_holder", run.holder(), "lease_epoch", Long.toString(run.epoch()),
+                        "compaction_owner_id", anchor.ownerId(), "compaction_owner_incarnation", anchor.ownerIncarnation(),
+                        "compaction_execution_fence", Long.toString(anchor.fencingToken()),
+                        "compaction_deadline_ms", Long.toString(anchor.expiresAt().toEpochMilli())),
                 "leader", Instant.now(), null));
         var plan = new CompactionPlan(run, new TableIdentity("fixture", "physical-id", "/tmp/fixture", "schema"),
                 source, "a".repeat(64), new CompactionPlan.Budget(4, 65536, 8, 4096, 4096, 4, 4096));
@@ -102,8 +115,6 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
                 .setCatalogIncarnationId(UUID.randomUUID().toString()).setCatalogRevision(1)
                 .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[]{1})).build(),
                 "schema", "table", 0, issued.attempts().get(0));
-        var anchor = new JdbcExecutionAnchorStore(dataSource).tryAcquire(run.runId().toString(),
-                "leader", "coordinator-incarnation", Duration.ofMinutes(5)).orElseThrow();
         var worker = WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(UUID.randomUUID().toString())
                 .setIncarnationId(UUID.randomUUID().toString()).build();
         String workerId = UUID.randomUUID().toString();

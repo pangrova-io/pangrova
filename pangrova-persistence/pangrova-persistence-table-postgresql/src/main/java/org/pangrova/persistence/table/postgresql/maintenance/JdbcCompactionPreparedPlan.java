@@ -277,7 +277,7 @@ final class JdbcCompactionPreparedPlan implements CompactionPageAuthority.PlanPr
             throws SQLException {
         try (var lock = conn.prepareStatement("""
                 SELECT table_id,operation,state,version_before,details->>'lease_holder' AS holder,
-                       details->>'lease_epoch' AS epoch
+                       details->>'lease_epoch' AS epoch, details->>'compaction_execution' AS execution
                 FROM table_control_maintenance_run WHERE run_id=? FOR UPDATE
                 """)) {
             lock.setObject(1, original.runId());
@@ -290,6 +290,9 @@ final class JdbcCompactionPreparedPlan implements CompactionPageAuthority.PlanPr
                         || !matchesAdmittedLease(original, rows.getString("holder"), rows.getString("epoch"))) {
                     throw TableControlException.staleWrite(
                             "Compaction page requires its original running table, source and lease admission");
+                }
+                if ("WORKER".equals(rows.getString("execution"))) {
+                    JdbcWorkerCompactionFence.requireCurrent(conn, original);
                 }
             }
         }

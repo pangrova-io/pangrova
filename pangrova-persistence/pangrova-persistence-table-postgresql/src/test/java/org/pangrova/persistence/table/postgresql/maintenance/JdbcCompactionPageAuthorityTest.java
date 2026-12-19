@@ -124,15 +124,36 @@ class JdbcCompactionPageAuthorityTest extends ContainerTestBase {
     }
 
     @Test
-    void recoveryRoutingRequiresTheExactIssuedPage() {
+    void recoveryRoutingRequiresTheExactIssuedPage() throws SQLException {
         verifyRecoveryRoutingPage(dataSource);
     }
 
-    static void verifyRecoveryRoutingPage(DataSource source) {
+    static void verifyRecoveryRoutingPage(DataSource source) throws SQLException {
         var details = new java.util.HashMap<>(ConnectorMaintenanceRun.admission("tenant", "holder", 1L));
         details.put("compaction_execution", "WORKER");
+        details.put("compaction_owner_id", "coordinator");
+        details.put("compaction_owner_incarnation", "incarnation");
+        details.put("compaction_execution_fence", "1");
+        details.put("compaction_deadline_ms", Long.toString(Instant.now().plus(java.time.Duration.ofMinutes(5)).toEpochMilli()));
         var page = createPage(source, details);
         var run = page.cursor().plan().run();
+        var authority = new JdbcCompactionPageAuthority(source);
+        assertThrows(TableControlException.class, () -> authority.issue(page));
+        try (var conn = source.getConnection();
+                var lease = conn.prepareStatement("""
+                INSERT INTO distributed_lease(lease_key,holder_id,epoch,acquired_at,expires_at,version)
+                VALUES(?,'holder',1,clock_timestamp(),clock_timestamp()+interval '5 minutes',1)
+                """);
+                var anchor = conn.prepareStatement("""
+                INSERT INTO execution_anchor(execution_id,owner_id,owner_incarnation,fencing_token,acquired_at,expires_at)
+                VALUES(?,'coordinator','incarnation',1,clock_timestamp(),clock_timestamp()+interval '5 minutes')
+                """)) {
+            lease.setString(1, "table-maintenance:" + run.tableId());
+            lease.executeUpdate();
+            assertThrows(TableControlException.class, () -> authority.issue(page));
+            anchor.setString(1, run.runId().toString());
+            anchor.executeUpdate();
+        }
         var history = new JdbcTableControlMaintenanceStore(source);
         assertFalse(history.hasWorkerCompactionPage(run.tableId(), "tenant", run.runId()));
         new JdbcCompactionPageAuthority(source).issue(page);

@@ -142,14 +142,34 @@ an authenticated tenant, and reopens only its current controlled table
 identity. It does not acquire a maintenance lease, restart physical work,
 or claim that an unresolved run's resources have drained.
 
-After a Coordinator restart, a new qualified maintenance request may
-retire an original run that never issued its first physical page. The
-durable backend checks execution retirement and the original table lease
-together with the absence of physical page and task records. The original
-run remains visible as `FAILED` with its original source and no published
-version; the new request must acquire fresh ownership. Issued physical
-work remains unresolved until its own recovery and publication authority
-can establish a terminal disposition.
+PostgreSQL checks the original execution owner, process incarnation, fencing
+token, table lease holder and epoch when a Worker plan page is prepared,
+issued or settled and when a Worker task is enrolled. It locks both grants
+before comparing their expiry and the original deadline with database time.
+Replacing either grant prevents further writes by the old Coordinator.
+An execution heartbeat cannot extend the admitted deadline.
+
+For a receipt-backed Iceberg compaction, a replacement Coordinator can
+close an abandoned plan before any physical Worker dispatch. It must hold
+a live recovery claim for the original run with a higher fencing token.
+The original table lease must have ended. PostgreSQL checks that there is
+no task issuance, settled page, staged output, publication or other work
+requiring retention. A prepared plan or an issued page with no dispatched
+Worker can pass this check. The original run remains visible as `FAILED`
+with its original source version and no published version. Inspect
+`recovery_disposition` in `compaction_status` to distinguish the two cases.
+
+| Recovery disposition | Retained evidence |
+|---|---|
+| `RETIRED_BEFORE_FIRST_PAGE` | No page was issued. Any metadata preparation remains recorded. |
+| `RETIRED_BEFORE_FIRST_WORKER` | Issued page and group records remain available for inspection. |
+
+A fresh request must acquire new ownership. If a Worker was dispatched,
+recovery can collect its drain evidence. The original Iceberg run and
+staged objects remain pending until a format-specific decision is available.
+Expiry and drain receipts alone authorize neither replacement writes nor
+publication or deletion of the staged objects. Replaying a request under
+the original live grants does not transfer those grants to a new process.
 
 Routing to that host is decided by the connector, never by the presence of a qualified
 deployment. A table whose connector still provides its own guarded compaction procedure keeps
@@ -157,8 +177,7 @@ that procedure, so installing a Worker compaction deployment cannot admit a seco
 authority for it. Only a connector that states it has no local rewrite path is bound to the
 Worker run.
 
-A durable Worker compaction run is closed by its format, never by a Coordinator-side
-write. When the original plan proves that no group needs a rewrite, the format's own
+The format records successful and skipped Worker compactions. When the original plan proves that no group needs a rewrite, the format's own
 compaction authority records the durably issued empty page as the terminal receipt.
 For this skipped run, JDBC `Statement.execute` returns `false` and
 `getResultSet()` returns `null`. Use `execute` when the command may have no work.
@@ -452,29 +471,36 @@ how many were acknowledged; the failing object may or may not have been
 deleted. Inspect the table and run a fresh dry run before another cleanup.
 Acknowledged path deletes are **not** proof of exact object-version reclamation.
 
-For a managed S3 Iceberg table with a receipt-backed JDBC publication, `COMPACT`
-and `OPTIMIZE` plan compaction using the original versions of the current
-snapshot's manifests. If the official Iceberg planner finds no work, the command
-returns zero files and zero bytes rewritten. The catalog holds the selected
-pointer through this check. The maintenance run records its tenant and original
-lease holder and epoch. Before it returns a successful result, PostgreSQL
-confirms that the same actor, run, table and unexpired lease are still active. A compaction that requires new files or a
-`rewrite_manifests` call rejects the rewrite before creating files or advancing
-the catalog pointer. Published snapshots remain readable by version. A private
-SDK compaction stage can author replacement data, manifests and metadata under
-original object-version receipts. Public SQL requires a separate atomic
-maintenance publication before it can expose those replacements. Tables without a receipt-backed publication use the SDK
-rewrite procedures shown above. The enrolled exact-version cohort also rejects
-ordinary snapshot, orphan-cleanup and reference mutations until they can
-advance the accepted publication together with the SDK pointer. For data
-compaction, rewritten files use the
-original planning snapshot's data sequence number so later delete files still apply.
+For a managed Iceberg table with a receipt-backed JDBC publication, planning
+uses the original versions of the selected snapshot's manifests. A qualified
+Worker deployment can execute `COMPACT` on supported S3 and OSS tables.
+Workers stage the files for each admitted group. The catalog verifies the
+original task receipts, object versions and complete set of settled pages
+before publishing the replacement snapshot atomically. Historical versions
+remain readable. If the planner finds no work, the Worker path records
+the skipped result described above.
+
+Without that deployment, the connector can confirm a no-work result under
+the current catalog pointer, actor and table lease. It rejects a rewrite
+that needs a Worker publication. The separate `rewrite_manifests` procedure
+and ordinary snapshot, orphan-cleanup and reference mutations remain
+unavailable for enrolled tables. On ordinary SDK tables, compaction keeps
+the planning snapshot's data sequence number so later delete files still apply.
 
 For an ordinary JDBC Iceberg table, five small files in one partition meet
 the default BinPack minimum. After five single-row commits, `COMPACT` can
 report `files_compacted = 5` and `files_produced = 1`. Read the result row
 from the command. Use `FOR VERSION AS OF` with the snapshot IDs from before
 and after compaction to compare their contents.
+
+On ordinary Iceberg tables, each index generation holds its own snapshot
+tag across compaction. Releasing a newer generation leaves the old tag
+intact. A Pangrova owner tag must point to its exact snapshot and carry an
+explicit maximum reference age of `Long.MAX_VALUE` milliseconds. Replacing
+it with a branch, setting a shorter lifetime or inheriting the table default
+blocks pin validation, removal, discovery and snapshot expiration, including
+dry runs. Restore the exact owner reference before retrying. User-managed
+references outside the owner namespace retain their normal SDK semantics.
 
 Iceberg expiration is metadata-only. Dry runs use the official SDK planner on
 an immutable observed metadata base, including retained tags, branches and
@@ -513,7 +539,7 @@ invoked: retained publication reads the table through `main`, so a branch
 procedure must not be able to remove the branch the publication authority
 depends on. A rejected call leaves snapshots and data files untouched.
 
-Each maintenance attempt has a unique lease holder, including concurrent requests
+Each local procedure attempt has a unique lease holder, including concurrent requests
 on the same coordinator. The lease is renewed during execution and checked before
 the connector is invoked and before success is recorded. Lease loss before
 execution skips the operation; loss after execution starts records a failed run.

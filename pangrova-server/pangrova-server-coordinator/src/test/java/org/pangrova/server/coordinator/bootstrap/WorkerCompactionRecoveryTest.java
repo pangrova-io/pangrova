@@ -28,6 +28,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import org.pangrova.table.api.enums.ExecutionState;
 
 /** Real backend lifecycle for metadata-only plans with no physical dispatch, not SDK qualification. */
@@ -59,6 +60,23 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
     @Test
     void preservesSettledNoRewriteCandidateForItsFormatDecision() throws Exception {
         verifySettledNoRewriteStillPending(MigratedPostgres.create());
+    }
+
+    @Test
+    void replacedTableLeaseFencesPlanWritesEvenWhenTheExecutionIsStillLive() throws Exception {
+        var db = MigratedPostgres.create();
+        var original = begin(db, UUID.randomUUID());
+        var issued = issuePage(db, original, true);
+        releaseLease(db, original);
+        var replacement = new JdbcDistributedLease(db).tryAcquire("table-maintenance:" + original.run().tableId(),
+                "successor", LEASE).orElseThrow();
+        assertThat(replacement.epoch()).isGreaterThan(original.source().epoch());
+        var pages = new JdbcCompactionPageAuthority(db);
+        assertThatThrownBy(() -> pages.issue(issued.page()))
+                .isInstanceOf(org.pangrova.table.api.exception.TableControlException.class);
+        assertThatThrownBy(() -> pages.settleAfterDrains(issued, List.of()))
+                .isInstanceOf(org.pangrova.table.api.exception.TableControlException.class);
+        assertThat(pages.load(issued.page().cursor()).orElseThrow().settled()).isEmpty();
     }
 
     static void verifyUnissuedRecovery(DataSource db) {
@@ -138,6 +156,9 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
                 LEASE, 256).stream().filter(claim -> claim.executionId().equals(previous.anchor().executionId()))
                 .findFirst().orElseThrow();
         var retirement = new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionRecoveryRetirement(db);
+        // The original lease is still live, but its execution grant was replaced.
+        assertThatThrownBy(() -> new JdbcCompactionPageAuthority(db).issue(page))
+                .isInstanceOf(org.pangrova.table.api.exception.TableControlException.class);
         // The actual HA successor exists, but the original physical ownership lease must first end.
         assertThat(retirement.confirmUnstarted(successor)).isFalse();
         releaseLease(db, previous);
@@ -223,6 +244,7 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
         details.put("compaction_owner_id", anchor.ownerId());
         details.put("compaction_owner_incarnation", anchor.ownerIncarnation());
         details.put("compaction_execution_fence", Long.toString(anchor.fencingToken()));
+        details.put("compaction_deadline_ms", Long.toString(anchor.expiresAt().toEpochMilli()));
         var run = new TableMaintenanceRun(runId, tableId, MaintenanceOperation.COMPACT, "MANUAL",
                 MaintenanceRunState.RUNNING, version, "", Map.copyOf(details), "operator", Instant.now(), null);
         new JdbcTableControlMaintenanceStore(db).createRun(run);
