@@ -98,12 +98,27 @@ class DatasetHistoryWireTest {
         var first = new DatasetPhysicalCheckpoint(PLAN, MEMBER, -1, false);
         var stage = new DatasetHistoryWire.Stage(VERSION, Optional.of(first));
         var body = JsonMapperFactory.shared().createObjectNode().put("checkpointToken", first.token());
+        var progress = body.putObject("indexProgress").put("baseVersion", 2).put("shardScopeSha256", PLAN)
+                .put("shardVersion", 8).put("writerEpoch", 3).put("indexedSstables", 2)
+                .put("physicalCohortSha256", MEMBER);
         var read = body.putObject("read").put("manifestSha256", MANIFEST).put("admissionDeadlineEpochMs", 9000)
                 .put("readId", "00000000-0000-0000-0000-000000000001");
         read.putObject("resultEndpoint").put("host", "worker").put("port", 9012).put("protocol", "grpc+tls")
                 .put("ticket", "original");
         assertThat(stage.decode(body).expiresAtEpochMs()).isEqualTo(9000);
         assertThat(stage.completed()).isEqualTo(new DatasetPhysicalCheckpoint(PLAN, MEMBER, -1, true));
+        assertThat(stage.indexProgress()).isEqualTo(new DatasetClient.HistoryIndexProgress(2, PLAN, 8, 3, 2, MEMBER));
+        for (String key : List.of("baseVersion", "shardVersion", "writerEpoch", "indexedSstables",
+                "physicalCohortSha256", "shardScopeSha256")) {
+            var saved = progress.remove(key);
+            assertThatThrownBy(() -> stage.decode(body)).isInstanceOf(PangrovaProtocolException.class);
+            progress.put(key, 0);
+            assertThatThrownBy(() -> stage.decode(body)).isInstanceOf(PangrovaProtocolException.class);
+            progress.set(key, saved);
+        }
+        progress.put("indexedSstables", 64);
+        assertThatThrownBy(() -> stage.decode(body)).isInstanceOf(PangrovaProtocolException.class);
+        progress.put("indexedSstables", 2);
         for (var other : List.of(stage.completed(), new DatasetPhysicalCheckpoint(PLAN, MEMBER, 0, false),
                 new DatasetPhysicalCheckpoint(PLAN, "5".repeat(64), -1, false))) {
             body.put("checkpointToken", other.token());

@@ -365,6 +365,52 @@ public final class NativeRealtimeHistoryReadCodec {
                 Map.of(), detail)).toBuilder().setCatalog(catalog).build();
     }
 
+    /** Exact retained MemWAL generation. No current-shard lookup or new provider access. */
+    public record IndexProgress(long baseVersion, String shardScopeSha256, long shardVersion,
+            long writerEpoch, int indexedSstables, String physicalCohortSha256) {}
+
+    /** Summarize only the authorized split verified by the retained manifest owner. */
+    public static IndexProgress indexProgress(DataSplit split) {
+        var selection = split.getFileDetail().getLanceRealtimeHistory();
+        var original = requireSelection(selection, split.getCatalog());
+        var stage = selection.getStage();
+        var base = stage.getAcceptedBase();
+        var scope = Sha256Digests.sha256();
+        for (var field : List.of("retained-event-shard-v1", base.getTenantId(), base.getTableId(),
+                Long.toString(base.getTableGeneration()), original.source().exactRevisionScopeSha256(),
+                stage.getEventStoreIncarnation(), HEX.formatHex(stage.getShardId().toByteArray()))) {
+            Sha256Digests.updateUtf8Frame(scope, field);
+        }
+        return new IndexProgress(base.getVersion(), HEX.formatHex(scope.digest()), stage.getShardVersion(),
+                stage.getWriterEpoch(), indexedSstables(selection.getMembersList()),
+                NativeDatasetReadReceiptCodec.digest(selection.getPhysicalCohortSha256()));
+    }
+
+    // Native open_history resolves these exact Lance 15 dependencies from the shard manifest.
+    // Count a generation only when its own manifest and all three index objects are co-retained.
+    private static int indexedSstables(List<LanceRealtimeHistoryPhysicalMember> members) {
+        var manifests = new java.util.HashSet<String>();
+        var objects = new java.util.HashSet<String>();
+        for (var member : members) {
+            String path = member.getReceipt().getRelativePath();
+            int versions = path.lastIndexOf("/_versions/");
+            if (member.getFormatMetadata() && versions > 0 && path.endsWith(".manifest")) {
+                if (!manifests.add(path.substring(0, versions))) {
+                    throw new IllegalArgumentException("Repeated retained SSTable manifest");
+                }
+            } else if (!member.getFormatMetadata()) {
+                objects.add(path);
+            }
+        }
+        if (manifests.isEmpty() || manifests.stream().anyMatch(root ->
+                !objects.contains(root + "/_pk_index/page_lookup.lance")
+                        || !objects.contains(root + "/_pk_index/page_data.lance")
+                        || !objects.contains(root + "/bloom_filter.bin"))) {
+            throw new IllegalArgumentException("Incomplete retained SSTable index membership");
+        }
+        return manifests.size();
+    }
+
     public static String selectionSha256(LanceRealtimeHistoryReadSelection selection) {
         return HEX.formatHex(Sha256Digests.sha256().digest(Objects.requireNonNull(selection).toByteArray()));
     }

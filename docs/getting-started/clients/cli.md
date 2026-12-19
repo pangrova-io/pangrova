@@ -278,6 +278,12 @@ a fresh output path. The `completedCheckpoint` records the stage just
 exported. It cannot start a new export. If the receipt is lost, use the
 same input checkpoint with another new output path.
 
+The `indexProgress` object accompanies the completed stage. Compare
+`shardVersion` only for matching `shardScopeSha256` values. The
+`indexedSstables` count describes the frozen primary-key and Bloom files
+held for that shard version. See the [retained history fields](../../sql-reference/streaming.md)
+for the full receipt and its scope.
+
 ### Bind values to SQL
 
 For a file containing `SELECT score-? FROM orders WHERE id=?`, save

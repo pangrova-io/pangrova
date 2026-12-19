@@ -89,6 +89,60 @@ class RealtimeHistoryTaskShapeTest {
     private static final long MIB = 1024L * 1024L;
 
     @Test
+    void indexProgressRequiresTheExactPhysicalMembersOfEachFrozenGeneration() {
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setCatalogIncarnationId("instance")
+                .setCatalogRevision(1).setConnectorProvider("lance")
+                .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[32])).build();
+        var split = stage(catalog, 0).split();
+        var first = NativeRealtimeHistoryReadCodec.indexProgress(indexed(split, ""));
+        assertEquals(2, first.baseVersion());
+        assertEquals(1, first.shardVersion());
+        assertEquals(1, first.writerEpoch());
+        assertEquals(2, first.indexedSstables());
+        var next = stage(catalog, 0, 1, List.of("id")).split();
+        var later = NativeRealtimeHistoryReadCodec.indexProgress(indexed(next, ""));
+        assertEquals(first.shardScopeSha256(), later.shardScopeSha256());
+        assertEquals(2, later.shardVersion());
+        assertEquals(first, NativeRealtimeHistoryReadCodec.indexProgress(indexed(split, "")));
+        var wire = indexed(split, "").getFileDetail().getLanceRealtimeHistory();
+        var other = wire.toBuilder().setStage(wire.getStage().toBuilder().setEventStoreIncarnation("other")).build();
+        var changed = NativeRealtimeHistoryReadCodec.split("lake.raw.source", other, catalog);
+        assertNotEquals(first.shardScopeSha256(), NativeRealtimeHistoryReadCodec.indexProgress(changed)
+                .shardScopeSha256());
+        assertThrows(IllegalArgumentException.class, () -> NativeRealtimeHistoryReadCodec.indexProgress(split));
+        for (String missing : List.of("page_lookup.lance", "page_data.lance", "bloom_filter.bin")) {
+            var incomplete = indexed(split, missing);
+            assertThrows(IllegalArgumentException.class, () -> NativeRealtimeHistoryReadCodec.indexProgress(incomplete));
+        }
+    }
+
+    private static DataSplit indexed(DataSplit original, String misplaced) {
+        var selection = original.getFileDetail().getLanceRealtimeHistory();
+        var base = NativeRealtimeHistoryReadCodec.requireSelection(selection, original.getCatalog()).source();
+        var wire = selection.toBuilder().clearMembers();
+        var scope = new CatalogObjectMembership.Scope(SCOPE, ROOT);
+        var members = new java.util.ArrayList<CatalogObjectMembership.ExactReceipt>();
+        var paths = new java.util.TreeSet<String>();
+        for (String name : List.of("_versions/1.manifest", "_pk_index/page_data.lance",
+                "_pk_index/page_lookup.lance", "bloom_filter.bin")) {
+            paths.add("shard/a/" + name);
+            paths.add((!misplaced.isEmpty() && name.endsWith(misplaced) ? "shard/c/" : "shard/b/") + name);
+        }
+        for (var path : paths) {
+            var physical = new CatalogObjectMembership.ExactReceipt(ROOT + "/" + path,
+                    new ExactObjectRevision(StorageType.S3, SCOPE, "table/" + path, "member", 128),
+                    Sha256Digests.sha256Hex(path));
+            members.add(physical);
+            wire.addMembers(NativeRealtimeHistoryReadCodec.member(base, physical, path.endsWith(".manifest")));
+        }
+        var digest = CatalogObjectMembership.retained(scope,
+                members.stream().map(member -> member.toMembershipReceipt(scope)).iterator()).digest(scope);
+        wire.setPhysicalCohortSha256(selection.getPhysicalCohortSha256().toBuilder()
+                .setDigest(ByteString.copyFrom(HexFormat.of().parseHex(digest))));
+        return NativeRealtimeHistoryReadCodec.split("lake.raw.source", wire.build(), original.getCatalog());
+    }
+
+    @Test
     void buildsTheOriginalWholeStageReadWithItsAdmittedGrantAndManifest() {
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setCatalogIncarnationId("instance")
                 .setCatalogRevision(1).setConnectorProvider("lance")

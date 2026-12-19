@@ -65,10 +65,18 @@ def main(name, definition, *arguments):
                                               source.original_commit_execution_id, json.loads(definition))
         check.assertEqual(version.manifest_sha256, manifest)
         start = None
+        original_progress = None
         for _ in range(2):
             draft = BytesIO()
             candidate = export_history_stage_arrow_ipc(client, version, draft, start=start, timeout=90)
             check.assertEqual(candidate.row_count, 1)
+            progress = candidate.index_progress
+            check.assertEqual(progress.base_version, source.base_snapshot_id)
+            check.assertGreater(progress.indexed_sstables, 0)
+            if original_progress is None:
+                original_progress = progress
+            else:
+                check.assertEqual(progress, original_progress)
             checkpoint = candidate.checkpoint
             check.assertEqual((checkpoint.plan_sha256, checkpoint.member_id, checkpoint.confirmed_position,
                                checkpoint.exhausted), (plan, member, -1, True))

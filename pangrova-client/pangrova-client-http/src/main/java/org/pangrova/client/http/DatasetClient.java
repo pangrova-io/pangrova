@@ -37,6 +37,8 @@ import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
+import static org.pangrova.client.http.DatasetHistoryWire.requireHistoryExecution;
+
 /** Exact logical Dataset metadata and explicitly admitted, bounded result reads on one REST client owner. */
 public final class DatasetClient {
     private static final int MAX_HISTORY_STAGES = 500_000;
@@ -114,13 +116,6 @@ public final class DatasetClient {
                 stream, firstExecutionId, lastExecutionId);
     }
 
-    private static String requireHistoryExecution(String id) {
-        if (id == null || id.isBlank() || !id.equals(id.strip()) || id.length() > 256) {
-            throw new IllegalArgumentException("Invalid commit execution ID");
-        }
-        return id;
-    }
-
     private static String streamPath(String stream) {
         if (stream == null || stream.isBlank() || stream.length() > 256 || stream.equals(".") || stream.equals("..")) {
             throw new IllegalArgumentException("Invalid event stream");
@@ -180,8 +175,13 @@ public final class DatasetClient {
         return DatasetHistoryWire.version(result, id);
     }
 
+    /** Frozen PK and Bloom membership of one shard version. Compare versions only in the same shard scope. */
+    public record HistoryIndexProgress(long baseVersion, String shardScopeSha256, long shardVersion,
+            long writerEpoch, long indexedSstables, String physicalCohortSha256) {}
+
     /** Only commit a candidate together with the complete caller-owned IPC draft. Discard both on failure. */
-    public record HistoryStageCandidate(DatasetPhysicalCheckpoint checkpoint, long rowCount) {}
+    public record HistoryStageCandidate(DatasetPhysicalCheckpoint checkpoint, long rowCount,
+            HistoryIndexProgress indexProgress) {}
 
     /** Streams one complete stage. Empty selects the first stage. A supplied checkpoint must be a stage start. */
     public HistoryStageCandidate exportHistoryStageArrowIpc(RetainedHistory history,
@@ -209,7 +209,7 @@ public final class DatasetClient {
         var admission = admit(Instant.ofEpochMilli(history.retentionUntilEpochMs()), history.path() + "/open-stage",
                 body, stage::decode, node -> node.path("read"), budget, this::closePhysicalRead);
         long rows = exportIpc(admission, () -> writer.append(admission.endpoint(), admission.deadlineEpochMillis()));
-        return new HistoryStageCandidate(stage.completed(), rows);
+        return new HistoryStageCandidate(stage.completed(), rows, stage.indexProgress());
     }
 
     /** Returns the next sealed stage start, or empty only for an explicit end of the same physical plan. */
@@ -287,6 +287,9 @@ public final class DatasetClient {
                 throw DatasetReadWire.invalid("History traversal repeated a stage or exceeded its manifest bound");
             }
             var candidate = readHistoryStage(history, start, budget, sequence::appendStage);
+            if (candidate.indexProgress().baseVersion() != source.baseSnapshotId()) {
+                throw DatasetReadWire.invalid("History stage differs from its selected base snapshot");
+            }
             seen.add(candidate.checkpoint().memberId());
             rows = Math.addExact(rows, candidate.rowCount());
             start = nextHistoryStage(history, candidate.checkpoint(), budget);

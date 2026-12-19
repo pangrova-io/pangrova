@@ -24,6 +24,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService;
+import org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec;
 import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.lifecycle.ResourceCloser;
@@ -357,7 +358,8 @@ public final class TrainingDatasetsResource {
     record HistoryPublication(String catalog, String schema, String name, long version, String manifestSha256,
             List<String> columns, String outputSchemaSha256, long retentionUntilEpochMs) {}
 
-    record HistoryStage(TrainingDatasetReadService.OpenedSnapshot read, String checkpointToken) {}
+    record HistoryStage(TrainingDatasetReadService.OpenedSnapshot read, String checkpointToken,
+            NativeRealtimeHistoryReadCodec.IndexProgress indexProgress) {}
 
     static PhysicalRequest parseHistoryStage(JsonNode request, boolean completed) {
         var scope = parsePhysical(request, false);
@@ -384,7 +386,7 @@ public final class TrainingDatasetsResource {
                         resumeFailure(response, failure);
                         return;
                     }
-                    var receipt = new HistoryStage(result.read(), result.stage().token());
+                    var receipt = new HistoryStage(result.read(), result.stage().token(), result.indexProgress());
                     resumeHistoryStage(response, receipt, clock, () -> access.close(result.read().readId(), session));
                 });
     }

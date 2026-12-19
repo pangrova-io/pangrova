@@ -97,7 +97,8 @@ sealed interface DatasetHistoryCommand {
     }
 
     record Receipt(DatasetVersionId id, String manifestSha256, String completedCheckpoint,
-            boolean complete, String nextCheckpoint, long observedRows, long bytes, String sha256) {}
+            boolean complete, String nextCheckpoint, long observedRows, long bytes, String sha256,
+            DatasetClient.HistoryIndexProgress indexProgress) {}
 
     record Export(Enrollment enrollment, Path output, Optional<DatasetPhysicalCheckpoint> start)
             implements DatasetHistoryCommand {
@@ -109,7 +110,7 @@ sealed interface DatasetHistoryCommand {
                 var integrity = file.seal();
                 var receipt = new Receipt(history.id(), history.manifestSha256(), candidate.checkpoint().token(),
                         next.isEmpty(), next.map(DatasetPhysicalCheckpoint::token).orElse(null),
-                        candidate.rowCount(), integrity.bytes(), integrity.sha256());
+                        candidate.rowCount(), integrity.bytes(), integrity.sha256(), candidate.indexProgress());
                 file.publish();
                 return receipt;
             }

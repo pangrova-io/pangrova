@@ -30,7 +30,9 @@ class HistoryTest(unittest.TestCase):
         self.endpoint = {"host": "localhost", "port": 9876, "protocol": "grpc+tls", "ticket": "stage"}
         self.read = {"readId": self.read_id, "manifestSha256": "c" * 64, "resultEndpoint": self.endpoint,
                      "admissionDeadlineEpochMs": self.publication["retentionUntilEpochMs"] - 1000}
-        self.admission = {"read": self.read, "checkpointToken": self.start.to_token()}
+        self.progress = {"baseVersion": 2, "shardScopeSha256": "1" * 64, "shardVersion": 5,
+                         "writerEpoch": 4, "indexedSstables": 3, "physicalCohortSha256": "2" * 64}
+        self.admission = {"read": self.read, "checkpointToken": self.start.to_token(), "indexProgress": self.progress}
         self.successor = {"manifestSha256": "c" * 64, "planSha256": "a" * 64,
                           "complete": True, "checkpointToken": None}
         self.query_timeout = 30
@@ -149,7 +151,7 @@ class HistoryTest(unittest.TestCase):
                     start = PhysicalDatasetCheckpoint.from_token(body["checkpointToken"])
                 starts.append((version, start.member_id))
                 return 200, {"read": dict(self.read, manifestSha256=body["manifestSha256"]),
-                             "checkpointToken": start.to_token()}
+                             "checkpointToken": start.to_token(), "indexProgress": self.progress}
             if path.endswith("/next-stage"):
                 completed = PhysicalDatasetCheckpoint.from_token(body["checkpointToken"])
                 following = None
@@ -241,6 +243,20 @@ class HistoryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             next_history_stage(self, history, self.start)
 
+    def test_incomplete_or_malformed_progress_releases_the_read_before_flight(self):
+        history = self._history()
+        for key, value in [("baseVersion", 3), ("shardScopeSha256", "Z" * 64), ("shardVersion", 2**63),
+                           ("writerEpoch", True), ("indexedSstables", 64), ("indexedSstables", 0),
+                           ("physicalCohortSha256", "0" * 63), ("unexpected", 1)]:
+            self.admission["indexProgress"] = {**self.progress, key: value}
+            with self.assertRaises(ProtocolError):
+                export_history_stage_arrow_ipc(self, history, BytesIO())
+            self.assertEqual(self.requests[-1][0], "DELETE")
+        del self.admission["indexProgress"]
+        with self.assertRaises(ProtocolError):
+            export_history_stage_arrow_ipc(self, history, BytesIO())
+        self.assertEqual(self.requests[-1][0], "DELETE")
+
     def test_malformed_admission_closes_only_the_original_read(self):
         history = self._history()
         for changed in (replace(self.start, member_id="e" * 64), self.completed,
@@ -284,6 +300,9 @@ class HistoryTest(unittest.TestCase):
         candidate = export_history_stage_arrow_ipc(self, history, output)
         self.assertEqual(candidate.checkpoint, self.completed)
         self.assertEqual(candidate.row_count, 1)
+        self.assertEqual(candidate.index_progress.indexed_sstables, 3)
+        self.assertEqual(candidate.index_progress.shard_version, 5)
+        self.assertEqual(candidate.index_progress.writer_epoch, 4)
         self.assertIsNone(self.requests[-2][2]["checkpointToken"])
         self.assertEqual(self.requests[-1][0], "DELETE")
         self.terminal_endpoint = dict(self.endpoint, ticket="changed")

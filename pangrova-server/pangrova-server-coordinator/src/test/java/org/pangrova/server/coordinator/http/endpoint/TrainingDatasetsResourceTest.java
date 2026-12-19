@@ -270,7 +270,12 @@ class TrainingDatasetsResourceTest {
     void lostOrExpiredHistoryAdmissionClosesOnlyItsOriginalLease() {
         var deadline = Instant.parse("2026-01-01T01:00:00Z");
         var token = new DatasetPhysicalSplitPlan.Checkpoint("b".repeat(64), "c".repeat(64), -1).token();
-        var receipt = new TrainingDatasetsResource.HistoryStage(snapshotReceipt(deadline), token);
+        var progress = new org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec.IndexProgress(
+                2, "d".repeat(64), 5, 2, 3, "e".repeat(64));
+        var receipt = new TrainingDatasetsResource.HistoryStage(snapshotReceipt(deadline), token, progress);
+        var serialized = JsonMapperFactory.create().valueToTree(receipt).path("indexProgress");
+        assertThat(serialized.size()).isEqualTo(6);
+        assertThat(serialized.path("indexedSstables").asInt()).isEqualTo(3);
         assertOriginalDelivery(deadline, receipt, "Dataset snapshot version is not readable",
                 (response, clock, close) -> TrainingDatasetsResource.resumeHistoryStage(response, receipt, clock, close));
     }

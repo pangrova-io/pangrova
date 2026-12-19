@@ -16,7 +16,16 @@ import static org.pangrova.client.http.DatasetMetadataWire.text;
 
 /** Whole immutable stages have no ordinal position, public snapshot status or ordinary SQL fallback. */
 final class DatasetHistoryWire {
+    private static final int MAX_INDEXED_SSTABLES = 254 / 4;
+
     private DatasetHistoryWire() {}
+
+    static String requireHistoryExecution(String id) {
+        if (id == null || id.isBlank() || !id.equals(id.strip()) || id.length() > 256) {
+            throw new IllegalArgumentException("Invalid commit execution ID");
+        }
+        return id;
+    }
 
     /** Take a deep copy before discovery so every enrollment uses the same projection and retention. */
     static final class RangeDefinition {
@@ -87,9 +96,8 @@ final class DatasetHistoryWire {
             requireFields(node, Set.of("stream", "catalog", "schema", "table", "baseSnapshotId",
                     "originalCommitExecutionId"));
             long base = exactLong(node.get("baseSnapshotId"));
-            String execution = text(node.get("originalCommitExecutionId"));
-            if (!stream.equals(text(node.get("stream"))) || base <= 0 || execution.length() > 256
-                    || !execution.equals(execution.strip())) throw malformed();
+            String execution = requireHistoryExecution(text(node.get("originalCommitExecutionId")));
+            if (!stream.equals(text(node.get("stream"))) || base <= 0) throw malformed();
             return new DatasetClient.HistorySource(stream, text(node.get("catalog")), text(node.get("schema")),
                     text(node.get("table")), base, execution);
         } catch (IllegalArgumentException failure) {
@@ -150,24 +158,47 @@ final class DatasetHistoryWire {
         private final DatasetClient.RetainedHistory history;
         private final Optional<DatasetPhysicalCheckpoint> expected;
         private DatasetPhysicalCheckpoint admitted;
+        private DatasetClient.HistoryIndexProgress indexProgress;
 
         Stage(DatasetClient.RetainedHistory history, Optional<DatasetPhysicalCheckpoint> expected) {
             this.history = history;
             this.expected = expected;
         }
 
+        private static DatasetClient.HistoryIndexProgress progress(JsonNode node) {
+            requireFields(node, Set.of("baseVersion", "shardScopeSha256", "shardVersion", "writerEpoch",
+                    "indexedSstables", "physicalCohortSha256"));
+            var value = new DatasetClient.HistoryIndexProgress(exactLong(node.get("baseVersion")),
+                    text(node.get("shardScopeSha256")), exactLong(node.get("shardVersion")),
+                    exactLong(node.get("writerEpoch")), exactLong(node.get("indexedSstables")),
+                    text(node.get("physicalCohortSha256")));
+            // Lance history admits the v2 base and at most 254 members, at least four per indexed SSTable.
+            if (value.baseVersion() != 2 || value.shardVersion() <= 0 || value.writerEpoch() <= 0
+                    || value.indexedSstables() <= 0 || value.indexedSstables() > MAX_INDEXED_SSTABLES
+                    || !Sha256Digests.isSha256Hex(value.shardScopeSha256())
+                    || !Sha256Digests.isSha256Hex(value.physicalCohortSha256())) {
+                throw malformed();
+            }
+            return value;
+        }
+
         DatasetReadWire.Opened decode(JsonNode node) {
             try {
-                requireFields(node, Set.of("read", "checkpointToken"));
+                requireFields(node, Set.of("read", "checkpointToken", "indexProgress"));
                 var checkpoint = start(node);
                 if (!checkpoint.equals(expected.orElse(checkpoint))) throw malformed();
                 var opened = DatasetReadWire.snapshot(node.get("read"), history.manifestSha256(),
                         history.retentionUntilEpochMs());
+                indexProgress = progress(node.get("indexProgress"));
                 admitted = checkpoint;
                 return opened;
             } catch (IllegalArgumentException failure) {
                 throw DatasetReadWire.invalid("Retained history admission differs from the requested stage");
             }
+        }
+
+        DatasetClient.HistoryIndexProgress indexProgress() {
+            return indexProgress;
         }
 
         DatasetPhysicalCheckpoint completed() {

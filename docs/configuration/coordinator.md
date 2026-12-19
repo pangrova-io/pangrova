@@ -209,7 +209,7 @@ the publication until query tasks have drained.
 
 ## CDC checkpoint ordering
 
-Install PostgreSQL schema V365 before starting the Coordinator for
+Install PostgreSQL schema V370 before starting the Coordinator for
 [committed event reads](../sql-reference/streaming.md#read-the-latest-committed-event-batch).
 Each CDC receipt receives a commit ordinal in the transaction that marks
 it committed. Concurrent commits to the same tenant, stream and generation
@@ -222,6 +222,22 @@ execution ID to identify a batch. Ordering by timestamp or comparing
 offsets across Kafka partitions cannot establish the latest commit.
 Receipts without a commit ordinal cannot establish a stream head. The
 schema does not reconstruct ordering from historical timestamps.
+
+For a realtime event write, PostgreSQL checks the accepted catalog head
+again when it commits the CDC receipt. A concurrent base publication must
+finish first or wait until this transaction ends. If the original base has
+changed, the transaction fails without advancing the source offset.
+Investigate the pending publication against the original catalog generation
+before resuming ingestion.
+
+The same receipt binds the original base membership, predecessor commit,
+stage count, matched rows and staged Arrow bytes. The first data commit
+for a stream generation and base has no predecessor. A control-only
+commit advances the source position without adding merge inputs. Range
+materialization checks every later data commit against its predecessor.
+An explicit interval may start partway through the chain. These fields
+identify the inputs to a base merge. They do not indicate that the merge
+has run or permit deletion of retained objects.
 
 ## Authoritative Iceberg writes
 

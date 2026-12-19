@@ -346,7 +346,7 @@ The HTTP version path is
 POST an object containing `originalCommitExecutionId` and `definition` there.
 POST `manifestSha256` and `checkpointToken` to its `/open-stage` or
 `/next-stage` subpath. Only the first open accepts a null checkpoint.
-The open response contains `read` and the stage start token. Use the exact
+The open response contains `read`, `checkpointToken` and `indexProgress`. Use the exact
 Flight ticket, check terminal query success and close the lease with
 `DELETE /v1/training-datasets/reads/{readId}`. A completed token retains
 the same plan and member, with position −1 and the exhausted bit set.
@@ -354,6 +354,26 @@ The Java and Python clients handle the ticket, terminal status and lease close.
 JDBC exposes the same reader through `PangrovaConnection.trainingDatasets()`.
 The [CLI history commands](../getting-started/clients/cli.md#read-a-frozen-event-history)
 export a complete stage and report the next start in the same receipt.
+
+After a successful stage export, use Java or JDBC `candidate.indexProgress()`,
+Python `candidate.index_progress` or the CLI receipt's `indexProgress` to
+inspect the frozen MemWAL index. HTTP callers must complete the Flight read,
+check query success and release the lease before saving this observation.
+
+| Field | Meaning for this stage |
+|---|---|
+| `baseVersion` | Accepted Lance base version, currently 2 |
+| `shardScopeSha256` | Opaque shard identity scoped to the tenant, table generation and event store |
+| `shardVersion`, `writerEpoch` | Exact shard manifest version and writer epoch from the committed publication |
+| `indexedSstables` | Number of frozen SSTables with a retained manifest, both primary-key B-tree files and a Bloom filter |
+| `physicalCohortSha256` | Digest of the immutable physical dependencies for that observation |
+
+Compare shard versions only when the shard scope matches. The same stage
+replays its original observation after later commits. Several stages can
+share an SSTable, so adding their counts overstates coverage. This receipt
+does not measure live index lag, source offsets or background compaction.
+The range export checks the selected base for every stage. Use single-stage
+export to inspect individual index receipts.
 
 For Python, install the Arrow extra. Use an authenticated `Client` with the
 Worker Flight credentials. The following example accepts a Dataset definition

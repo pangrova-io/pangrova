@@ -57,11 +57,41 @@ class RetainedHistory:
 
 
 @dataclass(frozen=True, slots=True)
+class HistoryIndexProgress:
+    """PK and Bloom membership of one frozen shard version, scoped to one event store."""
+
+    base_version: int
+    shard_scope_sha256: str
+    shard_version: int
+    writer_epoch: int
+    indexed_sstables: int
+    physical_cohort_sha256: str
+
+
+def _index_progress(progress: dict) -> HistoryIndexProgress:
+    _fields(progress, "baseVersion", "shardScopeSha256", "shardVersion", "writerEpoch",
+            "indexedSstables", "physicalCohortSha256")
+    frozen = HistoryIndexProgress(
+        integer(progress["baseVersion"], "base version"), text(progress["shardScopeSha256"], "shard scope"),
+        integer(progress["shardVersion"], "shard version"), integer(progress["writerEpoch"], "writer epoch"),
+        integer(progress["indexedSstables"], "indexed SSTables"),
+        text(progress["physicalCohortSha256"], "physical cohort"))
+    # The v2 base admits at most 254 physical members, at least four per indexed SSTable.
+    if (frozen.base_version != 2 or not 0 < frozen.shard_version < 2**63
+            or not 0 < frozen.writer_epoch < 2**63 or not 0 < frozen.indexed_sstables <= 254 // 4
+            or not fullmatch(r"[0-9a-f]{64}", frozen.shard_scope_sha256)
+            or not fullmatch(r"[0-9a-f]{64}", frozen.physical_cohort_sha256)):
+        raise ProtocolError("Invalid retained history index progress")
+    return frozen
+
+
+@dataclass(frozen=True, slots=True)
 class HistoryStageCandidate:
     """Commit the output draft and this checkpoint in the same application transaction."""
 
     checkpoint: PhysicalDatasetCheckpoint
     row_count: int
+    index_progress: HistoryIndexProgress
 
 
 def _fields(value: dict, *keys: str) -> None:
@@ -201,7 +231,8 @@ def _read_stage(client: Client, history: RetainedHistory, start: PhysicalDataset
     except ValueError as exc:
         raise ProtocolError("Invalid history read identity") from exc
     with _owned_read(client, opened):
-        _fields(receipt, "read", "checkpointToken")
+        _fields(receipt, "read", "checkpointToken", "indexProgress")
+        progress = _index_progress(receipt["indexProgress"])
         _fields(opened, "readId", "manifestSha256", "resultEndpoint", "admissionDeadlineEpochMs")
         _fields(opened["resultEndpoint"], "host", "port", "ticket", "protocol")
         admitted = _start(receipt["checkpointToken"])
@@ -216,7 +247,7 @@ def _read_stage(client: Client, history: RetainedHistory, start: PhysicalDataset
                 raise ProtocolError("History query did not finish")
     _check_expiry(expires)
     _remaining_timeout(deadline)
-    return HistoryStageCandidate(replace(admitted, exhausted=True), rows)
+    return HistoryStageCandidate(replace(admitted, exhausted=True), rows, progress)
 
 
 def next_history_stage(client: Client, history: RetainedHistory, completed: PhysicalDatasetCheckpoint, *,
@@ -318,6 +349,8 @@ def materialize_history_range_arrow_ipc(
                 if len(seen) >= 500_000 or start is not None and start.member_id in seen:
                     raise ProtocolError("History traversal repeated a stage or exceeded its manifest bound")
                 candidate = _read_stage(client, history, start, deadline, append)
+                if candidate.index_progress.base_version != source.base_snapshot_id:
+                    raise ProtocolError("History stage differs from its selected base snapshot")
                 seen.add(candidate.checkpoint.member_id)
                 rows += candidate.row_count
                 start = next_history_stage(client, history, candidate.checkpoint, timeout=_remaining_timeout(deadline))

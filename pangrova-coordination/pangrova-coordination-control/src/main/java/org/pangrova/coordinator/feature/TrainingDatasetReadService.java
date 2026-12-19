@@ -39,6 +39,7 @@ import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec;
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.protocol.catalog.CanonicalTaskRequests;
@@ -1048,7 +1049,15 @@ public final class TrainingDatasetReadService {
     }
 
     /** Private process-selected stage stream, no public row page or ordinary EVENT_TABLE read. */
-    public record OpenedRealtimeHistoryStage(OpenedSnapshot read, DatasetPhysicalSplitPlan.Checkpoint stage) {}
+    public record OpenedRealtimeHistoryStage(OpenedSnapshot read, DatasetPhysicalSplitPlan.Checkpoint stage,
+            NativeRealtimeHistoryReadCodec.IndexProgress indexProgress) {}
+
+    private record HistoryAdmission(DatasetPhysicalSplitPlan.Checkpoint stage,
+            NativeRealtimeHistoryReadCodec.IndexProgress indexProgress) {
+        OpenedRealtimeHistoryStage open(OpenedSnapshot read) {
+            return new OpenedRealtimeHistoryStage(read, stage, indexProgress);
+        }
+    }
 
     /** Reopens a sealed immutable stage allocation without opening another provider read or manufacturing EOF. */
     private CompletionStage<PhysicalMember> discoverRetainedRealtimeHistoryNext(Key key, String manifestSha256,
@@ -1073,7 +1082,7 @@ public final class TrainingDatasetReadService {
             Optional<DatasetPhysicalSplitPlan.Checkpoint> from, QuerySession caller) {
         requireHistoryRole();
         var history = new AtomicReference<TrainingDatasetStatementService.RetainedHistoryRead>();
-        var stage = new AtomicReference<DatasetPhysicalSplitPlan.Checkpoint>();
+        var stage = new AtomicReference<HistoryAdmission>();
         return openRetainedSnapshot(key, manifestSha256, caller, "DATASET RETAINED HISTORY STAGE", session -> {
             var selected = statements.retainedHistoryRead(key, session, manifestSha256);
             if (!history.compareAndSet(null, selected)) {
@@ -1081,8 +1090,7 @@ public final class TrainingDatasetReadService {
             }
             return selected.read();
         }, (state, read, lease) -> dispatchHistoryStage(state, history.get(), lease, from, stage),
-                (opened, request) -> new OpenedRealtimeHistoryStage(opened,
-                        Objects.requireNonNull(stage.get(), "Missing retained event stage")));
+                (opened, request) -> Objects.requireNonNull(stage.get(), "Missing retained event stage").open(opened));
     }
 
     /** The authenticated original mTLS task channel supplies the actual retained request, not a caller's task. */
@@ -1199,7 +1207,7 @@ public final class TrainingDatasetReadService {
     private CompletionStage<QueryDispatchOutcome> dispatchHistoryStage(QueryStateMachine state,
             TrainingDatasetStatementService.RetainedHistoryRead history, ReadRequest lease,
             Optional<DatasetPhysicalSplitPlan.Checkpoint> from,
-            AtomicReference<DatasetPhysicalSplitPlan.Checkpoint> openedStage) {
+            AtomicReference<HistoryAdmission> openedStage) {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
         var read = history.read();
         // A supplied stage checkpoint belongs to an already sealed history, never to first observation.
@@ -1231,7 +1239,10 @@ public final class TrainingDatasetReadService {
             throw new IllegalStateException("Original retained event stage exceeds its explicit read budget");
         }
         var selected = new DatasetPhysicalSplitPlan.Checkpoint(plan.manifest().sha256(), member.id(), -1);
-        if (!openedStage.compareAndSet(null, selected)) throw new IllegalStateException("Repeated history read stage");
+        var admission = new HistoryAdmission(selected, NativeRealtimeHistoryReadCodec.indexProgress(split));
+        if (!openedStage.compareAndSet(null, admission)) {
+            throw new IllegalStateException("Repeated history read stage");
+        }
         read.validateOwner().accept(read.members().get(0).hold());
         var currentGrant = recheckPageWorker(placement, worker, grant.physicalReadBytes()).grant();
         if (currentGrant.getNativeMemoryBytes() < grant.nativeMemoryBytes()) {

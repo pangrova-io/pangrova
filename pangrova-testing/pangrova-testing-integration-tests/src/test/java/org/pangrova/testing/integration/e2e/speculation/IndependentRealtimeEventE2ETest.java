@@ -175,6 +175,11 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             var candidate = datasets.exportHistoryStageArrowIpc(version, java.util.Optional.empty(),
                     java.nio.channels.Channels.newChannel(draft), timeout);
             assertThat(candidate.rowCount()).isOne();
+            var frozen = candidate.indexProgress();
+            assertThat(frozen.baseVersion()).isEqualTo(source.baseSnapshotId());
+            assertThat(frozen.shardVersion()).isEqualTo(original.version());
+            assertThat(frozen.writerEpoch()).isEqualTo(original.writerEpoch());
+            assertThat(frozen.indexedSstables()).isOne();
             assertThat(physicalPage(processes, version.manifestSha256(), "SEALED")).isEqualTo(committedPage);
             assertThat(candidate.checkpoint().planSha256()).isEqualTo(committedPage.plan());
             assertThat(candidate.checkpoint().exhausted()).isTrue();
@@ -230,13 +235,13 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 verifyFrozenRows(copy.toByteArray(), wal.eventId());
             }
             verifyHistoryCli(processes, directory, mapper.writeValueAsBytes(body), version.manifestSha256(),
-                    candidate.checkpoint(), wal.eventId());
+                    candidate.checkpoint(), frozen, wal.eventId());
             var latest = datasets.retainedHistorySource("orders_stream");
             assertThat(latest.originalCommitExecutionId()).isEqualTo(verifySuccessor(processes, original));
             interval.put("firstExecutionId", control).put("lastExecutionId", latest.originalCommitExecutionId());
             assertThat(api.request("POST", rangePath, interval).statusCode()).isEqualTo(404);
             retainOriginalVersions(s3);
-            verifyCommittedHead(datasets, latest, definition, wal, timeout, processes, directory);
+            verifyCommittedHead(datasets, latest, definition, wal, timeout, processes, directory, frozen);
             verifyCommittedRange(processes, datasets, source, latest, definition, wal, directory);
             var replay = new org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint(
                     candidate.checkpoint().planSha256(), candidate.checkpoint().memberId(), -1, false);
@@ -315,7 +320,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
     }
 
     private static void verifyHistoryCli(IndependentLocalProcesses processes, Path directory, byte[] request,
-            String manifest, org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint completed, String eventId)
+            String manifest, org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint completed,
+            org.pangrova.client.http.DatasetClient.HistoryIndexProgress frozen, String eventId)
             throws Exception {
         var file = Files.write(directory.resolve("enrollment.json"), request);
         var options = new java.util.ArrayList<>(List.of("--dataset-catalog", "events_catalog", "--dataset-schema",
@@ -332,6 +338,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         var bytes = Files.readAllBytes(output);
         assertThat(receipt.path("manifestSha256").asText()).isEqualTo(manifest);
         assertThat(receipt.path("completedCheckpoint").asText()).isEqualTo(completed.token());
+        assertThat(org.pangrova.common.json.JsonMapperFactory.shared()
+                .treeToValue(receipt.path("indexProgress"), frozen.getClass())).isEqualTo(frozen);
         assertThat(receipt.path("complete").asBoolean()).isTrue();
         assertThat(receipt.path("observedRows").asLong()).isOne();
         assertThat(receipt.path("bytes").asLong()).isEqualTo(bytes.length);
@@ -342,7 +350,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
 
     private static void verifyCommittedHead(org.pangrova.client.http.DatasetClient datasets,
             org.pangrova.client.http.DatasetClient.HistorySource latest, Map<String, ?> definition,
-            OriginalWal wal, Duration timeout, IndependentLocalProcesses processes, Path directory) throws Exception {
+            OriginalWal wal, Duration timeout, IndependentLocalProcesses processes, Path directory,
+            org.pangrova.client.http.DatasetClient.HistoryIndexProgress frozen) throws Exception {
         var projection = new java.util.HashMap<>(definition);
         projection.remove("source_snapshots");
         var id = new org.pangrova.common.client.dataset.DatasetVersionId("events_catalog", "default", "orders_head", 1);
@@ -362,6 +371,12 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         var result = datasets.exportHistoryStageArrowIpc(head.history(), java.util.Optional.empty(),
                 java.nio.channels.Channels.newChannel(draft), timeout);
         assertThat(result.rowCount()).isOne();
+        var progress = result.indexProgress();
+        assertThat(progress.shardScopeSha256()).isEqualTo(frozen.shardScopeSha256());
+        assertThat(progress.baseVersion()).isEqualTo(frozen.baseVersion());
+        assertThat(progress.shardVersion()).isGreaterThan(frozen.shardVersion());
+        assertThat(progress.indexedSstables()).isEqualTo(frozen.indexedSstables() + 1);
+        assertThat(progress.physicalCohortSha256()).isNotEqualTo(frozen.physicalCohortSha256());
         assertThat(datasets.nextHistoryStage(head.history(), result.checkpoint(), timeout)).isEmpty();
         String record = RECORD.replace("original event", "later event");
         verifyEventRows(draft.toByteArray(), wal.successorId(), record);
@@ -601,7 +616,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 var statement = connection.prepareStatement("""
                         SELECT r.query_id, o.committed_offset, r.cdc_event_time_evidence->'ranges'->0 AS evidence,
                                (SELECT count(*) FROM write_commit_reserved_objects s WHERE s.execution_id=r.query_id
-                                AND s.realtime_event_slot IS NOT NULL)
+                                AND s.realtime_event_slot IS NOT NULL),
+                               r.realtime_merge_base, r.realtime_merge_predecessor
                         FROM write_commit_receipts r JOIN ingestion_stream_offsets o ON o.stream_name=r.cdc_stream_id
                         WHERE r.state='COMMITTED' AND r.cdc_stream_id='orders_stream' AND r.cdc_write
                           AND o.topic=? AND o.partition_id=0 AND (r.cdc_offset_ranges->0->>'startOffset')::bigint=1
@@ -615,6 +631,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 assertThat(evidence.path("controlRecords").asLong(-1)).isOne();
                 assertThat(evidence.path("decodedEnvelopes").asLong(-1)).isZero();
                 assertThat(rows.getLong(4)).isZero();
+                assertThat(rows.getString(5)).isNull();
+                assertThat(rows.getString(6)).isNull();
                 String id = rows.getString(1);
                 assertThat(rows.next()).isFalse();
                 return id;
@@ -626,8 +644,11 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             throws SQLException {
         try (var connection = processes.metadataDataSource().getConnection();
                 var statement = connection.prepareStatement("""
-                        SELECT s.realtime_event_terminal->>'shardId', o.committed_offset, r.query_id
+                        SELECT s.realtime_event_terminal->>'shardId', o.committed_offset, r.query_id,
+                               r.realtime_merge_predecessor, r.realtime_merge_base, first.realtime_merge_base,
+                               r.realtime_merge_rows, r.realtime_merge_stages, r.realtime_merge_bytes, s.bytes
                         FROM write_commit_receipts r
+                        JOIN write_commit_receipts first ON first.commit_fingerprint=r.realtime_merge_predecessor
                         JOIN write_commit_reserved_objects s ON s.execution_id=r.query_id
                         JOIN ingestion_stream_offsets o ON o.stream_name=r.cdc_stream_id
                         WHERE r.query_id<>? AND r.state='COMMITTED' AND r.cdc_stream_id='orders_stream'
@@ -640,6 +661,11 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getString(1)).isEqualTo(original.shard());
                 assertThat(rows.getLong(2)).isEqualTo(3);
+                assertThat(rows.getString(4)).isEqualTo(original.fingerprint());
+                assertThat(rows.getString(5)).isNotNull().isEqualTo(rows.getString(6));
+                assertThat(rows.getLong(7)).isOne();
+                assertThat(rows.getLong(8)).isOne();
+                assertThat(rows.getLong(9)).isEqualTo(rows.getLong(10));
                 String execution = rows.getString(3);
                 assertThat(rows.next()).isFalse();
                 return execution;

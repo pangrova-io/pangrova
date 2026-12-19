@@ -200,7 +200,8 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             WITH commits AS NOT MATERIALIZED (
                 SELECT query_id, commit_fingerprint, state, cdc_stream_id, cdc_source_epoch, cdc_commit_ordinal,
                     cdc_offset_ranges::text, cdc_event_time_evidence::text, cdc_watermark_policy_evidence::text,
-                    cdc_source_provider, cdc_source_incarnation
+                    cdc_source_provider, cdc_source_incarnation, write_mode, realtime_merge_base,
+                    realtime_merge_predecessor, realtime_merge_rows
                 FROM write_commit_receipts
                 WHERE tenant_id = ? AND cdc_stream_id = ? AND cdc_source_epoch = ? AND state = 'COMMITTED'
             )
@@ -925,11 +926,29 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
     private static List<CdcWriteCheckpoint> readHistory(java.sql.PreparedStatement statement) throws SQLException {
         try (var rows = statement.executeQuery()) {
             var result = new ArrayList<CdcWriteCheckpoint>();
+            String previousData = null;
+            String base = null;
             while (rows.next()) {
                 if (result.size() == MAX_CDC_HISTORY_BATCHES) {
                     throw new IllegalArgumentException("CDC history range exceeds its batch bound");
                 }
-                result.add(readCheckpoint(rows));
+                var checkpoint = readCheckpoint(rows);
+                // An explicit interval may start mid-prefix. Every later data receipt must
+                // extend the same accepted publication, even across control-only commits.
+                if ("CDC_EVENT_APPEND".equals(rows.getString("write_mode")) && !checkpoint.provenEmptyEvents()) {
+                    String current = rows.getString("realtime_merge_base");
+                    long decoded = checkpoint.cdcSource().eventTimeEvidence().orElseThrow().ranges().stream()
+                            .mapToLong(range -> range.decodedEnvelopes()).reduce(0L, Math::addExact);
+                    if (current == null || rows.getLong("realtime_merge_rows") != decoded
+                            || previousData != null && (!current.equals(base)
+                            || !previousData.equals(rows.getString("realtime_merge_predecessor")))) {
+                        throw new IllegalStateException(
+                                "Retained event interval has no complete original merge prefix");
+                    }
+                    previousData = checkpoint.commitFingerprint();
+                    base = current;
+                }
+                result.add(checkpoint);
             }
             return List.copyOf(result);
         }

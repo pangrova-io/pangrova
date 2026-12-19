@@ -26,6 +26,7 @@ import java.util.Objects;
 /** Exact, paged historical metadata under an already-held accepted source. Not a read grant or a live-head scan. */
 final class JdbcRetainedRealtimeEventStages {
     private static final int MAX_PAGE = 1024;
+    private static final int MERGE_BASE_PARAMETER = 11;
     private static final int MAX_FRAGMENT_ROWS = 10_000;
 
     private JdbcRetainedRealtimeEventStages() {}
@@ -150,6 +151,7 @@ final class JdbcRetainedRealtimeEventStages {
                     AND catalog_name=? AND table_name=? AND state='COMMITTED' AND write_mode=?
                     AND base_snapshot_id=? AND cdc_stream_id=? AND cdc_source_epoch=?
                     AND cdc_source_provider=? AND cdc_source_incarnation=?
+                    AND realtime_merge_base=?
                     AND realtime_event_terminal_cohort(query_id,commit_fingerprint,base_snapshot_id,
                         cdc_event_time_evidence,NULL)
                 FOR SHARE
@@ -164,6 +166,7 @@ final class JdbcRetainedRealtimeEventStages {
             read.setString(8, selection.checkpoint());
             read.setString(9, selection.source().provider());
             read.setString(10, selection.source().incarnation());
+            read.setString(MERGE_BASE_PARAMETER, base.membershipId());
             try (var row = read.executeQuery()) {
                 if (!row.next()) throw new IllegalStateException("Original committed event receipt is unavailable");
                 return row.getString(1);

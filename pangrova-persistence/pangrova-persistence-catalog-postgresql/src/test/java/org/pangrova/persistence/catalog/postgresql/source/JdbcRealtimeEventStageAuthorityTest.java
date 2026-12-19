@@ -62,6 +62,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Original staged object transfer using real local S3 SDK and PostgreSQL; not Native MemWAL acceptance. */
 @Isolated
@@ -333,17 +334,73 @@ class JdbcRealtimeEventStageAuthorityTest {
                 .containsExactly(2L, 3L);
         assertThat(terminal).extracting(item -> item.terminal().orElseThrow().writerEpoch())
                 .containsExactly(1L, 2L);
-        assertThat(journal.recordTerminalOutcome(intent, anchor.fencingToken(),
-                org.pangrova.persistence.query.api.enums.WriteCommitState.COMMITTED)).isTrue();
+        requireCommitSharesTheOriginalBase(db, anchor.executionId());
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertThat(journal.recordTerminalOutcome(intent, anchor.fencingToken(),
+                    org.pangrova.persistence.query.api.enums.WriteCommitState.COMMITTED)).isTrue();
+        }
+        assertThat(journal.committedCdcRange("tenant", "events", "event-checkpoint", java.util.Optional.empty(),
+                anchor.executionId())).extracting(item -> item.commitFingerprint()).containsExactly(fingerprint);
         try (var c = db.getConnection(); var read = c.prepareStatement("""
                 SELECT realtime_event_terminal_cohort(query_id,commit_fingerprint,base_snapshot_id,
-                    cdc_event_time_evidence,NULL) AS exact FROM write_commit_receipts
+                    cdc_event_time_evidence,NULL) AS exact, realtime_merge_base, realtime_merge_predecessor,
+                    realtime_merge_stages, realtime_merge_rows, realtime_merge_bytes,
+                    (SELECT sum(s.bytes) FROM write_commit_reserved_objects s WHERE s.execution_id=query_id
+                        AND s.realtime_event_slot IS NOT NULL) AS original_bytes
+                FROM write_commit_receipts
                 WHERE query_id=? AND state='COMMITTED'
                 """)) {
             read.setString(1, anchor.executionId());
             try (var row = read.executeQuery()) {
                 assertThat(row.next()).isTrue();
                 assertThat(row.getBoolean("exact")).isTrue();
+                assertThat(row.getString("realtime_merge_base")).isEqualTo(base.membershipId());
+                assertThat(row.getString("realtime_merge_predecessor")).isNull();
+                assertThat(row.getLong("realtime_merge_stages")).isEqualTo(2L);
+                assertThat(row.getLong("realtime_merge_rows")).isEqualTo(2L);
+                assertThat(row.getLong("realtime_merge_bytes")).isEqualTo(row.getLong("original_bytes"));
+            }
+            try (var update = c.prepareStatement("""
+                    UPDATE write_commit_receipts SET realtime_merge_rows=realtime_merge_rows+1 WHERE query_id=?
+                    """)) {
+                update.setString(1, anchor.executionId());
+                assertThatThrownBy(update::executeUpdate).isInstanceOf(java.sql.SQLException.class)
+                        .hasMessageContaining("Write commit receipt is immutable");
+            }
+        }
+    }
+
+    private static void requireCommitSharesTheOriginalBase(DataSource db, String execution) throws Exception {
+        try (var maintenance = db.getConnection(); var writer = db.getConnection()) {
+            maintenance.setAutoCommit(false);
+            writer.setAutoCommit(false);
+            try (var hold = maintenance.createStatement(); var limit = writer.createStatement();
+                    var finish = writer.prepareStatement("""
+                            UPDATE write_commit_journal SET state='COMMITTED' WHERE query_id=? AND state='PENDING'
+                            """)) {
+                try (var rows = hold.executeQuery("""
+                        SELECT 1 FROM managed_source_heads WHERE tenant_id='tenant' AND table_name='records' FOR UPDATE
+                        """)) {
+                    assertThat(rows.next()).isTrue();
+                }
+                limit.execute("SET LOCAL lock_timeout='200ms'");
+                finish.setString(1, execution);
+                assertThatThrownBy(finish::executeUpdate).isInstanceOfSatisfying(java.sql.SQLException.class,
+                        failure -> assertThat(failure.getSQLState()).isEqualTo("55P03"));
+            } finally {
+                writer.rollback();
+                maintenance.rollback();
+            }
+        }
+        try (var c = db.getConnection(); var read = c.prepareStatement("""
+                SELECT state,cdc_commit_ordinal,realtime_merge_base FROM write_commit_receipts WHERE query_id=?
+                """)) {
+            read.setString(1, execution);
+            try (var row = read.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString(1)).isEqualTo("PENDING");
+                assertThat(row.getObject(2)).isNull();
+                assertThat(row.getString(3)).isNull();
             }
         }
     }
