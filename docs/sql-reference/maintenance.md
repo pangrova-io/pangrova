@@ -103,7 +103,9 @@ checks the version again. A concurrent revision change stops admission.
 Each planning, dispatch and publication checkpoint verifies ownership and
 the current caller's table authority together. Resuming a run rechecks the
 caller against the original admission. The original execution deadline still
-applies across all pages.
+applies across all pages. For a retained Iceberg table, each checkpoint
+opens the current accepted metadata once to verify the physical identity.
+The next checkpoint resolves the accepted version again.
 
 ```sql
 COMPACT prod.analytics.events;

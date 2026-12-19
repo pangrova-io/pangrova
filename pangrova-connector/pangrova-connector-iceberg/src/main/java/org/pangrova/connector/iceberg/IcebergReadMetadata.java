@@ -221,6 +221,22 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
     }
 
     @Override
+    public Optional<TableIdentity> currentCompactionIdentity(ConnectorSession session, SchemaTableName name,
+            String registeredFormat, String registeredTableId, String registeredLocation) {
+        // The retained handle and its identity both require the same verified SDK metadata.
+        // Open it once per fence. A later fence must independently resolve the latest receipt.
+        if (MetadataTableKind.fromTableName(name.table()).isEmpty()) {
+            var current = acceptedReads.lookup(session, name, OptionalLong.empty());
+            if (current.isPresent()) {
+                return Optional.of(acceptedReads.withTable(current.orElseThrow(),
+                        table -> IcebergReadBinder.liveIdentity(table.operations().current())));
+            }
+        }
+        return ConnectorMetadata.super.currentCompactionIdentity(session, name, registeredFormat,
+                registeredTableId, registeredLocation);
+    }
+
+    @Override
     public Optional<TableIdentity> getTableIdentity(
             ConnectorSession session, ConnectorTableHandle table) {
         if (table instanceof IcebergTableHandle handle) {

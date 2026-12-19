@@ -257,7 +257,11 @@ final class IcebergServingReadFixture {
                     "db", "UTC", "en", Map.of(), first.plan().tenant(), "", "historical-read"));
             var metadata = connector.getMetadata(session);
             if (verifyUnqualifiedRewrites) {
-                var current = metadata.getTableHandle(session, new SchemaTableName("db", "docs"));
+                var name = new SchemaTableName("db", "docs");
+                var current = metadata.getTableHandle(session, name);
+                var identity = metadata.getTableIdentity(session, current).orElseThrow();
+                assertThat(metadata.currentCompactionIdentity(session, name, identity.format(),
+                        identity.formatTableUuid(), identity.location())).contains(identity);
                 assertThat(metadata.supportsQualifiedWorkerCompaction(session, current)).isTrue();
                 assertThat(metadata.requiresQualifiedWorkerCompaction(session, current)).isFalse();
                 assertThatThrownBy(() -> metadata.executeProcedure(session, "rewrite_manifests",

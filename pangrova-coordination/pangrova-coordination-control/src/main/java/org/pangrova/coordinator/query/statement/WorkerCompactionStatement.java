@@ -66,9 +66,12 @@ final class WorkerCompactionStatement {
                     if (!descriptor.identity().equals(current.identity())) {
                         throw new IllegalStateException("Compaction catalog deployment changed after admission");
                     }
-                    var fresh = lookup(metadata, session, source.record());
-                    control.requireActiveIdentity(source.record(), fresh == null ? Optional.empty()
-                            : metadata.compactionTargetIdentity(session, fresh), operation.name());
+                    var record = source.record();
+                    var name = new org.pangrova.connector.api.metadata.table.SchemaTableName(
+                            record.schema(), record.table());
+                    var identity = metadata.currentCompactionIdentity(session, name, record.format(),
+                            record.formatTableUuid(), record.formatLocation());
+                    control.requireActiveIdentity(record, identity, operation.name());
                 }));
     }
 

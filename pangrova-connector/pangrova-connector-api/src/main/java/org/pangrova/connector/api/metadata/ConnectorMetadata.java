@@ -534,6 +534,13 @@ public interface ConnectorMetadata
         return getTableHandle(session, table);
     }
 
+    /** Resolves the current target for a maintenance fence, with no reuse across checkpoints. */
+    default Optional<TableIdentity> currentCompactionIdentity(ConnectorSession session, SchemaTableName table,
+            String registeredFormat, String registeredTableId, String registeredLocation) {
+        var handle = getCompactionTableHandle(session, table, registeredFormat, registeredTableId, registeredLocation);
+        return handle == null ? Optional.empty() : compactionTargetIdentity(session, handle);
+    }
+
     /** Physical identity for an already selected compaction-only handle. */
     default Optional<TableIdentity> compactionTargetIdentity(ConnectorSession session, ConnectorTableHandle table) {
         return getTableIdentity(session, table);
