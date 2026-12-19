@@ -76,6 +76,32 @@ class LanceRecordedPlanningDeploymentTest {
     }
 
     @Test
+    void rewriteRequiresTheProvisionedProfileAndRoomForBothMemoryPools() {
+        var profile = new LanceOrdinaryRewriteGroup.Profile(64, 4096, 4096, 16, 4, 4096, 0, 4,
+                1024, 1024, 4, 64, 4096, 0);
+        var budget = new CompactionPlan.Budget(4, 65536, 8, 4096, profile.nativeBytes(), 4, 4096);
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake")
+                .setCatalogIncarnationId(UUID.randomUUID().toString()).setCatalogRevision(1)
+                .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[]{1}))
+                .setConnectorProvider("lance").build();
+        var template = stage(catalog, "LANCE", "s3://warehouse/table", budget).attempt();
+        var typed = new LanceOrdinaryRewriteGroup("a".repeat(64), template.plan().fingerprint(), 0,
+                "b".repeat(64), "d".repeat(64), 1, 10, 1, profile);
+        var group = new CompactionPlan.Group(0, template.group().scope(), typed.inventorySha256(),
+                typed.inputReference(), 1, 10, profile.nativeBytes());
+        var attempt = new CompactionStage.Attempt(template.plan(), group, template.attemptId());
+        var base = StageResourceGrant.newBuilder().setJvmHeapBytes(profile.nativeBytes()).setCpuSlots(1).build();
+        long available = base.getJvmHeapBytes() + profile.nativeBytes();
+        assertThat(LanceCompactionDeploymentFactory.rewriteGrant(base, available, attempt, profile))
+                .contains(base.toBuilder().setNativeMemoryBytes(profile.nativeBytes()).build());
+        assertThat(LanceCompactionDeploymentFactory.rewriteGrant(base, available - 1, attempt, profile)).isEmpty();
+        var changed = new LanceOrdinaryRewriteGroup.Profile(64, 4096, 4096, 16, 4, 4096, 0, 8,
+                1024, 1024, 4, 64, 4096, 0);
+        assertThatThrownBy(() -> LanceCompactionDeploymentFactory.rewriteGrant(base, available, attempt, changed))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("provisioned rewrite profile");
+    }
+
+    @Test
     void lanceUsesOnlyItsExplicitScopedPhysicalGrantAndKeepsOtherFormatPolicy() {
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake")
                 .setCatalogIncarnationId(UUID.randomUUID().toString()).setCatalogRevision(1)

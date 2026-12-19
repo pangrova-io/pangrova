@@ -510,14 +510,15 @@ class TrustedDatasetReleaseBootstrapTest {
                     UUID.randomUUID().toString() + "fixture");
             workers.add(new LanceCompactionDeploymentFactory.Worker(new StaticCompactionAdmission.PeerResources(
                     binding.workerId(), binding.identity().admissionDomainId(), binding.identity().incarnationId(),
-                    token.toString(), Set.of("fixture"), 1, 8192, 8192, 8192, 8192), peer.tlsLeafSha256()));
+                    token.toString(), Set.of("fixture"), 1, 16L << 20, 8192, 8192, 8192),
+                    peer.tlsLeafSha256()));
         }
         var profile = new org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup.Profile(64, 4096, 4096, 16, 4,
                 4096, 0, 4, 1024, 1024, 4, 64, 4096, 0);
         var scope = new StaticCompactionAdmission.CatalogScope(
                 "lance", UUID.randomUUID().toString(), 1, "a".repeat(64), "fixture");
         var budget = new org.pangrova.connector.api.compaction.CompactionPlan.Budget(
-                4, 65536, 8, 4096, 4096, 4, 4096);
+                4, 65536, 8, 4096, profile.nativeBytes(), 4, 4096);
         var run = new StaticCompactionTransport.Run(1, 15000, budget, 10000, 1, 1, 5000, 50);
         var t = root.resolve("test-tls");
         try (var ca = new org.pangrova.testing.testkit.security.TestTlsAuthority(Files.createDirectory(t))) {

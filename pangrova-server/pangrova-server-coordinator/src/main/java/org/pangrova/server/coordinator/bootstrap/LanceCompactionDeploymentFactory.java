@@ -1,9 +1,12 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
+import org.pangrova.protocol.v2.StageResourceGrant;
+import org.pangrova.server.coordinator.bootstrap.LanceRecordedCompactionDeployment.CatalogTenant;
 
 import java.net.http.HttpClient;
 import java.nio.file.Path;
@@ -38,7 +41,12 @@ public final class LanceCompactionDeploymentFactory implements CoordinatorCompac
                 manifest.catalogs().stream().map(Catalog::scope).toList(), peers);
         var scopes = manifest.catalogs().stream().map(catalog -> new LanceCompactionCatalogs.Scope(
                 catalog.scope().binding(ConnectorFormat.LANCE), catalog.scope().tenant(), catalog.profile())).toList();
-        var stages = new LanceRecordedCompactionDeployment.StageAdmission(limits, admission::grant);
+        var profiles = scopes.stream().collect(Collectors.toUnmodifiableMap(
+                scope -> new CatalogTenant(scope.binding(), scope.tenant()), LanceCompactionCatalogs.Scope::profile));
+        var stages = new LanceRecordedCompactionDeployment.StageAdmission(limits, (worker, security, work) ->
+                admission.grant(worker, security, work).flatMap(grant -> rewriteGrant(grant,
+                        worker.availableMemoryBytes(), work.attempt(),
+                        profiles.get(new CatalogTenant(work.catalog(), security.getTenantId())))));
         var transport = transport(manifest, enrollments, credentials);
         try {
             var startup = LanceRecordedCompactionDeployment.verifiedHostedStartup(Path.of(manifest.trustKey()),
@@ -50,6 +58,18 @@ public final class LanceCompactionDeploymentFactory implements CoordinatorCompac
         } catch (java.io.IOException | java.security.GeneralSecurityException | java.net.URISyntaxException failure) {
             throw new IllegalArgumentException("Invalid independently verified Lance deployment", failure);
         }
+    }
+
+    static Optional<StageResourceGrant> rewriteGrant(StageResourceGrant base, long available,
+            CompactionStage.Attempt attempt, LanceOrdinaryRewriteGroup.Profile profile) {
+        // The JVM envelope is still occupied while the Worker reserves its Native SDK allocation.
+        if (profile == null || !profile.equals(LanceOrdinaryRewriteGroup.fromRecordedAttempt(attempt).profile())
+                || attempt.group().workingSetBytes() != profile.nativeBytes()) {
+            throw new IllegalArgumentException("Original Lance group differs from its provisioned rewrite profile");
+        }
+        long bytes = profile.nativeBytes();
+        if (bytes > available || base.getJvmHeapBytes() > available - bytes) return Optional.empty();
+        return Optional.of(base.toBuilder().setNativeMemoryBytes(bytes).build());
     }
 
     private static LanceRecordedCompactionDeployment.PrivateTransport transport(Manifest manifest,
@@ -115,6 +135,11 @@ public final class LanceCompactionDeploymentFactory implements CoordinatorCompac
             catalogs = List.copyOf(catalogs);
             workers = List.copyOf(workers);
             java.util.Objects.requireNonNull(finalization);
+            for (var catalog : catalogs) {
+                if (catalog.profile().nativeBytes() > run.budget().maxWorkingSetBytesPerGroup()) {
+                    throw new IllegalArgumentException("Lance rewrite exceeds the configured stage working set");
+                }
+            }
             if (version != 1 || catalogs.isEmpty() || catalogs.size() > 64 || workers.isEmpty()
                     || workers.size() > 64 || !Path.of(trustKey).isAbsolute() || !Path.of(release).isAbsolute()
                     || !Path.of(enrollments).isAbsolute() || connectTimeoutMs <= 0) {

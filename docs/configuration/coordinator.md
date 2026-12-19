@@ -324,6 +324,12 @@ certificate must match the enrolled Worker for that credential.
 Reusing a callback credential for the task listener causes deployment
 validation to fail.
 
+The Lance rewrite profile must fit the configured per-group working set.
+Placement checks that the Worker can hold the JVM heap grant and the
+Native allocation at the same time. The Native allocation covers the
+profile's metadata and decoded bytes, an 8 MiB read window and two
+64 KiB transfer buffers.
+
 For fixed-bucket Paimon merge-on-write compaction, set `mowCatalogs` in the
 Paimon manifest. In a mixed deployment, use `paimon.mowCatalogs`. Each entry
 contains a `catalog` copied exactly from `catalogs` and a nonempty `workers`
