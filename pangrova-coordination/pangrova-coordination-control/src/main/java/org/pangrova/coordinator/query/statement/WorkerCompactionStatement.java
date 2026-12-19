@@ -41,37 +41,35 @@ final class WorkerCompactionStatement {
         var metadata = source.metadata();
         var ref = source.name();
         String tenant = session.getProperties().getOrDefault("tenant_id", "");
-        String version = metadata.observeVersion(session, source.handle())
-                .map(token -> token.token()).orElse("");
-        var physical = metadata.getTableIdentity(session, source.handle());
-        if (tenant.isBlank() || session.getUser().isBlank() || version.isBlank() || physical.isEmpty()) {
+        if (tenant.isBlank() || session.getUser().isBlank()) {
             return Optional.empty();
         }
         var descriptor = catalogs.getCatalog(ref.catalog()).getDescriptor();
         if (!descriptor.allowedTenants().isEmpty() && !descriptor.allowedTenants().contains(tenant)) {
             throw new AccessDeniedException("Maintenance tenant does not own the catalog deployment");
         }
-        if (!metadata.supportsQualifiedWorkerCompaction(session, source.handle())) {
-            // Only an explicit format candidate can be considered for the independent Worker.
-            // The host still qualifies the exact deployment and its original durable owner.
+        // Selection is metadata only; the host still qualifies the deployment and original durable owner.
+        var selected = metadata.selectWorkerCompactionSource(session, source.handle());
+        if (selected.isEmpty()) {
             return Optional.empty();
         }
+        var physical = selected.orElseThrow();
         var security = SecurityContext.newBuilder().setTenantId(tenant).setPrincipal(session.getUser())
                 .setPolicyContextHash(session.getProperties().getOrDefault("pangrova.policy_context_hash", ""))
                 .build();
         return Optional.of(new WorkerCompactionRunHost.Target(
-                source.record(), operation, mode, version, physical.orElseThrow(),
+                source.record(), operation, mode, physical.version().token(), physical.identity(),
                 CatalogExecutionBindingFactory.from(descriptor), security,
                 run -> CompactionMaintenanceProvider.resolve(metadata, session, source.handle(), run),
-                !metadata.requiresQualifiedWorkerCompaction(session, source.handle()), () -> {
+                physical.recordedPlannerRequired(), () -> {
                     requireActive.run();
-                    var fresh = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
-                    control.requireActiveIdentity(
-                            source.record(), metadata.getTableIdentity(session, fresh), operation.name());
                     var current = catalogs.getCatalog(ref.catalog()).getDescriptor();
                     if (!descriptor.identity().equals(current.identity())) {
                         throw new IllegalStateException("Compaction catalog deployment changed after admission");
                     }
+                    var fresh = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
+                    control.requireActiveIdentity(
+                            source.record(), metadata.compactionTargetIdentity(session, fresh), operation.name());
                 }));
     }
 

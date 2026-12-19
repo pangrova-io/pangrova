@@ -24,6 +24,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LanceCompactionCandidateTest {
     private static final String S3 = "s3://bucket/warehouse";
@@ -69,7 +70,43 @@ class LanceCompactionCandidateTest {
         assertThat(ordinary.supportsQualifiedWorkerCompaction(session, table(S3, 0, 1, Map.of()))).isFalse();
         assertThat(ordinary.supportsQualifiedWorkerCompaction(session,
                 table(S3, 4, 2, Map.of(LanceManagedBlobDeclaration.MANAGED, "true")))).isFalse();
-        assertThat(oss.supportsQualifiedWorkerCompaction(session, table(OSS, 4, 2, Map.of()))).isFalse();
+        assertThat(oss.supportsQualifiedWorkerCompaction(session,
+                table(OSS, 4, 2, Map.of(LanceManagedBlobDeclaration.MANAGED, "true")))).isFalse();
+    }
+
+    @Test
+    void ordinaryOssUsesOnlyTheRetainedMaintenanceAuthority() {
+        var current = table(OSS, 4, 2, Map.of());
+        var observed = new AtomicInteger();
+        var metadata = metadata(OSS, current, 2, observed);
+        var session = LanceSplitManagerTest.session("tenant");
+
+        var source = metadata.selectWorkerCompactionSource(session, current).orElseThrow();
+        assertThat(source.identity()).isEqualTo(current.tableIdentity().orElseThrow());
+        assertThat(source.version()).isEqualTo(LanceReadSelection.version(current));
+        assertThat(source.recordedPlannerRequired()).isTrue();
+        assertThat(metadata.requiresQualifiedWorkerCompaction(session, current)).isTrue();
+        assertThat(metadata.compactionTargetIdentity(session, current)).isEqualTo(current.tableIdentity());
+        assertThat(observed).hasValue(1);
+        assertThat(CompactionMaintenanceProvider.resolve(metadata, session, current, null)).isEmpty();
+        assertThatThrownBy(() -> metadata.observeVersion(session, current))
+                .hasMessageContaining("ordinary snapshot path");
+    }
+
+    @Test
+    void staleOrUnsealedOssDoesNotFallBackToOrdinaryCompaction() {
+        var current = table(OSS, 4, 2, Map.of());
+        var stale = table(OSS, 3, 1, Map.of());
+        var observed = new AtomicInteger();
+        var session = LanceSplitManagerTest.session("tenant");
+        var authority = metadata(OSS, current, 0, observed);
+
+        assertThat(authority.selectWorkerCompactionSource(session, current)).isEmpty();
+        assertThat(authority.selectWorkerCompactionSource(session, stale)).isEmpty();
+        assertThat(authority.requiresQualifiedWorkerCompaction(session, current)).isTrue();
+        assertThatThrownBy(() -> authority.compactionTargetIdentity(session, stale))
+                .hasMessageContaining("no longer current");
+        assertThat(observed).hasValue(1);
     }
 
     private static LanceMetadata metadata(String warehouse, LanceTableHandle current, long dataObjects,
@@ -79,6 +116,15 @@ class LanceCompactionCandidateTest {
         var source = new AcceptedSourceSnapshot(DEPLOYMENT, current.tenantId(), current.tableId(), 1,
                 current.datasetUri(), current.version(), manifest, new byte[32], current.schemaFence(), 70,
                 "V2", MEMBERSHIP, 1, SHA);
+        boolean oss = OSS.equals(warehouse);
+        var compaction = (LanceCompactionAuthority) Proxy.newProxyInstance(
+                LanceCompactionAuthority.class.getClassLoader(), new Class<?>[] {LanceCompactionAuthority.class},
+                (proxy, method, args) -> {
+                    assertThat(method.getName()).isEqualTo("reopenOriginalOssMaintenanceSource");
+                    assertThat(oss).isTrue();
+                    ((LanceCompactionAuthority.OssMaintenanceSource) args[0]).requireCurrent(state);
+                    return new SourceSnapshot(state, source);
+                });
         var authority = (ManagedSourceCatalog) Proxy.newProxyInstance(ManagedSourceCatalog.class.getClassLoader(),
                 new Class<?>[] {ManagedSourceCatalog.class, LanceCompactionAuthority.Provider.class,
                     SourceExactClosureAuthority.class}, (proxy, method, args) -> switch (method.getName()) {
@@ -87,13 +133,18 @@ class LanceCompactionCandidateTest {
                             assertThat(args).containsExactly(state.key());
                             yield Optional.of(state);
                         }
-                        case "snapshot" -> new SourceSnapshot(state, source);
+                        case "snapshot" -> {
+                            if (oss) throw new UnsupportedOperationException("unexpected ordinary snapshot path");
+                            yield new SourceSnapshot(state, source);
+                        }
+                        case "lanceCompactionAuthority" -> compaction;
                         case "acceptedExactClosure" -> {
                             assertThat(args).containsExactly(source);
                             observed.incrementAndGet();
                             yield dataObjects == 0 ? Optional.empty() : Optional.of(new AcceptedSourceClosure(
                                     SourceRetentionIdentity.from(source), new CatalogObjectMembership.ExactReceipt(
-                                            source.datasetUri() + "/" + manifest, new ExactObjectRevision(StorageType.S3,
+                                            source.datasetUri() + "/" + manifest,
+                                            new ExactObjectRevision(oss ? StorageType.OSS : StorageType.S3,
                                                     SHA, "warehouse/table/" + manifest, "version", 70), SHA),
                                     dataObjects, SHA));
                         }

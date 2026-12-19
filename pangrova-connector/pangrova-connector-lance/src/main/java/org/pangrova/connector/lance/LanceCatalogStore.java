@@ -177,28 +177,46 @@ final class LanceCatalogStore {
 
     // A candidate only: the recorded owner independently rechecks the original run and source
     // before it opens the official Native planner. This method grants no Worker or catalog access.
-    boolean hasOrdinaryCompactionSource(LanceTableHandle selected) {
+    Optional<LanceTableHandle> ordinaryCompactionSource(LanceTableHandle selected) {
         requireCatalog(selected.catalog());
-        if (!(authority instanceof LanceCompactionAuthority.Provider)
+        if (!(authority instanceof LanceCompactionAuthority.Provider provider)
                 || !(authority instanceof SourceExactClosureAuthority exact)) {
-            return false;
+            return Optional.empty();
         }
         var current = load(selected.catalog(), selected.tenantId(), selected.table());
-        if (!selected.equals(current)) return false;
-        var snapshot = loadSnapshot(current);
+        if (!selected.equals(current)) return Optional.empty();
+        var snapshot = current.datasetUri().startsWith("oss://")
+                ? reopenOrdinaryOssCompactionSource(provider, current) : loadSnapshot(current);
         var reference = snapshot.reference();
         if (!current.equals(snapshot.table()) || !authority.deployment().equals(reference.deployment())
                 || !current.tableId().equals(reference.tableId()) || !current.tenantId().equals(reference.tenant())
                 || !current.datasetUri().equals(reference.datasetUri()) || current.version() != reference.version()
                 || !java.security.MessageDigest.isEqual(current.schemaFence(), reference.schemaSha256())
                 || reference.exactRevisionScopeSha256().isEmpty() || !"V2".equals(reference.namingScheme())) {
-            return false;
+            return Optional.empty();
         }
         return exact.acceptedExactClosure(reference).filter(closure ->
                 SourceRetentionIdentity.from(reference).equals(closure.publication())
                         && closure.dataObjects() > 0
                         && closure.dataObjects() <= SourceExactClosureAuthority.MAX_SELECTED_MEMBERS)
-                .isPresent();
+                .map(ignored -> snapshot.table());
+    }
+
+    Optional<LanceTableHandle> originalOssCompactionTarget(LanceTableHandle selected) {
+        requireCatalog(selected.catalog());
+        if (!(authority instanceof LanceCompactionAuthority.Provider provider)) return Optional.empty();
+        var verified = reopenOrdinaryOssCompactionSource(provider, selected);
+        return selected.equals(verified.table()) && authority.deployment().equals(verified.reference().deployment())
+                ? Optional.of(verified.table()) : Optional.empty();
+    }
+
+    private static Snapshot reopenOrdinaryOssCompactionSource(
+            LanceCompactionAuthority.Provider provider, LanceTableHandle selected) {
+        var reopened = provider.lanceCompactionAuthority().reopenOriginalOssMaintenanceSource(
+                new LanceCompactionAuthority.OssMaintenanceSource(new SourceTableKey(selected.tenantId(),
+                        selected.table()), selected.tableIdentity().orElseThrow(),
+                        LanceReadSelection.version(selected).token()));
+        return new Snapshot(decode(reopened.table()), reopened.reference());
     }
 
     Snapshot loadSnapshot(LanceTableHandle selector) {

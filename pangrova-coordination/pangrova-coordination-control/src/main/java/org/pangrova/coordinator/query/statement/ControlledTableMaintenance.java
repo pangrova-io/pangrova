@@ -359,7 +359,7 @@ public final class ControlledTableMaintenance {
         var session = SessionContextConverter.toConnectorSession(context, ref.catalog(), ref.schema());
         var metadata = ConnectorTableLookup.getMetadata(catalogs, ref.catalog(), session);
         var handle = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
-        var identity = metadata.getTableIdentity(session, handle).orElseThrow(() ->
+        var identity = metadata.compactionTargetIdentity(session, handle).orElseThrow(() ->
                 new AccessDeniedException("Compaction status requires the registered table identity"));
         control.requireRetainedReadIdentity(record, identity, "COMPACTION STATUS");
         var rows = policyService.findWorkerCompactionStatus(record.tableId(), context.tenantId(), runId)
