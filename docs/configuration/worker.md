@@ -24,6 +24,15 @@ A failed HTTP startup releases acquired endpoint resources and preserves the
 original startup exception, with cleanup failures suppressed. An unstarted Jetty
 context is stopped directly instead of attempting graceful request drain.
 
+## Native runtime shutdown
+
+An embedded host must drain its tasks and call `NativeRuntime.shutdownNativeRuntime()`
+before releasing the runtime. It can initialize the runtime again in the same
+process. At JVM exit a single shutdown hook finalizes the stopped runtime's
+process-wide SDK resources before Native static destruction. A running Worker
+owns its shutdown sequence and finalizes the SDK after draining. Explicit
+process finalization is permanent.
+
 ## Authoritative Iceberg writes
 
 For [issued Iceberg writes](coordinator.md#authoritative-iceberg-writes),

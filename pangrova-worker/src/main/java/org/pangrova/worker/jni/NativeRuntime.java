@@ -24,6 +24,7 @@ public final class NativeRuntime {
     private static volatile NativeRuntimeState state = NativeRuntimeState.STOPPED;
     private static AllocationListener activeAllocationListener;
     private static byte[] activeConfigDigest;
+    private static boolean processHookInstalled;
 
     private NativeRuntime() {}
 
@@ -46,6 +47,11 @@ public final class NativeRuntime {
             }
             if (state != NativeRuntimeState.STOPPED) {
                 throw new IllegalStateException("Cannot initialize Native runtime in state " + state);
+            }
+            if (!processHookInstalled) {
+                Runtime.getRuntime().addShutdownHook(
+                        new Thread(NativeRuntime::finalizeStoppedRuntime, "pangrova-stopped-native-finalizer"));
+                processHookInstalled = true;
             }
             state = NativeRuntimeState.STARTING;
         }
@@ -98,6 +104,13 @@ public final class NativeRuntime {
                 state = drained ? NativeRuntimeState.STOPPED : NativeRuntimeState.DRAIN_FAILED;
             }
         }
+    }
+
+    // Embedded users can drain and restart without owning a WorkerBootstrap.
+    // Finalize their idle SDK before C++ static destructors tear down the HTTP
+    // factory. A live Worker still owns its ordered drain and finalization.
+    private static synchronized void finalizeStoppedRuntime() {
+        if (state == NativeRuntimeState.STOPPED) finalizeNativeProcess();
     }
 
     /** Finalizes process-owned SDK resources after the runtime has shut down. */

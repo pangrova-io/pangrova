@@ -79,6 +79,19 @@ class WorkerIncarnationCrashIntegrationTest {
         }
     }
 
+    @Test
+    void drainedEmbeddedRuntimeCanRestartAndExitBeforeSdkStaticDestruction() throws Exception {
+        var process = start("drained", 0);
+        try {
+            assertThat(process.waitFor(90, TimeUnit.SECONDS)).withFailMessage(() -> diagnostic("drained")).isTrue();
+            assertThat(process.exitValue()).withFailMessage(() -> diagnostic("drained")).isZero();
+            assertThat(diagnostic("drained")).doesNotContain("finalizeS3FileSystem() was not called");
+            assertThat(Files.readString(directory.resolve("drained.ready"))).isEqualTo("restarted");
+        } finally {
+            stop(process);
+        }
+    }
+
     private Process start(String role, int port) throws Exception {
         return new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "--add-opens=java.base/java.nio=ALL-UNNAMED", "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
@@ -111,6 +124,16 @@ class WorkerIncarnationCrashIntegrationTest {
         private NativeOwnerProcess() {}
         public static void main(String[] args) throws Exception {
             Path directory = Path.of(args[0]);
+            if (args[1].equals("drained")) {
+                for (int cycle = 0; cycle < 2; cycle++) {
+                    try (var runtime = new ActualNativeTaskFixture(
+                            NativeFunctionConfig.DISABLED, directory.resolve("state"))) {
+                        assertThat(runtime.resultPort()).isPositive();
+                    }
+                }
+                Files.writeString(directory.resolve("drained.ready"), "restarted");
+                return;
+            }
             boolean original = args[1].equals("first");
             try (var runtime = new ActualNativeTaskFixture(NativeFunctionConfig.DISABLED, directory.resolve("state"));
                  var fixture = new ActualTaskManagerFixture(runtime, "crash-worker")) {
