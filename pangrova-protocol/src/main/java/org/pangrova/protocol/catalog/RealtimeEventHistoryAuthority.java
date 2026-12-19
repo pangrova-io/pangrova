@@ -77,8 +77,10 @@ public interface RealtimeEventHistoryAuthority {
 
     /** Immutable bounded page in canonical stage digest order, not provider listing or current shard order. */
     record Page(String commitFingerprint, SourceRetentionIdentity base, CdcSourceIncarnation source,
-            String stream, String checkpoint, List<Stage> stages, String nextStageSha256) {
+            String stream, String checkpoint, List<Stage> stages, String nextStageSha256,
+            CatalogObjectMembership.ExactReceipt transaction) {
         public Page {
+            Objects.requireNonNull(transaction);
             Sha256Digests.requireSha256(commitFingerprint, "original commit fingerprint");
             Objects.requireNonNull(base);
             Objects.requireNonNull(source);
@@ -110,6 +112,11 @@ public interface RealtimeEventHistoryAuthority {
             limits.requireCurrent();
             requireIdentity(selection);
             requireCursor(after, limit);
+            if (!transaction.uri().startsWith(selection.base().datasetUri() + "/_transactions/1-")
+                    || !transaction.uri().endsWith(".txn")
+                    || !transaction.revision().scopeSha256().equals(selection.base().exactRevisionScopeSha256())) {
+                throw new IllegalArgumentException("Original realtime transaction differs from the held base");
+            }
             for (var stage : stages) {
                 if (!Sha256Digests.equalSha256(stage.original().scopeSha256(),
                         selection.base().exactRevisionScopeSha256())) {

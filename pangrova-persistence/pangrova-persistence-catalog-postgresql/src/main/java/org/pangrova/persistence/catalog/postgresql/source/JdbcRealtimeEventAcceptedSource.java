@@ -1,6 +1,9 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -45,13 +48,22 @@ final class JdbcRealtimeEventAcceptedSource {
     /** Original independent two-slot observation and accepted head metadata are both retained. */
     static SourceTableKey requireInitialized(Connection connection, SourceCatalogDeployment deployment,
             AcceptedSourceSnapshot reference) throws SQLException {
+        return initialized(connection, deployment, reference).key();
+    }
+
+    record Initialized(SourceTableKey key, ExactReceipt transaction) {}
+
+    static Initialized initialized(Connection connection, SourceCatalogDeployment deployment,
+            AcceptedSourceSnapshot reference) throws SQLException {
         if (reference.version() != 2) {
             throw new IllegalArgumentException("Original realtime initialized source requires v2");
         }
         requireRoute(connection, deployment, reference);
         requireEmptyClosure(connection, reference);
         try (var query = connection.prepareStatement("""
-                SELECT i.schema_name,i.table_name
+                SELECT i.schema_name,i.table_name,m.transaction_relative_path,m.transaction_provider,
+                    m.transaction_scope_sha256,m.transaction_object_key,m.transaction_version_id,
+                    m.transaction_size,m.transaction_sha256
                 FROM managed_source_publications p
                 JOIN managed_source_mutation_preparations m USING(fingerprint)
                 JOIN managed_source_mutation_intents i ON i.execution_id=m.execution_id
@@ -88,8 +100,13 @@ final class JdbcRealtimeEventAcceptedSource {
                 if (!row.next()) throw new IllegalStateException("No original accepted MemWAL initialization");
                 var key = new SourceTableKey(reference.tenant(), new SchemaTableName(
                         row.getString("schema_name"), row.getString("table_name")));
+                var revision = new ExactObjectRevision(StorageType.valueOf(row.getString("transaction_provider")),
+                        row.getString("transaction_scope_sha256"), row.getString("transaction_object_key"),
+                        row.getString("transaction_version_id"), row.getLong("transaction_size"));
+                var transaction = new ExactReceipt(reference.datasetUri() + "/"
+                        + row.getString("transaction_relative_path"), revision, row.getString("transaction_sha256"));
                 if (row.next()) throw new IllegalStateException("Ambiguous original MemWAL initialization");
-                return key;
+                return new Initialized(key, transaction);
             }
         }
     }

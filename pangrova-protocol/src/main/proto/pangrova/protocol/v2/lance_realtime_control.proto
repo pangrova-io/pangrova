@@ -59,8 +59,8 @@ message LanceRealtimeEventPublishResult {
 }
 
 // Private read-only observation under the same original retained read owner.
-// The external authenticated Coordinator request starts with no observed members.
-// Worker-local repeated Native planning steps carry only actually observed fixed
+// The authenticated Coordinator supplies the sealed initialization transaction.
+// Worker-local Native planning steps preserve it and add only observed fixed
 // provider receipts; the original held shard version is never changed.
 message LanceRealtimeHistoryObserveRequest {
   LanceRealtimeHistoryStageSelection stage = 1;

@@ -139,9 +139,12 @@ public final class NativeRealtimeHistoryControl implements AutoCloseable {
             AcceptedSourceSnapshot source, CatalogControlLease lease, ObjectLocation location,
             ObjectStoreAccessor accessor, ReadState state) throws InvalidProtocolBufferException {
         var roster = new TreeMap<String, LanceRealtimeHistoryPhysicalMember>();
+        for (var pinned : original.getObservedMembersList()) {
+            roster.put(pinned.getReceipt().getRelativePath(), pinned);
+        }
         for (int step = 0; step < NativeRealtimeHistoryReadCodec.MAX_STEPS; step++) {
             requireCurrent(original);
-            var request = original.toBuilder().setPhysicalReadBytes(state.remaining)
+            var request = original.toBuilder().clearObservedMembers().setPhysicalReadBytes(state.remaining)
                     .addAllObservedMembers(roster.values()).build();
             NativeRealtimeHistoryReadCodec.requireObservation(request, true);
             var response = call(command, request, lease, state);

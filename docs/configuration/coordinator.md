@@ -230,6 +230,13 @@ changed, the transaction fails without advancing the source offset.
 Investigate the pending publication against the original catalog generation
 before resuming ingestion.
 
+When freezing a history read, the Coordinator sends the original
+initialization transaction's object key, version, size and digest from
+PostgreSQL alongside the accepted manifest. The Worker must return that
+exact transaction in its physical inventory. A newer version at the same
+key cannot replace it. Keep the original transaction under the same
+retention policy as the manifest and the event data.
+
 The same receipt binds the original base membership, predecessor commit,
 stage count, matched rows and staged Arrow bytes. The first data commit
 for a stream generation and base has no predecessor. A control-only

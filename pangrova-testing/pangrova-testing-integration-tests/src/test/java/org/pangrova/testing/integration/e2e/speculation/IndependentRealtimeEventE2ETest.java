@@ -140,6 +140,34 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         return List.copyOf(versions);
     }
 
+    /** A newer unretained object at the same key must never replace the sealed initialization sidecar. */
+    private static void replaceTransactionHead(IndependentLocalProcesses processes, S3Client s3) throws SQLException {
+        try (var connection = processes.metadataDataSource().getConnection();
+                var statement = connection.prepareStatement("""
+                        SELECT m.transaction_object_key,m.transaction_version_id
+                        FROM managed_source_mutation_preparations m
+                        JOIN managed_source_mutation_intents i ON i.execution_id=m.execution_id
+                        WHERE i.operation='INITIALIZE_REALTIME_EVENT' AND i.catalog_name='events_catalog'
+                            AND i.schema_name='default' AND i.table_name='orders'
+                        """);
+                var rows = statement.executeQuery()) {
+            assertThat(rows.next()).isTrue();
+            String key = rows.getString(1);
+            String version = rows.getString(2);
+            assertThat(rows.next()).isFalse();
+            assertThat(key).contains("/_transactions/1-").endsWith(".txn");
+            assertThat(s3.headObject(r -> r.bucket(BUCKET).key(key)).versionId()).isEqualTo(version);
+            var other = s3.putObject(r -> r.bucket(BUCKET).key(key),
+                    software.amazon.awssdk.core.sync.RequestBody.fromString("outside retained event base"));
+            assertThat(other.versionId()).isNotBlank().isNotEqualTo(version);
+            var current = s3.headObject(r -> r.bucket(BUCKET).key(key));
+            assertThat(current.versionId()).isEqualTo(other.versionId());
+            assertThat(current.objectLockRetainUntilDate()).isNull();
+            assertThat(s3.headObject(r -> r.bucket(BUCKET).key(key).versionId(version))
+                    .objectLockRetainUntilDate()).isAfter(java.time.Instant.now());
+        }
+    }
+
     private static void verifyFrozenHistory(IndependentLocalProcesses processes, S3Client s3, Receipt original,
             OriginalWal wal, String broker, Path directory) throws Exception {
         var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
@@ -154,6 +182,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         body.set("definition", mapper.valueToTree(definition));
         assertThat(api.request("POST", path, body).statusCode()).isEqualTo(404);
         processes.enrollRetainedEventWorkers(original.execution(), wal.sha256(), retainOriginalVersions(s3));
+        replaceTransactionHead(processes, s3);
         var id = new org.pangrova.common.client.dataset.DatasetVersionId("events_catalog", "default", "orders_frozen", 1);
         var timeout = Duration.ofSeconds(90);
         try (var client = processes.coordinatorClientBuilder().build()) {

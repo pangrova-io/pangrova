@@ -4005,9 +4005,14 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var selected = new JdbcRetainedRealtimeEventStages.Selection(selection.key(), base, selection.owner(),
                     selection.commitFingerprint(), selection.stream(), selection.checkpoint(), selection.source());
             var page = JdbcRetainedRealtimeEventStages.read(connection, selected, afterStageSha256, limit);
+            var initialized = JdbcRealtimeEventAcceptedSource.initialized(connection, deployment, base);
+            if (!initialized.key().equals(selection.key())) {
+                throw new IllegalStateException("Original realtime transaction belongs to another table");
+            }
             return new RealtimeEventHistoryAuthority.Page(selection.commitFingerprint(), expected, selection.source(),
                     selection.stream(), selection.checkpoint(), page.stages().stream()
-                        .map(JdbcManagedSourceCatalog::retainedEventStage).toList(), page.nextStageSha256());
+                        .map(JdbcManagedSourceCatalog::retainedEventStage).toList(), page.nextStageSha256(),
+                    initialized.transaction());
         });
     }
 

@@ -220,6 +220,15 @@ public final class NativeRealtimeHistoryReadCodec {
             throw new IllegalArgumentException("Retained event observation differs from its original grant");
         }
         members(source, stage, request.getObservedMembersList());
+        var transactions = request.getObservedMembersList().stream()
+                .filter(member -> member.getReceipt().getRelativePath().startsWith("_transactions/")).toList();
+        if (transactions.size() != 1 || !transactions.get(0).getFormatMetadata()
+                || !transactions.get(0).getReceipt().getRelativePath().matches(
+                        "_transactions/1-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.txn")
+                || transactions.get(0).getReceipt().getRevision().getSizeBytes()
+                        > request.getMetadataBytes() - manifest.revision().sizeBytes()) {
+            throw new IllegalArgumentException("Original realtime transaction requires its exact catalog receipt");
+        }
         return source;
     }
 
@@ -244,7 +253,7 @@ public final class NativeRealtimeHistoryReadCodec {
                 || request.getMetadataBytes() > MAX_METADATA_BYTES || request.getNativeMemoryBytes() <= 0
                 || request.getNativeMemoryBytes() > MAX_DECODED_BYTES
                 || request.getPhysicalReadBytes() <= 0 || request.getPhysicalReadBytes() > MAX_READ_BYTES
-                || (!workerLocal && request.getObservedMembersCount() != 0)) {
+                || (!workerLocal && request.getObservedMembersCount() != 1)) {
             throw new IllegalArgumentException("Retained event observation requires its original bounded query owner");
         }
     }
@@ -335,6 +344,7 @@ public final class NativeRealtimeHistoryReadCodec {
         requireObservation(original, false);
         if (!complete.getComplete() || !complete.getUnknownFields().asMap().isEmpty()
                 || complete.getRequirementsCount() != 0
+                || !complete.getMembersList().containsAll(original.getObservedMembersList())
                 || complete.getImmutableRetentionUntilEpochMs() < original.getRetentionUntilEpochMs()
                 || !complete.getRequestSha256().equals(ProtocolChecksums.sha256(original.toByteArray()).getDigest())
                 || complete.getRequestedPhysicalReadBytes() <= 0
