@@ -1,6 +1,8 @@
 package org.pangrova.worker.catalog;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.protocol.catalog.LanceCompactionFinalJoin.RemappedIndex;
+import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Output;
 
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
@@ -11,6 +13,33 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LanceFrozenMetadataChannelTest {
+    @Test
+    void indexOrdinalsAreBoundToTheExactFrozenRosterAndItsOwnByteLimit() throws Exception {
+        var segment = java.util.UUID.randomUUID();
+        var prefix = "s3://bucket/table/_indices/" + segment + "/";
+        var left = new Output(prefix + "a.lance", 17, "a".repeat(64));
+        var right = new Output(prefix + "b.lance", 9L * 1024 * 1024, "b".repeat(64));
+        var roster = new RemappedIndex(segment, 1, java.util.List.of(left, right));
+        CatalogLanceFinalizationOwner.FrozenReader reader = (ordinal, offset, window) -> {
+            assertThat(ordinal).isEqualTo(3);
+            assertThat(offset).isEqualTo(right.bytes() - 1);
+            assertThat(window).hasSize(1);
+            window[0] = 42;
+        };
+        try (var member = LanceFrozenMetadataChannel.indexed(reader, 3, right, roster)) {
+            var result = ByteBuffer.allocate(2);
+            assertThat(member.position(right.bytes() - 1).read(result)).isOne();
+            assertThat(result.get(0)).isEqualTo((byte) 42);
+            assertThat(member.read(result)).isEqualTo(-1);
+        }
+        assertThatThrownBy(() -> reader.open(2, 17)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> reader.open(0, right.bytes())).isInstanceOf(IllegalArgumentException.class);
+        for (int ordinal : new int[]{1, 2, 4}) {
+            assertThatThrownBy(() -> LanceFrozenMetadataChannel.indexed(reader, ordinal, right, roster))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
     @Test
     void readsOnlyBoundedFrozenRangesAndKeepsTheirExactOffsetsAcrossSeeks() throws Exception {
         var offsets = new ArrayList<Long>();

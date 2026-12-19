@@ -1,6 +1,9 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionFinalJoin.RemappedIndex;
+import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
+import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Output;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -20,7 +23,23 @@ final class LanceFrozenMetadataChannel implements SeekableByteChannel {
     private boolean open = true;
 
     LanceFrozenMetadataChannel(CatalogLanceFinalizationOwner.FrozenReader reader, int index, long length) {
-        if (index < 0 || index > 1 || length <= 0 || length > LanceCompactionAuthority.MAX_FINAL_METADATA_BYTES) {
+        this(reader, index, length, 2, LanceCompactionAuthority.MAX_FINAL_METADATA_BYTES);
+    }
+
+    /** A Native index ordinal is valid only for that exact frozen member after the metadata pair. */
+    static LanceFrozenMetadataChannel indexed(CatalogLanceFinalizationOwner.FrozenReader reader,
+            int ordinal, Output output, RemappedIndex roster) {
+        int end = 2 + roster.members().size();
+        if (ordinal < 2 || ordinal >= end || !roster.members().get(ordinal - 2).equals(output)) {
+            throw new IllegalArgumentException("Lance index ordinal differs from the frozen remap");
+        }
+        return new LanceFrozenMetadataChannel(reader, ordinal, output.bytes(), end,
+                LanceScalarIndexProposal.MAX_INDEX_BYTES);
+    }
+
+    private LanceFrozenMetadataChannel(CatalogLanceFinalizationOwner.FrozenReader reader, int index, long length,
+            int files, long byteLimit) {
+        if (index < 0 || index >= files || length <= 0 || length > byteLimit) {
             throw new IllegalArgumentException("Invalid original frozen Lance metadata member");
         }
         this.reader = Objects.requireNonNull(reader);

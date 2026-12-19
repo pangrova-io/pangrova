@@ -132,7 +132,9 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationHan
 
                     @Override public SeekableByteChannel open(int index) {
                         var output = output(index);
-                        return reader.open(nativeOrdinals.get(output.uri()), output.bytes());
+                        int ordinal = nativeOrdinals.get(output.uri());
+                        return ordinal < 2 ? reader.open(ordinal, output.bytes())
+                                : LanceFrozenMetadataChannel.indexed(reader, ordinal, output, remap);
                     }
                 };
                 try {
