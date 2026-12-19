@@ -300,7 +300,9 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         try {
             var result = lookup != null ? lookup.nextPage(cursor, checkpoint)
                     : dynamic != null ? dynamic.nextPage(cursor, checkpoint)
-                    : mow == null ? maintenance.nextPage(cursor, checkpoint) : mow.nextPage(cursor, checkpoint);
+                    : mow == null ? maintenance.nextPage(cursor,
+                            new PaimonCompactionCheckpoint(this::requireNotCancelled, checkpoint))
+                            : mow.nextPage(cursor, checkpoint);
             requireActive(checkpoint);
             return result;
         } catch (IOException failure) {
@@ -335,11 +337,10 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                 || !attempt.equals(reservations.attempt())) {
             throw new IllegalArgumentException("Paimon compaction stage differs from its original Worker attempt");
         }
-        Runnable active = () -> {
-            requireNotCancelled();
+        Runnable active = new PaimonCompactionCheckpoint(this::requireNotCancelled, () -> {
             checkpoint.run();
             reservations.requireActive();
-        };
+        });
         requireActive(active);
         if (physicalStage != null) {
             throw new IllegalStateException("An original Paimon physical stage has not joined");
@@ -494,10 +495,10 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         if (!recorded.equals(completed.recorded())) {
             throw new IllegalArgumentException("Paimon preparation differs from the original completed owner");
         }
-        Runnable active = () -> {
+        Runnable active = new PaimonCompactionCheckpoint(this::requireNotCancelled, () -> {
             checkpoint.run();
             completed.requireActive();
-        };
+        });
         requireActive(active);
         if (!plan(plan.budget(), active).equals(plan)) {
             throw new IllegalArgumentException("Paimon preparation differs from its exact original plan");
@@ -519,7 +520,8 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         var fixed = maintenance != null && maintenance.fixedPrimaryKey()
                 ? maintenance.fixedSelection(originalTable, parent, plan.budget(), active) : null;
         var original = maintenance == null ? null
-                : fixed == null ? originalAppendSelection(originalTable, parent, active) : fixed.physical();
+                : fixed == null ? maintenance.appendSelection(originalTable, parent, plan.budget(), active)
+                        : fixed.physical();
         preparation.begin();
         try (var io = openStage(stagedPlan, prior, preparation, drafts, fileBytes, spoolBytes)) {
             var stagedTable = FileStoreTableFactory.create(io, new Path(publication.root().scope().tableRoot()), schema,
@@ -602,19 +604,6 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             cursor = page.next().orElseThrow();
         }
         return new CompletedEffects(List.copyOf(messages), List.copyOf(effects));
-    }
-
-    private PaimonManifestClosure.Selection originalAppendSelection(FileStoreTable originalTable,
-            org.apache.paimon.Snapshot parent, Runnable active) throws IOException {
-        return switch (recorded.admission().source().kind()) {
-            case COMPACT -> PaimonManifestClosure.inspectCompactionSelection(originalTable, parent, input.io(),
-                    PaimonManifestClosure.Budget.maximum(), active);
-            case APPEND -> input.loader().compactionHistory()
-                    ? PaimonManifestClosure.inspectAppendCompactedBase(originalTable, parent, input.io(),
-                            PaimonManifestClosure.Budget.maximum(), active)
-                    : PaimonManifestClosure.inspectAppendSelection(originalTable, parent, input.io(),
-                            PaimonManifestClosure.Budget.maximum(), active);
-        };
     }
 
     private PaimonSharedObjectFileIO openCandidate(PaimonSharedObjectFileIO staging,

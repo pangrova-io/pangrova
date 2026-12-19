@@ -770,9 +770,10 @@ final class PaimonManifestClosure {
     private long readRows(ObjectsFile<?> file, Path path, long bytes, RowVisitor callback) throws IOException {
         long count = 0;
         checkpoint.run();
+        var progress = PaimonCompactionCheckpoint.progress(checkpoint);
         try (var rows = file.createIterator(path, bytes)) {
             while (true) {
-                checkpoint.run();
+                progress.run();
                 if (!rows.hasNext()) break;
                 record();
                 callback.visit(rows.next());
@@ -941,7 +942,7 @@ final class PaimonManifestClosure {
     }
 
     private boolean add(Path path, long bytes) {
-        checkpoint.run();
+        PaimonCompactionCheckpoint.progress(checkpoint).run();
         String uri = path.toString();
         if (!localPath(table, path)) throw unsupported();
         var item = new CatalogObjectMembership.Required(uri, bytes);

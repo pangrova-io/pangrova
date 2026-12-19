@@ -138,6 +138,10 @@ public final class PaimonSnapshotCommitPolicy {
             }
             return fixedPrimaryKeyReadMembership(head, snapshot, bound, historical, checkpoint).sealed();
         }
+        if (PaimonFixedSequenceCompaction.managed(bound.schema())) {
+            if (snapshot.commitKind() != Snapshot.CommitKind.APPEND) throw new IOException("Expected fixed APPEND");
+            return segmentedSelection(head, snapshot, bound, historical, compactHistory, checkpoint).proof();
+        }
         var selection = compactHistory
                 ? PaimonManifestClosure.inspectAppendCompactedBase(
                         bound.table(), snapshot, historical, bound.remaining(), checkpoint)
@@ -164,6 +168,10 @@ public final class PaimonSnapshotCommitPolicy {
             PaimonSharedObjectFileIO historical, Runnable checkpoint) throws IOException {
         checkpoint.run();
         historical.requireRetainedScope(head.scope());
+        if (PaimonFixedSequenceCompaction.managed(bound.schema())) {
+            if (snapshot.commitKind() != Snapshot.CommitKind.COMPACT) throw new IOException("Expected fixed COMPACT");
+            return segmentedSelection(head, snapshot, bound, historical, true, checkpoint).proof();
+        }
         var selected = PaimonManifestClosure.inspectCompactionSelection(
                 bound.table(), snapshot, historical, bound.remaining(), checkpoint);
         return sealSelection(head, snapshot, selected, historical, checkpoint);
@@ -419,6 +427,10 @@ public final class PaimonSnapshotCommitPolicy {
         historical.requireRetainedScope(head.scope());
         var selected = PaimonManifestClosure.inspectSegmented(
                 bound.table(), snapshot, historical, bound.remaining(), compactHistory, checkpoint);
+        if (PaimonFixedSequenceCompaction.managed(bound.schema())) {
+            PaimonFixedSequenceCompaction.requireIntervals(selected, bound.table().coreOptions().bucket(),
+                    PaimonCompactionCheckpoint.progress(checkpoint));
+        }
         return new VerifiedSegments(sealSelection(head, snapshot, selected.physical(), historical, checkpoint),
                 selected.sdkFiles());
     }

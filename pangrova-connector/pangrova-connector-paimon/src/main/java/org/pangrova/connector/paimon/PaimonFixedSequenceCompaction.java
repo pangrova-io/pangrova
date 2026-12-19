@@ -1,6 +1,9 @@
 package org.pangrova.connector.paimon;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
@@ -27,6 +30,39 @@ final class PaimonFixedSequenceCompaction {
 
     private PaimonFixedSequenceCompaction() {}
 
+    /** A declared write-only append table has one issuing writer and independent maintenance. */
+    static boolean managed(TableSchema schema) {
+        if (schema.id() != 0 || !schema.primaryKeys().isEmpty() || !schema.partitionKeys().isEmpty()
+                || !"true".equals(schema.options().get("write-only"))
+                || !"parquet".equals(schema.options().get("file.format"))
+                || schema.options().getOrDefault("bucket-key", "").isBlank()) return false;
+        var options = new CoreOptions(Options.fromMap(schema.options()));
+        return options.bucket() > 0 && options.writeSequenceNumberInitMode() == CoreOptions.SequenceNumberInitMode.SCAN
+                && PaimonManifestClosure.ordinaryStorage(options) && PaimonManifestClosure.ordinaryCompaction(options);
+    }
+
+    /** Refuse to publish overlapping or renumbered files even if they came from a correctly named slot. */
+    static void requireIntervals(PaimonManifestClosure.SegmentedSelection selected, int totalBuckets,
+            Runnable checkpoint) throws IOException {
+        var buckets = new java.util.HashMap<Integer, List<DataFileMeta>>();
+        for (var entry : selected.physical().dataFiles().values()) {
+            checkpoint.run();
+            if (entry.partition().getFieldCount() != 0 || entry.totalBuckets() != totalBuckets
+                    || entry.bucket() < 0 || entry.bucket() >= totalBuckets) {
+                throw new IOException("Paimon fixed sequence file differs from its original bucket");
+            }
+            buckets.computeIfAbsent(entry.bucket(), ignored -> new ArrayList<>())
+                    .add(selected.sdkFiles().get(entry.uri()));
+        }
+        for (var files : buckets.values()) {
+            checkpoint.run();
+            files.sort(SEQUENCE_ORDER);
+            if (interval(files).first() != 0) {
+                throw new IOException("Paimon fixed sequence bucket lost its first row interval");
+            }
+        }
+    }
+
     static List<PaimonCompactionInputGroup> groups(FileStoreTable table, BinaryRow partition, int bucket,
             List<DataFileMeta> files, CompactionPlan.Budget spi, PaimonCompactionGroupBudget physical,
             Runnable checkpoint) throws IOException {
@@ -44,7 +80,9 @@ final class PaimonFixedSequenceCompaction {
                 throw new IOException("Paimon fixed sequence plan contains overlapping files");
             }
             var descriptor = PaimonCompactionMaintenance.buildDataFile(table, partition, bucket, totalBuckets, file);
-            var inventory = physical.planInput(table.fileIO(), List.of(descriptor), checkpoint);
+            var inventory = table.fileIO() instanceof PaimonSharedObjectFileIO exact
+                    ? physical.planInput(exact.retainedInventory(), List.of(descriptor), checkpoint)
+                    : physical.planInput(table.fileIO(), List.of(descriptor), checkpoint);
             var cost = new Usage(1, file.fileSize(), inventory.physicalObjects(), inventory.bytes(),
                     PaimonCompactionGroupCodec.fileWireBytes(serializer, partition, bucket, totalBuckets, file));
             if (!fits(table, spi, physical, cost)) {

@@ -132,7 +132,42 @@ class PaimonRetainedCompactionPagesTest {
                     PaimonRetainedCompactionPlanning.open(authority, recorded, location,
                             () -> new PaimonSharedObjectFileIOTest.Owner(provider, fixture.store),
                             groupBudget, schemaBudget, () -> {});
-            verifyFixedPlanPages(open, second.receipts(), planBudget, fixture);
+            verifyFixedPlanPages(open, second.receipts(), planBudget, fixture, 4);
+            var parent = admission.source();
+            var capture = second;
+            for (int batch = 2; batch < 4; batch++) {
+                var version = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), "main", uri,
+                        scope.namespaceId(), parent.accepted().revision(), parent.accepted().snapshot());
+                capture = PaimonSdkAppendFixture.appendRows(catalog, schema, location, fixture, root, version,
+                        Optional.of(parent), Optional.of(capture.acceptedInventory(scope)),
+                        new PaimonSdkAppendFixture.AppendRows(scratch, 512L * batch, 512, 1024 * 1024));
+                var proposal = capture.proposal();
+                var accepted = new PaimonRetainedPublication(root, UUID.randomUUID(), batch + 1, proposal.fingerprint(),
+                        proposal.requestDigest(), proposal.membershipDigest(), capture.receipts().size());
+                parent = new PaimonAcceptedRequest(accepted, proposal, PaimonAcceptedRequestKind.APPEND);
+            }
+            var bounded = new CompactionPlan.Budget(4, 1_000_000, 2, 16_000_000,
+                    1_000_000_000L, 8, 16_000_000);
+            var finalRun = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1,
+                    PaimonCompactionAuthority.version(parent.accepted()).token());
+            var segments = new PaimonCompactionAuthority.Admission(
+                    new SourceTableKey(root.tenant(), new SchemaTableName("db", "events")),
+                    "maintainer", finalRun, parent, admission.seed(), admission.declaration());
+            var original = new PaimonCompactionAuthority.Recorded(segments, Instant.now());
+            var issuer = new PaimonStagedFileIOTest.OriginalCompactionOwner(original, capture.receipts());
+            var reopen = (Callable<PaimonRetainedCompactionSession>) () ->
+                    PaimonRetainedCompactionPlanning.open(issuer, original, location,
+                            () -> new PaimonSharedObjectFileIOTest.Owner(provider, fixture.store),
+                            groupBudget, schemaBudget, () -> {});
+            verifyFixedPlanPages(reopen, capture.receipts(), bounded, fixture, 8);
+            try (var session = reopen.call()) {
+                var exact = session.plan(bounded, () -> {});
+                session.nextPage(CompactionPlanPage.Cursor.start(exact), () -> {});
+                assertThatThrownBy(() -> {
+                    var changed = session.plan(planBudget, () -> {});
+                    session.nextPage(CompactionPlanPage.Cursor.start(changed), () -> {});
+                }).hasMessageContaining("budget");
+            }
         }
     }
 
@@ -384,7 +419,7 @@ class PaimonRetainedCompactionPagesTest {
 
     private static void verifyFixedPlanPages(Callable<PaimonRetainedCompactionSession> open,
             List<CatalogObjectMembership.Receipt> original, CompactionPlan.Budget planBudget,
-            PaimonSharedObjectFileIOTest.Owner fixture) throws Exception {
+            PaimonSharedObjectFileIOTest.Owner fixture, int expectedPages) throws Exception {
         var visited = new HashSet<String>();
         var callbacks = new AtomicInteger();
         Runnable checkpoint = callbacks::incrementAndGet;
@@ -414,7 +449,7 @@ class PaimonRetainedCompactionPagesTest {
                 if (page.next().isEmpty()) break;
                 page = session.nextPage(page.next().orElseThrow(), () -> {});
             }
-            assertThat(pages).isEqualTo(4);
+            assertThat(pages).isEqualTo(expectedPages);
             callbacks.set(0);
             assertThat(session.nextPage(first.cursor(), checkpoint)).isEqualTo(first);
             // The first page was evicted when subsequent pages were traversed.
@@ -422,7 +457,7 @@ class PaimonRetainedCompactionPagesTest {
         }
         assertThat(visited).containsExactlyInAnyOrderElementsOf(original.stream()
                 .filter(receipt -> receipt.uri().endsWith(".parquet")).map(CatalogObjectMembership.Receipt::uri).toList());
-        assertThat(visited).hasSize(32);
+        assertThat(visited).hasSize(8 * expectedPages);
         try (var reopened = open.call()) {
             assertThat(reopened.nextPage(first.cursor(), () -> {})).isEqualTo(first);
         }

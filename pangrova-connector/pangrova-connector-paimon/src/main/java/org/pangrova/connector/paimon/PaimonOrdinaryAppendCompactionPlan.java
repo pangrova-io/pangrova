@@ -45,7 +45,9 @@ final class PaimonOrdinaryAppendCompactionPlan {
         }
     }
 
-    static List<PaimonCompactionInputGroup> plan(FileStoreTable table, Snapshot snapshot,
+    record Planned(List<PaimonCompactionInputGroup> groups, PaimonManifestClosure.Selection physical) {}
+
+    static Planned plan(FileStoreTable table, Snapshot snapshot,
             PaimonCompactionPlanAlgorithm algorithm, CompactionPlan.Budget spiBudget,
             PaimonCompactionGroupBudget physicalBudget, Runnable checkpoint) {
         if ((table.bucketMode() != BucketMode.HASH_FIXED && table.bucketMode() != BucketMode.BUCKET_UNAWARE)
@@ -74,15 +76,18 @@ final class PaimonOrdinaryAppendCompactionPlan {
                 maximum.uniqueObjects(), maximum.pathBytes());
     }
 
-    private static List<PaimonCompactionInputGroup> scan(FileStoreTable table, Snapshot snapshot,
+    private static Planned scan(FileStoreTable table, Snapshot snapshot,
             PaimonCompactionPlanAlgorithm algorithm, CompactionPlan.Budget spiBudget,
             PaimonCompactionGroupBudget physicalBudget, Runnable checkpoint)
             throws IOException {
         int limit = maximumPlanningFiles(table);
         var budget = manifestBudget(limit);
         var selection = switch (snapshot.commitKind()) {
-            case APPEND -> PaimonManifestClosure.inspectAppendCompactedBase(table, snapshot, table.fileIO(),
-                    budget, checkpoint);
+            case APPEND -> table.fileIO() instanceof PaimonSharedObjectFileIO
+                    && !PaimonSnapshotCommitPolicy.markedCompactionHistory(snapshot)
+                    ? PaimonManifestClosure.inspectAppendSelection(table, snapshot, table.fileIO(), budget, checkpoint)
+                    : PaimonManifestClosure.inspectAppendCompactedBase(
+                            table, snapshot, table.fileIO(), budget, checkpoint);
             case COMPACT -> PaimonManifestClosure.inspectCompactionSelection(table, snapshot, table.fileIO(),
                     budget, checkpoint);
             default -> throw new UnsupportedOperationException("Unsupported Paimon append parent");
@@ -117,12 +122,12 @@ final class PaimonOrdinaryAppendCompactionPlan {
                 checkpoint.run();
                 var layout = entry.getKey();
                 result.addAll(PaimonFixedSequenceCompaction.groups(table, layout.partition(), layout.bucket(),
-                        entry.getValue(), spiBudget, physicalBudget, checkpoint));
+                        entry.getValue(), spiBudget, physicalBudget, PaimonCompactionCheckpoint.progress(checkpoint)));
             }
-            return List.copyOf(result);
+            return new Planned(List.copyOf(result), selection);
         }
-        return table.bucketMode() == BucketMode.HASH_FIXED
-                ? fixedGroups(table, groups, checkpoint) : unbucketedGroups(table, groups, checkpoint);
+        return new Planned(table.bucketMode() == BucketMode.HASH_FIXED
+                ? fixedGroups(table, groups, checkpoint) : unbucketedGroups(table, groups, checkpoint), selection);
     }
 
     private static List<PaimonCompactionInputGroup> fixedGroups(FileStoreTable table,

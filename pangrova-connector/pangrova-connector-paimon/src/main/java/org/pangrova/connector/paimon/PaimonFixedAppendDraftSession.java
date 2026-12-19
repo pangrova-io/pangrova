@@ -46,13 +46,20 @@ final class PaimonFixedAppendDraftSession {
     /** This writer is shared by the page sink and the original SDK draft qualification below. */
     BatchTableWrite writer() {
         var writerTable = table.copy(Map.of("write-only", "true"));
-        var writer = writerTable.newWrite(targets.identity().generation());
-        if (targets.primaryKeyWrite() && targets.identity().baseSnapshot() >= 0) {
+        long parent = targets.primaryKeyWrite() || PaimonFixedSequenceCompaction.managed(table.schema())
+                ? targets.identity().baseSnapshot() : 0;
+        return writer(writerTable, targets.identity().generation(), parent);
+    }
+
+    static BatchTableWrite writer(FileStoreTable writerTable, String user, long snapshot) {
+        var writer = writerTable.newWrite(user);
+        if (snapshot > 0 && (!writerTable.primaryKeys().isEmpty()
+                || PaimonFixedSequenceCompaction.managed(writerTable.schema()))) {
             // The SDK's default restore searches filesystem snapshots. The accepted
             // catalog exposes precisely one immutable original snapshot, not a latest pointer.
             writer.withWriteRestore(new FileSystemWriteRestore(writerTable.coreOptions(),
                     writerTable.snapshotManager(), writerTable.store().newScan(),
-                    writerTable.store().newIndexFileHandler(), targets.identity().baseSnapshot()));
+                    writerTable.store().newIndexFileHandler(), snapshot));
         }
         return writer;
     }

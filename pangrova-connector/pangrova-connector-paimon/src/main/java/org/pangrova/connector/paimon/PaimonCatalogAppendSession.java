@@ -76,7 +76,8 @@ public final class PaimonCatalogAppendSession {
         Objects.requireNonNull(rows);
         execute(plan, schema, authority, location, stores, drafts, limits, endpoint, IssuedMode.ROWS,
                 (table, publish, issued) -> {
-                    try (var writer = table.newWrite(plan.fingerprint())) {
+                    try (var writer = PaimonFixedAppendDraftSession.writer(
+                            table, plan.fingerprint(), plan.parentSnapshot())) {
                         while (rows.hasNext()) writer.write(rows.next());
                         publish.commit(writer.prepareCommit());
                     }
@@ -306,6 +307,7 @@ public final class PaimonCatalogAppendSession {
             int workerCount) {
         if (options.bucket() <= 0 || !decoder.partitionKeys().isEmpty()
                 || (primaryKey && (!PaimonFixedPrimaryKeyWriteEffect.supportsIssuedInsert(decoder) || workerCount != 1))
+                || (PaimonFixedSequenceCompaction.managed(decoder) && workerCount != 1)
                 || (!primaryKey && !PaimonManifestClosure.ordinaryCompaction(options))
                 || !PaimonManifestClosure.ordinaryStorage(options)) {
             throw new IllegalArgumentException("Fixed Paimon append requires its exact ordinary SDK schema");

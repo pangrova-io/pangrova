@@ -2,7 +2,7 @@ package org.pangrova.connector.paimon.enums;
 
 import org.pangrova.common.api.annotation.Internal;
 
-/** Private format plan identity. Only the complete-group algorithm is selected by production factories. */
+/** Private format plan identity. Fixed sequence plans bind the original group budget. */
 @Internal
 public enum PaimonCompactionPlanAlgorithm {
     COMPLETE_GROUP("pangrova-paimon-compaction-plan-v2"),

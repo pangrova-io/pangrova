@@ -65,11 +65,13 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     private final boolean fixedPrimaryKey;
 
     private record PlannedGroups(List<PaimonCompactionInputGroup> groups,
-            Optional<PaimonManifestClosure.FixedPrimaryKeySelection> fixedKey) {}
+            Optional<PaimonManifestClosure.FixedPrimaryKeySelection> fixedKey,
+            PaimonManifestClosure.Selection physical) {}
 
     // Only the serialized, invocation-owned retained planning session uses
     // this bounded metadata cohort. Ordinary current SDK views never cache it.
     private PlannedGroups retainedGroups;
+    private CompactionPlan.Budget retainedBudget;
     // Only one complete, budget-checked page of the same immutable retained
     // session. Neither the caller's page nor any physical stage result enters this cache.
     private CompactionPlanPage retainedPage;
@@ -91,7 +93,8 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             PaimonCompactionAuthority.Admission retained) {
         this(() -> table, budget, () -> {
             throw new UnsupportedOperationException("Retained planning has no Worker spool authority");
-        }, Objects.requireNonNull(retained), PaimonCompactionPlanAlgorithm.COMPLETE_GROUP, false);
+        }, Objects.requireNonNull(retained), PaimonFixedSequenceCompaction.managed(table.schema())
+                ? PaimonCompactionPlanAlgorithm.FIXED_SEQUENCE : PaimonCompactionPlanAlgorithm.COMPLETE_GROUP, false);
     }
 
     private PaimonCompactionMaintenance(Supplier<FileStoreTable> table, PaimonCompactionGroupBudget budget,
@@ -103,9 +106,6 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         this.spillDirectory = Objects.requireNonNull(spillDirectory, "spill directory supplier");
         this.retained = retained;
         this.algorithm = Objects.requireNonNull(algorithm);
-        if (retained != null && algorithm != PaimonCompactionPlanAlgorithm.COMPLETE_GROUP) {
-            throw new IllegalArgumentException("Retained Paimon production planning requires complete groups");
-        }
     }
 
     /** Explicit private complete fixed-key planner; does not install an accepted Worker role. */
@@ -391,7 +391,9 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         requireIdentity(plan, table);
         var snapshot = requireSnapshotMatching(plan, table);
         if (algorithm == PaimonCompactionPlanAlgorithm.FIXED_SEQUENCE) {
-            var selected = planPage(issuedCursor(plan, group.ordinal()), table, snapshot, requireActive);
+            var original = retained == null ? table : readTable();
+            var selected = planPage(issuedCursor(plan, group.ordinal()), original,
+                    requireSnapshotMatching(plan, original), requireActive);
             if (selected.groups().isEmpty() || !selected.groups().get(0).equals(group)) {
                 throw new IOException("Paimon fixed sequence stage differs from its original plan");
             }
@@ -491,12 +493,17 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         if (retained == null) {
             return planSdkGroups(table, snapshot, spiBudget, checkpoint);
         }
+        if (retainedGroups != null && algorithm == PaimonCompactionPlanAlgorithm.FIXED_SEQUENCE
+                && !spiBudget.equals(retainedBudget)) {
+            throw new IllegalArgumentException("Retained Paimon sequence plan changed its group budget");
+        }
         if (retainedGroups == null) {
             // The existing SDK planner enforces its finite metadata, manifest
             // and file-count budgets before returning the immutable cohort.
             var complete = planSdkGroups(table, snapshot, spiBudget, checkpoint);
             checkpoint.run();
             retainedGroups = complete;
+            retainedBudget = spiBudget;
         }
         return retainedGroups;
     }
@@ -509,9 +516,19 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         return originalGroups(table, parent, spiBudget, checkpoint).fixedKey().orElseThrow();
     }
 
+    /** The planning scan already reconciled every descriptor with the independent SDK scan. */
+    PaimonManifestClosure.Selection appendSelection(FileStoreTable table, Snapshot parent,
+            CompactionPlan.Budget spiBudget, Runnable checkpoint) {
+        if (retained == null || fixedPrimaryKey || parent.id() != retained.publication().snapshot()) {
+            throw new IllegalStateException("Expected the retained ordinary append planning session");
+        }
+        return originalGroups(table, parent, spiBudget, checkpoint).physical();
+    }
+
     /** Releases only invocation-local metadata when its retained session closes. */
     void releaseOriginalGroups() {
         retainedGroups = null;
+        retainedBudget = null;
         retainedPage = null;
     }
 
@@ -520,7 +537,8 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         if (fixedPrimaryKey) {
             try {
                 var planned = PaimonFixedPrimaryKeyCompaction.plan(table, snapshot, checkpoint);
-                return new PlannedGroups(planned.groups(), Optional.of(planned.inventory()));
+                return new PlannedGroups(planned.groups(), Optional.of(planned.inventory()),
+                        planned.inventory().physical());
             } catch (IOException failure) {
                 throw new UncheckedIOException("Cannot reconstruct original Paimon fixed primary-key group", failure);
             }
@@ -528,8 +546,8 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         if (!table.primaryKeys().isEmpty()) {
             throw new UnsupportedOperationException("Paimon primary-key compaction requires its merge-effect proof");
         }
-        return new PlannedGroups(PaimonOrdinaryAppendCompactionPlan.plan(
-                table, snapshot, algorithm, spiBudget, budget, checkpoint), Optional.empty());
+        var append = PaimonOrdinaryAppendCompactionPlan.plan(table, snapshot, algorithm, spiBudget, budget, checkpoint);
+        return new PlannedGroups(append.groups(), Optional.empty(), append.physical());
     }
 
     static PaimonManifestClosure.DataFile buildDataFile(FileStoreTable table,
@@ -606,7 +624,9 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         if (!(table.fileIO() instanceof PaimonSharedObjectFileIO exact)) {
             throw new IllegalStateException("Paimon retained planning requires original immutable FileIO");
         }
-        return budget.planInput(exact.retainedInventory(), files, checkpoint);
+        // Revalidate every group before borrowing its bounded inventory, including rebuilt evicted pages.
+        checkpoint.run();
+        return budget.planInput(exact.retainedInventory(), files, PaimonCompactionCheckpoint.progress(checkpoint));
     }
 
     private static CompactionPlan.Scope scope(String layout, BinaryRow partition, int bucket, int totalBuckets) {

@@ -75,7 +75,8 @@ final class PaimonSdkAppendFixture {
                             root.tableUuid().toString()))) {
                 var env = PaimonCatalogAppendSession.environment(parent, callback);
                 var remote = FileStoreTableFactory.create(staged, new Path(root.scope().tableRoot()), schema.schema(), env);
-                try (var writer = remote.newWrite(fingerprint); var commit = remote.newCommit(fingerprint)) {
+                try (var writer = PaimonFixedAppendDraftSession.writer(remote, fingerprint, head.snapshotId());
+                        var commit = remote.newCommit(fingerprint)) {
                     for (long offset = 0; offset < rows.count(); offset++) {
                         writer.write(GenericRow.of(rows.first() + offset));
                     }

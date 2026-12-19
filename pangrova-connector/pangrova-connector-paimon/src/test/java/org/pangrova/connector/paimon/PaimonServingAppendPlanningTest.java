@@ -71,6 +71,25 @@ class PaimonServingAppendPlanningTest {
     }
 
     @Test
+    void fixedWriteOnlyAppendUsesOneWriterAndRequiresAnExplicitBucketKey() {
+        var format = new PaimonSdkCatalogFormat();
+        var fixed = selected(Map.of("bucket", "2", "bucket-key", "id", "write-only", "true"));
+        assertThat(format.requiresSingleIssuedWriter(fixed.seed())).isTrue();
+        assertThat(format.requiresSingleIssuedWriter(selected().seed())).isFalse();
+        var caller = session();
+        var metadata = connector(new AtomicReference<>(fixed)).getMetadata(caller);
+        var handle = metadata.getTableHandle(caller, TABLE);
+        assertThat(metadata.supportsOriginalSdkInsert(caller, handle)).isTrue();
+        assertThat(metadata.supportsOriginalSdkDelete(caller, handle)).isFalse();
+        assertThat(metadata.supportsOriginalSdkMerge(caller, handle)).isFalse();
+        assertThatThrownBy(() -> selected(Map.of("write-only", "true")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> selected(Map.of("bucket", "2", "bucket-key", "id",
+                "write-only", "true", "deletion-vectors.enabled", "true")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void writeOnlyMowRequiresExplicitDeclarationAndIndependentCompactionQualification() {
         var properties = Map.of("primary-key", "id", "bucket", "1", "write-only", "true",
                 "deletion-vectors.enabled", "true", "deletion-vectors.merge-on-read", "false");

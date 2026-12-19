@@ -57,9 +57,9 @@ import java.util.function.Consumer;
 @Internal
 public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     private static final Set<String> MOW_OPTIONS = Set.of(
-            "deletion-vectors.enabled", "deletion-vectors.merge-on-read", "write-only");
+            "deletion-vectors.enabled", "deletion-vectors.merge-on-read");
     private static final Set<String> OPTIONS = Set.of("primary-key", "partition-by", "bucket", "bucket-key",
-            "file.format", "manifest.merge-min-count");
+            "file.format", "manifest.merge-min-count", "write-only");
     private static final PaimonCatalogAppendSession.Limits LIMITS = new PaimonCatalogAppendSession.Limits(
             256L * 1024 * 1024, PaimonWriteStage.MAX_SPOOL_BYTES, 64L * 1024 * 1024,
             4096, PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS,
@@ -186,9 +186,10 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         var declaration = new ConnectorTableMetadata(definition.table(), definition.columns(),
                 definition.typedColumns(), options);
         var schema = TableSchema.create(0, PaimonSchemaBuilder.buildPaimonSchema(declaration));
-        if (options.keySet().stream().anyMatch(MOW_OPTIONS::contains)
-                && !PaimonFixedPrimaryKeyWriteEffect.writeOnlyMow(schema)) {
-            throw new IllegalArgumentException("Expected an explicit fixed primary-key write-only MOW declaration");
+        boolean vectors = options.keySet().stream().anyMatch(MOW_OPTIONS::contains);
+        if ((vectors || options.containsKey("write-only")) && !PaimonFixedPrimaryKeyWriteEffect.writeOnlyMow(schema)
+                && (vectors || !PaimonFixedSequenceCompaction.managed(schema))) {
+            throw new IllegalArgumentException("Expected fixed write-only append or primary-key MOW declaration");
         }
         requireIssuedSchema(schema);
         // The SDK builder and decoder can iterate options in different orders. Freeze
@@ -338,7 +339,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     @Override public boolean requiresSingleIssuedWriter(PaimonInitialSchema seed) {
         var schema = TableSchema.fromJson(seed.json());
         requireIssuedSchema(schema);
-        return !schema.primaryKeys().isEmpty();
+        return !schema.primaryKeys().isEmpty() || PaimonFixedSequenceCompaction.managed(schema);
     }
 
     @Override public OriginalSdkWriteAdmission.PaimonAppend allocateWorker(org.pangrova.protocol.v2.TaskRequest request,

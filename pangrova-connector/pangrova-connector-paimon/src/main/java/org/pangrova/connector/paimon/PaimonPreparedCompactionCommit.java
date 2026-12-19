@@ -125,7 +125,8 @@ final class PaimonPreparedCompactionCommit implements SnapshotCommit {
             var manifest = new PaimonManifestClosure.Selection(selection.receipts().stream()
                     .map(row -> new CatalogObjectMembership.Required(row.uri(), row.bytes())).toList(),
                     selection.dataFiles());
-            PaimonCompactionDelta.inspect(original, originalSelection, snapshot, manifest, settled, checkpoint);
+            PaimonCompactionDelta.inspect(original, originalSelection, snapshot, manifest, settled,
+                    PaimonCompactionCheckpoint.progress(checkpoint));
             return selection;
         };
     }

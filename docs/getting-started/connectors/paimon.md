@@ -24,6 +24,36 @@ The previous snapshot keeps its original index for historical reads.
 
 A newly accepted Paimon table exposes its schema and zero rows before its first data snapshot. Physical source ownership becomes available when a snapshot is published.
 
+## Fixed-bucket append with separate compaction
+
+In a versioned S3 catalog with `metastore=pangrova`, enroll the signed
+Paimon write role and the ordinary Paimon compaction workers. Specify a
+positive bucket count, an explicit bucket key and `write-only=true` for
+an unpartitioned Parquet table without a primary key.
+
+```sql
+CREATE TABLE lake.db.events (id BIGINT, payload BIGINT)
+WITH (
+    'file.format' = 'parquet',
+    'bucket' = '2',
+    'bucket-key' = 'id',
+    'write-only' = 'true'
+);
+INSERT INTO lake.db.events VALUES (1, 10), (2, 20);
+INSERT INTO lake.db.events VALUES (1, 30), (2, 40);
+COMPACT lake.db.events;
+SELECT id, payload FROM lake.db.events ORDER BY id, payload;
+```
+
+Both inserts are visible immediately and repeated keys retain all rows.
+One writer per statement restores each bucket’s row sequence from the
+accepted parent. COMPACT can assign multiple groups from the same bucket
+to workers. Each group contains consecutive files within the original
+input, memory and metadata limits. A single remaining file stays in place.
+The published snapshot preserves every row and the sequence interval of
+each group. Historical queries keep the original files. A single file
+larger than an individual group budget requires a larger grant.
+
 ## Write-only fixed primary keys
 
 In a versioned S3 catalog with `metastore=pangrova`, register the signed
