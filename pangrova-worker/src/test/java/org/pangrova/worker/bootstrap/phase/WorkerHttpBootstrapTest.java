@@ -118,6 +118,29 @@ class WorkerHttpBootstrapTest {
     }
 
     @Test
+    void dedicatedLanceControlListenerDoesNotAuthorizeCopyOrSelectFileStorage() {
+        var defaults = WorkerBootstrapConfig.withDefaults("maintenance-worker");
+        var tls = new WorkerBootstrapConfig.TransportSecurityConfig(
+                true, "/cert.pem", "/key.pem", "/ca.pem", "maintenance-worker", 8443);
+        var configured = new WorkerBootstrapConfig(defaults.workerId(), 0, 0, "http://127.0.0.1:1",
+                defaults.heartbeatIntervalMs(), false, null, defaults.resourceConfig(),
+                defaults.resultRetentionSeconds(), false, defaults.registrationRetryConfig(), "localhost", "fixture",
+                defaults.shuffleMode(), defaults.cacheConfig(), "localhost", "localhost",
+                NativeFunctionConfig.DISABLED, tls, defaults.admissionStateDirectory(), FileStorageConfig.unconfigured());
+        var refs = new WorkerComponentRefs();
+        assertThatThrownBy(() -> WorkerHttpBootstrap.copyStageLeases(configured, refs))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("requires a staging root");
+        var role = new org.pangrova.protocol.catalog.LanceFinalizationQualification(
+                org.pangrova.protocol.catalog.enums.LanceFinalizationRole.OBSERVER,
+                "a".repeat(64), "b".repeat(64), org.pangrova.common.enums.StorageType.S3, false);
+        refs.installLanceFinalization(new org.pangrova.worker.bootstrap.ownership.WorkerLanceFinalizationDeployment(
+                role, (certificate, command) -> { throw new AssertionError("Unexpected execution"); },
+                1, java.util.Optional.empty()));
+        assertThat(WorkerHttpBootstrap.copyStageLeases(configured, refs)).isNull();
+        assertThat(WorkerHttpBootstrap.copyTaskTls(tls)).isNotNull();
+    }
+
+    @Test
     void privateCopyHostUsesSharedStorageEvenWhenAiPluginIsDisabled() {
         var defaults = WorkerBootstrapConfig.withDefaults("file-worker");
         var files = new FileStorageConfig(Map.of("file.storage-backend", "local",

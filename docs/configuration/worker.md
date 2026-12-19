@@ -240,6 +240,12 @@ policy must allow Coordinator nodes to reach the advertised private port.
 Production deployments should configure a fixed `worker.copy.task-tls-port` and
 expose it only to Coordinator nodes. A nonzero port without transport TLS is
 rejected during configuration.
+
+The same private listener hosts qualified Lance compaction planning and
+finalization. On those Workers, leaving all `worker.file.*` settings unset
+starts the listener without installing COPY stage endpoints. If you also
+configure FILE storage, supply the staging root and a managed COPY provider.
+
 The URI form of `COPY INTO` remains disabled until source staging, Native scan,
 claim publication, and Iceberg commit reconciliation are connected.
 

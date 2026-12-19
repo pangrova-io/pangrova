@@ -160,6 +160,12 @@ public final class WorkerHttpBootstrap {
     static CopyStageLeases copyStageLeases(WorkerBootstrapConfig config, WorkerComponentRefs refs) {
         var exact = refs.exactStagePreparation();
         if (exact.isEmpty()) {
+            // The private task listener also hosts the original Lance planner and finalizer.
+            // An installed maintenance role does not authorize COPY or imply a FILE store.
+            if (config.fileStorageConfig().properties().isEmpty()
+                    && (refs.lanceFinalization().isPresent() || refs.lanceRecordedPlanning().isPresent())) {
+                return null;
+            }
             return copyStageLeases(config, ServiceLoader.load(BlobStorageFactory.class,
                     WorkerHttpBootstrap.class.getClassLoader()));
         }

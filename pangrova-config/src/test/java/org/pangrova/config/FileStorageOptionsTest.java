@@ -35,6 +35,14 @@ class FileStorageOptionsTest {
         assertThat(FileStorageOptions.OSS_READ_TIMEOUT_MS.defaultValue()).isEqualTo(20_000L);
     }
     @Test
+    void privateListenerAloneDoesNotMaterializeProviderDefaults() {
+        var source = PangrovaConfiguration.fromYaml(Map.of("worker.copy.task-tls-port", "8443"));
+        assertThat(FileStorageConfig.from(source)).isEqualTo(FileStorageConfig.unconfigured());
+        var partial = PangrovaConfiguration.fromYaml(Map.of("worker.file.storage.s3.region", "us-east-1"));
+        assertThat(FileStorageConfig.from(partial).properties()).containsEntry("file.storage.s3.region", "us-east-1");
+    }
+
+    @Test
     void storageConfigurationUsesOnlySharedNamespaceAndOwnStagePolicy() {
         var source = PangrovaConfiguration.fromYaml(Map.of(
                 "worker.file.storage-backend", "local",
