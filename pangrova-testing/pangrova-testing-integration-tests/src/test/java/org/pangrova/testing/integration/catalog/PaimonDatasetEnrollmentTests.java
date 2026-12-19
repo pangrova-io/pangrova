@@ -112,6 +112,9 @@ final class PaimonDatasetEnrollmentTests {
         assertThat(deployment.fingerprint()).isEqualTo(paimonHold.catalogSha256());
         assertThatThrownBy(deployment::serving).hasMessageContaining("not a serving connector");
 
+        boolean privateMetadata = fixture.registry()
+                .requireRetainedSourceDescriptor(sources.paimon().catalog(), actor.tenantId()).deploymentUse()
+                == org.pangrova.metadata.api.enums.CatalogDeploymentUse.PRIVATE_RETAINED_METADATA;
         var restarted = metadataOnlyStore(fixture.db());
         var resumedService = service(fixture, restarted, borrowed);
         var resumedState = new QueryStateMachine();
@@ -126,9 +129,17 @@ final class PaimonDatasetEnrollmentTests {
             assertThat(resumedService.createQualificationCandidate(statement, resumed)).isEqualTo(created);
             assertThat(restarted.sourceHolds(key)).isEqualTo(members);
             assertThat(owners(fixture.db())).isEqualTo(owners);
-            assertThatThrownBy(() -> resumedService.create(statement, resumed))
-                    .isInstanceOf(org.pangrova.metadata.api.exception.CatalogNotFoundException.class)
-                    .hasMessageContaining(sources.paimon().catalog());
+            var rejected = assertThatThrownBy(() -> resumedService.create(statement, resumed));
+            if (privateMetadata) {
+                rejected.isInstanceOf(org.pangrova.metadata.api.exception.CatalogNotFoundException.class)
+                        .hasMessageContaining(sources.paimon().catalog());
+            } else {
+                // Cold serving lookups reopen the durable descriptor and propagate its real validation failure.
+                rejected.isExactlyInstanceOf(IllegalArgumentException.class)
+                        .hasMessage("Paimon object storage is not qualified for scoped Native execution");
+                assertThat(fixture.registry().listCatalogNames()).doesNotContain(sources.paimon().catalog());
+            }
+            assertThat(owners(fixture.db())).isEqualTo(owners);
             assertThat(restarted.sourceHolds(key)).isEqualTo(members);
             assertThatThrownBy(() -> resumedService.publish(new PublishTrainingDatasetStatement(name, 1), resumed))
                     .hasMessageContaining("not yet qualified");
@@ -145,8 +156,7 @@ final class PaimonDatasetEnrollmentTests {
             fixture.tracker().retireQueryIssuance(queryId);
         }
         PaimonDatasetQualificationTests.verify(fixture, actor, sources, borrowed);
-        if (fixture.registry().requireRetainedSourceDescriptor(sources.paimon().catalog(), actor.tenantId())
-                .deploymentUse() == org.pangrova.metadata.api.enums.CatalogDeploymentUse.PRIVATE_RETAINED_METADATA) {
+        if (privateMetadata) {
             PaimonDatasetQualificationTests.verifySingleton(fixture, actor, sources, borrowed);
         } else {
             PaimonDatasetQualificationTests.verifyServingSingletonRejected(fixture, actor, sources, borrowed);
