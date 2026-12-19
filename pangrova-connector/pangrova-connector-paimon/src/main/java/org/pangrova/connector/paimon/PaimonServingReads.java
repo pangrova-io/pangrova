@@ -362,13 +362,23 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         var chosen = selected(session, table);
         var query = session.getQueryAuthority();
         var schema = org.apache.paimon.schema.TableSchema.fromJson(chosen.observed().seed().json());
-        if (query.isEmpty() || !schema.primaryKeys().isEmpty()) {
+        boolean keyed = !schema.primaryKeys().isEmpty();
+        if (query.isEmpty() || (keyed && !PaimonRetainedMowScan.supports(schema)
+                && !PaimonFixedPrimaryKeyCompaction.supports(schema))) {
             return chosen.schema().statistics();
         }
         var authority = query.orElseThrow();
         try (var operation = authority.enterOperation()) {
             var publication = chosen.observed().publication();
             var owner = hold(authority, publication);
+            if (keyed) {
+                Runnable checkpoint = () -> {
+                    if (authority.isClosed()) throw new IllegalStateException("Paimon query admission closed");
+                };
+                var checked = inspectServing(chosen.observed(), chosen.schema(), owner, checkpoint,
+                        candidates -> checkpoint.run());
+                return checked.statistics();
+            }
             var accepted = host.acceptedRequest(publication, owner);
             if (!publication.equals(accepted.accepted())) {
                 throw new IllegalStateException("Paimon statistics receipt differs from the selected publication");
@@ -630,40 +640,51 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                 budget.check(0);
                 if (authority.isClosed()) throw new IllegalStateException("Paimon query admission closed");
             };
-            var members = publication.sdkMembers(
-                    start -> host.members(publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), checkpoint);
             var splits = new ArrayList<ConnectorSplit>();
-            var checked = servingFormat(selected).inspectServing(
-                    host.acceptedRequest(publication, owner), members, config,
-                    selected.declaration(), selected.seed(), host::supportsOssLogicalRead,
-                    value -> host.validate(value, owner), checkpoint,
-                    candidates -> {
-                        checkpoint.run();
-                        budget.check(Math.addExact(splits.size(), candidates.size()));
-                        for (var file : host.requireFiles(publication, owner, candidates)) {
-                            checkpoint.run();
-                            var descriptor = file.submissionSplit();
-                            if (org.pangrova.protocol.source.ExactSourceReadContract.isPaimonLogicalRead(descriptor)) {
-                                int size = descriptor.getSerializedSize();
-                                int granted = budget.encodedMetadata().reserve(size);
-                                if (granted != size) {
-                                    budget.encodedMetadata().refund(granted);
-                                    throw new IllegalStateException(
-                                            "Paimon logical split exceeds the original metadata grant");
-                                }
-                            }
-                            splits.add(new Split(descriptor));
+            var checked = inspectServing(selected, binding, owner, checkpoint, candidates -> {
+                checkpoint.run();
+                budget.check(Math.addExact(splits.size(), candidates.size()));
+                for (var file : host.requireFiles(publication, owner, candidates)) {
+                    checkpoint.run();
+                    var descriptor = file.submissionSplit();
+                    if (org.pangrova.protocol.source.ExactSourceReadContract.isPaimonLogicalRead(descriptor)) {
+                        int size = descriptor.getSerializedSize();
+                        int granted = budget.encodedMetadata().reserve(size);
+                        if (granted != size) {
+                            budget.encodedMetadata().refund(granted);
+                            throw new IllegalStateException(
+                                    "Paimon logical split exceeds the original metadata grant");
                         }
-                    });
-            if (!binding.sourceIdentity().equals(checked.sourceIdentity())
-                    || !binding.schemaIdentity().equals(checked.schemaIdentity())) {
-                throw new IllegalStateException("Paimon SDK scan differs from the selected publication");
-            }
-            if (members.hasNext() || checked.statistics().sourceWorkUnits() != splits.size()) {
-                throw new IllegalStateException(
-                        "Paimon retained membership or split count differs from the verified SDK plan");
+                    }
+                    splits.add(new Split(descriptor));
+                }
+            });
+            if (checked.statistics().sourceWorkUnits() != splits.size()) {
+                throw new IllegalStateException("Paimon split count differs from the verified SDK plan");
             }
             return ConnectorSplitSource.fixed(splits);
+        }
+    }
+
+    private ConnectorReadSelection inspectServing(Selected selected, ConnectorReadSelection binding,
+            SnapshotPinOwner owner, Runnable checkpoint,
+            java.util.function.Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) {
+        var publication = selected.publication();
+        var accepted = host.acceptedRequest(publication, owner);
+        if (!publication.equals(accepted.accepted())) {
+            throw new IllegalStateException("Paimon receipt differs from the selected publication");
+        }
+        var members = publication.sdkMembers(
+                start -> host.members(publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), checkpoint);
+        try {
+            var checked = servingFormat(selected).inspectServing(
+                    accepted, members, config, selected.declaration(), selected.seed(), host::supportsOssLogicalRead,
+                    value -> host.validate(value, owner), checkpoint, visitor);
+            if (!binding.sourceIdentity().equals(checked.sourceIdentity())
+                    || !binding.schemaIdentity().equals(checked.schemaIdentity()) || members.hasNext()) {
+                throw new IllegalStateException("Paimon SDK scan differs from the selected publication");
+            }
+            return checked;
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot scan the selected Paimon publication", failure);
         } catch (RuntimeException failure) {

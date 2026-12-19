@@ -89,9 +89,14 @@ final class PaimonRetainedMergeScan {
             var verified = verify(accepted, input, snapshot, bound, dynamic, checkpoint);
             var groups = groups(verified, input, checkpoint);
             long bytes = 0;
+            long rows = dynamic && !groups.isEmpty() ? -1 : 0;
             for (var entry : groups.entrySet()) {
                 checkpoint.run();
                 owner.accept(publication);
+                if (rows >= 0) {
+                    long known = knownRows(entry.getValue().stream().map(Member::file).toList());
+                    rows = known < 0 ? -1 : Math.addExact(rows, known);
+                }
                 for (var member : entry.getValue()) {
                     bytes = Math.addExact(bytes, member.file().fileSize());
                 }
@@ -100,8 +105,7 @@ final class PaimonRetainedMergeScan {
             }
             owner.accept(publication);
             checkpoint.run();
-            // A bucket is indivisible. Overlapping versions and retracts prevent a physical row sum.
-            var statistics = new TableStatistics(groups.isEmpty() ? 0 : -1, bytes, groups.size(), Map.of());
+            var statistics = new TableStatistics(rows, bytes, groups.size(), Map.of());
             return PaimonRetainedReadSelection.from(publication, verified.table(), statistics);
         }
     }
@@ -142,6 +146,20 @@ final class PaimonRetainedMergeScan {
             }
         }
         checkpoint.run();
+    }
+
+    // A single run without retracts is directly readable under MergeTreeSplitGenerator.
+    // Multiple L0 files or different levels may overlap. Their physical counts cannot be added.
+    static long knownRows(List<DataFileMeta> files) {
+        if (files.isEmpty()) return 0;
+        int firstLevel = files.get(0).level();
+        if (firstLevel < 0 || (firstLevel == 0 && files.size() != 1)) return -1;
+        long count = 0;
+        for (var file : files) {
+            if (file.level() != firstLevel || file.deleteRowCount().orElse(-1L) != 0) return -1;
+            count = Math.addExact(count, file.rowCount());
+        }
+        return count;
     }
 
     private record MergeInput(FileStoreTable table, PaimonManifestClosure.Selection physical,

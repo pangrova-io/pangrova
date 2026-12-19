@@ -7,6 +7,7 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonServingCatalog;
+import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.testing.integration.catalog.PaimonIssuedWorkerIntegrationTest.Published;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -142,22 +143,27 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             for (int i = 0; i < expected.length; i++) values.add("(" + (i + 1) + "," + expected[i] + ")");
             sql.execute("INSERT INTO " + TABLE + " VALUES " + values);
             var pending = head(serving);
+            verifyKeyedStatistics(sql, pending, 0);
             verifySdk(db, pending);
             verifyRows(sql, TABLE, pending.snapshot());
             var first = compactMow(sql, db, serving, pending, 1);
+            verifyKeyedStatistics(sql, first, expected.length);
             verifySdk(db, first, expected);
             verifyRows(sql, TABLE, first.snapshot(), expected);
             sql.execute("INSERT INTO " + TABLE + " VALUES (1, 30)");
             var second = head(serving);
+            verifyKeyedStatistics(sql, second, expected.length);
             verifySdk(db, second, expected);
             verifyRows(sql, TABLE, second.snapshot(), expected);
             var indexed = compactMow(sql, db, serving, second, 2);
             var updated = expected.clone();
             updated[0] = 30;
             Published.verifyDeletionVector(db, indexed);
+            verifyKeyedStatistics(sql, indexed, updated.length);
             verifySdk(db, indexed, updated);
             verifyRows(sql, TABLE, indexed.snapshot(), updated);
             var rewritten = compactMow(sql, db, serving, indexed, 2);
+            verifyKeyedStatistics(sql, rewritten, updated.length);
             verifySdk(db, rewritten, updated);
             verifyRows(sql, TABLE, rewritten.snapshot(), updated);
             Published.verifyDeletionVector(db, indexed);
@@ -165,6 +171,22 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             verifySdk(db, first, expected);
             verifyRows(sql, TABLE, first.snapshot(), expected);
             verifyRows(sql, TABLE, pending.snapshot());
+        }
+    }
+
+    private static void verifyKeyedStatistics(java.sql.Statement sql, PaimonRetainedPublication publication,
+            long visible) throws java.sql.SQLException {
+        try (var result = sql.executeQuery("ANALYZE TABLE " + TABLE)) {
+            assertThat(result.next()).isTrue();
+            assertThat(result.getString("version_token"))
+                    .isEqualTo(PaimonCompactionAuthority.version(publication).token());
+            assertThat(result.getLong("row_count")).isEqualTo(visible);
+            assertThat(result.wasNull()).isFalse();
+            long bytes = result.getLong("data_size");
+            assertThat(result.wasNull()).isFalse();
+            if (visible == 0) assertThat(bytes).isZero();
+            else assertThat(bytes).isPositive();
+            assertThat(result.next()).isFalse();
         }
     }
 
@@ -223,6 +245,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         var before = head(serving);
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             verifyRows(sql, table, before.snapshot(), 30, 20, 40);
+            if (mutations) verifyKeyedStatistics(sql, before, -1);
             java.util.UUID run;
             ready.await(60, TimeUnit.SECONDS);
             try (var receipt = sql.executeQuery("COMPACT " + table)) {
@@ -245,7 +268,10 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             verifyRows(sql, table, before.snapshot(), 30, 20, 40);
             verifyRows(sql, table, after.snapshot(), 30, 20, 40);
             verifyPublication(db, before, after, run, 1L);
-            if (mutations) verifyMutations(sql, serving, db, after);
+            if (mutations) {
+                verifyKeyedStatistics(sql, after, 3);
+                verifyMutations(sql, serving, db, after);
+            }
             return run;
         }
     }

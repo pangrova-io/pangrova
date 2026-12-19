@@ -54,6 +54,16 @@ The published snapshot preserves every row and the sequence interval of
 each group. Historical queries keep the original files. A single file
 larger than an individual group budget requires a larger grant.
 
+## Statistics for fixed primary keys
+
+For an ordinary fixed-bucket deduplication table, `ANALYZE TABLE` reports
+the accepted data file bytes. A bucket has a known row count when its
+files form a single sorted run and metadata confirms there are no delete
+records. Multiple level-zero files or mixed levels can contain overlapping
+keys. If any bucket needs a merge or its metadata cannot prove a count,
+the table's `row_count` is `-1`. After `COMPACT`, run `ANALYZE` again
+to collect statistics for the new version.
+
 ## Write-only fixed primary keys
 
 In a versioned S3 catalog with `metastore=pangrova`, register the signed
@@ -83,6 +93,12 @@ reads as empty. An overlapping key keeps its previous visible value until
 the next successful COMPACT. Historical reads skip rows that were still
 pending in the selected snapshot, even after a later COMPACT publishes
 them. A failed rewrite leaves the previous visible rows in place.
+
+Run `ANALYZE TABLE lake.db.docs;` to collect statistics for the current
+accepted snapshot of this write-only layout. The row count excludes pending
+level-zero files and subtracts deleted rows from visible files. The byte
+count covers the full visible data files, including space occupied by
+deleted rows. Before the first successful compaction both counts are zero.
 
 Use all three write-only and deletion-vector settings together on an
 unpartitioned fixed-bucket primary-key table. These settings do not

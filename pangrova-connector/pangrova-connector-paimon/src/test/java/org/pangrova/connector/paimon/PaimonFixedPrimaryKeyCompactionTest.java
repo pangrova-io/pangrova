@@ -80,6 +80,10 @@ class PaimonFixedPrimaryKeyCompactionTest {
             var source = new ArrayList<DataFileMeta>();
             var entries = table.store().newScan().withSnapshot(parent).readFileIterator();
             while (entries.hasNext()) source.add(entries.next().file());
+            assertThat(PaimonRetainedMergeScan.knownRows(source)).isEqualTo(-1);
+            var retracted = source.stream().filter(file -> file.deleteRowCount().orElse(0L) > 0)
+                    .findFirst().orElseThrow();
+            assertThat(PaimonRetainedMergeScan.knownRows(List.of(retracted))).isEqualTo(-1);
             assertThat(source).hasSizeGreaterThan(1);
             var budget = PaimonManifestClosure.Budget.maximum();
             var selected = PaimonManifestClosure.inspectFixedPrimaryKeySelection(
@@ -205,6 +209,10 @@ class PaimonFixedPrimaryKeyCompactionTest {
             assertThat(original.bucketIds()).containsExactlyInAnyOrder(0, 1);
             assertThat(original.completeBucket(0)).hasSize(2);
             assertThat(original.completeBucket(1)).hasSize(2);
+            var overlapping = original.completeBucket(0);
+            assertThat(PaimonRetainedMergeScan.knownRows(overlapping)).isEqualTo(-1);
+            var single = overlapping.get(0);
+            assertThat(PaimonRetainedMergeScan.knownRows(List.of(single))).isEqualTo(single.rowCount());
             assertThat(PaimonFixedPrimaryKeyWriteEffect.verifiedParentSequences(table, parent, original, () -> {}))
                     .isEqualTo(PaimonFixedPrimaryKeyWriteEffect.parentSequences(table, Optional.of(parent),
                             local, () -> {})).containsKeys(0, 1);
@@ -356,7 +364,7 @@ class PaimonFixedPrimaryKeyCompactionTest {
                     .hasMessageContaining("unique ordered object identities");
             var statistics = selection.statistics();
             assertThat(statistics.sourceWorkUnits()).isEqualTo(candidates.size());
-            assertThat(statistics.rowCount()).isEqualTo(-1);
+            assertThat(statistics.rowCount()).isEqualTo(rows(local).size());
             assertThat(statistics.dataSize()).isEqualTo(candidates.stream().flatMap(read -> read.members().stream())
                     .mapToLong(CatalogObjectMembership.Receipt::bytes).sum());
             for (var read : candidates) {
