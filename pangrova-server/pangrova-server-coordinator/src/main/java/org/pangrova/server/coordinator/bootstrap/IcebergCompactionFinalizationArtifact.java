@@ -110,7 +110,7 @@ public final class IcebergCompactionFinalizationArtifact
             CompactionMaintenance.Publication publication) {}
 
     /** Host-owned publication action for the original complete nonempty, already joined maintenance settlement. */
-    public Result publish(IcebergCompactionAdmission.Provider authority,
+    public Result publish(IcebergCompactionAdmission.FinalAuthority authority,
             IcebergCompactionAdmission.PublicationInput input,
             CompactionMaintenance.SettlementSource settlements, Runnable requireOwned) throws IOException {
         requireOwned.run();

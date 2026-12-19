@@ -38,7 +38,12 @@ final class WorkerCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
         if (!iceberg.ownsOriginal(claim)) return paimon.visit(claim);
         if (!serving) return CompactionVisit.RETRY;
         // A drain is not authorization to issue a new attempt or publish another owner's staged output.
-        if (!iceberg.confirmUnstarted(claim)) return CompactionVisit.COLLECT_DRAINS;
+        if (!iceberg.confirmUnstarted(claim) && !iceberg.confirmTerminal(claim)) {
+            if (claim.expiresAt().isAfter(java.time.Instant.now()) && iceberg.awaitsPublication(claim)) {
+                return CompactionVisit.RETRY;
+            }
+            return CompactionVisit.COLLECT_DRAINS;
+        }
         if (coordination.releaseDrainedRecoveryClaim(claim, false)
                 || coordination.isQueryRetired(claim.executionId())) {
             return CompactionVisit.RETIRED;

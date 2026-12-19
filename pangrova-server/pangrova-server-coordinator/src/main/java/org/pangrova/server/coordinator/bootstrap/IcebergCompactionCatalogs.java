@@ -14,6 +14,7 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.coordinator.query.statement.WorkerCompactionAdmissionSelector;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergCompactionSuccessor;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat;
 import org.pangrova.protocol.v2.StageResourceGrant;
@@ -118,33 +119,71 @@ public final class IcebergCompactionCatalogs {
 
     /** Narrow the existing deployment policy; its independent Worker resource grants remain required. */
     public WorkerCompactionRunHost.Policy policy(WorkerCompactionRunHost.Policy original) {
-        return new WorkerCompactionRunHost.Policy() {
-            @Override public Optional<WorkerCompactionRunHost.Limits> qualify(WorkerCompactionRunHost.Target target) {
-                if (ConnectorFormat.ICEBERG.formatName().equals(target.physical().format())
-                        && !qualifiesOriginalCompact(target)) {
-                    return Optional.empty();
-                }
-                return original.qualify(target);
-            }
+        return policy(original, Optional.empty());
+    }
 
-            @Override public Optional<WorkerCompactionRunHost.RecordedPlanner> recordedPlanner(
-                    WorkerCompactionRunHost.Target target) {
-                if (!ConnectorFormat.ICEBERG.formatName().equals(target.physical().format())) {
-                    return original.recordedPlanner(target);
-                }
-                if (!qualifiesOriginalCompact(target)) {
-                    return Optional.empty();
-                }
-                return Optional.of((request, checkpoint) -> {
-                    checkpoint.run();
-                    var fixed = current(request.catalog(), request.tenant());
-                    var artifact = artifact(fixed, request.tenant());
-                    var authority = owner.apply(fixed.declaration().deployment(), artifact);
-                    return artifact.recordedPlanner(fixed.declaration(), authority,
-                            !fixed.qualification().deleteAware().isEmpty()).open(request, checkpoint);
-                });
+    /** Enables settled publication only on the host that owns the durable recovery backend. */
+    public WorkerCompactionRunHost.Policy policy(WorkerCompactionRunHost.Policy original,
+            Optional<javax.sql.DataSource> recovery) {
+        return new QualifiedPolicy(original, recovery);
+    }
+
+    private final class QualifiedPolicy implements WorkerCompactionRunHost.Policy {
+        private final WorkerCompactionRunHost.Policy original;
+        private final Optional<javax.sql.DataSource> recovery;
+
+        QualifiedPolicy(WorkerCompactionRunHost.Policy original, Optional<javax.sql.DataSource> recovery) {
+            this.original = original;
+            this.recovery = recovery;
+        }
+
+        @Override public Optional<WorkerCompactionRunHost.SuccessorPublisher> successorPublisher(
+                WorkerCompactionRunHost.Target target) {
+            if (!ConnectorFormat.ICEBERG.formatName().equals(target.physical().format())) {
+                return original.successorPublisher(target);
             }
-        };
+            if (!qualifiesOriginalCompact(target)) return Optional.empty();
+            return recovery.map(data -> (request, claim, lease, checkpoint) -> {
+                checkpoint.run();
+                var fixed = current(request.catalog(), request.tenant());
+                fixed.qualification().metadata().requireWithin(request.budget());
+                var sdk = artifact(fixed, request.tenant());
+                var grant = new JdbcIcebergCompactionSuccessor.Grant(claim, lease.holderId(), lease.epoch());
+                var successor = new JdbcIcebergCompactionSuccessor(data, request, grant, checkpoint, sdk);
+                var input = successor.reopen();
+                try {
+                    return sdk.publish(successor, input, successor.settlements(input), checkpoint).publication();
+                } catch (java.io.IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            });
+        }
+
+        @Override public Optional<WorkerCompactionRunHost.Limits> qualify(WorkerCompactionRunHost.Target target) {
+            if (ConnectorFormat.ICEBERG.formatName().equals(target.physical().format())
+                    && !qualifiesOriginalCompact(target)) {
+                return Optional.empty();
+            }
+            return original.qualify(target);
+        }
+
+        @Override public Optional<WorkerCompactionRunHost.RecordedPlanner> recordedPlanner(
+                WorkerCompactionRunHost.Target target) {
+            if (!ConnectorFormat.ICEBERG.formatName().equals(target.physical().format())) {
+                return original.recordedPlanner(target);
+            }
+            if (!qualifiesOriginalCompact(target)) {
+                return Optional.empty();
+            }
+            return Optional.of((request, checkpoint) -> {
+                checkpoint.run();
+                var fixed = current(request.catalog(), request.tenant());
+                var artifact = artifact(fixed, request.tenant());
+                var authority = owner.apply(fixed.declaration().deployment(), artifact);
+                return artifact.recordedPlanner(fixed.declaration(), authority,
+                        !fixed.qualification().deleteAware().isEmpty()).open(request, checkpoint);
+            });
+        }
     }
 
     /** Resolve only the issued stage on this host; its per-command scope does not include publication. */

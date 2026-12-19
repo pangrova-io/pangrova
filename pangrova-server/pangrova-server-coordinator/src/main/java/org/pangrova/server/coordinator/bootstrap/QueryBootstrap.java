@@ -332,7 +332,8 @@ final class QueryBootstrap {
                 deployment.stageControl().start(new CoordinatorStageServices(roles)), "qualified stage transport");
         // Retain the opened owner if host installation fails. Bootstrap rollback joins
         // it before stage operations, catalog or persistence can be closed.
-        var policy = iceberg.map(catalogs -> catalogs.policy(deployment.policy())).orElse(deployment.policy());
+        var policy = iceberg.map(catalogs -> catalogs.policy(deployment.policy(),
+                java.util.Optional.of(metadataDataSource))).orElse(deployment.policy());
         var grants = iceberg.map(catalogs -> catalogs.grants(deployment.grants())).orElse(deployment.grants());
         grants = new PaimonMowPlacement(deployment.paimonMow()).grants(grants);
         grants = new PaimonDynamicHashPlacement(deployment.paimonDynamicHash()).grants(grants);

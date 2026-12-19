@@ -72,6 +72,14 @@ final class JdbcCompactionSettlement {
         return checked.sha256();
     }
 
+    static CompactionMaintenance.Settlement reopenPage(Connection c, CompactionPlan plan, long ordinal)
+            throws SQLException {
+        var replay = new Replay(c, plan, Optional.empty(), "Iceberg", ignored -> {});
+        var page = replay.requirePage(ordinal);
+        if (!plan.equals(page.cursor().plan())) throw new IllegalStateException("Original compaction plan differs");
+        return new CompactionMaintenance.Settlement(page, replay.requireAttempts(page));
+    }
+
     private static final class Sequence {
         private final CompactionPlan plan;
         private final MessageDigest digest = Sha256Digests.sha256();

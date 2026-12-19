@@ -164,12 +164,34 @@ with its original source version and no published version. Inspect
 | `RETIRED_BEFORE_FIRST_PAGE` | No page was issued. Any metadata preparation remains recorded. |
 | `RETIRED_BEFORE_FIRST_WORKER` | Issued page and group records remain available for inspection. |
 
-A fresh request must acquire new ownership. If a Worker was dispatched,
-recovery can collect its drain evidence. The original Iceberg run and
-staged objects remain pending until a format-specific decision is available.
-Expiry and drain receipts alone authorize neither replacement writes nor
-publication or deletion of the staged objects. Replaying a request under
-the original live grants does not transfer those grants to a new process.
+After a Worker has been dispatched, inspect the run by its original task ID.
+If the Iceberg run is still pending, the same principal can submit
+`COMPACT prod.analytics.events;` to the Coordinator holding the recovery
+claim. Use the original tenant, roles and policy context. The table identity,
+source version, catalog configuration and planning budget must still match.
+The Coordinator must hold a higher execution fencing token and acquire a
+new table lease tied to that token. A recovered lease cannot be paired with
+a later execution claim.
+
+Recovery can finish publishing a nonempty plan only after the final page
+and every group have settled, every issued Worker has drained and no
+prepared page remains. It rechecks the original staged object versions
+and the SDK metadata, then conditionally replaces the unchanged catalog
+pointer. The original task ID records the published snapshot. Check that
+ID with `compaction_status` after a lost acknowledgement before submitting
+another command. A new command after successful publication can start a
+separate run.
+
+After publication, reads verify each compacted data file against its
+original publication membership, settled Worker output and successful
+maintenance receipt. This evidence survives retirement of the transient
+task journal. Later appends can inherit these files while retained
+snapshots keep their original identities.
+
+Partial plans and missing or inconsistent receipts remain pending.
+Recovery can collect drains but cannot reissue the original Worker tasks,
+delete their output or publish a partial plan. This publication path
+applies only to receipt-backed Iceberg Worker `COMPACT`.
 
 Routing to that host is decided by the connector, never by the presence of a qualified
 deployment. A table whose connector still provides its own guarded compaction procedure keeps

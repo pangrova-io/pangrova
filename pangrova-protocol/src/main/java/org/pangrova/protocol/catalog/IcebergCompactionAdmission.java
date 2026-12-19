@@ -338,7 +338,7 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
     }
 
     /** The catalog host's maintenance input port; never substitutes a provider or logical owner. */
-    public interface Provider {
+    public interface Provider extends FinalAuthority {
         /** Read-only preview; an empty result means the table is not enrolled in the retained cohort. */
         Optional<IcebergCompactionAdmission> prepareIcebergCompaction(
                 SourceTableKey key, String principal, ConnectorMaintenanceRun run);
@@ -367,6 +367,10 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
         SettledSource openIcebergCompactionSettlements(PublicationInput input,
                 CompactionMaintenance.SettlementSource settlements);
 
+    }
+
+    /** Exact final SDK metadata and publication only. No planning, dispatch or admission authority. */
+    public interface FinalAuthority {
         /** Internal metadata staging only after all original Worker receipts have been verified and drained. */
         FinalMetadataSource openIcebergCompactionFinalMetadata(PublicationInput input,
                 CompactionMaintenance.SettlementSource settlements);

@@ -48,6 +48,7 @@ import org.pangrova.coordinator.query.statement.enums.Result;
 @ThreadSafe
 public final class WorkerCompactionRunHost implements WorkerCompactionExecution, AutoCloseable {
     private final WorkerCompactionCoordinator coordinator;
+    private final WorkerCompactionSuccessor successor;
     private final LocalExecutionOwnership coordination;
     private final DistributedLease leases;
     private final TableControlMaintenanceService history;
@@ -82,6 +83,7 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
             throw new IllegalArgumentException("Distributed compaction requires bounded host ownership");
         }
         this.maxActiveRuns = maxActiveRuns;
+        this.successor = new WorkerCompactionSuccessor(authorities, leaseTtl, clock);
     }
 
     /** Registers the sole report route before this host can acquire a run or dispatch work. */
@@ -172,6 +174,11 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
             return Optional.empty();
         }
 
+        /** Only a separately qualified format may publish an already settled original inventory. */
+        default Optional<SuccessorPublisher> successorPublisher(Target target) {
+            return Optional.empty();
+        }
+
     }
 
     /** Positive bounded scheduling and physical admission limits for one deployment. */
@@ -179,6 +186,12 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
     @FunctionalInterface
     public interface RecordedPlanner {
         WorkerCompactionPlanningLease open(CompactionPlanningRequest request, Runnable requireOwned);
+    }
+
+    @FunctionalInterface
+    public interface SuccessorPublisher {
+        CompactionMaintenance.Publication publish(CompactionPlanningRequest request, ExecutionAnchor claim,
+                LeaseEntry lease, Runnable checkpoint);
     }
 
     public record Limits(CompactionPlan.Budget budget, Duration runTimeout, int pagesPerVisit,
@@ -423,6 +436,11 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
             target.requireAuthority().run();
         }
 
+        private Optional<Outcome> recoverSettled(Target target) {
+            if (admission == null || guard != null) return Optional.empty();
+            return successor.publish(target, admission, limits, policy, WorkerCompactionRunHost.this::requireServing);
+        }
+
         Outcome execute(Target target) {
             currentTarget = target;
             if (outcome != null) {
@@ -440,6 +458,8 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
                 }
             }
             requireServing();
+            var published = recoverSettled(target);
+            if (published.isPresent()) return published.orElseThrow();
             if (expired()) {
                 // A timed-out stage is unresolved, not physically drained.
                 yieldOwnership();

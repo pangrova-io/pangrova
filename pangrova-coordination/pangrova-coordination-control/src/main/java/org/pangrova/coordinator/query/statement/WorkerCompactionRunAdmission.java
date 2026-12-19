@@ -4,6 +4,9 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.coordination.api.lease.LeaseEntry;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -109,6 +112,28 @@ public record WorkerCompactionRunAdmission(CompactionPlan.Budget budget, Instant
         }
         return new ConnectorMaintenanceRun(run.tableId(), run.runId(),
                 lease.holderId(), lease.epoch(), run.versionBefore());
+    }
+
+    /** A fresh authenticated call may request finalization, without inheriting original Worker authority. */
+    CompactionPlanningRequest requireSuccessor(TableMaintenanceRun run, WorkerCompactionRunHost.Target target,
+            CompactionPlan.Budget currentBudget, ExecutionAnchor claim) {
+        var original = new ConnectorMaintenanceRun(run.tableId(), run.runId(), run.details().get("lease_holder"),
+                Long.parseLong(run.details().get("lease_epoch")), run.versionBefore());
+        var key = new SourceTableKey(target.security().getTenantId(),
+                new SchemaTableName(target.table().schema(), target.table().table()));
+        var request = new CompactionPlanningRequest(original, key, target.physical(), budget, target.catalog(),
+                target.security(), deadline.toEpochMilli());
+        if (run.state() != MaintenanceRunState.RUNNING || !run.runId().toString().equals(claim.executionId())
+                || claim.fencingToken() <= executionFence || !run.tableId().equals(target.table().tableId())
+                || run.operation() != target.operation() || !run.mode().equals(target.mode())
+                || !run.versionBefore().equals(target.version()) || !budget.equals(currentBudget)
+                || !run.actor().equals(request.principal())
+                || !request.tenant().equals(run.details().get("maintenance_tenant"))
+                || !catalogSha256.equals(request.catalogSha256()) || !tableSha256.equals(request.tableSha256())
+                || !securitySha256.equals(request.securitySha256())) {
+            throw new IllegalStateException("Successor does not match the original Worker compaction admission");
+        }
+        return request;
     }
 
     /** Requires the exact logical and physical table admitted by the durable receipt. */

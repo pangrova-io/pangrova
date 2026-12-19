@@ -51,6 +51,11 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void successorPublishesBothSettledPagesAfterCoordinatorLoss(@TempDir Path reports) throws Exception {
+        verifyInstalledFormats(reports, Fleet.RECOVERY);
+    }
+
+    @Test
     void sharedListenerAdmitsBothRewritesOnTheSameWorkerProcesses(@TempDir Path reports) throws Exception {
         verifyInstalledFormats(reports, Fleet.SHARED);
     }
@@ -112,7 +117,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         }
     }
 
-    private enum Fleet { ICEBERG, SHARED, CONCURRENT }
+    private enum Fleet { ICEBERG, SHARED, CONCURRENT, RECOVERY }
 
     private static void verifyInstalledFormats(Path reports, Fleet fleet) throws Exception {
         verifyInstalledFormats(reports, fleet, ignored -> { });
@@ -120,7 +125,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
 
     private static void verifyInstalledFormats(Path reports, Fleet fleet,
             java.util.function.Consumer<IndependentLocalProcesses> configure) throws Exception {
-        boolean mixed = fleet != Fleet.ICEBERG;
+        boolean mixed = fleet == Fleet.SHARED || fleet == Fleet.CONCURRENT;
         try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
@@ -165,6 +170,38 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                 var empty = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                 assertThat(empty.initial()).isTrue();
                 verifySdk(endpoint, catalog.properties(), empty);
+                if (fleet == Fleet.RECOVERY) {
+                    Long[] ids = {3L, 5L, 7L, 11L, 13L, 17L, 19L};
+                    try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                        for (long id : ids) sql.execute("INSERT INTO lake.db.docs VALUES (" + id + ")");
+                    }
+                    var source = reads.parent(catalog.deployment(), key, OptionalLong.empty());
+                    verifySdk(endpoint, catalog.properties(), source.parent(), ids);
+                    var run = IcebergCompactionCoordinatorCrash.beforePublication(processes, source.controlTableId());
+                    assertThat(reads.parent(catalog.deployment(), key, OptionalLong.empty())).isEqualTo(source);
+                    try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                        assertThat(compact(sql, 7, 2)).isEqualTo(run);
+                        verifyCompaction(db, source.controlTableId(), run, 2);
+                        verifySql(sql, "", ids);
+                        verifySql(sql, " FOR VERSION AS OF " + source.parent().identity().snapshot(), ids);
+                    }
+                    var after = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
+                    assertThat(after.identity().sequence()).isEqualTo(source.parent().identity().sequence() + 1);
+                    verifySdk(endpoint, catalog.properties(), after, ids);
+                    IcebergCompactionCoordinatorCrash.verifyRetirement(processes, run);
+                    processes.restartStageCoordinatorKeepingWorkers(() -> {});
+                    try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                        verifySql(sql, "", ids);
+                        verifySql(sql, " FOR VERSION AS OF " + source.parent().identity().snapshot(), ids);
+                        sql.execute("INSERT INTO lake.db.docs VALUES (23)");
+                        verifySql(sql, "", 3L, 5L, 7L, 11L, 13L, 17L, 19L, 23L);
+                        verifySql(sql, " FOR VERSION AS OF " + after.identity().snapshot(), ids);
+                    }
+                    verifySdk(endpoint, catalog.properties(),
+                            reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent(),
+                            3L, 5L, 7L, 11L, 13L, 17L, 19L, 23L);
+                    return;
+                }
                 try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                     sql.execute("INSERT INTO lake.db.docs VALUES (7), (9)");
                     var first = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
