@@ -92,7 +92,10 @@ resuming the stream. A single record must still fit the Arrow fragment
 limit. Temporary loss of Worker capacity does not trigger this transition.
 
 On failover, journal recovery starts after the Coordinator can receive
-authenticated Worker callbacks. A committed shard whose journal entry
+authenticated Worker callbacks. Before dispatching event publication,
+the new Coordinator requires a fresh heartbeat from a qualified Worker
+after registry recovery begins. Until one arrives, publication stays pending.
+A committed shard whose journal entry
 is still pending must be reopened at its recorded version and writer epoch.
 The successor checks the original evidence before acknowledging the Kafka
 offset. While that evidence remains unresolved, the stream cannot admit

@@ -51,6 +51,7 @@ public final class WorkerRealtimeEventPublisher {
     private final NativeDatasetControlClient client;
     private final RealtimeEventPublicationAuthority authority;
     private final Qualification qualification;
+    private final java.util.function.Predicate<WorkerInfo> readyForPrivateControl;
 
     /** Separate same-version original release owner; ordinary, Blob, scalar and Dataset evidence is not used. */
     public record Qualification(String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
@@ -65,11 +66,13 @@ public final class WorkerRealtimeEventPublisher {
     /** The release installer supplies the independently observed running artifact, never a process default. */
     public WorkerRealtimeEventPublisher(String runningCoordinatorArtifactSha256, Qualification qualification,
             WorkerNativeDatasetControl.Dependencies dependencies, NativeDatasetControlClient client,
-            RealtimeEventPublicationAuthority authority) {
+            RealtimeEventPublicationAuthority authority,
+            java.util.function.Predicate<WorkerInfo> readyForPrivateControl) {
         if (!Sha256Digests.equalSha256(runningCoordinatorArtifactSha256, qualification.coordinatorArtifactSha256())) {
             throw new IllegalArgumentException("Realtime event qualification belongs to another running artifact");
         }
         this.qualification = qualification;
+        this.readyForPrivateControl = Objects.requireNonNull(readyForPrivateControl);
         this.dependencies = Objects.requireNonNull(dependencies);
         this.client = Objects.requireNonNull(client);
         this.authority = Objects.requireNonNull(authority);
@@ -323,7 +326,7 @@ public final class WorkerRealtimeEventPublisher {
     }
 
     private WorkerInfo select() {
-        return dependencies.workers().get().stream().filter(this::eligible)
+        return dependencies.workers().get().stream().filter(this::eligible).filter(readyForPrivateControl)
                 .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);
     }

@@ -37,6 +37,7 @@ import java.util.function.Supplier;
 final class NativeDatasetControlBootstrap implements AutoCloseable {
 
     private final NativeDatasetControlClient client;
+    private final java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> readyForPrivateControl;
     private final WorkerNativeDatasetControl.Dependencies dependencies;
     private final javax.sql.DataSource metadataDataSource;
     private final CurrentModelAuthority modelAuthority;
@@ -97,6 +98,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         this.modelAuthority = java.util.Objects.requireNonNull(modelAuthority, "modelAuthority");
         this.secrets = java.util.Objects.requireNonNull(secrets, "secrets");
         client = new NativeDatasetControlClient(secret);
+        readyForPrivateControl = worker ->
+                requireStarted(requireStarted(queries.get()).workerManager()).readyForPrivateControl(worker);
         dependencies = new WorkerNativeDatasetControl.Dependencies(
                 () -> requireStarted(requireStarted(queries.get()).workerManager()).getActiveWorkers(),
                 () -> requireStarted(requireStarted(queries.get()).writeCommitJournal()),
@@ -760,7 +763,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcRealtimeEventPublicationAuthority(
                 metadataDataSource, modelAuthority, CoordinatorTableWriteAuthority.create());
         realtimeEvents = new org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher(
-                runningArtifact, proof, dependencies, client, authority);
+                runningArtifact, proof, dependencies, client, authority, readyForPrivateControl);
     }
 
     /** Only the separately verified same-version initializer release can install this private role. */
