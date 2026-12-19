@@ -68,8 +68,9 @@ class IndependentLanceOrdinaryPublicationE2ETest {
     }
 
     @Test void ordinaryOssCompactionUsesTwoPackagedNativeWorkers(@TempDir Path directory) throws Exception {
-        org.junit.jupiter.api.Assumptions.assumeTrue("true".equals(System.getProperty("pangrova.e2e.local.isolated-connector-candidate")),
-                "The isolated OSS-linked classifier is not the stock image");
+        assertThat(System.getProperty("pangrova.e2e.local.isolated-connector-candidate"))
+                .as("Ordinary OSS compaction must execute against the isolated linked classifier")
+                .isEqualTo("true");
         run(directory, "oss-compaction");
     }
 
