@@ -66,6 +66,8 @@ public final class PackagedLanceOssCompactionQualification {
                 var status = processes.query("CALL lake.system.compaction_status('db.docs','" + terminal + "')",
                         ResultProtocol.GRPC_TLS);
                 assertThat(status.output()).contains(terminal.toString(), "SUCCEEDED");
+                processes.command("COMPACT lake.db.docs", ResultProtocol.GRPC_TLS);
+                verifySuccessorRun(processes, terminal, input.current().version() + 1, ports);
                 verifyHistoricalVersions(input, wire);
                 OrdinaryPublicationNativeQualification.reopenHistoricalCompactionInput(
                         processes.metadataDataSource(), root, ca, wire.endpoint(), input);
@@ -122,6 +124,42 @@ public final class PackagedLanceOssCompactionQualification {
                 return id;
             }
         }
+    }
+
+    private static void verifySuccessorRun(IndependentLocalProcesses processes, UUID first, long firstVersion,
+            IndependentLocalProcesses.CompactionPorts ports) throws Exception {
+        var database = processes.metadataDataSource();
+        UUID runId;
+        String state;
+        try (var connection = database.getConnection(); var query = connection.prepareStatement("""
+                SELECT next.run_id, next.state, next.version_after, first.version_after AS first_version,
+                       next.details->>'lance_no_rewrite_source' AS no_rewrite_source,
+                       first.details->>'lance_compaction_membership' AS first_membership,
+                       next.details->>'lance_no_rewrite_plan' AS no_rewrite_plan
+                FROM table_control_maintenance_run first
+                JOIN table_control_maintenance_run next ON next.table_id=first.table_id
+                    AND next.version_before=first.version_after AND next.run_id<>first.run_id
+                    AND next.details->>'maintenance_tenant'=first.details->>'maintenance_tenant'
+                WHERE first.run_id=? AND next.operation='COMPACT' AND next.state IN ('SUCCEEDED','SKIPPED')
+                """)) {
+            query.setObject(1, first);
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                runId = row.getObject("run_id", UUID.class);
+                state = row.getString("state");
+                if ("SKIPPED".equals(state)) {
+                    assertThat(row.getString("version_after")).isEqualTo(row.getString("first_version"));
+                    assertThat(row.getString("no_rewrite_source")).isEqualTo(row.getString("first_membership"));
+                    assertThat(row.getString("no_rewrite_plan")).matches("[0-9a-f]{64}");
+                }
+                assertThat(row.next()).isFalse();
+            }
+        }
+        if ("SUCCEEDED".equals(state)) {
+            assertThat(acceptedRun(database, firstVersion + 1, ports)).isEqualTo(runId);
+        }
+        assertThat(processes.query("CALL lake.system.compaction_status('db.docs','" + runId + "')",
+                ResultProtocol.GRPC_TLS).output()).contains(runId.toString(), state);
     }
 
     private static void verifyHistoricalVersions(OrdinaryPublicationNativeQualification.CompactionInput input,

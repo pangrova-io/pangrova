@@ -195,7 +195,8 @@ final class LanceCatalogStore {
         boolean oss = selected.datasetUri().startsWith("oss://");
         var current = oss ? selected : load(selected.catalog(), selected.tenantId(), selected.table());
         if (!selected.equals(current)) return Optional.empty();
-        var snapshot = oss ? reopenOrdinaryOssCompactionSource(provider, current) : loadSnapshot(current);
+        var retained = oss ? reopenOrdinaryOssCompactionSource(provider, current) : null;
+        var snapshot = retained == null ? loadSnapshot(current) : decodeMaintenanceSnapshot(retained);
         var reference = snapshot.reference();
         if (!current.equals(snapshot.table()) || !authority.deployment().equals(reference.deployment())
                 || !current.tableId().equals(reference.tableId()) || !current.tenantId().equals(reference.tenant())
@@ -204,7 +205,8 @@ final class LanceCatalogStore {
                 || reference.exactRevisionScopeSha256().isEmpty() || !"V2".equals(reference.namingScheme())) {
             return Optional.empty();
         }
-        return exact.acceptedExactClosure(reference).filter(closure ->
+        var sealed = retained == null ? exact.acceptedExactClosure(reference) : Optional.of(retained.closure());
+        return sealed.filter(closure ->
                 SourceRetentionIdentity.from(reference).equals(closure.publication())
                         && closure.dataObjects() > 0
                         && closure.dataObjects() <= SourceExactClosureAuthority.MAX_SELECTED_MEMBERS)
@@ -214,18 +216,21 @@ final class LanceCatalogStore {
     Optional<LanceTableHandle> originalOssCompactionTarget(LanceTableHandle selected) {
         requireCatalog(selected.catalog());
         if (!(authority instanceof LanceCompactionAuthority.Provider provider)) return Optional.empty();
-        var verified = reopenOrdinaryOssCompactionSource(provider, selected);
+        var verified = decodeMaintenanceSnapshot(reopenOrdinaryOssCompactionSource(provider, selected));
         return selected.equals(verified.table()) && authority.deployment().equals(verified.reference().deployment())
                 ? Optional.of(verified.table()) : Optional.empty();
     }
 
-    private static Snapshot reopenOrdinaryOssCompactionSource(
+    private static LanceCompactionAuthority.SealedOssMaintenanceSource reopenOrdinaryOssCompactionSource(
             LanceCompactionAuthority.Provider provider, LanceTableHandle selected) {
-        var reopened = provider.lanceCompactionAuthority().reopenOriginalOssMaintenanceSource(
+        return provider.lanceCompactionAuthority().reopenOriginalOssMaintenanceSource(
                 new LanceCompactionAuthority.OssMaintenanceSource(new SourceTableKey(selected.tenantId(),
                         selected.table()), selected.tableIdentity().orElseThrow(),
                         LanceReadSelection.version(selected).token()));
-        return new Snapshot(decode(reopened.table()), reopened.reference());
+    }
+
+    private static Snapshot decodeMaintenanceSnapshot(LanceCompactionAuthority.SealedOssMaintenanceSource source) {
+        return new Snapshot(decode(source.snapshot().table()), source.snapshot().reference());
     }
 
     Snapshot loadSnapshot(LanceTableHandle selector) {

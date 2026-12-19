@@ -554,7 +554,7 @@ public final class OrdinaryPublicationNativeQualification {
                 LanceCompactionAuthority.version(accepted.tableId(), accepted.version(), head.revision()).token());
         var reopened = original.catalog().reopenOriginalOssMaintenanceSource(request);
         var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(original.descriptor());
-        assertThat(org.pangrova.protocol.source.SourceSnapshotCodec.encode(reopened.reference(), binding))
+        assertThat(org.pangrova.protocol.source.SourceSnapshotCodec.encode(reopened.snapshot().reference(), binding))
                 .isEqualTo(org.pangrova.protocol.source.SourceSnapshotCodec.encode(accepted, binding));
         return request;
     }

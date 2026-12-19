@@ -109,8 +109,20 @@ public interface LanceCompactionAuthority {
         return Optional.empty();
     }
 
+    /** The single read-only maintenance source and its exact observer or write seal. */
+    record SealedOssMaintenanceSource(SourceSnapshot snapshot, AcceptedSourceClosure closure) {
+        public SealedOssMaintenanceSource {
+            Objects.requireNonNull(snapshot);
+            Objects.requireNonNull(closure);
+            if (!snapshot.reference().datasetUri().startsWith("oss://")
+                    || !SourceRetentionIdentity.from(snapshot.reference()).equals(closure.publication())) {
+                throw new IllegalArgumentException("OSS maintenance closure differs from its original publication");
+            }
+        }
+    }
+
     /** Reopen the current OSS maintenance source; not a public snapshot, file or retention grant. */
-    default SourceSnapshot reopenOriginalOssMaintenanceSource(OssMaintenanceSource requested) {
+    default SealedOssMaintenanceSource reopenOriginalOssMaintenanceSource(OssMaintenanceSource requested) {
         throw new UnsupportedOperationException("Original OSS maintenance source is not installed");
     }
 

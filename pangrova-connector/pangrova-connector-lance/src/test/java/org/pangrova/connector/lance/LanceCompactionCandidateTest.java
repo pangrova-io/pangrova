@@ -94,14 +94,14 @@ class LanceCompactionCandidateTest {
         assertThat(source.recordedPlannerRequired()).isTrue();
         assertThat(metadata.requiresQualifiedWorkerCompaction(session, current)).isTrue();
         assertThat(metadata.compactionTargetIdentity(session, current)).isEqualTo(current.tableIdentity());
-        assertThat(observed).hasValue(1);
+        assertThat(observed).hasValue(2);
         assertThat(CompactionMaintenanceProvider.resolve(metadata, session, current, null)).isEmpty();
         assertThatThrownBy(() -> metadata.observeVersion(session, current))
                 .hasMessageContaining("ordinary snapshot path");
     }
 
     @Test
-    void staleOrUnsealedOssDoesNotFallBackToOrdinaryCompaction() {
+    void staleOrEmptyOssDoesNotFallBackToOrdinaryCompaction() {
         var current = table(OSS, 4, 2, Map.of());
         var stale = table(OSS, 3, 1, Map.of());
         var observed = new AtomicInteger();
@@ -125,6 +125,10 @@ class LanceCompactionCandidateTest {
                 current.datasetUri(), current.version(), manifest, new byte[32], current.schemaFence(), 70,
                 "V2", MEMBERSHIP, 1, SHA);
         boolean oss = OSS.equals(warehouse);
+        var closure = new AcceptedSourceClosure(SourceRetentionIdentity.from(source),
+                new CatalogObjectMembership.ExactReceipt(source.datasetUri() + "/" + manifest,
+                        new ExactObjectRevision(oss ? StorageType.OSS : StorageType.S3, SHA,
+                                "warehouse/table/" + manifest, "version", 70), SHA), dataObjects, SHA);
         var compaction = (LanceCompactionAuthority) Proxy.newProxyInstance(
                 LanceCompactionAuthority.class.getClassLoader(), new Class<?>[] {LanceCompactionAuthority.class},
                 (proxy, method, args) -> {
@@ -136,7 +140,9 @@ class LanceCompactionCandidateTest {
                     }
                     assertThat(method.getName()).isEqualTo("reopenOriginalOssMaintenanceSource");
                     ((LanceCompactionAuthority.OssMaintenanceSource) args[0]).requireCurrent(state);
-                    return new SourceSnapshot(state, source);
+                    observed.incrementAndGet();
+                    return new LanceCompactionAuthority.SealedOssMaintenanceSource(
+                            new SourceSnapshot(state, source), closure);
                 });
         var authority = (ManagedSourceCatalog) Proxy.newProxyInstance(ManagedSourceCatalog.class.getClassLoader(),
                 new Class<?>[] {ManagedSourceCatalog.class, LanceCompactionAuthority.Provider.class,
@@ -153,14 +159,10 @@ class LanceCompactionCandidateTest {
                         }
                         case "lanceCompactionAuthority" -> compaction;
                         case "acceptedExactClosure" -> {
+                            if (oss) throw new AssertionError("OSS maintenance must not borrow the ordinary write seal");
                             assertThat(args).containsExactly(source);
                             observed.incrementAndGet();
-                            yield dataObjects == 0 ? Optional.empty() : Optional.of(new AcceptedSourceClosure(
-                                    SourceRetentionIdentity.from(source), new CatalogObjectMembership.ExactReceipt(
-                                            source.datasetUri() + "/" + manifest,
-                                            new ExactObjectRevision(oss ? StorageType.OSS : StorageType.S3,
-                                                    SHA, "warehouse/table/" + manifest, "version", 70), SHA),
-                                    dataObjects, SHA));
+                            yield Optional.of(closure);
                         }
                         default -> throw new AssertionError("Unexpected original lookup: " + method);
                     });
