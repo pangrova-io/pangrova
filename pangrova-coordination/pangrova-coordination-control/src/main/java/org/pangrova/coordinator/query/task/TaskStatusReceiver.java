@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.task;
 
+import java.util.function.Function;
+import org.pangrova.governance.api.quality.WriteQualityGate;
 import org.pangrova.coordinator.exception.UnregisteredWorkerException;
 
 import org.pangrova.coordinator.query.task.write.WriteCommitFencer;
@@ -87,7 +89,7 @@ public final class TaskStatusReceiver {
      * quality check.
      */
     public void setWriteQualityGate(
-            org.pangrova.governance.api.quality.WriteQualityGate gate) {
+            Function<ExecutionAnchor, WriteQualityGate> gate) {
         writes.setWriteQualityGate(gate);
     }
 

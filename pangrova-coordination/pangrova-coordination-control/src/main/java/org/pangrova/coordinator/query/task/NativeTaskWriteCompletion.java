@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.task;
 
+import java.util.function.Function;
 import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
@@ -37,7 +38,7 @@ final class NativeTaskWriteCompletion {
     private final NativeWriteCommitTracker writeCommitTracker;
     private final WriteCommitJournal writeCommitJournal;
     private volatile WriteCommitFencer writeCommitFencer;
-    private volatile WriteQualityGate writeQualityGate;
+    private volatile Function<ExecutionAnchor, WriteQualityGate> writeQualityGate;
     private volatile org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime originalSdkWrites;
 
     NativeTaskWriteCompletion(TaskStatusReceiverContext deps) {
@@ -55,7 +56,9 @@ final class NativeTaskWriteCompletion {
     WriteCommitFencer fencer() { return writeCommitFencer; }
 
     /** Installs the governance pre-commit gate; absent means writes are not gated. */
-    void setWriteQualityGate(WriteQualityGate gate) { writeQualityGate = gate; }
+    void setWriteQualityGate(Function<ExecutionAnchor, WriteQualityGate> gate) {
+        writeQualityGate = gate;
+    }
 
     void collectWriteCommitMetadata(String queryId, TaskStatusReport report) {
         collectWriteCommitMetadata(queryId, report, null);
@@ -154,7 +157,7 @@ final class NativeTaskWriteCompletion {
         List<byte[]> fragments = writeState.fragments();
         WriteCommitEntry intent = createWriteCommitIntent(queryId, writeState, fragments, anchor);
         try {
-            enforceWriteQuality(writeState, intent);
+            enforceWriteQuality(writeState, intent, anchor);
         } catch (PangrovaException qualityFailure) {
             // An already-published outcome remains authoritative if quality rules changed before a replay.
             if (finishFromTerminalReceipt(queryId, intent)) {
@@ -304,9 +307,9 @@ final class NativeTaskWriteCompletion {
      * a write is never admitted on missing evidence.</p>
      */
     private void enforceWriteQuality(
-            NativeWriteCommitTracker.WriteCommitState writeState, WriteCommitEntry intent) {
+            NativeWriteCommitTracker.WriteCommitState writeState, WriteCommitEntry intent, ExecutionAnchor anchor) {
         String queryId = intent.queryId();
-        WriteQualityGate gate = writeQualityGate;
+        var gate = writeQualityGate;
         if (gate == null) {
             return;
         }
@@ -318,7 +321,8 @@ final class NativeTaskWriteCompletion {
         SchemaTableName table = target.get();
         WriteValidationResult result;
         try {
-            result = gate.validate(intent.tenantId(), intent.catalogName(), table.schema(), table.table());
+            result = gate.apply(anchor).validate(intent.tenantId(), intent.catalogName(),
+                    table.schema(), table.table());
         } catch (RuntimeException failure) {
             throw new PangrovaException(PangrovaErrorCode.GOVERNANCE_QUALITY_CHECK_FAILED,
                     "Write quality gate could not evaluate rules for "

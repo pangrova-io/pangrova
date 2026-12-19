@@ -96,14 +96,26 @@ public final class QueryOwnershipTracker {
 
     /** Acquires fresh ownership and an authorized durable slot as one grant when capacity is supplied. */
     Ownership acquireQueryOwnership(String queryId, String tenantId, java.util.OptionalInt capacity) {
+        return acquire(queryId, tenantId, capacity, null);
+    }
+
+    Ownership acquireQualityRead(String queryId, String tenantId, ExecutionAnchor parent) {
+        return acquire(queryId, tenantId, java.util.OptionalInt.empty(), java.util.Objects.requireNonNull(parent));
+    }
+
+    private Ownership acquire(String queryId, String tenantId, java.util.OptionalInt capacity,
+            ExecutionAnchor qualityParent) {
         OwnershipSnapshot snapshot = ownershipSnapshot.get();
         if (snapshot == null) {
-            if (capacity.isPresent()) throw new IllegalStateException("Durable query admission requires ownership");
+            if (capacity.isPresent() || qualityParent != null) {
+                throw new IllegalStateException("Durable query admission requires ownership");
+            }
             return new Ownership(true, OptionalLong.empty());
         }
         try {
-            var acquired = snapshot.service().acquireQueryOwnership(queryId, snapshot.coordinatorId(),
-                    tenantId, capacity);
+            var acquired = qualityParent == null
+                    ? snapshot.service().acquireQueryOwnership(queryId, snapshot.coordinatorId(), tenantId, capacity)
+                    : snapshot.service().acquireQualityRead(queryId, tenantId, qualityParent);
             if (acquired.isEmpty()) {
                 LOG.warn("event=query_ownership_denied queryId={} coordinatorId={}",
                         queryId, snapshot.coordinatorId());

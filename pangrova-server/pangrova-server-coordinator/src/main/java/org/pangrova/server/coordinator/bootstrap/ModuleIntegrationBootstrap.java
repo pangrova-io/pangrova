@@ -1,5 +1,9 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import java.util.function.Function;
+import org.pangrova.governance.api.quality.QualityRuleExecutor;
+import org.pangrova.governance.api.quality.WriteQualityGate;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
 import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
 
@@ -89,10 +93,10 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     // Governance
     private GovernanceContext governanceModule;
     private org.pangrova.server.coordinator.governance.CoordinatorQualityRuleExecutor qualityExecutor;
-    private final java.util.concurrent.atomic.AtomicReference<CoordinatorQualityQueryRunner> scheduledQualityRunner =
+    private final java.util.concurrent.atomic.AtomicReference<CoordinatorQualityQueryRunner> qualityRunner =
             new java.util.concurrent.atomic.AtomicReference<>();
     private org.pangrova.transport.client.FlightResultFetcher qualityResultFetcher;
-    private org.pangrova.governance.api.quality.WriteQualityGate writeQualityGate;
+    private Function<ExecutionAnchor, WriteQualityGate> writeQualityGate;
     private LineageEventEmitter lineageEmitter;
     private org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource;
 
@@ -288,7 +292,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                 ? new CronScheduler(handler, this::isMaintenanceLeader, audit)
                 : CronScheduler.forScheduledHandler((rule, observedEpoch) -> scheduledTerm.get()
                         .filter(term -> term.epoch() == observedEpoch).flatMap(term -> {
-                            var runner = scheduledQualityRunner.get();
+                            var runner = qualityRunner.get();
                             if (runner == null) return Optional.empty();
                             return handler.handleScheduledRule(rule,
                                     new org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor(
@@ -296,7 +300,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                         }), this::isMaintenanceLeader, audit);
         if (scheduledTerm != null) {
             var discovery = new QualityScheduleDiscovery(ruleStore, cronScheduler, () ->
-                    isMaintenanceLeader() && scheduledQualityRunner.get() != null
+                    isMaintenanceLeader() && qualityRunner.get() != null
                             ? scheduledTerm.get().map(ScheduledQualityTerm::epoch).orElse(0L) : 0L);
             catalogMaintenance.setQualityDiscovery(discovery::tick);
         }
@@ -310,8 +314,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             throw failure;
         }
         writeQualityGate = writeQualityGateEnabled()
-                ? new org.pangrova.governance.runtime.quality.RuleBasedWriteQualityGate(
-                        ruleStore, qualityRuleExecutor)
+                ? parent -> new org.pangrova.governance.runtime.quality.RuleBasedWriteQualityGate(
+                        ruleStore, qualityReadExecutor(parent))
                 : null;
         LOG.info("event=governance_initialized ruleStore={} stableTagAuthority=true writeQualityGate={}",
                 ruleStore.getClass().getSimpleName(), writeQualityGate != null);
@@ -322,8 +326,16 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     /** Pre-commit quality gate; null when governance is disabled or the gate is turned off. */
-    org.pangrova.governance.api.quality.WriteQualityGate getWriteQualityGate() {
+    Function<ExecutionAnchor, WriteQualityGate> getWriteQualityGate() {
         return writeQualityGate;
+    }
+
+    QualityRuleExecutor qualityReadExecutor(ExecutionAnchor parent) {
+        var runner = qualityRunner.get();
+        if (runner == null || parent == null) {
+            return new org.pangrova.governance.runtime.quality.UnconfiguredQualityRuleExecutor();
+        }
+        return new org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor(runner.forParent(parent));
     }
 
     /** Installs the authorized query runner after the query runtime and tenant authority exist. */
@@ -349,11 +361,11 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             qualityExecutor.install(
                     new org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor(runner));
             qualityResultFetcher = fetcher;
-            scheduledQualityRunner.set(runner);
+            qualityRunner.set(runner);
             governanceModule.schedulePersistedRules();
             LOG.info("event=quality_runner_installed");
         } catch (RuntimeException | Error failure) {
-            scheduledQualityRunner.set(null);
+            qualityRunner.set(null);
             ResourceCloser.closeAll(failure, fetcher::close);
             throw failure;
         }
@@ -608,7 +620,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         } finally {
             governanceModule = null;
             qualityExecutor = null;
-            scheduledQualityRunner.set(null);
+            qualityRunner.set(null);
             lineageEmitter = null;
             lineageResource = null;
             writeQualityGate = null;

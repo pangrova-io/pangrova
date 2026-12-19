@@ -459,6 +459,11 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
     }
 
     @Override
+    public Ownership acquireQualityRead(String queryId, String tenantId, ExecutionAnchor parent) {
+        return ownershipTracker.acquireQualityRead(queryId, tenantId, parent);
+    }
+
+    @Override
     public void releaseQueryOwnership(String queryId) {
         ownershipTracker.releaseQueryOwnership(queryId);
     }

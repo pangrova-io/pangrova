@@ -424,8 +424,14 @@ Tables with no enabled rules continue through the gate.
 The pre-commit callback receives the tenant, catalog, schema and table name.
 The connector has yet to publish the attempt's files. The installed runner
 executes a SELECT against the target table through ordinary query admission;
-that read observes committed rows and competes with its waiting parent write for
-capacity. Evaluating an uncommitted write candidate requires its exact attempt,
+that read observes committed rows. With V362 installed, a manual check or write
+holds its tenant slot while a single quality read uses that reservation. The
+coordinator revalidates membership and the parent grant. PostgreSQL binds a
+fresh child execution to the exact live owner, incarnation, fencing token and
+tenant. The count and sample reads retire in sequence. A second child, a
+nested child, or a stale parent cannot acquire this reservation. An interrupted
+parent retains the charge until recovery can retire it after the reader drains.
+Scheduled checks acquire their own capacity under the maintenance term. Evaluating an uncommitted write candidate requires its exact attempt,
 pinned inputs and readable post-image, which the current pre-commit callback does
 not supply.
 

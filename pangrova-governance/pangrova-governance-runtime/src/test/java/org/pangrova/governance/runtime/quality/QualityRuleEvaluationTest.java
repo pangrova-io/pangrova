@@ -43,7 +43,7 @@ class QualityRuleEvaluationTest {
 
         var service = new GovernanceStatementHandler(ruleStore, executor, alerter);
 
-        List<QualityCheckResult> results = service.handleRunCheck(() -> SCOPE);
+        List<QualityCheckResult> results = service.handleRunCheck(() -> SCOPE, executor);
 
         assertThat(results).hasSize(2);
         assertThat(results).allMatch(QualityCheckResult::passed);
@@ -61,7 +61,7 @@ class QualityRuleEvaluationTest {
 
         var service = new GovernanceStatementHandler(ruleStore, executor, alerter);
 
-        List<QualityCheckResult> results = service.handleRunCheck(() -> SCOPE);
+        List<QualityCheckResult> results = service.handleRunCheck(() -> SCOPE, executor);
 
         assertThat(results).hasSize(1);
         QualityCheckResult result = results.get(0);
@@ -81,7 +81,7 @@ class QualityRuleEvaluationTest {
 
         var service = new GovernanceStatementHandler(ruleStore, executor, alerter);
 
-        QualityCheckResult result = service.handleRunRule(ruleStore.getRule(42).orElseThrow()).orElseThrow();
+        QualityCheckResult result = service.handleRunRule(ruleStore.getRule(42).orElseThrow(), executor).orElseThrow();
 
         assertThat(result.ruleName()).isEqualTo("specific_rule");
         assertThat(result.passed()).isTrue();
@@ -93,7 +93,7 @@ class QualityRuleEvaluationTest {
         QualityRuleExecutor executor = r -> { throw new AssertionError("should not be called"); };
         var service = new GovernanceStatementHandler(ruleStore, executor, alerter);
 
-        assertThat(service.handleRunRule(rule(999, "absent", "col > 0"))).isEmpty();
+        assertThat(service.handleRunRule(rule(999, "absent", "col > 0"), executor)).isEmpty();
     }
 
     @Test
@@ -111,7 +111,7 @@ class QualityRuleEvaluationTest {
 
         var service = new GovernanceStatementHandler(ruleStore, executor, alerter);
 
-        List<QualityCheckResult> results = service.handleRunCheck(() -> SCOPE);
+        List<QualityCheckResult> results = service.handleRunCheck(() -> SCOPE, executor);
 
         assertThat(results).hasSize(1);
         assertThat(results.get(0).ruleName()).isEqualTo("enabled_rule");
@@ -122,7 +122,7 @@ class QualityRuleEvaluationTest {
         QualityRuleExecutor executor = r -> { throw new AssertionError("should not be called"); };
         var service = new GovernanceStatementHandler(ruleStore, executor, alerter);
 
-        List<QualityCheckResult> results = service.handleRunCheck(() -> SCOPE);
+        List<QualityCheckResult> results = service.handleRunCheck(() -> SCOPE, executor);
 
         assertThat(results).isEmpty();
     }

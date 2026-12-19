@@ -337,7 +337,7 @@ final class QueryExecutionBootstrap {
         if (moduleBootstrap != null && moduleBootstrap.getGovernanceContext() != null) {
             org.pangrova.server.coordinator.governance.CoordinatorQualityStatements.register(
                     metadataFactory, moduleBootstrap.getGovernanceContext(), catalog,
-                    moduleBootstrap.getTenantResolver(), accessControl);
+                    moduleBootstrap.getTenantResolver(), accessControl, moduleBootstrap::qualityReadExecutor);
         }
 
         var planFactory = new org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory(

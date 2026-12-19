@@ -1,5 +1,8 @@
 package org.pangrova.server.coordinator.governance;
 
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import java.util.function.Function;
+import org.pangrova.governance.api.quality.QualityRuleExecutor;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
 import org.pangrova.coordinator.query.execution.dispatch.PermissionChecker;
 import org.pangrova.governance.api.enums.QualityQueryType;
@@ -50,19 +53,23 @@ public final class CoordinatorQualityStatements {
     private final CatalogRegistry catalogs;
     private final TenantResolver tenants;
     private final AccessControl access;
+    private final Function<ExecutionAnchor, QualityRuleExecutor> readers;
 
     private CoordinatorQualityStatements(GovernanceContext governance, CatalogRegistry catalogs,
-            TenantResolver tenants, AccessControl access) {
+            TenantResolver tenants, AccessControl access,
+            Function<ExecutionAnchor, QualityRuleExecutor> readers) {
         this.governance = Objects.requireNonNull(governance);
         this.catalogs = Objects.requireNonNull(catalogs);
         this.tenants = tenants;
         this.access = access;
+        this.readers = Objects.requireNonNull(readers, "readers");
     }
 
     /** Registers caller-owned commands before the dispatcher snapshots its factories. */
     public static void register(MetadataExecutionFactory factory, GovernanceContext governance,
-            CatalogRegistry catalogs, TenantResolver tenants, AccessControl access) {
-        var commands = new CoordinatorQualityStatements(governance, catalogs, tenants, access);
+            CatalogRegistry catalogs, TenantResolver tenants, AccessControl access,
+            Function<ExecutionAnchor, QualityRuleExecutor> readers) {
+        var commands = new CoordinatorQualityStatements(governance, catalogs, tenants, access, readers);
         factory.registerTask(DataQualityStatement.Create.class, commands::create);
         factory.registerTask(DataQualityStatement.Show.class, commands::show);
         factory.registerTask(DataQualityStatement.Run.class, commands::run);
@@ -90,7 +97,9 @@ public final class CoordinatorQualityStatements {
     }
 
     private StatementResult run(DataQualityStatement.Run statement, StatementExecutionContext context) {
-        var rows = governance.statementHandler().handleRunCheck(() -> authorize(statement, context.session()))
+        var parent = context.stateMachine() == null ? null : context.stateMachine().journalGrant();
+        var rows = governance.statementHandler().handleRunCheck(
+                        () -> authorize(statement, context.session()), readers.apply(parent))
                 .stream().map(result -> TypedRow.builder()
                         .putLong("rule_id", result.ruleId()).putString("rule_name", result.ruleName())
                         .putString("table_id", result.tableId().toString())

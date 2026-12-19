@@ -70,23 +70,24 @@ public class GovernanceStatementHandler {
     }
 
     /** Reauthorize each read and reload the exact definition selected for this RUN. */
-    public List<QualityCheckResult> handleRunCheck(Supplier<RuleScope> authorize) {
+    public List<QualityCheckResult> handleRunCheck(Supplier<RuleScope> authorize, QualityRuleExecutor executor) {
+        Objects.requireNonNull(executor, "executor");
         var scope = authorize.get();
         return handleShowRules(scope).stream().filter(DataQualityRule::enabled).map(rule -> {
             if (!scope.equals(authorize.get())) {
                 throw new AccessDeniedException("Quality execution scope changed before the requested check");
             }
-            return handleRunRule(rule).orElseThrow(() ->
+            return handleRunRule(rule, executor).orElseThrow(() ->
                     new IllegalStateException("Quality rule changed before the requested check"));
         }).toList();
     }
 
-    Optional<QualityCheckResult> handleRunRule(DataQualityRule selected) {
+    Optional<QualityCheckResult> handleRunRule(DataQualityRule selected, QualityRuleExecutor executor) {
         return ruleStore.getRule(selected.ruleId()).filter(DataQualityRule::enabled).map(current -> {
             if (!selected.equals(current)) {
                 throw new AccessDeniedException("Quality rule changed before the requested check");
             }
-            return executeAndAlert(current, ruleExecutor);
+            return executeAndAlert(current, executor);
         });
     }
 

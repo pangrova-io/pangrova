@@ -60,6 +60,22 @@ public final class JdbcExecutionAnchorStore implements ExecutionAnchorStore {
             )
             SELECT permit.reserved, (SELECT fencing_token FROM issued) FROM permit
             """;
+    private static final String INSERT_QUALITY_READ = """
+            WITH parent AS MATERIALIZED (
+                SELECT a.execution_id, a.owner_id, a.owner_incarnation, a.fencing_token, a.expires_at
+                FROM execution_anchor a JOIN tenant_concurrency_queries q ON q.query_id=a.execution_id
+                WHERE a.execution_id=? AND a.owner_id=? AND a.owner_incarnation=? AND a.fencing_token=?
+                    AND a.quality_parent_id IS NULL AND q.tenant_id=? AND q.execution_bound
+                FOR UPDATE OF a
+            )
+            INSERT INTO execution_anchor (execution_id, owner_id, owner_incarnation, fencing_token,
+                    acquired_at, expires_at, version, quality_parent_id, quality_parent_token)
+            SELECT ?, owner_id, owner_incarnation, nextval('execution_anchor_token_seq'),
+                    clock_timestamp(), clock_timestamp() + CAST(? AS interval), 1, execution_id, fencing_token
+            FROM parent WHERE expires_at>clock_timestamp()
+            ON CONFLICT DO NOTHING
+            RETURNING fencing_token
+            """;
     private static final String REPLACE_EXPIRED =
             "UPDATE execution_anchor SET owner_id=?, owner_incarnation=?, fencing_token=?, "
                     + "acquired_at=?, expires_at=?, version=version+1, recovery_drain_state=1 "
@@ -188,6 +204,44 @@ public final class JdbcExecutionAnchorStore implements ExecutionAnchorStore {
             return acquisition;
         } catch (SQLException failure) {
             throw storeFailure("acquire limited query", executionId, failure);
+        }
+    }
+
+    @Override
+    public Optional<QueryAcquisition> tryAcquireQualityRead(String executionId, ExecutionAnchor parent,
+            Duration leaseDuration, String tenantId) {
+        requireRequest(executionId, parent.ownerId(), parent.ownerIncarnation(), leaseDuration);
+        requireText(tenantId, "tenantId");
+        if (parent.executionId().equals(executionId)) {
+            throw new IllegalArgumentException("A quality read requires a distinct execution");
+        }
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            JdbcExecutionRetirement.lockAcquisition(connection, executionId);
+            String interval = leaseDuration.toMillis() + " milliseconds";
+            long token;
+            try (var statement = connection.prepareStatement(INSERT_QUALITY_READ)) {
+                statement.setString(1, parent.executionId());
+                statement.setString(2, parent.ownerId());
+                statement.setString(3, parent.ownerIncarnation());
+                statement.setLong(4, parent.fencingToken());
+                statement.setString(5, tenantId);
+                statement.setString(6, executionId);
+                statement.setString(7, interval);
+                try (var rows = statement.executeQuery()) {
+                    if (!rows.next()) {
+                        connection.rollback();
+                        return Optional.empty();
+                    }
+                    token = rows.getLong(1);
+                }
+            }
+            var acquired = refreshInserted(connection, executionId, token, interval, tenantId);
+            if (acquired.isPresent()) connection.commit();
+            else connection.rollback();
+            return acquired;
+        } catch (SQLException failure) {
+            throw storeFailure("admit quality read", executionId, failure);
         }
     }
 

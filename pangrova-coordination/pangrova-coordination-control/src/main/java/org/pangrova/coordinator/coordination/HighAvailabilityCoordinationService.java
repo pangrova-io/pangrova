@@ -254,7 +254,19 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
         if (authority != null && !authority.coordinatorId().equals(coordinatorId)) {
             return Optional.empty();
         }
-        return ownership.acquire(queryId, coordinatorId, requireLocalIncarnation(), tenantId, capacity);
+        return ownership.acquire(queryId, coordinatorId, requireLocalIncarnation(), tenantId, capacity, null);
+    }
+
+    /** Acquires a distinct read grant under the original tenant reservation, never through a cached grant. */
+    public Optional<ExecutionAnchorStore.QueryAcquisition> acquireQualityRead(
+            String queryId, String tenantId, ExecutionAnchor parent) {
+        Objects.requireNonNull(parent, "parent");
+        var authority = processAuthority;
+        if (authority == null || !authority.coordinatorId().equals(parent.ownerId())) {
+            return Optional.empty();
+        }
+        return ownership.acquire(queryId, authority.coordinatorId(), requireLocalIncarnation(), tenantId,
+                java.util.OptionalInt.empty(), parent);
     }
 
     /** Completes only a query fenced to this exact local process. */

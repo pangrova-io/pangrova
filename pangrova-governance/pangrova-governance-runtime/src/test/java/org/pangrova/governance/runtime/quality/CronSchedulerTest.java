@@ -289,11 +289,12 @@ class CronSchedulerTest {
     void changedTimerBindingSkipsWhileManualRunUsesTheCurrentRule() {
         var store = new InMemoryQualityRuleStore();
         var executed = new AtomicInteger();
-        var handler = new GovernanceStatementHandler(store, current -> {
+        org.pangrova.governance.api.quality.QualityRuleExecutor executor = current -> {
             executed.incrementAndGet();
             return new QualityCheckResult(0, current.ruleId(), current.ruleName(), current.tableName(),
                     current.severity(), Instant.now(), true, 5, 0, 1, null, current.tableId());
-        }, new DataQualityAlerter(new AlertChannelRegistry()));
+        };
+        var handler = new GovernanceStatementHandler(store, executor, new DataQualityAlerter(new AlertChannelRegistry()));
         var audit = new org.pangrova.governance.runtime.audit.InMemoryGovernanceAuditTrail();
         scheduler = new CronScheduler(handler, () -> true, audit);
         var original = rule(1, "scheduled");
@@ -321,7 +322,7 @@ class CronSchedulerTest {
         store.saveRule(rescheduled);
         assertThat(handler.handleRunCheck(() -> new GovernanceStatementHandler.RuleScope(
                 rescheduled.catalogName(), rescheduled.schemaName(), rescheduled.tableName(),
-                table, rescheduled.executionIdentity()))).hasSize(1);
+                table, rescheduled.executionIdentity()), executor)).hasSize(1);
         assertThat(executed).hasValue(2);
     }
 

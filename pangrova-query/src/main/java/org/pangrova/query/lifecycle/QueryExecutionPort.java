@@ -56,6 +56,11 @@ public interface QueryExecutionPort extends QueryExecutionCleanup {
         throw new UnsupportedOperationException("Atomic durable query admission is unavailable");
     }
 
+    /** Admits only a server-authored quality read under its live parent's durable charge. */
+    default Ownership acquireQualityRead(String queryId, String tenantId, ExecutionAnchor parent) {
+        throw new UnsupportedOperationException("Durable quality read admission is unavailable");
+    }
+
     /** Exact grant and publication revision for the submitted query, or a process-local grant. */
     record Ownership(boolean acquired, OptionalLong publicationRevision, ExecutionAnchor anchor) {
         public Ownership(boolean acquired, OptionalLong publicationRevision) {

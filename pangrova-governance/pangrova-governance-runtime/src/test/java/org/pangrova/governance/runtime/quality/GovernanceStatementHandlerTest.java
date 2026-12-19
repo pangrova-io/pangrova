@@ -44,7 +44,8 @@ class GovernanceStatementHandlerTest {
         DataQualityRule rule = rule(1, "null_check", "col IS NOT NULL");
         ruleStore.saveRule(rule);
 
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> handler.handleRunCheck(() -> SCOPE))
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> handler.handleRunCheck(
+                () -> SCOPE, new TestQualityRuleExecutor()))
                 .isInstanceOf(org.pangrova.governance.api.exception.GovernanceQueryException.class)
                 .hasMessageContaining("was not evaluated");
         assertTrue(ruleStore.getRecentResults().isEmpty());
@@ -60,7 +61,7 @@ class GovernanceStatementHandlerTest {
         DataQualityRule rule = rule(2, "bad_rule", "col > 0");
         ruleStore.saveRule(rule);
 
-        List<QualityCheckResult> results = failHandler.handleRunCheck(() -> SCOPE);
+        List<QualityCheckResult> results = failHandler.handleRunCheck(() -> SCOPE, failingExecutor);
 
         assertEquals(1, results.size());
         assertFalse(results.get(0).passed());
@@ -80,7 +81,7 @@ class GovernanceStatementHandlerTest {
         handler = new GovernanceStatementHandler(ruleStore, new FailingRuleExecutor(),
                 new DataQualityAlerter(new AlertChannelRegistry()));
 
-        List<QualityCheckResult> results = handler.handleRunCheck(() -> SCOPE);
+        List<QualityCheckResult> results = handler.handleRunCheck(() -> SCOPE, new FailingRuleExecutor());
 
         assertEquals(1, results.size());
         assertEquals("enabled_rule", results.get(0).ruleName());
@@ -88,14 +89,14 @@ class GovernanceStatementHandlerTest {
 
     @Test
     void handleRunCheckHandlesExecutorException() {
+        QualityRuleExecutor crashing = rule -> { throw new RuntimeException("executor crash"); };
         GovernanceStatementHandler exHandler = new GovernanceStatementHandler(
-                ruleStore,
-                rule -> { throw new RuntimeException("executor crash"); },
+                ruleStore, crashing,
                 new DataQualityAlerter(new AlertChannelRegistry()));
 
         ruleStore.saveRule(rule(1, "crash_rule", "col > 0"));
 
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> exHandler.handleRunCheck(() -> SCOPE))
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> exHandler.handleRunCheck(() -> SCOPE, crashing))
                 .isInstanceOf(RuntimeException.class).hasMessage("executor crash");
         assertTrue(ruleStore.getRecentResults().isEmpty());
     }
@@ -126,7 +127,8 @@ class GovernanceStatementHandlerTest {
                 "catalog", "schema", "table", java.util.UUID.randomUUID(), OWNER);
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> handler.handleShowRules(replacement))
                 .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> handler.handleRunCheck(() -> replacement))
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> handler.handleRunCheck(
+                () -> replacement, new TestQualityRuleExecutor()))
                 .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
         assertTrue(ruleStore.getRecentResults().isEmpty());
     }
@@ -142,7 +144,7 @@ class GovernanceStatementHandlerTest {
                 new DataQualityAlerter(new AlertChannelRegistry()));
 
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.handleRunCheck(
-                () -> checks.incrementAndGet() <= 2 ? SCOPE : replacement))
+                () -> checks.incrementAndGet() <= 2 ? SCOPE : replacement, new FailingRuleExecutor()))
                 .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
         assertEquals(3, checks.get());
         assertEquals(1, ruleStore.getRecentResults().size());
@@ -157,7 +159,7 @@ class GovernanceStatementHandlerTest {
                 ruleStore.saveRule(rule(1, "positive", "col > 100"));
             }
             return SCOPE;
-        })).isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+        }, new TestQualityRuleExecutor())).isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
         assertTrue(ruleStore.getRecentResults().isEmpty());
     }
 
@@ -169,7 +171,7 @@ class GovernanceStatementHandlerTest {
             var other = new GovernanceStatementHandler.RuleScope(
                     "catalog", "schema", "table", SCOPE.tableId(), identity);
             assertTrue(handler.handleShowRules(other).isEmpty());
-            assertTrue(handler.handleRunCheck(() -> other).isEmpty());
+            assertTrue(handler.handleRunCheck(() -> other, new TestQualityRuleExecutor()).isEmpty());
         }
         assertTrue(ruleStore.getRecentResults().isEmpty());
     }

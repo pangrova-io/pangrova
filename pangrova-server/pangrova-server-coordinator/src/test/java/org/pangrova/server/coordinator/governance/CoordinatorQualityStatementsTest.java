@@ -118,8 +118,8 @@ class CoordinatorQualityStatementsTest extends ContainerTestBase {
                 new RowLevelSecurityFilter(new JdbcRowPolicyStore(source)),
                 new ColumnMaskingProcessor(new JdbcColumnMaskStore(source)));
         var store = new TableControlQualityRuleStore(catalogs.tableGovernance(), new JdbcQualityRuleStore(source));
-        var handler = new GovernanceStatementHandler(store,
-                new SqlQualityRuleExecutor((request, owner) -> read(request)),
+        var executor = new SqlQualityRuleExecutor((request, owner) -> read(request));
+        var handler = new GovernanceStatementHandler(store, executor,
                 new DataQualityAlerter(new AlertChannelRegistry()));
         governance = new GovernanceContext(new GovernanceDeps(new LineageEventEmitter(new LineageBackend() {
             @Override public void send(LineageEvent event) { }
@@ -127,7 +127,8 @@ class CoordinatorQualityStatementsTest extends ContainerTestBase {
         }), handler, null, new CronScheduler(handler), store,
                 new ColumnTagService(table -> tableId)));
         var factory = new MetadataExecutionFactory(Map.of());
-        CoordinatorQualityStatements.register(factory, governance, catalogs, new TenantResolver(tenants), access);
+        CoordinatorQualityStatements.register(factory, governance, catalogs, new TenantResolver(tenants), access,
+                parent -> executor);
         dispatcher = new StatementDispatcher(new StatementDispatcherContext(null, List.of(factory),
                 List.of(event -> result = event.result()), access));
     }

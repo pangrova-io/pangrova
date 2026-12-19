@@ -32,6 +32,8 @@ public final class JdbcExecutionRetirement {
                             (NOT owner.local_drain OR j.execution_fencing_token<>owner.fencing_token)),
                         FALSE) AS recover_write,
                     (EXISTS (
+                        SELECT 1 FROM execution_anchor child WHERE child.quality_parent_id=owner.execution_id
+                    ) OR EXISTS (
                         SELECT 1 FROM managed_source_task_read_roots pending
                         WHERE pending.execution_id=owner.execution_id AND
                             (pending.drained_at IS NULL OR pending.owner_fencing_token>owner.fencing_token)

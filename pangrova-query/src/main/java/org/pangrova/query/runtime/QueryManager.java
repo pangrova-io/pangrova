@@ -197,7 +197,15 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     public QuerySubmissionResult submitScheduledQualityQuery(String queryId, String sql, QuerySession session,
             QueryJournalLifecyclePort.ScheduledQualityTerm term) {
         return awaitSubmission(startSubmission(queryId, sql, session, null, null, null, false,
-                java.util.Objects.requireNonNull(term, "term")));
+                java.util.Objects.requireNonNull(term, "term"), null));
+    }
+
+    /** Only the server's quality runner can submit its generated read under a suspended parent. */
+    @org.pangrova.common.api.annotation.Internal
+    public QuerySubmissionResult submitQualityRead(String queryId, String sql, QuerySession session,
+            ExecutionAnchor parentGrant) {
+        java.util.Objects.requireNonNull(parentGrant, "parentGrant");
+        return awaitSubmission(startSubmission(queryId, sql, session, null, null, null, false, null, parentGrant));
     }
 
     private static QuerySubmissionResult awaitSubmission(QueryAsyncSubmission.Pending pending) {
@@ -289,13 +297,14 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedOperation admittedOperation,
             SqlSessionState.Selection sqlSession, boolean authenticatedOrdinary) {
         return startSubmission(queryId, sql, session, acceptance, admittedOperation, sqlSession,
-                authenticatedOrdinary, null);
+                authenticatedOrdinary, null, null);
     }
 
     private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
             QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedOperation admittedOperation,
             SqlSessionState.Selection sqlSession, boolean authenticatedOrdinary,
-            QueryJournalLifecyclePort.ScheduledQualityTerm scheduledQuality) {
+            QueryJournalLifecyclePort.ScheduledQualityTerm scheduledQuality,
+            ExecutionAnchor qualityParent) {
         checkNotNull(queryId, "queryId must not be null");
         checkNotNull(sql, "sql must not be null");
         checkNotNull(session, "session must not be null");
@@ -326,7 +335,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                     auditBridge.prepareSubmittedLineage(queryId, stateMachine.getSql(), submittedSession, stateMachine);
                 }
                 started = executeQuery(queryId, sql, submittedSession, stateMachine, acceptance,
-                        admittedOperation, sqlSession, authenticatedOrdinary, scheduledQuality);
+                        admittedOperation, sqlSession, authenticatedOrdinary, scheduledQuality, qualityParent);
             } finally {
                 LogContext.restore(previousLogContext);
             }
@@ -431,14 +440,20 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     private StartedSubmission executeQuery(String queryId, String sql, QuerySession session,
             QueryStateMachine sm, QueryAcceptanceRequest acceptanceRequest,
             QueryExecutionPort.AdmittedOperation admittedOperation, SqlSessionState.Selection sqlSession,
-            boolean authenticatedOrdinary, QueryJournalLifecyclePort.ScheduledQualityTerm scheduledQuality) {
+            boolean authenticatedOrdinary, QueryJournalLifecyclePort.ScheduledQualityTerm scheduledQuality,
+            ExecutionAnchor qualityParent) {
         QuerySession enriched;
         boolean registered = false;
         QueryAcceptanceAdmission acceptanceAdmission = null;
         try {
             ResolvedTenantContext tenant = tenantAdmission == null ? null
-                    : tenantAdmission.resolveTenant(session.userIdentity(), tenantUsage);
+                    : tenantAdmission.resolveTenant(session.userIdentity(), qualityParent == null
+                            ? tenantUsage : tenantId -> qualityReadUsage(qualityParent, tenantId));
             String tenantId = tenant == null ? unscopedTenantId(session) : tenant.tenantId();
+            if (qualityParent != null && (!durableTenantCapacity || tenant == null
+                    || !tenantId.equals(session.tenantId()))) {
+                throw new QueryRejectedException("Quality read requires the original durable tenant");
+            }
             sm.setTenantId(tenantId);
             enriched = session.withTenantId(tenantId);
             if (sqlSession != null) {
@@ -459,7 +474,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             }
             QueryExecutionPort.Ownership ownership;
             try {
-                ownership = admitExecution(queryId, tenantId, tenant, sm);
+                ownership = admitExecution(queryId, tenantId, tenant, sm, qualityParent);
             } catch (PangrovaException denied) {
                 if (denied.getErrorCode() != PangrovaErrorCode.TENANT_QUOTA_EXCEEDED
                         || acceptanceRequest == null || !acceptanceRequest.explicitKey()) {
@@ -496,7 +511,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                 }
             }
 
-            registerCandidateStateMachine(queryId, sm);
+            registerCandidateStateMachine(queryId, sm, qualityParent);
             registered = true;
             if (!sm.isTerminal()) {
                 enriched = enriched.withQueryAuthority(sm.connectorAuthority())
@@ -515,7 +530,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             }
             sm.resolveOwnership(false);
             if (!registered && sm.hasJournalOwnership()) {
-                registerCandidateStateMachine(queryId, sm);
+                registerCandidateStateMachine(queryId, sm, qualityParent);
                 registered = true;
             }
             if (!registered) {
@@ -617,10 +632,29 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         finishSubmission(admissionOperation, queryId, state, null);
     }
 
+    private TenantAdmissionPort.LocalUsage qualityReadUsage(ExecutionAnchor grant, String tenantId) {
+        var parent = queries.get(grant.executionId());
+        var issued = parent == null ? null : parent.journalGrant();
+        if (issued == null || parent.isTerminal() || !parent.hasJournalOwnership()
+                || !tenantId.equals(parent.getTenantId()) || issued.fencingToken() != grant.fencingToken()
+                || !issued.ownerId().equals(grant.ownerId())
+                || !issued.ownerIncarnation().equals(grant.ownerIncarnation())) {
+            throw new QueryRejectedException("Quality read requires its live parent query");
+        }
+        var usage = tenantUsage.apply(tenantId);
+        if (usage.concurrentQueries() < 1) {
+            throw new QueryRejectedException("Quality parent has no local tenant reservation");
+        }
+        int queued = parent.getState() == QueryState.QUEUED ? 1 : 0;
+        return new TenantAdmissionPort.LocalUsage(usage.concurrentQueries() - 1, usage.queuedQueries() - queued);
+    }
+
     private QueryExecutionPort.Ownership admitExecution(String queryId, String tenantId,
-            ResolvedTenantContext tenant, QueryStateMachine state) {
+            ResolvedTenantContext tenant, QueryStateMachine state, ExecutionAnchor qualityParent) {
         QueryExecutionPort.Ownership ownership;
-        if (durableTenantCapacity) {
+        if (qualityParent != null) {
+            ownership = queryDispatcher.acquireQualityRead(queryId, tenantId, qualityParent);
+        } else if (durableTenantCapacity) {
             if (tenant == null) throw new IllegalStateException("Cluster admission requires a resolved tenant");
             ownership = queryDispatcher.acquireLimitedQueryOwnership(queryId, tenantId,
                     tenant.tenant().quota().maxConcurrentQueries());
@@ -645,8 +679,9 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         return sm;
     }
 
-    private void registerCandidateStateMachine(String queryId, QueryStateMachine sm) {
-        QueryStateMachine existing = queries.register(queryId, sm, () -> { });
+    private void registerCandidateStateMachine(String queryId, QueryStateMachine sm, ExecutionAnchor qualityParent) {
+        QueryStateMachine existing = qualityParent == null ? queries.register(queryId, sm, () -> { })
+                : queries.registerQualityRead(queryId, sm);
         if (existing != null) {
             throw new QueryRejectedException(
                     "Query already registered: queryId=" + queryId
@@ -1000,7 +1035,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         }
         state.retainJournalOwnership();
         // This publication belongs to an existing reservation even if graceful drain started meanwhile.
-        registerCandidateStateMachine(queryId, state);
+        registerCandidateStateMachine(queryId, state, null);
         queries.releaseSubmission(queryId, state);
     }
 

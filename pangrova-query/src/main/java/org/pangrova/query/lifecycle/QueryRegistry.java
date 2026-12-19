@@ -57,6 +57,15 @@ public final class QueryRegistry {
 
     /** Initializes a new lifetime before making it visible. A duplicate never invokes the initializer. */
     public QueryStateMachine register(String id, QueryStateMachine state, Runnable initialize) {
+        return register(id, state, initialize, true);
+    }
+
+    /** A quality reader is drain-accounted independently while its parent owns the local usage count. */
+    public QueryStateMachine registerQualityRead(String id, QueryStateMachine state) {
+        return register(id, state, () -> { }, false);
+    }
+
+    private QueryStateMachine register(String id, QueryStateMachine state, Runnable initialize, boolean charge) {
         synchronized (submissionGate) {
             QueryStateMachine pending = pendingSubmissions.get(id);
             if (pending != null && pending != state) {
@@ -69,7 +78,7 @@ public final class QueryRegistry {
             QueryStateMachine current = queries.get(id);
             if (current != null) return current;
             initialize.run();
-            if (tenantUsage != null) {
+            if (charge && tenantUsage != null) {
                 state.bindTenantUsage(this);
             }
             outstanding.incrementAndGet();

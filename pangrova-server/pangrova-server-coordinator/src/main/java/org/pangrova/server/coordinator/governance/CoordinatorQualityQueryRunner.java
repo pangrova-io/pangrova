@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.governance;
 
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.concurrency.ThreadSleeper;
 import org.pangrova.governance.api.exception.GovernanceQueryException;
@@ -80,17 +81,23 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
 
     @Override
     public QualityQueryResult execute(QualityReadRequest request, QualityExecutionIdentity identity) {
-        return executeScheduledOrOrdinary(request, identity, null);
+        return executeRead(request, identity, null, null);
     }
 
     /** An occurrence binds one original term to both count and sample admissions. */
     public GovernanceQueryRunner forScheduledTerm(ScheduledQualityTerm term) {
         Objects.requireNonNull(term, "term");
-        return (request, identity) -> executeScheduledOrOrdinary(request, identity, term);
+        return (request, identity) -> executeRead(request, identity, term, null);
     }
 
-    private QualityQueryResult executeScheduledOrOrdinary(QualityReadRequest request,
-            QualityExecutionIdentity identity, ScheduledQualityTerm term) {
+    /** Count and sample queries share the suspended parent's charge, never its execution identity. */
+    public GovernanceQueryRunner forParent(ExecutionAnchor parent) {
+        Objects.requireNonNull(parent, "parent");
+        return (request, identity) -> executeRead(request, identity, null, parent);
+    }
+
+    private QualityQueryResult executeRead(QualityReadRequest request,
+            QualityExecutionIdentity identity, ScheduledQualityTerm term, ExecutionAnchor parent) {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(identity, "identity");
         String sql = QualityReadSql.render(request);
@@ -117,8 +124,14 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
                 false, OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
         long started = monotonicNanos.getAsLong();
         try {
-            QuerySubmissionResult submission = term == null ? queries.submit(queryId, sql, session)
-                    : queries.submitScheduled(queryId, sql, session, term);
+            QuerySubmissionResult submission;
+            if (parent != null) {
+                submission = queries.submitQualityRead(queryId, sql, session, parent);
+            } else if (term != null) {
+                submission = queries.submitScheduled(queryId, sql, session, term);
+            } else {
+                submission = queries.submit(queryId, sql, session);
+            }
             ResultEndpoint endpoint = awaitResult(queryId, sql, submission, started);
             long elapsedNanos = Math.max(0L, monotonicNanos.getAsLong() - started);
             long remainingNanos = timeout.toNanos() - elapsedNanos;
@@ -333,6 +346,10 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
 
     interface QueryGateway {
         QuerySubmissionResult submit(String queryId, String sql, QuerySession session);
+        default QuerySubmissionResult submitQualityRead(String queryId, String sql, QuerySession session,
+                ExecutionAnchor parent) {
+            throw new UnsupportedOperationException("Quality parent admission unavailable");
+        }
         default QuerySubmissionResult submitScheduled(String queryId, String sql, QuerySession session,
                 ScheduledQualityTerm term) {
             throw new UnsupportedOperationException("Scheduled quality transaction fence unavailable");
@@ -347,6 +364,10 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
     private record QueryManagerGateway(QueryManager manager) implements QueryGateway {
         @Override public QuerySubmissionResult submit(String queryId, String sql, QuerySession session) {
             return manager.submitQuery(queryId, sql, session);
+        }
+        @Override public QuerySubmissionResult submitQualityRead(String queryId, String sql, QuerySession session,
+                ExecutionAnchor parent) {
+            return manager.submitQualityRead(queryId, sql, session, parent);
         }
         @Override public QuerySubmissionResult submitScheduled(String queryId, String sql, QuerySession session,
                 ScheduledQualityTerm term) {

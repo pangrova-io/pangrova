@@ -853,7 +853,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
     /** Installs the production quality gate on the actual Native write completion owner. */
     protected static void configureWriteQualityGate(org.pangrova.governance.api.quality.WriteQualityGate gate) {
         java.util.Objects.requireNonNull(sharedTaskStatusReceiver, "E2E task receiver is not initialized")
-                .setWriteQualityGate(gate);
+                .setWriteQualityGate(gate == null ? null : parent -> gate);
     }
 
     /** Rebuilds only a storage-profile scenario with the production JDBC authority. */

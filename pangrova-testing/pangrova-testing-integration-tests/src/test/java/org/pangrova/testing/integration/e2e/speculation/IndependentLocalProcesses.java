@@ -262,6 +262,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         coordinatorPort = chosenPort;
     }
 
+    void useSingleQuerySlot() {
+        security.useSingleQuerySlot();
+    }
+
     void startCoordinatorAndFirstWorker() throws Exception {
         if (ownsSecurity) security.start();
         if (shuffleMode == ShuffleMode.REMOTE) {

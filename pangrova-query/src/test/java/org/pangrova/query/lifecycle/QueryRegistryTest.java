@@ -79,6 +79,30 @@ class QueryRegistryTest {
     }
 
     @Test
+    void qualityReaderDrainsSeparatelyWithoutTakingOrReleasingTheParentCharge() {
+        var registry = new QueryRegistry(true);
+        var parent = new QueryStateMachine();
+        var child = new QueryStateMachine();
+        parent.setTenantId("tenant");
+        child.setTenantId("tenant");
+        registry.register("parent", parent, () -> {});
+        assertThat(parent.tryTransition(QueryState.PLANNING)).isTrue();
+        assertThat(registry.reserveSubmission("child", child)).isTrue();
+        assertThat(registry.registerQualityRead("child", child)).isNull();
+        registry.releaseSubmission("child", child);
+        assertThat(registry.outstandingCount()).isEqualTo(2);
+        assertThat(registry.tenantUsage("tenant")).isEqualTo(new LocalUsage(1, 0));
+        assertThat(child.tryTransition(QueryState.CANCELLED)).isTrue();
+        registry.complete("child", child, true);
+        assertThat(registry.outstandingCount()).isOne();
+        assertThat(registry.tenantUsage("tenant")).isEqualTo(new LocalUsage(1, 0));
+        assertThat(parent.tryTransition(QueryState.CANCELLED)).isTrue();
+        registry.complete("parent", parent, true);
+        assertThat(registry.outstandingCount()).isZero();
+        assertThat(registry.tenantUsage("tenant")).isEqualTo(new LocalUsage(0, 0));
+    }
+
+    @Test
     void tenantUsageReleasesQueuedAndConcurrentCapacityAtTheirOwnBoundaries() {
         var registry = new QueryRegistry(true);
         var queued = new QueryStateMachine();
