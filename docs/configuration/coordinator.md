@@ -362,6 +362,11 @@ The Worker uses the `worker.compaction.stage.*` settings and the dedicated HTTPS
 control origin. The configured budget must fit every selected Worker's actual
 stage resource capacity; the Coordinator still requires the Worker's independent
 request-level preflight and the existing durable authority before dispatch.
+On the Coordinator, check `event=compaction_stage_rejected` for the route,
+status, exception class and failing code location. HTTP 400 indicates an
+invalid control frame. HTTP 409 indicates that the original operation failed.
+Neither response permits replaying a write. Error bodies are empty.
+
 Publication and physical drain are separate from stage completion. The Worker
 retains the exact completed stage inventory before retiring its execution handle.
 Both ordinary completion and explicit successful retirement acknowledge that

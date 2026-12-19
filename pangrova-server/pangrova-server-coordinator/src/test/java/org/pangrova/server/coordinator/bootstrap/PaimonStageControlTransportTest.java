@@ -65,6 +65,26 @@ class PaimonStageControlTransportTest {
     }
 
     @Test
+    void rejectedOperationNeverReturnsTheServiceFailureToTheWorker() throws Exception {
+        try (var ca = new TestTlsAuthority(directory)) {
+            var settings = settings(ca, ca.issue("coordinator", "localhost", false), Duration.ofSeconds(2));
+            var credential = UUID.randomUUID().toString();
+            var peer = peer();
+            try (var transport = start(settings,
+                    (session, authorization) -> ("Bearer " + credential).equals(authorization)
+                            ? Optional.of(peer) : Optional.empty(),
+                    (authenticated, supplied) -> {
+                        throw new IllegalStateException("private stage failure", new java.io.IOException(credential));
+                    })) {
+                var response = client(ca).send(request(transport, credential, call()),
+                        HttpResponse.BodyHandlers.ofByteArray());
+                assertThat(response.statusCode()).isEqualTo(409);
+                assertThat(response.body()).isEmpty();
+            }
+        }
+    }
+
+    @Test
     void closeDoesNotReportActualCallbackDrainUntilAdmittedOperationReturns() throws Exception {
         try (var ca = new TestTlsAuthority(directory)) {
             var settings = settings(ca, ca.issue("coordinator", "localhost", false), Duration.ofMillis(25));

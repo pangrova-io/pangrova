@@ -125,6 +125,18 @@ public final class CompactionStageControlTransport implements CoordinatorCompact
         }
     }
 
+    // The exception message may contain storage locations, object metadata or credentials.
+    // Record only the deployed route, exception type and code location, never the request or body.
+    private static void rejected(String route, int status, Exception failure) {
+        Throwable cause = failure;
+        for (int i = 0; i < 8 && cause.getCause() != null; i++) cause = cause.getCause();
+        var trace = cause.getStackTrace();
+        var origin = trace.length == 0 ? "unknown" : trace[0].toString();
+        org.slf4j.LoggerFactory.getLogger(CompactionStageControlTransport.class).warn(
+                "event=compaction_stage_rejected route={} status={} failure={} origin={}",
+                route, status, cause.getClass().getName(), origin);
+    }
+
     private static <C> void serve(HttpExchange request, PeerAuthenticator peers, Endpoint<C> route) {
         try (request) {
             if (!(request instanceof HttpsExchange secure)
@@ -149,6 +161,7 @@ public final class CompactionStageControlTransport implements CoordinatorCompact
             try {
                 call = CompactionStageFrames.read(request.getRequestBody(), route.maxRequestBytes(), route.command());
             } catch (IOException | IllegalArgumentException invalid) {
+                rejected(route.path(), HttpURLConnection.HTTP_BAD_REQUEST, invalid);
                 request.sendResponseHeaders(HttpURLConnection.HTTP_BAD_REQUEST, -1);
                 return;
             }
@@ -157,6 +170,7 @@ public final class CompactionStageControlTransport implements CoordinatorCompact
                 response = route.calls().execute(peer.orElseThrow(), call);
             } catch (IOException | RuntimeException unavailable) {
                 // An unavailable original does not authorize replay or a different attempt.
+                rejected(route.path(), HttpURLConnection.HTTP_CONFLICT, unavailable);
                 request.sendResponseHeaders(HttpURLConnection.HTTP_CONFLICT, -1);
                 return;
             }
