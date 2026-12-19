@@ -177,7 +177,20 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
 
     private static java.util.UUID overlap(IndependentLocalProcesses processes, java.sql.Statement sql)
             throws Exception {
-        var ready = new CyclicBarrier(2);
+        // JDBC can finish reading the setup rows before the distributed query retires.
+        // Release both clients together only when both original tenant slots are free.
+        var ready = new CyclicBarrier(2, () -> org.awaitility.Awaitility.await("setup queries retired")
+                .atMost(10, TimeUnit.SECONDS).until(() -> {
+                    try (var connection = processes.metadataDataSource().getConnection();
+                            var query = connection.prepareStatement("""
+                                    SELECT active_count FROM tenant_concurrency_slots WHERE tenant_id=?
+                                    """)) {
+                        query.setString(1, ProcessSecurityAuthority.TENANT);
+                        try (var row = query.executeQuery()) {
+                            return row.next() && row.getInt(1) == 0;
+                        }
+                    }
+                }));
         var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
         try {
             var peer = executor.submit(() -> IndependentPaimonCompactionE2ETest.verifyRewrite(
