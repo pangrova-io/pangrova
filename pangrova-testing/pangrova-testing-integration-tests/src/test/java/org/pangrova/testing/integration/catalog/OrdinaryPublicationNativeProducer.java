@@ -119,6 +119,10 @@ final class OrdinaryPublicationNativeProducer {
         return physicalFence(descriptor, SCHEMA, java.util.List.of("INTEGER"));
     }
 
+    static byte[] physicalFence(CatalogDescriptor descriptor, LanceOrdinaryFileOwnerIntegrationTest.FixtureActor actor) {
+        return physicalFence(descriptor, SCHEMA, java.util.List.of("INTEGER"), actor.tenant(), actor.principal());
+    }
+
     static byte[] i64PhysicalFence(CatalogDescriptor descriptor) {
         return physicalFence(descriptor, I64_SCHEMA, java.util.List.of("BIGINT"));
     }
@@ -129,9 +133,14 @@ final class OrdinaryPublicationNativeProducer {
 
     private static byte[] physicalFence(CatalogDescriptor descriptor, NamedStruct schema,
             java.util.List<String> types) {
+        return physicalFence(descriptor, schema, types, "tenant", "alice");
+    }
+
+    private static byte[] physicalFence(CatalogDescriptor descriptor, NamedStruct schema,
+            java.util.List<String> types, String tenant, String principal) {
         var request = DatasetSchemaFingerprintRequest.newBuilder()
                 .setCatalog(CatalogExecutionBindingFactory.from(descriptor)).setSchema(schema)
-                .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("alice"))
+                .setSecurity(SecurityContext.newBuilder().setTenantId(tenant).setPrincipal(principal))
                 .setDeadlineEpochMs(System.currentTimeMillis() + 60_000L);
         for (int i = 0; i < types.size(); i++) {
             request.addColumnTypes(LogicalType.newBuilder().setCanonicalSql(types.get(i))

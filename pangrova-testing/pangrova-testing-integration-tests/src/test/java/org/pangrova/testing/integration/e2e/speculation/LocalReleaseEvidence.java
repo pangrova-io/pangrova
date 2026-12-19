@@ -4,8 +4,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease.ArtifactIdentity;
-import org.pangrova.protocol.catalog.LanceFinalizationQualification;
-import org.pangrova.protocol.catalog.LanceRecordedPlanningQualification;
+import org.pangrova.server.coordinator.bootstrap.LanceIndexedCompactionFixtureManifest.Cohort;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.ExternalMetadataReleaseCohort;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
@@ -100,8 +99,8 @@ enum LocalReleaseEvidence {
     }
 
     /** One test-only release: combined Coordinator evidence and one distinct signed artifact proof per Worker. */
-    static void writeLanceBtreeCompactionBundles(Path root, LocalRuntimeArtifacts artifacts, String source,
-            byte[] inventory, Map<TrustedReleaseRole, Path> reports) throws Exception {
+    static void writeLanceCompactionBundles(Path root, LocalRuntimeArtifacts artifacts, String source,
+            byte[] inventory, Map<TrustedReleaseRole, Path> reports, Cohort fixture) throws Exception {
         var planner = TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER;
         var producer = TrustedReleaseRole.LANCE_COMPACT_FINAL_PRODUCER;
         var observer = TrustedReleaseRole.LANCE_COMPACT_FINAL_OBSERVER;
@@ -125,10 +124,9 @@ enum LocalReleaseEvidence {
             if (!observedReports.add(report)) {
                 throw new IllegalArgumentException("The Lance test fixture must not share a role report");
             }
-            var cohort = role == planner ? LanceRecordedPlanningQualification.COHORT
-                    : LanceFinalizationQualification.BTREE_S3_COHORT;
+            var cohort = role == planner ? fixture.planning() : fixture.finalization();
             proofByRole.put(role, stageProof(signer, new TrustedReleaseEvidence.Acceptance(role, release, hashes,
-                    "lance-btree-compaction-fixture-" + role.name(), LocalRuntimeArtifacts.hash(report),
+                    "lance-compaction-fixture-" + role.name(), LocalRuntimeArtifacts.hash(report),
                     Set.of(cohort)), report));
         }
         var mapper = JsonMapperFactory.shared();

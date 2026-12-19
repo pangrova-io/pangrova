@@ -313,9 +313,15 @@ class JdbcLanceCompactionReservationIntegrationTest {
                     .tryAcquire(runId.toString(), "coordinator", "process", Duration.ofMinutes(5)).orElseThrow();
             var principal = "compaction-user";
             admitCompaction(source, plan, owner, principal);
+            var inputDigest = Sha256Digests.sha256Hex("inputs");
+            var profile = new LanceOrdinaryRewriteGroup.Profile(64, 4096, 4096, 16, 4, 4096, 0, 4,
+                    1024, 1024, 4, 64, BYTE_BUDGET, 0);
+            var frozenGroup = new LanceOrdinaryRewriteGroup(HexFormat.of().formatHex(original.manifestSha256()),
+                    plan.fingerprint(), 0, Sha256Digests.sha256Hex("fixture SDK task"), inputDigest,
+                    2, 1024, 4, profile);
             var group = new CompactionPlan.Group(0, new CompactionPlan.Scope(Sha256Digests.sha256Hex("layout"),
-                    Sha256Digests.sha256Hex("partition"), OptionalInt.empty()), Sha256Digests.sha256Hex("inputs"),
-                    "ordinary exact inputs", 2, 1024, WORKING_BYTES);
+                    Sha256Digests.sha256Hex("partition"), OptionalInt.empty()), inputDigest,
+                    frozenGroup.inputReference(), 2, 1024, WORKING_BYTES);
             var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan), List.of(group), Optional.empty());
             var pages = new JdbcCompactionPageAuthority(source);
             var plannedSource = openAndSealOriginalPlan(source, owner, principal, plan, page, pages);

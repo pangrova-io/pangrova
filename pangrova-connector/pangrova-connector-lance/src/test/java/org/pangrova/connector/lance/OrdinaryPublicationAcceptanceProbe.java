@@ -6,6 +6,11 @@ import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -81,6 +86,18 @@ public final class OrdinaryPublicationAcceptanceProbe {
         return java.util.List.copyOf(result);
     }
 
+    /** Test-only exact readback of an already accepted ordinary OSS version. */
+    public static SourceSnapshot reopenCurrentOss(ManagedSourceCatalog authority, LanceTableHandle table,
+            AcceptedSourceSnapshot expected) {
+        var key = new SourceTableKey(table.tenantId(), table.table());
+        var compaction = ((LanceCompactionAuthority.Provider) authority).lanceCompactionAuthority();
+        var reopened = compaction.findOriginalOssMaintenanceHead(key, table.tableId(), table.datasetUri())
+                .orElseThrow();
+        assertThat(SourceRetentionIdentity.from(reopened.reference()))
+                .isEqualTo(SourceRetentionIdentity.from(expected));
+        return reopened;
+    }
+
     public static AcceptedSourceSnapshot acceptAndReopen(ManagedSourceCatalog authority, LanceOutputHandle output,
             SourcePublicationReservation reservation, PreparedSourcePublication sealed, long rows) {
         var connector = new LanceCatalogStore(authority);
@@ -92,15 +109,24 @@ public final class OrdinaryPublicationAcceptanceProbe {
             assertThat(original.manifest().revision()).isEqualTo(output.ordinaryBaseManifestRevision());
         }
         var first = connector.accept(output, reservation, sealed, rows);
-        var reopened = connector.load(base.catalog(), base.tenantId(), base.table());
+        boolean oss = LanceCompactionAuthority.usesOss(base.tableIdentity().orElseThrow());
         long totalRows = operation == NativeWriteOperation.APPEND ? Math.addExact(base.rowCount(), rows) : rows;
-        assertThat(reopened.rowCount()).isEqualTo(totalRows);
-        assertThat(reopened.version()).isEqualTo(first.reference().version());
-        var accepted = connector.loadSnapshot(reopened).reference();
+        AcceptedSourceSnapshot accepted;
+        if (oss) {
+            var reopened = reopenCurrentOss(authority, base, first.reference());
+            assertThat(reopened.table().rows()).isEqualTo(totalRows);
+            accepted = reopened.reference();
+        } else {
+            var reopened = connector.load(base.catalog(), base.tenantId(), base.table());
+            assertThat(reopened.rowCount()).isEqualTo(totalRows);
+            accepted = connector.loadSnapshot(reopened).reference();
+        }
+        assertThat(accepted.version()).isEqualTo(first.reference().version());
         assertThat(accepted.manifestSha256()).containsExactly(first.reference().manifestSha256());
         if (original != null) {
-            var historicalReference = connector.loadSnapshot(base).reference();
             var originalReference = original.snapshot().reference();
+            var historicalReference = oss ? reopenRetainedOss(authority, base, originalReference)
+                    : connector.loadSnapshot(base).reference();
             assertThat(historicalReference.version()).isEqualTo(originalReference.version());
             assertThat(historicalReference.version()).isLessThan(accepted.version());
             assertThat(historicalReference.manifestSha256()).containsExactly(originalReference.manifestSha256());
@@ -114,4 +140,18 @@ public final class OrdinaryPublicationAcceptanceProbe {
         assertThat(replay.reference().membershipId()).isEqualTo(accepted.membershipId());
         return accepted;
     }
+    private static AcceptedSourceSnapshot reopenRetainedOss(ManagedSourceCatalog authority, LanceTableHandle base,
+            AcceptedSourceSnapshot expected) {
+        var key = new SourceTableKey(base.tenantId(), base.table());
+        var publication = SourceRetentionIdentity.from(expected);
+        var owner = SnapshotPinOwner.forTrainingDataset(expected.membershipId());
+        authority.pinRetainedSnapshot(key, publication, owner);
+        try {
+            return authority.validateRetainedSnapshot(key, expected.version(), base.tableIdentity().orElseThrow(), owner)
+                    .reference();
+        } finally {
+            authority.unpinRetainedSnapshot(key, publication, owner);
+        }
+    }
+
 }

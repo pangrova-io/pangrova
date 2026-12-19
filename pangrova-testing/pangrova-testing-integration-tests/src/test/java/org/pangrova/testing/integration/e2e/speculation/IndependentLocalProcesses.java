@@ -107,6 +107,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private String artifactRoot;
     private Path ossQualificationCa;
     private Path externalRegistrationTrustStore;
+    private Path ordinaryOssCompactionCa;
+    private Path ordinaryOssCompactionTrustStore;
     private Map<String, String> externalRegistrationEnvironment = Map.of();
     private Path originalOssBlobTrustCa;
     private boolean originalOssHeldMedia;
@@ -406,6 +408,16 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "original-oss-blob", org.pangrova.coordinator.metadata.ManagedBlobRetainedQualification.class);
     }
 
+    void configureOrdinaryOssCompactionTls(Path ca, Path trustStore) throws IOException {
+        if (coordinator != null || ossQualificationCa != null || originalOssBlobTrustCa != null
+                || ordinaryOssCompactionCa != null || externalRegistrationTrustStore != null
+                || stageStorage != null) {
+            throw new IllegalStateException("Configure one isolated OSS maintenance trust before startup");
+        }
+        ordinaryOssCompactionCa = ca.toRealPath();
+        ordinaryOssCompactionTrustStore = trustStore.toRealPath();
+    }
+
     Path enableOriginalOssBlobHeldQualification(Path ca) throws Exception {
         Path directory = enableOriginalOssBlobQualification(ca);
         originalOssHeldMedia = true;
@@ -517,8 +529,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
     /** Bind real registered processes to independently signed roles in the production static deployment. */
     CompactionPorts restartWithIndexedLanceCompaction(String catalog, Map<TrustedReleaseRole, Path> roleReports)
             throws Exception {
+        return restartWithLanceCompaction(catalog, roleReports, LanceIndexedCompactionFixtureManifest.Cohort.INDEXED_S3);
+    }
+
+    CompactionPorts restartWithLanceCompaction(String catalog, Map<TrustedReleaseRole, Path> roleReports,
+            LanceIndexedCompactionFixtureManifest.Cohort cohort) throws Exception {
         if (stageStorage != null || !stageWorkerReleaseArguments.isEmpty()) {
-            throw new IllegalStateException("Indexed COMPACT fixture cannot replace the original FILE fixture port");
+            throw new IllegalStateException("Lance COMPACT fixture cannot replace the original FILE fixture port");
         }
         String producer = workerId(1);
         String observer = workerId(2);
@@ -526,13 +543,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var oldObserver = acceptedWorkers.get(observer).request();
         var inventory = CapabilityInventoryCodec.decode(oldProducer.capabilityInventory());
         if (!inventory.equals(CapabilityInventoryCodec.decode(oldObserver.capabilityInventory()))) {
-            throw new IllegalStateException("Indexed COMPACT requires the same Native build on both Workers");
+            throw new IllegalStateException("Lance COMPACT requires the same Native build on both Workers");
         }
         var binding = CatalogExecutionBindingFactory.from(new PostgresCatalogDeploymentRepository(
                 metadataDataSource()).getCatalogDescriptor(catalog).orElseThrow());
-        var root = Files.createDirectory(workspace.resolve("indexed-lance-compact"));
-        LocalReleaseEvidence.writeLanceBtreeCompactionBundles(root, artifacts,
-                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), inventory.toByteArray(), roleReports);
+        var root = Files.createDirectory(workspace.resolve("lance-compact"));
+        LocalReleaseEvidence.writeLanceCompactionBundles(root, artifacts,
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), inventory.toByteArray(), roleReports, cohort);
         int controlPort = availablePort();
         URI origin = URI.create("https://localhost:" + controlPort);
         var producerToken = independentCompactionToken("lance-producer");
@@ -548,7 +565,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         workerReleaseArguments = List.of();
         lanceCompactionWorkers = Map.of(producer, LocalLanceCompactionWorker.prepare(root, coordinatorArtifact,
                         coordinatorIdentity.certificateChain(), tls.root(), producerToken, origin, producerPort, true,
-                        LanceIndexedCompactionFixtureManifest.INDEX_SPILL_BYTES),
+                        cohort.indexedSpillBytes()),
                 observer, LocalLanceCompactionWorker.prepare(root, coordinatorArtifact,
                         coordinatorIdentity.certificateChain(), tls.root(), observerToken, origin, observerPort,
                         false, 0));
@@ -557,7 +574,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var producerPeer = compactionPeer(oldProducer, producerPort, producerToken);
         var observerPeer = compactionPeer(oldObserver, observerPort, observerToken);
         var manifest = LanceIndexedCompactionFixtureManifest.write(root, controlPort, coordinatorIdentity,
-                tls.root(), coordinatorToken, ProcessSecurityAuthority.TENANT, binding, producerPeer, observerPeer);
+                tls.root(), coordinatorToken, ProcessSecurityAuthority.TENANT, binding, producerPeer, observerPeer, cohort);
         restartStageCoordinatorKeepingWorkers(() -> {
             coordinatorQualification = null;
             coordinatorReleaseArguments = List.of();
@@ -1880,8 +1897,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 command.add("-Dpangrova.stage-import.managed-backend-sha256=" + stageStorage.backendSha256());
             }
         }
-        if ("coordinator".equals(name) && externalRegistrationTrustStore != null) {
-            command.addAll(List.of("-Djavax.net.ssl.trustStore=" + externalRegistrationTrustStore,
+        Path processTrust = ordinaryOssCompactionTrustStore;
+        if (processTrust == null && "coordinator".equals(name)) processTrust = externalRegistrationTrustStore;
+        if (processTrust != null) {
+            command.addAll(List.of("-Djavax.net.ssl.trustStore=" + processTrust,
                     "-Djavax.net.ssl.trustStorePassword=test-fixture", "-Djavax.net.ssl.trustStoreType=JKS"));
         }
         Path loggingConfig = TestProjectPaths.findProjectRoot()
@@ -1917,6 +1936,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             }
         }
         Path nativeOssTrust = originalOssBlobTrustCa != null ? originalOssBlobTrustCa : ossQualificationCa;
+        if (nativeOssTrust == null) nativeOssTrust = ordinaryOssCompactionCa;
         if (nativeOssTrust != null && name.startsWith(nodeName + "-worker-")) {
             builder.environment().put("PANGROVA_NATIVE_OSS_CA_BUNDLE", nativeOssTrust.toString());
         }

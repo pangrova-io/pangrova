@@ -105,7 +105,7 @@ public final class LanceCompactionPlanningArtifact {
             }
             var original = LanceCompactionAuthority.usesOss(request.table())
                     ? authority.reopenOriginalOssMaintenanceSource(new LanceCompactionAuthority.OssMaintenanceSource(
-                            request.key(), request.table(), request.run().versionBefore()))
+                            request.key(), request.table(), request.run().versionBefore())).snapshot()
                     : catalog.snapshot(catalog.load(request.key()).orElseThrow());
             var admission = new LanceCompactionAuthority.PlanningAdmission(request, original);
             var retained = authority.openPlanningSource(admission);

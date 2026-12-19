@@ -55,6 +55,7 @@ import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.compaction.WorkerCompactionSource;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableCapabilities;
 import org.pangrova.connector.api.enums.WriterFenceKind;
@@ -653,6 +654,32 @@ class ControlledTableMaintenanceTest {
     }
 
     @Test
+    void workerAndStatusUseMaintenanceIdentityWithoutOrdinarySnapshotSelection() {
+        var record = registerManagedOrders();
+        var querySession = context();
+        var session = StatementTestSessions.connector("test_cat", "default");
+        var ref = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                "test_cat", "default", "orders");
+        var source = new WorkerCompactionStatement.Source(ref, record, metadata, session,
+                metadata.getTableHandle(session, new SchemaTableName("default", "orders")));
+        metadata.maintenanceSource = new WorkerCompactionSource(identity("orders"), version(), true);
+        metadata.version = () -> { throw new AssertionError("ordinary snapshot route opened"); };
+        metadata.maintenanceOnlyLookup = true;
+
+        var bound = WorkerCompactionStatement.bind(registry, registry.tableControl(), source,
+                MaintenanceOperation.COMPACT, "manual").orElseThrow();
+        assertThat(bound.version()).isEqualTo(version().token());
+        assertThat(bound.physical()).isEqualTo(identity("orders"));
+        bound.requireAuthority().run();
+        assertThat(maintenance.readCompactionStatus(ref, Optional.empty(), querySession)).isEmpty();
+        assertThat(metadata.maintenanceIdentityChecks).isEqualTo(2);
+
+        metadata.maintenanceSource = new WorkerCompactionSource(
+                new TableIdentity("ICEBERG", "replaced", identity("orders").location(), "schema"), version(), true);
+        assertThatThrownBy(() -> bound.requireAuthority().run()).isInstanceOf(AccessDeniedException.class);
+    }
+
+    @Test
     void uninstalledDistributedRouteKeepsEstablishedGuardedConnectorCompaction() {
         var record = registerManagedOrders();
         // An optional candidate still has its established guarded path if no Worker route is provisioned.
@@ -869,6 +896,19 @@ class ControlledTableMaintenanceTest {
         private int compactionCalls;
         private boolean workerOnlyCompaction;
         private boolean optionalWorkerCompaction;
+        private WorkerCompactionSource maintenanceSource;
+        private int maintenanceIdentityChecks;
+        private boolean maintenanceOnlyLookup;
+
+        @Override
+        public ConnectorTableHandle getCompactionTableHandle(ConnectorSession session, SchemaTableName table,
+                String format, String id, String location) {
+            if (!maintenanceOnlyLookup) return getTableHandle(session, table);
+            assertThat(format).isEqualTo("ICEBERG");
+            assertThat(id).isEqualTo(identity(table.table()).formatTableUuid());
+            assertThat(location).isEqualTo(identity(table.table()).location());
+            return new Handle(key(table));
+        }
         private Supplier<Optional<TableVersionToken>> version =
                 () -> Optional.of(TableVersionToken.of("ICEBERG", "uuid", "v1"));
 
@@ -884,6 +924,7 @@ class ControlledTableMaintenanceTest {
 
         @Override
         public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName name) {
+            if (maintenanceOnlyLookup) throw new AssertionError("ordinary table lookup opened");
             return tables.containsKey(key(name)) ? new Handle(key(name)) : null;
         }
 
@@ -963,6 +1004,20 @@ class ControlledTableMaintenanceTest {
         @Override
         public boolean supportsQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
             return optionalWorkerCompaction || ConnectorMetadata.super.supportsQualifiedWorkerCompaction(session, table);
+        }
+
+        @Override
+        public Optional<WorkerCompactionSource> selectWorkerCompactionSource(
+                ConnectorSession session, ConnectorTableHandle table) {
+            return maintenanceSource == null ? ConnectorMetadata.super.selectWorkerCompactionSource(session, table)
+                    : Optional.of(maintenanceSource);
+        }
+
+        @Override
+        public Optional<TableIdentity> compactionTargetIdentity(ConnectorSession session, ConnectorTableHandle table) {
+            if (maintenanceSource == null) return ConnectorMetadata.super.compactionTargetIdentity(session, table);
+            maintenanceIdentityChecks++;
+            return Optional.of(maintenanceSource.identity());
         }
 
         @Override

@@ -1,5 +1,6 @@
 package org.pangrova.connector.api.metadata;
 
+import org.pangrova.connector.api.compaction.WorkerCompactionSource;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -514,6 +515,28 @@ public interface ConnectorMetadata
      */
     default boolean supportsQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
         return requiresQualifiedWorkerCompaction(session, table);
+    }
+
+    /** Selects the original maintenance input without granting an ordinary snapshot read. */
+    default Optional<WorkerCompactionSource> selectWorkerCompactionSource(
+            ConnectorSession session, ConnectorTableHandle table) {
+        if (!supportsQualifiedWorkerCompaction(session, table)) {
+            return Optional.empty();
+        }
+        var version = observeVersion(session, table);
+        return compactionTargetIdentity(session, table).flatMap(identity -> version.map(token ->
+                new WorkerCompactionSource(identity, token, !requiresQualifiedWorkerCompaction(session, table))));
+    }
+
+    /** Resolves the registered maintenance table without granting an ordinary read or mutation. */
+    default ConnectorTableHandle getCompactionTableHandle(ConnectorSession session, SchemaTableName table,
+            String registeredFormat, String registeredTableId, String registeredLocation) {
+        return getTableHandle(session, table);
+    }
+
+    /** Physical identity for an already selected compaction-only handle. */
+    default Optional<TableIdentity> compactionTargetIdentity(ConnectorSession session, ConnectorTableHandle table) {
+        return getTableIdentity(session, table);
     }
 
 

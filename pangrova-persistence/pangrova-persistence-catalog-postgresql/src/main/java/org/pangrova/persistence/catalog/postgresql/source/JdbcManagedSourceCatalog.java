@@ -606,7 +606,24 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
-    public SourceSnapshot reopenOriginalOssMaintenanceSource(LanceCompactionAuthority.OssMaintenanceSource requested) {
+    public Optional<SourceSnapshot> findOriginalOssMaintenanceHead(
+            SourceTableKey key, String registeredTableId, String registeredLocation) {
+        return transaction(c -> {
+            guard.requireCatalog(c, key.tenant());
+            var current = head(c, key, true);
+            if (current == null || current.version() <= 0 || !current.tableId().equals(registeredTableId)
+                    || !current.datasetUri().equals(registeredLocation)
+                    || !current.datasetUri().startsWith("oss://")
+                    || !"lance".equals(guard.currentDeclaration(c).provider())) {
+                return Optional.empty();
+            }
+            return Optional.of(sealedOssMaintenanceSource(c, current).snapshot());
+        });
+    }
+
+    @Override
+    public SealedOssMaintenanceSource reopenOriginalOssMaintenanceSource(
+            LanceCompactionAuthority.OssMaintenanceSource requested) {
         return transaction(c -> {
             guard.requireCatalog(c, requested.key().tenant());
             var current = head(c, requested.key(), true);
@@ -614,13 +631,17 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             if (!"lance".equals(guard.currentDeclaration(c).provider())) {
                 throw new IllegalArgumentException("Original OSS maintenance requires its positive managed Lance head");
             }
-            // The ordinary OSS projection below checks the independently declared versioned warehouse.
-            var accepted = retainedSnapshot(c, current);
-            originalCompactionScope(c, accepted);
-            JdbcSourceExactClosures.accepted(c, accepted.reference()).orElseThrow(
-                    () -> new IllegalStateException("Original OSS maintenance requires its sealed exact closure"));
-            return accepted;
+            return sealedOssMaintenanceSource(c, current);
         });
+    }
+
+    private SealedOssMaintenanceSource sealedOssMaintenanceSource(Connection c, SourceTableState current)
+            throws SQLException {
+        var accepted = retainedSnapshot(c, current);
+        originalCompactionScope(c, accepted);
+        var closure = JdbcSourceExactClosures.accepted(c, accepted.reference()).orElseThrow(
+                () -> new IllegalStateException("Original OSS maintenance requires its sealed exact closure"));
+        return new SealedOssMaintenanceSource(accepted, closure);
     }
 
     private SourceSnapshot requireOriginalCompactionHead(Connection c, SourceSnapshot source) throws SQLException {

@@ -79,7 +79,7 @@ public final class LanceWorkerStageOperations implements AutoCloseable {
         var plan = original.attempt().plan();
         var source = LanceCompactionAuthority.usesOss(plan.table())
                 ? authority.reopenOriginalOssMaintenanceSource(new LanceCompactionAuthority.OssMaintenanceSource(
-                        original.key(), plan.table(), plan.source().token()))
+                        original.key(), plan.table(), plan.source().token())).snapshot()
                 : catalog.snapshot(catalog.load(original.key()).orElseThrow());
         var admission = new LanceCompactionAuthority.Admission(original.principal(), original.attempt().plan(), source);
         var stage = Objects.requireNonNull(authority.openStage(admission, original));

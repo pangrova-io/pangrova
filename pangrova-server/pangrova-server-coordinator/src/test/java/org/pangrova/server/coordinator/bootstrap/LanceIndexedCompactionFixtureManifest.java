@@ -3,7 +3,9 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.coordinator.query.statement.LanceCompactionPeerIdentity;
+import org.pangrova.protocol.catalog.LanceFinalizationQualification;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
+import org.pangrova.protocol.catalog.LanceRecordedPlanningQualification;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
@@ -22,6 +24,26 @@ public final class LanceIndexedCompactionFixtureManifest {
     private static final long MIB = 1024L * 1024L;
     public static final long INDEX_SPILL_BYTES = 32 * MIB;
 
+    public enum Cohort {
+        INDEXED_S3(LanceRecordedPlanningQualification.COHORT, LanceFinalizationQualification.BTREE_S3_COHORT,
+                INDEX_SPILL_BYTES),
+        ORDINARY_OSS(LanceRecordedPlanningQualification.OSS_COHORT, LanceFinalizationQualification.OSS_COHORT, 0);
+
+        private final String planning;
+        private final String finalization;
+        private final long indexedSpillBytes;
+
+        Cohort(String planning, String finalization, long indexedSpillBytes) {
+            this.planning = planning;
+            this.finalization = finalization;
+            this.indexedSpillBytes = indexedSpillBytes;
+        }
+
+        public String planning() { return planning; }
+        public String finalization() { return finalization; }
+        public long indexedSpillBytes() { return indexedSpillBytes; }
+    }
+
     private LanceIndexedCompactionFixtureManifest() {}
 
     public record Peer(LanceCompactionPeerIdentity worker, String tlsLeafSha256, Path token) {
@@ -33,13 +55,14 @@ public final class LanceIndexedCompactionFixtureManifest {
     }
 
     public static Path write(Path root, int port, TestTlsAuthority.Identity coordinator, Path ca,
-            Path coordinatorToken, String tenant, CatalogExecutionBinding binding, Peer producer, Peer observer)
+            Path coordinatorToken, String tenant, CatalogExecutionBinding binding, Peer producer, Peer observer,
+            Cohort cohort)
             throws IOException {
         if (producer.worker().workerId().equals(observer.worker().workerId())
                 || producer.worker().identity().equals(observer.worker().identity())
                 || producer.tlsLeafSha256().equals(observer.tlsLeafSha256())
                 || producer.token().equals(observer.token())) {
-            throw new IllegalArgumentException("Indexed COMPACT requires independent live producer and observer");
+            throw new IllegalArgumentException("Lance COMPACT requires independent live producer and observer");
         }
         var enrollment = new LanceCompactionEnrollmentManifest(1, List.of(
                 new LanceRecordedCompactionDeployment.EnrolledPeer(
@@ -66,7 +89,7 @@ public final class LanceIndexedCompactionFixtureManifest {
                 coordinatorToken.toString(), listener, run, 2000,
                 List.of(new LanceCompactionDeploymentFactory.Catalog(scope, profile)),
                 List.of(producer.resources(tenant), observer.resources(tenant)),
-                new LanceCompactionFinalizationBudget(64 * MIB, 64 * MIB, 64 * MIB, 90_000, INDEX_SPILL_BYTES));
+                new LanceCompactionFinalizationBudget(64 * MIB, 64 * MIB, 64 * MIB, 90_000, cohort.indexedSpillBytes()));
         var path = root.resolve("lance-compaction-deployment.json");
         mapper.writeValue(path.toFile(), manifest);
         return path;

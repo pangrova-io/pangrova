@@ -1,5 +1,6 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.connector.api.compaction.WorkerCompactionSource;
 import org.pangrova.connector.api.enums.SourceScalarIndexKind;
 import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
@@ -277,16 +278,52 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         return Optional.of(version(requireDefinition(session, table)));
     }
 
-    /** Only an exact ordinary S3 source is a candidate for the recorded Native Worker planner. */
+    @Override
+    public ConnectorTableHandle getCompactionTableHandle(ConnectorSession session, SchemaTableName table,
+            String registeredFormat, String registeredTableId, String registeredLocation) {
+        if (!warehouse.startsWith("oss://")) return getTableHandle(session, table);
+        if (!"LANCE".equals(registeredFormat) || registeredTableId == null || registeredLocation == null
+                || !registeredLocation.startsWith(warehouse + "/")) return null;
+        return store.get().findOriginalOssMaintenanceHead(catalog, LanceSessionIdentity.tenant(session), table,
+                registeredTableId, registeredLocation).filter(LanceMetadata::ordinaryPublishedCompaction)
+                .orElse(null);
+    }
+
     @Override
     public boolean supportsQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
-        if (!(table instanceof LanceTableHandle) || !warehouse.startsWith("s3://")) {
-            return false;
+        return selectWorkerCompactionSource(session, table).isPresent();
+    }
+
+    @Override
+    public Optional<WorkerCompactionSource> selectWorkerCompactionSource(
+            ConnectorSession session, ConnectorTableHandle table) {
+        if (!(table instanceof LanceTableHandle)
+                || (!warehouse.startsWith("s3://") && !warehouse.startsWith("oss://"))) {
+            return Optional.empty();
         }
         var selected = requireTable(session, table);
+        if (!ordinaryPublishedCompaction(selected)) return Optional.empty();
+        return store.get().ordinaryCompactionSource(selected).map(original ->
+                new WorkerCompactionSource(original.tableIdentity().orElseThrow(), version(original), true));
+    }
+
+    @Override
+    public boolean requiresQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
+        return warehouse.startsWith("oss://") && table instanceof LanceTableHandle
+                && ordinaryPublishedCompaction(requireTable(session, table));
+    }
+
+    @Override
+    public Optional<org.pangrova.connector.api.metadata.table.TableIdentity> compactionTargetIdentity(
+            ConnectorSession session, ConnectorTableHandle table) {
+        if (!requiresQualifiedWorkerCompaction(session, table)) return getTableIdentity(session, table);
+        return store.get().originalOssCompactionTarget(requireTable(session, table))
+                .flatMap(LanceTableHandle::tableIdentity);
+    }
+
+    private static boolean ordinaryPublishedCompaction(LanceTableHandle selected) {
         return selected.version() > 0 && !LanceManagedBlobDeclaration.declared(selected.properties())
-                && !LanceRealtimeTableDeclaration.declared(selected.properties())
-                && store.get().hasOrdinaryCompactionSource(selected);
+                && !LanceRealtimeTableDeclaration.declared(selected.properties());
     }
 
     private static TableVersionToken version(LanceTableHandle table) {
