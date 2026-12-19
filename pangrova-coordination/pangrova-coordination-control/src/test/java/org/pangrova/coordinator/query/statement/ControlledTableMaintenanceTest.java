@@ -654,6 +654,30 @@ class ControlledTableMaintenanceTest {
     }
 
     @Test
+    void workerAdmissionPinsTheNewlyObservedRevisionAndStillRejectsFutureChanges() {
+        var record = registerManagedOrders();
+        var session = StatementTestSessions.connector("test_cat", "default");
+        var ref = new org.pangrova.connector.api.metadata.table.QualifiedTableName("test_cat", "default", "orders");
+        var source = new WorkerCompactionStatement.Source(ref, record, metadata, session,
+                metadata.getTableHandle(session, new SchemaTableName("default", "orders")));
+        var next = TableVersionToken.of("ICEBERG", "uuid", "v2");
+        metadata.maintenanceSource = new WorkerCompactionSource(identity("orders"), next, true);
+        metadata.maintenanceOnlyLookup = true;
+        var control = registry.tableControl();
+        var selected = WorkerCompactionStatement.bind(registry, control, source,
+                MaintenanceOperation.COMPACT, "manual").orElseThrow();
+        assertThat(control.findById(record.tableId()).orElseThrow().versionToken()).isEqualTo(version().token());
+        var admitted = maintenance.observeWorkerSource(control, source, selected, () -> {});
+        assertThat(admitted.table().versionToken()).isEqualTo(next.token());
+        assertThat(admitted.table().metadataRevision()).isEqualTo(record.metadataRevision() + 1);
+        admitted.requireAuthority().run();
+        assertThatThrownBy(selected.requireAuthority()::run).isInstanceOf(AccessDeniedException.class);
+        control.observations().observeVersion(admitted.table(), Optional.of(identity("orders")),
+                Optional.of(TableVersionToken.of("ICEBERG", "uuid", "v3")), "TEST", java.time.Instant.now());
+        assertThatThrownBy(admitted.requireAuthority()::run).isInstanceOf(AccessDeniedException.class);
+    }
+
+    @Test
     void workerAndStatusUseMaintenanceIdentityWithoutOrdinarySnapshotSelection() {
         var record = registerManagedOrders();
         var querySession = context();

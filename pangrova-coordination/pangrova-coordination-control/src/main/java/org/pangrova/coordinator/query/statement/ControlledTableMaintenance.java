@@ -679,24 +679,61 @@ public final class ControlledTableMaintenance {
             TableControlRecord record, TableMaintenancePolicy policy, ConnectorMetadata metadata,
             ConnectorSession session, ConnectorTableHandle handle, TableControlService control,
             Runnable requireActive) {
-        var target = WorkerCompactionStatement.bind(catalogs, control,
-                new WorkerCompactionStatement.Source(ref, record, metadata, session, handle), operation, mode,
-                requireActive);
+        var source = new WorkerCompactionStatement.Source(ref, record, metadata, session, handle);
+        var target = WorkerCompactionStatement.bind(catalogs, control, source, operation, mode, requireActive);
         if (target.isEmpty()) {
             requireNoPendingWorkerCompaction(record);
             return Optional.empty();
         }
-        requireStableVersion(record, policy, metadata, session, ref, target.orElseThrow().version());
-        return host.execute(target.orElseThrow()).map(outcome -> {
+        var selected = target.orElseThrow();
+        requireStableVersion(record, policy, metadata, session, ref, selected.version());
+        boolean needsObservation = record.ownershipMode() == OwnershipMode.MANAGED
+                && !selected.version().equals(record.versionToken()) && host.qualifiesForScheduling(selected);
+        var admitted = needsObservation ? observeWorkerSource(control, source, selected, requireActive) : selected;
+        var result = host.execute(admitted);
+        if (needsObservation && result.isEmpty()) {
+            throw new IllegalStateException("Worker compaction qualification changed after source observation");
+        }
+        return result.map(outcome -> {
             var run = outcome.run();
             auditTerminal(context, ref, run, null);
             try {
-                refreshControlVersion(control, record, run.versionAfter());
+                refreshControlVersion(control, admitted.table(), run.versionAfter());
             } catch (RuntimeException failure) {
                 throw new MaintenancePostSettlementException(run, "table version observation", failure);
             }
             return WorkerCompactionStatement.rows(outcome);
         });
+    }
+
+    // The physical stage reservation checks the registry version against its original plan.
+    // A recent write may precede the periodic observer. Record that exact version before the
+    // first issuance and capture the resulting revision for every later authority check.
+    WorkerCompactionRunHost.Target observeWorkerSource(TableControlService control,
+            WorkerCompactionStatement.Source source, WorkerCompactionRunHost.Target selected, Runnable requireActive) {
+        var record = source.record();
+        requireNoPendingWorkerCompaction(record);
+        selected.requireAuthority().run();
+        var token = new TableVersionToken(record.format(), selected.version());
+        var outcome = control.observations().observeVersion(record, Optional.of(selected.physical()),
+                Optional.of(token), SOURCE, clock.instant());
+        if (outcome != org.pangrova.table.api.enums.ObservationOutcome.VERSION_CHANGED) {
+            throw new IllegalStateException("Worker compaction source observation lost its original revision");
+        }
+        var current = control.findById(record.tableId()).orElseThrow();
+        if (current.metadataRevision() != Math.incrementExact(record.metadataRevision())
+                || !selected.version().equals(current.versionToken())) {
+            throw new IllegalStateException("Worker compaction source changed during observation");
+        }
+        var fresh = WorkerCompactionStatement.lookup(source.metadata(), source.session(), current);
+        if (fresh == null) throw missingMaintenanceTarget(source.name());
+        var rebound = WorkerCompactionStatement.bind(catalogs, control,
+                new WorkerCompactionStatement.Source(source.name(), current, source.metadata(), source.session(), fresh),
+                selected.operation(), selected.mode(), requireActive).orElseThrow();
+        if (!selected.version().equals(rebound.version()) || !selected.physical().equals(rebound.physical())) {
+            throw new IllegalStateException("Worker compaction physical source changed during observation");
+        }
+        return rebound;
     }
 
     private void requireNoPendingWorkerCompaction(TableControlRecord record) {

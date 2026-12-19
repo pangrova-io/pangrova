@@ -96,6 +96,11 @@ Runs compaction through the connector after ownership, policy, identity, and
 version checks. For LINKED tables the version is observed twice; an external
 writer that commits in between aborts the run.
 
+For qualified Worker compaction of a MANAGED table, the Coordinator records
+the selected source version before dispatch if the periodic observer has
+not yet seen the latest write. It reopens the same physical table and
+checks the version again. A concurrent revision change stops admission.
+
 ```sql
 COMPACT prod.analytics.events;
 ```
