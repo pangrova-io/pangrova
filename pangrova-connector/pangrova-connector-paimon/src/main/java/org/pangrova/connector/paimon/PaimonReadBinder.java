@@ -7,6 +7,9 @@ import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.source.DataSplit;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.paimon.handle.PaimonTableHandle;
@@ -110,6 +113,41 @@ final class PaimonReadBinder {
             throw new IllegalStateException("Paimon compaction source differs from the admitted table version");
         }
         return source;
+    }
+
+    /** Explicit statistics use the original bounded SDK plan. The physical snapshot total includes old keys. */
+    static TableStatistics keyedStatistics(Catalog catalog, PaimonTableHandle handle,
+            ConnectorReadSelection binding, ConnectorQueryAuthority authority) {
+        try (var operation = authority.enterOperation()) {
+            var selected = requireSelectedTable(load(catalog, handle), handle);
+            var snapshot = validateSelected(selected, handle, binding.sourceIdentity());
+            var scan = PaimonSnapshotScanView.open(selected, handle, snapshot);
+            var planning = new PaimonScanBudget(SplitPlanningBudget.standard(), authority::isClosed,
+                    authority::enterOperation, PaimonScanBudget.MAX_METADATA_CANDIDATES);
+            var splits = planning.plan(scan, null, snapshot);
+            planning.check(splits.size());
+            long rows = 0;
+            long bytes = 0;
+            for (var split : splits) {
+                if (!(split instanceof DataSplit data) || data.snapshotId() != snapshot.id()) {
+                    throw new IllegalStateException("Paimon statistics split differs from the selected snapshot");
+                }
+                long physical = 0;
+                for (var file : data.dataFiles()) {
+                    planning.check(splits.size());
+                    bytes = Math.addExact(bytes, file.fileSize());
+                    physical = Math.addExact(physical, file.rowCount());
+                }
+                var merged = data.mergedRowCount();
+                if (merged.isPresent() && (merged.getAsLong() < 0 || merged.getAsLong() > physical)) {
+                    throw new IllegalStateException("Paimon statistics split has inconsistent logical counts");
+                }
+                rows = rows < 0 || merged.isEmpty() ? -1 : Math.addExact(rows, merged.getAsLong());
+            }
+            validate(catalog, binding);
+            planning.check(splits.size());
+            return new TableStatistics(rows, bytes, binding.statistics().columnStats());
+        }
     }
 
     static void validate(Catalog catalog, ConnectorReadSelection binding) {

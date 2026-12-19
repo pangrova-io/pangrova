@@ -324,7 +324,14 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
 
     @Override
     public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table) {
-        return bindRead(session, table).statistics();
+        var binding = bindRead(session, table);
+        if (!(binding.handle() instanceof PaimonTableHandle handle) || handle.primaryKeys().isEmpty()
+                || handle.incrementalRange().isPresent() || handle.snapshotId().isEmpty()) {
+            return binding.statistics();
+        }
+        return session.getQueryAuthority()
+                .map(authority -> PaimonReadBinder.keyedStatistics(catalog, handle, binding, authority))
+                .orElseGet(() -> new TableStatistics(-1, -1, binding.statistics().columnStats()));
     }
 
     @Override

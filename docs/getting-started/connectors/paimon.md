@@ -64,6 +64,22 @@ keys. If any bucket needs a merge or its metadata cannot prove a count,
 the table's `row_count` is `-1`. After `COMPACT`, run `ANALYZE` again
 to collect statistics for the new version.
 
+## Schema changes and full compaction changelogs
+
+For an ordinary SDK catalog, a fixed primary-key table configured with
+`changelog-producer=full-compaction` can retain changes across an added
+nullable column. Older rows have a null value in that column. A full
+compaction produces the original and replacement rows for changed keys.
+The SDK schema history preserves the field IDs for both versions.
+
+`ANALYZE TABLE` reads the selected snapshot's bounded SDK batch plan.
+If any split needs a merge and the SDK cannot determine its logical
+row count, `row_count` is `-1`. The file bytes are still reported.
+The snapshot summary can count several physical versions of one key.
+
+These ordinary SDK operations do not authorize changelog writes through
+the separate receipt-backed S3 service.
+
 ## Write-only fixed primary keys
 
 In a versioned S3 catalog with `metastore=pangrova`, register the signed
