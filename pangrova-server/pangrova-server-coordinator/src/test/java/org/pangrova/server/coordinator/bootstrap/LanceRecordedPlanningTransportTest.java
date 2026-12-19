@@ -8,6 +8,7 @@ import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
+import org.pangrova.transport.http.tls.PemMutualTls;
 
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -34,8 +35,13 @@ class LanceRecordedPlanningTransportTest {
         try (var ca = new TestTlsAuthority(directory)) {
             var identity = ca.issue("coordinator", "localhost", false);
             var settings = new CompactionStageControlTransport.Settings(new InetSocketAddress("localhost", 0),
-                    TestHttpsEndpoint.serverContext(ca.root(), identity), 4, 2, 4, Duration.ofSeconds(2));
-            var client = HttpClient.newBuilder().sslContext(TestHttpsEndpoint.trustContext(ca.root()))
+                    PemMutualTls.context(identity.certificateChain(), identity.privateKey(), ca.root()),
+                    4, 2, 4, Duration.ofSeconds(2));
+            var worker = ca.issue("planning-worker", "localhost", false);
+            var client = HttpClient.newBuilder().sslContext(PemMutualTls.context(
+                    worker.certificateChain(), worker.privateKey(), ca.root()))
+                    .connectTimeout(Duration.ofSeconds(5)).build();
+            var anonymous = HttpClient.newBuilder().sslContext(TestHttpsEndpoint.trustContext(ca.root()))
                     .connectTimeout(Duration.ofSeconds(5)).build();
             var runs = new LanceRecordedPlanningRuns(1);
             var roles = new CoordinatorStageServices(Map.of(LanceRecordedPlanningRuns.class, () -> runs));
@@ -48,7 +54,7 @@ class LanceRecordedPlanningTransportTest {
             var otherScope = new LanceRecordedPlanningCommand(1, run, "b".repeat(64));
             var originalReads = new AtomicInteger();
             var endpoint = roles.lanceRecordedPlanningEndpoint();
-            try (var transport = CompactionStageControlTransport.start(settings,
+            try (var transport = CompactionStageControlTransport.startMutualTls(settings,
                     (tls, token) -> ("Bearer " + credential).equals(token) ? Optional.of(peer) : Optional.empty(),
                     List.of(endpoint))) {
                 var uri = URI.create("https://localhost:" + transport.address().getPort() + endpoint.path());
@@ -56,6 +62,8 @@ class LanceRecordedPlanningTransportTest {
                     originalReads.incrementAndGet();
                     throw new IllegalStateException("fixture stops before durable source read");
                 }, () -> {})) {
+                    org.assertj.core.api.Assertions.assertThatThrownBy(
+                            () -> status(anonymous, uri, credential, original)).isInstanceOf(java.io.IOException.class);
                     assertThat(status(client, uri, "not-enrolled", original)).isEqualTo(403);
                     assertThat(status(client, uri, credential, otherScope)).isEqualTo(409);
                     assertThat(originalReads).hasValue(0);

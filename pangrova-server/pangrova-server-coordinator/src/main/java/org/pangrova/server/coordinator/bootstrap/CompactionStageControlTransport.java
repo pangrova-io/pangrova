@@ -86,6 +86,17 @@ public final class CompactionStageControlTransport implements CoordinatorCompact
     /** The existing task-stage listener authenticates once per call, then enters only the selected format SPI. */
     public static CompactionStageControlTransport start(Settings settings, PeerAuthenticator peers,
             List<Endpoint<?>> endpoints) {
+        return start(settings, peers, endpoints, false);
+    }
+
+    /** Require a verified TLS leaf before the deployment checks the exact enrolled Worker and credential. */
+    static CompactionStageControlTransport startMutualTls(Settings settings, PeerAuthenticator peers,
+            List<Endpoint<?>> endpoints) {
+        return start(settings, peers, endpoints, true);
+    }
+
+    private static CompactionStageControlTransport start(Settings settings, PeerAuthenticator peers,
+            List<Endpoint<?>> endpoints, boolean requireClientCertificate) {
         Objects.requireNonNull(settings, "stage listener settings");
         Objects.requireNonNull(peers, "deployment peer authentication");
         var routes = List.copyOf(endpoints);
@@ -107,7 +118,14 @@ public final class CompactionStageControlTransport implements CoordinatorCompact
         }
         var transport = new CompactionStageControlTransport(server, callbacks, settings.drainTimeout().toMillis());
         try {
-            server.setHttpsConfigurator(new HttpsConfigurator(settings.tls()));
+            server.setHttpsConfigurator(new HttpsConfigurator(settings.tls()) {
+                @Override
+                public void configure(com.sun.net.httpserver.HttpsParameters parameters) {
+                    var tls = getSSLContext().getDefaultSSLParameters();
+                    if (requireClientCertificate) tls.setNeedClientAuth(true);
+                    parameters.setSSLParameters(tls);
+                }
+            });
             server.setExecutor(callbacks);
             for (var route : routes) {
                 server.createContext(route.path(), exchange ->

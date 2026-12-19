@@ -318,8 +318,11 @@ For `lance-static`, set `coordinatorCredentialFile` to a protected file
 containing the internal authentication secret accepted by the Workers'
 private task listener. The Coordinator uses that credential with mutual
 TLS for recorded planning and finalization. Each Worker needs a distinct
-credential for its callbacks to the Coordinator. Reusing a callback
-credential for the task listener causes deployment validation to fail.
+credential for its callbacks to the Coordinator. The callback listener
+requires a client certificate issued by the configured CA. The leaf
+certificate must match the enrolled Worker for that credential.
+Reusing a callback credential for the task listener causes deployment
+validation to fail.
 
 For fixed-bucket Paimon merge-on-write compaction, set `mowCatalogs` in the
 Paimon manifest. In a mixed deployment, use `paimon.mowCatalogs`. Each entry

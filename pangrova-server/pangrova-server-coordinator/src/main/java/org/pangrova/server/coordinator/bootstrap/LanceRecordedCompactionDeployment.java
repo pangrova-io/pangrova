@@ -314,7 +314,7 @@ public final class LanceRecordedCompactionDeployment {
         routes.add(LanceFinalizationTaskEndpoint.bindSettlement(publish::readOriginalSettlement));
         routes.add(LanceFinalizationTaskEndpoint.bindObjects(publish::originalFinalObjects));
         routes.add(LanceFinalizationTaskEndpoint.bindSource(publish::readOriginalSource));
-        return CompactionStageControlTransport.start(transport.listener(), transport.authenticateWorkers(),
+        return CompactionStageControlTransport.startMutualTls(transport.listener(), transport.authenticateWorkers(),
                 roles.withFrozenStageRead(routes));
     }
 
