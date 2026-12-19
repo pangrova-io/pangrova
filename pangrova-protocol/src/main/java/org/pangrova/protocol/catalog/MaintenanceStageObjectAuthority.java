@@ -9,7 +9,7 @@ import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.protocol.catalog.enums.MaintenanceStageResultShape;
 
 import java.util.List;
-import java.util.Map;
+import java.util.TreeMap;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -59,8 +59,12 @@ public interface MaintenanceStageObjectAuthority {
 
     /** Canonical compact reference to the exact immutable format result, not its content or a read grant. */
     static String resultReference(CatalogObjectMembership.ExactReceipt receipt) {
-        return CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of("uri", receipt.uri(),
-                "version", receipt.revision().versionId(), "sha256", receipt.sha256()));
+        // Worker and Coordinator compare the exact JSON bytes across independent JVMs.
+        var reference = new TreeMap<String, String>();
+        reference.put("sha256", receipt.sha256());
+        reference.put("uri", receipt.uri());
+        reference.put("version", receipt.revision().versionId());
+        return CanonicalJsonMapper.writeValueAsStringUnchecked(reference);
     }
 
     /** The independently reopened original terminal stage and exactly one result object with its data outputs. */

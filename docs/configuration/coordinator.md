@@ -371,7 +371,9 @@ For Iceberg and Lance, the Coordinator reads the settled pages and
 receipts before locking the maintenance lease for publication. It then
 rechecks the ordered pages, receipts and physical evidence in PostgreSQL.
 The two sequences must match. This lets the reader renew its lease without
-waiting on its own publication transaction.
+waiting on its own publication transaction. Both processes serialize the
+result reference in the same field order (`sha256`, `uri`, `version`) so that
+the receipt matches byte for byte across JVMs.
 
 Publication and physical drain are separate from stage completion. The Worker
 retains the exact completed stage inventory before retiring its execution handle.

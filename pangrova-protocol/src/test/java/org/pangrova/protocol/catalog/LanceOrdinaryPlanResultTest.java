@@ -49,6 +49,14 @@ class LanceOrdinaryPlanResultTest {
     private static final long MIB = 1024L * 1024;
 
     @Test
+    void physicalStageReferenceHasOneWireOrderAcrossWorkerAndCoordinator() {
+        var result = exact("data/stage.rewrite", 64, MANIFEST);
+        assertThat(MaintenanceStageObjectAuthority.resultReference(result))
+                .isEqualTo("{\"sha256\":\"" + MANIFEST + "\",\"uri\":\"" + ROOT
+                        + "/data/stage.rewrite\",\"version\":\"version\"}");
+    }
+
+    @Test
     void originalOrdinarySdkGroupFactsFreezeRepeatedV300PagesAndV249InputReferences() {
         var fixture = sourceFixture();
         var profile = profile();
