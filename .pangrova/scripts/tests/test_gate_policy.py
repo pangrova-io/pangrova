@@ -539,6 +539,16 @@ class StructuralPolicyTest(unittest.TestCase):
                         native.index('name: Run native tests (GTest via CTest)'))
         self.assertNotIn('"$exporter" --catalogue > "$capture/actual-native-catalogue.bin"', native)
         self.assertIn('--inventory "$capture/actual-native-catalogue.bin"', native)
+        compare = native.index("name: Compare the unmodified Native catalogue")
+        self.assertLess(native.index("name: Retain current-source Native function catalogue"), compare)
+        comparison = native[compare:].split("      - name:", 1)[0]
+        self.assertIn('native-java-fixture/classpath.txt', comparison)
+        self.assertIn('org.pangrova.testing.testkit.function.ActualNativeCatalogue', comparison)
+        self.assertIn('"$RUNNER_TEMP/native-catalogue/actual-native-catalogue.bin"', comparison)
+        self.assertNotRegex(comparison, r'(?m)^\s*(?:if|continue-on-error):')
+        for path in ('main/java/org/pangrova/testing/testkit/function/ActualNativeCatalogue.java',
+                     'test/java/org/pangrova/testing/testkit/function/ActualNativeCatalogueTest.java'):
+            self.assertTrue(scope.needs_native_checks(['pangrova-testing/pangrova-testing-kit/src/' + path]))
         self.assertIn('--exporter "$exporter" --output "$capture/capture.json"', native)
         workflow = (WORKFLOWS / 'ci.yml').read_text()
         production = workflow.split('  production-regression:\n', 1)[1].split('\n  tpch-performance:', 1)[0]

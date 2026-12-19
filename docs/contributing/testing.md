@@ -156,6 +156,7 @@ missing or skipped required job blocks the result.
 | Repository policy, doc references or behaviour | **Repository tooling checks** also runs dead-stub detection for runtime changes. |
 | Documentation or site changes | **Website publication and links** builds the site and checks TypeScript. Pages deployment uses the same build steps on `main`. |
 | Lance compatibility | The SDK job compares its checkout with the commit that passed both protocol descriptor checks. |
+| Native function catalogue | Open the platform's retained catalogue and capture receipt. CI compares the original export byte for byte with the recorded inventory after binding the reference to the current protocol. The packaged Worker handshake runs separately. |
 | CLI packaging or static analysis | JDK 17 runs the packaged CLI against a local HTTP session. Java static analysis checks positive and negative SpotBugs filter matches. |
 | Independent process tests | The production job runs each tagged selection in isolation and installs the tested Python 3.12 wheel for its SQL and Flight probes. |
 

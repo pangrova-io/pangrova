@@ -68,6 +68,9 @@ regression. No coverage instrumentation runs in CI.
 
 The repository job checks both protocol descriptors once before passing the verified
 commit to the Lance job. The latter checks its own checkout before any SDK probe.
+Each Native platform retains its original exported catalogue, then compares every
+byte against the recorded inventory bound to the current protocol. Never rebind
+the live output. The packaged Worker handshake remains independently required.
 The JDK 17 daily job checks the packaged CLI. The analysis job exercises the
 positive and negative SpotBugs classifications against the resolved engine.
 The isolated owner suites use the installed wheel from the Python 3.12 matrix.

@@ -7,6 +7,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
 
 /** Reads the sole actual exporter artifact published by the module that owns the inventory contract. */
 public final class ActualNativeCatalogue {
@@ -18,6 +21,23 @@ public final class ActualNativeCatalogue {
     private static final int MAX_ARTIFACT_BYTES = 4 * 1024 * 1024;
 
     private ActualNativeCatalogue() {}
+
+    /** Verifies the original bytes from this platform's exporter using the prepared fixture classpath. */
+    public static void main(String[] args) throws IOException {
+        if (args.length != 1) {
+            throw new IllegalArgumentException("Expected one Native catalogue file");
+        }
+        // Only the historical reference can be rebound. Preserve every byte of the live export.
+        byte[] expected = inventory().toByteArray();
+        try (InputStream input = Files.newInputStream(Path.of(args[0]))) {
+            byte[] actual = input.readNBytes(expected.length + 1);
+            int mismatch = Arrays.mismatch(expected, actual);
+            if (mismatch >= 0) {
+                throw new IllegalStateException("Native catalogue differs at byte offset " + mismatch
+                        + " (expected " + expected.length + " bytes, read " + actual.length + ")");
+            }
+        }
+    }
 
     /** Returns all original bytes; unavailable artifacts fail rather than inventing an empty catalogue. */
     public static byte[] bytes() {

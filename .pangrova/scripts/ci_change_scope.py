@@ -141,6 +141,8 @@ def needs_native_checks(paths):
     for name in paths:
         if not needs_runtime([name]):
             continue
+        if name.endswith(('/ActualNativeCatalogue.java', '/ActualNativeCatalogueTest.java')):
+            return True
         if name.startswith(('pangrova-worker/', 'pangrova-worker-native/',
                             'pangrova-native-bundle/', 'pangrova-protocol/')):
             return True

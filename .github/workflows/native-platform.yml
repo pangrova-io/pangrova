@@ -249,6 +249,13 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Compare the unmodified Native catalogue with the checkout contract
+        shell: bash
+        run: |
+          java -cp "$(cat "$RUNNER_TEMP/native-java-fixture/classpath.txt")" \
+            org.pangrova.testing.testkit.function.ActualNativeCatalogue \
+            "$RUNNER_TEMP/native-catalogue/actual-native-catalogue.bin"
+
       - name: Save completed macOS Native compiler results
         if: runner.os == 'macOS' && steps.macos-native-compiler-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
