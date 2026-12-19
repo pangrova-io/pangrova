@@ -203,7 +203,9 @@ commit notifications can still serve ordinary reads.
 1. Index DDL stores an `IndexDescriptor` in `BUILDING` state.
 2. `DurableIndexBuildService` validates the indexed column and resolves the
    declared algorithm to a canonical build `CapabilityRef` and
-   `ArtifactFormatRef`.
+   `ArtifactFormatRef`. The Coordinator must have a versioned output role
+   for the writing tenant. It binds the staging root and transfer limits
+   to the original build attempt.
 3. The service records a durable snapshot-pin intent, pins the immutable table
    snapshot through the authorized connector, validates the pin, enumerates source
    splits and persists source-map, reduction and finalization pages in
@@ -386,6 +388,13 @@ recommendations require independent qualification.
 Incremental index maintenance observes lineage before opening the snapshot file inventories. For a forward commit, the Connector uses one bound table observation, reads each immutable inventory once and derives the file delta from the same target inventory used for coverage validation. Replayed or superseded snapshots require only the lineage decision.
 
 `IndexGenerationCoverageReader` is the shared coverage authority for periodic consistency checks and commit-driven refresh. Scalar indexes read exact `index_file_mappings` for the active generation. VECTOR and INVERTED indexes instead read the active generation's atomically published `artifact_build_jobs` record and validate its pages, source allocations, output roles, counters and canonical manifest digest before returning source-object paths. Zero-row source partitions remain part of that coverage; scalar mapping counts are never used for Native indexes. Missing, unpublished, corrupt or incomplete Native evidence fails closed and cannot be interpreted as exact coverage.
+
+For a published Native generation, each output must belong to the staging
+directory for its original page and fencing token. Coverage checks the
+provider, object key, byte count, version and common storage scope against
+the persisted receipts and compares the manifest digest with the accepted
+publication. The check reads PostgreSQL only. A later read still needs its
+own storage authorization and the exact published object versions.
 
 A READY scalar publication at the current snapshot is checked using the exact
 selected source identity, indexed declaration and verified inventory, not a

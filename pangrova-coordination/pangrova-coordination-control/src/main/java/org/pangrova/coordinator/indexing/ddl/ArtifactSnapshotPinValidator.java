@@ -193,7 +193,8 @@ public final class ArtifactSnapshotPinValidator {
             var selected = NativeIndexBuildSource.select(
                     resolved.table(), job.sourceSnapshot(), resolved.session(), metadata);
             metadata.validateReadBinding(resolved.session(), selected);
-            if (!expected.equals(NativeIndexBuildSource.requireSourceProof(metadata, selected))) {
+            if (!expected.equals(NativeIndexBuildSource.requireSourceProof(
+                    metadata, resolved.session(), selected))) {
                 throw unqualified(
                         "Native index selected source differs from its original incarnation; rebuild required");
             }

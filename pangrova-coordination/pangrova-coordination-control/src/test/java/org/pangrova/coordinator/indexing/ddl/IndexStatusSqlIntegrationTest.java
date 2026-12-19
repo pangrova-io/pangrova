@@ -325,8 +325,9 @@ class IndexStatusSqlIntegrationTest {
                 var artifacts = GenerationAuthorityFixtures.artifacts();
                 var jobs = artifacts.builds(db);
                 var nativeService = new DurableIndexBuildService(jobs, fixture.indexes, fixture.registry,
-                        directory.resolve("native").toUri().toString(),
-                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider());
+                        NativeIndexOutputFixture.ROOT,
+                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider(),
+                        NativeIndexOutputFixture::admit);
                 var services = new IndexBuildServices(fixture.builds, nativeService);
                 try (var ddl = new IndexDdlExecutor(
                         new IndexDdlContext(fixture.indexes, services, fixture.registry, fixture.resolver), fixture.access)) {
@@ -388,8 +389,9 @@ class IndexStatusSqlIntegrationTest {
                 var artifacts = GenerationAuthorityFixtures.artifacts();
                 var jobs = artifacts.builds(db);
                 var service = new DurableIndexBuildService(jobs, fixture.indexes, fixture.registry,
-                        directory.resolve("native").toUri().toString(),
-                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider());
+                        NativeIndexOutputFixture.ROOT,
+                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider(),
+                        NativeIndexOutputFixture::admit);
                 var caller = fixture.resolver.forSession(SessionContextConverter.toConnectorSession(
                         actor(TENANT, "builder"), "cat", "db"));
                 var selected = caller.selectCurrentRead("cat", new SchemaTableName("db", "items")).orElseThrow();

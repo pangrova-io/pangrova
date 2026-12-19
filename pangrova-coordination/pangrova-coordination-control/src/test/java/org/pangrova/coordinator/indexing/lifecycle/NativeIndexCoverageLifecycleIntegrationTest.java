@@ -1,11 +1,12 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
-import org.pangrova.metadata.testinfra.GenerationArtifactReportFixture;
+import org.pangrova.metadata.testinfra.VersionedIndexReportFixture;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService;
 import org.pangrova.coordinator.indexing.ddl.IndexBuildServices;
+import org.pangrova.coordinator.indexing.ddl.NativeIndexOutputFixture;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
@@ -165,7 +166,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         IndexBuildCoordinator coordinator = buildCoordinator();
         IndexConsistencyChecker checker = null;
         try {
-            var nativeBuilds = new DurableIndexBuildService(builds, indexes, registry, temporaryDirectory.toString(),
+            var nativeBuilds = new DurableIndexBuildService(builds, indexes, registry, NativeIndexOutputFixture.ROOT,
                     session -> new org.pangrova.connector.api.metadata.SnapshotPinProvider() {
                         @Override public void pinSnapshot(String catalog, String schema, String table,
                                 String snapshot, org.pangrova.connector.api.index.SnapshotPinOwner owner) {}
@@ -180,7 +181,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                                 getSnapshotPinsForIndex(String catalog, String schema, String table, String index) {
                             return List.of();
                         }
-                    });
+                    }, NativeIndexOutputFixture::admit);
             var config = new IndexingConfig(temporaryDirectory.toString(), false, null,
                     new LifecycleConfig(null, new ConsistencyConfig(30, 0.8, true, 2), null));
             var context = new IndexConsistencyContext(
@@ -240,7 +241,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         var registry = registry(snapshotMetadata());
         var coordinator = buildCoordinator();
         var pinTokens = new java.util.ArrayList<org.pangrova.connector.api.index.SnapshotPinOwner>();
-        var nativeBuilds = new DurableIndexBuildService(builds, indexes, registry, temporaryDirectory.toString(),
+        var nativeBuilds = new DurableIndexBuildService(builds, indexes, registry, NativeIndexOutputFixture.ROOT,
                 session -> new org.pangrova.connector.api.metadata.SnapshotPinProvider() {
                     @Override public void pinSnapshot(String catalog, String schema, String table, String snapshot,
                             org.pangrova.connector.api.index.SnapshotPinOwner owner) {
@@ -263,7 +264,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                             String catalog, String schema, String table, String index) {
                         return List.of();
                     }
-                });
+                }, NativeIndexOutputFixture::admit);
         try {
             var services = new IndexBuildServices(coordinator, nativeBuilds);
             var accessor = new ConnectorAccessorResolver(registry);
@@ -357,7 +358,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         CatalogRegistry registry = registry(forwardSnapshotMetadata());
         IndexBuildCoordinator coordinator = buildCoordinator();
         var nativeBuilds = new DurableIndexBuildService(
-                builds, indexes, registry, temporaryDirectory.toString(), session -> priorPinVerifier());
+                builds, indexes, registry, NativeIndexOutputFixture.ROOT, session -> priorPinVerifier(), NativeIndexOutputFixture::admit);
         var config = new IndexingConfig(temporaryDirectory.toString(), false, null,
                 new LifecycleConfig(null, new ConsistencyConfig(30, 0.8, false, 2), null));
         try (var checker = new IndexConsistencyChecker(new IndexConsistencyContext(
@@ -411,7 +412,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
 
         CatalogRegistry registry = registry(forwardSnapshotMetadata());
         IndexBuildCoordinator coordinator = buildCoordinator();
-        var nativeBuilds = new DurableIndexBuildService(builds, indexes, registry, temporaryDirectory.toString(),
+        var nativeBuilds = new DurableIndexBuildService(builds, indexes, registry, NativeIndexOutputFixture.ROOT,
                 session -> new org.pangrova.connector.api.metadata.SnapshotPinProvider() {
                     @Override public void pinSnapshot(String catalog, String schema, String table,
                             String snapshot, org.pangrova.connector.api.index.SnapshotPinOwner owner) {}
@@ -433,7 +434,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                             getSnapshotPinsForIndex(String catalog, String schema, String table, String index) {
                         return List.of();
                     }
-                });
+                }, NativeIndexOutputFixture::admit);
         var context = new IndexCommitContext(
                 indexes, new IndexBuildServices(coordinator, nativeBuilds),
                 new ConnectorAccessorResolver(registry));
@@ -515,7 +516,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                 "0", TABLE.toString(), SNAPSHOT, GenerationExecutionKind.BUILD,
                 dependencySet,
                 GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS,
-                "file://" + temporaryDirectory.resolve("staging"), format.getFormatId(),
+                NativeIndexOutputFixture.ROOT, format.getFormatId(),
                 format.getMajorVersion(), format.getMinorVersion(),
                 HexFormat.of().formatHex(format.getSchemaSha256().toByteArray()), format.getWriterBuildId(),
                 "", "native-coverage-request", pages.size(), 0, GenerationJobState.QUEUED, 0, START, START, START);
@@ -543,7 +544,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                 TENANT, JOB, executions.takeOwnership(TENANT, JOB, "builder", 7),
                 7, Duration.ofSeconds(30), START.plusSeconds(1)).orElseThrow();
         assertThat(lease.pageId()).isEqualTo(page.pageId());
-        assertThat(builds.completePage(GenerationArtifactReportFixture.completion(
+        assertThat(builds.completePage(VersionedIndexReportFixture.completion(temporaryDirectory,
                 builds.findJob(TENANT, JOB).orElseThrow(), lease, List.of(
                         output("graph-" + page.pageId(), graphRole, page.pageId(), 0,
                                 GenerationOutputScope.SOURCE_OBJECT, rows),
@@ -559,7 +560,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
             GenerationOutputScope scope, long rows) {
         String sourceId = pageId.equals("page-1") ? "data-object-1" : "data-object-2";
         return new GenerationOutput(
-                objectId, "file:///staging/" + objectId, role,
+                objectId, NativeIndexOutputFixture.ROOT + "/" + objectId, role,
                 scope == GenerationOutputScope.SOURCE_OBJECT ? sourceId : pageId,
                 ordinal, scope, 100, rows, "b".repeat(64), "");
     }
@@ -583,7 +584,8 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         var output = ArtifactWriteBinding.newBuilder()
                 .setArtifactId(INDEX).setArtifactType(GenerationOutputTypeIds.VECTOR_INDEX)
                 .setGeneration("0").setSourceId(TABLE.toString()).setSourceSnapshot(SNAPSHOT)
-                .setStagingUri("file:///staging").setFormat(format)
+                .setStagingUri(NativeIndexOutputFixture.ROOT).setFormat(format)
+                .setStorageAuthority(NativeIndexOutputFixture.storageAuthority(NativeIndexOutputFixture.ROOT))
                 .setRowLocator(BuiltInCapabilityCatalog.physicalRowLocatorContract())
                 .setExecutionKind(ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_BUILD)
                 .setEmptyPartitionPolicy(ArtifactEmptyPartitionPolicy.ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS)

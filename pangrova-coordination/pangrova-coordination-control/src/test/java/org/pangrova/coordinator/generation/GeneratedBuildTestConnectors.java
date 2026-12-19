@@ -243,7 +243,9 @@ public final class GeneratedBuildTestConnectors {
         }
 
         @Override
-        public Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getIndexSupport() {
+        public Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getScopedIndexSupport(
+                ConnectorSession session) {
+            java.util.Objects.requireNonNull(session, "The selected source requires the caller's session");
             return Optional.of(new org.pangrova.connector.api.metadata.ConnectorIndexCapabilities() {
                 @Override
                 public Optional<PhysicalSourceOwner> validateSelectedSourceOwner(ConnectorReadSelection source) {

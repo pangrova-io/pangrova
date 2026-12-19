@@ -454,7 +454,7 @@ public interface ConnectorMetadata
     /** Non-index snapshot retention is bound to the current connector session. */
     default java.util.Optional<org.pangrova.connector.api.metadata.SnapshotPinProvider> getRetainedSnapshotPinProvider(
             ConnectorSession session) {
-        return getIndexSupport().flatMap(support -> support.getSnapshotPinProvider());
+        return getScopedIndexSupport(session).flatMap(ConnectorIndexCapabilities::getSnapshotPinProvider);
     }
 
     /** Independent generated-value retention; the existing Dataset/index provider contract is unchanged. */

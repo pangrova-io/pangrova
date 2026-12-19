@@ -6,6 +6,7 @@ import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService;
 import org.pangrova.coordinator.indexing.ddl.IndexBuildServices;
+import org.pangrova.coordinator.indexing.ddl.NativeIndexOutputFixture;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
@@ -67,7 +68,7 @@ class NativeIndexCoverageRepairIntegrationTest extends ContainerTestBase {
         var registry = registry(snapshotMetadata());
         var coordinator = buildCoordinator();
         var pinTokens = new java.util.ArrayList<org.pangrova.connector.api.index.SnapshotPinOwner>();
-        var nativeBuilds = new DurableIndexBuildService(builds, indexes, registry, temporaryDirectory.toString(),
+        var nativeBuilds = new DurableIndexBuildService(builds, indexes, registry, NativeIndexOutputFixture.ROOT,
                 session -> new org.pangrova.connector.api.metadata.SnapshotPinProvider() {
                     @Override public void pinSnapshot(String catalog, String schema, String table,
                             String snapshot, org.pangrova.connector.api.index.SnapshotPinOwner owner) {
@@ -90,7 +91,7 @@ class NativeIndexCoverageRepairIntegrationTest extends ContainerTestBase {
                             String catalog, String schema, String table, String index) {
                         return List.of();
                     }
-                });
+                }, NativeIndexOutputFixture::admit);
         try {
             var services = new IndexBuildServices(coordinator, nativeBuilds);
             var accessor = new ConnectorAccessorResolver(registry);

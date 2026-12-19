@@ -148,14 +148,7 @@ public final class ArtifactStorageAuthorityContract {
     private static ExactObjectRevision decodeProviderRevision(ArtifactObject object) {
         var revision = ObjectRevisionCodec.decode(object.getExactRevision());
         URI uri = URI.create(object.getOpaqueUri());
-        String scheme = revision.provider() == StorageType.S3 ? "s3" : "oss";
-        boolean legacyVersion = revision.provider() == StorageType.S3
-                ? revision.versionId().equals(object.getS3VersionId()) : object.getS3VersionId().isEmpty();
-        if (!scheme.equals(uri.getScheme()) || uri.getHost() == null
-                || uri.getUserInfo() != null || uri.getPort() != -1 || uri.getQuery() != null
-                || uri.getFragment() != null || !uri.normalize().equals(uri)
-                || !("/" + revision.objectKey()).equals(uri.getRawPath())
-                || revision.sizeBytes() != object.getSizeBytes() || !legacyVersion) {
+        if (!revision.matchesArtifact(uri, object.getSizeBytes(), object.getS3VersionId())) {
             throw new IllegalArgumentException("Typed artifact revision differs from its original provider projection");
         }
         return revision;

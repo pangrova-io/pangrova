@@ -109,17 +109,6 @@ public final class DurableIndexBuildService implements AutoCloseable {
         }
     }
 
-    /** Creates the sole durable Native index compiler over catalog and metadata authority. */
-    public DurableIndexBuildService(
-            GenerationJobStore store, IndexMetadataStore indexMetadataStore,
-            CatalogRegistry catalogRegistry, String baseArtifactUri,
-            Function<ConnectorSession, SnapshotPinProvider> pinProviders) {
-        this(store, indexMetadataStore, catalogRegistry, baseArtifactUri, pinProviders,
-                (tenantId, attempt) -> {
-                    throw new IllegalStateException("Versioned Native index output role is not installed");
-                });
-    }
-
     /** Construct the original durable builder with its versioned output admission policy. */
     public DurableIndexBuildService(
             GenerationJobStore store, IndexMetadataStore indexMetadataStore,
@@ -311,7 +300,7 @@ public final class DurableIndexBuildService implements AutoCloseable {
         var metadata = deployment.queryCatalog(session).metadata();
         var selectedBeforePin = NativeIndexBuildSource.select(table, intent.sourceSnapshot(), session, metadata);
         metadata.validateReadBinding(session, selectedBeforePin);
-        var proofBeforePin = NativeIndexBuildSource.requireSourceProof(metadata, selectedBeforePin);
+        var proofBeforePin = NativeIndexBuildSource.requireSourceProof(metadata, session, selectedBeforePin);
         NativeIndexBuildSource.requireReplacementSource(proofBeforePin, previousSource);
         deployment.verifyCurrent();
         if (!emptySnapshot) {
@@ -326,7 +315,7 @@ public final class DurableIndexBuildService implements AutoCloseable {
         deployment.verifyCurrent();
         var selected = NativeIndexBuildSource.select(table, intent.sourceSnapshot(), session, metadata);
         metadata.validateReadBinding(session, selected);
-        var proof = NativeIndexBuildSource.requireSourceProof(metadata, selected);
+        var proof = NativeIndexBuildSource.requireSourceProof(metadata, session, selected);
         NativeIndexBuildSource.requireSameSourceProof(proofBeforePin, proof);
         NativeIndexBuildSource.requireReplacementSource(proof, previousSource);
         NativeBuildSpec build = prepareBuild(descriptor, table, selected);
@@ -339,7 +328,7 @@ public final class DurableIndexBuildService implements AutoCloseable {
                 table, intent.sourceSnapshot(), session, selected, deployment);
         metadata.validateReadBinding(session, selected);
         NativeIndexBuildSource.requireSameSourceProof(
-                proof, NativeIndexBuildSource.requireSourceProof(metadata, selected));
+                proof, NativeIndexBuildSource.requireSourceProof(metadata, session, selected));
         deployment.verifyCurrent();
         return new CompiledNativeSource(build, List.copyOf(splits), proof, deployment);
     }

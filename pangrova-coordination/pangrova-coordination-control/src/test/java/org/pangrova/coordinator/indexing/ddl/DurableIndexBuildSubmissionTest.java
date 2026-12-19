@@ -60,7 +60,7 @@ class DurableIndexBuildSubmissionTest {
                                     new GenerationDispatchSpec.ResourceGrant(
                                             64L * 1024 * 1024, 1, 64L * 1024 * 1024, 60_000), now);
                     var admitted = new DurableIndexBuildSubmission.VersionedOutput(
-                            storageAuthority(definition.stagingUri()), 1024, 2048);
+                            NativeIndexOutputFixture.storageAuthority(definition.stagingUri()), 1024, 2048);
                     var submission = DurableIndexBuildSubmission.create(definition, admitted);
                     assertThat(submission.job().emptyPartitionPolicy()).isEqualTo(empty
                             ? GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS
@@ -94,18 +94,6 @@ class DurableIndexBuildSubmissionTest {
                 }
             }
         }
-    }
-
-    private static org.pangrova.protocol.v2.ArtifactStorageAuthority storageAuthority(String stagingUri) {
-        var checksum = org.pangrova.protocol.v2.Checksum.newBuilder()
-                .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
-                .setDigest(com.google.protobuf.ByteString.copyFrom(new byte[32]));
-        var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
-                .setCatalogName("catalog").setCatalogIncarnationId("instance-a").setCatalogRevision(7)
-                .setConnectorProvider("iceberg").setConfigurationFingerprint(checksum);
-        return org.pangrova.protocol.v2.ArtifactStorageAuthority.newBuilder().setCatalog(catalog)
-                .setRootUri(stagingUri).setRequireS3Version(true)
-                .setExactRevisionScopeSha256(com.google.protobuf.ByteString.copyFrom(new byte[32])).build();
     }
 
     private static void requireFrozenIndexOutput(DurableIndexBuildSubmission.Definition definition,

@@ -130,8 +130,9 @@ class NativeIndexSourceRevalidationIntegrationTest {
             try (var fixture = new Fixture(db, connector, "paimon", directory.resolve("indexes"))) {
                 var jobs = GenerationAuthorityFixtures.artifacts().builds(db);
                 var service = new DurableIndexBuildService(jobs, fixture.indexes, fixture.registry,
-                        directory.resolve("native").toUri().toString(),
-                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider());
+                        NativeIndexOutputFixture.ROOT,
+                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider(),
+                        NativeIndexOutputFixture::admit);
                 String jobId = createNativeRunnable(fixture, service);
                 var job = jobs.findJob(TENANT, jobId).orElseThrow();
                 var intent = jobs.findSnapshotPinForJob(TENANT, jobId).orElseThrow();
@@ -185,8 +186,9 @@ class NativeIndexSourceRevalidationIntegrationTest {
                 var artifacts = GenerationAuthorityFixtures.artifacts();
                 var jobs = artifacts.builds(db);
                 var service = new DurableIndexBuildService(jobs, fixture.indexes, fixture.registry,
-                        directory.resolve("native").toUri().toString(),
-                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider());
+                        NativeIndexOutputFixture.ROOT,
+                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider(),
+                        NativeIndexOutputFixture::admit);
                 var legacyId = createSnapshotOnlyRunnable(fixture, snapshot);
                 var executions = new GenerationExecutionFixtures(db);
                 var anchor = executions.takeOwnership(TENANT, legacyId, "old-owner", 7);
