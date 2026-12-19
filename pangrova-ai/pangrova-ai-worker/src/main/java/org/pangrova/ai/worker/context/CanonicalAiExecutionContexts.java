@@ -3,6 +3,7 @@ package org.pangrova.ai.worker.context;
 import org.pangrova.ai.api.enums.AiFailureCategory;
 
 import com.google.protobuf.InvalidProtocolBufferException;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.ExecutionCallbackContext;
 import org.pangrova.ai.api.exception.AiInvocationException;
@@ -35,7 +36,10 @@ final class CanonicalAiExecutionContexts {
         var security = callback.getSecurity();
         var attempt = callback.getAttempt();
         var grant = callback.getResourceGrant();
-        return new AiExecutionContext(security.getTenantId(), security.getPrincipal(),
+        // Include the active roles as well as the compiler-observed policy and model revisions.
+        String scope = Sha256Digests.isSha256Hex(security.getPolicyContextHash())
+                ? Sha256Digests.sha256Hex(security.toByteArray()) : "";
+        return new AiExecutionContext(security.getTenantId(), security.getPrincipal(), scope,
                 attempt.getQueryOrJobId(), attempt.getTaskId(), callback.getTraceContext().getTraceId(),
                 callback.getDeadlineEpochMs(), grant.getProviderConcurrency(), grant.getProviderItems(),
                 grant.getProviderAttempts(), grant.getProviderRequestBytes(), grant.getProviderResponseBytes(),

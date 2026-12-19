@@ -33,7 +33,7 @@ public final class AiModelConfigParser {
             "max-concurrency", "max-provider-items-per-task", "max-provider-attempts-per-task",
             "max-request-bytes", "max-response-bytes", "embedding-dimension",
             "query-prefix", "document-prefix", "authentication", "enabled",
-            "authorization.egress-hosts", "provider-revision-sha256");
+            "authorization.egress-hosts", "provider-revision-sha256", "generated-embedding-reuse");
 
     private AiModelConfigParser() {}
 
@@ -315,6 +315,17 @@ public final class AiModelConfigParser {
                 throw configurationFailure("provider-revision-sha256 must be lowercase SHA-256");
             }
             canonical.put("provider-revision-sha256", revision);
+        }
+        var reuse = properties.getOrDefault("generated-embedding-reuse", "false");
+        if ("true".equals(reuse)) {
+            if (!canonical.containsKey("provider-revision-sha256") || settings.capabilities().stream()
+                    .noneMatch(value -> value.operation() == AiOperation.EMBEDDING && value.deterministic())) {
+                throw configurationFailure("generated-embedding-reuse requires deterministic embedding "
+                        + "and provider-revision-sha256");
+            }
+            canonical.put("generated-embedding-reuse", "true");
+        } else if (!"false".equals(reuse)) {
+            throw configurationFailure("generated-embedding-reuse must be true or false");
         }
         canonical.put("enabled", "true");
         return Map.copyOf(canonical);

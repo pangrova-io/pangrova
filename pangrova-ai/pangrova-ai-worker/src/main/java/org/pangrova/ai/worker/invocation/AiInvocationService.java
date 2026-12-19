@@ -40,6 +40,8 @@ import org.pangrova.ai.api.inference.InferenceProvider;
 import org.pangrova.ai.api.invocation.InferenceResult;
 import org.pangrova.ai.api.invocation.GenerationParameters;
 import org.pangrova.ai.api.enums.Modality;
+import org.pangrova.ai.api.model.AiModelDescriptor;
+import org.pangrova.ai.api.model.AiModelIdentity;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.ExecutionCallbackContext;
 import org.pangrova.protocol.v2.OperatorBinding;
@@ -53,7 +55,10 @@ import org.pangrova.ai.api.invocation.AiProviderCallContext;
 
 import java.security.MessageDigest;
 import java.time.Instant;
+import java.util.Collection;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 import java.util.Objects;
 import java.util.OptionalInt;
 import java.util.Set;
@@ -72,6 +77,8 @@ public final class AiInvocationService {
     private final AiInvocationAuthorizer authorizer;
     private final ModelBindingAuthority bindingAuthority;
     private final AiInvocationTerminalReporter terminalReporter;
+    private final GeneratedEmbeddingCache generatedEmbeddings = new GeneratedEmbeddingCache();
+    private final Set<String> reusableSignatures;
     private static final AiInvocationBudgetManager BUDGET_MANAGER =
             new AiInvocationBudgetManager();
 
@@ -95,7 +102,14 @@ public final class AiInvocationService {
             Function<String, RerankingProvider> rerankingLookup,
             AiInvocationAuthorizer authorizer,
             AiInvocationObserver observer,
-            ModelBindingAuthority bindingAuthority) {
+            ModelBindingAuthority bindingAuthority,
+            Collection<AiModelDescriptor> models) {
+        reusableSignatures = models.stream()
+                .filter(model -> "true".equals(model.properties().get("generated-embedding-reuse")))
+                .filter(model -> org.pangrova.common.crypto.Sha256Digests.isSha256Hex(
+                        model.properties().get("provider-revision-sha256")))
+                .map(model -> HexFormat.of().formatHex(AiModelIdentity.signatureSha256(model)))
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
         this.inferenceLookup = Objects.requireNonNull(inferenceLookup, "inferenceLookup required");
         this.embeddingLookup = Objects.requireNonNull(embeddingLookup, "embeddingLookup required");
         this.rerankingLookup = Objects.requireNonNull(rerankingLookup, "rerankingLookup required");
@@ -131,12 +145,17 @@ public final class AiInvocationService {
     public AiInvocationResult invoke(AiInvocationRequest request) {
         Objects.requireNonNull(request, "request must not be null");
         AiInvocationResult result;
+        Optional<GeneratedEmbeddingCache.Key> remember = Optional.empty();
         try {
             request.requireNotExpired(Instant.now());
             result = switch (request.operation()) {
                 case TEXT_GENERATION -> invokeText(request);
                 case MULTIMODAL_GENERATION -> invokeMultimodal(request);
-                case EMBEDDING -> invokeEmbedding(request);
+                case EMBEDDING -> {
+                    var embedding = invokeEmbedding(request);
+                    remember = embedding.remember();
+                    yield embedding.result();
+                }
                 case RERANKING -> invokeReranking(request);
             };
         } catch (AiInvocationException failure) {
@@ -148,6 +167,7 @@ public final class AiInvocationService {
             throw classified;
         }
         terminalReporter.success(request, result);
+        remember.ifPresent(key -> generatedEmbeddings.remember(key, result.outputs()));
         return result;
     }
 
@@ -214,7 +234,9 @@ public final class AiInvocationService {
         }
     }
 
-    private AiInvocationResult invokeEmbedding(AiInvocationRequest request) {
+    private record EmbeddingInvocation(AiInvocationResult result, Optional<GeneratedEmbeddingCache.Key> remember) {}
+
+    private EmbeddingInvocation invokeEmbedding(AiInvocationRequest request) {
         EmbeddingProvider provider = requireEmbeddingProvider(request);
         AiCapabilityDescriptor capability = requireCapability(provider.capabilities(), request);
         EmbeddingInputKind inputKind = embeddingInputKind(request);
@@ -227,15 +249,43 @@ public final class AiInvocationService {
                 ? blobBytes(request) : 0L;
         try (AiPhysicalInvocationAdmission admission = admit(
                 request, capability, request.inputs().size(), 1, 1, mediaBytes)) {
+            var key = reusableKey(request, provider, capability, admission);
+            var cached = key.flatMap(generatedEmbeddings::lookup);
+            if (cached.isPresent()) {
+                request.requireNotExpired(Instant.now());
+                admission.consumeReusedBatch();
+                return new EmbeddingInvocation(new AiInvocationResult(request.requestId(), request.modelName(),
+                        request.modelVersion(), cached.orElseThrow(), "", AiFinishReason.COMPLETE,
+                        java.util.Map.of("generated_embedding_reuse", "exact")), Optional.empty());
+            }
             EmbeddingResult embedding = invokeEmbeddingProvider(
                     request, provider, inputKind, admission);
             List<AiInvocationResult.Output> outputs = embeddingOutputs(
                     request, provider, embedding.providerResult().vectors());
-            return new AiInvocationResult(
+            if (key.isPresent()) {
+                request.requireNotExpired(Instant.now());
+                admission.requireActiveResult();
+            }
+            return new EmbeddingInvocation(new AiInvocationResult(
                     request.requestId(), request.modelName(), request.modelVersion(),
                     outputs, embedding.providerResult().providerRequestId(),
-                    AiFinishReason.COMPLETE, java.util.Map.of());
+                    AiFinishReason.COMPLETE, java.util.Map.of()), key);
         }
+    }
+
+    private Optional<GeneratedEmbeddingCache.Key> reusableKey(AiInvocationRequest request,
+            EmbeddingProvider provider, AiCapabilityDescriptor capability, AiPhysicalInvocationAdmission admission) {
+        if (admission.generatedScope().isEmpty() || reusableSignatures.isEmpty()
+                || !reusableSignatures.contains(HexFormat.of().formatHex(request.modelSignatureSha256()))
+                || !request.generationParameters().equals(GenerationParameters.DEFAULTS)
+                || !provider.supportedPurposes().contains(request.embeddingPurpose().orElseThrow())) {
+            return Optional.empty();
+        }
+        var binding = AiExecutionContext.boundInvocation().orElseThrow();
+        binding.requireExactProvider(request.modelName(), request.modelVersion(),
+                request.modelSignatureSha256(), request.operation());
+        if (binding.outputVectorDimension() != provider.dimensions()) return Optional.empty();
+        return admission.generatedScope().orElseThrow().key(request, capability, provider.dimensions());
     }
 
     private AiInvocationResult invokeReranking(AiInvocationRequest request) {

@@ -868,6 +868,30 @@ columns. The Coordinator uses the original writer's authorization and the
 exact source snapshot when preparing the protected query. Each later commit
 has its own source snapshot and generation.
 
+For a deterministic text embedding model, operators can opt in to exact batch
+reuse with [Worker model settings](../../configuration/worker.md). Set
+`worker.ai.models.<id>.provider-revision-sha256` to the digest of the immutable
+provider revision and `worker.ai.models.<id>.generated-embedding-reuse` to
+`true`. Keep reuse off for a mutable endpoint or when retaining vectors in
+Worker memory is unsuitable. The operator must verify which revision the
+endpoint serves. Both settings affect the model signature, so update the
+deployment and its admitted model identity together.
+
+Each generation still scans the protected snapshot, assigns its own row
+positions and writes its own sidecars. A Worker can skip a provider call when
+the complete ordered batch of nonempty `DOCUMENT` text matches an audited
+result from another generation and snapshot. The tenant, principal, roles,
+policy, column definition, source object ID and model deployment must match.
+Changes to these inputs or to batch boundaries require a new call. A hit
+consumes the new task's logical input allowance and records
+`generatedEmbeddingReuse=exact` without counting an HTTP send.
+
+Reuse is local to one Worker AI service. It keeps vector outputs and digests
+for up to 4,096 batches with an 8 MiB accounting limit. Entries become
+ineligible after five minutes and are evicted on access. A restart or a task
+assigned to another Worker can require recomputation. Existing snapshot
+retention, cancellation and publication checks still apply.
+
 ### ALTER TABLE BACKFILL COLUMN
 
 `ALTER TABLE table_name BACKFILL COLUMN column_name` resumes the current

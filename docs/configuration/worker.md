@@ -444,6 +444,8 @@ token, cost or billing statistics.
 | `worker.ai.models.<id>.provider` | string | — | Exact wire dialect: `openai-compatible` (chat/embedding/rerank), `openai-responses` (text/image/document), `openai-transcription` (audio multipart), or `qwen` (Model Studio text chat) |
 | `worker.ai.models.<id>.provider-model` | string | — | Exact upstream provider model identifier; never inferred from the SQL-visible name |
 | `worker.ai.models.<id>.version` | string | — | Immutable, exact model/config version used in dispatch and audit |
+| `worker.ai.models.<id>.provider-revision-sha256` | string | — | Operator-supplied digest of an immutable upstream revision, encoded as 64 lowercase hexadecimal characters. The model signature includes this digest. |
+| `worker.ai.models.<id>.generated-embedding-reuse` | bool | `false` | Allow [exact generated-column batch reuse](../sql-reference/functions/ai-functions.md#backfill-operations) on this Worker. Requires a deterministic embedding capability and `provider-revision-sha256`. |
 | `worker.ai.models.<id>.endpoint` | URI | — | Absolute HTTP(S) endpoint without URI user-info, query, or fragment; Responses and transcription require their exact canonical paths |
 | `worker.ai.models.<id>.secret-reference` | string | — | Opaque secret reference. The standard Worker includes the ENV provider for `env://VARIABLE`. Other schemes require an installed `SecretProviderFactory`. |
 | `worker.ai.models.<id>.authentication` | string | `bearer` | `bearer` requires `secret-reference`; `none` forbids it and is intended only for explicitly trusted endpoints |

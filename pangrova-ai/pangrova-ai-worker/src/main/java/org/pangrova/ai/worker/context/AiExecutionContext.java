@@ -15,6 +15,7 @@ import java.util.function.Supplier;
 public record AiExecutionContext(
         String tenantId,
         String principal,
+        String securityContextSha256,
         String queryId,
         String taskId,
         String traceId,
@@ -34,6 +35,7 @@ public record AiExecutionContext(
     public AiExecutionContext {
         tenantId = normalize(tenantId);
         principal = normalize(principal);
+        securityContextSha256 = normalize(securityContextSha256);
         queryId = normalize(queryId);
         taskId = normalize(taskId);
         traceId = normalize(traceId);

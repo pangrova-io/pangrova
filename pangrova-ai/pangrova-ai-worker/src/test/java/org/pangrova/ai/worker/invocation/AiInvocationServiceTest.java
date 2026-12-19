@@ -299,7 +299,8 @@ class AiInvocationServiceTest {
 
     private static AiExecutionContext envelope(AiExecutionContext original, int concurrency,
             long calls, long requestBytes, long responseBytes) {
-        return new AiExecutionContext(original.tenantId(), original.principal(), original.queryId(),
+        return new AiExecutionContext(original.tenantId(), original.principal(), original.securityContextSha256(),
+                original.queryId(),
                 original.taskId(), original.traceId(), original.deadlineEpochMs(), concurrency, calls,
                 original.maxProviderAttempts(), requestBytes, responseBytes, original.maxMediaBytes(), original.taskAttempt());
     }
