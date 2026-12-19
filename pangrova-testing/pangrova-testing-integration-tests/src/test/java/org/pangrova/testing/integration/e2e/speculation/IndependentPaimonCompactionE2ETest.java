@@ -76,6 +76,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                     verifyRows(sql, before.snapshot(), 30, 20, 40);
                     verifyRows(sql, after.snapshot(), 30, 20, 40);
                     verifyPublication(db, before, after);
+                    verifyMutations(sql, serving, db, after);
                 }
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Paimon COMPACT diagnostics at "
@@ -88,6 +89,30 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
     private static PaimonRetainedPublication head(JdbcPaimonServingCatalog serving) {
         var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
         return serving.select(key, OptionalLong.empty()).orElseThrow().publication();
+    }
+
+    private static void verifyMutations(java.sql.Statement sql, JdbcPaimonServingCatalog serving,
+            javax.sql.DataSource db, PaimonRetainedPublication compacted) throws Exception {
+        sql.execute("DELETE FROM " + TABLE + " WHERE id=3");
+        var deleted = head(serving);
+        assertThat(deleted.snapshot()).isGreaterThan(compacted.snapshot());
+        verifyRows(sql, deleted.snapshot(), 30, 20);
+        verifySdk(db, deleted, 30, 20);
+        sql.execute("CREATE TABLE lake.db.changes (id BIGINT, payload BIGINT,"
+                + " PRIMARY KEY (id) NOT ENFORCED) WITH ('file.format'='parquet','bucket'='1')");
+        sql.execute("INSERT INTO lake.db.changes VALUES (2, 50), (3, 60)");
+        sql.execute("MERGE INTO " + TABLE + " t USING lake.db.changes s ON t.id = s.id "
+                + "WHEN MATCHED THEN UPDATE SET payload = s.payload "
+                + "WHEN NOT MATCHED THEN INSERT (id, payload) VALUES (s.id, s.payload)");
+        var merged = head(serving);
+        assertThat(merged.snapshot()).isGreaterThan(deleted.snapshot());
+        verifyRows(sql, merged.snapshot(), 30, 50, 60);
+        verifySdk(db, merged, 30, 50, 60);
+        verifyRows(sql, deleted.snapshot(), 30, 20);
+        verifyRows(sql, compacted.snapshot(), 30, 20, 40);
+        org.slf4j.LoggerFactory.getLogger(IndependentPaimonCompactionE2ETest.class).info(
+                "Paimon mutations delete={} deleteMembership={} merge={} mergeMembership={}",
+                deleted.revision(), deleted.membershipSha256(), merged.revision(), merged.membershipSha256());
     }
 
     private static void verifyPublication(javax.sql.DataSource db, PaimonRetainedPublication before,

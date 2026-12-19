@@ -1,7 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.connector.api.enums.ConnectorFormat;
-import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.write.CommittedWrite;
@@ -15,7 +14,11 @@ import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
+import org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt;
 import org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt;
+import org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt;
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 
@@ -62,7 +65,7 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
                 tasks, workers, this::reopenTask, reads);
     }
 
-    org.pangrova.protocol.catalog.OriginalSdkWriteAdmission.PaimonAppend reopenTask(
+    OriginalSdkWriteAdmission.PaimonAppend reopenTask(
             org.pangrova.protocol.v2.TaskRequest task) {
         var output = task.getExecutionOptions().getWrite().getOutputBinding();
         var binding = output.getConnector().getCatalog();
@@ -82,29 +85,35 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
     @Override public void verifySelectedWriteReceipt(CatalogDescriptor descriptor, String tenant,
             ConnectorOutputTableHandle handle, org.pangrova.protocol.v2.TaskRequest original,
             org.pangrova.protocol.rest.data.WriteResultDescriptor result) {
-        if (!"INSERT".equals(handle.writeMode())) return;
         if (!qualifies(descriptor, tenant) || !handle.requiresOriginalSdkPublication() || original == null
                 || original.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE
-                || !"INSERT".equals(original.getExecutionOptions().getWrite().getWriteMode())
+                || !handle.writeMode().equals(original.getExecutionOptions().getWrite().getWriteMode())
+                || !tenant.equals(original.getSecurity().getTenantId())
+                || !CatalogExecutionBindingFactory.from(descriptor).equals(original.getExecutionOptions().getWrite()
+                        .getOutputBinding().getConnector().getCatalog())
                 || result == null || !result.commitFragments().isEmpty()) {
-            throw new IllegalArgumentException("Selected original Paimon APPEND requires its exact task receipt");
+            throw new IllegalArgumentException("Selected Paimon write requires its exact original task");
         }
+        var admission = reopenTask(original);
+        if (!table(handle).equals(admission.selection().root().tableUuid())) {
+            throw new IllegalArgumentException("Selected Paimon write targets a different table");
+        }
+        // Reconstruct the slots from the dispatched request, never from the returned receipt.
         byte[] metadata = result.commitMetadata();
-        org.pangrova.protocol.v2.TaskAdmissionSealRequest seal;
-        if (org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt.isEnvelope(metadata)) {
-            seal = org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt.decode(metadata).seal();
-        } else if (PaimonFixedWorkerWriteReceipt.isEnvelope(metadata)) {
-            var receipt = PaimonFixedWorkerWriteReceipt.decode(metadata);
-            if (receipt.mode() != PaimonFixedWriteMode.APPEND
-                    && receipt.mode() != PaimonFixedWriteMode.PRIMARY_KEY_INSERT) {
-                throw new IllegalArgumentException("Selected Paimon receipt differs from original APPEND mode");
-            }
-            seal = receipt.seal();
-        } else {
-            seal = org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt.decode(metadata).seal();
+        if (metadata == null || metadata.length == 0) {
+            throw new IllegalArgumentException("Missing selected Paimon write receipt");
         }
-        if (!org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(original).equals(seal)) {
-            throw new IllegalArgumentException("Selected Paimon APPEND receipt differs from its original task");
+        if (PaimonEmptyAppendReceipt.isEnvelope(metadata)) {
+            var expected = admission instanceof OriginalSdkWriteAdmission.PaimonFixed fixed
+                    ? PaimonEmptyAppendReceipt.issued(fixed.allocation())
+                    : PaimonEmptyAppendReceipt.issued(admission.original());
+            if (!java.util.Arrays.equals(metadata, expected.encode())) {
+                throw new IllegalArgumentException("Empty Paimon receipt differs from its original allocation");
+            }
+        } else if (admission instanceof OriginalSdkWriteAdmission.PaimonFixed fixed) {
+            PaimonFixedWorkerWriteReceipt.decode(metadata).requireAllocation(fixed.allocation());
+        } else {
+            PaimonWorkerWriteReceipt.decode(metadata).requireAllocation(admission.original());
         }
     }
 
@@ -193,7 +202,7 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
     private static boolean hasEmptyAppend(WriteCommitEntry intent) {
         var fragments = intent.fragments();
         return !fragments.isEmpty() && fragments.stream().allMatch(
-                org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt::isEnvelope);
+                PaimonEmptyAppendReceipt::isEnvelope);
     }
 
     private static boolean hasEmptyMutation(WriteCommitEntry intent) {

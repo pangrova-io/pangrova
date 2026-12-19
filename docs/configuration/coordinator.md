@@ -224,7 +224,10 @@ The release must contain only the independently signed
 incarnation, revision, configuration fingerprint and tenant. Issue fresh
 evidence after changing any of those values. Both processes verify their
 artifacts. Each SQL write still needs authorization and the original query's
-durable task admission. Compaction and snapshot history require separate roles.
+durable task admission. For `INSERT`, `DELETE` and `MERGE`, the Coordinator
+reopens the selected task's original output allocation before accepting its
+receipt. It rejects mismatched table, mode, tenant, slot or attempt identities.
+Compaction and snapshot history require separate roles.
 
 ## Qualified Paimon compaction
 

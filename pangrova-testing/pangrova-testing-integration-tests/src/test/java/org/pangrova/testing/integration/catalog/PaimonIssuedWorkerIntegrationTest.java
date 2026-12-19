@@ -636,6 +636,7 @@ public class PaimonIssuedWorkerIntegrationTest {
                 var control = new OrdinaryFileCustodyTestTransport(ca, registry, worker, uninstalledLance,
                         Optional.of(reads));
                 var emptyRead = PaimonOriginalEmptyReadFixture.capture(db, descriptor)) {
+            byte[] priorWire = null;
             for (int round = -1; round <= 6; round++) {
                 boolean emptyAppend = round == -1 || round == 6;
                 boolean delete = round == 2 || round == 3;
@@ -672,14 +673,20 @@ public class PaimonIssuedWorkerIntegrationTest {
                                 issued.handle(), runtime, rows, rows);
                     }
                 }
+                original.verifySelectedWriteReceipt(descriptor, "tenant", issued.handle(), issued.request(),
+                        new org.pangrova.protocol.rest.data.WriteResultDescriptor(wire, List.of()));
+                if (priorWire != null) {
+                    var stale = new org.pangrova.protocol.rest.data.WriteResultDescriptor(priorWire, List.of());
+                    assertThatThrownBy(() -> original.verifySelectedWriteReceipt(descriptor, "tenant",
+                            issued.handle(), issued.request(), stale)).isInstanceOf(IllegalArgumentException.class);
+                }
+                priorWire = wire;
                 var receipt = emptyAppend ? null
                         : org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.decode(wire);
                 if (emptyAppend) {
                     var zero = org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt.decode(wire);
                     assertThat(zero.fixed()).isTrue();
                     assertThat(zero.seal()).isEqualTo(issued.allocation().seal());
-                    original.verifySelectedWriteReceipt(descriptor, "tenant", issued.handle(), issued.request(),
-                            new org.pangrova.protocol.rest.data.WriteResultDescriptor(wire, List.of()));
                 } else {
                     receipt.requireAllocation(fixed.allocation());
                     assertThat(receipt.mode()).isEqualTo(merge
