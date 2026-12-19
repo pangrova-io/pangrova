@@ -46,6 +46,9 @@ final class IcebergOriginalEmptyReadFixture {
         assertThat(captured.discovery().binder().bind(session, captured.discovery().handle(), null).state())
                 .isEqualTo(ReadSnapshotState.EMPTY);
         assertThat(metadata.bindRead(session, captured.discovery().handle()).state()).isEqualTo(ReadSnapshotState.EMPTY);
+        assertThat(metadata.bindReadWithIdentityCheck(session, captured.discovery().handle(),
+                captured.discovery().handle(), identity -> assertThat(identity).isPresent()).state())
+                .isEqualTo(ReadSnapshotState.EMPTY);
         var splits = connector.getSplitManager().getSplits(null, session, captured.binding().handle(),
                 DynamicFilter.ALL, Constraint.EMPTY);
         try {

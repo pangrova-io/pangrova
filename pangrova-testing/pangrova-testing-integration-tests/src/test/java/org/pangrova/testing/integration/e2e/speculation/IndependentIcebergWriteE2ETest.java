@@ -112,7 +112,10 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                         AwsBasicCredentials.create("minioadmin", "minioadmin"))).build();
              var io = new InMemoryFileIO();
              var sdk = new JdbcCatalog(ignored -> io, null, true)) {
-            var listing = objects.listObjectsV2(r -> r.bucket(BUCKET).maxKeys(64));
+            var root = URI.create(head.identity().tableRoot());
+            assertThat(root.getHost()).isEqualTo(BUCKET);
+            var prefix = root.getPath().substring(1) + "/";
+            var listing = objects.listObjectsV2(r -> r.bucket(BUCKET).prefix(prefix).maxKeys(64));
             assertThat(listing.isTruncated()).isFalse();
             for (var item : listing.contents()) {
                 assertThat(item.size()).isLessThan(1024L * 1024);
@@ -122,8 +125,16 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     assertThat(file.response().versionId()).isEqualTo(head.metadata().revision().versionId());
                     assertThat(Sha256Digests.sha256Hex(file.asByteArray())).isEqualTo(head.metadata().sha256());
                 }
-                try (var out = io.newOutputFile(uri).create()) {
-                    out.write(file.asByteArray());
+                // Iceberg's in-memory files are shared across instances. Reopen
+                // prior immutable objects and compare them with the fresh MinIO read.
+                if (io.newInputFile(uri).exists()) {
+                    try (var prior = io.newInputFile(uri).newStream()) {
+                        assertThat(prior.readAllBytes()).isEqualTo(file.asByteArray());
+                    }
+                } else {
+                    try (var out = io.newOutputFile(uri).create()) {
+                        out.write(file.asByteArray());
+                    }
                 }
             }
             sdk.initialize("lake", properties);

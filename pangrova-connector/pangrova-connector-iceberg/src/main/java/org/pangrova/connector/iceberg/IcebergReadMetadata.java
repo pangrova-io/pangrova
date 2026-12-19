@@ -428,11 +428,11 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
     @Override
     public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle table) {
         if (table instanceof IcebergTableHandle handle) {
+            var initial = acceptedReads.initialWriteSeed(session, handle);
+            if (initial.isPresent()) return acceptedReads.bindInitial(initial.orElseThrow(), handle, handle, null);
             var head = acceptedReads.lookup(session, new SchemaTableName(handle.schemaName(), handle.tableName()),
                     OptionalLong.empty());
             if (head.isPresent()) return acceptedReads.bind(session, head.get(), handle, null);
-            var initial = acceptedReads.initialWriteSeed(session, handle);
-            if (initial.isPresent()) return acceptedReads.bindInitial(initial.orElseThrow(), handle, handle, null);
         }
         return IcebergReadBinder.bind(catalogTables, table);
     }
@@ -442,12 +442,12 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
             ConnectorTableHandle selector, Consumer<Optional<TableIdentity>> beforeSnapshotBinding) {
         if (liveTable instanceof IcebergTableHandle live && selector instanceof IcebergTableHandle selected) {
             requireSameTable(live, selected);
-            var head = acceptedReads.lookup(session, new SchemaTableName(selected.schemaName(), selected.tableName()),
-                    OptionalLong.empty());
-            if (head.isPresent()) return acceptedReads.bind(session, head.get(), selected, beforeSnapshotBinding);
             var initial = acceptedReads.initialWriteSeed(session, selected);
             if (initial.isPresent()) return acceptedReads.bindInitial(initial.orElseThrow(), live, selected,
                     beforeSnapshotBinding);
+            var head = acceptedReads.lookup(session, new SchemaTableName(selected.schemaName(), selected.tableName()),
+                    OptionalLong.empty());
+            if (head.isPresent()) return acceptedReads.bind(session, head.get(), selected, beforeSnapshotBinding);
             return IcebergReadBinder.bindData(catalogTables.resolveTable(selected), selected, beforeSnapshotBinding);
         }
         return ConnectorMetadata.super.bindReadWithIdentityCheck(session, liveTable, selector, beforeSnapshotBinding);
