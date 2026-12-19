@@ -22,6 +22,7 @@ import org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificatio
 import org.pangrova.server.coordinator.bootstrap.RealtimeEventQualificationMain;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.rest.worker.WorkerControlResponse;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.testing.integration.e2e.SharedTestContainers;
 import org.pangrova.testing.testkit.TestProjectPaths;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
@@ -536,30 +537,51 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     void enrollIcebergWrites(String catalog, Path report) throws Exception {
-        enrollSdkCompaction(catalog, report, SdkCompactionFixtureManifest.ICEBERG,
-                LocalReleaseEvidence.ICEBERG_WRITE, TrustedReleaseRole.ICEBERG_ORIGINAL_SDK_WRITE);
+        enrollSdkCompaction(Map.of(SdkCompactionFixtureManifest.ICEBERG, new SdkCatalog(catalog, report)));
     }
 
     void enrollPaimonCompaction(String catalog, Path report) throws Exception {
-        enrollSdkCompaction(catalog, report, SdkCompactionFixtureManifest.PAIMON,
-                LocalReleaseEvidence.PAIMON_WRITE, TrustedReleaseRole.PAIMON_ORIGINAL_SDK_WRITE);
+        enrollSdkCompaction(Map.of(SdkCompactionFixtureManifest.PAIMON, new SdkCatalog(catalog, report)));
     }
 
-    private void enrollSdkCompaction(String catalog, Path report, SdkCompactionFixtureManifest sdk,
-            LocalReleaseEvidence evidence, TrustedReleaseRole role) throws Exception {
-        String format = sdk.format();
-        var binding = CatalogExecutionBindingFactory.from(new PostgresCatalogDeploymentRepository(
-                metadataDataSource()).getCatalogDescriptor(catalog).orElseThrow());
+    record SdkCatalog(String name, Path report) {}
+
+    void enrollSdkCompaction(Map<SdkCompactionFixtureManifest, SdkCatalog> bindings) throws Exception {
+        var formats = bindings.keySet().stream().sorted().toList();
+        String format = formats.size() == 1 ? formats.get(0).format() : "mixed";
         var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(workerId(1)).request().capabilityInventory());
-        var cohort = org.pangrova.protocol.catalog.OriginalSdkWriteQualification.cohort(
-                binding, ProcessSecurityAuthority.TENANT);
         var root = Files.createDirectory(workspace.resolve(format + "-issued"));
-        var args = evidence.signedArguments(root, artifacts,
-                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), cohort,
-                Map.of(role, report), inventory.toByteArray());
-        var workerArgs = new ArrayList<>(args);
-        workerArgs.addAll(List.of("--" + format + "-write-coordinator-artifact",
-                artifacts.roleArtifact("coordinator").toString()));
+        var catalogs = new PostgresCatalogDeploymentRepository(metadataDataSource());
+        var declarations = new LinkedHashMap<SdkCompactionFixtureManifest, CatalogExecutionBinding>();
+        var coordinatorArgs = new ArrayList<String>();
+        var workerArgs = new ArrayList<String>();
+        for (var sdk : formats) {
+            var catalog = bindings.get(sdk);
+            var descriptor = catalogs.getCatalogDescriptor(catalog.name()).orElseThrow();
+            var binding = CatalogExecutionBindingFactory.from(descriptor);
+            declarations.put(sdk, binding);
+            var cohort = org.pangrova.protocol.catalog.OriginalSdkWriteQualification.cohort(
+                    binding, ProcessSecurityAuthority.TENANT);
+            var evidence = switch (sdk) {
+                case ICEBERG -> LocalReleaseEvidence.ICEBERG_WRITE;
+                case PAIMON -> LocalReleaseEvidence.PAIMON_WRITE;
+            };
+            var role = switch (sdk) {
+                case ICEBERG -> TrustedReleaseRole.ICEBERG_ORIGINAL_SDK_WRITE;
+                case PAIMON -> TrustedReleaseRole.PAIMON_ORIGINAL_SDK_WRITE;
+            };
+            var location = Files.createDirectory(root.resolve(sdk.format()));
+            var args = evidence.signedArguments(location, artifacts,
+                    LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), cohort,
+                    Map.of(role, catalog.report()), inventory.toByteArray());
+            var prefix = "--" + sdk.format() + "-write-";
+            coordinatorArgs.addAll(args);
+            var drafts = Files.createDirectory(location.resolve("drafts"));
+            coordinatorArgs.addAll(List.of(prefix + "drafts", drafts.toString()));
+            workerArgs.addAll(args);
+            workerArgs.addAll(List.of(prefix + "coordinator-artifact",
+                    artifacts.roleArtifact("coordinator").toString()));
+        }
         stopWorkers();
         workerReleaseArguments = List.copyOf(workerArgs);
         originalSdkWrites = true;
@@ -570,7 +592,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         for (int index : List.of(1, 2)) {
             var id = workerId(index);
             var token = independentCompactionToken(format + "-" + index);
-            configured.put(id, LocalCompactionWorker.sdk(sdk, root.resolve(id), tls.root(), token, origin));
+            configured.put(id, LocalCompactionWorker.sdk(formats, root.resolve(id), tls.root(), token, origin));
             compactionWorkers = Map.copyOf(configured);
             startWorker(id);
             var live = acceptedWorkers.get(id).request();
@@ -579,12 +601,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
             }
             peers.add(new SdkCompactionFixtureManifest.Peer(id, live.workerExecutionIdentity(), token));
         }
-        var manifest = sdk.write(root, port, coordinatorIdentity,
-                tls.root(), ProcessSecurityAuthority.TENANT, binding, peers);
+        var manifest = SdkCompactionFixtureManifest.write(root, port, coordinatorIdentity,
+                tls.root(), ProcessSecurityAuthority.TENANT, declarations, peers);
         enrollOrdinaryWorkers(() -> {
-            var coordinatorArgs = new ArrayList<>(args);
-            coordinatorArgs.addAll(List.of("--" + format + "-write-drafts",
-                    Files.createDirectory(root.resolve("coordinator")).toString()));
             coordinatorReleaseArguments = List.copyOf(coordinatorArgs);
             compactionProvider = format + "-static";
             compactionManifest = manifest;
@@ -1152,24 +1171,29 @@ final class IndependentLocalProcesses implements AutoCloseable {
             var response = JsonMapperFactory.shared().readValue(beat.response().get().body(),
                     WorkerControlResponse.class);
             long epoch = response.requireStatus("ok").requireCoordinatorEpoch();
-            if (epoch <= previous.coordinatorEpoch()
+            // Reentrant acquisition by the same coordinator ID can retain its unexpired term.
+            if (epoch < previous.coordinatorEpoch()
                     || !previous.request().workerExecutionIdentity().equals(beat.request().workerExecutionIdentity())) {
                 throw new IllegalStateException("Stage recovery did not confirm the original Worker: " + id);
             }
-            requireRetainedRegistration(previous.request());
+            requireRetainedRegistration(previous.request(), epoch);
             acceptedWorkers.put(id, new RegisteredWorker(previous.request(), epoch, beat.receivedNanos()));
         }
     }
 
-    private void requireRetainedRegistration(WorkerRegistrationRequest original) throws java.sql.SQLException {
+    private void requireRetainedRegistration(WorkerRegistrationRequest original, long epoch)
+            throws java.sql.SQLException {
         try (var connection = metadataDataSource().getConnection();
                 var query = connection.prepareStatement("""
                         SELECT capability_inventory_proto, result_server_port, copy_task_tls_port
                         FROM worker_registry WHERE worker_id=? AND admission_domain_id=? AND incarnation_id=?
+                          AND EXISTS (SELECT 1 FROM distributed_lease WHERE lease_key='coordinator_leader'
+                              AND epoch=? AND expires_at>clock_timestamp())
                         """)) {
             query.setString(1, original.workerId());
             query.setString(2, original.workerExecutionIdentity().admissionDomainId());
             query.setString(3, original.workerExecutionIdentity().incarnationId());
+            query.setLong(4, epoch);
             try (var row = query.executeQuery()) {
                 if (!row.next() || !original.capabilityInventory().equals(row.getString(1))
                         || original.resultServerPort() != row.getInt(2) || original.copyTaskTlsPort() != row.getInt(3)

@@ -34,55 +34,69 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 IndependentPaimonDatasetSnapshotE2ETest.declarePaimonCatalog(processes, endpoint);
-                var create = "CREATE TABLE " + TABLE + " (id BIGINT, payload BIGINT,"
-                        + " PRIMARY KEY (id) NOT ENFORCED) WITH ('file.format'='parquet',"
-                        + "'manifest.merge-min-count'='1000','bucket'='1')";
-                java.sql.SQLException refusal;
-                try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-                    refusal = org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
-                            () -> sql.execute(create));
-                    assertThat(refusal.getMessage()).contains("createTable not supported");
-                }
-                // Private launcher fixture only. This report is never used for production acceptance.
-                processes.enrollPaimonCompaction("lake", java.nio.file.Files.writeString(
-                        reports.resolve("unqualified-create.txt"), refusal.getMessage()));
-                processes.command(create, FLIGHT);
-                var db = processes.metadataDataSource();
-                var catalog = new PostgresCatalogDeploymentRepository(db)
-                        .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
-                var serving = new JdbcPaimonServingCatalog(db, catalog.deployment());
-                processes.command("INSERT INTO " + TABLE + " VALUES (1, 10), (2, 20)", FLIGHT);
-                var first = head(serving);
-                processes.command("INSERT INTO " + TABLE + " VALUES (1, 30), (3, 40)", FLIGHT);
-                var before = head(serving);
-                try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-                    verifyRows(sql, before.snapshot(), 30, 20, 40);
-                    try (var receipt = sql.executeQuery("COMPACT " + TABLE)) {
-                        assertThat(receipt.next()).isTrue();
-                        assertThat(receipt.getLong("files_compacted")).isEqualTo(2);
-                        assertThat(receipt.getLong("files_produced")).isEqualTo(1);
-                        assertThat(receipt.next()).isFalse();
-                    }
-                    var after = head(serving);
-                    assertThat(after.snapshot()).isGreaterThan(before.snapshot());
-                    var snapshot = Published.acceptedSdkSnapshot(db, after);
-                    assertThat(snapshot.id()).isEqualTo(after.snapshot());
-                    assertThat(snapshot.commitKind().name()).isEqualTo("COMPACT");
-                    assertThat(snapshot.totalRecordCount()).isEqualTo(3);
-                    verifySdk(db, first, 10, 20);
-                    verifySdk(db, before, 30, 20, 40);
-                    verifySdk(db, after, 30, 20, 40);
-                    verifyRows(sql, first.snapshot(), 10, 20);
-                    verifyRows(sql, before.snapshot(), 30, 20, 40);
-                    verifyRows(sql, after.snapshot(), 30, 20, 40);
-                    verifyPublication(db, before, after);
-                    verifyMutations(sql, serving, db, after);
-                }
+                var report = unqualifiedCreate(processes, reports, "lake");
+                processes.enrollPaimonCompaction("lake", report);
+                verifyRewrite(processes, "lake", true);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Paimon COMPACT diagnostics at "
                         + processes.retainDiagnostics()));
                 throw failure;
             }
+        }
+    }
+
+    private static String create(String catalogName) {
+        return "CREATE TABLE " + catalogName + ".db.docs (id BIGINT, payload BIGINT,"
+                + " PRIMARY KEY (id) NOT ENFORCED) WITH ('file.format'='parquet',"
+                + "'manifest.merge-min-count'='1000','bucket'='1')";
+    }
+
+    static java.nio.file.Path unqualifiedCreate(IndependentLocalProcesses processes, java.nio.file.Path reports,
+            String catalogName) throws Exception {
+        java.sql.SQLException refusal;
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            refusal = org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
+                    () -> sql.execute(create(catalogName)));
+            assertThat(refusal.getMessage()).contains("createTable not supported");
+        }
+        // Private launcher fixture only. This report is never used for production acceptance.
+        return java.nio.file.Files.writeString(reports.resolve("unqualified-create.txt"), refusal.getMessage());
+    }
+
+    static void verifyRewrite(IndependentLocalProcesses processes, String catalogName, boolean mutations)
+            throws Exception {
+        String table = catalogName + ".db.docs";
+        processes.command(create(catalogName), FLIGHT);
+        var db = processes.metadataDataSource();
+        var catalog = new PostgresCatalogDeploymentRepository(db)
+                .getCatalogDescriptor(catalogName).orElseThrow().sourceDeclaration();
+        var serving = new JdbcPaimonServingCatalog(db, catalog.deployment());
+        processes.command("INSERT INTO " + table + " VALUES (1, 10), (2, 20)", FLIGHT);
+        var first = head(serving);
+        processes.command("INSERT INTO " + table + " VALUES (1, 30), (3, 40)", FLIGHT);
+        var before = head(serving);
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            verifyRows(sql, table, before.snapshot(), 30, 20, 40);
+            try (var receipt = sql.executeQuery("COMPACT " + table)) {
+                assertThat(receipt.next()).isTrue();
+                assertThat(receipt.getLong("files_compacted")).isEqualTo(2);
+                assertThat(receipt.getLong("files_produced")).isEqualTo(1);
+                assertThat(receipt.next()).isFalse();
+            }
+            var after = head(serving);
+            assertThat(after.snapshot()).isGreaterThan(before.snapshot());
+            var snapshot = Published.acceptedSdkSnapshot(db, after);
+            assertThat(snapshot.id()).isEqualTo(after.snapshot());
+            assertThat(snapshot.commitKind().name()).isEqualTo("COMPACT");
+            assertThat(snapshot.totalRecordCount()).isEqualTo(3);
+            verifySdk(db, first, 10, 20);
+            verifySdk(db, before, 30, 20, 40);
+            verifySdk(db, after, 30, 20, 40);
+            verifyRows(sql, table, first.snapshot(), 10, 20);
+            verifyRows(sql, table, before.snapshot(), 30, 20, 40);
+            verifyRows(sql, table, after.snapshot(), 30, 20, 40);
+            verifyPublication(db, before, after);
+            if (mutations) verifyMutations(sql, serving, db, after);
         }
     }
 
@@ -96,7 +110,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         sql.execute("DELETE FROM " + TABLE + " WHERE id=3");
         var deleted = head(serving);
         assertThat(deleted.snapshot()).isGreaterThan(compacted.snapshot());
-        verifyRows(sql, deleted.snapshot(), 30, 20);
+        verifyRows(sql, TABLE, deleted.snapshot(), 30, 20);
         verifySdk(db, deleted, 30, 20);
         sql.execute("CREATE TABLE lake.db.changes (id BIGINT, payload BIGINT,"
                 + " PRIMARY KEY (id) NOT ENFORCED) WITH ('file.format'='parquet','bucket'='1')");
@@ -106,10 +120,10 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 + "WHEN NOT MATCHED THEN INSERT (id, payload) VALUES (s.id, s.payload)");
         var merged = head(serving);
         assertThat(merged.snapshot()).isGreaterThan(deleted.snapshot());
-        verifyRows(sql, merged.snapshot(), 30, 50, 60);
+        verifyRows(sql, TABLE, merged.snapshot(), 30, 50, 60);
         verifySdk(db, merged, 30, 50, 60);
-        verifyRows(sql, deleted.snapshot(), 30, 20);
-        verifyRows(sql, compacted.snapshot(), 30, 20, 40);
+        verifyRows(sql, TABLE, deleted.snapshot(), 30, 20);
+        verifyRows(sql, TABLE, compacted.snapshot(), 30, 20, 40);
         org.slf4j.LoggerFactory.getLogger(IndependentPaimonCompactionE2ETest.class).info(
                 "Paimon mutations delete={} deleteMembership={} merge={} mergeMembership={}",
                 deleted.revision(), deleted.membershipSha256(), merged.revision(), merged.membershipSha256());
@@ -157,8 +171,9 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifyRows(java.sql.Statement sql, long snapshot, long... expected) throws Exception {
-        try (var rows = sql.executeQuery("SELECT id, payload FROM " + TABLE + " FOR VERSION AS OF "
+    private static void verifyRows(java.sql.Statement sql, String table, long snapshot, long... expected)
+            throws Exception {
+        try (var rows = sql.executeQuery("SELECT id, payload FROM " + table + " FOR VERSION AS OF "
                 + snapshot + " ORDER BY id")) {
             for (int index = 0; index < expected.length; index++) {
                 assertThat(rows.next()).isTrue();

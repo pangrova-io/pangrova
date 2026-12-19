@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /** Provision packaged static providers with the exact live Worker processes. */
@@ -42,27 +43,36 @@ public enum SdkCompactionFixtureManifest {
         }
     }
 
-    public Path write(Path root, int port, TestTlsAuthority.Identity coordinator, Path ca,
-            String tenant, CatalogExecutionBinding binding, List<Peer> workers) throws IOException {
-        var scope = new StaticCompactionAdmission.CatalogScope(binding.getCatalogName(),
+    private static StaticCompactionAdmission.CatalogScope scope(CatalogExecutionBinding binding, String tenant) {
+        return new StaticCompactionAdmission.CatalogScope(binding.getCatalogName(),
                 binding.getCatalogIncarnationId(), binding.getCatalogRevision(),
                 HexFormat.of().formatHex(binding.getConfigurationFingerprint().getDigest().toByteArray()), tenant);
+    }
+
+    public static Path write(Path root, int port, TestTlsAuthority.Identity coordinator, Path ca,
+            String tenant, Map<SdkCompactionFixtureManifest, CatalogExecutionBinding> bindings,
+            List<Peer> workers) throws IOException {
         var listener = new StaticCompactionTransport.Listener("127.0.0.1", port,
                 coordinator.certificateChain().toString(), coordinator.privateKey().toString(), ca.toString(),
                 16, 4, 16, 2000);
-        var budget = new CompactionPlan.Budget(8, 65536, this == ICEBERG ? 8 : 2, 16 * MIB, WORKING_SET, 8, 16 * MIB);
+        var budget = new CompactionPlan.Budget(8, 65536, bindings.containsKey(ICEBERG) ? 8 : 2,
+                16 * MIB, WORKING_SET, 8, 16 * MIB);
         var run = new StaticCompactionTransport.Run(1, 120_000, budget, 90_000, 4, 8, 10_000, 50);
         var peers = workers.stream().map(peer -> peer.resources(tenant)).toList();
-        Object manifest = switch (this) {
-            case PAIMON -> new PaimonCompactionDeploymentFactory.Manifest(1, listener, run,
-                    List.of(scope), peers, List.of(), List.of(), List.of(), List.of(), List.of());
-            case ICEBERG -> new IcebergCompactionDeploymentFactory.Manifest(1, listener, run,
-                    new IcebergCompactionDeploymentFactory.Metadata(
-                            Files.createDirectory(root.resolve("metadata")).toString(),
-                            8 * MIB, 32 * MIB, 65536, 4),
-                    List.of(scope), peers, List.of());
-        };
-        var path = root.resolve(format + "-compaction-deployment.json");
+        var iceberg = bindings.containsKey(ICEBERG) ? new IcebergCompactionDeploymentFactory.Manifest(
+                1, listener, run, new IcebergCompactionDeploymentFactory.Metadata(
+                        Files.createDirectory(root.resolve("metadata")).toString(), 8 * MIB, 32 * MIB, 65536, 4),
+                List.of(scope(bindings.get(ICEBERG), tenant)), peers, List.of()) : null;
+        var paimon = bindings.containsKey(PAIMON) ? new PaimonCompactionDeploymentFactory.Manifest(
+                1, listener, run, List.of(scope(bindings.get(PAIMON), tenant)), peers,
+                List.of(), List.of(), List.of(), List.of(), List.of()) : null;
+        Object manifest;
+        if (iceberg != null && paimon != null) {
+            manifest = new MixedCompactionDeploymentFactory.Manifest(1, iceberg, paimon);
+        } else {
+            manifest = iceberg != null ? iceberg : java.util.Objects.requireNonNull(paimon);
+        }
+        var path = root.resolve("compaction-deployment.json");
         JsonMapperFactory.shared().writeValue(path.toFile(), manifest);
         return path;
     }

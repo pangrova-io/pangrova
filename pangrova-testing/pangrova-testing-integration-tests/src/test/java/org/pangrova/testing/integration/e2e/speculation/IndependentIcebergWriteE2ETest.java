@@ -18,6 +18,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads;
 import org.pangrova.protocol.catalog.IcebergOriginalWriteParent;
+import org.pangrova.server.coordinator.bootstrap.SdkCompactionFixtureManifest;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.worker.function.NativeFunctionConfig;
@@ -43,11 +44,21 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
 
     @Test
     void issuedWritesMatchTheJdbcCatalogAndOriginalSdk(@TempDir Path reports) throws Exception {
+        verifyInstalledFormats(reports, false);
+    }
+
+    @Test
+    void sharedListenerAdmitsBothRewritesOnTheSameWorkerProcesses(@TempDir Path reports) throws Exception {
+        verifyInstalledFormats(reports, true);
+    }
+
+    private static void verifyInstalledFormats(Path reports, boolean mixed) throws Exception {
         try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
             try {
                 processes.allowCatalog("lake", "db");
+                if (mixed) processes.allowCatalog("keyed", "db");
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 declareCatalog(processes, endpoint);
@@ -68,8 +79,18 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                 var refusal = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
                         () -> reads.parent(catalog.deployment(), ordinary, OptionalLong.empty()));
                 assertThat(refusal.getMessage()).contains("No original accepted Iceberg write parent");
-                processes.enrollIcebergWrites("lake", Files.writeString(
-                        reports.resolve("ordinary-create.txt"), refusal.getMessage()));
+                var icebergReport = Files.writeString(reports.resolve("ordinary-create.txt"), refusal.getMessage());
+                if (mixed) {
+                    IndependentPaimonDatasetSnapshotE2ETest.declarePaimonCatalog(processes, endpoint, "keyed", "pk");
+                    var paimonReport = IndependentPaimonCompactionE2ETest.unqualifiedCreate(processes, reports, "keyed");
+                    processes.enrollSdkCompaction(Map.of(
+                            SdkCompactionFixtureManifest.ICEBERG, new IndependentLocalProcesses.SdkCatalog(
+                                    "lake", icebergReport),
+                            SdkCompactionFixtureManifest.PAIMON, new IndependentLocalProcesses.SdkCatalog(
+                                    "keyed", paimonReport)));
+                } else {
+                    processes.enrollIcebergWrites("lake", icebergReport);
+                }
                 var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
                 processes.command(CREATE, ResultProtocol.GRPC_TLS);
                 var empty = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
@@ -120,6 +141,12 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     assertThat(sql.getResultSet()).isNull();
                     assertThat(reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent()).isEqualTo(after);
                     verifyNoRewrite(db, selected.controlTableId());
+                    if (mixed) {
+                        IndependentPaimonCompactionE2ETest.verifyRewrite(processes, "keyed", false);
+                        verifySql(sql, "", expected);
+                        assertThat(reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent())
+                                .isEqualTo(after);
+                    }
                     verifySdk(endpoint, catalog.properties(), after, expected);
                 }
             } catch (Exception | Error failure) {

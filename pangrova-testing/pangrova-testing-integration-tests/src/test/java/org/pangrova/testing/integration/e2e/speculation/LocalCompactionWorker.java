@@ -46,12 +46,17 @@ record LocalCompactionWorker(List<String> arguments, Map<String, Object> setting
         return new LocalCompactionWorker(args, settings);
     }
 
-    static LocalCompactionWorker sdk(SdkCompactionFixtureManifest sdk, Path directory, Path rootCa,
-            Path token, URI origin)
-            throws IOException {
-        var drafts = Files.createDirectories(directory.resolve("write"));
-        return new LocalCompactionWorker(List.of("--" + sdk.format() + "-write-drafts", drafts.toString()),
-                settings(directory.resolve("compact"), rootCa, token, origin, sdk.workerRole()));
+    static LocalCompactionWorker sdk(List<SdkCompactionFixtureManifest> formats, Path directory, Path rootCa,
+            Path token, URI origin) throws IOException {
+        var arguments = new ArrayList<String>();
+        for (var sdk : formats) {
+            var drafts = Files.createDirectories(directory.resolve(sdk.format() + "-write"));
+            arguments.addAll(List.of("--" + sdk.format() + "-write-drafts", drafts.toString()));
+        }
+        String roles = formats.stream().map(SdkCompactionFixtureManifest::workerRole)
+                .collect(java.util.stream.Collectors.joining(","));
+        return new LocalCompactionWorker(arguments,
+                settings(directory.resolve("compact"), rootCa, token, origin, roles));
     }
 
     private static Map<String, Object> settings(Path directory, Path rootCa, Path token, URI origin,

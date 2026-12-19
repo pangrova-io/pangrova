@@ -244,8 +244,13 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
     }
 
     static void declarePaimonCatalog(IndependentLocalProcesses processes, URI endpoint) throws Exception {
-        processes.command("CREATE CATALOG lake WITH ('connector'='paimon','metastore'='pangrova',"
-                + "'warehouse'='s3://fixture-bucket/warehouse','native.storage.s3.endpoint'='" + endpoint + "',"
+        declarePaimonCatalog(processes, endpoint, "lake", "warehouse");
+    }
+
+    static void declarePaimonCatalog(IndependentLocalProcesses processes, URI endpoint,
+            String name, String prefix) throws Exception {
+        processes.command("CREATE CATALOG " + name + " WITH ('connector'='paimon','metastore'='pangrova',"
+                + "'warehouse'='s3://fixture-bucket/" + prefix + "','native.storage.s3.endpoint'='" + endpoint + "',"
                 + "'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
                 + "'native.storage.s3.tls-enabled'='false','native.storage.s3.access-key'='minioadmin',"
                 + "'native.storage.s3.secret-key'='minioadmin')", FLIGHT);
