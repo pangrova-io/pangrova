@@ -111,6 +111,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private String artifactRoot;
     private Path ossQualificationCa;
     private Path externalRegistrationTrustStore;
+    private Path externalReaderCa;
+    private LocalReleaseEvidence.PreparedSigner externalRegistrationSigner;
     private Path ordinaryOssCompactionCa;
     private Path ordinaryOssCompactionTrustStore;
     private Map<String, String> externalRegistrationEnvironment = Map.of();
@@ -1223,19 +1225,77 @@ final class IndependentLocalProcesses implements AutoCloseable {
             ArtifactIdentity artifact, int observationBytes) throws Exception {
         var registration = stageWorkerRegistration();
         var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
-        String source = System.getProperty("pangrova.e2e.local.source-commit");
+        String source = LocalRuntimeArtifacts.fixtureReleaseSourceCommit();
         if (coordinatorReleaseArguments.contains("--external-metadata-release")) {
             throw new IllegalStateException("Fixture already has an external metadata release");
         }
         var directory = Files.createDirectory(workspace.resolve("external-iceberg-registration-release"));
+        externalRegistrationSigner = LocalReleaseEvidence.EXTERNAL_METADATA.prepare(directory.toRealPath());
         var args = LocalReleaseEvidence.signedExternalIcebergRegistration(
-                directory, artifacts, source, inventory, canonicalInventory, measuredReport, artifact,
+                externalRegistrationSigner, artifacts, source, inventory, canonicalInventory, measuredReport, artifact,
                 observationBytes);
         restartStageCoordinatorKeepingWorkers(() -> {
             var existing = new ArrayList<>(coordinatorReleaseArguments);
             existing.addAll(args);
             coordinatorReleaseArguments = List.copyOf(existing);
         });
+    }
+
+    void restartForExternalIcebergRead(ExternalIcebergRegistrationEvidence.Plan plan, Path ca) throws Exception {
+        var original = stageWorkerRegistration();
+        var inventory = CapabilityInventoryCodec.decode(original.capabilityInventory()).toByteArray();
+        String source = LocalRuntimeArtifacts.fixtureReleaseSourceCommit();
+        var signer = Objects.requireNonNull(externalRegistrationSigner);
+        var planning = new LocalReleaseEvidence.PreparedSigner(signer.keypair(), signer.key(),
+                signer.key().resolveSibling("planning.json"));
+        LocalReleaseEvidence.EXTERNAL_METADATA.signedArguments(planning, artifacts, source, role -> plan.cohort(),
+                Map.of(TrustedReleaseRole.ICEBERG_V161_OSS_READ_PLANNING, plan.planningReport()), inventory);
+        var root = Files.createDirectory(workspace.resolve("external-read-release"),
+                java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))).toRealPath();
+        var issuer = LocalReleaseEvidence.DATASET;
+        var reader = issuer.prepare(root);
+        var args = issuer.arguments(reader);
+        var workerArgs = new ArrayList<>(args);
+        workerArgs.addAll(List.of("--dataset-coordinator-artifact", artifacts.roleArtifact("coordinator").toString(),
+                "--dataset-await-signed-release=ICEBERG_RETAINED_MIXED_READ"));
+        stopWorkers();
+        ordinaryReceiptPort = availablePort();
+        workerReleaseArguments = List.copyOf(workerArgs);
+        externalReaderCa = ca.toRealPath();
+        String id = workerId(1);
+        var ledger = workspace.resolve("admission-" + id);
+        startWorker(id, process -> {
+            var published = org.awaitility.Awaitility.await("external reader incarnation").atMost(Duration.ofSeconds(60))
+                    .until(() -> {
+                        requireAlive(process);
+                        return org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(ledger);
+                    }, value -> !value.incarnationId().equals(original.workerExecutionIdentity().incarnationId()));
+            var staged = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                    published.ownershipDomainId(), published.incarnationId());
+            if (!staged.admissionDomainId().equals(original.workerExecutionIdentity().admissionDomainId())) {
+                throw new IllegalStateException("External reader changed its Worker admission domain");
+            }
+            var cohort = org.pangrova.protocol.catalog.IcebergMixedReadQualification.externalCohort(
+                    plan.split(), ProcessSecurityAuthority.TENANT, staged);
+            issuer.signedArguments(reader, artifacts, source, role -> cohort,
+                    Map.of(TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ, plan.readerReport()), inventory);
+        });
+        var current = stageWorkerRegistration();
+        if (current.copyTaskTlsPort() != 0) {
+            throw new IllegalStateException("External READ must be qualified independently of the COPY listener");
+        }
+        if (!Arrays.equals(CapabilityInventoryCodec.decode(current.capabilityInventory()).toByteArray(), inventory)
+                || !current.workerExecutionIdentity().incarnationId().equals(
+                        org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(ledger)
+                                .incarnationId())) {
+            throw new IllegalStateException("External read registration differs from the issued release");
+        }
+        var coordinatorArgs = new ArrayList<>(coordinatorReleaseArguments);
+        coordinatorArgs.addAll(List.of("--external-iceberg-planning-release", planning.deployment().toString()));
+        coordinatorArgs.addAll(args);
+        coordinatorReleaseArguments = List.copyOf(coordinatorArgs);
+        enrollOrdinaryWorkers();
     }
 
     void writeFrozenStageBundles(Path root, Path preparedEvidence, Path readEvidence, Path childEvidence,
@@ -2061,7 +2121,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var compaction = compactionWorkers.get(name);
         if (compaction != null) command.addAll(compaction.arguments());
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
-        if ("coordinator".equals(name)) {
+        if ("coordinator".equals(name) || externalReaderCa != null && name.equals(workerId(1))) {
             builder.environment().putAll(externalRegistrationEnvironment);
         }
         if (stageStorage != null) {
@@ -2072,6 +2132,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         }
         Path nativeOssTrust = originalOssBlobTrustCa != null ? originalOssBlobTrustCa : ossQualificationCa;
         if (nativeOssTrust == null) nativeOssTrust = ordinaryOssCompactionCa;
+        if (nativeOssTrust == null && name.equals(workerId(1))) nativeOssTrust = externalReaderCa;
         if (nativeOssTrust != null && name.startsWith(nodeName + "-worker-")) {
             builder.environment().put("PANGROVA_NATIVE_OSS_CA_BUNDLE", nativeOssTrust.toString());
         }

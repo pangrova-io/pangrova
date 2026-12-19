@@ -110,8 +110,10 @@ final class ExternalIcebergIssuedReadVerifier {
             throw denied();
         }
         var worker = live.get(0);
+        // The authenticated Worker initiates this proof on the Coordinator's mTLS listener.
+        // Its optional inbound COPY listener is unrelated to the original READ.
         if (!NativeDatasetControlBootstrap.matchesRegisteredPeer(peer, worker)
-                || worker.healthState() != HealthState.ACTIVE || worker.copyTaskTlsPort() <= 0
+                || worker.healthState() != HealthState.ACTIVE
                 || !qualification.inventoryMatches(worker.capabilityInventory())) {
             throw denied();
         }

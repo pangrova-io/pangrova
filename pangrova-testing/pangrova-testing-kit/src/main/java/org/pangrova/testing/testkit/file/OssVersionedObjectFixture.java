@@ -165,16 +165,22 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         String query = exchange.getRequestURI().getRawQuery();
         var headers = exchange.getRequestHeaders();
         String authorization = headers.getFirst("Authorization");
-        if (nativeContentMd5.isEmpty()) {
-            return new RequestScope(query, query, authorization, headers.getFirst("x-oss-security-token"), false);
-        }
         var parsed = query == null ? Map.<String, String>of() : parameters(query);
         String version = parsed.get("versionId");
         String exactQuery = version == null ? null : "versionId=" + version;
         boolean signedNative = "OSS4-HMAC-SHA256".equals(parsed.get("x-oss-signature-version"))
                 && parsed.containsKey("x-oss-signature");
         if (signedNative) {
+            // Native presigned reads and Java SDK writes share a versioned namespace.
+            // Never retain a bearer URL or turn a missing revision into a current HEAD.
+            if (nativeContentMd5.isEmpty() && (!discovery || version == null || version.isBlank()
+                    || !("GET".equals(exchange.getRequestMethod()) || "HEAD".equals(exchange.getRequestMethod())))) {
+                throw new IllegalArgumentException("Expected original versioned Native metadata fixture read");
+            }
             return new RequestScope(exactQuery, exactQuery, "NATIVE_OSS_PRESIGNED", null, true);
+        }
+        if (nativeContentMd5.isEmpty()) {
+            return new RequestScope(query, query, authorization, headers.getFirst("x-oss-security-token"), false);
         }
         String observed = exactQuery != null || query == null ? exactQuery
                 : query.startsWith("versioning") ? "versioning" : "<other>";

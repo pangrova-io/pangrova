@@ -289,7 +289,8 @@ deletes, configure all three release proofs before issuing a SQL `SELECT`.
 
 Use authenticated tenancy and the internal mutual TLS file control listener.
 The Worker confirms the original task seal with the Coordinator before resolving
-OSS credentials. A changed registration, expired attempt, mismatched inventory
+OSS credentials. This outbound check works with the Worker's inbound
+`worker.copy.task-tls-port` disabled. A changed registration, expired attempt, mismatched inventory
 or missing proof fails the read. Registration alone grants no execution rights.
 The external proof applies only to the original bounded READ task.
 

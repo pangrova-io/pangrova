@@ -6,6 +6,9 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.enums.ConnectorRole;
+import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -21,6 +24,9 @@ import org.pangrova.persistence.catalog.postgresql.source.ExternalIcebergInvento
 import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalTableMetadata;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.ConnectorServiceContracts;
+import org.pangrova.protocol.source.CanonicalConnectorSplit;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.server.coordinator.bootstrap.ExternalIcebergPlanningFixture;
 import org.pangrova.testfixtures.iceberg.MixedIcebergOssSdkFixture;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -44,6 +50,64 @@ final class ExternalIcebergRegistrationEvidence {
             List<MetadataReceipt> members, int budget) {}
 
     private ExternalIcebergRegistrationEvidence() {}
+
+    record Plan(DataSplit split, String cohort, Path planningReport, Path readerReport) {}
+
+    /** Replay the installed planner over the exact immutable bytes observed in the registration. */
+    static Plan plan(LocalRuntimeArtifacts artifacts, CatalogDescriptor descriptor, ExternalIcebergReadSnapshot source,
+            Measured measured, MixedIcebergOssSdkFixture.Published seed, MixedIcebergOssSdkFixture.StagedFileIO staging,
+            Path directory) throws IOException {
+        var bytes = new HashMap<String, byte[]>();
+        for (var receipt : source.members()) {
+            var body = Files.readAllBytes(staging.local(receipt.uri()));
+            if (!Sha256Digests.matchesSha256(body, receipt.sha256())
+                    || body.length != receipt.revision().sizeBytes() || bytes.put(receipt.uri(), body) != null) {
+                throw new IOException("Fixture no longer matches the signed original external inventory");
+            }
+        }
+        var declaration = new SourceCatalogDeclaration(source.deployment(), descriptor.provider(),
+                descriptor.properties(), descriptor.allowedTenants(), descriptor.storageContract());
+        String root = descriptor.properties().get("external_read_root");
+        try (var plugins = ConnectorPluginInventory.open(packagedParent(), ConnectorRole.COORDINATOR,
+                artifacts.coordinatorPlugins(), ConnectorServiceContracts.INSTANCE);
+                var lease = plugins.acquireService(descriptor.provider(), ExternalTableMetadataFormat.class)
+                        .orElseThrow()) {
+            var artifact = lease.requireIsolatedArtifactIdentity();
+            if (!artifact.equals(measured.artifact())) throw new IOException("Different isolated planning artifact");
+            var split = lease.call(format -> {
+                try {
+                    var selection = format.bindFrozenIcebergDeclaration(source, (uri, limit) -> {
+                        var found = source.members().stream().filter(value -> value.uri().equals(uri))
+                                .findFirst().orElseThrow();
+                        if (bytes.get(uri).length > limit) throw new IOException("Declaration over budget");
+                        return new ExternalTableMetadataFormat.MetadataObject(found, bytes.get(uri));
+                    }, ignored -> {});
+                    var planned = format.planFrozenIcebergRead(source, declaration, selection.handle(), root,
+                            SplitPlanningBudget.standard(), ExternalIcebergPlanningFixture.FOOTER_BYTES,
+                            (member, offset, length) -> {
+                                int start = Math.toIntExact(offset);
+                                byte[] body = bytes.get(member.uri());
+                                java.util.Objects.checkFromIndexSize(start, length, body.length);
+                                return java.util.Arrays.copyOfRange(body, start, start + length);
+                            }, ignored -> {});
+                    if (planned.splits().size() != 1) throw new IOException("Expected one mixed-delete split");
+                    return CanonicalConnectorSplit.from(planned.splits().get(0));
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
+            });
+            if (!split.getOpaqueLocation().equals(seed.dataUri())
+                    || split.getFileDetail().getIceberg().getDeleteFilesCount() != 2) {
+                throw new IOException("Expected both of the SDK delete files");
+            }
+            var planning = Files.write(directory.resolve("original-planned-split.pb"), split.toByteArray());
+            var oracle = Files.write(directory.resolve("original-sdk-source.json"),
+                    JsonMapperFactory.shared().writeValueAsBytes(Map.of("snapshot", seed.snapshotId(),
+                            "data", seed.dataUri(), "position", seed.deleteUri(), "equality", seed.equalityUri(),
+                            "inventory", source.registrationSha256(), "expected", List.of("1", "row-1"))));
+            return new Plan(split, ExternalIcebergPlanningFixture.cohort(source, artifact), planning, oracle);
+        }
+    }
 
     static Measured measure(LocalRuntimeArtifacts artifacts, CatalogDescriptor descriptor, SourceTableKey key,
             MixedIcebergOssSdkFixture.Published seed, ObjectStoreAccessorProvider accessProvider,

@@ -52,6 +52,12 @@ public final class MixedIcebergOssSdkFixture {
 
     public static Published publishSnapshot(StagedFileIO staging, ObjectStoreAccessor accessor,
             ObjectLocation location) throws IOException {
+        return publishSnapshot(staging, accessor, location, Map.of());
+    }
+
+    /** Snapshot-local declaration evidence must be committed before the independent newer append. */
+    public static Published publishSnapshot(StagedFileIO staging, ObjectStoreAccessor accessor,
+            ObjectLocation location, Map<String, String> declarations) throws IOException {
         String root = staging.tableRoot;
         var operations = new StagedOperations(staging);
         var table = new BaseTable(operations, "sdk-retained-closure");
@@ -76,7 +82,9 @@ public final class MixedIcebergOssSdkFixture {
             deletion.setField("id", 3L);
             equalityWriter.write(deletion);
         }
-        table.newRowDelta().addDeletes(deleteWriter.toDeleteFile()).addDeletes(equalityWriter.toDeleteFile()).commit();
+        var delta = table.newRowDelta().addDeletes(deleteWriter.toDeleteFile()).addDeletes(equalityWriter.toDeleteFile());
+        declarations.forEach(delta::set);
+        delta.commit();
         var snapshot = table.currentSnapshot();
 
         String unretainedUri = root + "/data/unretained-later.parquet";

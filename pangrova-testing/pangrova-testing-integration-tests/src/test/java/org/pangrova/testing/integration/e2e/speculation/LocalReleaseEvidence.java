@@ -37,7 +37,7 @@ enum LocalReleaseEvidence {
     }
 
     /** Install registration evidence only; this does not qualify a planning or Native role. */
-    static List<String> signedExternalIcebergRegistration(Path root, LocalRuntimeArtifacts artifacts,
+    static List<String> signedExternalIcebergRegistration(PreparedSigner signer, LocalRuntimeArtifacts artifacts,
             String source, byte[] inventory, byte[] canonicalInventory, Path measuredReport,
             ArtifactIdentity artifact, int observationBytes) throws Exception {
         if (observationBytes < 2 || observationBytes > 2 * ExternalTableMetadataFormat.MAX_OBSERVATION_BYTES
@@ -45,6 +45,7 @@ enum LocalReleaseEvidence {
                 || canonicalInventory.length > MAX_EXTERNAL_INVENTORY_BYTES) {
             throw new IllegalArgumentException("Invalid bounded external Iceberg fixture evidence");
         }
+        Path root = signer.key().getParent();
         Path protectedRoot = Files.createDirectory(root.resolve("protected-inventory"),
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))).toRealPath();
         String inventorySha = Sha256Digests.sha256Hex(canonicalInventory);
@@ -61,7 +62,8 @@ enum LocalReleaseEvidence {
                 """.formatted(cohort.name(), artifact.serviceArtifactSha256(), artifact.loaderClosureSha256(),
                 LocalRuntimeArtifacts.hash(measuredReport), inventorySha));
         Path budget = Files.writeString(root.resolve("observation-budget"), Integer.toString(observationBytes));
-        var arguments = new ArrayList<>(EXTERNAL_METADATA.signedArguments(root, artifacts, source, cohort.name(),
+        var arguments = new ArrayList<>(EXTERNAL_METADATA.signedArguments(signer, artifacts, source,
+                role -> cohort.name(),
                 Map.of(cohort.role(), report), inventory));
         arguments.addAll(List.of("--external-metadata-observation-budget", budget.toString(),
                 "--external-iceberg-inventory-directory", protectedRoot.toString()));

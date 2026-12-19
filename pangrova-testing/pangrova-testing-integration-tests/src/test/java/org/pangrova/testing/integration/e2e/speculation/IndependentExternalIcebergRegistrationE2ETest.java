@@ -99,7 +99,10 @@ class IndependentExternalIcebergRegistrationE2ETest extends ContainerTestBase {
                 route.endpoint(), route.region(), Map.of("access-key-id", ACCESS, "secret-access-key", SECRET),
                 route.options());
         var staging = new MixedIcebergOssSdkFixture.StagedFileIO(directory.resolve("sdk-seed"), TABLE_ROOT);
-        var seed = MixedIcebergOssSdkFixture.publishSnapshot(staging, provider.accessor(location.profile()), location);
+        var declarations = org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec.encode(
+                org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec.decode(Map.of()));
+        var seed = MixedIcebergOssSdkFixture.publishSnapshot(staging, provider.accessor(location.profile()), location,
+                declarations);
         var measured = ExternalIcebergRegistrationEvidence.measure(artifacts, descriptor, key, seed, provider,
                 FIXTURE_ENV, directory.resolve("exact-oss-measurements.json"));
         var registry = readOnlyRegistry(db, deployment);
@@ -128,10 +131,64 @@ class IndependentExternalIcebergRegistrationE2ETest extends ContainerTestBase {
             assertThat(request.query()).isEqualTo("versionId=" + member.revision().versionId());
         }));
 
-        processes.restartStageCoordinatorKeepingWorkers(() -> {});
+        var plan = ExternalIcebergRegistrationEvidence.plan(artifacts, descriptor, original, measured, seed,
+                staging, directory);
+        processes.restartForExternalIcebergRead(plan, ca.root());
         var reopened = readOnlyRegistry(processes.metadataDataSource(), deployment).externalTableMetadata()
                 .selectReadClosure(key, seed.snapshotId()).orElseThrow();
         assertThat(reopened).isEqualTo(original);
+
+        wire.clearRequests();
+        String sql = "SELECT id, label FROM " + CATALOG + ".db.events";
+        var read = processes.query(sql, ResultProtocol.GRPC_TLS);
+        assertThat(IndependentLocalProcesses.outputRows(read.output())).containsExactly(List.of("1", "row-1"));
+        try (var connection = processes.openJdbc(); var statement = connection.createStatement();
+                var rows = statement.executeQuery(sql)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isEqualTo(1L);
+            assertThat(rows.getString(2)).isEqualTo("row-1");
+            assertThat(rows.next()).isFalse();
+        }
+        verifyBoundReads(processes);
+        assertThat(wire.requests()).allSatisfy(request -> assertThat(request.method()).isIn("HEAD", "GET"));
+        for (var uri : List.of(seed.dataUri(), seed.deleteUri(), seed.equalityUri())) {
+            var revision = seed.receipts().get(uri);
+            assertThat(wire.requests()).anySatisfy(request -> {
+                assertThat(request.method()).isEqualTo("GET");
+                assertThat(request.authorization()).isEqualTo("NATIVE_OSS_PRESIGNED");
+                assertThat(request.bytes()).isPositive();
+                assertThat(request.path()).endsWith("/" + revision.objectKey());
+                assertThat(request.query()).isEqualTo("versionId=" + revision.versionId());
+            });
+        }
+        org.slf4j.LoggerFactory.getLogger(getClass()).info(
+                "External Iceberg REGISTER={} SELECT={} snapshot={} registration={} split={}",
+                receipt.queryId(), read.queryId(), seed.snapshotId(), original.registrationSha256(),
+                LocalRuntimeArtifacts.hash(plan.planningReport()));
+    }
+
+    private static void verifyBoundReads(IndependentLocalProcesses processes) throws Exception {
+        // All physical rows, including the newer unregistered id 99, match this predicate.
+        String sql = "SELECT id FROM " + CATALOG + ".db.events WHERE id >= ?";
+        List<Object> bindings = List.of(1L);
+        long deadline = System.currentTimeMillis() + java.time.Duration.ofMinutes(1).toMillis();
+        String queryId;
+        try (var http = processes.coordinatorClientBuilder().build()) {
+            var result = http.beginQuery(sql, bindings, Map.of());
+            queryId = result.submission().queryId();
+            try (var rows = http.openResult(ProcessQueryResults.awaitResult(result, deadline), deadline)) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.value(0)).isEqualTo(1L);
+                assertThat(rows.next()).isFalse();
+            }
+        }
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python != null) {
+            var installed = processes.verifyInstalledSqlBinding(Path.of(python), sql, bindings, 1L);
+            assertThat(installed).isNotBlank().isNotEqualTo(queryId);
+            org.slf4j.LoggerFactory.getLogger(IndependentExternalIcebergRegistrationE2ETest.class)
+                    .info("External Iceberg bound reads HTTP={} Python={}", queryId, installed);
+        }
     }
 
     private static String literal(String value) {
