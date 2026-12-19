@@ -92,7 +92,8 @@ class WorkerCdcTaskDispatcherTest {
             @Override
             public WorkerInfo selectForCdc(String tenantId, long fixedBytes) {
                 assertThat(tenantId).isEqualTo("tenant-a");
-                assertThat(fixedBytes).isEqualTo(originalSdk ? 0L : 1_048_576L);
+                // Fixed placement must cover both the Native and JVM reservations.
+                assertThat(fixedBytes).isEqualTo(originalSdk ? 0L : 1_048_576L + 1_048_576L);
                 return WorkerSelector.super.selectForCdc(tenantId, fixedBytes);
             }
 
