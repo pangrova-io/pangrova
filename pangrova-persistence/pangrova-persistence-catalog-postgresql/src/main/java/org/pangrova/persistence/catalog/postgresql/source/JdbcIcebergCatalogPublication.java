@@ -5,7 +5,6 @@ import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.text.Utf8Order;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
-import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.catalog.IcebergCompactionTerminalEvidence;
 import org.pangrova.common.json.CanonicalJsonMapper;
@@ -100,8 +99,10 @@ final class JdbcIcebergCatalogPublication {
         Map<String, Receipt> receipts() { return retainedReceipts(inventory); }
     }
 
+    static final String SETTLEMENT_DOMAIN = "pangrova-iceberg-compaction-physical-settlement-v1";
+
     static CompactionInput compactionInput(Connection c, IcebergCompactionAdmission.PublicationInput input,
-            JdbcIcebergRetainedSnapshots.AcceptedParent selected, CompactionMaintenance.SettlementSource settlements,
+            JdbcIcebergRetainedSnapshots.AcceptedParent selected, JdbcCompactionSettlement.Expected settlements,
             boolean requireVerifiedMetadata) throws SQLException {
         var reference = input.original().admission();
         var parentHeader = reference.parent();
@@ -121,7 +122,7 @@ final class JdbcIcebergCatalogPublication {
                 Optional.of(new JdbcCompactionSettlement.Physical(scope,
                         id -> IcebergCompactionAdmission.stageResultUri(scope.tableRoot(), id),
                         IcebergCompactionAdmission::isDeleteAwareReference)),
-                "Iceberg", "pangrova-iceberg-compaction-physical-settlement-v1", verified -> {
+                "Iceberg", SETTLEMENT_DOMAIN, verified -> {
                     var result = verified.result();
                     results.add(result.object().uri());
                     inventory.add(new Member(result.reservation(), verified.fingerprint(),
@@ -532,7 +533,7 @@ final class JdbcIcebergCatalogPublication {
 
     /** Historical observation only: the persisted original complete physical settlement must match exactly. */
     static IcebergCompactionTerminalEvidence replayCompaction(Connection c,
-            IcebergCompactionAdmission.PublicationInput input, CompactionMaintenance.SettlementSource settlements,
+            IcebergCompactionAdmission.PublicationInput input, JdbcCompactionSettlement.Expected settlements,
             IcebergCatalogPublication.Request request) throws SQLException {
         var plan = input.original().admission().plan();
         var accepted = accepted(c, plan.fingerprint());
@@ -547,7 +548,7 @@ final class JdbcIcebergCatalogPublication {
                 Optional.of(new JdbcCompactionSettlement.Physical(scope,
                         id -> IcebergCompactionAdmission.stageResultUri(scope.tableRoot(), id),
                         IcebergCompactionAdmission::isDeleteAwareReference)),
-                "Iceberg", "pangrova-iceberg-compaction-physical-settlement-v1");
+                "Iceberg", SETTLEMENT_DOMAIN);
         try (var query = c.prepareStatement("""
                 SELECT version_after FROM table_control_maintenance_run
                 WHERE run_id=? AND state='SUCCEEDED' AND version_before=?

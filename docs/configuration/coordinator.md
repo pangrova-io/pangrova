@@ -367,6 +367,12 @@ status, exception class and failing code location. HTTP 400 indicates an
 invalid control frame. HTTP 409 indicates that the original operation failed.
 Neither response permits replaying a write. Error bodies are empty.
 
+For Iceberg and Lance, the Coordinator reads the settled pages and
+receipts before locking the maintenance lease for publication. It then
+rechecks the ordered pages, receipts and physical evidence in PostgreSQL.
+The two sequences must match. This lets the reader renew its lease without
+waiting on its own publication transaction.
+
 Publication and physical drain are separate from stage completion. The Worker
 retains the exact completed stage inventory before retiring its execution handle.
 Both ordinary completion and explicit successful retirement acknowledge that

@@ -13,12 +13,24 @@ import java.util.Optional;
 final class JdbcLanceCompactionSettlement {
     private JdbcLanceCompactionSettlement() {}
 
+    private static final String DOMAIN = "pangrova-lance-compaction-settlement-v1";
+
+    static JdbcCompactionSettlement.Expected capture(CompactionPlan plan,
+            CompactionMaintenance.SettlementSource settlements) {
+        return JdbcCompactionSettlement.capture(plan, pageVisitor -> settlements.visit(page -> {
+            if (page.receipts().isEmpty()) {
+                throw new IllegalArgumentException("Lance finalization requires its original finite settled pages");
+            }
+            pageVisitor.accept(page);
+        }), DOMAIN);
+    }
+
     static String requireComplete(Connection connection, CompactionPlan plan,
-            CompactionMaintenance.SettlementSource settlements, Optional<CatalogObjectMembership.Scope> physical)
-            throws SQLException {
+            JdbcCompactionSettlement.Expected settlements, Optional<CatalogObjectMembership.Scope> physical,
+            java.util.function.Consumer<JdbcSettledMaintenanceStageObjects.Verified> verified) throws SQLException {
         return JdbcCompactionSettlement.requireComplete(connection, plan, settlements,
                 physical.map(scope -> new JdbcCompactionSettlement.Physical(scope,
                         id -> LanceCompactionAuthority.stageResultUri(scope.tableRoot(), id))),
-                "Lance", "pangrova-lance-compaction-settlement-v1");
+                "Lance", DOMAIN, verified);
     }
 }

@@ -141,7 +141,33 @@ class JdbcLanceCompactionReservationIntegrationTest {
         var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
         assertThat(base.reference().membershipId()).isEqualTo(original.membershipId());
         var admission = new LanceCompactionAuthority.Admission(principal, plan, base);
-        var reservation = catalog.reservePublication(admission, settlement);
+        CompactionMaintenance.SettlementSource altered = visitor -> settlement.visit(page -> {
+            var receipt = page.receipts().get(0);
+            var changed = new CompactionStage.Receipt(receipt.identity(), receipt.outputInventorySha256(),
+                    receipt.receiptReference(), receipt.outputFiles(), receipt.outputBytes() + 1);
+            visitor.accept(new CompactionMaintenance.Settlement(page.page(), List.of(changed)));
+        });
+        assertThatThrownBy(() -> catalog.reservePublication(admission, altered))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("differs from original receipt");
+        var reservation = catalog.reservePublication(admission, visitor -> {
+            // Replay checkpoints renew the lease through a separate connection. Fail immediately
+            // if publication already holds a conflicting lock instead of waiting for lease expiry.
+            try (var connection = source.getConnection();
+                    var query = connection.prepareStatement(
+                            "SELECT holder_id FROM distributed_lease WHERE lease_key=? FOR UPDATE NOWAIT")) {
+                connection.setAutoCommit(false);
+                query.setString(1, "table-maintenance:" + table);
+                try (var row = query.executeQuery()) {
+                    assertThat(row.next()).isTrue();
+                    assertThat(row.getString(1)).isEqualTo(holder);
+                }
+                connection.commit();
+            } catch (SQLException failure) {
+                throw new AssertionError("Lease renewal blocked during settlement replay", failure);
+            }
+            settlement.visit(visitor);
+        });
         assertThat(reservation.executionId()).isEqualTo(runId.toString());
         assertThat(reservation.base().version()).isEqualTo(2);
         assertThat(reservation.baseSnapshot().orElseThrow().membershipId()).isEqualTo(original.membershipId());

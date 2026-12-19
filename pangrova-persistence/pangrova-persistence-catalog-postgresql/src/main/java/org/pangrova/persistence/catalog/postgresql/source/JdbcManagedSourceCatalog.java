@@ -990,6 +990,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var reservation = dispatch.reservation();
         var request = dispatch.request();
         var expected = currentOwner.apply(reservation.executionId());
+        var captured = JdbcLanceCompactionSettlement.capture(admission.plan(), settlements);
         return transaction(connection -> {
             requireExecutionOwner(connection, expected);
             JdbcLanceCompactionTerminal.lock(connection, request.run().runId());
@@ -1010,7 +1011,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var fingerprint = lease.digest(request, admission, metadata.identity(), original, dispatch.profile());
             var exact = JdbcLanceFinalizationInvocations.requireIssued(connection, reservation, expected, lease,
                     dispatch.privateEndpoint().toASCIIString(), hex.parseHex(fingerprint), issued);
-            var groups = reopenedLanceSettlements(connection, dispatch, settlements, scope);
+            var groups = reopenedLanceSettlements(connection, dispatch, captured, scope);
             var generated = groups.stream().flatMap(group -> group.data().stream())
                     .map(JdbcManagedSourceCatalog::member)
                     .sorted((left, right) -> Utf8Order.compareUnsigned(left.uri(), right.uri()))
@@ -1037,6 +1038,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var admission = dispatch.admission();
         var reservation = dispatch.reservation();
         var expected = currentOwner.apply(reservation.executionId());
+        var captured = JdbcLanceCompactionSettlement.capture(admission.plan(), adoption.settlements());
         return transaction(connection -> {
             AuthorizationTransactionGate.lockPublication(connection);
             requireExecutionOwner(connection, expected);
@@ -1047,14 +1049,14 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             JdbcLanceCompactionTerminal.lock(connection, admission.plan().run().runId());
             var accepted = compactionFingerprint(connection, reservation.base(), reservation.fingerprint());
             if (accepted.isPresent()) {
-                return replayLanceFinalization(connection, adoption, accepted.orElseThrow());
+                return replayLanceFinalization(connection, adoption, captured, accepted.orElseThrow());
             }
             requireOriginalLanceAssignment(connection, dispatch);
             var original = requireOriginalCompactionSource(connection, admission, expected);
             requireFinalCompactionReservation(connection, reservation, expected, original);
             JdbcCatalogMaintenanceFence.requirePlanningCurrent(connection, deployment, dispatch.request(), expected);
             var exactScope = originalCompactionScope(connection, original);
-            var settlements = reopenedLanceSettlements(connection, dispatch, adoption.settlements(), exactScope);
+            var settlements = reopenedLanceSettlements(connection, dispatch, captured, exactScope);
             var retained = finalizationSource(connection, dispatch, original.reference());
             var publication = lockedFinalPublication(connection, admission, reservation, exactScope,
                     retained.btreeContributor().isPresent());
@@ -1087,7 +1089,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     private SourceSnapshot replayLanceFinalization(Connection connection,
-            LanceCompactionAuthority.FinalizationAdoption adoption, SourceSnapshot accepted) throws SQLException {
+            LanceCompactionAuthority.FinalizationAdoption adoption, JdbcCompactionSettlement.Expected captured,
+            SourceSnapshot accepted) throws SQLException {
         var dispatch = adoption.dispatch();
         var reservation = dispatch.reservation();
         var admission = dispatch.admission();
@@ -1102,7 +1105,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 source.btreeContributor().isPresent());
         var observer = requireJoinedFinalObserver(connection, adoption, dispatch.lease().owner(), source, publication);
         var proof = reconcileFinalObservation(adoption, source, publication,
-                reopenedLanceSettlements(connection, dispatch, adoption.settlements(), exactScope),
+                reopenedLanceSettlements(connection, dispatch, captured, exactScope),
                 observer.issuance());
         JdbcLanceCompactionTerminal.requireReplay(connection, adoption, accepted, observer.issuance(),
                 observer.joined().orElseThrow(), proof);
@@ -1122,30 +1125,18 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     private static List<Settled> reopenedLanceSettlements(Connection connection,
             LanceCompactionAuthority.FinalizationDispatch dispatch,
-            CompactionMaintenance.SettlementSource settlements, CatalogObjectMembership.Scope scope)
-            throws SQLException {
+            JdbcCompactionSettlement.Expected captured, CatalogObjectMembership.Scope scope) throws SQLException {
         var admission = dispatch.admission();
-        var pages = new ArrayList<CompactionMaintenance.Settlement>();
-        int[] groups = {0};
-        settlements.visit(page -> {
-            groups[0] = Math.addExact(groups[0], page.receipts().size());
-            if (groups[0] > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS || page.receipts().isEmpty()) {
-                throw new IllegalArgumentException("Lance finalization requires its original finite settled pages");
-            }
-            pages.add(page);
-        });
+        var settled = new ArrayList<Settled>();
         String digest = JdbcLanceCompactionSettlement.requireComplete(connection, admission.plan(),
-                pages::forEach, Optional.of(scope));
+                captured, Optional.of(scope), verified -> {
+                    if (settled.size() >= SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
+                        throw new IllegalArgumentException("Lance finalization exceeds its settled group bound");
+                    }
+                    settled.add(verified.settled());
+                });
         if (!admission.fingerprint(digest).equals(dispatch.reservation().fingerprint())) {
             throw new IllegalStateException("Lance compaction settlement differs from its original reservation");
-        }
-        var settled = new ArrayList<Settled>();
-        for (var page : pages) {
-            for (var receipt : page.receipts()) {
-                settled.add(JdbcSettledMaintenanceStageObjects.read(connection, admission.plan(),
-                        page.page().cursor().ordinal(), receipt, scope, LanceCompactionAuthority.stageResultUri(
-                                scope.tableRoot(), receipt.identity().attemptId())));
-            }
         }
         return List.copyOf(settled);
     }
@@ -1309,11 +1300,13 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var key = admission.source().table().key();
         String executionId = plan.run().runId().toString();
         ExecutionAnchor expected = currentOwner.apply(executionId);
+        var captured = JdbcLanceCompactionSettlement.capture(plan, settlements);
         return transaction(connection -> {
             AuthorizationTransactionGate.lockPublication(connection);
             var original = requireOriginalCompactionSource(connection, admission, expected);
-            String settled = JdbcLanceCompactionSettlement.requireComplete(connection, plan, settlements,
-                    physical ? Optional.of(originalCompactionScope(connection, original)) : Optional.empty());
+            String settled = JdbcLanceCompactionSettlement.requireComplete(connection, plan, captured,
+                    physical ? Optional.of(originalCompactionScope(connection, original)) : Optional.empty(),
+                    ignored -> {});
             var reservation = mutationReservation(executionId, original, admission.fingerprint(settled));
             if (!requireExistingCompactionReservation(connection, reservation, expected)) {
                 // Common existing single-version source candidate storage, not the
@@ -1510,6 +1503,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var original = input.original();
         var request = input.request();
         var plan = input.plan();
+        var captured = JdbcCompactionSettlement.capture(input.plan(), settlements,
+                JdbcIcebergCatalogPublication.SETTLEMENT_DOMAIN);
         var expected = currentOwner.apply(plan.run().runId().toString());
         var scope = original.admission().parent().plan().scope();
         var ready = transaction(c -> {
@@ -1517,11 +1512,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var parent = JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, original, request,
                     expected);
             requireIssuedIcebergPlan(c, plan);
-            var seal = JdbcCompactionSettlement.requireComplete(c, plan, settlements,
+            var seal = JdbcCompactionSettlement.requireComplete(c, plan, captured,
                     Optional.of(new JdbcCompactionSettlement.Physical(scope,
                             id -> IcebergCompactionAdmission.stageResultUri(scope.tableRoot(), id),
                         IcebergCompactionAdmission::isDeleteAwareReference)),
-                    "Iceberg", "pangrova-iceberg-compaction-physical-settlement-v1");
+                    "Iceberg", JdbcIcebergCatalogPublication.SETTLEMENT_DOMAIN);
             return new IcebergSettledReference(parent.declaration(), seal);
         });
         return icebergSettledSource(input, expected, ready);
@@ -1559,6 +1554,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var original = input.original();
         var request = input.request();
         var plan = input.plan();
+        var captured = JdbcCompactionSettlement.capture(input.plan(), settlements,
+                JdbcIcebergCatalogPublication.SETTLEMENT_DOMAIN);
         var expected = currentOwner.apply(plan.run().runId().toString());
         var ready = transaction(c -> {
             AuthorizationTransactionGate.lockPublication(c);
@@ -1567,7 +1564,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     expected);
             requireIssuedIcebergPlan(c, plan);
             return new IcebergFinalInput(parent.declaration(),
-                    JdbcIcebergCatalogPublication.compactionInput(c, input, parent, settlements, false));
+                    JdbcIcebergCatalogPublication.compactionInput(c, input, parent, captured, false));
         });
         return icebergFinalSource(input, expected, ready);
     }
@@ -1606,14 +1603,16 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         if (icebergFinalVerifier == NO_ICEBERG_FINAL_PUBLICATION) {
             throw new UnsupportedOperationException("Exact Iceberg final publication SDK is not installed");
         }
+        var captured = JdbcCompactionSettlement.capture(input.plan(), settlements,
+                JdbcIcebergCatalogPublication.SETTLEMENT_DOMAIN);
         var expected = currentOwner.apply(input.plan().run().runId().toString());
         var initial = transaction(c -> {
             AuthorizationTransactionGate.lockPublication(c);
             requireExecutionOwner(c, expected);
             requireIcebergFinalOriginal(c, input);
-            var replay = JdbcIcebergCatalogPublication.replayCompaction(c, input, settlements, request);
+            var replay = JdbcIcebergCatalogPublication.replayCompaction(c, input, captured, request);
             if (replay != null) return new IcebergFinalDecision(null, replay);
-            return new IcebergFinalDecision(icebergFinalInput(c, input, settlements, expected), null);
+            return new IcebergFinalDecision(icebergFinalInput(c, input, captured, expected), null);
         });
         if (initial.replay() != null) return initial.replay();
         var verified = icebergFinalVerifier.verify(icebergFinalSource(input, expected, initial.before()), settlements,
@@ -1633,9 +1632,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     if (!row.next()) throw new IllegalStateException("Original Iceberg maintenance run is absent");
                 }
             }
-            var replay = JdbcIcebergCatalogPublication.replayCompaction(c, input, settlements, request);
+            var replay = JdbcIcebergCatalogPublication.replayCompaction(c, input, captured, request);
             if (replay != null) return replay;
-            var current = icebergFinalInput(c, input, settlements, expected);
+            var current = icebergFinalInput(c, input, captured, expected);
             if (!current.equals(initial.before())) {
                 throw new IllegalStateException("Iceberg verified final metadata or original settlement changed");
             }
@@ -1656,7 +1655,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     private IcebergFinalInput icebergFinalInput(Connection c, IcebergCompactionAdmission.PublicationInput input,
-            CompactionMaintenance.SettlementSource settlements, ExecutionAnchor expected) throws SQLException {
+            JdbcCompactionSettlement.Expected settlements, ExecutionAnchor expected) throws SQLException {
         var parent = JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, input.original(),
                 input.request(), expected);
         requireIssuedIcebergPlan(c, input.plan());
