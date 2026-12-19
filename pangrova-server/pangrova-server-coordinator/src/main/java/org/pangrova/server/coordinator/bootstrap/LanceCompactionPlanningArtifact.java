@@ -77,11 +77,13 @@ public final class LanceCompactionPlanningArtifact {
     private final WorkerPlanner nativePlanner;
     private final LanceRecordedPlanningRuns originalRuns;
     private final GrantSource grants;
+    private final boolean indexed;
 
     /** Composes only the installed original catalog and authenticated Worker planning routes. */
-    public LanceCompactionPlanningArtifact(ConnectorServiceAccess inventory, Map<String, String> resolved,
+    LanceCompactionPlanningArtifact(ConnectorServiceAccess inventory, Map<String, String> resolved,
             LanceQualifiedFinalization finalization, WorkerPlanner nativePlanner, GrantSource grants,
-            LanceRecordedPlanningRuns originalRuns) {
+            LanceRecordedPlanningRuns originalRuns, LanceCoordinatorRoleEvidence evidence) {
+        this.indexed = evidence.indexed();
         this.inventory = Objects.requireNonNull(inventory);
         this.resolved = Map.copyOf(resolved);
         this.finalization = Objects.requireNonNull(finalization);
@@ -107,7 +109,7 @@ public final class LanceCompactionPlanningArtifact {
                     ? authority.reopenOriginalOssMaintenanceSource(new LanceCompactionAuthority.OssMaintenanceSource(
                             request.key(), request.table(), request.run().versionBefore())).snapshot()
                     : catalog.snapshot(catalog.load(request.key()).orElseThrow());
-            var admission = new LanceCompactionAuthority.PlanningAdmission(request, original);
+            var admission = new LanceCompactionAuthority.PlanningAdmission(request, original, indexed);
             var retained = authority.openPlanningSource(admission);
             var locator = LanceRecordedPlanningCommand.from(request, retained, profile);
             LanceOrdinaryPlanResult.Prepared actual;

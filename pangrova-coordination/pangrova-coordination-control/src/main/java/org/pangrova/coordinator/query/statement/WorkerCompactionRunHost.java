@@ -373,7 +373,7 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
         private final Limits limits;
         private final ReentrantLock lock = new ReentrantLock();
         private final CompactionRunWakeup progress = new CompactionRunWakeup();
-        private final Instant deadline;
+        private volatile Instant deadline;
         private LeaseEntry lease;
         private MaintenanceLeaseGuard guard;
         private ExecutionAnchor anchor;
@@ -506,6 +506,11 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
                         target.security().getTenantId()).orElseThrow(() ->
                                 new IllegalStateException("Could not reserve original compaction execution"))
                         .anchor();
+                // The recorded planner seals the persisted deadline against this exact grant.
+                // A later heartbeat must never extend that original authorization.
+                if (target.recordedPlannerRequired && deadline.isAfter(anchor.expiresAt())) {
+                    deadline = Instant.ofEpochMilli(anchor.expiresAt().toEpochMilli());
+                }
             }
             guard = new MaintenanceLeaseGuard(leases, lease, leaseTtl);
             guard.requireHeld();

@@ -259,14 +259,8 @@ public final class LanceRecordedCompactionDeployment {
     static CoordinatorCompactionDeployment compose(CoordinatorCompactionDeployment base,
             LanceCoordinatorRoleEvidence evidence, List<Catalog> catalogs, Runtime runtime,
             PrivateTransport transport, StageAdmission stages) {
-        return compose(base, evidence.planning(), evidence.finalization(), catalogs, runtime, transport, stages);
-    }
-
-    /** Contributes the exact Lance planning policy and reverse role to the existing deployment coordinator. */
-    public static CoordinatorCompactionDeployment compose(CoordinatorCompactionDeployment base,
-            TrustedLanceRecordedPlanningCoordinatorRelease planning,
-            TrustedLanceFinalizationCoordinatorRelease finalization, List<Catalog> catalogs,
-            Runtime runtime, PrivateTransport transport, StageAdmission stages) {
+        var planning = evidence.planning();
+        var finalization = evidence.finalization();
         var provider = LanceCoordinatorRoleEvidence.provider(planning, finalization);
         var planner = planning.workers().get(0).verified();
         var publisher = finalization.workers().get(0).verified();
@@ -296,7 +290,7 @@ public final class LanceRecordedCompactionDeployment {
                             throw new IllegalStateException("Lance publisher no longer owns the original planning run");
                         }
                         return grants;
-                    }, runs);
+                    }, runs, evidence);
             var original = catalog.planner.apply(artifact);
             if (scopes.putIfAbsent(catalog.scope, original) != null) {
                 throw new IllegalArgumentException("Duplicate exact Lance planning catalog");

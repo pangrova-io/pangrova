@@ -188,6 +188,11 @@ deployment must authorize that catalog, tenant and Worker fleet. An absent
 seal or deployment prevents a rewrite. Managed Blob and realtime event
 tables are outside this route.
 
+The Coordinator limits the run to the earlier of the configured timeout
+and the initial execution lease expiry. Renewals do not extend that deadline.
+When the signed producer and observer qualify for BTree remapping, planning
+requires the accepted BTree coverage for the exact source snapshot.
+
 ### Replacing all rows on versioned S3
 
 For an ordinary scalar table, use `INSERT OVERWRITE` with a complete set of

@@ -147,6 +147,29 @@ class WorkerCompactionRunHostTest {
     }
 
     @Test
+    void recordedPlanningPersistsTheInitialOwnerBoundBeforeOpeningThePlanner() {
+        WorkerCompactionRunHost.RecordedPlanner planner = (request, current) -> {
+            current.run();
+            throw new IllegalStateException("planner stopped after admission");
+        };
+        try (var fixture = new HostFixture(Clock.systemUTC(), Optional.of(planner))) {
+            var ordinary = target(fixture.history, new AtomicInteger(), true, false);
+            var catalog = ordinary.catalog().toBuilder().setConfigurationFingerprint(
+                    org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[] {1})).build();
+            var candidate = new WorkerCompactionRunHost.Target(ordinary.table(), ordinary.operation(),
+                    ordinary.mode(), ordinary.version(), ordinary.physical(), catalog,
+                    ordinary.security(), ordinary.connector(), true, () -> {});
+            assertThatThrownBy(() -> fixture.host.execute(candidate))
+                    .hasMessage("planner stopped after admission");
+            var pending = fixture.history.findPendingWorkerCompaction(candidate.table().tableId()).orElseThrow();
+            var owner = fixture.coordination.requireExecutionAnchor(pending.runId().toString());
+            var admitted = WorkerCompactionRunAdmission.reopen(pending).deadline();
+            assertThat(admitted).isAfter(owner.acquiredAt()).isBeforeOrEqualTo(owner.expiresAt());
+            assertThat(admitted).isBeforeOrEqualTo(owner.acquiredAt().plusSeconds(5));
+        }
+    }
+
+    @Test
     void optionalCandidateWithoutOriginalRecordedPlannerKeepsTheGuardedConnectorPath() {
         try (var fixture = new HostFixture()) {
             var ordinary = target(fixture.history, new AtomicInteger(), true, false);
@@ -424,6 +447,10 @@ class WorkerCompactionRunHostTest {
         }
 
         HostFixture(Clock clock) {
+            this(clock, Optional.empty());
+        }
+
+        HostFixture(Clock clock, Optional<WorkerCompactionRunHost.RecordedPlanner> planner) {
             coordination.start("coordinator");
             var receiver = new TaskStatusReceiver(TaskStatusReceiverContext.withoutSpeculation(
                     control.queries(), control.tracker(), control.workers(), new InMemoryWriteCommitJournal()));
@@ -435,8 +462,19 @@ class WorkerCompactionRunHostTest {
             var limits = new WorkerCompactionRunHost.Limits(new CompactionPlan.Budget(4, 65536, 8, 4096, 4096, 4, 4096),
                     Duration.ofSeconds(30), 2, 2, Duration.ofMillis(100), Duration.ofMillis(1));
             var authorities = new WorkerCompactionRunHost.Authorities(coordination, leases, history, "coordinator");
-            host = new WorkerCompactionRunHost(coordinator, authorities, target -> Optional.of(limits),
-                    clock, Duration.ofSeconds(30), 1);
+            var policy = new WorkerCompactionRunHost.Policy() {
+                @Override
+                public Optional<WorkerCompactionRunHost.Limits> qualify(WorkerCompactionRunHost.Target target) {
+                    return Optional.of(limits);
+                }
+
+                @Override
+                public Optional<WorkerCompactionRunHost.RecordedPlanner> recordedPlanner(
+                        WorkerCompactionRunHost.Target target) {
+                    return planner;
+                }
+            };
+            host = new WorkerCompactionRunHost(coordinator, authorities, policy, clock, Duration.ofSeconds(30), 1);
             var owner = new ControlledTableMaintenance(new CatalogRegistry(memoryTableStores(), null),
                     history, leases, "coordinator", new OtelExecutionTraceContextFactory());
             owner.installWorkerCompaction(host);
