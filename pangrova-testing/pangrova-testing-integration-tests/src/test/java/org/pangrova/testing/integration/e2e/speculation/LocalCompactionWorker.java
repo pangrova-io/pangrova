@@ -11,14 +11,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Test-only launch description for the two actual packaged Lance compaction Workers. */
-record LocalLanceCompactionWorker(List<String> arguments, Map<String, Object> settings) {
-    LocalLanceCompactionWorker {
+/** Test-only launch description for the packaged compaction Workers. */
+record LocalCompactionWorker(List<String> arguments, Map<String, Object> settings) {
+    LocalCompactionWorker {
         arguments = List.copyOf(arguments);
         settings = Map.copyOf(settings);
     }
 
-    static LocalLanceCompactionWorker prepare(Path root, Path coordinator, Path coordinatorLeaf, Path rootCa,
+    static LocalCompactionWorker prepare(Path root, Path coordinator, Path coordinatorLeaf, Path rootCa,
             Path token, URI origin, int taskTlsPort, boolean producer, long indexedSpillBytes) throws IOException {
         if (!"https".equals(origin.getScheme()) || origin.getHost() == null || origin.getPort() <= 0
                 || taskTlsPort <= 0 || taskTlsPort > 65535
@@ -34,21 +34,35 @@ record LocalLanceCompactionWorker(List<String> arguments, Map<String, Object> se
         args.addAll(roleArguments(cwd, "finalizer",
                 producer ? "lance-producer-release.json" : "lance-observer-release.json",
                 coordinator, coordinatorLeaf));
-        var settings = new LinkedHashMap<String, Object>();
+        var settings = settings(cwd.resolve(producer ? "producer-drafts" : "observer-drafts"),
+                rootCa, token, origin, "lance-ordinary");
         settings.put("worker.copy.task-tls-port", taskTlsPort);
-        settings.put("worker.compaction.stage.enabled", true);
-        settings.put("worker.compaction.stage.roles", "lance-ordinary");
-        settings.put("worker.compaction.stage.control-origin", origin.toString());
-        settings.put("worker.compaction.stage.root-ca", rootCa.toRealPath().toString());
-        settings.put("worker.compaction.stage.peer-credential-file", token.toRealPath().toString());
-        settings.put("worker.compaction.stage.directory",
-                Files.createDirectories(cwd.resolve(producer ? "producer-drafts" : "observer-drafts")).toString());
         if (indexedSpillBytes > 0) {
             settings.put("worker.compaction.lance-indexed-finalizer.spill-directory",
                     Files.createDirectories(cwd.resolve("producer-indexed-spill")).toString());
             settings.put("worker.compaction.lance-indexed-finalizer.spill-bytes", indexedSpillBytes);
         }
-        return new LocalLanceCompactionWorker(args, settings);
+        return new LocalCompactionWorker(args, settings);
+    }
+
+    static LocalCompactionWorker paimon(Path directory, Path rootCa, Path token, URI origin)
+            throws IOException {
+        var drafts = Files.createDirectories(directory.resolve("write"));
+        return new LocalCompactionWorker(List.of("--paimon-write-drafts", drafts.toString()),
+                settings(directory.resolve("compact"), rootCa, token, origin, "paimon"));
+    }
+
+    private static Map<String, Object> settings(Path directory, Path rootCa, Path token, URI origin,
+            String role) throws IOException {
+        var settings = new LinkedHashMap<String, Object>();
+        settings.put("worker.compaction.stage.enabled", true);
+        settings.put("worker.compaction.stage.roles", role);
+        settings.put("worker.compaction.stage.control-origin", origin.toString());
+        settings.put("worker.compaction.stage.root-ca", rootCa.toRealPath().toString());
+        settings.put("worker.compaction.stage.peer-credential-file", token.toRealPath().toString());
+        settings.put("worker.compaction.stage.directory",
+                Files.createDirectories(directory).toString());
+        return settings;
     }
 
     private static List<String> roleArguments(Path root, String role, String manifest,

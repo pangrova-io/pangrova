@@ -224,13 +224,13 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         }
     }
 
-    private static GenericContainer<?> minioFixture() {
+    static GenericContainer<?> minioFixture() {
         return MinioContainer.create().withExposedPorts(9000)
                 .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
                 .withCommand("server", "/data");
     }
 
-    private static URI startVersionedMinio(GenericContainer<?> minio) {
+    static URI startVersionedMinio(GenericContainer<?> minio) {
         minio.start();
         var endpoint = URI.create("http://" + minio.getHost() + ":" + minio.getMappedPort(9000));
         try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
@@ -243,7 +243,7 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         return endpoint;
     }
 
-    private static void declarePaimonCatalog(IndependentLocalProcesses processes, URI endpoint) throws Exception {
+    static void declarePaimonCatalog(IndependentLocalProcesses processes, URI endpoint) throws Exception {
         processes.command("CREATE CATALOG lake WITH ('connector'='paimon','metastore'='pangrova',"
                 + "'warehouse'='s3://fixture-bucket/warehouse','native.storage.s3.endpoint'='" + endpoint + "',"
                 + "'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"

@@ -262,6 +262,14 @@ uses version `1` and requires each of the following top-level entries:
 | `catalogs[]` | `name`, `incarnation`, `revision`, `configurationSha256`, `tenant` |
 | `workers[]` | `workerId`, `admissionDomainId`, `incarnationId`, `credentialFile`, `tenants`, `cpuSlots`, `heapBytes`, `spoolBytes`, `readBytes`, `writeBytes` |
 
+For ordinary fixed primary keys, plan for the complete bucket. The working set
+is the greater of physical input bytes and the number of input files times
+the SDK target file size. Two small files at a 256 MiB target therefore need
+at least 512 MiB in both `maxWorkingSetBytesPerGroup` and the Worker
+`heapBytes` grant. Leave JVM headroom beyond that grant. Provision the
+object-store read budget separately for input and metadata. An undersized
+group budget rejects the plan before dispatch.
+
 For fixed-bucket Paimon merge-on-write compaction, set `mowCatalogs` in the
 Paimon manifest. In a mixed deployment, use `paimon.mowCatalogs`. Each entry
 contains a `catalog` copied exactly from `catalogs` and a nonempty `workers`

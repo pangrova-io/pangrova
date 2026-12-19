@@ -16,6 +16,7 @@ import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.query.statement.LanceCompactionPeerIdentity;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.server.coordinator.bootstrap.LanceIndexedCompactionFixtureManifest;
+import org.pangrova.server.coordinator.bootstrap.PaimonCompactionFixtureManifest;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain;
 import org.pangrova.server.coordinator.bootstrap.RealtimeEventQualificationMain;
@@ -102,8 +103,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private CoordinatorQualification coordinatorQualification;
     private boolean canonicalFrozenStageCoordinator;
     private List<String> stageWorkerReleaseArguments = List.of();
-    private Map<String, LocalLanceCompactionWorker> lanceCompactionWorkers = Map.of();
-    private Path lanceCompactionManifest;
+    private Map<String, LocalCompactionWorker> compactionWorkers = Map.of();
+    private Path compactionManifest;
+    private boolean paimonCompaction;
+    private String compactionProvider;
     private String artifactRoot;
     private Path ossQualificationCa;
     private Path externalRegistrationTrustStore;
@@ -520,8 +523,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     private void restartIndexWorkers(List<String> args) throws Exception {
         stopWorkers();
-        lanceCompactionWorkers = Map.of();
-        lanceCompactionManifest = null;
+        compactionWorkers = Map.of();
+        compactionManifest = null;
         var workerArgs = new ArrayList<>(args);
         workerArgs.add("--dataset-coordinator-artifact");
         workerArgs.add(artifacts.roleArtifact("coordinator").toString());
@@ -530,6 +533,50 @@ final class IndependentLocalProcesses implements AutoCloseable {
         startWorker(workerId(2));
         coordinatorReleaseArguments = args;
         enrollOrdinaryWorkers();
+    }
+
+    void enrollPaimonCompaction(String catalog, Path report) throws Exception {
+        var binding = CatalogExecutionBindingFactory.from(new PostgresCatalogDeploymentRepository(
+                metadataDataSource()).getCatalogDescriptor(catalog).orElseThrow());
+        var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(workerId(1)).request().capabilityInventory());
+        var cohort = org.pangrova.protocol.catalog.PaimonOriginalWriteQualification.cohort(
+                binding, ProcessSecurityAuthority.TENANT);
+        var root = Files.createDirectory(workspace.resolve("paimon-issued"));
+        var args = LocalReleaseEvidence.PAIMON_WRITE.signedArguments(root, artifacts,
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), cohort,
+                Map.of(TrustedReleaseRole.PAIMON_ORIGINAL_SDK_WRITE, report), inventory.toByteArray());
+        var workerArgs = new ArrayList<>(args);
+        workerArgs.addAll(List.of("--paimon-write-coordinator-artifact",
+                artifacts.roleArtifact("coordinator").toString()));
+        stopWorkers();
+        workerReleaseArguments = List.copyOf(workerArgs);
+        paimonCompaction = true;
+        int port = availablePort();
+        var origin = URI.create("https://localhost:" + port);
+        var configured = new LinkedHashMap<String, LocalCompactionWorker>();
+        var peers = new ArrayList<PaimonCompactionFixtureManifest.Peer>();
+        for (int index : List.of(1, 2)) {
+            var id = workerId(index);
+            var token = independentCompactionToken("paimon-" + index);
+            configured.put(id, LocalCompactionWorker.paimon(root.resolve(id), tls.root(), token, origin));
+            compactionWorkers = Map.copyOf(configured);
+            startWorker(id);
+            var live = acceptedWorkers.get(id).request();
+            if (!inventory.equals(CapabilityInventoryCodec.decode(live.capabilityInventory()))) {
+                throw new IllegalStateException("Paimon Worker inventory changed after enrollment");
+            }
+            peers.add(new PaimonCompactionFixtureManifest.Peer(id, live.workerExecutionIdentity(), token));
+        }
+        var manifest = PaimonCompactionFixtureManifest.write(root, port, coordinatorIdentity,
+                tls.root(), ProcessSecurityAuthority.TENANT, binding, peers);
+        enrollOrdinaryWorkers(() -> {
+            var coordinatorArgs = new ArrayList<>(args);
+            coordinatorArgs.addAll(List.of("--paimon-write-drafts",
+                    Files.createDirectory(root.resolve("coordinator")).toString()));
+            coordinatorReleaseArguments = List.copyOf(coordinatorArgs);
+            compactionProvider = "paimon-static";
+            compactionManifest = manifest;
+        });
     }
 
     record CompactionPorts(int producer, int observer) {}
@@ -571,10 +618,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         }
         stopWorkers();
         workerReleaseArguments = List.of();
-        lanceCompactionWorkers = Map.of(producer, LocalLanceCompactionWorker.prepare(root, coordinatorArtifact,
+        compactionWorkers = Map.of(producer, LocalCompactionWorker.prepare(root, coordinatorArtifact,
                         coordinatorIdentity.certificateChain(), tls.root(), producerToken, origin, producerPort, true,
                         cohort.indexedSpillBytes()),
-                observer, LocalLanceCompactionWorker.prepare(root, coordinatorArtifact,
+                observer, LocalCompactionWorker.prepare(root, coordinatorArtifact,
                         coordinatorIdentity.certificateChain(), tls.root(), observerToken, origin, observerPort,
                         false, 0));
         startWorker(producer);
@@ -586,7 +633,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
         restartStageCoordinatorKeepingWorkers(() -> {
             coordinatorQualification = null;
             coordinatorReleaseArguments = List.of();
-            lanceCompactionManifest = manifest;
+            compactionProvider = "lance-static";
+            compactionManifest = manifest;
         });
         return new CompactionPorts(producerPort, observerPort);
     }
@@ -1324,7 +1372,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
             mainClass = fixture.getName();
         }
         OwnedProcess process = launch(id, classpath, mainClass,
-                artifacts.workerPlugins(), workerYaml(id, spill, shuffleSpill), "-Xms128m", "-Xmx384m",
+                artifacts.workerPlugins(), workerYaml(id, spill, shuffleSpill), "-Xms128m",
+                paimonCompaction ? "-Xmx768m" : "-Xmx384m",
                 "-XX:MaxDirectMemorySize=128m", "-Dio.netty.maxDirectMemory=0");
         workers.put(id, process);
         afterLaunch.run(process);
@@ -1943,8 +1992,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
         if ("coordinator".equals(name)) command.addAll(coordinatorReleaseArguments);
         if (name.startsWith(nodeName + "-worker-")) command.addAll(workerReleaseArguments);
         if (name.equals(workerId(1))) command.addAll(stageWorkerReleaseArguments);
-        var lance = lanceCompactionWorkers.get(name);
-        if (lance != null) command.addAll(lance.arguments());
+        var compaction = compactionWorkers.get(name);
+        if (compaction != null) command.addAll(compaction.arguments());
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
         if ("coordinator".equals(name)) {
             builder.environment().putAll(externalRegistrationEnvironment);
@@ -2043,8 +2092,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 + (ordinaryReceiptPort != 0 && Files.isRegularFile(ordinaryRoster())
                         ? "coordinator.task.file-custody.peer-roster: " + ordinaryRoster() + "\n" : "")
                 + (remoteShuffle == null ? "" : "coordinator.shuffle.endpoints: " + remoteShuffle.endpoint() + "\n")
-                + (lanceCompactionManifest == null ? "" : "coordinator.compaction.deployment-provider: lance-static\n"
-                        + "coordinator.compaction.deployment.properties.manifest-file: " + lanceCompactionManifest + "\n")
+                + (compactionManifest == null ? "" : "coordinator.compaction.deployment-provider: "
+                        + compactionProvider + "\n"
+                        + "coordinator.compaction.deployment.properties.manifest-file: " + compactionManifest + "\n")
                 + (coordinatorQualification != null
                         && coordinatorQualification.launcher() == FrozenStageCoordinatorFixtureMain.class
                         ? "coordinator.compaction.deployment-provider: " + FrozenStageFixtureControlProvider.NAME + "\n"
@@ -2113,12 +2163,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 !stageWorkerReleaseArguments.isEmpty() && id.equals(workerId(1)) ? availablePort() : 0,
                 reports.workerUrl(), internalSecret, identity.certificateChain(), identity.privateKey(), tls.root(),
                 advertisedAddress.getHostAddress(),
-                artifactRoot == null ? 512L << 20 : 1280L << 20,
+                artifactRoot == null ? (paimonCompaction ? 768L : 512L) << 20 : 1280L << 20,
                 artifactRoot == null ? 1024L << 20 : 1280L << 20,
                 spill, shuffleMode, shuffleSpill, indexing,
                 workspace.resolve(id + "-artifact-cache"), cdcKafkaBootstrap != null)
                 + aiWorkerYaml() + stageStorageYaml(id)
-                + (lanceCompactionWorkers.containsKey(id) ? lanceCompactionWorkers.get(id).yaml() : "")
+                + (compactionWorkers.containsKey(id) ? compactionWorkers.get(id).yaml() : "")
                 + (ordinaryReceiptPort == 0 ? "" : "worker.task.file-custody.coordinator-tls-port: "
                         + ordinaryReceiptPort + "\n")
                 + (originalOssHeldMedia && id.equals(workerId(2))

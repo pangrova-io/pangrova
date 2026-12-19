@@ -1401,6 +1401,11 @@ public class PaimonIssuedWorkerIntegrationTest {
     public record Published(PaimonRetainedPublication publication, String key) {
         /** Compare SQL metadata with the original SDK request, rather than the current logical table row count. */
         public org.apache.paimon.Snapshot acceptedSdkSnapshot(DataSource db) {
+            return acceptedSdkSnapshot(db, publication);
+        }
+
+        public static org.apache.paimon.Snapshot acceptedSdkSnapshot(DataSource db,
+                PaimonRetainedPublication publication) {
             var catalog = discover(db).open(publication.root().deployment());
             var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "sql-history-sdk-comparison");
             catalog.pin(publication, owner);
@@ -1409,6 +1414,20 @@ public class PaimonIssuedWorkerIntegrationTest {
                 return org.apache.paimon.utils.JsonSerdeUtil.fromJson(
                         new String(request.original().requestWire(), java.nio.charset.StandardCharsets.UTF_8),
                         org.apache.paimon.rest.requests.CommitTableRequest.class).getSnapshot();
+            } finally {
+                catalog.revoke(publication, owner);
+            }
+        }
+
+        public static List<TypedRow> readAcceptedRows(DataSource db, PaimonRetainedPublication publication)
+                throws Exception {
+            var catalog = discover(db).open(publication.root().deployment());
+            var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "sql-rewrite-sdk-comparison");
+            catalog.pin(publication, owner);
+            try {
+                var rows = new ArrayList<TypedRow>();
+                catalog.read(publication.reference(), owner, rows::add);
+                return List.copyOf(rows);
             } finally {
                 catalog.revoke(publication, owner);
             }
