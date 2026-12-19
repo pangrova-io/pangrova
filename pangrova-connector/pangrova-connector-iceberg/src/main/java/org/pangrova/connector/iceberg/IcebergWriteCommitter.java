@@ -382,7 +382,10 @@ final class IcebergWriteCommitter {
         }
 
         @Override public void shutdown() { closed = true; }
-        @Override public List<Runnable> shutdownNow() { shutdown(); return List.of(); }
+        @Override public List<Runnable> shutdownNow() {
+            shutdown();
+            return List.of();
+        }
         @Override public boolean isShutdown() { return closed; }
         @Override public boolean isTerminated() { return closed; }
         @Override public boolean awaitTermination(long timeout, java.util.concurrent.TimeUnit unit) { return closed; }
