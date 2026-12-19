@@ -238,7 +238,8 @@ final class DmlOperationConverter {
             if (PlanTable.mergeMutationMode(modify) != MergeMutationMode.ORDERED_ACTIONS) {
                 throw unsupportedMergeShape("ordered action capability changed before serialization");
             }
-            return visitFn.apply(MergeMutationLowering.lower(modify, original, requireSingleMatch));
+            return visitFn.apply(modify.getInput() instanceof MergeMutationLowering.StagedActions staged
+                    ? staged.require(original) : MergeMutationLowering.lower(modify, original));
         }
         if (PlanTable.mergeMutationMode(modify) == MergeMutationMode.ORDERED_ACTIONS) {
             throw unsupportedMergeShape("the original typed action contract is absent");

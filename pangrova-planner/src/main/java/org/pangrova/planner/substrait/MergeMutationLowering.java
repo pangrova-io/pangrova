@@ -25,17 +25,60 @@ import org.pangrova.planner.metadata.PlanTable;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.Consumer;
+import org.apache.calcite.plan.RelTraitSet;
+import org.apache.calcite.rel.SingleRel;
 
 /** One original MERGE writer receives explicit typed actions; no copy-on-write survivors. */
-final class MergeMutationLowering {
+public final class MergeMutationLowering {
     static final String ACTION_FIELD = "__pangrova_mutation_action";
     private static final String PHASE_FIELD = "__pangrova_mutation_phase";
 
     private MergeMutationLowering() {}
 
-    static RelNode lower(LogicalTableModify modify, OriginalMergeAction contract,
-            Consumer<LogicalJoin> requireSingleMatch) {
+    /** Expand branches once, while each occurrence can still receive its own exchange. */
+    public static LogicalTableModify stage(LogicalTableModify modify) {
+        var contract = OriginalMergeAction.selected(modify);
+        if (contract == OriginalMergeAction.NONE) {
+            throw new IllegalArgumentException("Ordered MERGE requires its selected action");
+        }
+        var actions = lower(modify, contract);
+        return modify.copy(modify.getTraitSet(), List.of(new StagedActions(actions.getTraitSet(), actions, contract)));
+    }
+
+    static final class StagedActions extends SingleRel {
+        private final OriginalMergeAction contract;
+
+        private StagedActions(RelTraitSet traits, RelNode actions, OriginalMergeAction contract) {
+            super(actions.getCluster(), traits, actions);
+            this.contract = contract;
+        }
+
+        RelNode require(OriginalMergeAction selected) {
+            if (contract != selected) throw new IllegalArgumentException("Ordered MERGE action changed");
+            return getInput();
+        }
+
+        @Override
+        public RelNode copy(RelTraitSet traits, List<RelNode> inputs) {
+            return new StagedActions(traits, sole(inputs), contract);
+        }
+    }
+
+    // Each copied matched branch must retain LEFT_SINGLE, even when the same
+    // logical join appears in both the delete and insert halves of a key move.
+    static final class SingleMatch extends SingleRel {
+        private SingleMatch(RelTraitSet traits, LogicalJoin join) {
+            super(join.getCluster(), traits, join);
+            if (join.getJoinType() != JoinRelType.LEFT) throw new IllegalArgumentException("Expected left join");
+        }
+
+        @Override
+        public RelNode copy(RelTraitSet traits, List<RelNode> inputs) {
+            return new SingleMatch(traits, (LogicalJoin) sole(inputs));
+        }
+    }
+
+    static RelNode lower(LogicalTableModify modify, OriginalMergeAction contract) {
         var project = PlanTable.originalMergeProjection(modify);
         var join = (LogicalJoin) project.getInput();
         var target = PlanTable.require(modify).getRowType();
@@ -46,7 +89,7 @@ final class MergeMutationLowering {
         }
         List<RelNode> branches = new ArrayList<>();
         if (contract.deletes() || contract.updates()) {
-            branches.addAll(matched(modify, project, join, contract, names, keys, requireSingleMatch));
+            branches.addAll(matched(modify, project, join, contract, names, keys));
         }
         if (contract.inserts()) branches.add(inserted(project, join, names, target.getFieldList()));
         RelNode combined = branches.size() == 1 ? branches.get(0) : LogicalUnion.create(branches, true);
@@ -54,15 +97,14 @@ final class MergeMutationLowering {
     }
 
     private static List<RelNode> matched(LogicalTableModify modify, LogicalProject project, LogicalJoin original,
-            OriginalMergeAction contract, List<String> names, List<String> keys,
-            Consumer<LogicalJoin> requireSingleMatch) {
+            OriginalMergeAction contract, List<String> names, List<String> keys) {
         var builder = original.getCluster().getRexBuilder();
         var join = DmlMergeJoinRewriter.swapToTargetFirstLeftJoin(original, builder);
-        requireSingleMatch.accept(join);
+        var checked = new SingleMatch(join.getTraitSet(), join);
         int targetWidth = names.size();
         int sourceWidth = original.getLeft().getRowType().getFieldCount();
         var marker = RexInputRef.of(targetWidth + sourceWidth, join.getRowType());
-        var matched = LogicalFilter.create(join, builder.makeCall(SqlStdOperatorTable.IS_NOT_NULL, marker));
+        var matched = LogicalFilter.create(checked, builder.makeCall(SqlStdOperatorTable.IS_NOT_NULL, marker));
         List<RexNode> old = refs(matched, targetWidth);
         if (contract.deletes()) {
             return List.of(actionProject(matched, old, names, literal(builder, RowMutationAction.DELETE)));

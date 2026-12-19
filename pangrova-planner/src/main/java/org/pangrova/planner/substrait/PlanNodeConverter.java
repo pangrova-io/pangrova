@@ -147,7 +147,9 @@ public final class PlanNodeConverter {
                 Map.entry(LogicalTableFunctionScan.class,
                         n -> visitTableFunction((LogicalTableFunctionScan) n)),
                 Map.entry(LogicalSort.class, n -> visitSort((LogicalSort) n)),
-                Map.entry(LogicalJoin.class, n -> visitJoin((LogicalJoin) n)),
+                Map.entry(LogicalJoin.class, n -> visitJoin((LogicalJoin) n, singleMatchJoins.remove(n))),
+                Map.entry(MergeMutationLowering.SingleMatch.class,
+                        n -> visitJoin((LogicalJoin) n.getInput(0), true)),
                 Map.entry(PangrovaSortMergeJoin.class,
                         n -> physicalJoinConverter.visitMergeJoin((PangrovaSortMergeJoin) n)),
                 Map.entry(PangrovaHashJoin.class, n -> physicalJoinConverter.visitHashJoin((PangrovaHashJoin) n)),
@@ -388,10 +390,10 @@ public final class PlanNodeConverter {
         return b.build();
     }
 
-    private Rel visitJoin(LogicalJoin join) {
+    private Rel visitJoin(LogicalJoin join, boolean singleMatch) {
         Rel left = visit(join.getLeft());
         Rel right = visit(join.getRight());
-        Join.JoinType joinType = singleMatchJoins.remove(join)
+        Join.JoinType joinType = singleMatch
                 ? Join.JoinType.LEFT_SINGLE : mapJoinType(join.getJoinType());
 
         // Non-equi (theta) joins: emit JoinRel with condition.

@@ -87,14 +87,29 @@ class DmlCopyOnWritePolicyTest {
                 .withOriginalMergeActions(statement);
         assertThat(protectedQuery.observeWriteInput(compiler).serialized().planBytes()).isNotEmpty();
         var graph = protectedQuery.fragmentForCluster(12);
-        assertThat(graph.transfers()).hasSize(2);
+        assertThat(graph.transfers()).hasSize(6);
         var terminal = graph.stages().stream().filter(stage -> stage.taskType().equals("OUTPUT")).toList();
         assertThat(terminal).singleElement().satisfies(stage -> {
             assertThat(stage.parallelism()).isEqualTo(1);
             var root = (LogicalTableModify) stage.fragment().relNode();
             assertThat(root.explain()).doesNotContain("TableScan").contains("PangrovaExchangeInput");
             assertThat(OriginalMergeAction.selected(root)).isEqualTo(OriginalMergeAction.UPDATE_INSERT);
-            assertThat(stage.fragment().toSubstraitBytes(compiler)).isNotEmpty();
+            var wire = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(
+                    stage.fragment().toSubstraitBytes(compiler));
+            var tree = org.pangrova.protocol.substrait.SubstraitRelationLayout.describeTree(
+                    wire.getRelations(0).getRoot().getInput());
+            var exchanges = new java.util.ArrayList<String>();
+            for (var rel : tree.relations()) {
+                if (rel.hasExtensionLeaf()) {
+                    var detail = rel.getExtensionLeaf().getDetail()
+                            .unpack(org.pangrova.protocol.v2.RelationDetailEnvelope.class);
+                    exchanges.add(detail.getExchangeInput().getExchangeId());
+                }
+            }
+            assertThat(exchanges).doesNotHaveDuplicates().containsExactlyInAnyOrderElementsOf(
+                    graph.transfers().stream().map(edge -> edge.exchangeId()).toList());
+            assertThat(tree.relations()).filteredOn(rel -> rel.hasJoin() && rel.getJoin().getType()
+                    == io.substrait.proto.JoinRel.JoinType.JOIN_TYPE_LEFT_SINGLE).hasSize(2);
         });
     }
 
@@ -129,10 +144,8 @@ class DmlCopyOnWritePolicyTest {
         assertThat(OriginalMergeAction.selected(selected)).isNotEqualTo(OriginalMergeAction.NONE);
         var copied = selected.copy(selected.getTraitSet(), selected.getInputs());
         assertThat(OriginalMergeAction.selected(copied)).isEqualTo(OriginalMergeAction.selected(selected));
-        var multiMatch = new java.util.concurrent.atomic.AtomicInteger();
-        var proof = MergeMutationLowering.lower(copied, OriginalMergeAction.selected(copied),
-                ignored -> multiMatch.incrementAndGet());
-        assertThat(multiMatch.get()).isEqualTo(1);
+        var proof = MergeMutationLowering.lower(copied, OriginalMergeAction.selected(copied));
+        assertThat(proof.explain()).contains("SingleMatch");
         assertThat(proof.getRowType().getFieldNames()).containsExactly("id", "tenant", "score",
                 "__pangrova_mutation_action");
         assertThat(proof.getRowType().getFieldList().get(3).getType().getSqlTypeName()).isEqualTo(SqlTypeName.INTEGER);

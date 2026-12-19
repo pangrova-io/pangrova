@@ -61,6 +61,8 @@ import org.pangrova.planner.cost.join.BroadcastJoinConfig;
 import org.pangrova.planner.cost.join.HashJoinConfig;
 import org.pangrova.planner.cost.join.PangrovaHashJoin;
 import org.pangrova.connector.api.enums.MergeMutationMode;
+import org.pangrova.planner.substrait.MergeMutationLowering;
+import org.apache.calcite.rel.logical.LogicalTableModify;
 import org.pangrova.planner.metadata.PlanTable;
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
 import io.substrait.proto.AggregationPhase;
@@ -240,7 +242,11 @@ final class PlanFragmenter {
                 var gathered = join.copy(join.getTraitSet(), List.of(
                         enforceDistribution(join.getLeft(), PangrovaDistribution.SINGLETON),
                         enforceDistribution(join.getRight(), PangrovaDistribution.SINGLETON)));
-                input = project.copy(project.getTraitSet(), List.of(gathered));
+                var projected = project.copy(project.getTraitSet(), List.of(gathered));
+                // Lower before allocating exchange IDs. Every branch consumes its own
+                // immutable source and target streams, including key relocation.
+                return MergeMutationLowering.stage((LogicalTableModify)
+                        modify.copy(modify.getTraitSet(), List.of(projected)));
             } else {
                 return root;
             }
