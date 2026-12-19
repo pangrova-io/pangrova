@@ -79,6 +79,16 @@ final class TimeTravelExtractor {
         return new CompilationPhase.TimeTravelResult(parsed, overrides, discoveries);
     }
 
+    static boolean hasNamedSelection(TableRef ref, QualifiedTableName table, QuerySession context) {
+        if (ref.timeTravelSpec().isPresent()) {
+            var type = ref.timeTravelSpec().orElseThrow().type();
+            return type == TimeTravelType.BRANCH || type == TimeTravelType.TAG;
+        }
+        var routes = org.pangrova.query.session.BranchRoutingContext.fromSessionProperties(context.sessionProperties());
+        return routes.getBranch(PlanningSnapshotSelectors.tableKey(
+                table.catalog(), table.schema(), table.table())).isPresent();
+    }
+
     private static List<String> qualify(TableRef ref, ConnectorSession session) {
         List<String> name = new ArrayList<>(ref.name().parts());
         if (ref.systemTableRef().isPresent()) {

@@ -1,50 +1,39 @@
 package org.pangrova.planner.property.adaptivequery;
 
 import org.pangrova.planner.adaptivequery.AdaptiveQueryConfig;
-import org.pangrova.planner.api.adaptivequery.CoalesceResult;
 import org.pangrova.planner.adaptivequery.PartitionCoalescer;
+import org.pangrova.planner.api.adaptivequery.CoalesceResult;
 import org.pangrova.planner.api.adaptivequery.PartitionGroup;
-import org.pangrova.planner.adaptivequery.ShuffleStageStats;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.Map;
-import java.util.Set;
-
-import org.pangrova.shuffle.api.ShufflePartitionStats;
-
+import org.pangrova.shuffle.api.ShuffleCommitReceipt;
+import org.pangrova.shuffle.api.ShufflePublication;
 import net.jqwik.api.ForAll;
 import net.jqwik.api.Property;
 import net.jqwik.api.constraints.IntRange;
 import net.jqwik.api.constraints.LongRange;
 
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * Property-based tests for {@link PartitionCoalescer#evaluate}.
- *
- * <p><b>Validates: Requirements REQ-3, REQ-5</b></p>
- */
+/** Property-based tests for coalescing over committed partition receipts. */
 class PartitionCoalescerPropertyTest {
 
+    private static final String CHECKSUM = "00".repeat(32);
     private final PartitionCoalescer coalescer = new PartitionCoalescer();
 
-    /**
-     * Property 1: All original partition ids appear exactly once across coalesced groups.
-     */
     @Property(tries = 10)
     void allPartitionsAccountedFor(
             @ForAll @IntRange(min = 2, max = 50) int numPartitions,
             @ForAll @LongRange(min = 1, max = 500_000_000) long maxPartitionBytes) {
-
-        Map<Integer, ShufflePartitionStats> partitions = generatePartitions(numPartitions, maxPartitionBytes);
-        ShuffleStageStats stats = buildStats(partitions);
-
-        CoalesceResult result = coalescer.evaluate(stats, AdaptiveQueryConfig.ENABLED);
-
+        var receipt = receipt(numPartitions, maxPartitionBytes);
+        CoalesceResult result = coalescer.evaluate(
+                receipt, numPartitions, AdaptiveQueryConfig.ENABLED, Integer.MAX_VALUE);
         if (result == CoalesceResult.NO_OP) {
-            return; // no coalescing, nothing to verify
+            return;
         }
-
         Set<Integer> allIds = new HashSet<>();
         for (PartitionGroup group : result.groups()) {
             for (int id = group.startInclusive(); id < group.endExclusive(); id++) {
@@ -53,28 +42,20 @@ class PartitionCoalescerPropertyTest {
                         .isTrue();
             }
         }
-        assertThat(allIds).isEqualTo(partitions.keySet());
+        assertThat(allIds).hasSize(receipt.partitions().size());
     }
 
-    /**
-     * Property 2: No coalesced group exceeds targetPartitionBytes
-     * (except single-partition groups that are inherently larger).
-     */
     @Property(tries = 10)
     void groupsRespectTargetSize(
             @ForAll @IntRange(min = 2, max = 50) int numPartitions,
             @ForAll @LongRange(min = 1, max = 500_000_000) long maxPartitionBytes) {
-
         long targetBytes = AdaptiveQueryConfig.ENABLED.targetPartitionBytes();
-        Map<Integer, ShufflePartitionStats> partitions = generatePartitions(numPartitions, maxPartitionBytes);
-        ShuffleStageStats stats = buildStats(partitions);
-
-        CoalesceResult result = coalescer.evaluate(stats, AdaptiveQueryConfig.ENABLED);
-
+        CoalesceResult result = coalescer.evaluate(
+                receipt(numPartitions, maxPartitionBytes), numPartitions,
+                AdaptiveQueryConfig.ENABLED, Integer.MAX_VALUE);
         if (result == CoalesceResult.NO_OP) {
             return;
         }
-
         for (PartitionGroup group : result.groups()) {
             if (group.partitionCount() > 1) {
                 assertThat(group.totalBytes())
@@ -84,36 +65,25 @@ class PartitionCoalescerPropertyTest {
         }
     }
 
-    /**
-     * Property 3: Coalesced count is always less than or equal to original count.
-     */
     @Property(tries = 10)
     void coalescedCountNeverExceedsOriginal(
             @ForAll @IntRange(min = 2, max = 50) int numPartitions,
             @ForAll @LongRange(min = 1, max = 500_000_000) long maxPartitionBytes) {
-
-        Map<Integer, ShufflePartitionStats> partitions = generatePartitions(numPartitions, maxPartitionBytes);
-        ShuffleStageStats stats = buildStats(partitions);
-
-        CoalesceResult result = coalescer.evaluate(stats, AdaptiveQueryConfig.ENABLED);
-
+        CoalesceResult result = coalescer.evaluate(
+                receipt(numPartitions, maxPartitionBytes), numPartitions,
+                AdaptiveQueryConfig.ENABLED, Integer.MAX_VALUE);
         if (result != CoalesceResult.NO_OP) {
             assertThat(result.coalescedCount()).isLessThan(result.originalCount());
         }
     }
 
-    private Map<Integer, ShufflePartitionStats> generatePartitions(int count, long maxBytes) {
-        Map<Integer, ShufflePartitionStats> map = new HashMap<>();
-        for (int i = 0; i < count; i++) {
-            long bytes = 1 + (maxBytes * (i + 1)) / count;
-            map.put(i, new ShufflePartitionStats(i, bytes, bytes / 100));
+    private static ShuffleCommitReceipt receipt(int count, long maxBytes) {
+        Map<Integer, ShuffleCommitReceipt.Partition> partitions = new HashMap<>();
+        for (int index = 0; index < count; index++) {
+            long bytes = 1 + (maxBytes * (index + 1)) / count;
+            partitions.put(index, new ShuffleCommitReceipt.Partition(0, bytes, 1, CHECKSUM));
         }
-        return map;
-    }
-
-    private ShuffleStageStats buildStats(Map<Integer, ShufflePartitionStats> partitions) {
-        long total = partitions.values().stream().mapToLong(ShufflePartitionStats::dataBytes).sum();
-        long rows = partitions.values().stream().mapToLong(ShufflePartitionStats::rowCount).sum();
-        return new ShuffleStageStats("s-prop", total, rows, 0, 0, partitions);
+        return new ShuffleCommitReceipt(
+                new ShufflePublication("query", 1, 2, "shuffle-prop"), 1, CHECKSUM, partitions);
     }
 }

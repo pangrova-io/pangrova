@@ -11,7 +11,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Keeps one maintenance attempt's lease alive and never restores a lost attempt. */
-final class MaintenanceLeaseGuard implements AutoCloseable {
+@org.pangrova.common.api.annotation.Internal
+public final class MaintenanceLeaseGuard implements AutoCloseable {
 
     private final DistributedLease leases;
     private final LeaseEntry acquired;
@@ -19,7 +20,8 @@ final class MaintenanceLeaseGuard implements AutoCloseable {
     private final ScheduledExecutorService renewal;
     private final AtomicReference<String> failure = new AtomicReference<>();
 
-    MaintenanceLeaseGuard(DistributedLease leases, LeaseEntry acquired, Duration ttl) {
+    /** Starts periodic renewal of the supplied maintenance attempt lease. */
+    public MaintenanceLeaseGuard(DistributedLease leases, LeaseEntry acquired, Duration ttl) {
         this.leases = leases;
         this.acquired = acquired;
         this.ttl = ttl;
@@ -33,7 +35,7 @@ final class MaintenanceLeaseGuard implements AutoCloseable {
     }
 
     /** Checks backend ownership immediately before execution and before reporting success. */
-    void requireHeld() {
+    public void requireHeld() {
         renew();
         String reason = failure.get();
         if (reason != null) {

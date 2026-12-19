@@ -6,7 +6,6 @@ import org.pangrova.governance.api.quality.QualityRuleExecutor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.time.Instant;
 import java.util.Objects;
 
 /** Evaluates a captured rule and binds its outcome to the rule that granted the operation. */
@@ -31,10 +30,9 @@ final class QualityRuleEvaluation {
             return result;
         } catch (RuntimeException failure) {
             long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
-            LOG.warn("event=quality_rule_evaluation_failed ruleId={} tableId={}", rule.ruleId(), rule.tableId(),
-                    failure);
-            return new QualityCheckResult(0, rule.ruleId(), rule.ruleName(), rule.tableName(), rule.severity(),
-                    Instant.now(), false, 0, 0, elapsedMs, failure.getMessage(), rule.tableId());
+            LOG.warn("event=quality_rule_evaluation_failed ruleId={} tableId={} executionTimeMs={}",
+                    rule.ruleId(), rule.tableId(), elapsedMs, failure);
+            throw failure;
         }
     }
 }

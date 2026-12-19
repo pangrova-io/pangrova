@@ -16,6 +16,11 @@ import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 import org.pangrova.scheduler.placement.ExactModelResolver;
 import org.pangrova.ai.control.model.EmbeddingModelExecutionAdmission;
 import org.pangrova.ai.control.embedding.EmbeddingModelRegistry;
+import org.pangrova.ai.control.exception.ModelNotFoundException;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.security.api.authorization.ModelAccessControl;
+import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.scheduler.placement.WorkerCapabilityMatcher;
@@ -29,7 +34,6 @@ import org.pangrova.protocol.v2.StageResourceGrant;
 public final class DefaultWorkerSelector implements WorkerSelector {
 
     private static final long MIN_TASK_MEMORY_BYTES = 64L * 1024 * 1024;
-    private static final long MAX_SHUFFLE_BUFFER_BYTES = 32L * 1024 * 1024;
     private static final long MAX_GOVERNED_MEDIA_BYTES_PER_TASK = 64L * 1024 * 1024;
 
     private final WorkerManager workerManager;
@@ -37,6 +41,7 @@ public final class DefaultWorkerSelector implements WorkerSelector {
     private final CacheAffinityAssigner cacheAffinityAssigner;
     private final SpillBudget spillBudget;
     private final EmbeddingModelRegistry embeddingModelRegistry;
+    private final ModelAccessControl modelAuthority;
     private final ToIntFunction<WorkerInfo> localPlacementLoad;
     private final Function<WorkerInfo, PreparedWorkerGrants> preparedGrants;
     private final Predicate<PreparedWorkerGrants.Attempt> retainedGrant;
@@ -77,7 +82,7 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             CacheAffinityAssigner cacheAffinityAssigner, SpillBudget spillBudget,
             EmbeddingModelRegistry embeddingModelRegistry, ToIntFunction<WorkerInfo> localPlacementLoad,
             ToLongFunction<WorkerInfo> preparedGrantBytes) {
-        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry,
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry, null,
                 localPlacementLoad, aggregateOnly(preparedGrantBytes), ignored -> true, null);
     }
 
@@ -92,8 +97,27 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             EmbeddingModelRegistry embeddingModelRegistry, ToIntFunction<WorkerInfo> localPlacementLoad,
             Function<WorkerInfo, PreparedWorkerGrants> preparedGrants,
             Predicate<PreparedWorkerGrants.Attempt> retainedGrant) {
-        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry,
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry, null,
                 localPlacementLoad, preparedGrants, retainedGrant, null);
+    }
+
+    /** Placement without local grant witnesses still requires the model authority. */
+    public DefaultWorkerSelector(WorkerManager workerManager, TaskScheduler taskScheduler,
+            CacheAffinityAssigner cacheAffinityAssigner, SpillBudget spillBudget,
+            EmbeddingModelRegistry embeddingModelRegistry, ModelAccessControl modelAuthority) {
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry,
+                modelAuthority, worker -> 0, aggregateOnly(worker -> 0L), ignored -> true, null);
+    }
+
+    /** Requires the invoking principal to hold USAGE MODEL before a governed model is placed. */
+    public DefaultWorkerSelector(WorkerManager workerManager, TaskScheduler taskScheduler,
+            CacheAffinityAssigner cacheAffinityAssigner, SpillBudget spillBudget,
+            EmbeddingModelRegistry embeddingModelRegistry, ModelAccessControl modelAuthority,
+            ToIntFunction<WorkerInfo> localPlacementLoad,
+            Function<WorkerInfo, PreparedWorkerGrants> preparedGrants,
+            Predicate<PreparedWorkerGrants.Attempt> retainedGrant) {
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry,
+                modelAuthority, localPlacementLoad, preparedGrants, retainedGrant, null);
     }
 
     private DefaultWorkerSelector(
@@ -102,14 +126,17 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             CacheAffinityAssigner cacheAffinityAssigner,
             SpillBudget spillBudget,
             EmbeddingModelRegistry embeddingModelRegistry,
+            ModelAccessControl modelAuthority,
             ToIntFunction<WorkerInfo> localPlacementLoad,
             Function<WorkerInfo, PreparedWorkerGrants> preparedGrants,
-            Predicate<PreparedWorkerGrants.Attempt> retainedGrant, ClusterCapacity stageCapacity) {
+            Predicate<PreparedWorkerGrants.Attempt> retainedGrant,
+            ClusterCapacity stageCapacity) {
         this.workerManager = workerManager;
         this.taskScheduler = taskScheduler;
         this.cacheAffinityAssigner = cacheAffinityAssigner;
         this.spillBudget = spillBudget;
         this.embeddingModelRegistry = embeddingModelRegistry;
+        this.modelAuthority = modelAuthority;
         this.localPlacementLoad = java.util.Objects.requireNonNull(localPlacementLoad, "localPlacementLoad");
         this.preparedGrants = java.util.Objects.requireNonNull(preparedGrants, "preparedGrants");
         this.retainedGrant = java.util.Objects.requireNonNull(retainedGrant, "retainedGrant");
@@ -134,18 +161,34 @@ public final class DefaultWorkerSelector implements WorkerSelector {
     @Override
     public WorkerSelector bindStagePlacement(String tenantId) {
         return new DefaultWorkerSelector(workerManager, taskScheduler.bindTenant(tenantId),
-                cacheAffinityAssigner, spillBudget, embeddingModelRegistry, localPlacementLoad,
+                cacheAffinityAssigner, spillBudget, embeddingModelRegistry, modelAuthority, localPlacementLoad,
                 preparedGrants, retainedGrant, measureCapacity());
     }
 
     @Override
-    public WorkerInfo selectForCdc(String tenantId) {
-        List<WorkerInfo> candidates = workerManager.getActiveWorkers().stream()
-                .filter(WorkerInfo::cdcIngestSupported)
-                .toList();
-        return taskScheduler.selectWorkerForTenant(MIN_TASK_MEMORY_BYTES, candidates, tenantId)
+    public int eligibleCdcWorkers(String tenantId, long fixedBytes) {
+        long required = requiredCdcBytes(fixedBytes);
+        return taskScheduler.eligibleWorkersForTenant(required, cdcCandidates(required), tenantId).size();
+    }
+
+    @Override
+    public WorkerInfo selectForCdc(String tenantId, long fixedBytes) {
+        long required = requiredCdcBytes(fixedBytes);
+        return taskScheduler.selectWorkerForTenant(required, cdcCandidates(required), tenantId)
                 .orElseThrow(() -> new NoAvailableWorkerException(
-                        "No eligible Worker advertises a CDC backend"));
+                        "No eligible CDC backend has room for the task reservation"));
+    }
+
+    private static long requiredCdcBytes(long fixedBytes) {
+        if (fixedBytes < 0) throw new IllegalArgumentException("Negative CDC memory reservation");
+        return Math.max(MIN_TASK_MEMORY_BYTES, fixedBytes);
+    }
+
+    private List<WorkerInfo> cdcCandidates(long required) {
+        return workerManager.getActiveWorkers().stream()
+                .filter(WorkerInfo::cdcIngestSupported)
+                .filter(worker -> availableForCohort(worker, preparedGrants.apply(worker)) >= required)
+                .toList();
     }
 
     @Override
@@ -202,16 +245,10 @@ public final class DefaultWorkerSelector implements WorkerSelector {
         int totalParallelism = Math.max(parallelism * concurrentStages, 1);
         long perTaskMemory = Math.min(targetBudget,
                 Math.max(capacity.availableMemoryBytes() / totalParallelism, MIN_TASK_MEMORY_BYTES));
-        // Split one admitted worker budget between the Velox pool and the
-        // serialized producer queue; reserving both at their full size would
-        // oversubscribe a worker whose available capacity equals this grant.
-        long shuffleBufferBytes = Math.min(perTaskMemory / 4, MAX_SHUFFLE_BUFFER_BYTES);
         int perTaskThreads = taskCpuSlots(capacity.workers(), parallelism, totalParallelism);
-        return StageResourceGrant.newBuilder()
+        return TaskMemoryGrant.serializedOutput(perTaskMemory)
                 .setGrantId("unbound-stage-grant")
                 .setCpuSlots(perTaskThreads)
-                .setNativeMemoryBytes(perTaskMemory - shuffleBufferBytes)
-                .setShuffleBufferBytes(shuffleBufferBytes)
                 .setSpillBytes(spillBudget.maxSpillBytes())
                 .setObjectStoreReadBytes(perTaskMemory)
                 .setObjectStoreWriteBytes(spillBudget.maxSpillBytes())
@@ -339,8 +376,26 @@ public final class DefaultWorkerSelector implements WorkerSelector {
     public WorkerInfo selectCohortWorker(String tenantId, List<String> paths, List<OperatorBinding> bindings,
             long work, Map<WorkerExecutionIdentity, Double> windowWork,
             Map<WorkerExecutionIdentity, Integer> assignedTasks) {
+        return selectMatchingCohortWorker(tenantId, paths, bindings, work, windowWork, assignedTasks, worker -> true);
+    }
+
+    @Override
+    public WorkerInfo selectMatchingScanWorker(String tenantId, List<String> paths,
+            List<OperatorBinding> bindings, long work, Map<WorkerExecutionIdentity, Double> windowWork,
+            Predicate<WorkerInfo> requirement) {
+        var candidates = taskScheduler.eligibleWorkersForTenant(
+                MIN_TASK_MEMORY_BYTES, workerManager.getActiveWorkers(), tenantId).stream()
+                .filter(requirement).toList();
+        return selectScanWorker(candidates, paths, bindings, work, windowWork);
+    }
+
+    @Override
+    public WorkerInfo selectMatchingCohortWorker(String tenantId, List<String> paths,
+            List<OperatorBinding> bindings, long work, Map<WorkerExecutionIdentity, Double> windowWork,
+            Map<WorkerExecutionIdentity, Integer> assignedTasks, Predicate<WorkerInfo> requirement) {
         var eligible = taskScheduler.eligibleWorkersForTenant(
-                MIN_TASK_MEMORY_BYTES, workerManager.getActiveWorkers(), tenantId);
+                MIN_TASK_MEMORY_BYTES, workerManager.getActiveWorkers(), tenantId).stream()
+                .filter(requirement).toList();
         var measured = eligible.stream().map(worker -> new CohortCapacity(worker, preparedGrants.apply(worker)))
                 .toList();
         var candidates = measured.stream()
@@ -415,20 +470,25 @@ public final class DefaultWorkerSelector implements WorkerSelector {
                 .orElseThrow(NoAvailableWorkerException::new);
     }
 
+    /**
+     * Catalog failures are reported apart from worker absence: retrying a dispatch cannot fix an
+     * unregistered model or an unwired catalog, and callers treat {@link NoAvailableWorkerException}
+     * as a transient topology condition.
+     */
     @Override
     public org.pangrova.protocol.v2.ModelAvailability resolveExactModel(
             String modelName,
             org.pangrova.protocol.v2.CapabilityRef capability,
             org.pangrova.security.api.identity.UserIdentity user) {
+        requireModelUsage(user, modelName);
         org.pangrova.ai.api.embedding.EmbeddingModelDescriptor descriptor = null;
         if (EmbeddingModelExecutionAdmission.isEmbeddingCapability(capability)) {
             if (embeddingModelRegistry == null) {
-                throw new NoAvailableWorkerException(
-                        "Embedding model catalog is unavailable; execution is denied");
+                throw new PangrovaException(PangrovaErrorCode.AI_EMBEDDING_CATALOG_UNAVAILABLE,
+                        "Embedding model catalog is not configured; governed model invocation is denied");
             }
             descriptor = embeddingModelRegistry.find(modelName, user)
-                    .orElseThrow(() -> new NoAvailableWorkerException(
-                            "Embedding model is not registered in the catalog: " + modelName));
+                    .orElseThrow(() -> new ModelNotFoundException(modelName));
         }
         org.pangrova.protocol.v2.ModelAvailability availability = ExactModelResolver.resolve(
                 workerManager.getActiveWorkers().stream()
@@ -438,6 +498,22 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             EmbeddingModelExecutionAdmission.requireCompatible(descriptor, availability);
         }
         return availability;
+    }
+
+    /**
+     * Every governed AI capability is advertised by Native with the model-usage
+     * privilege, so the invoking principal must hold it before a deployment is
+     * resolved. A selector without a model authority cannot invoke models.
+     */
+    private void requireModelUsage(org.pangrova.security.api.identity.UserIdentity user, String modelName) {
+        if (modelAuthority == null) {
+            throw new AccessDeniedException(
+                    "No model access control is configured; governed model invocation is denied");
+        }
+        if (user == null) {
+            throw new AccessDeniedException("Anonymous access to a governed model is not allowed");
+        }
+        modelAuthority.checkCanUseModel(user, modelName);
     }
 
     /**

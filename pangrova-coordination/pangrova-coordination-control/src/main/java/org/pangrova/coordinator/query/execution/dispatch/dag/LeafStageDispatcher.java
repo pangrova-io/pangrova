@@ -14,9 +14,18 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.QualifiedIndexReadTarget;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.OfficialReadTarget;
+import org.pangrova.protocol.catalog.NativeOfficialIndexReadCodec;
+import org.pangrova.protocol.substrait.SubstraitPlanCodec;
+import org.pangrova.protocol.v2.ResultColumnLogicalType;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.UnaryOperator;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStageRuntime;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.OriginalResultIssuanceGate;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.RetainedQueryRecoveryPlanner;
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurablePartitionRequest;
 import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.StagePartitionDispatcher;
@@ -36,6 +45,9 @@ import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.execution.BoundExecutionPlan;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.catalog.PaimonAcceptedSnapshotReadContract;
+import org.pangrova.protocol.source.IcebergEqualityReadContract;
+import org.pangrova.protocol.catalog.PaimonOssLogicalReadContract;
 import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
@@ -59,6 +71,7 @@ final class LeafStageDispatcher {
     private final boolean remoteShuffle;
     private final boolean localShuffle;
     private final StagePartitionDispatcher partitions;
+    private final NativeReadReceiptPorts retainedReadPlacement;
 
     LeafStageDispatcher(org.pangrova.coordinator.scheduler.TaskDispatcher dispatcher,
                         QueryStateJournal stateJournal,
@@ -73,6 +86,7 @@ final class LeafStageDispatcher {
         this.descriptorEncoder = options.descriptorEncoder();
         this.remoteShuffle = options.remoteShuffle();
         this.localShuffle = options.localShuffle();
+        this.retainedReadPlacement = options.retainedReadPlacement();
         this.partitions = new StagePartitionDispatcher(dispatcher, canceller, options.taskAccessBinder(),
                 stateJournal == null ? null : stateJournal::appendTaskIssuancesSync);
     }
@@ -82,7 +96,15 @@ final class LeafStageDispatcher {
             boolean localShuffle,
             ExternalShuffleDescriptorEncoder descriptorEncoder,
             boolean remoteShuffle,
-            UnaryOperator<SubmitTaskRequest> taskAccessBinder) {}
+            UnaryOperator<SubmitTaskRequest> taskAccessBinder,
+            NativeReadReceiptPorts retainedReadPlacement) {
+        LeafDispatchOptions(PublishedGenerationBindingResolver artifactBindingResolver, boolean localShuffle,
+                ExternalShuffleDescriptorEncoder descriptorEncoder, boolean remoteShuffle,
+                UnaryOperator<SubmitTaskRequest> taskAccessBinder) {
+            this(artifactBindingResolver, localShuffle, descriptorEncoder, remoteShuffle, taskAccessBinder,
+                    new NativeReadReceiptPorts());
+        }
+    }
 
     record LeafDispatch(
             StageExecutionContext execution,
@@ -94,7 +116,9 @@ final class LeafStageDispatcher {
             List<StageDispatchRecord> dispatched,
             org.pangrova.protocol.rest.config.WriteConfig writeConfig,
             boolean distributedRetrieval,
-            long planEpoch, DurableStageRuntime durable, List<Integer> buildKeyOrdinals) {
+            long planEpoch, DurableStageRuntime durable, List<Integer> buildKeyOrdinals,
+            Optional<SynchronousInsertStage> synchronousInsert,
+            Optional<? extends QualifiedIndexReadTarget> indexReadWorker) {
         org.pangrova.query.api.session.QuerySession session() {
             return execution.requireLiveSession();
         }
@@ -110,6 +134,7 @@ final class LeafStageDispatcher {
             List<List<DataSplit>> partitionedSplits,
             List<List<String>> partitionFilePaths,
             List<Long> partitionWork,
+            Optional<java.util.function.Predicate<WorkerInfo>> writePlacement,
             boolean hasArtifacts,
             int taskCount) {}
 
@@ -182,7 +207,13 @@ final class LeafStageDispatcher {
         }
         List<StagePartitionDispatcher.Issued> issued;
         try {
-            issued = partitions.dispatchCohort(candidates);
+            if (input.writeConfig() != null && input.execution() instanceof StageExecutionContext.Live live
+                    && live.sdkWrite().isPresent()) {
+                var sdk = live.sdkWrite().orElseThrow();
+                issued = partitions.dispatchSdkWriteCohort(candidates, request -> sdk.allocate(request.taskRequest()));
+            } else {
+                issued = partitions.dispatchCohort(candidates);
+            }
         } catch (org.pangrova.coordinator.exception.CohortCapacityPendingException pending) {
             // A failure after entering the issuance boundary has uncertain side effects; never reissue it.
             throw cannotDefer(pending);
@@ -220,15 +251,88 @@ final class LeafStageDispatcher {
 
     private List<StagePartitionDispatcher.Candidate> completeCohort(LeafDispatch input, PreparedDispatch prepared,
             List<List<OperatorBinding>> taskBindings) {
-        List<WorkerInfo> selected = new ArrayList<>(prepared.taskCount());
+        var bindings = input.boundPlan().operatorBindings();
+        return placeCompleteCohort(prepared.placement(), prepared.taskCount(), stageParallelism(input),
+                prepared.partitionWork()::get, (partition, work, windowWork, assigned) ->
+                        selectCohortWorker(input, prepared, partition, work, bindings, windowWork, assigned),
+                (partition, worker, limit) ->
+                        buildTaskRequest(input, prepared, partition, worker, taskBindings.get(partition), limit));
+    }
+
+    List<DAGDispatchEngine.PartitionDispatch> dispatchRecoveredOutput(
+            OriginalResultIssuanceGate gate, WorkerSelector selector,
+            java.util.function.Predicate<WorkerInfo> qualification, Runnable onCommitted) {
+        if (!remoteShuffle || localShuffle || gate.partitionCount() > QueryStateJournal.MAX_TASK_ISSUANCE_BATCH) {
+            throw new IllegalStateException("Recovered original result requires one exact external Shuffle cohort");
+        }
+        var candidates = prepareRecoveredOutput(gate, selector, qualification, taskTimeoutSeconds,
+                java.time.Instant.now());
+        var issued = partitions.dispatchRecoveredResult(candidates, gate, onCommitted);
+        var results = new ArrayList<DAGDispatchEngine.PartitionDispatch>(issued.size());
+        for (int i = 0; i < issued.size(); i++) {
+            results.add(dispatchRecord(issued.get(i), candidates.get(i).worker()));
+        }
+        return List.copyOf(results);
+    }
+
+    List<DAGDispatchEngine.PartitionDispatch> dispatchRecoveredCompute(
+            RetainedQueryRecoveryPlanner.PreparedAdaptive prepared,
+            RetainedQueryRecoveryPlanner.RegisteredAdaptiveCompute registered, WorkerSelector selector,
+            java.util.function.Predicate<WorkerInfo> qualification, Runnable onCommitted) {
+        if (!remoteShuffle || localShuffle) {
+            throw new IllegalStateException("Recovered original compute requires governed external Shuffle");
+        }
+        var placement = selector.bindStagePlacement(prepared.tenant());
+        var now = java.time.Instant.now();
+        var deadline = org.pangrova.execution.api.deadline.StageTaskDeadline.after(
+                java.time.Duration.ofSeconds(taskTimeoutSeconds), now);
+        int taskCount = prepared.registration().expectedProducerCount();
+        var candidates = placeCompleteCohort(placement, taskCount, taskCount, prepared::partitionWork,
+                (partition, work, windowWork, assigned) -> placement.selectMatchingCohortWorker(
+                        prepared.tenant(), List.of(), List.of(), work, windowWork, assigned, qualification),
+                (partition, worker, grant) -> prepared.request(
+                        partition, grant, deadline, now, registered.allocation(), registered.handle()));
+        var issued = partitions.dispatchRecoveredAdaptiveCompute(candidates, registered.issuance(), onCommitted);
+        var results = new ArrayList<DAGDispatchEngine.PartitionDispatch>(issued.size());
+        for (int i = 0; i < issued.size(); i++) {
+            results.add(dispatchRecord(issued.get(i), candidates.get(i).worker()));
+        }
+        return List.copyOf(results);
+    }
+
+    static List<StagePartitionDispatcher.Candidate> prepareRecoveredOutput(
+            OriginalResultIssuanceGate gate, WorkerSelector selector,
+            java.util.function.Predicate<WorkerInfo> qualification, long timeoutSeconds, java.time.Instant now) {
+        var placement = selector.bindStagePlacement(gate.tenantId());
+        var deadline = org.pangrova.execution.api.deadline.StageTaskDeadline.after(
+                java.time.Duration.ofSeconds(timeoutSeconds), now);
+        int partitions = gate.partitionCount();
+        return placeCompleteCohort(placement, partitions, partitions, gate::partitionWork,
+                (partition, work, windowWork, assigned) -> placement.selectMatchingCohortWorker(
+                        gate.tenantId(), List.of(), List.of(), work, windowWork, assigned, qualification),
+                (partition, worker, grant) -> gate.preparePartition(partition, grant, deadline, now));
+    }
+
+    @FunctionalInterface
+    private interface CompleteCohortPlacement {
+        WorkerInfo select(int partition, long work,
+                Map<WorkerExecutionIdentity, Double> windowWork, Map<WorkerExecutionIdentity, Integer> assigned);
+    }
+
+    @FunctionalInterface
+    private interface CompleteCohortRequest {
+        SubmitTaskRequest prepare(int partition, WorkerInfo worker, StageResourceGrant grant);
+    }
+
+    private static List<StagePartitionDispatcher.Candidate> placeCompleteCohort(
+            WorkerSelector placement, int taskCount, int parallelism, java.util.function.IntToLongFunction workByTask,
+            CompleteCohortPlacement selection, CompleteCohortRequest requests) {
+        List<WorkerInfo> selected = new ArrayList<>(taskCount);
         Map<WorkerExecutionIdentity, Integer> assigned = new HashMap<>();
         Map<WorkerExecutionIdentity, Double> windowWork = new HashMap<>();
-        var bindings = input.boundPlan().operatorBindings();
-        for (int partition = 0; partition < prepared.taskCount(); partition++) {
-            long work = prepared.partitionWork().get(partition);
-            var worker = prepared.placement().selectCohortWorker(input.session().tenantId(),
-                    work > 0 ? prepared.partitionFilePaths().get(partition) : List.of(),
-                    bindings, work, windowWork, assigned);
+        for (int partition = 0; partition < taskCount; partition++) {
+            long work = workByTask.applyAsLong(partition);
+            var worker = selection.select(partition, work, windowWork, assigned);
             selected.add(worker);
             assigned.merge(worker.workerExecutionIdentity(), 1, Integer::sum);
             if (work > 0) {
@@ -246,12 +350,12 @@ final class LeafStageDispatcher {
         for (int partition = 0; partition < selected.size(); partition++) {
             var worker = selected.get(partition);
             var identity = worker.workerExecutionIdentity();
-            var limit = grants.computeIfAbsent(identity, ignored -> prepared.placement()
-                    .computeCohortResourceLimit(stageParallelism(input), 1, worker, assigned.get(identity)));
-            var request = buildTaskRequest(input, prepared, partition, worker, taskBindings.get(partition), limit);
+            var limit = grants.computeIfAbsent(identity, ignored -> placement
+                    .computeCohortResourceLimit(parallelism, 1, worker, assigned.get(identity)));
+            var request = requests.prepare(partition, worker, limit);
             candidates.add(new StagePartitionDispatcher.Candidate(request, worker));
         }
-        return candidates;
+        return List.copyOf(candidates);
     }
 
     private PreparedDispatch prepareDispatch(LeafDispatch input) {
@@ -263,6 +367,18 @@ final class LeafStageDispatcher {
                 .anyMatch(binding -> binding.getArtifactsCount() > 0);
         var artifactGroups = hasArtifactBindings ? groupSourceObjects(splits) : List.<SourceObjectSplits>of();
         int taskCount = taskCount(input, shuffleConfig, leafStage, hasArtifactBindings, artifactGroups.size());
+        if (input.writeConfig() != null && input.execution() instanceof StageExecutionContext.Live live) {
+            live.sdkWrite().ifPresent(sdk -> sdk.requireWriterCohort(taskCount));
+        }
+        if (input.synchronousInsert().isPresent() && taskCount != 1) {
+            throw new IllegalStateException("Synchronous generated INSERT requires one qualified original writer");
+        }
+        if (frozenStageWriter(input).isPresent()
+                && (taskCount != 1 || input.writeConfig() == null || shuffleConfig != null
+                        || input.indexReadWorker().isPresent() || input.synchronousInsert().isPresent())) {
+            throw new IllegalStateException("Frozen FILE requires one original Native INSERT writer");
+        }
+        requireOriginalIndexPlacement(input, taskCount, shuffleConfig);
         var assigned = hasArtifactBindings
                 ? partitionArtifactSplits(artifactGroups, taskCount)
                 : StageSplitPartitions.partitionSplits(splits, taskCount,
@@ -279,7 +395,29 @@ final class LeafStageDispatcher {
         return new PreparedDispatch(new TaskRequestFactory.FrozenStagePlan(input.boundPlan().planBytes()),
                 ExchangeSourceBuilder.prepare(plan, input.dag(), input.dispatched()),
                 input.workerSelector().bindStagePlacement(input.session().tenantId()),
-                shuffleConfig, partitionedSplits, partitionFilePaths, work, hasArtifactBindings, taskCount);
+                shuffleConfig, partitionedSplits, partitionFilePaths, work, originalOssReplacement(input),
+                hasArtifactBindings, taskCount);
+    }
+
+    private static void requireOriginalIndexPlacement(LeafDispatch input, int taskCount,
+            org.pangrova.protocol.rest.config.ShuffleConfig shuffleConfig) {
+        var splits = input.splitsWithPaths();
+        var plan = input.plan();
+        boolean scalarRead = splits.stream().anyMatch(split -> split.data().hasFileDetail()
+                && split.data().getFileDetail().hasLanceScalarIndex());
+        boolean officialRead = splits.stream().anyMatch(split -> split.data().hasFileDetail()
+                && split.data().getFileDetail().hasLanceOfficialIndex());
+        boolean indexedRead = scalarRead || officialRead;
+        var target = input.indexReadWorker();
+        if ((scalarRead && officialRead) || indexedRead != target.isPresent()
+                || (scalarRead && !(target.orElseThrow() instanceof ScalarReadTarget))
+                || (officialRead && !(target.orElseThrow() instanceof OfficialReadTarget))
+                || (indexedRead && (splits.size() != 1 || taskCount != 1 || shuffleConfig != null
+                        || input.writeConfig() != null || input.distributedRetrieval()
+                        || input.synchronousInsert().isPresent() || !plan.exchangeSources().isEmpty()
+                        || !input.boundPlan().operatorBindings().isEmpty() || !input.buildKeyOrdinals().isEmpty()))) {
+            throw new IllegalStateException("Private indexed read lost its one exact original Worker/task");
+        }
     }
 
     private int taskCount(
@@ -369,10 +507,15 @@ final class LeafStageDispatcher {
                 throw new IllegalStateException(
                         "Exact durable partition window is not claimable by the current execution owner");
             }
+            Map<String, DurableStageRuntime.PreparedTask> tasks = new HashMap<>();
             var candidates = prepared.stream().filter(DurableStageRuntime.PreparedTask.class::isInstance)
                     .map(DurableStageRuntime.PreparedTask.class::cast)
-                    .map(task -> new StagePartitionDispatcher.Candidate(task.request(), task.worker())).toList();
-            var issued = partitions.dispatchCohort(candidates).iterator();
+                    .map(task -> {
+                        tasks.put(task.request().taskRequest().getAttempt().getTaskId(), task);
+                        return new StagePartitionDispatcher.Candidate(task.request(), task.worker());
+                    }).toList();
+            var issued = partitions.dispatchCohort(candidates, bound -> input.durable().registerBeforeSend(
+                    tasks.get(bound.taskRequest().getAttempt().getTaskId()), bound)).iterator();
             for (var partition : prepared) {
                 if (partition instanceof DurableStageRuntime.PreparedTask task) {
                     var dispatch = issued.next();
@@ -388,15 +531,172 @@ final class LeafStageDispatcher {
         return List.copyOf(result);
     }
 
+    private WorkerInfo selectCohortWorker(LeafDispatch input, PreparedDispatch prepared, int partition, long work,
+            List<OperatorBinding> bindings, Map<WorkerExecutionIdentity, Double> windowWork,
+            Map<WorkerExecutionIdentity, Integer> assigned) {
+        var nativeIndex = nativeIndexPlacement(input, bindings);
+        if (nativeIndex.isPresent()) {
+            return prepared.placement().selectMatchingCohortWorker(input.session().tenantId(),
+                    prepared.partitionFilePaths().get(partition), bindings, work, windowWork, assigned,
+                    nativeIndex.orElseThrow());
+        }
+        var replacement = prepared.writePlacement();
+        if (replacement.isPresent()) {
+            return prepared.placement().selectMatching(input.session().tenantId(), replacement.orElseThrow());
+        }
+        var stageWriter = frozenStageWriter(input);
+        if (stageWriter.isPresent()) return selectFrozenStageWriter(input, prepared, stageWriter.orElseThrow());
+        var retained = retainedFormatPlacement(input, prepared, partition);
+        if (retained.isPresent()) {
+            return prepared.placement().selectMatchingCohortWorker(input.session().tenantId(),
+                    prepared.partitionFilePaths().get(partition), bindings, work, windowWork, assigned,
+                    retained.orElseThrow());
+        }
+        if (input.indexReadWorker().isPresent()) return selectIndexReadWorker(input, prepared);
+        if (input.synchronousInsert().isPresent()) {
+            return prepared.placement().selectMatching(input.session().tenantId(),
+                    input.synchronousInsert().orElseThrow()::supportsWorker);
+        }
+        return prepared.placement().selectCohortWorker(input.session().tenantId(),
+                work > 0 ? prepared.partitionFilePaths().get(partition) : List.of(),
+                bindings, work, windowWork, assigned);
+    }
+
+    private Optional<java.util.function.Predicate<WorkerInfo>> retainedFormatPlacement(
+            LeafDispatch input, PreparedDispatch prepared, int partition) {
+        var splits = prepared.partitionedSplits().get(partition);
+        if (splits.stream().anyMatch(IcebergEqualityReadContract::isCandidate)) {
+            if (input.writeConfig() != null || input.indexReadWorker().isPresent()
+                    || !input.boundPlan().operatorBindings().isEmpty()) {
+                throw new IllegalArgumentException("Iceberg equality requires its original READ stage");
+            }
+            var original = splits.stream().filter(org.pangrova.protocol.source.IcebergMixedReadContract::hasPositions)
+                    .findFirst().orElseGet(() ->
+                            splits.stream().filter(IcebergEqualityReadContract::isCandidate).findFirst().orElseThrow());
+            for (var split : splits) IcebergEqualityReadContract.requireSameSource(original, split);
+            return Optional.of(worker -> retainedReadPlacement.supportsIcebergEqualityRead(
+                    original, input.session().tenantId(), worker));
+        }
+        if (splits.stream().noneMatch(PaimonAcceptedSnapshotReadContract::isCandidate)) {
+            return paimonOssLogicalPlacement(input, prepared, partition);
+        }
+        if (input.writeConfig() != null || input.indexReadWorker().isPresent()
+                || !input.boundPlan().operatorBindings().isEmpty()) {
+            throw new IllegalArgumentException("Paimon snapshot history requires its original READ stage");
+        }
+        var tenant = input.session().tenantId();
+        var history = splits.stream().filter(PaimonAcceptedSnapshotReadContract::isCandidate)
+                .map(split -> PaimonAcceptedSnapshotReadContract.placementSource(split, tenant)).distinct().toList();
+        if (history.size() != 1 || splits.stream()
+                .anyMatch(split -> !PaimonAcceptedSnapshotReadContract.isCandidate(split))) {
+            throw new IllegalArgumentException("Paimon snapshot history placement requires one original READ scope");
+        }
+        return Optional.of(worker -> retainedReadPlacement.supportsPaimonSnapshotHistory(history.get(0), worker));
+    }
+
+    private Optional<java.util.function.Predicate<WorkerInfo>> paimonOssLogicalPlacement(
+            LeafDispatch input, PreparedDispatch prepared, int partition) {
+        var splits = prepared.partitionedSplits().get(partition);
+        if (splits.stream().noneMatch(
+                PaimonOssLogicalReadContract::isCandidate)) {
+            return Optional.empty();
+        }
+        if (input.writeConfig() != null || input.indexReadWorker().isPresent()
+                || !input.boundPlan().operatorBindings().isEmpty()) {
+            throw new IllegalArgumentException("Paimon OSS logical placement requires its original READ stage");
+        }
+        var tenant = input.session().tenantId();
+        var source = PaimonOssLogicalReadContract.source(splits.get(0), tenant);
+        for (var split : splits) {
+            if (!source.equals(PaimonOssLogicalReadContract.source(split, tenant))) {
+                throw new IllegalArgumentException("Paimon OSS logical placement requires one original retained scope");
+            }
+        }
+        return Optional.of(worker -> retainedReadPlacement.supportsPaimonOssLogicalRead(source, worker));
+    }
+
     private WorkerInfo selectWorker(LeafDispatch input, PreparedDispatch prepared, int partition, long work,
             Map<WorkerExecutionIdentity, Double> windowWork) {
-        String tenantId = input.session().tenantId();
         var bindings = input.boundPlan().operatorBindings();
+        var nativeIndex = nativeIndexPlacement(input, bindings);
+        if (nativeIndex.isPresent()) {
+            return prepared.placement().selectMatchingScanWorker(input.session().tenantId(),
+                    prepared.partitionFilePaths().get(partition), bindings, work, windowWork,
+                    nativeIndex.orElseThrow());
+        }
+        var replacement = prepared.writePlacement();
+        if (replacement.isPresent()) {
+            return prepared.placement().selectMatching(input.session().tenantId(), replacement.orElseThrow());
+        }
+        var stageWriter = frozenStageWriter(input);
+        if (stageWriter.isPresent()) return selectFrozenStageWriter(input, prepared, stageWriter.orElseThrow());
+        var retained = retainedFormatPlacement(input, prepared, partition);
+        if (retained.isPresent()) {
+            return prepared.placement().selectMatchingScanWorker(input.session().tenantId(),
+                    prepared.partitionFilePaths().get(partition), input.boundPlan().operatorBindings(),
+                    work, windowWork, retained.orElseThrow());
+        }
+        if (input.indexReadWorker().isPresent()) return selectIndexReadWorker(input, prepared);
+        String tenantId = input.session().tenantId();
         if (work > 0) {
             return prepared.placement().selectScanWorker(
                     tenantId, prepared.partitionFilePaths().get(partition), bindings, work, windowWork);
         }
         return prepared.placement().selectForBindings(tenantId, List.of(), bindings);
+    }
+
+    private Optional<java.util.function.Predicate<WorkerInfo>> nativeIndexPlacement(
+            LeafDispatch input, List<OperatorBinding> bindings) {
+        if (bindings.stream().flatMap(binding -> binding.getArtifactsList().stream())
+                .noneMatch(org.pangrova.protocol.v2.ArtifactBinding::hasOriginalIndexStorage)) {
+            return Optional.empty();
+        }
+        if (input.writeConfig() != null || input.indexReadWorker().isPresent()
+                || input.synchronousInsert().isPresent()) {
+            throw new IllegalArgumentException("Native index retrieval cannot borrow another task's placement");
+        }
+        return Optional.of(worker ->
+                retainedReadPlacement.supportsNativeIndexRead(input.session().tenantId(), bindings, worker));
+    }
+
+    private Optional<java.util.function.Predicate<WorkerInfo>> originalOssReplacement(LeafDispatch input) {
+        return retainedReadPlacement.originalWritePlacement(input.writeConfig(), input.session().tenantId(),
+                input.boundPlan().operatorBindings())
+                .map(placement -> frozenStageWriter(input)
+                        .map(frozen -> placement.and(worker -> matchesFrozenStageWriter(frozen, worker)))
+                        .orElse(placement));
+    }
+
+    private static Optional<org.pangrova.query.api.session.StageImportWritePermit.FrozenNativeWriter>
+            frozenStageWriter(LeafDispatch input) {
+        return input.session().stageImportWrite().flatMap(
+                org.pangrova.query.api.session.StageImportWritePermit::frozenNativeWriter);
+    }
+
+    private static WorkerInfo selectFrozenStageWriter(LeafDispatch input, PreparedDispatch prepared,
+            org.pangrova.query.api.session.StageImportWritePermit.FrozenNativeWriter target) {
+        return prepared.placement().selectMatching(input.session().tenantId(), candidate ->
+                matchesFrozenStageWriter(target, candidate)
+                        && org.pangrova.scheduler.placement.WorkerCapabilityMatcher.supports(
+                                candidate.capabilityInventory(), input.boundPlan().operatorBindings()));
+    }
+
+    static boolean matchesFrozenStageWriter(
+            org.pangrova.query.api.session.StageImportWritePermit.FrozenNativeWriter target, WorkerInfo worker) {
+        var identity = worker.workerExecutionIdentity();
+        return worker.workerId().equals(target.workerId())
+                && identity.admissionDomainId().equals(target.admissionDomainId())
+                && identity.incarnationId().equals(target.incarnationId())
+                && worker.healthState() == org.pangrova.scheduler.api.enums.HealthState.ACTIVE
+                && org.pangrova.common.crypto.Sha256Digests.matchesSha256(
+                        worker.capabilityInventory().toByteArray(), target.inventorySha256());
+    }
+
+    private static WorkerInfo selectIndexReadWorker(LeafDispatch input, PreparedDispatch prepared) {
+        var target = input.indexReadWorker().orElseThrow();
+        // Recheck the independently qualified actual process at the normal placement/issuance boundary.
+        return prepared.placement().selectMatching(input.session().tenantId(),
+                candidate -> NativePartitionReadPlanner.matches(target, candidate));
     }
 
     private static int stageParallelism(LeafDispatch input) {
@@ -411,13 +711,31 @@ final class LeafStageDispatcher {
                 input.planEpoch(), 0);
         var sources = prepared.exchangeInputs().bind(partition, localShuffle ? selectedWorker : null);
         List<DataSplit> taskSplits = prepared.partitionedSplits().get(partition);
+        nativeIndexPlacement(input, taskBindings).ifPresent(placement -> {
+            if (!placement.test(selectedWorker)) {
+                throw new IllegalStateException("Selected Worker no longer qualifies for this exact Native index read");
+            }
+        });
         if (input.writeConfig() != null) {
-            return stampMaterialization(input.execution(), TaskRequestFactory.buildDmlWriteRequest(
+            prepared.writePlacement().ifPresent(placement -> {
+                if (!placement.test(selectedWorker)) {
+                    throw new IllegalStateException("Original Lance OSS overwrite Worker is no longer qualified");
+                }
+            });
+            input.synchronousInsert().ifPresent(proof -> {
+                if (!proof.supportsWorker(selectedWorker)) {
+                    throw new IllegalArgumentException(
+                            "Synchronous INSERT Worker differs from its qualified inventory");
+                }
+            });
+            var request = stampMaterialization(input.execution(), TaskRequestFactory.buildDmlWriteRequest(
                     new TaskRequestFactory.DmlWriteTask(
                             input.session(), prepared.stagePlan(),
-                            dmlResourceGrant(limit), sources, taskBindings,
+                            dmlResourceGrant(input, limit), sources, taskBindings,
                             taskSplits, input.writeConfig(),
                             taskTimeoutSeconds, attempt)));
+            input.synchronousInsert().ifPresent(proof -> proof.requireTask(request.taskRequest()));
+            return request;
         }
         return stampMaterialization(input.execution(), TaskRequestFactory.buildLeafTaskRequest(
                 new TaskRequestFactory.LeafTask(
@@ -429,7 +747,21 @@ final class LeafStageDispatcher {
                                 java.time.Duration.ofSeconds(taskTimeoutSeconds), java.time.Instant.now()),
                         attempt, taskBindings,
                         shuffleHandle(input.dag(), input.plan().stageId()),
-                        input.boundPlan().resultColumnTypes()), input.buildKeyOrdinals()));
+                        resultColumnTypes(input, taskSplits)), input.buildKeyOrdinals()));
+    }
+
+    private static List<ResultColumnLogicalType> resultColumnTypes(LeafDispatch input, List<DataSplit> taskSplits) {
+        var original = input.boundPlan().resultColumnTypes();
+        if (!(input.indexReadWorker().orElse(null) instanceof OfficialReadTarget)) return original;
+        if (taskSplits.size() != 1 || !taskSplits.get(0).getFileDetail().hasLanceOfficialIndex()) {
+            throw new IllegalArgumentException("Original ranked result requires its exact selected task");
+        }
+        try {
+            return NativeOfficialIndexReadCodec.resultColumnTypes(
+                    SubstraitPlanCodec.parse(input.boundPlan().planBytes()), original);
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Invalid original ranked result plan", malformed);
+        }
     }
 
     private static SubmitTaskRequest stampMaterialization(StageExecutionContext execution, SubmitTaskRequest request) {
@@ -438,13 +770,11 @@ final class LeafStageDispatcher {
                 : request;
     }
 
-    private static org.pangrova.protocol.v2.StageResourceGrant dmlResourceGrant(
-            org.pangrova.protocol.v2.StageResourceGrant limit) {
-        long memory = Math.min(limit.getNativeMemoryBytes(), MAX_DML_MEMORY_BYTES);
-        return limit.toBuilder()
-                .setNativeMemoryBytes(memory)
-                .setCandidateBytes(Math.min(limit.getCandidateBytes(), memory))
-                .build();
+    private static StageResourceGrant dmlResourceGrant(LeafDispatch input, StageResourceGrant limit) {
+        long heap = input.execution() instanceof StageExecutionContext.Live live
+                ? live.sdkWrite().map(plan -> plan.workerHeapBytes()).orElse(0L) : 0L;
+        return org.pangrova.coordinator.scheduler.placement.TaskMemoryGrant.forWrite(
+                limit, heap, MAX_DML_MEMORY_BYTES);
     }
 
     void populateDispatchRecords(

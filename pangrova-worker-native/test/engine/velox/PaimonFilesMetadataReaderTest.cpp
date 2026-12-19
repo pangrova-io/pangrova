@@ -218,6 +218,49 @@ TEST_P(PaimonFilesMetadataReaderTest, NewlyAddedFieldsHaveAllNullStatisticsByFie
   }
 }
 
+TEST_P(PaimonFilesMetadataReaderTest, HistoricalStatsFollowFieldIdentityThroughRenameAndReordering) {
+  auto schema = folly::parseJson(oracle["schema"].asString());
+  schema["id"] = 1;
+  schema["fields"][2]["name"] = "previous_label";
+  schema["fields"].push_back(folly::dynamic::object("id", 3)("name", "label")("type", "STRING"));
+  schema["highestFieldId"] = 3;
+  // Only the read schema moves; the original SDK manifest/file order remains.
+  auto reordered = folly::dynamic::array();
+  for (size_t index = schema["fields"].size(); index > 0; --index) {
+    reordered.push_back(schema["fields"][index - 1]);
+  }
+  schema["fields"] = std::move(reordered);
+  auto* evolved = context.add_schemas();
+  evolved->set_schema_id(1);
+  evolved->set_schema_json(folly::toJson(schema));
+  context.set_read_schema_id(1);
+  auto input = reader(ROW({"file_path", "null_value_counts", "min_value_stats", "max_value_stats"},
+      {VARCHAR(), VARCHAR(), VARCHAR(), VARCHAR()}));
+  size_t count = 0;
+  while (auto batch = input.next(1)) {
+    ASSERT_EQ(batch->size(), 1);
+    const auto uri = batch->childAt(0)->asFlatVector<StringView>()->valueAt(0).str();
+    const auto expected = std::find_if(oracle["rows"].begin(), oracle["rows"].end(),
+        [&](const auto& row) { return row["file_path"].asString() == uri; });
+    ASSERT_NE(expected, oracle["rows"].end());
+    const auto replaceLabel = [](std::string value, const std::string& added) {
+      const auto position = value.find("label=");
+      if (position == std::string::npos) throw std::runtime_error("Original SDK file lacks label statistics");
+      value.replace(position, 6, "label=" + added + ", previous_label=");
+      return value;
+    };
+    EXPECT_EQ(batch->childAt(1)->asFlatVector<StringView>()->valueAt(0).str(),
+        replaceLabel((*expected)["null_value_counts"].asString(),
+            std::to_string((*expected)["record_count"].asInt())));
+    EXPECT_EQ(batch->childAt(2)->asFlatVector<StringView>()->valueAt(0).str(),
+        replaceLabel((*expected)["min_value_stats"].asString(), "null"));
+    EXPECT_EQ(batch->childAt(3)->asFlatVector<StringView>()->valueAt(0).str(),
+        replaceLabel((*expected)["max_value_stats"].asString(), "null"));
+    ++count;
+  }
+  EXPECT_EQ(count, oracle["rows"].size());
+}
+
 TEST_P(PaimonFilesMetadataReaderTest, SnapshotAndManifestQualificationShareTheTaskGrant) {
   auto grant = context.snapshot().length() + bytes.size();
   auto owner = std::make_shared<pangrova::resource::TaskObjectReadBudget>(grant);

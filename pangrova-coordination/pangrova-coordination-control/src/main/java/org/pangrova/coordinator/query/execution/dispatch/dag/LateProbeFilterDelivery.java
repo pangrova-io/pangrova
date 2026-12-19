@@ -61,6 +61,10 @@ final class LateProbeFilterDelivery implements AutoCloseable {
             handedOff = true;
         } catch (IllegalStateException | IllegalArgumentException failed) {
             LOG.debug("event=late_runtime_filter_delivery_failed taskId={}", taskId, failed);
+        } catch (RuntimeException unexpected) {
+            // One task must never abort late-filter delivery for every remaining running task.
+            LOG.warn("event=late_runtime_filter_delivery_aborted taskId={} stageId={}",
+                    taskId, attempt.getStageId(), unexpected);
         } finally {
             if (!handedOff) inFlight.release();
         }

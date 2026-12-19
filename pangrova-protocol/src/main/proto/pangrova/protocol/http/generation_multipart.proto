@@ -1,0 +1,83 @@
+syntax = "proto3";
+package pangrova.protocol.http;
+
+option java_package = "org.pangrova.protocol.http";
+option java_multiple_files = true;
+
+import "pangrova/protocol/v2/common.proto";
+
+// Private registered Worker callback. The Coordinator resolves the lease
+// from the authenticated original attempt. No storage grant crosses this API.
+message GenerationMultipartCall {
+  pangrova.protocol.v2.TaskAttemptId attempt = 1;
+  optional uint32 ordinal = 2;
+  message Empty {}
+  message OriginalPart {
+    string upload_id = 1;
+    MultipartPartReceipt part = 2;
+  }
+  message Completed {
+    string upload_id = 1;
+    MultipartCompletionReceipt receipt = 2;
+  }
+  message Measured {
+    pangrova.protocol.v2.ExactObjectRevisionRef.Provider provider = 1;
+    string target = 2;
+    string version_id = 3;
+    uint64 size_bytes = 4;
+    bytes sha256 = 5;
+  }
+  oneof operation {
+    MultipartPreparedObject reserve = 3;
+    Empty load = 4;
+    Empty begin_initiation = 5;
+    string record_upload = 6;
+    uint32 begin_part = 7;
+    OriginalPart record_part = 8;
+    uint32 parts_after = 9;
+    Empty begin_completion = 10;
+    Completed record_completion = 11;
+    Measured record_verified = 12;
+    Empty begin_abort = 13;
+    string record_abort = 14;
+  }
+}
+
+message MultipartPreparedObject {
+  string target = 1;
+  uint64 size_bytes = 2;
+  bytes sha256 = 3;
+}
+
+message MultipartPartReceipt {
+  uint32 number = 1;
+  uint64 size_bytes = 2;
+  string etag = 3;
+}
+
+message MultipartCompletionReceipt {
+  string version_id = 1;
+  string etag = 2;
+}
+
+// A reply acknowledges a single committed request, never a subsequent
+// observation of the latest provider state.
+message GenerationMultipartReply {
+  bytes call_sha256 = 1;
+  message Cursor {
+    MultipartPreparedObject draft = 1;
+    string phase = 2;
+    optional string upload_id = 3;
+    uint32 acknowledged_parts = 4;
+    MultipartCompletionReceipt completion = 5;
+    pangrova.protocol.v2.ExactObjectRevisionRef verified_revision = 6;
+    bytes measured_sha256 = 7;
+  }
+  message Page {
+    repeated MultipartPartReceipt parts = 1;
+  }
+  oneof result {
+    Cursor cursor = 2;
+    Page page = 3;
+  }
+}

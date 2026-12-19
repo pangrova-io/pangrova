@@ -1,9 +1,16 @@
 #pragma once
 
 #include <arrow/record_batch.h>
+#include "engine/columnar/ArrowCData.h"
 #include "velox/vector/ComplexVector.h"
 
 namespace pangrova::velox {
+
+// Shared C Data transport for callers that have already normalized their
+// physical vector encodings. The fresh owner retains both exported slots until
+// the downstream Arrow/SDK consumer takes ownership.
+void exportCanonicalArrowCData(const facebook::velox::VectorPtr& normalized,
+    facebook::velox::memory::MemoryPool* pool, columnar::ArrowCData& data);
 
 void validateArrowExportTypes(const facebook::velox::RowVectorPtr& vector);
 

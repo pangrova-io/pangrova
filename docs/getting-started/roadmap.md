@@ -203,7 +203,7 @@ alongside each supported workflow.
 
 | Direction | Remaining scope |
 |---|---|
-| Continuous queries | Interval and constrained Iceberg CDC paths have implementations; affected-key and exact acquisition/drain/release cohorts have focused private evidence. Public runtime dispatch/publication, watermark and cross-source ordering still need qualification; see [streaming](../architecture/streaming.md). |
+| Continuous queries | Interval, affected-key and snapshot CDC refresh paths are wired through the public Native CTAS route for qualified exact Iceberg grouping aggregates. Watermark, cross-source ordering and wider connector coverage still need qualification; see [streaming](../architecture/streaming.md). |
 | Model metadata | Durable dependency reservations and lifecycle reconciliation for configured models |
 | Paimon catalog and system tables | Public SQL reads all 12 partition statistics columns for current and historical filesystem snapshots. Deletion-vector indexes, mixed bucket counts, additional partition key encodings and external catalog partition properties need qualification. |
 | Session and catalog | PostgreSQL startup seeds and durable session revisions exist; complete receipt compaction, independent-host recovery and supported Native execution remain open. See [sessions](../sql-reference/session.md). |

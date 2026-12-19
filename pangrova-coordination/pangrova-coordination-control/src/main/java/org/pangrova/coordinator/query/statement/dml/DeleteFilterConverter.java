@@ -145,6 +145,8 @@ public final class DeleteFilterConverter {
                     v -> null,
                     LiteralValue.DateValue.class,
                     v -> ((LiteralValue.DateValue) v).value(),
+                    LiteralValue.TimeValue.class,
+                    v -> ((LiteralValue.TimeValue) v).parsedValue(),
                     LiteralValue.TimestampValue.class,
                     v -> ((LiteralValue.TimestampValue) v).value(),
                     LiteralValue.IntervalValue.class,

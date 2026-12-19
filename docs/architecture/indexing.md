@@ -106,6 +106,19 @@ providers and the Native capability catalog remain responsible for their own
 capabilities. Existing index type names, stable IDs, persisted paths, artifact
 formats, and publication authority are unchanged.
 
+An optional private connector SPI keeps format-owned index publication out of
+both Pangrova index families. The Lance connector implements that boundary for
+typed IVF_FLAT L2 and UTF-8 BM25 requests against an exact accepted snapshot.
+The connector's original publication owner still requires independently
+qualified build and observation workers. The trusted embedded Coordinator uses
+the existing query journal and requires unfiltered SELECT on the original
+column and ALTER on the original table before invoking the plugin. The
+private ranked-plan compiler can add a score to a single, untransformed
+projection of that exact snapshot. The private execution path uses one live
+output stage and enumerates the original whole-source splits before binding a
+qualified Worker. The existing read owner must supply the retained snapshot
+pin; the stage does not register a public SQL capability.
+
 The Coordinator is a control plane. It resolves metadata, chooses a canonical
 Native capability, pins a source snapshot, creates durable work pages and
 dispatches ordinary canonical v2 tasks. It never builds, loads or searches an
@@ -177,10 +190,22 @@ names are rejected before dispatch.
 
 ## Durable build flow
 
+The indexing service subscribes to connector commits through the catalog
+registry. The registry installs the same durable sink on existing serving
+handles and on each new or reloaded connector before exposing it to queries.
+Generated writes require the current handle to have acknowledged that sink.
+Dropping a catalog revokes its admission immediately. Reusing the name or
+changing the provider requires a fresh registration. A connector without
+commit notifications can still serve ordinary reads.
+
+<!-- behaviour: index.build-claim-ownership -->
+
 1. Index DDL stores an `IndexDescriptor` in `BUILDING` state.
 2. `DurableIndexBuildService` validates the indexed column and resolves the
    declared algorithm to a canonical build `CapabilityRef` and
-   `ArtifactFormatRef`.
+   `ArtifactFormatRef`. The Coordinator must have a versioned output role
+   for the writing tenant. It binds the staging root and transfer limits
+   to the original build attempt.
 3. The service records a durable snapshot-pin intent, pins the immutable table
    snapshot through the authorized connector, validates the pin, enumerates source
    splits and persists source-map, reduction and finalization pages in
@@ -258,8 +283,10 @@ Scalar index snapshots are construction holds, separate from query-owned snapsho
 references. V126 persists an exact attempt-owned pin intent before the connector
 operation. A successful synchronous scalar build must exhaust each source cursor
 and seal the engine's wrapper against further row reads, then records durable drain evidence
-before releasing its build claim; an acquisition failure before reading can
-also record drain. The leader releases a drained hold only after the exact
+before releasing its build claim. An acquisition failure before reading can
+also record drain. A failed cursor close prevents the entire attempt from
+recording drain, even if the cursor reports itself drained or a later file
+closes successfully. The leader releases a drained hold only after the exact
 generation is durably published or terminal and the attempt no longer owns a
 claim. Release attempts are fenced and retried with a durable retry timestamp.
 An expired claim is not proof the reader has stopped; exceptional or legacy
@@ -361,6 +388,13 @@ recommendations require independent qualification.
 Incremental index maintenance observes lineage before opening the snapshot file inventories. For a forward commit, the Connector uses one bound table observation, reads each immutable inventory once and derives the file delta from the same target inventory used for coverage validation. Replayed or superseded snapshots require only the lineage decision.
 
 `IndexGenerationCoverageReader` is the shared coverage authority for periodic consistency checks and commit-driven refresh. Scalar indexes read exact `index_file_mappings` for the active generation. VECTOR and INVERTED indexes instead read the active generation's atomically published `artifact_build_jobs` record and validate its pages, source allocations, output roles, counters and canonical manifest digest before returning source-object paths. Zero-row source partitions remain part of that coverage; scalar mapping counts are never used for Native indexes. Missing, unpublished, corrupt or incomplete Native evidence fails closed and cannot be interpreted as exact coverage.
+
+For a published Native generation, each output must belong to the staging
+directory for its original page and fencing token. Coverage checks the
+provider, object key, byte count, version and common storage scope against
+the persisted receipts and compares the manifest digest with the accepted
+publication. The check reads PostgreSQL only. A later read still needs its
+own storage authorization and the exact published object versions.
 
 A READY scalar publication at the current snapshot is checked using the exact
 selected source identity, indexed declaration and verified inventory, not a
@@ -634,6 +668,14 @@ an online failure marks only the matching staging row `FAILED` and leaves the
 active manifest readable. A DROP, publication, or replacement that wins the race
 causes the late failure to lose its fence, with no unconditional state-update
 fallback.
+
+Scalar DDL registers every submitted build completion with its executor, and
+closing that executor drains the registered completions within the existing
+shutdown timeout. Closing an executor therefore cannot abandon an admitted
+build with its descriptor still `BUILDING`. A failure while processing a
+completed build is recorded through the same reason-preserving failure fence as
+a build failure, so a publication error never leaves a descriptor `BUILDING`
+without a recorded reason.
 
 Startup and periodic recovery inspect initial `BUILDING` descriptors, failed
 initial-generation rows left by a committed failure fence, and `READY`/`STALE`

@@ -11,6 +11,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.types.RowType;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -19,6 +20,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -127,13 +129,22 @@ public final class PaimonSplitRegistry implements AutoCloseable {
 
     private static void requireSameSelector(PaimonTableHandle first, PaimonTableHandle requested,
             ConnectorReadSelection binding) {
-        boolean sameSnapshot = first.snapshotId().equals(requested.snapshotId());
-        boolean sameBoundSource = binding.sourceIdentity().equals(
-                requested.properties().get(PaimonTableHandle.SOURCE_IDENTITY_PROPERTY))
-                && requested.snapshotId().equals(((PaimonTableHandle) binding.handle()).snapshotId());
-        PaimonTableHandle expected = sameBoundSource ? (PaimonTableHandle) binding.handle() : first;
-        if ((!sameSnapshot && !sameBoundSource) || !expected.withoutSnapshotId().withLimit(PaimonTableHandle.NO_LIMIT)
-                .equals(requested.withoutSnapshotId().withLimit(PaimonTableHandle.NO_LIMIT))) {
+        // Time travel starts with today's declaration and returns the historical one.
+        // Both the input selector and its exact resolved handle may be reused with a pushed limit.
+        var selected = (PaimonTableHandle) binding.handle();
+        if (selected.withLimit(requested.pushedLimit()).equals(requested)
+                || first.withLimit(requested.pushedLimit()).equals(requested)) {
+            return;
+        }
+        boolean sameResolvedSnapshot = first.snapshotId().isEmpty() && binding.snapshotId().isPresent()
+                && requested.snapshotId().equals(Optional.of(binding.snapshotId().getAsLong()));
+        String requestedIdentity = requested.properties().get(PaimonTableHandle.SOURCE_IDENTITY_PROPERTY);
+        boolean sameBoundSource = sameResolvedSnapshot
+                && (requestedIdentity == null || binding.sourceIdentity().equals(requestedIdentity));
+        if (!sameBoundSource || !selected.retainedTag().equals(requested.retainedTag())
+                || !selected.incrementalRange().equals(requested.incrementalRange())
+                || !selected.withoutSnapshotId().withLimit(requested.pushedLimit())
+                .equals(requested.withoutSnapshotId())) {
             throw new IllegalStateException("Paimon table read selector differs from its first-access binding");
         }
     }
@@ -364,10 +375,13 @@ public final class PaimonSplitRegistry implements AutoCloseable {
         /** Borrows the retained SDK payload; this does not grant a new read or extend the lease. */
         public Split split() { return split; }
 
-        RecordReader<InternalRow> openReader() throws IOException {
+        record OpenedReader(RecordReader<InternalRow> reader, RowType rowType) {}
+
+        OpenedReader openReader(int[] projection) throws IOException {
             if (reader != null || closed) throw new IllegalStateException("Paimon reader already opened or closed");
-            reader = table.newReadBuilder().newRead().createReader(split);
-            return reader;
+            var builder = table.newReadBuilder().withProjection(projection);
+            reader = builder.newRead().createReader(split);
+            return new OpenedReader(reader, builder.readType());
         }
 
         /** Releases the SDK reader before releasing its query ownership. */

@@ -9,7 +9,6 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.BootstrapFailedException;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
-import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.worker.bootstrap.registration.WorkerRegistrationClient;
 import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
 import org.junit.jupiter.api.Test;
@@ -92,10 +91,6 @@ class WorkerRegistrationSerializationTest {
     }
 
     private static String canonicalInventory() {
-        try {
-            return CapabilityInventoryCodec.encode(CapabilityInventory.parseFrom(ActualNativeCatalogue.bytes()));
-        } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
-            throw new IllegalStateException("Actual Native catalogue exporter artifact is malformed", failure);
-        }
+        return CapabilityInventoryCodec.encode(ActualNativeCatalogue.inventory());
     }
 }

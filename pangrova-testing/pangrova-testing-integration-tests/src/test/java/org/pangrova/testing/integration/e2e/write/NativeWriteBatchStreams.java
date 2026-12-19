@@ -39,6 +39,35 @@ final class NativeWriteBatchStreams {
         }
     }
 
+    static byte[] keyPayload(long[][] values, boolean mutations) throws IOException {
+        try (var allocator = new RootAllocator(1024 * 1024)) {
+            var id = new BigIntVector(mutations ? physical(0) : "id", allocator);
+            var payload = new BigIntVector(mutations ? physical(1) : "payload", allocator);
+            var action = new org.apache.arrow.vector.IntVector(physical(2), allocator);
+            try (var root = mutations ? VectorSchemaRoot.of(id, payload, action) : VectorSchemaRoot.of(id, payload)) {
+                id.allocateNew(values.length);
+                payload.allocateNew(values.length);
+                if (mutations) action.allocateNew(values.length);
+                for (int row = 0; row < values.length; row++) {
+                    id.setSafe(row, values[row][0]);
+                    payload.setSafe(row, values[row][1]);
+                    if (mutations) action.setSafe(row, Math.toIntExact(values[row][2]));
+                }
+                id.setValueCount(values.length);
+                payload.setValueCount(values.length);
+                if (mutations) action.setValueCount(values.length);
+                root.setRowCount(values.length);
+                return encode(root, 1);
+            } finally {
+                if (!mutations) action.close();
+            }
+        }
+    }
+
+    private static String physical(int ordinal) {
+        return org.pangrova.protocol.substrait.SubstraitRelationLayout.physicalAlias(ordinal);
+    }
+
     static byte[] decimals(BigDecimal... values) throws IOException {
         try (var allocator = new RootAllocator(1024 * 1024)) {
             var vector = new DecimalVector("id", allocator, 8, 2);

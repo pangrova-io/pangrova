@@ -65,12 +65,13 @@ public interface OperatorStatsSource {
             String workerId,
             String reportState,
             long reportSequence,
-            long elapsedTimeMs,
-            long cpuTimeMs,
-            long backpressureWaitMs,
+            Long elapsedTimeMs,
+            Long cpuTimeMs,
+            Long backpressureWaitMs,
             List<Metric> operators,
             ObjectReads nativeObjectReads,
-            ResultDelivery nativeResultDelivery) {
+            ResultDelivery nativeResultDelivery,
+            ArtifactCache nativeArtifactCache) {
         public Attempt {
             operators = List.copyOf(operators);
         }
@@ -80,6 +81,10 @@ public interface OperatorStatsSource {
     record ObjectReads(long requestedBytes, long returnedBytes, long payloadCalls,
             long metadataCalls, long failedCalls, long s3SdkAttempts, long s3SdkRetries,
             long s3ResponseBodyBytes) {}
+
+    /** Verified immutable artifact lookups charged to this attempt. */
+    record ArtifactCache(long hitCount, long missCount, long hitBytes, long missBytes,
+            long evictions, long admissionRejections) {}
 
     /** Monotonic offsets from opening the exact Native Flight reader. */
     record ResultDelivery(long payloadBatches, Long firstPayloadNanos,

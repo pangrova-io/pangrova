@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.ObjectWriter;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.generation.api.exchange.GenerationExchangeFinalization;
+import org.pangrova.generation.api.graph.GenerationStageGraph;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -18,7 +19,8 @@ import java.util.Objects;
 final class GenerationCanonicalJson {
     private static final int MAX_BYTES = 16 * 1024 * 1024;
     private static final ObjectMapper MAPPER = JsonMapperFactory.shared()
-            .addMixIn(GenerationExchangeFinalization.Partition.class, PartitionEncoding.class);
+            .addMixIn(GenerationExchangeFinalization.Partition.class, PartitionEncoding.class)
+            .addMixIn(GenerationStageGraph.StagePlan.class, StagePlanEncoding.class);
     private static final ObjectWriter WRITER = MAPPER.writer();
     private static final ObjectReader READER = MAPPER.reader();
 
@@ -27,6 +29,11 @@ final class GenerationCanonicalJson {
     private abstract static class PartitionEncoding {
         @JsonInclude(JsonInclude.Include.NON_NULL)
         abstract String rangeIndexSha256();
+    }
+
+    private abstract static class StagePlanEncoding {
+        @JsonInclude(JsonInclude.Include.NON_DEFAULT)
+        abstract long exactSourceReadBytesPerTask();
     }
 
     static byte[] encode(Object value, String description) {

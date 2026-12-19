@@ -1,7 +1,10 @@
 #pragma once
 
 #include <roaring.hh>
+#include <cstdint>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -22,11 +25,17 @@
 #define PANGROVA_HAS_VELOX_DELETE_READER 0
 #endif
 
+namespace pangrova::resource {
+class ExactSourceReadFile;
+}
+
 namespace pangrova::velox {
 class MetadataReadContext;
 }
 
 namespace pangrova::delete_filter {
+
+class EqualityDeleteKeyBudget;
 
 // Reads Iceberg v2/v3 delete files (Parquet format) to extract
 // position, equality key, or deletion vector data for delete filtering.
@@ -45,12 +54,35 @@ class DeleteFileReader {
       const std::string& dataFilePath,
       const pangrova::velox::MetadataReadContext* reads = nullptr);
 
-  // Read equality delete file, return serialized key strings.
-  // Equality delete files contain columns matching the equality field IDs.
-  // Each row is serialized as "col1|col2|..." for set-based lookup.
+  // Standalone fixture/format inspection, not an executing task.
+  // Rows use the framed in-memory key format shared with the scan filter.
   static std::unordered_set<std::string> readEqualityKeys(
       const std::string& deleteFilePath,
       const std::vector<std::string>& equalityColumns);
+
+  // Read only through a current task's admitted storage and decoding pool.
+  // Reuse the same bounds when reading more than one admitted delete file.
+  static std::unordered_set<std::string> readTaskEqualityKeys(
+      const std::string& deleteFilePath,
+      const std::vector<std::string>& equalityColumns,
+      const pangrova::velox::MetadataReadContext& reads,
+      EqualityDeleteKeyBudget& keys);
+
+#if PANGROVA_HAS_VELOX_DELETE_READER
+  // For an independently admitted immutable dependency. No pathname-based
+  // reopen, alternate decoder pool, or ordinary storage fallback is allowed.
+  // Verify the accepted bytes before any row may be treated as deleted.
+  static std::vector<int64_t> readExactPositions(
+      const std::shared_ptr<pangrova::resource::ExactSourceReadFile>& file,
+      std::string_view acceptedContentSha256, std::string_view dataFilePath,
+      uint64_t originalRecordCount, uint64_t originalDataRows, uint64_t remainingDecodedRows);
+
+  static std::unordered_set<std::string> readExactEqualityKeys(
+      const std::shared_ptr<pangrova::resource::ExactSourceReadFile>& file,
+      std::string_view acceptedContentSha256, const std::vector<std::string>& equalityColumns,
+      EqualityDeleteKeyBudget& keys,
+      std::vector<facebook::velox::TypePtr>* actualColumnTypes = nullptr);
+#endif
 
   // Read Iceberg V3 deletion vector (Puffin file Roaring Bitmap).
   // Returns a Roaring bitmap of deleted row positions.

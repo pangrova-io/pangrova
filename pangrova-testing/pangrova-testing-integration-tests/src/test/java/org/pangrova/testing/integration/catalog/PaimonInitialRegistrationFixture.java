@@ -37,6 +37,7 @@ final class PaimonInitialRegistrationFixture implements AutoCloseable {
     private final QueryStateMachine state;
     private final QuerySession session;
     private final ExecutionAnchor anchor;
+    private boolean abandoned;
 
     PaimonInitialRegistrationFixture(DataSource db, String tenant, String sql, boolean reserved) {
         String queryId = UUID.randomUUID().toString();
@@ -50,7 +51,10 @@ final class PaimonInitialRegistrationFixture implements AutoCloseable {
         state.bindSql(sql);
         var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
         session = new QuerySession(queryId, Map.of("catalog", "lake", "schema", "db"), actor, tenant,
-                Optional.of(authority), new OtelExecutionTraceContextFactory().capture());
+                Optional.of(authority), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         journal.appendFencedAdmissionSync(new QueryStateEvent(
                 JournalEventContext.create(System.currentTimeMillis(), anchor.ownerId()), queryId,
                 sql, JournalSessionPayload.encode(session), QueryState.QUEUED.name()), anchor);
@@ -81,8 +85,20 @@ final class PaimonInitialRegistrationFixture implements AutoCloseable {
         state.bindSql(sql);
     }
 
+    /** Drains the test Coordinator and retains its real pending durable write for the original redo owner. */
+    void abandonPendingWrite() {
+        state.tryTransition(QueryState.CANCELLED);
+        tracker.sealQueryIssuance(session.queryId());
+        state.connectorAuthority().cleanupMetadata().requireSuccess();
+        tracker.retireQueryIssuance(session.queryId());
+        assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isFalse();
+        abandoned = true;
+        journal.close();
+    }
+
     @Override
     public void close() {
+        if (abandoned) return;
         try {
             state.tryTransition(QueryState.CANCELLED);
             tracker.sealQueryIssuance(session.queryId());

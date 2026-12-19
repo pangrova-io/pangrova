@@ -83,7 +83,10 @@ class QueryDispatcherUnifiedPathTest {
     @Test
     void constantQueryReturnsWorkerEndpoint() {
         QueryStateMachine sm = new QueryStateMachine();
-        QuerySession session = new QuerySession("const-1", Map.of(), TEST_IDENTITY, "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession session = new QuerySession("const-1", Map.of(), TEST_IDENTITY, "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         DispatchResult result = worker.execute(dispatcher, sm, "SELECT 1", session);
 
@@ -99,7 +102,10 @@ class QueryDispatcherUnifiedPathTest {
     @Test
     void multiConstantExpressionUsesWorker() {
         QueryStateMachine sm = new QueryStateMachine();
-        QuerySession session = new QuerySession("multi-const", Map.of(), TEST_IDENTITY, "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession session = new QuerySession("multi-const", Map.of(), TEST_IDENTITY, "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         DispatchResult result = worker.execute(dispatcher, sm, "SELECT 1+2, 'hello'", session);
 
@@ -117,7 +123,10 @@ class QueryDispatcherUnifiedPathTest {
     void limitZeroUsesWorker() {
         QueryStateMachine sm = new QueryStateMachine();
         QuerySession session = new QuerySession(
-                "limit-zero", Map.of(), TEST_IDENTITY, "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                "limit-zero", Map.of(), TEST_IDENTITY, "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         DispatchResult result = worker.execute(dispatcher, sm, "SELECT 1 LIMIT 0", session);
 
@@ -132,7 +141,10 @@ class QueryDispatcherUnifiedPathTest {
     @Test
     void allPathsReturnNonNullResultEndpoint() {
         QueryStateMachine sm = new QueryStateMachine();
-        QuerySession session = new QuerySession("endpoint-q", Map.of(), TEST_IDENTITY, "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession session = new QuerySession("endpoint-q", Map.of(), TEST_IDENTITY, "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         DispatchResult result = worker.execute(dispatcher, sm, "SELECT 42", session);
 
@@ -145,7 +157,10 @@ class QueryDispatcherUnifiedPathTest {
     void resultEndpointTicketScopesTheWorkerTaskId() throws Exception {
         String queryId = "ticket-match";
         QueryStateMachine sm = new QueryStateMachine();
-        QuerySession session = new QuerySession(queryId, Map.of(), TEST_IDENTITY, "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession session = new QuerySession(queryId, Map.of(), TEST_IDENTITY, "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         DispatchResult result = worker.execute(dispatcher, sm, "SELECT 1", session);
 

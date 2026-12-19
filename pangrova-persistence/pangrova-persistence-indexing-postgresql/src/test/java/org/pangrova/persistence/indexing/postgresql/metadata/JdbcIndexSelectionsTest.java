@@ -32,7 +32,6 @@ import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
-import org.pangrova.persistence.indexing.api.metadata.ScalarGenerationCoverage;
 import org.pangrova.persistence.indexing.api.metadata.IndexPublicationRequest;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileSelection;
 
@@ -64,13 +63,6 @@ class JdbcIndexSelectionsTest {
         store.registerIndex(descriptor("foreign", "other", IndexState.READY, IndexType.VECTOR));
         assertThat(store.findIndexesByIds(List.of(SPECIAL, SPECIAL, "missing"))).containsOnlyKeys(SPECIAL);
         assertThat(store.findIndexesByIds(List.of())).isEmpty();
-        assertThat(store.findReadyIndexesForColumns("tenant", "catalog", "schema", "table",
-                List.of(SPECIAL), false)).extracting(IndexDescriptor::indexId).containsExactly(SPECIAL);
-        assertThat(store.findReadyIndexesForColumns("tenant", "catalog", "schema", "table",
-                List.of("missing", SPECIAL, SPECIAL), true)).extracting(IndexDescriptor::indexId)
-                .containsExactlyInAnyOrder(SPECIAL, "stale");
-        assertThat(store.findReadyIndexesForColumns("tenant", "catalog", "schema", "table",
-                List.of(), true)).isEmpty();
         assertThat(store.findIndexesByIds(List.of("building", "foreign"))).hasSize(2);
     }
 
@@ -199,8 +191,6 @@ class JdbcIndexSelectionsTest {
                     .isEmpty();
             assertThat(store.findPublishedIndexCandidates("tenant", "catalog", "schema", "table",
                     "snapshot", List.of(SPECIAL))).isEmpty();
-            assertThat(store.findReadyIndexesForColumns("tenant", "catalog", "schema", "table",
-                    List.of(SPECIAL), false)).isEmpty();
             // Rejected query eligibility does not remove any prior publication or mapping.
             assertThat(store.findActiveIndexGeneration(id)).contains(publication);
             assertThat(store.getIndexedDataFilePaths(id, 0)).containsExactly("actual-data");

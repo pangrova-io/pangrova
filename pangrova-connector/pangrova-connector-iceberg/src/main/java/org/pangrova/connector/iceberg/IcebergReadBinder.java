@@ -7,6 +7,7 @@ import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -15,6 +16,8 @@ import org.pangrova.connector.iceberg.handle.IcebergFileTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergPartitionTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergManifestTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
+import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
+import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
@@ -69,21 +72,65 @@ final class IcebergReadBinder {
 
     static ConnectorReadSelection bindData(Table table, IcebergTableHandle handle,
             Consumer<Optional<TableIdentity>> beforeSnapshotBinding) {
-        return bindData(table, handle, beforeSnapshotBinding, null, null);
+        return bindData(table, handle, beforeSnapshotBinding, null, null, false);
     }
 
     /** Reuses the encodings produced from the same query-owned JDBC table during discovery. */
     static ConnectorReadSelection bindDiscoveredData(Table table, IcebergTableHandle discovered,
             IcebergTableHandle selected, Consumer<Optional<TableIdentity>> beforeSnapshotBinding) {
-        return bindData(table, selected, beforeSnapshotBinding, discovered, null);
+        return bindData(table, selected, beforeSnapshotBinding, discovered, null, false);
     }
 
     static ConnectorReadSelection bindRetainedData(Table table, IcebergTableHandle handle, String membership) {
-        return bindData(table, handle, null, null, membership);
+        return bindData(table, handle, null, null, membership, false);
+    }
+
+    static ConnectorReadSelection bindExternalReadOnly(Table table, IcebergTableHandle handle,
+            ExternalIcebergReadSnapshot original, Consumer<Optional<TableIdentity>> check) {
+        java.util.Objects.requireNonNull(check, "External Iceberg read needs its original ACL callback");
+        requireExternalSnapshot(metadata(table), handle, original);
+        return bindData(table, handle.withSnapshotId(original.snapshot()), check, null,
+                original.registrationSha256(), true);
+    }
+
+    static void validateExternalReadOnly(Table table, IcebergTableHandle handle, ConnectorReadSelection selected,
+            ExternalIcebergReadSnapshot original) {
+        var captured = metadata(table);
+        var snapshot = requireExternalSnapshot(captured, handle, original);
+        String expected = externalIdentity(original.registrationSha256(), identity(captured, snapshot));
+        if (!expected.equals(selected.sourceIdentity())
+                || !expected.equals(handle.properties().get(IcebergTableHandle.SOURCE_IDENTITY_PROPERTY))
+                || !original.registrationSha256().equals(
+                        handle.properties().get(IcebergAcceptedReads.MEMBERSHIP_PROPERTY))
+                || selected.snapshotId().orElse(0) != original.snapshot()
+                || selected.physicalOwner().isPresent() || selected.statisticsVersion().isPresent()) {
+            throw new IllegalStateException("External Iceberg binding differs from its original registration");
+        }
+    }
+
+    private static Snapshot requireExternalSnapshot(TableMetadata captured, IcebergTableHandle handle,
+            ExternalIcebergReadSnapshot original) {
+        var snapshot = captured.snapshot(original.snapshot());
+        var name = original.key().table();
+        if (!name.schema().equals(handle.schemaName()) || !name.table().equals(handle.tableName())
+                || !original.tableUuid().toString().equals(captured.uuid())
+                || !original.tableRoot().equals(captured.location())
+                || !original.metadataUri().equals(captured.metadataFileLocation())
+                || snapshot == null || snapshot.sequenceNumber() != original.sequence()
+                || handle.incrementalRange().isPresent()
+                || (handle.snapshotId().isPresent() && handle.snapshotId().get() != original.snapshot())) {
+            throw new IllegalArgumentException("External Iceberg read differs from its frozen registration");
+        }
+        return snapshot;
+    }
+
+    private static String externalIdentity(String registration, String physicalIdentity) {
+        return "iceberg-external-v161:" + registration + ":" + physicalIdentity;
     }
 
     private static ConnectorReadSelection bindData(Table table, IcebergTableHandle handle,
-            Consumer<Optional<TableIdentity>> beforeSnapshotBinding, IcebergTableHandle discovered, String membership) {
+            Consumer<Optional<TableIdentity>> beforeSnapshotBinding, IcebergTableHandle discovered,
+            String membership, boolean externalReadOnly) {
         var capturedMetadata = metadata(table);
         String currentSchemaJson = discovered == null ? null : discovered.schemaJson();
         if (beforeSnapshotBinding != null) {
@@ -91,8 +138,9 @@ final class IcebergReadBinder {
             beforeSnapshotBinding.accept(Optional.of(IcebergReadSchema.identity(capturedMetadata, currentSchemaJson)));
         }
         Snapshot snapshot = selectedSnapshot(capturedMetadata, handle);
-        IcebergManifestCompatibility.requireSelected(table, snapshot);
-        String identity = identity(capturedMetadata, snapshot);
+        if (!externalReadOnly) IcebergManifestCompatibility.requireSelected(table, snapshot);
+        String physicalIdentity = identity(capturedMetadata, snapshot);
+        String identity = externalReadOnly ? externalIdentity(membership, physicalIdentity) : physicalIdentity;
         var properties = new LinkedHashMap<>(table.properties());
         properties.put(IcebergTableHandle.SOURCE_IDENTITY_PROPERTY, identity);
         properties.remove(IcebergAcceptedReads.MEMBERSHIP_PROPERTY);
@@ -101,9 +149,11 @@ final class IcebergReadBinder {
             properties.put(IcebergAcceptedReads.MEMBERSHIP_PROPERTY, membership);
             properties.put(IcebergTableHandle.RETAINED_READ_ONLY_PROPERTY, "true");
         }
-        var readSchema = membership == null
-                ? IcebergReadSchema.resolve(handle, table, capturedMetadata, currentSchemaJson)
-                : IcebergReadSchema.fromAcceptedPublication(handle, table, capturedMetadata, snapshot);
+        var readSchema = externalReadOnly
+                ? IcebergReadSchema.fromExternalRegistration(handle, table, capturedMetadata, snapshot)
+                : membership == null
+                        ? IcebergReadSchema.resolve(handle, table, capturedMetadata, currentSchemaJson)
+                        : IcebergReadSchema.fromAcceptedPublication(handle, table, capturedMetadata, snapshot);
         var declaration = IcebergCatalogTables.readDeclaration(handle, readSchema);
         var schema = readSchema.schema();
         var schemaIdentity = declaration.declarationEvidence() == TableDeclarationEvidence.EXACT
@@ -118,16 +168,21 @@ final class IcebergReadBinder {
                 Optional.ofNullable(snapshot).map(Snapshot::snapshotId),
                 readSchema.schemaJson(), partitionSpecJson,
                 capturedMetadata.formatVersion(), properties, handle.readMode(), handle.fromSnapshotId(),
-                handle.toSnapshotId(), handle.pushedLimit());
-        TableStatistics statistics = snapshot == null ? new TableStatistics(0, 0, 0, Map.of())
+                handle.toSnapshotId(), handle.pushedLimit(), capturedMetadata.metadataFileLocation(),
+                TableMetadataParser.toJson(capturedMetadata));
+        TableStatistics statistics = externalReadOnly ? TableStatistics.UNKNOWN
+                : snapshot == null ? new TableStatistics(0, 0, 0, Map.of())
                 : IcebergStatisticsCollector.planningStatistics(snapshot, table, bound, schema);
-        var physicalOwner = physicalOwner(capturedMetadata, bound, schemaIdentity.isPresent());
+        var physicalOwner = externalReadOnly ? Optional.<PhysicalSourceOwner>empty()
+                : physicalOwner(capturedMetadata, bound, schemaIdentity.isPresent());
         return new ConnectorReadSelection(bound, declaration, statistics,
                 snapshot == null ? ReadSnapshotState.EMPTY
                         : ReadSnapshotState.SNAPSHOT,
                 snapshot == null ? OptionalLong.empty() : OptionalLong.of(snapshot.snapshotId()), identity,
-                schemaIdentity, IcebergTableHandle.READ_MODE_FULL.equals(handle.readMode())
-                        && handle.snapshotId().isEmpty() && capturedMetadata.currentSnapshot() == snapshot
+                schemaIdentity, !externalReadOnly && IcebergTableHandle.READ_MODE_FULL.equals(handle.readMode())
+                        && (handle.snapshotId().isEmpty() || membership != null
+                                && capturedMetadata.metadataFileLocation().equals(handle.metadataFileLocation()))
+                        && capturedMetadata.currentSnapshot() == snapshot
                         && capturedMetadata.schema().schemaId() == schema.schemaId()
                         ? Optional.of(currentVersion(capturedMetadata)) : Optional.empty(), physicalOwner);
     }
@@ -143,11 +198,7 @@ final class IcebergReadBinder {
     }
 
     static TableVersionToken currentVersion(TableMetadata metadata) {
-        Snapshot current = metadata.currentSnapshot();
-        return TableVersionToken.of("ICEBERG", metadata.uuid(),
-                current == null ? "EMPTY" : Long.toString(current.snapshotId()),
-                current == null ? "0" : Long.toString(current.sequenceNumber()),
-                Integer.toString(metadata.schema().schemaId()), Integer.toString(metadata.spec().specId()));
+        return IcebergTableIdentity.currentVersion(metadata);
     }
 
     static void validate(IcebergCatalogTables tables, ConnectorReadSelection binding) {

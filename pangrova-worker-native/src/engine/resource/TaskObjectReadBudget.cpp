@@ -2,10 +2,12 @@
 #include "engine/resource/ScopedTaskReadDeadline.h"
 
 #include <stdexcept>
+#include <utility>
 
 namespace pangrova::resource {
 
-TaskObjectReadBudget::TaskObjectReadBudget(uint64_t limit) : limit_(limit) {}
+TaskObjectReadBudget::TaskObjectReadBudget(uint64_t limit, std::string tenant_id)
+    : limit_(limit), tenant_id_(std::move(tenant_id)) {}
 TaskObjectReadBudget::~TaskObjectReadBudget() = default;
 
 std::shared_ptr<const ScopedTaskReadDeadline> TaskObjectReadBudget::exactReadDeadline(uint64_t deadlineEpochMs) {
@@ -62,8 +64,32 @@ TaskObjectReadBudget::Attempt::~Attempt() {
   }
   counts.failed_calls += calls_ - completed_calls_;
   counts.returned_bytes += returned_bytes_;
+  counts.cache_evictions += evictions_;
+  switch (lookup_) {
+    case Lookup::HIT:
+      ++counts.cache_hits;
+      counts.cache_hit_bytes += artifact_bytes_;
+      break;
+    case Lookup::MISS:
+      ++counts.cache_misses;
+      counts.cache_miss_bytes += artifact_bytes_;
+      break;
+    case Lookup::REJECTED:
+      ++counts.cache_rejections;
+      break;
+    case Lookup::NONE:
+      break;
+  }
   --owner_->active_;
   if (owner_->active_ == 0) owner_->drained_.notify_all();
+}
+
+void TaskObjectReadBudget::Attempt::requireUnusedPayloadReservation(
+    const TaskObjectReadBudget& owner, uint64_t bytes) const {
+  if (owner_.get() != &owner || operation_ != Operation::PAYLOAD ||
+      reserved_bytes_ != bytes || calls_ != 0 || returned_bytes_ != 0) {
+    throw std::logic_error("File verification requires its original unused whole-file reservation");
+  }
 }
 
 void TaskObjectReadBudget::Attempt::startCall() {

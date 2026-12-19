@@ -288,18 +288,23 @@ ordinary exact SQL vector path remains available independently.
 The live compiler defers these logical text markers only for the qualified
 producer. Before dispatch, native artifact binding must resolve them and the
 global hybrid reducer verifies the actual producer's canonical candidate
-schema and internal source tag. This is a control-plane contract, not a
-completed Native recall or production performance qualification.
+schema and internal source tag.
 
 **Implicit hybrid search** (auto-detected when both vector ORDER BY and MATCH are present):
 
 ```sql
--- Eligible bound hybrid plans use RRF(k=60) fusion.
-SELECT id, title FROM catalog.schema.documents
-WHERE MATCH(content, 'machine learning')
-ORDER BY l2_distance(embedding, ARRAY[0.5, 0.3, 0.2, 0.0]) ASC
-LIMIT 10;
+-- This example uses a VECTOR(2) column and a published INVERTED index on content.
+SELECT id, l2_distance(embedding, ARRAY[1.0, 2.0]) AS hybrid_score
+FROM catalog.schema.documents
+WHERE MATCH(content, 'distributed')
+ORDER BY l2_distance(embedding, ARRAY[1.0, 2.0]) ASC
+LIMIT 1;
 ```
+
+In this projection, the Native reducer returns the fused score in the
+`hybrid_score` column. A document ranked first by both BM25 and vector
+distance receives `1 / 61 + 1 / 61` under the default RRF setting, even
+when its raw L2 distance is zero. Higher fused scores rank first.
 
 **Explicit hybrid search** with RERANK BY:
 
@@ -362,6 +367,11 @@ RERANK BY cross_encoder('model_name', top_n)
 ```
 
 Re-scores top candidates using a cross-encoder model that jointly evaluates query-document pairs.
+
+Binding the reranker names a governed model, so the invoking principal must hold
+`USAGE_MODEL` on `model_name`; the Coordinator checks the privilege before it resolves
+a Worker deployment, and a model the principal may not use fails query dispatch
+instead of falling back to another strategy. See [DDL](../ddl.md#governed-ai-model-privileges).
 
 ```sql
 SELECT id FROM documents

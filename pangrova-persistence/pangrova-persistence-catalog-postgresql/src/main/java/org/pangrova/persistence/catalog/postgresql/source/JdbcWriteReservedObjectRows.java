@@ -1,11 +1,13 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.IcebergCdcSlotKind;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -61,21 +63,34 @@ final class JdbcWriteReservedObjectRows {
     /** The original task issuance is the reservation: insert its real original ACK, never fake a post-PUT START. */
     static CatalogWriteObjectReservation.Recorded adopt(Connection c, CatalogWriteObjectReservation.Plan p,
             UUID event, CatalogObjectMembership.ExactReceipt original) throws SQLException {
+        return adopt(c, p, event, null, original);
+    }
+
+    static CatalogWriteObjectReservation.Recorded adoptCdc(Connection c, CatalogWriteObjectReservation.Plan p,
+            UUID event, IcebergCdcSlotKind slot, CatalogObjectMembership.ExactReceipt original)
+            throws SQLException {
+        return adopt(c, p, event, java.util.Objects.requireNonNull(slot).ordinal(), original);
+    }
+
+    private static CatalogWriteObjectReservation.Recorded adopt(Connection c, CatalogWriteObjectReservation.Plan p,
+            UUID event, Integer ordinal, CatalogObjectMembership.ExactReceipt original) throws SQLException {
         var receipt = original.toMembershipReceipt(p.scope());
-        var s = new CatalogWriteObjectReservation(event, p, receipt.uri(), receipt.bytes(), receipt.sha256());
+        var s = new CatalogWriteObjectReservation(reservation(event, ordinal), p, receipt.uri(),
+                receipt.bytes(), receipt.sha256());
         s.requireRevision(original.revision());
-        var retained = retainedAdopted(c, s, event, original);
+        var retained = retainedAdopted(c, s, event, ordinal, original);
         if (retained.isPresent()) return retained.orElseThrow();
         try (var insert = c.prepareStatement("""
                 INSERT INTO write_commit_reserved_objects
                 (reservation,fingerprint,execution_id,tenant_id,catalog_name,catalog_incarnation,catalog_revision,
                  schema_name,table_name,control_table_id,format_table_uuid,base_snapshot,provider,storage_scope,
-                 table_root,uri,object_key,bytes,sha256,state,object_version,issued_event)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACKNOWLEDGED',?,?)
+                 table_root,uri,object_key,bytes,sha256,state,object_version,issued_event,issued_slot)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACKNOWLEDGED',?,?,?)
                 """)) {
             int next = bindSlot(insert, s);
             insert.setString(next++, receipt.version());
-            insert.setObject(next, event);
+            insert.setObject(next++, event);
+            insert.setObject(next, ordinal, java.sql.Types.INTEGER);
             if (insert.executeUpdate() != 1) {
                 throw new IllegalStateException("Original Worker ACK was not adopted");
             }
@@ -86,24 +101,37 @@ final class JdbcWriteReservedObjectRows {
 
     static void requireVerifiedAdopted(Connection c, CatalogWriteObjectReservation.Plan p, UUID event,
             CatalogObjectMembership.ExactReceipt original) throws SQLException {
+        requireVerifiedAdopted(c, p, event, null, original);
+    }
+
+    static void requireVerifiedCdc(Connection c, CatalogWriteObjectReservation.Plan p,
+            UUID event, IcebergCdcSlotKind ordinal, CatalogObjectMembership.ExactReceipt original)
+            throws SQLException {
+        requireVerifiedAdopted(c, p, event, java.util.Objects.requireNonNull(ordinal).ordinal(), original);
+    }
+
+    private static void requireVerifiedAdopted(Connection c, CatalogWriteObjectReservation.Plan p, UUID event,
+            Integer ordinal, CatalogObjectMembership.ExactReceipt original) throws SQLException {
         var receipt = original.toMembershipReceipt(p.scope());
-        var slot = new CatalogWriteObjectReservation(event, p, receipt.uri(), receipt.bytes(), receipt.sha256());
+        var slot = new CatalogWriteObjectReservation(reservation(event, ordinal), p, receipt.uri(),
+                receipt.bytes(), receipt.sha256());
         slot.requireRevision(original.revision());
-        var retained = retainedAdopted(c, slot, event, original);
+        var retained = retainedAdopted(c, slot, event, ordinal, original);
         if (retained.isEmpty() || retained.orElseThrow().state() != CatalogWriteObjectState.VERIFIED) {
             throw new IllegalStateException("Worker winner has no independently verified original adopted ACK");
         }
     }
 
     private static Optional<CatalogWriteObjectReservation.Recorded> retainedAdopted(Connection c,
-            CatalogWriteObjectReservation slot, UUID event, CatalogObjectMembership.ExactReceipt original)
-            throws SQLException {
+            CatalogWriteObjectReservation slot, UUID event, Integer ordinal,
+            CatalogObjectMembership.ExactReceipt original) throws SQLException {
         try (var query = c.prepareStatement(
                 "SELECT * FROM write_commit_reserved_objects WHERE reservation=? FOR UPDATE")) {
-            query.setObject(1, event);
+            query.setObject(1, slot.id());
             try (var row = query.executeQuery()) {
                 if (!row.next()) return Optional.empty();
                 if (!matches(row, slot) || !event.equals(row.getObject("issued_event", UUID.class))
+                        || !java.util.Objects.equals(ordinal, row.getObject("issued_slot", Integer.class))
                         || !original.revision().versionId().equals(row.getString("object_version"))) {
                     throw new IllegalStateException("Original Worker adoption differs from the retained slot");
                 }
@@ -112,6 +140,11 @@ final class JdbcWriteReservedObjectRows {
                         Optional.of(original.revision())));
             }
         }
+    }
+
+    private static UUID reservation(UUID event, Integer ordinal) {
+        return ordinal == null ? event : UUID.nameUUIDFromBytes(
+                ("pangrova-iceberg-cdc-original-slot-v1:" + event + ":" + ordinal).getBytes(StandardCharsets.UTF_8));
     }
 
     static List<CatalogWriteObjectReservation.Recorded> recoverPage(Connection c,

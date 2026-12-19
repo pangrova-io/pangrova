@@ -55,13 +55,7 @@ public final class DurableGenerationGraphs {
         }
         var pending = new CompletableFuture<DispatchResult>();
         if (active.putIfAbsent(key, pending) != null) return true;
-        pending.whenComplete((result, failure) -> {
-            if (failure != null) {
-                retryAfter.put(key, clock.instant().plus(dependencies.retryBackoff()));
-                LOG.warn("event=durable_graph_pass_failed executionId={}", key.executionId(), failure);
-            }
-            active.remove(key, pending);
-        });
+        pending.whenComplete((result, failure) -> settlePass(key, pending, failure));
         startPass(key, anchor, pending);
         return true;
     }
@@ -77,7 +71,37 @@ public final class DurableGenerationGraphs {
                     });
         } catch (RuntimeException failure) {
             pending.completeExceptionally(failure);
-            throw failure;
+            if (GenerationDispatchFailure.terminal(failure).isEmpty()) throw failure;
+        }
+    }
+
+    private void settlePass(GenerationJobKey key, CompletableFuture<DispatchResult> pending, Throwable failure) {
+        try {
+            if (failure == null) {
+                retryAfter.remove(key);
+                return;
+            }
+            var terminal = GenerationDispatchFailure.terminal(failure);
+            if (terminal.isPresent()) {
+                try {
+                    String reason = terminal.orElseThrow().getMessage();
+                    dependencies.jobs().cancelJob(key.tenantId(), key.jobId(), reason, clock.instant());
+                    retryAfter.remove(key);
+                    LOG.warn("event=durable_graph_pass_terminal executionId={} reason={}", key.executionId(), reason);
+                    return;
+                } catch (RuntimeException unavailable) {
+                    // A failed durable transition cannot retire the job or its
+                    // existing attempts. Leave it to the bounded retry loop.
+                    LOG.warn("event=durable_graph_terminal_record_failed executionId={}",
+                            key.executionId(), unavailable);
+                }
+            }
+            retryAfter.put(key, clock.instant().plus(dependencies.retryBackoff()));
+            LOG.warn("event=durable_graph_pass_failed executionId={}", key.executionId(), failure);
+        } finally {
+            // The shared DAG has settled its control pass; the Dispatcher still
+            // owns every actual task until its original physical drain receipt.
+            active.remove(key, pending);
         }
     }
 

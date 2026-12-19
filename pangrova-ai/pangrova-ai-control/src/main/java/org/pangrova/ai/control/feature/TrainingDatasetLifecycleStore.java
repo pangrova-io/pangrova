@@ -7,6 +7,7 @@ import org.pangrova.ai.control.enums.TrainingDatasetReleaseAction;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.file.ExactObjectReclaimEvidence;
 
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
@@ -21,6 +22,7 @@ import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -69,7 +71,7 @@ public interface TrainingDatasetLifecycleStore {
                       String outputSchemaSha256, Instant retentionUntil, String pinOwner,
                       TrainingDatasetReadStrategy strategy, String sourceCatalogSha256, boolean
                           privateSingletonQualification,
-                      boolean publicSnapshotVector) {
+                      boolean publicSourceVector) {
         public Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
                 String outputSchemaSha256, Instant retentionUntil, String pinOwner,
                 TrainingDatasetReadStrategy strategy, String sourceCatalogSha256, boolean
@@ -101,9 +103,8 @@ public interface TrainingDatasetLifecycleStore {
             requireText(pinOwner, "pin owner");
             Objects.requireNonNull(strategy);
             requireDigest(sourceCatalogSha256);
-            if (publicSnapshotVector && (privateSingletonQualification
-                || strategy != TrainingDatasetReadStrategy.SNAPSHOT)) {
-                throw new IllegalArgumentException("Public source vectors require ordinary SNAPSHOT definitions");
+            if (publicSourceVector && privateSingletonQualification) {
+                throw new IllegalArgumentException("Public source vectors cannot be private singleton qualifications");
             }
             if (privateSingletonQualification && (strategy != TrainingDatasetReadStrategy.SNAPSHOT
                     || !"PAIMON".equals(source.format()))) {
@@ -112,9 +113,29 @@ public interface TrainingDatasetLifecycleStore {
             }
         }
 
+        /** A public snapshot vector always retains its original snapshot proof. */
+        public boolean publicSnapshotVector() {
+            return publicSourceVector && strategy == TrainingDatasetReadStrategy.SNAPSHOT;
+        }
+
+        /** A materialized vector uses the original exact retained export, regardless of its admission mode. */
+        public boolean retainedMaterializedVector(int count) {
+            return strategy == TrainingDatasetReadStrategy.MATERIALIZED && !privateSingletonQualification
+                    && count >= 2 && count <= DatasetSourceHold.MAX_SOURCES;
+        }
+
+        public boolean privateMaterializedVector(int count) {
+            return retainedMaterializedVector(count) && !publicSourceVector;
+        }
+
+        public boolean publicMaterializedVector(int count) {
+            return retainedMaterializedVector(count) && publicSourceVector;
+        }
+
         /** A singleton is a qualification only with its immutable positive definition mode. */
         public boolean qualifiesMemberCount(int count) {
-            return !publicSnapshotVector && (privateSingletonQualification
+            return strategy == TrainingDatasetReadStrategy.SNAPSHOT && !publicSourceVector
+                    && (privateSingletonQualification
                     ? count == 1 : count >= 2 && count <= DatasetSourceHold.MAX_SOURCES);
         }
     }
@@ -420,6 +441,16 @@ public interface TrainingDatasetLifecycleStore {
         boolean reconcileQualification(ReadRequest request, Instant now);
     }
 
+    default DatasetPhysicalManifest.Store physicalManifests() {
+        throw new UnsupportedOperationException("Physical Dataset manifests are unavailable");
+    }
+
+    /** Returns the number of bounded intake-reclamation steps advanced, including partial drains. */
+    default int reclaimExpiredPhysicalManifestIntakes(int limit, Instant now) { return 0; }
+
+    /** Returns the number of bounded published-manifest GC steps after reader/source release. */
+    default int reclaimRetiredPhysicalManifests(int limit) { return 0; }
+
     default SnapshotQualifications snapshotQualifications() {
         throw new UnsupportedOperationException("Dataset snapshot qualification unavailable");
     }
@@ -442,16 +473,43 @@ public interface TrainingDatasetLifecycleStore {
             requireText(pageId, "page id");
             requireText(objectId, "object id");
             requireText(uri, "object uri");
-            requireText(s3VersionId, "backend version");
             requireDigest(checksumSha256);
-            if (sizeBytes <= 0 || !uri.startsWith("s3://") || s3VersionId.equals("null")) {
+            Objects.requireNonNull(s3VersionId, "legacy version");
+            Objects.requireNonNull(exactRevision, "exactRevision");
+            boolean oss = exactRevision.filter(value -> value.provider() == StorageType.OSS).isPresent();
+            if (sizeBytes <= 0 || (oss ? !uri.startsWith("oss://") || !s3VersionId.isEmpty()
+                    : !uri.startsWith("s3://") || s3VersionId.isBlank() || s3VersionId.equals("null"))) {
                 throw new IllegalArgumentException("Artifact reclaim requires an exact version receipt");
             }
-            java.util.Objects.requireNonNull(exactRevision, "exactRevision");
             exactRevision.ifPresent(revision -> {
-                if (revision.provider() != StorageType.S3 || !revision.versionId().equals(s3VersionId)
-                        || revision.sizeBytes() != sizeBytes) {
-                    throw new IllegalArgumentException("Artifact reclaim revision differs from legacy write receipt");
+                if (revision.sizeBytes() != sizeBytes || (!oss
+                        && (revision.provider() != StorageType.S3 || !revision.versionId().equals(s3VersionId)))) {
+                    throw new IllegalArgumentException(
+                            "Artifact reclaim revision differs from its original write receipt");
+                }
+            });
+        }
+    }
+
+    /** Durable acknowledgment of the provider's actual exact-version absence. */
+    record ArtifactReclaimCompletion(ArtifactReclaim receipt, Optional<ExactObjectReclaimEvidence> evidence) {
+        public ArtifactReclaimCompletion {
+            Objects.requireNonNull(receipt, "receipt");
+            Objects.requireNonNull(evidence, "evidence");
+            if (receipt.exactRevision().filter(value -> value.provider() == StorageType.OSS).isPresent()
+                    && evidence.isEmpty()) {
+                throw new IllegalArgumentException("OSS artifact reclaim requires exact provider absence evidence");
+            }
+            evidence.ifPresent(observed -> {
+                var revision = observed.revision();
+                if (!receipt.checksumSha256().equals(observed.checksumSha256())
+                        || revision.sizeBytes() != receipt.sizeBytes()
+                        || (receipt.exactRevision().isPresent()
+                            ? !receipt.exactRevision().orElseThrow().equals(revision)
+                            : revision.provider() != StorageType.S3
+                                || !receipt.s3VersionId().equals(revision.versionId()))) {
+                    throw new IllegalArgumentException(
+                            "Artifact reclaim observation differs from its original receipt");
                 }
             });
         }
@@ -464,8 +522,16 @@ public interface TrainingDatasetLifecycleStore {
     List<ArtifactReclaim> artifactReclaimCandidates(Key key, int limit, Instant now,
             Optional<GenerationManifest> publishedManifest);
 
-    /** Records only the exact verified deleted version; idempotent after transport uncertainty. */
-    boolean recordArtifactReclaimed(Key key, ArtifactReclaim receipt, Instant now);
+    /** Revalidate a provider operation against the current immutable retirement receipt. */
+    boolean artifactReclaimCurrent(Key key, ArtifactReclaim receipt, Instant now);
+
+    /** Historical S3 callers did not retain an explicit provider observation. */
+    default boolean recordArtifactReclaimed(Key key, ArtifactReclaim receipt, Instant now) {
+        return recordArtifactReclaimed(key, new ArtifactReclaimCompletion(receipt, Optional.empty()), now);
+    }
+
+    /** Records only exact provider-confirmed absence; idempotent after transport uncertainty. */
+    boolean recordArtifactReclaimed(Key key, ArtifactReclaimCompletion completion, Instant now);
 
     /** Completes retirement only after all proven objects are reclaimed, with no ambiguous prior attempts. */
     Version finishRetirement(Key key, Instant now);
@@ -510,6 +576,21 @@ public interface TrainingDatasetLifecycleStore {
     Version markPublished(Key key, GenerationManifest manifest, Intent intent,
                           java.util.function.Consumer<GenerationOutput> requireOutput, Instant now);
 
+    /** Metadata of a published empty result. It is not a read lease or an object credential. */
+    record PublishedArrowSchema(String format, String ipcBase64, String ipcSha256, String logicalSchemaSha256) {
+        public PublishedArrowSchema {
+            if (!"ARROW_IPC_SCHEMA_STREAM_V1".equals(format) || ipcBase64 == null || ipcBase64.isEmpty()
+                    || ipcBase64.length() > 4 * ((1024 * 1024 + 2) / 3)) {
+                throw new IllegalArgumentException("Invalid bounded Arrow schema stream metadata");
+            }
+            requireDigest(ipcSha256);
+            requireDigest(logicalSchemaSha256);
+        }
+    }
+
+    /** Restores only original schema metadata under the exact active publication and current authorization. */
+    PublishedArrowSchema emptyResultSchema(Key key, GenerationManifest manifest, Intent intent, Instant now);
+
     /** One bounded verified page; offsets are local half-open intervals in exact immutable objects. */
     record IndexedRange(GenerationOutput output, long start, long stop) {
         public IndexedRange {
@@ -543,7 +624,29 @@ public interface TrainingDatasetLifecycleStore {
     /** Authorizes and acquires the exact live version, serialized against retirement. */
     ReadLease prepareRead(ReadRequest request, Intent intent, Instant now);
 
+    /** Internal data qualification of an already-published, retained materialized source vector. */
+    default ReadLease prepareMaterializedQualificationRead(ReadRequest request, Intent intent, Instant now) {
+        throw new UnsupportedOperationException("Materialized qualification is not supported by this store");
+    }
+
     Optional<ReadLease> findRead(String tenantId, String readId);
+
+    /** Internal bounded lookup of admitted data read leases; no new read or drain authority. */
+    int MAX_READ_LOOKUPS = 256;
+
+    record ReadIdentity(String tenantId, String readId) {
+        public ReadIdentity {
+            requireText(tenantId, "read tenant");
+            requireText(readId, "read identity");
+        }
+
+        public static ReadIdentity of(ReadRequest request) {
+            return new ReadIdentity(request.key().id().tenantId(), request.readId());
+        }
+    }
+
+    /** Returns only existing data-read rows for this exact bounded set of tenant/read keys. */
+    Map<ReadIdentity, ReadLease> findReads(List<ReadIdentity> identities);
 
     /** Reconciles exact ordinary query retirement; absence only counts after a fenced durable read admission. */
     boolean reconcileSnapshotRead(ReadRequest request, Instant now);
@@ -555,8 +658,59 @@ public interface TrainingDatasetLifecycleStore {
      */
     int reconcileRetiredSnapshotReads(int limit, Instant now);
 
+    /**
+     * Bounded durable expiry sweep for admitted data readers. Returns newly persisted
+     * CLOSING intents; neither expiry nor cancellation can establish physical drain.
+     */
+    List<ReadIdentity> requestExpiredDataReads(int limit, Instant now);
+
+    /** Keyset over one finite sweep of durable close intents (not Worker drain receipts). */
+    record ClosingReadCursor(ReadIdentity after, ReadIdentity through) {
+        public ClosingReadCursor {
+            Objects.requireNonNull(after);
+            Objects.requireNonNull(through);
+            if (compare(after, through) >= 0) {
+                throw new IllegalArgumentException("Invalid closing Dataset read cursor");
+            }
+        }
+
+        private static int compare(ReadIdentity left, ReadIdentity right) {
+            int byTenant = org.pangrova.common.text.Utf8Order.compareUnsigned(left.tenantId(), right.tenantId());
+            return byTenant == 0
+                    ? org.pangrova.common.text.Utf8Order.compareUnsigned(left.readId(), right.readId())
+                    : byTenant;
+        }
+    }
+
+    record ClosingReadPage(List<ReadIdentity> identities, Optional<ClosingReadCursor> next) {
+        public ClosingReadPage {
+            identities = List.copyOf(identities);
+            Objects.requireNonNull(next);
+            if (identities.size() > MAX_READ_LOOKUPS || next.isPresent() && (identities.isEmpty()
+                    || !next.orElseThrow().after().equals(identities.get(identities.size() - 1)))) {
+                throw new IllegalArgumentException("Invalid closing Dataset read page");
+            }
+            for (int i = 1; i < identities.size(); i++) {
+                if (ClosingReadCursor.compare(identities.get(i - 1), identities.get(i)) >= 0) {
+                    throw new IllegalArgumentException("Unordered closing Dataset read page");
+                }
+            }
+        }
+    }
+
+    /**
+     * Reopen bounded durable CLOSING intents, including one whose cancel request lost acknowledgement.
+     * No state transition, read permission, cancellation acknowledgement or drain authority is returned.
+     */
+    ClosingReadPage closingDataReads(Optional<ClosingReadCursor> after, int limit);
+
     /** Internal recovered-drain lookup of the server-generated globally unique execution ID. */
     Optional<ReadLease> findReadByExecution(String readId);
+
+    /** Rechecks the existing admitted snapshot lease and original execution owner without activating it. */
+    default ReadLease requireCurrentSnapshotRead(ReadRequest request, Instant now) {
+        throw new UnsupportedOperationException("Original current snapshot read proof is unavailable");
+    }
 
     /** Makes a prepared worker response visible only while its read is still open. */
     boolean activateRead(ReadRequest request, Instant now);

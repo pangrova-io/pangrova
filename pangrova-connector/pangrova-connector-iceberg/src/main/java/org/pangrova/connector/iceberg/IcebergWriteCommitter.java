@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.connector.iceberg.enums.IcebergCommitCompletion;
 import org.pangrova.connector.iceberg.exception.CommitNotificationException;
 
@@ -13,6 +14,7 @@ import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotUpdate;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
@@ -72,7 +74,7 @@ final class IcebergWriteCommitter {
                 && collected.dataFiles().isEmpty() && collected.deleteFiles().isEmpty();
         if (collected.operation() == null) {
             return new DistributedWriteCompletion(handleEmptyFragments(icebergTable, handle, tenantId, context),
-                    emptyInsert);
+                    emptyInsert, committedRows(handle, collected));
         }
         IcebergCommitCompletion completion;
         try {
@@ -82,7 +84,16 @@ final class IcebergWriteCommitter {
             throw e;
         }
         LOG.info("event=distributed_write_committed table={}.{}", handle.schemaName(), handle.tableName());
-        return new DistributedWriteCompletion(completion, emptyInsert);
+        return new DistributedWriteCompletion(completion, emptyInsert, committedRows(handle, collected));
+    }
+
+    /**
+     * The rows the published files carry. Only an append publishes the statement's own rows: a copy-on-write
+     * rewrite publishes survivors, so its file counts cannot be read as an affected count.
+     */
+    private static CommittedWrite committedRows(IcebergOutputTableHandle handle, IcebergCollectedFragments collected) {
+        long rows = collected.dataFiles().stream().mapToLong(org.apache.iceberg.DataFile::recordCount).sum();
+        return CommittedWrite.of(IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode()), rows);
     }
 
     private static void requireCdcFragment(IcebergOutputTableHandle handle, List<byte[]> fragments,
@@ -98,7 +109,8 @@ final class IcebergWriteCommitter {
         }
     }
 
-    record DistributedWriteCompletion(IcebergCommitCompletion completion, boolean emptyInsert) {}
+    record DistributedWriteCompletion(IcebergCommitCompletion completion, boolean emptyInsert,
+            CommittedWrite committed) {}
 
     /** An explicitly required empty INSERT still needs its own fenced, marker-bearing catalog snapshot. */
     Snapshot publishedSnapshotOrCommitEmptyInsert(Table table, IcebergOutputTableHandle handle, boolean emptyInsert,
@@ -313,7 +325,7 @@ final class IcebergWriteCommitter {
         files.forEach(append::appendFile);
         IcebergDistributedCommitMarker.apply(append, context);
         IcebergSnapshotDeclarations.apply(append, handle);
-        append.commit();
+        commitSnapshot(append, handle);
     }
 
     private void commitAtomicOverwrite(Table icebergTable,
@@ -337,7 +349,15 @@ final class IcebergWriteCommitter {
         var overwrite = IcebergOverwriteCommit.build(table, handle, files);
         IcebergDistributedCommitMarker.apply(overwrite, context);
         IcebergSnapshotDeclarations.apply(overwrite, handle);
-        overwrite.commit();
+        commitSnapshot(overwrite, handle);
+    }
+
+    static void commitSnapshot(SnapshotUpdate<?> update, IcebergOutputTableHandle handle) {
+        if (!handle.requiresOriginalSdkPublication()) {
+            update.commit();
+            return;
+        }
+        IcebergManifestExecution.commit(update);
     }
 
     private void commitAtomicDelete(Table icebergTable,

@@ -1,7 +1,19 @@
 # The selected registration headers and archive must come from one reviewed build.
 function(pangrova_verify_function_provenance source_dir include_dir archive)
   set(_patch_script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../bin/apply-velox-patches.sh")
-  set(_patch_file "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../patches/velox-function-metadata-snapshot.patch")
+  find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
+  set(_native "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/..")
+  set(_assembler "${_native}/bin/materialize-velox-patch.py")
+  set(_patch_file "${CMAKE_CURRENT_BINARY_DIR}/pangrova-velox-runtime.patch")
+  file(GLOB _fragments CONFIGURE_DEPENDS "${_native}/patches/velox-runtime-*.patch")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      "${_patch_script}" "${_assembler}" "${_native}/dependency-versions.txt"
+      "${_native}/patches/velox-runtime.json" ${_fragments})
+  execute_process(COMMAND "${Python3_EXECUTABLE}" "${_assembler}" "${_patch_file}"
+    RESULT_VARIABLE _patch_status ERROR_VARIABLE _patch_error)
+  if(NOT _patch_status EQUAL 0)
+    message(FATAL_ERROR "Velox series verification failed: ${_patch_error}")
+  endif()
   execute_process(COMMAND bash "${_patch_script}" verify "${source_dir}"
     RESULT_VARIABLE _source_status ERROR_VARIABLE _source_error)
   if(NOT _source_status EQUAL 0)
@@ -33,7 +45,6 @@ function(pangrova_verify_function_provenance source_dir include_dir archive)
   endif()
   file(SHA256 "${_patch_file}" _patch_hash)
   file(SHA256 "${archive}" _archive_hash)
-  find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
   set(_tools "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../pangrova-protocol/tools/function-contracts")
   set(_declaration "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../pangrova-protocol/src/main/resources/function-contracts/execution-selection.json")
   execute_process(COMMAND "${Python3_EXECUTABLE}" "${_tools}/generate_execution_selection.py"

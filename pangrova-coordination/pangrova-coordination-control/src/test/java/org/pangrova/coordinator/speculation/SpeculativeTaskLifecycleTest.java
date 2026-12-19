@@ -20,7 +20,7 @@ import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.coordinator.query.task.TaskStatusReceiverContext;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
-import org.pangrova.coordinator.scheduler.SchedulerCancelResult;
+import org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult;
 import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.scheduler.placement.TaskScheduler;
@@ -41,7 +41,7 @@ import org.pangrova.protocol.v2.PhysicalFileAllocation;
 import org.pangrova.protocol.v2.PhysicalFileWriteBinding;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
-import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
 import org.pangrova.protocol.write.PhysicalFileWriteBindingFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.RepeatedTest;
@@ -78,7 +78,7 @@ class SpeculativeTaskLifecycleTest {
         launcher = new SpeculativeTaskLauncher();
         resolver = new DuplicateTaskResolver();
         rec = new Rec();
-        handler = new SpeculativeStageHandler(new SpeculationConfig(true, 5_000L),
+        handler = new SpeculativeStageHandler(new SpeculationConfig(true, 5_000L, true, true, SpeculationConfig.DEFAULT_DATA_SKEW_MULTIPLIER, java.util.Map.of(), SpeculationConfig.DEFAULT_MEDIAN_MULTIPLIER, 0L),
                 new StragglerDetector(), launcher, new CoordinatorSpeculativeTaskRegistry(tracker));
         wm = new WorkerManager(20_000, 60_000, new org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry());
         wm.registerWorker(w(WA, "ha"));
@@ -90,7 +90,7 @@ class SpeculativeTaskLifecycleTest {
         launcher.setCancelRetrier(new CoordinatorSpeculativeAttemptCanceller(
                 new org.pangrova.coordinator.task.TaskCancelRetrier(rec, tracker)));
         tracker.addExecutionDrainListener(launcher::executionDrained);
-        receiver = new TaskStatusReceiver(new TaskStatusReceiverContext(            qm(), tracker, wm, launcher, resolver, rec, null, null, null, null, null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
+        receiver = new TaskStatusReceiver(new TaskStatusReceiverContext(            qm(), tracker, wm, launcher, resolver, rec, null, null, null, null, null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
     }
     @Test void slowTask_specLaunched_winnerKept_loserCancelled() {
         // t1-t3 start 1s ago (fast tasks); ts starts 60s ago (straggler: duration >> median*1.5)
@@ -220,7 +220,7 @@ class SpeculativeTaskLifecycleTest {
         };
         receiver = new TaskStatusReceiver(new TaskStatusReceiverContext(
                 qm(), tracker, wm, launcher, resolver, rec,
-                null, null, null, stageCallback, null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
+                null, null, null, stageCallback, null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
         run("to");
         tracker.assignWorker("to", WA);
         String copy = launcher.launchSpeculative("to", WA, QID);
@@ -287,7 +287,7 @@ class SpeculativeTaskLifecycleTest {
         };
         receiver = new TaskStatusReceiver(new TaskStatusReceiverContext(
                 qm(), tracker, wm, launcher, concurrentResolver, rec,
-                null, null, fragments, null, null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
+                null, null, fragments, null, null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
         run("to");
         tracker.assignWorker("to", WA);
         String copy = launcher.launchSpeculative("to", WA, QID);
@@ -606,7 +606,7 @@ class SpeculativeTaskLifecycleTest {
                             .filter(fact -> fact.taskId().equals(attempt.getTaskId())).findFirst().orElseThrow();
                     assertThat(event.issuance().workerHost()).isEqualTo(worker.host());
                     assertThat(event.issuance().admissionSeal()).isEqualTo(
-                            org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(request.taskRequest())
+                            org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request.taskRequest())
                                     .toByteArray());
                     sends.incrementAndGet();
                     return super.dispatch(request, worker);
@@ -702,7 +702,7 @@ class SpeculativeTaskLifecycleTest {
         return new TaskStatusReport(
                 status.taskId(), status.queryId(), status.stageId(), status.partitionId(),
                 status.taskType(), status.workerId(), status.state(), status.supplementalStats(),
-                status.error(), new WriteResultDescriptor(List.of(), 1, 1,
+                status.error(), new WriteResultDescriptor(
                         new byte[]{fragment}, java.util.List.of()), status.reportSequence(), status.timestampMs(),
                 status.errorCode(), status.errorMetadata(), status.attempt(),
                 status.canonicalTaskReport());
@@ -743,11 +743,7 @@ class SpeculativeTaskLifecycleTest {
         return new QueryManager(QueryManagerTestContexts.minimal(new QueryDispatcher(d, null, null), new NoOpTracingProvider()));
     }
     private static WorkerInfo w(String id, String host) {
-        return new WorkerInfo(id, host, 8080, 8081, 0, HealthState.ACTIVE,
-                MemoryPressure.NONE, 0.5, 0, 1024L * 1024 * 1024,
-                Instant.now(), 1.0, null, 2, null, List.of(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(id));
+        return new WorkerInfo(id, host, 8080, 8081, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.5, 0, 1024L * 1024 * 1024, Instant.now(), 1.0, null, 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(id));
     }
     static class Rec implements TaskDispatcher {
         volatile String last;

@@ -36,11 +36,11 @@ class StatementTableTargetsPropertyTest {
     void everyAlterTableVariantRetainsItsTargetTable() {
         Identifier target = Identifier.of("Catalog", "Schema", "Table");
         List<Statement> statements = List.of(
-                new AlterTableStatement.SetSortOrder(target, List.of()),
-                new AlterTableStatement.CreateBranch(target, "dev"),
-                new AlterTableStatement.DropBranch(target, "dev"),
+                new AlterTableStatement.SetSortOrder(target, List.of(), false),
+                new AlterTableStatement.CreateBranch(target, "dev", java.util.OptionalLong.empty()),
+                new AlterTableStatement.DropBranch(target, "dev", false),
                 new AlterTableStatement.CreateTag(target, "v1"),
-                new AlterTableStatement.DropTag(target, "v1"),
+                new AlterTableStatement.DropTag(target, "v1", false),
                 new AlterTableStatement.SetColumnTag(target, "col", "key", "value"),
                 new AlterTableStatement.UnsetColumnTag(target, "col", "key"),
                 new AlterTableStatement.Adopt(target, java.util.Map.of()),
@@ -63,16 +63,17 @@ class StatementTableTargetsPropertyTest {
     @Provide
     Arbitrary<TargetedStatement> targetedStatements() {
         return qualifiedTableIdentifiers().flatMap(id -> Arbitraries.of(List.<Statement>of(
-                new CreateTableStatement(id, List.of(), false, List.of(), List.of(),
+                new CreateTableStatement(id, List.of(), false, List.of(), List.of(), List.of(), false,
                         Optional.empty(), java.util.Map.of()),
                 new DropTableStatement(id, false),
-                new AlterTableStatement.AddColumn(id, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("STRING")),
+                new AlterTableStatement.AddColumn(id, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("STRING"),
+                        Optional.empty(), Optional.empty()),
                 new AlterTableStatement.DropColumn(id, "col"),
                 new AlterTableStatement.RenameColumn(id, "old", "new_col"),
                 new AlterTableStatement.ChangeColumnType(id, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT")),
                 new AlterTableStatement.SetPartitionSpec(id, List.of()),
                 new InsertStatement(id, Optional.empty(), List.of()),
-                new InsertOverwriteStatement(id, Optional.empty(), List.of()),
+                new InsertOverwriteStatement(id, Optional.empty(), Optional.empty(), List.of()),
                 new DeleteStatement(id, Optional.empty()),
                 new UpdateStatement(id, List.of(), Optional.empty())))
                 .map(statement -> new TargetedStatement(id, statement)));

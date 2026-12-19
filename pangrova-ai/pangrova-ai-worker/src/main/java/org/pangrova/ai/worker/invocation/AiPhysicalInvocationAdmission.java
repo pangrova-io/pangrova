@@ -23,6 +23,19 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
     private int liveAttempts;
     private boolean closed;
     private boolean finalized;
+    private boolean reused;
+
+    java.util.Optional<GeneratedEmbeddingCache.Scope> generatedScope() {
+        return task.generatedScope;
+    }
+
+    /** The logical input grant is consumed even though no HTTP attempt or transport bytes are charged. */
+    synchronized void consumeReusedBatch() {
+        requireOpen();
+        if (attempts != 0) throw new IllegalStateException("Embedding admission already consumed");
+        task.chargeLogicalItems(reservation);
+        reused = true;
+    }
 
     AiPhysicalInvocationAdmission(
             AiTaskBudget task,
@@ -75,8 +88,12 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
         return attempts;
     }
 
+    synchronized void requireActiveResult() {
+        requireOpen();
+    }
+
     private void requireOpen() {
-        if (closed) {
+        if (closed || reused) {
             throw budgetExceeded("AI provider invocation is closed");
         }
         task.requireActive();
@@ -92,7 +109,7 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
         if (closed && liveAttempts == 0 && !finalized) {
             finalized = true;
             try {
-                task.finishLogical(budgets, reservation, attempts != 0);
+                task.finishLogical(budgets, reservation, attempts != 0 || reused);
             } finally {
                 try {
                     model.close();

@@ -24,7 +24,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
@@ -172,6 +172,8 @@ public final class StageExactOssFixture implements AutoCloseable {
                 multipart(exchange, path, query);
             } else if ("PUT".equals(exchange.getRequestMethod()) && query == null) {
                 put(exchange, path);
+            } else if ("DELETE".equals(exchange.getRequestMethod())) {
+                deleteVersion(exchange, path, query);
             } else {
                 read(exchange, path, query);
             }
@@ -309,6 +311,26 @@ public final class StageExactOssFixture implements AutoCloseable {
 
     private static String historyKey(String path, String version) { return path + "#" + version; }
 
+    private void deleteVersion(HttpExchange exchange, String path, String query) throws IOException {
+        if (!path.startsWith("/test-bucket/managed/") || query == null || !query.matches("versionId=version-[0-9]+")) {
+            exchange.sendResponseHeaders(400, -1);
+            return;
+        }
+        String version = query.substring("versionId=".length());
+        var removed = history.remove(historyKey(path, version));
+        if (removed != null) current.remove(path, removed);
+        exchange.getResponseHeaders().set("x-oss-version-id", version);
+        exchange.sendResponseHeaders(204, -1);
+    }
+
+    private static void noSuchVersion(HttpExchange exchange) throws IOException {
+        byte[] bytes = "<Error><Code>NoSuchVersion</Code><Message>Historical version absent</Message></Error>"
+                .getBytes(StandardCharsets.US_ASCII);
+        exchange.getResponseHeaders().set("Content-Type", "application/xml");
+        exchange.sendResponseHeaders(404, bytes.length);
+        exchange.getResponseBody().write(bytes);
+    }
+
     private void read(HttpExchange exchange, String path, String query) throws IOException {
         String historical = query != null && query.startsWith("versionId=")
                 ? historyKey(path, query.substring("versionId=".length())) : null;
@@ -316,7 +338,8 @@ public final class StageExactOssFixture implements AutoCloseable {
         Stored stored = query == null ? current.get(path)
                 : historical == null || historical.equals(unavailableHistory) ? null : history.get(historical);
         if (stored == null) {
-            exchange.sendResponseHeaders(404, -1);
+            if (historical != null && "GET".equals(exchange.getRequestMethod())) noSuchVersion(exchange);
+            else exchange.sendResponseHeaders(404, -1);
             return;
         }
         if ("HEAD".equals(exchange.getRequestMethod())) {
@@ -327,6 +350,13 @@ public final class StageExactOssFixture implements AutoCloseable {
             }
             metadata(exchange, stored, stored.bytes().length);
             exchange.sendResponseHeaders(200, -1);
+            return;
+        }
+        if (historical != null && "GET".equals(exchange.getRequestMethod())
+                && exchange.getRequestHeaders().getFirst("Range") == null) {
+            metadata(exchange, stored, stored.bytes().length);
+            exchange.sendResponseHeaders(200, stored.bytes().length);
+            exchange.getResponseBody().write(stored.bytes());
             return;
         }
         if (!"GET".equals(exchange.getRequestMethod()) || query == null

@@ -13,9 +13,7 @@ import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.enums.MaterializationKind;
 import org.pangrova.materialization.api.domain.Principal;
-import org.pangrova.materialization.api.enums.RefreshMode;
 import org.pangrova.materialization.api.enums.SecurityMode;
-import org.pangrova.materialization.api.identity.StrategyId;
 import org.pangrova.materialization.api.domain.TargetLag;
 import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.usecase.CreateMaterialization;
@@ -70,7 +68,7 @@ public final class KernelDynamicTableService {
             StatementExecutionContext context) {
         requireSupportedDefinition(statement);
         MaterializationId object = object(statement.name(), context);
-        RefreshMode refreshMode = refreshMode(statement);
+        var refresh = MaterializationRefreshSelection.from(statement.refreshMode(), statement.incrementalStrategy());
         Principal principal = MaterializationKernelFactory.principal(context);
         kernels.service(context).create(new CreateMaterialization(
                 object,
@@ -80,8 +78,8 @@ public final class KernelDynamicTableService {
                 principal,
                 context.session().userIdentity().groups(),
                 SecurityMode.DEFINER,
-                refreshMode,
-                incrementalStrategy(statement.incrementalStrategy()),
+                refresh.mode(),
+                refresh.strategy(),
                 targetLag(statement),
                 boundProperties(context.session(), object),
                 command(context),
@@ -127,9 +125,10 @@ public final class KernelDynamicTableService {
                     + setLag.newLag(), object.name().toString());
         }
         if (action instanceof AlterDynamicTableAction.SetRefreshMode setMode) {
-            service.setRefreshMode(new SetRefreshMode(object, principal,
-                    refreshMode(java.util.Optional.of(setMode.mode())),
-                    java.util.Optional.empty(), command(context)));
+            var refresh = MaterializationRefreshSelection.from(
+                    java.util.Optional.of(setMode.mode()), setMode.incrementalStrategy());
+            service.setRefreshMode(new SetRefreshMode(object, principal, refresh.mode(),
+                    refresh.strategy(), command(context)));
             return result("Dynamic Table " + object.name() + " refresh mode set to "
                     + setMode.mode(), object.name().toString());
         }
@@ -195,39 +194,6 @@ public final class KernelDynamicTableService {
             StatementExecutionContext context) {
         MaterializationId object = object(statement.name(), context);
         return kernels.describeStatus(context, MaterializationKind.DYNAMIC_TABLE, object);
-    }
-
-    static RefreshMode refreshMode(CreateDynamicTableStatement statement) {
-        return refreshMode(statement.refreshMode());
-    }
-
-    static RefreshMode refreshMode(java.util.Optional<org.pangrova.parser.api.enums.RefreshMode> mode) {
-        return mode
-                .map(requested -> switch (requested) {
-                    case SNAPSHOT, FULL -> RefreshMode.FULL;
-                    case AUTO, INCREMENTAL -> RefreshMode.INCREMENTAL;
-                    case CDC -> throw new UnsupportedOperationException(
-                            "CDC refresh is not yet materialized");
-                })
-                .orElse(RefreshMode.FULL);
-    }
-
-    static java.util.Optional<StrategyId> incrementalStrategy(
-            java.util.Optional<org.pangrova.parser.api.enums.IncrementalStrategy> strategy) {
-        if (strategy.isEmpty()
-                || strategy.get() == org.pangrova.parser.api.enums.IncrementalStrategy.AUTO) {
-            return java.util.Optional.empty();
-        }
-        StrategyId resolved = switch (strategy.get()) {
-            case AUTO -> throw new IllegalArgumentException(
-                    "AUTO resolves to the unconfigured strategy");
-            case APPEND_ONLY -> StrategyId.APPEND_ONLY;
-            case PARTITION_REPLACE -> StrategyId.PARTITION_REPLACE;
-            case AFFECTED_KEY -> StrategyId.AFFECTED_KEY;
-            case CDC -> throw new UnsupportedOperationException(
-                    "CDC incremental strategy is not yet materialized");
-        };
-        return java.util.Optional.of(resolved);
     }
 
     private static java.util.Optional<TargetLag> targetLag(CreateDynamicTableStatement statement) {

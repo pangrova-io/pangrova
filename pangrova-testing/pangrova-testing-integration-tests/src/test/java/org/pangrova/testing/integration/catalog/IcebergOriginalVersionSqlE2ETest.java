@@ -2,8 +2,6 @@ package org.pangrova.testing.integration.catalog;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
@@ -62,8 +60,7 @@ class IcebergOriginalVersionSqlE2ETest extends SqlE2ETestBase {
                         "jdbc.schema-version", "V1", "jdbc.currentSchema", schema));
                 registerTestConnectors(List.of(new ConnectorTestConfig("lake", "db", "iceberg", config)));
                 var deployed = testCatalogRegistry().getCatalog("lake").getDescriptor();
-                var catalog = new SourceCatalogDeclaration(new SourceCatalogDeployment("lake", deployed.incarnationId(),
-                        deployed.revision()), "iceberg", deployed.properties(), deployed.allowedTenants());
+                var catalog = deployed.sourceDeclaration();
                 var snapshots = IcebergJdbcPublicationIntegrationTest.publishForSql(db, catalog, e2eTenantId(),
                         E2E_USER_PRINCIPAL, () -> new S3ObjectStoreAccessorProvider(credentials), spool);
                 String oldQuery = "SELECT id FROM lake.db.docs FOR VERSION AS OF " + snapshots.first() + " ORDER BY id";

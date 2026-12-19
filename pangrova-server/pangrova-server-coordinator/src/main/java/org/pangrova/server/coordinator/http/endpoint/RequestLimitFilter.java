@@ -9,11 +9,9 @@ import jakarta.ws.rs.Priorities;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.container.ContainerRequestFilter;
-import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.ext.Provider;
 import org.pangrova.server.coordinator.http.request.RequestLimitConfig;
-import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.transport.http.SizeLimitedInputStream;
@@ -113,6 +111,22 @@ public final class RequestLimitFilter implements ContainerRequestFilter {
                 && (STATUS_REPORT_PATH.equals(path) || ("/" + STATUS_REPORT_PATH).equals(path))) {
             return TaskStatusReport.MAX_HTTP_BODY_BYTES;
         }
+        if (AuthenticationFilter.hasInternalServiceIdentity(requestContext)
+                && "POST".equals(requestContext.getMethod())) {
+            String normalized = path.startsWith("/") ? path.substring(1) : path;
+            if ("v1/task/official-index/proof".equals(normalized)) {
+                return org.pangrova.protocol.catalog.LanceOfficialIndexCommandProof.MAX_BODY_BYTES;
+            }
+            if ("v1/task/scalar-index/proof".equals(normalized)) {
+                return org.pangrova.protocol.catalog.LanceScalarIndexCommandProof.MAX_BODY_BYTES;
+            }
+            if ("v1/task/ordinary-publication/proof".equals(normalized)) {
+                return org.pangrova.protocol.rest.task.OrdinaryPublicationWire.MAX_REQUEST_BYTES + 1024;
+            }
+            if ("v1/task/ordinary-publication/complete".equals(normalized)) {
+                return org.pangrova.protocol.rest.task.OrdinaryPublicationWire.MAX_SUBMISSION_BYTES;
+            }
+        }
         return maxRequestSizeBytes;
     }
 
@@ -140,24 +154,16 @@ public final class RequestLimitFilter implements ContainerRequestFilter {
 
     private static void rejectTooManyRequests(ContainerRequestContext ctx, String ip) {
         LOG.warn("event=rate_limit_exceeded ip={}", ip);
-        ErrorDetail error = new ErrorDetail(
+        ctx.abortWith(RequestFailureResponses.of(ctx, HTTP_STATUS_TOO_MANY_REQUESTS,
                 "TOO_MANY_REQUESTS", "TOO_MANY_REQUESTS",
-                "Rate limit exceeded. Please try again later.");
-        ctx.abortWith(Response.status(HTTP_STATUS_TOO_MANY_REQUESTS)
-                .type(MediaType.APPLICATION_JSON_TYPE)
-                .entity(error)
-                .build());
+                "Rate limit exceeded. Please try again later."));
     }
 
     private static void rejectPayloadTooLarge(ContainerRequestContext ctx, String ip) {
         LOG.warn("event=payload_too_large ip={} contentLength={}", ip, ctx.getLength());
-        ErrorDetail error = new ErrorDetail(
+        ctx.abortWith(RequestFailureResponses.of(ctx, HTTP_STATUS_PAYLOAD_TOO_LARGE,
                 "PAYLOAD_TOO_LARGE", "PAYLOAD_TOO_LARGE",
-                "Request body exceeds the maximum allowed size.");
-        ctx.abortWith(Response.status(HTTP_STATUS_PAYLOAD_TOO_LARGE)
-                .type(MediaType.APPLICATION_JSON_TYPE)
-                .entity(error)
-                .build());
+                "Request body exceeds the maximum allowed size."));
     }
 
     /**

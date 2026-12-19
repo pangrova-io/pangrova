@@ -26,29 +26,59 @@ on:
         default: ordinary
         options: [ordinary, tail]
 
-# One exclusive hardware lease across both benchmarks and manual/scheduled runs.
-concurrency:
-  group: pangrova-exclusive-tpc-hardware
-  cancel-in-progress: false
+permissions:
+  contents: read
+
+env:
+  TPC_CONFIG_DIR: ${{ vars.TPC_BENCHMARK_CONFIG_DIR }}
+  SCALE_FACTOR: ${{ inputs.scale_factor || '100' }}
+  STREAMS: ${{ inputs.streams || '1' }}
+  BENCHMARK: ${{ inputs.benchmark || 'both' }}
+  PROFILE: ${{ inputs.profile || 'ordinary' }}
 
 jobs:
-  benchmark:
-    # An unattended schedule needs the dedicated fleet and its configuration;
-    # without them it would stay queued forever inside the exclusive hardware
-    # group. Manual dispatches still run and fail loudly on missing setup.
+  preflight:
+    # Do not queue an invalid manual request on an absent or occupied private runner.
     if: github.event_name != 'schedule' || vars.TPC_BENCHMARK_CONFIG_DIR != ''
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check benchmark eligibility before acquiring the fleet
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::The dedicated benchmark fleet accepts only the default branch."
+            exit 1
+          fi
+          if [[ ! "$TPC_CONFIG_DIR" =~ [^[:space:]] ]]; then
+            echo "::error::Configure TPC_BENCHMARK_CONFIG_DIR before requesting the fleet."
+            exit 1
+          fi
+          if [[ ! "$BENCHMARK" =~ ^(tpch|tpcds|both)$ || ! "$SCALE_FACTOR" =~ ^(100|1000)$ ||
+                ! "$STREAMS" =~ ^(1|4|5|7|8)$ || ! "$PROFILE" =~ ^(ordinary|tail)$ ]]; then
+            echo "::error::Invalid benchmark, scale, streams or profile."
+            exit 1
+          fi
+          if [[ "$PROFILE" == tail && ( "$BENCHMARK" != tpch || "$STREAMS" != 1 ) ]]; then
+            echo "::error::Strict tail measurements require serial TPC-H."
+            exit 1
+          fi
+
+  benchmark:
+    needs: preflight
+    concurrency:
+      group: pangrova-exclusive-tpc-hardware
+      cancel-in-progress: false
     runs-on: [self-hosted, benchmark, linux, x86_64]
     timeout-minutes: 1440
     env:
-      TPC_CONFIG_DIR: ${{ vars.TPC_BENCHMARK_CONFIG_DIR }}
-      PANGROVA_BENCHMARK_TOKEN: ${{ secrets.PANGROVA_BENCHMARK_TOKEN }}
-      SCALE_FACTOR: ${{ inputs.scale_factor || '100' }}
-      STREAMS: ${{ inputs.streams || '1' }}
-      BENCHMARK: ${{ inputs.benchmark || 'both' }}
-      PROFILE: ${{ inputs.profile || 'ordinary' }}
       PANGROVA_BENCHMARK_IMAGE: pangrova/pangrova:tpc-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -57,6 +87,8 @@ jobs:
           java-version: '17'
           distribution: temurin
       - name: Validate dedicated-host configuration
+        env:
+          PANGROVA_BENCHMARK_TOKEN: ${{ secrets.PANGROVA_BENCHMARK_TOKEN }}
         shell: bash
         run: |
           test -n "$TPC_CONFIG_DIR"
@@ -90,6 +122,9 @@ jobs:
             docker buildx bake --load -f deploy/docker/docker-bake.hcl pangrova
           test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$PANGROVA_BENCHMARK_IMAGE")" = "$GITHUB_SHA"
       - name: Run complete suites sequentially under the exclusive hardware lease
+        id: campaign
+        env:
+          PANGROVA_BENCHMARK_TOKEN: ${{ secrets.PANGROVA_BENCHMARK_TOKEN }}
         shell: bash
         run: |
           mkdir -p tpc-results
@@ -105,7 +140,7 @@ jobs:
           done
           exit "$failed"
       - name: Emergency cleanup for interrupted jobs
-        if: always()
+        if: always() && steps.campaign.outcome != 'skipped'
         shell: bash
         run: |
           shopt -s nullglob
@@ -115,7 +150,7 @@ jobs:
           done
           exit "$failed"
       - name: Retain success, failure, calibration and cleanup evidence
-        if: always()
+        if: always() && steps.campaign.outcome != 'skipped'
         uses: actions/upload-artifact@v7
         with:
           name: tpc-${{ inputs.scale_factor || '100' }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -126,7 +161,7 @@ jobs:
           if-no-files-found: error
           retention-days: 90
       - name: Publish comparison outcomes
-        if: always()
+        if: always() && steps.campaign.outcome != 'skipped'
         shell: bash
         run: |
           python - <<'PY' >> "$GITHUB_STEP_SUMMARY"

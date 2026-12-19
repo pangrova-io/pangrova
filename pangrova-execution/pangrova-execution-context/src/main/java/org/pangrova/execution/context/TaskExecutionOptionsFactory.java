@@ -14,7 +14,6 @@ import org.pangrova.protocol.v2.ShuffleServiceEndpoint;
 import org.pangrova.protocol.v2.ShuffleTaskOptions;
 import org.pangrova.protocol.v2.TaskExecutionOptions;
 import org.pangrova.protocol.v2.WriteTaskOptions;
-import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.shuffle.api.ShuffleHandle;
 
 /** Builds canonical execution options for a worker task. */
@@ -51,26 +50,8 @@ final class TaskExecutionOptionsFactory {
                 .addAllPartitionSpec(config.partitionSpec())
                 .setFileFormat(fileFormat(config.fileFormat()))
                 .setTargetFileSize(config.targetFileSize())
-                .setOutputBinding(decodeOutputBinding(config.outputBindingBase64()))
+                .setOutputBinding(config.decodeOutputBinding())
                 .build();
-    }
-
-    private static WriteOutputBinding decodeOutputBinding(String encoded) {
-        if (encoded == null || encoded.isBlank()) {
-            throw new IllegalArgumentException(
-                    "Write task requires a Coordinator-allocated output binding");
-        }
-        try {
-            WriteOutputBinding binding = WriteOutputBinding.parseFrom(
-                    java.util.Base64.getDecoder().decode(encoded));
-            if (binding.getBindingCase() == WriteOutputBinding.BindingCase.BINDING_NOT_SET) {
-                throw new IllegalArgumentException("Write output binding is empty");
-            }
-            return binding;
-        } catch (com.google.protobuf.InvalidProtocolBufferException
-                | IllegalArgumentException failure) {
-            throw new IllegalArgumentException("Invalid write output binding", failure);
-        }
     }
 
     private static FileFormat fileFormat(String format) {

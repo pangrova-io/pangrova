@@ -30,6 +30,7 @@ import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -68,6 +69,18 @@ class CoordinatorPhysicalGenerationStoreTest {
 
         assertThat(metadata.dropped).isEqualTo(List.of(
                 TABLE.schema() + "." + TABLE.table()));
+    }
+
+    @Test
+    void automaticDropWithoutCaptureStillRequiresMetadataOptIn() {
+        var metadata = new FakeMetadata();
+        metadata.present = true;
+        metadata.automaticRetirement = false;
+        assertThatThrownBy(() -> store(metadata).drop(OBJECT, TABLE))
+                .isInstanceOf(org.pangrova.materialization.api.exception.MaterializationException.class)
+                .hasMessageContaining("does not support automatic materialization physical retirement");
+        assertThat(metadata.lookups).isEmpty();
+        assertThat(metadata.dropped).isEmpty();
     }
 
     @Test
@@ -119,6 +132,12 @@ class CoordinatorPhysicalGenerationStoreTest {
     }
 
     private static final class FakeMetadata implements ConnectorMetadata {
+        private boolean automaticRetirement = true;
+
+        @Override public boolean supportsAutomaticMaterializationRetirement() {
+            return automaticRetirement;
+        }
+
         private boolean present;
         private final List<String> lookups = new java.util.ArrayList<>();
         private final List<String> dropped = new java.util.ArrayList<>();
@@ -159,6 +178,18 @@ class CoordinatorPhysicalGenerationStoreTest {
         public List<SchemaTableName> listTables(ConnectorSession session,
                 Optional<String> schemaName) {
             return List.of();
+        }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName,
+                Map<String, String> properties) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session,
+                String schemaName) {
+            throw new SchemaNotFoundException(schemaName);
         }
 
         @Override

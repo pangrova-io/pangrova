@@ -21,6 +21,7 @@ import org.pangrova.protocol.v2.shuffle.CleanupResponse;
 import org.pangrova.protocol.v2.shuffle.CommitProducerAttemptRequest;
 import org.pangrova.protocol.v2.shuffle.CommitProducerAttemptResponse;
 import org.pangrova.protocol.v2.shuffle.FinalizeShuffleRequest;
+import org.pangrova.protocol.v2.shuffle.ObserveFinalizedShuffleRequest;
 import org.pangrova.protocol.v2.shuffle.FinalizeShuffleResponse;
 import org.pangrova.protocol.v2.shuffle.PartitionCommitSummary;
 import org.pangrova.protocol.v2.shuffle.PartitionFinalizationSummary;
@@ -153,6 +154,17 @@ final class ShuffleServiceEngine implements AutoCloseable {
         return finalizationResponse(result);
     }
 
+    FinalizeShuffleResponse observeFinalized(ObserveFinalizedShuffleRequest request) {
+        var observation = new ShuffleServiceModel.FinalizedObservation(
+                new ShuffleServiceModel.AllocationIdentity(request.getShuffleId(), request.getQueryId(),
+                        request.getProducerStageId(), request.getPlanEpoch()),
+                new ShuffleServiceModel.AllocationShape(request.getExpectedPartitions(),
+                        request.getExpectedProducerPartitions(),
+                        ShuffleChecksums.requireSha256(request.getExpectedProducerSetChecksum(), "producer roster")),
+                request.getOriginalOwner(), request.getObservingOwner());
+        return finalizationResponse(lifecycle.observeFinalized(observation));
+    }
+
     ReadResult read(ReadPartitionRequest request) {
         var attempt = request.getConsumerAttempt();
         access.verifyTask(CapabilityOperation.READ, request.getShuffleId(), attempt, request.getAccessCapability());
@@ -166,17 +178,16 @@ final class ShuffleServiceEngine implements AutoCloseable {
         }
         long capabilityExpiry = request.getAccessCapability().getExpiresAtEpochMs();
         long readUntil = Math.min(request.getDeadlineEpochMs(), capabilityExpiry);
-        String queryId = attempt.getQueryOrJobId();
-        var owner = attempt.getExecutionOwner();
         long startedNanos = System.nanoTime();
         long startedMillis = clock.millis();
         ReadRange range = request.hasReadRange() ? ShuffleReadRanges.fromProtocol(request.getReadRange()) : null;
-        var read = lifecycle.openRead(queryId, owner, request.getShuffleId(),
+        var read = lifecycle.openTaskRead(attempt, request.getShuffleId(),
                 request.getPartitionId(), request.getStartSequence(), range, readUntil,
                 config.objectStorage().apiCallTimeout().toMillis());
         return new ReadResult(request.getShuffleId(), read.published(), request.getStartSequence(), range,
                 request.getDeadlineEpochMs(), capabilityExpiry,
-                new ShuffleReadLease(lifecycle, queryId, owner, read.pin(), clock, startedNanos, startedMillis));
+                new ShuffleReadLease(lifecycle, attempt, request.getShuffleId(), readUntil,
+                        read.pin(), clock, startedNanos, startedMillis));
     }
 
     List<ReadBatch> readPage(ReadResult result, long offset) {

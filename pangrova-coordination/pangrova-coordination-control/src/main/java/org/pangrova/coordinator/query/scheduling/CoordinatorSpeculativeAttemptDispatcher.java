@@ -9,7 +9,7 @@ import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
-import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
 import org.pangrova.scheduler.api.placement.PlacementWorker;
 import org.pangrova.scheduler.speculation.SpeculativeAttemptDispatcher;
 

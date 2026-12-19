@@ -114,17 +114,18 @@ public class IcebergSplitManager implements ConnectorSplitManager {
         if (table instanceof IcebergFileTableHandle files) {
             IcebergFileReadSelector.validate(files, resolveTable(files.baseTable()));
             return ConnectorSplitSource.fixed(files.manifests().stream()
-                    .map(manifest -> (ConnectorSplit) new IcebergFileTableSplit(files, manifest))
+                    .map(manifest -> (ConnectorSplit) new IcebergFileTableSplit(catalogName, files, manifest))
                     .toList());
         }
         if (table instanceof IcebergManifestTableHandle manifests) {
             IcebergManifestReadSelector.validate(manifests, resolveTable(manifests.baseTable()));
             return ConnectorSplitSource.fixed(manifests.empty() ? List.of()
-                    : List.of(new IcebergManifestTableSplit(manifests)));
+                    : List.of(new IcebergManifestTableSplit(catalogName, manifests)));
         }
         if (table instanceof IcebergSystemTableHandle system) {
             return ConnectorSplitSource.fixed(List.of(new IcebergSystemTableSplit(
-                    system.tableName(), system.kind(), system.metadataLocation(),
+                    catalogName + "." + system.baseTable().schemaName() + "." + system.tableName(),
+                    system.kind(), system.metadataLocation(),
                     system.metadataLength())));
         }
         IcebergTableHandle icebergTable = (IcebergTableHandle) table;
@@ -146,6 +147,14 @@ public class IcebergSplitManager implements ConnectorSplitManager {
                         icebergTable.schemaName(), icebergTable.tableName(), selected.snapshot());
             }
             return acceptedSplits(selected, icebergTable, null, constraint, null);
+        }
+        var initial = acceptedReads.initialWriteSeed(session, icebergTable);
+        if (initial.isPresent()) {
+            final var selected = icebergTable;
+            return acceptedReads.withInitialTable(initial.orElseThrow(), sdk -> {
+                IcebergReadBinder.validateSelected(sdk, selected);
+                return ConnectorSplitSource.fixed(List.of());
+            });
         }
         Table icebergSdkTable = resolveTable(icebergTable);
         IcebergReadBinder.validateSelected(icebergSdkTable, icebergTable);

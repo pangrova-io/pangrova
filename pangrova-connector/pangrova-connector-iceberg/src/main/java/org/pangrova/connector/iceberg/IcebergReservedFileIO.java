@@ -1,11 +1,13 @@
 package org.pangrova.connector.iceberg;
 
 import org.apache.iceberg.CatalogProperties;
+import org.apache.iceberg.PartitionSpec;
 import org.pangrova.common.api.annotation.Internal;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.PositionOutputStream;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -14,6 +16,10 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergIssuedWrite;
+import org.pangrova.protocol.catalog.IcebergCdcIssuedWrite;
+import org.pangrova.protocol.catalog.CompactionStageRequest;
+import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
+import org.pangrova.protocol.v2.TaskRequest;
 
 import java.io.IOException;
 import java.io.InvalidObjectException;
@@ -29,6 +35,7 @@ import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -51,6 +58,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
     private final transient ObjectStoreAccessor accessor;
     private final transient IcebergExactObjectScope objects;
     private final transient IcebergOriginalObjectTransfer.Upload writer;
+    private final transient IcebergCompactionDrafts compaction;
     private final transient CatalogObjectMembership.Scope scope;
     private final transient CatalogWriteObjectReservation.Plan boundPlan;
     private final transient Path spool;
@@ -70,6 +78,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
     private transient boolean failed;
     private transient boolean discardDrafts;
     private transient boolean draining;
+    private transient boolean transferring;
     private transient boolean retired;
     private transient Throwable closeFailure;
 
@@ -91,6 +100,22 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
             this.windowBytes = windowBytes;
             this.readStreams = readStreams;
         }
+
+        long fileBytes() { return fileBytes; }
+        long spoolBytes() { return spoolBytes; }
+
+        /** Deployment options are ceilings, not an instruction to allocate more than this SDK supports. */
+        static long boundedSpool(long configuredCeiling, long ownerCeiling) {
+            return Math.min(MAX_SPOOL, Math.min(configuredCeiling, ownerCeiling));
+        }
+
+        /** Bind the physical SDK writer to this task's finite allocation; never enlarge either local bound. */
+        Limits forGrant(long originalSpillBytes) {
+            long effective = boundedSpool(spoolBytes, originalSpillBytes);
+            return new Limits(Math.min(fileBytes, effective), effective, windowBytes, readStreams);
+        }
+        int windowBytes() { return windowBytes; }
+        int readStreams() { return readStreams; }
     }
 
     /** Internal host-only construction. A bound physical journal authority is required. */
@@ -170,6 +195,51 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
         }
     }
 
+    /** Original CDC task has only its server-owned exact roster and its two pre-issued output roles. */
+    static IcebergReservedFileIO openIssuedCdc(IcebergCdcIssuedWrite allocation, ObjectLocation location,
+            ObjectStoreAccessorProvider owner, Path spool, Limits limits,
+            Map<String, CatalogObjectMembership.Receipt> admitted, IcebergCdcTaskBudget budget) {
+        Objects.requireNonNull(owner);
+        try {
+            if (allocation.provider() != location.profile().type()
+                    || !Sha256Digests.equalSha256(allocation.scope().namespaceId(), location.revisionScopeSha256())
+                    || admitted.isEmpty() || allocation.uris().stream().anyMatch(admitted::containsKey)) {
+                throw new IllegalArgumentException("Original CDC file view differs from its exact storage route");
+            }
+            return new IcebergReservedFileIO(allocation.scope(), location, owner,
+                    (objects, accessor) -> new IcebergIssuedObjectWriter(allocation,
+                            new IcebergOriginalObjectTransfer(allocation.scope(), objects, location, accessor), budget),
+                    spool, limits, admitted, null);
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeOnFailure(failure, owner);
+            throw failure;
+        }
+    }
+
+    /**
+     * Private internal Worker stage only. The host already owns the original
+     * V249 issuance and bound V306 session; this FileIO cannot create either.
+     * The supplied receipts are the exact admitted stage group, not a table listing.
+     */
+    public static IcebergReservedFileIO openCompactionStage(TaskRequest request,
+            MaintenanceStageObjectAuthority.Session session, CatalogObjectMembership.Scope scope,
+            ObjectLocation location, ObjectStoreAccessorProvider owner, Path spool, Limits limits,
+            Map<String, CatalogObjectMembership.Receipt> admitted) {
+        Objects.requireNonNull(owner);
+        try {
+            var original = CompactionStageRequest.admitted(request);
+            if (limits.spoolBytes > request.getResourceGrant().getSpillBytes()) {
+                throw new IllegalArgumentException("Iceberg draft spool exceeds the original Worker grant");
+            }
+            Objects.requireNonNull(session).requireActive();
+            return new IcebergReservedFileIO(scope, location, owner, null, spool, limits, admitted,
+                    null, original, session);
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeOnFailure(failure, owner);
+            throw failure;
+        }
+    }
+
     @FunctionalInterface
     private interface OutputWriter {
         IcebergOriginalObjectTransfer.Upload create(IcebergExactObjectScope objects, ObjectStoreAccessor accessor);
@@ -178,6 +248,13 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
     private IcebergReservedFileIO(CatalogObjectMembership.Scope scope,
             ObjectLocation location, ObjectStoreAccessorProvider owner, OutputWriter storage, Path spool, Limits limits,
             Map<String, CatalogObjectMembership.Receipt> admitted, CatalogWriteObjectReservation.Plan boundPlan) {
+        this(scope, location, owner, storage, spool, limits, admitted, boundPlan, null, null);
+    }
+
+    private IcebergReservedFileIO(CatalogObjectMembership.Scope scope,
+            ObjectLocation location, ObjectStoreAccessorProvider owner, OutputWriter storage, Path spool, Limits limits,
+            Map<String, CatalogObjectMembership.Receipt> admitted, CatalogWriteObjectReservation.Plan boundPlan,
+            CompactionStageRequest original, MaintenanceStageObjectAuthority.Session session) {
         this.scope = Objects.requireNonNull(scope);
         this.boundPlan = boundPlan;
         this.location = Objects.requireNonNull(location);
@@ -187,13 +264,18 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
             throw new IllegalArgumentException("Iceberg SDK requires an existing private local spool directory");
         }
         this.spool = spool;
-        fileLimit = limits.fileBytes;
+        fileLimit = limits.fileBytes();
         spoolLimit = limits.spoolBytes;
         windowBytes = limits.windowBytes;
         maxReads = limits.readStreams;
         for (var entry : admitted.entrySet()) addMember(entry.getKey(), entry.getValue());
         accessor = owner.accessor(location.profile());
-        writer = storage.create(objects, accessor);
+        writer = storage == null ? null : storage.create(objects, accessor);
+        compaction = session == null ? null : new IcebergCompactionDrafts(original, scope, location, objects,
+                accessor, session);
+        if ((writer == null) == (compaction == null)) {
+            throw new IllegalArgumentException("Iceberg SDK requires exactly one original submission owner");
+        }
     }
 
     private ExactObjectRevision revision(String uri, CatalogObjectMembership.Receipt receipt) {
@@ -223,6 +305,72 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
         if (sealed || failed) throw new IllegalStateException("Iceberg SDK stage cannot admit new outputs");
     }
 
+    private GroupReadScope groupRead;
+
+    /** One original group, not a grant to any URI outside its already accepted exact memberships. */
+    synchronized org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance.ReadScope openGroupRead(
+            List<CatalogObjectMembership.Required> selected, long maxBytes, Runnable checkpoint) {
+        requireOpen();
+        Objects.requireNonNull(checkpoint);
+        if (groupRead != null || reads != 0 || maxBytes <= 0 || selected.isEmpty()) {
+            throw new IllegalStateException("Iceberg group read requires its original idle exact owner");
+        }
+        var allowed = new java.util.HashSet<String>();
+        for (var required : selected) {
+            var receipt = members.get(required.uri());
+            if (receipt == null || receipt.bytes() != required.expectedBytes() || !allowed.add(required.uri())) {
+                throw new IllegalArgumentException("Iceberg group read differs from original admitted membership");
+            }
+        }
+        groupRead = new GroupReadScope(java.util.Set.copyOf(allowed), maxBytes, checkpoint);
+        return groupRead;
+    }
+
+    @Override public void chargeRange(String uri, long amount) throws IOException {
+        Runnable checkpoint = null;
+        synchronized (this) {
+            if (groupRead != null) {
+                groupRead.charge(uri, amount);
+                checkpoint = groupRead.checkpoint;
+            }
+        }
+        // A host lease callback must not run while retaining the FileIO monitor.
+        if (checkpoint != null) checkpoint.run();
+        if (writer != null) writer.chargeRange(amount);
+    }
+
+    private final class GroupReadScope implements
+            org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance.ReadScope {
+        private final java.util.Set<String> members;
+        private final Runnable checkpoint;
+        private long remaining;
+        private boolean closed;
+
+        GroupReadScope(java.util.Set<String> members, long maximum, Runnable checkpoint) {
+            this.members = members;
+            this.remaining = maximum;
+            this.checkpoint = checkpoint;
+        }
+
+        void charge(String uri, long bytes) throws IOException {
+            if (closed || !members.contains(uri) || bytes <= 0 || bytes > remaining) {
+                throw new IOException("Iceberg exact group range exceeds its original input budget");
+            }
+            remaining -= bytes;
+        }
+
+        @Override public void close() {
+            synchronized (IcebergReservedFileIO.this) {
+                if (closed) return;
+                if (groupRead != this || reads != 0) {
+                    throw new IllegalStateException("Iceberg original group reads have not joined");
+                }
+                closed = true;
+                groupRead = null;
+            }
+        }
+    }
+
     @Override
     public synchronized IcebergExactInputFile.Lease retainRead() {
         requireOpen();
@@ -249,6 +397,9 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
     public synchronized InputFile newInputFile(String uri) {
         requireOpen();
         String relative = objects.relative(uri);
+        if (groupRead != null && !groupRead.members.contains(uri)) {
+            throw new IllegalArgumentException("Iceberg object is outside its original group read");
+        }
         var receipt = members.get(uri);
         if (receipt == null) throw new IllegalArgumentException("Iceberg SDK file is outside its admitted object set");
         return new IcebergExactInputFile(uri, relative, revision(uri, receipt), location, accessor, windowBytes, this);
@@ -294,29 +445,53 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
         }
         location.exactTarget(objects.relative(uri), 0);
         long pathBytes = uri.getBytes(StandardCharsets.UTF_8).length;
-        if (drafts >= MAX_DRAFTS || fileLimit > spoolLimit - reservedSpool
+        // A COMPACT group retains completed files until its final receipt is sealed. Its next rolling
+        // data file or result descriptor can use only the still-unreserved portion of this same task.
+        long remaining = spoolLimit - reservedSpool;
+        long capacity = compaction == null ? fileLimit : Math.min(fileLimit, remaining);
+        if (drafts >= MAX_DRAFTS || capacity <= 0 || capacity > remaining
                 || drafted.size() >= MAX_OBJECTS || members.size() >= MAX_OBJECTS
                 || pathBytes > MAX_IDENTITY_BYTES - draftedPathBytes) {
             failed = true;
             throw new IllegalStateException("Iceberg SDK aggregate draft capacity exceeded");
         }
-        var lease = new DraftLease();
+        var lease = new DraftLease(capacity);
         drafted.add(uri);
         draftedPathBytes += pathBytes;
-        reservedSpool += fileLimit;
+        reservedSpool += capacity;
         drafts++;
         return lease;
     }
 
     private final class DraftLease implements AutoCloseable {
+        private final long capacity;
+        private long bytes;
+        private boolean active = true;
         private boolean released;
+
+        private DraftLease(long capacity) {
+            this.capacity = capacity;
+            this.bytes = capacity;
+        }
+
+        void seal(long actualBytes) {
+            synchronized (IcebergReservedFileIO.this) {
+                if (released || !active || actualBytes < 0 || actualBytes > bytes) {
+                    throw new IllegalStateException("Invalid completed Iceberg SDK draft");
+                }
+                reservedSpool -= bytes - actualBytes;
+                bytes = actualBytes;
+                drafts--;
+                active = false;
+            }
+        }
 
         @Override public void close() {
             synchronized (IcebergReservedFileIO.this) {
                 if (!released) {
                     released = true;
-                    reservedSpool -= fileLimit;
-                    drafts--;
+                    reservedSpool -= bytes;
+                    if (active) drafts--;
                 }
             }
         }
@@ -391,6 +566,33 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
         return members.containsKey(uri);
     }
 
+    /** Reconfirm one original catalog ACK using this exact existing provider; never submit or replace a key. */
+    void recoverFinalMetadata(CatalogWriteObjectReservation slot) throws IOException {
+        IcebergReservedObjectWriter reserved;
+        synchronized (this) {
+            requireWritable();
+            if (!(writer instanceof IcebergReservedObjectWriter original) || !slot.plan().equals(boundPlan)
+                    || slot.bytes() > fileLimit || members.containsKey(slot.uri()) || reads != 0 || drafts != 0
+                    || transferring || !activeDraftOutputs.isEmpty()) {
+                throw new IllegalStateException("Iceberg final metadata recovery differs from its original owner");
+            }
+            reserved = original;
+            transferring = true;
+        }
+        try {
+            var receipt = reserved.recoverAcknowledged(new IcebergReservedObjectWriter.Slot(slot.id(),
+                    slot.plan().executionId(), scope, slot.uri(), slot.bytes(), slot.sha256()));
+            addMember(slot.uri(), receipt);
+        } catch (IOException | RuntimeException | Error failure) {
+            fail();
+            throw failure;
+        } finally {
+            synchronized (this) {
+                transferring = false;
+            }
+        }
+    }
+
     /** Original accepted receipts must be present verbatim; a replay may also contain its own stage receipts. */
     synchronized void requireRetainedMembers(Map<String, CatalogObjectMembership.Receipt> original) {
         requireOpen();
@@ -399,10 +601,51 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
         }
     }
 
+    /**
+     * Seals the official SDK result and every completed data draft as one original
+     * physical stage inventory. No provider submission precedes reserveAll.
+     */
+    public CompactionStage.Receipt sealCompactionOutputs(CompactionStage.Receipt sdk, PartitionSpec spec,
+            Runnable requireActive) throws IOException {
+        byte[] result;
+        synchronized (this) {
+            requireWritable();
+            if (compaction == null || groupRead != null || reads != 0 || drafts != 0 || !activeDraftOutputs.isEmpty()) {
+                throw new IllegalStateException("Iceberg original SDK stage owners have not joined");
+            }
+            result = compaction.requireSdkReceipt(sdk, spec);
+        }
+        requireActive.run();
+        try (var output = newOutputFile(compaction.resultUri()).create()) {
+            output.write(result);
+        }
+        synchronized (this) {
+            requireWritable();
+            if (reads != 0 || drafts != 0 || !activeDraftOutputs.isEmpty()) {
+                throw new IllegalStateException("Iceberg original drafts have not joined");
+            }
+            sealed = true;
+            transferring = true;
+        }
+        try {
+            var receipt = compaction.transferAll(requireActive);
+            for (var member : compaction.verifiedMembers()) addMember(member.uri(), member);
+            return receipt;
+        } catch (IOException | RuntimeException | Error failure) {
+            fail();
+            throw failure;
+        } finally {
+            synchronized (this) {
+                transferring = false;
+            }
+        }
+    }
+
     /** A verified inventory, not an accepted catalog pointer or format closure. */
     public synchronized Map<String, CatalogObjectMembership.Receipt> freeze() {
         requireOpen();
-        if (failed || reads != 0 || drafts != 0) {
+        if (failed || groupRead != null || reads != 0 || drafts != 0 || transferring || !activeDraftOutputs.isEmpty()
+                || compaction != null && !compaction.completed()) {
             throw new IllegalStateException("Iceberg SDK stage cannot freeze until successful owners drain");
         }
         sealed = true;
@@ -439,7 +682,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
         @Override public synchronized long getPos() { return position; }
 
         private void requireWrite(long count) throws IOException {
-            if (closed || broken || count > fileLimit - position) {
+            if (closed || broken || count > lease.capacity - position) {
                 broken = true;
                 fail();
                 throw new IOException("Iceberg SDK draft exceeded its local byte limit or is closed");
@@ -494,14 +737,22 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
             }
             closed = true;
             Throwable primary = null;
+            boolean retained = false;
             try {
                 output.close();
                 if (discardUnsubmitted()) return;
                 if (broken || Files.size(draft) != position) throw new IOException("Iceberg SDK draft is incomplete");
                 if (!requireSubmission()) return;
-                try (var input = Files.newInputStream(draft)) {
-                    var receipt = writer.upload(uri, input, position, HexFormat.of().formatHex(sha.digest()));
-                    addMember(uri, receipt);
+                String digest = HexFormat.of().formatHex(sha.digest());
+                if (compaction != null) {
+                    lease.seal(position);
+                    compaction.retain(uri, draft, position, digest, lease::close);
+                    retained = true;
+                } else {
+                    try (var input = Files.newInputStream(draft)) {
+                        var receipt = writer.upload(uri, input, position, digest);
+                        addMember(uri, receipt);
+                    }
                 }
             } catch (IOException | RuntimeException | Error failure) {
                 primary = failure;
@@ -510,7 +761,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
                 throw failure;
             } finally {
                 try {
-                    Files.deleteIfExists(draft);
+                    if (!retained) Files.deleteIfExists(draft);
                 } catch (IOException cleanup) {
                     fail();
                     if (primary == null) {
@@ -522,7 +773,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
                     synchronized (IcebergReservedFileIO.this) {
                         activeDraftOutputs.remove(this);
                     }
-                    lease.close();
+                    if (!retained) lease.close();
                 }
             }
         }
@@ -541,7 +792,21 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
     @Override
     public synchronized void close() {
         draining = true;
-        if (reads != 0 || drafts != 0) throw new IllegalStateException("Iceberg SDK stage owners have not drained");
+        if (reads != 0 || drafts != 0 || transferring || !activeDraftOutputs.isEmpty()) {
+            throw new IllegalStateException("Iceberg SDK stage owners have not drained");
+        }
+        if (groupRead != null) {
+            // A failed scope close may have retained outstanding readers. Once every
+            // original stream has joined, the retiring FileIO can retire that scope.
+            groupRead.close();
+        }
+        if (compaction != null) {
+            try {
+                compaction.close();
+            } catch (IOException failure) {
+                throw new UncheckedIOException("Iceberg stage local drafts have not retired", failure);
+            }
+        }
         if (!retired) {
             retired = true;
             try {

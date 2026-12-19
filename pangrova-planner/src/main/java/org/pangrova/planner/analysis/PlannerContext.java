@@ -2,6 +2,8 @@ package org.pangrova.planner.analysis;
 
 import org.pangrova.planner.cost.CboConfig;
 import org.pangrova.planner.cost.CostModelConfig;
+import org.pangrova.planner.cost.IndexCostFactor.IndexAvailabilityProvider;
+import org.pangrova.planner.cost.IndexStatisticsProvider;
 import org.pangrova.planner.mv.DynamicTableRewriter;
 import org.pangrova.planner.mv.MaterializedViewRewriteCatalog;
 import org.pangrova.planner.api.metadata.MetadataVersionProvider;
@@ -24,11 +26,25 @@ public record PlannerContext(
         DynamicTableRewriter dynamicTableRewriter,
         MetadataVersionProvider metadataVersionProvider,
         CboConfig cboConfig,
-        CostModelConfig costModelConfig) {
+        CostModelConfig costModelConfig,
+        IndexAvailabilityProvider indexAvailabilityProvider,
+        IndexStatisticsProvider indexStatisticsProvider) {
 
     /** Empty dependencies — all optional features disabled. */
     public static final PlannerContext NONE = new PlannerContext(
-            null, null, null, null, null, null);
+            null, null, null, null, null, null, null, null);
+
+    /** Optional dependencies without index-derived planning inputs. */
+    public PlannerContext(
+            StatisticsCollector statisticsCollector,
+            MaterializedViewRewriteCatalog materializedViewCatalog,
+            DynamicTableRewriter dynamicTableRewriter,
+            MetadataVersionProvider metadataVersionProvider,
+            CboConfig cboConfig,
+            CostModelConfig costModelConfig) {
+        this(statisticsCollector, materializedViewCatalog, dynamicTableRewriter,
+                metadataVersionProvider, cboConfig, costModelConfig, null, null);
+    }
 
     /** Optional dependencies with the default cost settings. */
     public PlannerContext(
@@ -37,6 +53,6 @@ public record PlannerContext(
             DynamicTableRewriter dynamicTableRewriter,
             MetadataVersionProvider metadataVersionProvider) {
         this(statisticsCollector, materializedViewCatalog,
-                dynamicTableRewriter, metadataVersionProvider, null, null);
+                dynamicTableRewriter, metadataVersionProvider, null, null, null, null);
     }
 }

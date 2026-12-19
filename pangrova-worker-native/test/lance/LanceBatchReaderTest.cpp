@@ -14,12 +14,14 @@
 
 #include <array>
 #include <barrier>
+#include <bit>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,12 +47,14 @@
 #include "pangrova/protocol/v2/task.pb.h"
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/functions/prestosql/types/UuidType.h"
 #include "velox/type/Type.h"
 #include "velox/type/Filter.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
 #include "velox/vector/arrow/Bridge.h"
+#include "velox/vector/tests/utils/VectorMaker.h"
 
 namespace pangrova::lance::test {
 namespace {
@@ -182,6 +186,91 @@ TEST_F(LanceBatchReaderTest, ColumnProjectionReadsOnlyRequestedColumns) {
 
   auto scoreCol = batch->childAt(1)->asFlatVector<double>();
   EXPECT_EQ(scoreCol->valueAt(0), 50.0);
+}
+
+TEST_F(LanceBatchReaderTest, RowCountCarrierDoesNotProjectDatasetPayload) {
+  const auto path = (tmpDir_ / "row-carrier.lance").string();
+  // The first column is a wide payload rather than a cheap fixed-width id.
+  const auto storedType = ROW({"payload", "id"}, {VARCHAR(), BIGINT()});
+  auto payloads = BaseVector::create(VARCHAR(), 5, pool_.get());
+  auto ids = BaseVector::create(BIGINT(), 5, pool_.get());
+  const std::string payload(128 * 1024, 'x');
+  for (vector_size_t row = 0; row < 5; ++row) {
+    payloads->asFlatVector<StringView>()->set(row, StringView(payload));
+    ids->asFlatVector<int64_t>()->set(row, row + 1);
+  }
+  auto input = std::make_shared<RowVector>(pool_.get(), storedType, nullptr, 5,
+      std::vector<VectorPtr>{payloads, ids});
+  const auto config = createConfig(path, "row-carrier", storedType);
+  LanceBatchWriter writer(pool_, storedType, config);
+  writer.writeBatch(input);
+  auto fragment = writer.finish();
+  ASSERT_EQ(commitFragment(config, fragment), 1);
+  const std::string position(pangrova::velox::kPhysicalRowPositionColumnName);
+  // COUNT(*) and projection of only a not-yet-written logical column both
+  // use SDK row-address metadata, not the first stored user column.
+  const auto emptyType = ROW({}, {});
+  const auto missingType = ROW({"added"}, {VARCHAR()});
+  for (const auto& type : {emptyType, missingType}) {
+    const std::vector<std::string> names = type->names();
+    PartitionedTestDatasetReader reader(
+        pool_.get(), type, path, datasetVersion(path), names);
+    ASSERT_EQ(reader.outputType()->names(), std::vector<std::string>{position});
+    ASSERT_TRUE(reader.outputType()->childAt(0)->equivalent(*BIGINT()));
+    int64_t expected = 0;
+    while (auto batch = reader.next(2)) {
+      ASSERT_LE(batch->size(), 2);
+      ASSERT_EQ(batch->childrenSize(), 1);
+      auto offsets = batch->childAt(0)->asFlatVector<int64_t>();
+      ASSERT_NE(offsets, nullptr);
+      for (vector_size_t i = 0; i < batch->size(); ++i) {
+        EXPECT_EQ(offsets->valueAt(i), expected++);
+      }
+    }
+    EXPECT_EQ(expected, 5);
+  }
+}
+
+TEST_F(LanceBatchReaderTest, ConnectorCountAndMissingColumnDropTheInternalRowCarrier) {
+  const auto path = writeSimpleDataset(5);
+  const auto storage = pangrova::test::testStorageBinding(path);
+  const auto partition = pangrova::test::testScanPage(path, 1, storage).partitions(0);
+  const auto emptyType = ROW({}, {});
+  const auto missingType = ROW({"added"}, {VARCHAR()});
+  for (const auto& type : {emptyType, missingType}) {
+    pangrova::velox::PangrovaVeloxDataSource dataSource(pool_.get(), type, type);
+    pangrova::split::SplitConfig split;
+    split.split_id = "row-carrier";
+    split.connector_id = "lance";
+    split.file_path = path;
+    split.file_format = pangrova::split::FileFormatType::LANCE;
+    split.source_snapshot = "1";
+    split.storage_binding = storage;
+    split.lance_read_unit = pangrova::test::testReadDetail(partition);
+    if (type->size() != 0) {
+      split.column_mappings = {{.source_id = -1, .target_id = 1,
+          .source_name = "added", .target_name = "added"}};
+    }
+    dataSource.addSplit(std::make_shared<pangrova::velox::PangrovaConnectorSplit>(
+        "lance", std::move(split)));
+    int64_t total = 0;
+    for (;;) {
+      auto future = ContinueFuture::makeEmpty();
+      auto next = dataSource.next(2, future);
+      ASSERT_TRUE(next.has_value());
+      if (!next.value()) break;
+      auto rows = next.value();
+      ASSERT_TRUE(rows->type()->equivalent(*type));
+      ASSERT_EQ(rows->childrenSize(), type->size());
+      if (type->size() != 0) {
+        for (vector_size_t i = 0; i < rows->size(); ++i) {
+          EXPECT_TRUE(rows->childAt(0)->isNullAt(i));
+        }
+      }
+      total += rows->size();
+    }
+    EXPECT_EQ(total, 5);
+  }
 }
 
 TEST_F(LanceBatchReaderTest, MissingProjectedColumnsAreDeferredToEvolution) {
@@ -355,6 +444,86 @@ TEST_F(LanceBatchReaderTest, ReadsVectorPayloadWithStableDimension) {
   EXPECT_FLOAT_EQ(elements->valueAt(1), 0.1f);
   EXPECT_FLOAT_EQ(elements->valueAt(2), 0.2f);
   EXPECT_FLOAT_EQ(elements->valueAt(3), 0.3f);
+}
+
+TEST_F(LanceBatchReaderTest, ExactSdkTemporalProjectionKeepsNestedMicroseconds) {
+  using facebook::velox::test::VectorMaker;
+  const auto path = (tmpDir_ / "precise-media-clock.lance").string();
+  VectorMaker maker(pool_.get());
+  auto ids = maker.flatVector<int64_t>({1, 2, 3, 4, 5});
+  auto millis = maker.flatVectorNullable<int64_t>(
+      {0, 1, 45'296'123, 86'399'999, std::nullopt}, TIME());
+  auto micros = maker.flatVectorNullable<int64_t>(
+      {1, 1001, 45'296'123'456, 86'399'999'999, std::nullopt}, TIME_MICRO_UTC());
+  const std::vector<vector_size_t> offsets{0, 1, 2, 3, 4};
+  auto clock = maker.rowVector({"ms", "us", "samples"},
+      {millis, micros, maker.arrayVector(offsets, micros)});
+  auto input = maker.rowVector({"id", "clock"}, {ids, clock});
+  const auto storedType = std::dynamic_pointer_cast<const RowType>(input->type());
+  const auto config = createConfig(path, "precise-media-clock", storedType);
+  LanceBatchWriter writer(pool_, storedType, config);
+  writer.writeBatch(input);
+  const auto fragment = writer.finish();
+  ASSERT_EQ(commitFragment(config, fragment), 1);
+
+  // The independently reopened exact SDK snapshot retains the declared scalar
+  // and nested list temporal types, including sub-millisecond values and NULL.
+  auto expected = maker.rowVector({"clock", "id"}, {clock, ids});
+  const auto projection = std::dynamic_pointer_cast<const RowType>(expected->type());
+  PartitionedTestDatasetReader reader(pool_.get(), projection, path, 1, {"clock", "id"});
+  vector_size_t seen = 0;
+  while (auto batch = reader.next(2)) {
+    ASSERT_GT(batch->size(), 0);
+    ASSERT_LE(batch->size(), 2);
+    ASSERT_EQ(*batch->type(), *projection);
+    for (vector_size_t row = 0; row < batch->size(); ++row) {
+      ASSERT_LT(seen, expected->size());
+      EXPECT_TRUE(expected->equalValueAt(batch.get(), seen, row)) << "row " << seen;
+      ++seen;
+    }
+  }
+  EXPECT_EQ(seen, expected->size());
+}
+
+TEST_F(LanceBatchReaderTest, ExactSdkProjectionKeepsNestedUuidAndDecimalIdentity) {
+  using facebook::velox::test::VectorMaker;
+  const auto path = (tmpDir_ / "precise-media-identities.lance").string();
+  VectorMaker maker(pool_.get());
+  const auto asUuid = [](uint64_t high, uint64_t low) {
+    return std::bit_cast<int128_t>((static_cast<__uint128_t>(high) << 64) | low);
+  };
+  const auto first = asUuid(0x0123456789abcdefULL, 0x0123456789abcdefULL);
+  const auto last = asUuid(0xfedcba9876543210ULL, 0xfedcba9876543210ULL);
+  auto rowIds = maker.flatVector<int64_t>({1, 2, 3});
+  auto frameIds = maker.flatVectorNullable<int128_t>({first, std::nullopt, last}, UUID());
+  const auto unscaled = static_cast<int128_t>(1234567890123456789LL) * 1'000'000'000 + 123456789;
+  auto scales = maker.flatVectorNullable<int128_t>(
+      {unscaled, std::nullopt, -1}, DECIMAL(38, 9));
+  const std::vector<vector_size_t> offsets{0, 1, 2};
+  auto identity = maker.rowVector({"frame_id", "scale", "targets"},
+      {frameIds, scales, maker.arrayVector(offsets, frameIds)});
+  auto input = maker.rowVector({"id", "identity"}, {rowIds, identity});
+  const auto storedType = std::dynamic_pointer_cast<const RowType>(input->type());
+  const auto config = createConfig(path, "precise-media-identities", storedType);
+  LanceBatchWriter writer(pool_, storedType, config);
+  writer.writeBatch(input);
+  const auto fragment = writer.finish();
+  ASSERT_EQ(commitFragment(config, fragment), 1);
+
+  // Retain both the canonical identity type and the exact decimal scale,
+  // including a UUID with its high bit set, normal NULL and a nested UUID list.
+  auto expected = maker.rowVector({"identity", "id"}, {identity, rowIds});
+  const auto projection = std::dynamic_pointer_cast<const RowType>(expected->type());
+  PartitionedTestDatasetReader reader(pool_.get(), projection, path, 1, {"identity", "id"});
+  vector_size_t seen = 0;
+  while (auto batch = reader.next(1)) {
+    ASSERT_EQ(batch->size(), 1);
+    ASSERT_EQ(*batch->type(), *projection);
+    ASSERT_LT(seen, expected->size());
+    EXPECT_TRUE(expected->equalValueAt(batch.get(), seen, 0)) << "row " << seen;
+    ++seen;
+  }
+  EXPECT_EQ(seen, expected->size());
 }
 
 // ---------------------------------------------------------------------------

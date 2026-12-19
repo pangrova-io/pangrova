@@ -1,5 +1,7 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.connector.api.enums.DeleteMutationMode;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import java.util.List;
@@ -10,10 +12,10 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
         String tableId, String datasetUri, List<LanceColumn> columns, Map<String, String> properties,
         byte[] schemaFence, long version, long revision, long rowCount) implements ConnectorTableHandle {
 
-    /** Format capabilities this adapter can prove; Lance has no row-level delete path here. */
+    /** Format capabilities this adapter can prove, including stable-row-ID deletion. */
     public static final org.pangrova.connector.api.metadata.table.TableCapabilities CAPABILITIES =
             new org.pangrova.connector.api.metadata.table.TableCapabilities(
-                    true, false, false, true, true, false,
+                    true, true, false, true, true, false,
                     java.util.Set.of(), java.util.Set.of(),
                     org.pangrova.connector.api.enums.WriterFenceKind
                             .FORMAT_IDENTITY_AND_BASE_VERSION);
@@ -35,9 +37,78 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
         LanceFileDeclaration.requireExact(columns, properties);
     }
 
+    @Override public boolean supportsBlobWindow(String column, long stableRowId) {
+        return version > 0 && (datasetUri.startsWith("s3://") || datasetUri.startsWith("oss://"))
+                && stableRowId >= 0 && stableRowId < rowCount
+                && LanceManagedBlobDeclaration.declared(properties)
+                && LanceManagedBlobDeclaration.qualifiedWriteColumns(properties, columns).contains(column);
+    }
+
+    @Override
+    public java.util.Optional<org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits>
+            sqlOriginalInputLimits() {
+        if (!datasetUri.startsWith("s3://") || !LanceManagedBlobDeclaration.declared(properties)) {
+            return java.util.Optional.empty();
+        }
+        LanceManagedBlobDeclaration.qualifiedWriteColumns(properties, columns);
+        return java.util.Optional.of(LanceManagedBlobDeclaration.sqlLimits(rowCount));
+    }
+
+    @Override public boolean requiresStableRowIdentity() {
+        return version > 0 && StorageObjectScope.remoteProvider(datasetUri).isPresent()
+                && !LanceManagedBlobDeclaration.declared(properties)
+                && !LanceRealtimeTableDeclaration.declared(properties);
+    }
+
+    // Exact row deletion and index publication have a narrower scope than identity protection.
+    boolean publishedOrdinaryS3() {
+        return datasetUri.startsWith("s3://") && requiresStableRowIdentity();
+    }
+
+    @Override public boolean supportsStableRowUpdate() { return stableIdentityProjection(); }
+    @Override public boolean supportsStableRowTake() { return stableIdentityProjection(); }
+
+    private boolean stableIdentityProjection() {
+        return publishedOrdinaryS3()
+                && LanceOutputHandle.schemaProfile(datasetUri, properties, columns)
+                        == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
+                && columns.stream().noneMatch(column -> "$pangrova$stable_row_id".equalsIgnoreCase(column.name()));
+    }
+
+    @Override public DeleteMutationMode plannedDeleteMode() {
+        return publishedOrdinaryS3() ? DeleteMutationMode.STABLE_ROWS : DeleteMutationMode.COPY_ON_WRITE;
+    }
+
     @Override public List<LanceColumn> columns() { return List.copyOf(columns); }
     @Override public Map<String, String> properties() { return Map.copyOf(properties); }
     @Override public byte[] schemaFence() { return schemaFence.clone(); }
+
+    /**
+     * Value equality over the whole durable state, including the schema fence bytes.
+     *
+     * <p>The generated record equality compares the fence array by reference, and the defensive copies
+     * above guarantee that no two handles ever share an array instance, so two views of one table would
+     * never compare equal.</p>
+     */
+    @Override public boolean equals(Object other) {
+        return this == other || (other instanceof LanceTableHandle that
+                && catalog.equals(that.catalog)
+                && tenantId.equals(that.tenantId)
+                && table.equals(that.table)
+                && tableId.equals(that.tableId)
+                && datasetUri.equals(that.datasetUri)
+                && columns.equals(that.columns)
+                && properties.equals(that.properties)
+                && java.util.Arrays.equals(schemaFence, that.schemaFence)
+                && version == that.version
+                && revision == that.revision
+                && rowCount == that.rowCount);
+    }
+
+    @Override public int hashCode() {
+        return java.util.Objects.hash(catalog, tenantId, table, tableId, datasetUri, columns, properties,
+                java.util.Arrays.hashCode(schemaFence), version, revision, rowCount);
+    }
 
     /** Selects an exact version; metadata and split access resolve its persisted publication evidence. */
     @Override public ConnectorTableHandle withTimeTravelSnapshot(String snapshotToken) {

@@ -1,7 +1,7 @@
 // Copyright (c) Pangrova contributors. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 
-// Serializes TaskExecutor status, Velox TaskStats, and Velox CacheStats to
+// Serializes TaskExecutor status and Velox TaskStats to
 // proto wire format. Migrated from JniEntryPoints.cpp to isolate serialization
 // concerns.
 //
@@ -15,9 +15,6 @@
 #include <map>
 #include <stdexcept>
 #include <string>
-
-// Velox AsyncDataCache stats.
-#include "engine/compat/NativeFeatureDetection.h"
 
 // Access VeloxTaskRunner through PlanExecutionDriver.
 #include "engine/executor/driver/PlanExecutionDriver.h"
@@ -137,6 +134,13 @@ std::vector<uint8_t> serializeTaskStatus(
     *status.mutable_error() = *lifecycle.error;
   }
   if (finished) {
+    // This checksum is the exact closed SDK staging manifest bytes returned to
+    // the original Native write producer; it does not claim catalog visibility.
+    if (auto digest = executor.writeOutputMetadataDigest()) {
+      auto* manifest = status.mutable_output_manifest_checksum();
+      manifest->set_algorithm(protocol::v2::Checksum::ALGORITHM_SHA256);
+      manifest->set_digest(*digest);
+    }
     // Output staging can finish just before cancellation wins the terminal race.
     // Only the successful task state authorizes publication of those outputs.
     if (auto artifact_report = executor.artifactWorkReport(); artifact_report) {
@@ -169,34 +173,6 @@ std::vector<uint8_t> serializeTaskStats(
   stats.set_elapsed_time_ms(snap.wall_time_ns / 1'000'000);
 
   return velox::serializeNativeTaskStats(stats);
-}
-
-std::vector<uint8_t> serializeNativeCacheStats(
-    const facebook::velox::cache::CacheStats& stats) {
-  pangrova::protocol::v2::CacheMetrics proto;
-#if PANGROVA_HAS_VELOX_ASYNC_CACHE
-  proto.set_ram_hits(stats.numHit);
-  proto.set_ram_misses(stats.numNew);
-  proto.set_ssd_hits(stats.ssdStats ? stats.ssdStats->entriesRead : 0);
-  proto.set_ssd_misses(stats.ssdStats ? stats.ssdStats->entriesWritten : 0);
-  proto.set_promotions(stats.ssdStats ? stats.ssdStats->entriesRead : 0);
-  proto.set_demotions(stats.numEvict);
-  proto.set_evictions(stats.numEvict);
-  // P1-CACHE-3: Use actual cache size fields instead of heuristic estimate.
-  proto.set_ram_used_bytes(stats.tinySize + stats.largeSize);
-  proto.set_ssd_used_bytes(
-      stats.ssdStats ? stats.ssdStats->bytesWritten : 0);
-  auto total = stats.numHit + stats.numNew;
-  proto.set_prefetch_hit_rate(
-      total > 0
-          ? static_cast<double>(stats.numHit) / static_cast<double>(total)
-          : 0.0);
-#else
-  (void)stats;
-#endif
-  std::vector<uint8_t> buf(proto.ByteSizeLong());
-  proto.SerializeToArray(buf.data(), static_cast<int>(buf.size()));
-  return buf;
 }
 
 }  // namespace pangrova::jni

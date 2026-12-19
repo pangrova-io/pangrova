@@ -24,8 +24,25 @@ public record DataQualityRule(
     java.util.UUID tableId
 ) {
     public DataQualityRule {
+        if (ruleId <= 0) {
+            throw new IllegalArgumentException("Quality rule requires a positive ruleId");
+        }
+        requireText(ruleName, "ruleName");
+        requireText(catalogName, "catalogName");
+        requireText(schemaName, "schemaName");
+        requireText(tableName, "tableName");
+        requireText(checkExpression, "checkExpression");
+        if (severity == null) {
+            throw new IllegalArgumentException("Quality rule requires a severity");
+        }
         if (enabled && executionIdentity == null) {
             throw new IllegalArgumentException("Enabled quality rules require an execution identity");
+        }
+    }
+
+    private static void requireText(String value, String name) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException("Quality rule " + name + " must not be blank");
         }
     }
 }

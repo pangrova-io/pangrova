@@ -1,5 +1,7 @@
 package org.pangrova.protocol.task;
 
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+
 import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -82,7 +84,7 @@ class CanonicalTaskAdmissionSealsTest {
                         .setLocalFilePath("/tmp/copy-scan-private/source.parquet")).build();
         assertThatThrownBy(() -> CanonicalTaskAdmissionSeals.create(privateRequest))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> org.pangrova.protocol.task.CanonicalTaskRequests
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.CanonicalTaskRequests
                 .validateForAdmission(privateRequest)).isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -90,13 +92,13 @@ class CanonicalTaskAdmissionSealsTest {
     void copySourceLeafRetainsItsReadTaskKindAndExactCommandChecksum() {
         var copy = request().toBuilder().setCopySourceStagingCommandSha256(
                 ProtocolChecksums.sha256(new byte[] {9})).build();
-        org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(copy);
+        org.pangrova.protocol.catalog.CanonicalTaskRequests.validateForAdmission(copy);
         assertThat(copy.getTaskKind()).isEqualTo(TaskKind.TASK_KIND_READ);
         for (var kind : TaskKind.values()) {
             if (kind == TaskKind.TASK_KIND_READ || kind == TaskKind.TASK_KIND_WRITE
                     || kind == TaskKind.UNRECOGNIZED) continue;
             var unsupported = copy.toBuilder().setTaskKind(kind).build();
-            assertThatThrownBy(() -> org.pangrova.protocol.task.CanonicalTaskRequests
+            assertThatThrownBy(() -> org.pangrova.protocol.catalog.CanonicalTaskRequests
                     .validateForAdmission(unsupported)).isInstanceOf(IllegalArgumentException.class);
         }
     }
@@ -110,14 +112,14 @@ class CanonicalTaskAdmissionSealsTest {
                         org.pangrova.protocol.v2.FileSplitDetail.newBuilder().setFileFormat(
                                 org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_PARQUET).build()).build();
         var unbound = request().toBuilder().addSplits(split).build();
-        assertThatThrownBy(() -> org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(unbound))
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.CanonicalTaskRequests.validateForAdmission(unbound))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("COPY");
         assertThatThrownBy(() -> CanonicalTaskAdmissionSeals.create(unbound))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("COPY");
         var disguised = unbound.toBuilder().setCopySourceStagingCommandSha256(
                 ProtocolChecksums.sha256(new byte[] {1}));
         disguised.getSplitsBuilder(0).setConnectorId("iceberg");
-        assertThatThrownBy(() -> org.pangrova.protocol.task.CanonicalTaskRequests
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.CanonicalTaskRequests
                 .validateForAdmission(disguised.build()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("COPY");
     }

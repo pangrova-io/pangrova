@@ -21,6 +21,14 @@ current and minimum supported versions in `api_version` and `min_api_version`.
 Version 1 is rejected on version-checked endpoints because live query responses
 require `result_disposition`.
 
+The Java HTTP SDK exposes `PangrovaRestClient.serverInfo()`. The returned
+`ServerInfo` gives the product name, optional Coordinator build version
+and supported API range. Discovery checks that the range includes this
+client. A malformed identity or incompatible range raises
+`INVALID_SERVER_INFO_RESPONSE`. The Python equivalent is
+`Client.server_info()`. Each discovery call contacts the service.
+
+
 ### Endpoints
 
 Use the service's configured HTTPS endpoint for credential-bearing requests.
@@ -32,11 +40,23 @@ profile; they do not prescribe a production transport.
 | `GET` | `/v1/server/info` | Discover current and minimum supported API versions |
 | `POST` | `/v1/query/submit` | Submit a SQL query |
 | `GET` | `/v1/query/{queryId}/state` | Get query execution state |
+| `GET` | `/v1/query-status` | List queries as a bounded page |
+| `GET` | `/v1/query-status/{queryId}` | Detailed status for one query |
+| `GET` | `/v1/query-status/{queryId}/stages` | Stage-level breakdown for one query |
 | `GET` | `/v1/query/{queryId}/receipt-recovery` | Recover the terminal outcome for a signed, keyed receipt |
 | `POST` | `/v1/query/{queryId}/cancel` | Cancel a running query |
 | `GET` | `/v1/query/profile/{queryId}` | Get query flame graph (SVG) |
 | `GET` | `/v1/query/profile/{queryId}/json` | Get audit totals and retained Native task-attempt counters |
+| `GET` | `/v1/lineage/query` | Query lineage for a query you submitted |
+| `GET` | `/v1/lineage/source` | Your queries that read a dataset |
+| `GET` | `/v1/lineage/target` | Your queries that wrote a dataset |
+| `GET` | `/v1/lance/snapshots` | List registered external Lance snapshot metadata |
+| `POST` | `/v1/lance/snapshots` | Register external Lance snapshot metadata |
 | `GET` | `/v1/health` | Health check (`503` when not ready) |
+
+Lineage source and target searches apply their requested limit to the
+authenticated caller's own terminal queries in the active tenant, not to
+matches from other users of the same dataset.
 
 #### Internal control-plane endpoints
 
@@ -71,7 +91,7 @@ import org.pangrova.client.http.enums.QueryProfileSource;
 try (var client = PangrovaRestClient.builder().coordinatorHost("localhost").build()) {
     var profile = client.queryDiagnostics().profile(
             queryId, QueryProfileSource.DURABLE_HISTORY);
-    System.out.println(profile.timing().totalWallMs());
+    System.out.println(profile.totals().wallTimeMs());
     System.out.println(profile.taskAttempts().size());
 }
 ```
@@ -100,6 +120,19 @@ backpressure and per-operator counters in nanoseconds, bytes, and rows. Attempts
 retry and its predecessor appear separately. If the Coordinator retains no attempt
 counters, `attempts` is empty and `telemetryAvailable` is false.
 
+When an attempt uses the immutable artifact cache, `nativeArtifactCache`
+reports `hitCount` and `hitBytes` for verified reuse, including readers that
+waited for another attempt to populate the file. `missCount` and `missBytes`
+count successful fills by this attempt. Bytes refer to complete artifacts.
+`evictions` and `admissionRejections` count displaced entries and denied
+admissions. A cancelled transfer contributes no completed fill. The field is
+null or absent when no cache event was recorded.
+
+An attempt may have storage or delivery evidence before any operator runs.
+In that case its operator timing fields are null or absent. Audit totals for
+Native CPU and spill remain absent unless the Coordinator retained measurements
+from at least one attempt with operators.
+
 An attempt with a Native read owner reports `nativeObjectReads`. This includes
 `requestedBytes` reserved for Native file reads and `returnedBytes` reported by
 the file adapter, together with `payloadCalls`, `metadataCalls` and
@@ -116,8 +149,10 @@ are independent of the adapter's admitted byte grant.
 A successfully delivered Native `OUTPUT` attempt reports `nativeResultDelivery`.
 It includes `payloadBatches`, `firstPayloadNanos`, `producerEofNanos`, and
 `transportCompleteNanos`. The three times are measured from opening the
-Worker Flight reader. An empty result has no first-payload time. Transport
-completion is recorded when the server commits the stream after writing EOF.
+Worker Flight reader, so an attempt that was detached and resumed reports
+the batches of the reader that ended it. An empty result has no
+first-payload time. Transport completion is recorded when the server commits
+the stream after writing EOF.
 Client receive time and physical query release use their own observations.
 
 
@@ -171,6 +206,21 @@ failed synchronous phase whose complete count is not known. The ACK interval
 starts after submission and measures how long the Coordinator still waits for
 the cohort; it uses the same clock as the stage transitions and reports whether
 the cohort acknowledged successfully.
+
+### Bind positional values with the Java HTTP SDK
+
+```java
+var query = client.beginQuery("SELECT score-? FROM orders WHERE id=?",
+        java.util.List.of(-3, 42), java.util.Map.of());
+```
+
+The Java client renders values before submission. Other operations such as
+`beginSessionQuery` can take the SQL returned by `SqlParameters.bind(sql, values)`.
+Supply one value per unquoted `?` outside comments. Supported values include
+null, strings, booleans, byte arrays, UUIDs, boxed primitive numbers,
+`BigInteger` and `BigDecimal` within SQL precision and scale. Non-finite
+numbers and custom numeric classes are refused. Keep identifiers in the
+template and treat submitted SQL as containing the actual values.
 
 ### Submit a Query
 
@@ -308,6 +358,10 @@ Submit → QUEUED → PLANNING → SCHEDULING → RUNNING → FINISHING → FINI
 ```
 
 States `FAILED` and `CANCELLED` can be reached from any non-terminal state.
+The `state` field carries these values exactly, in upper case. The bundled Java
+clients expose them as `org.pangrova.common.client.enums.QueryLifecycleState`,
+whose `terminal()`, `streamReadable()`, and `unsuccessful()` predicates are the
+same facts the wait loops use, so a client never compares a spelling of its own.
 
 ### Get Query State
 
@@ -325,15 +379,121 @@ Response:
   "result_disposition": "STREAM",
   "version": 7,
   "drained": false,
-  "stats": { "elapsed_time_ms": 1234, "queued_time_ms": 12, "rows_returned": 100 },
+  "stats": {
+    "elapsed_time_ms": 1234, "queued_time_ms": 12, "rows_returned": 100,
+    "rows_written": null, "affected_rows": null
+  },
   "result_endpoint": { "host": "worker-1", "port": 9090, "ticket": "...", "protocol": "grpc" }
 }
 ```
 
+Every counter inside `stats` is a value the engine proved for this query, and
+`null` means it proved nothing — never zero, which a caller would read as
+evidence that nothing was matched or written. A resultless DML publishes
+`rows_written` and `affected_rows` from the catalog commit itself, counting the
+files that commit published. An append-shaped write proves both numbers because
+it publishes exactly the rows the statement supplied. A rewrite-shaped DML
+(`DELETE`, `UPDATE`, `MERGE`, overwrite) publishes survivors and rebuilt rows, so
+its `affected_rows` stays `null`: the rows the rewrite touched are not the rows
+that left the table. Counts are never summed from per-task reports, because a
+speculative or abandoned attempt's rows never entered the published files.
+
 Absent optional `error`, `stats`, and `result_endpoint` fields are omitted from
-live state responses rather than serialized as null. `result_disposition`,
+live state responses rather than serialized as null. When `stats` is present,
+every counter key is serialized, so an unproven count is visible as `null`
+instead of disappearing. `result_disposition`,
 `version`, and `drained` are mandatory for live state responses. Field availability
 otherwise depends on the current query state and retained execution evidence.
+
+### Query Listing
+
+`GET /v1/query-status` returns a bounded page of the Coordinator's local query
+membership. The page is ordered newest first, with the query id as tie-break. The
+token is a live offset, not a snapshot: repeated calls on an unchanged registry
+return the same projection, but a query submitted, finished, or filtered out by a
+state change between two pages can shift the offset, so a page may repeat or skip
+an entry. Callers that need a stable traversal must re-list and reconcile instead
+of assuming cross-page snapshot isolation.
+
+```bash
+curl "http://localhost:8080/v1/query-status?pageSize=2&pageToken=0&state=RUNNING"
+```
+
+| Parameter | Default | Meaning |
+|-----------|---------|---------|
+| `pageToken` | `0` | Zero-based offset into the ordered projection. Must be within `0..10000`; any other value is rejected with HTTP 400. |
+| `pageSize` | `50` | Requested page size, clamped to `1..200`. |
+| `state` | absent | Optional case-insensitive state filter, for example `RUNNING`. |
+
+```json
+{
+  "queries": [
+    {
+      "queryId": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+      "state": "RUNNING",
+      "createdAt": "2026-12-05T04:25:57.019Z",
+      "elapsedMs": 1234,
+      "tenantId": "tenant-a",
+      "terminal": false
+    }
+  ],
+  "totalCount": 7,
+  "nextPageToken": "2"
+}
+```
+
+`totalCount` counts every query that matches the filter, independent of the page.
+`nextPageToken` is present only while more matches remain after the returned page.
+
+`GET /v1/query-status/{queryId}` returns the same identity with error code, error
+message, and stage count, and `GET /v1/query-status/{queryId}/stages` returns the
+stage breakdown sorted by stage id. Both return HTTP 404 for a query the Coordinator
+does not hold locally.
+
+The Web UI listing `GET /api/queries` uses the same bounded projection, restricted to
+the queries owned by the authenticated principal. It returns a bare JSON array and
+reports paging through response headers:
+
+| Header | Meaning |
+|--------|---------|
+| `X-Total-Count` | Number of queries owned by the calling principal. |
+| `X-Next-Page-Token` | Offset of the next page; absent on the last page. |
+
+Both listings reject a `pageToken` outside `0..10000` with HTTP 400, and
+`GET /api/queries/{queryId}/profile` answers `503` when the profiling service is not
+wired and `404` when no stored profile is visible to the caller. Each of these
+rejections carries the same flat `error_code`/`error_type`/`message` body as every
+other Coordinator route (`REST_BAD_REQUEST`, `REST_SERVICE_UNAVAILABLE`,
+`REST_NOT_FOUND`), so a Web UI client needs no separate error parser. The Coordinator
+retains only `pageToken + pageSize` candidates while projecting a page, so a listing
+request never materializes the whole registry.
+
+### Query lineage
+
+`GET /v1/lineage/query?query_id=...`, `/source?dataset=...`, and `/target?dataset=...`
+return facts from the durable lineage outbox only for queries submitted by the
+authenticated principal in its active tenant. Ownership comes from the durable query
+audit record, so the rule still applies after the live query is evicted: another
+principal or tenant receives `404` for a query lookup and an empty result list for a
+dataset search. A deployment without tenant resolution denies lineage reads. Omitting
+`query_id` or `dataset` is rejected with HTTP 400, and every rejection uses the same flat
+`error_code`/`message` body as the other Coordinator routes.
+
+### External Lance snapshot registration
+
+`POST /v1/lance/snapshots` records an immutable external Lance snapshot declaration
+(`datasetUri`, `version`, `manifestPath`, `manifestSha256`, `schemaSha256`).
+Both digests must be 64 lowercase hexadecimal characters. This declaration does not
+by itself register a governed table, change its head, or make it queryable.
+`GET /v1/lance/snapshots?dataset=...` lists declarations by version. Repeating
+an identical registration returns the original stored receipt. Reusing the same dataset
+URI and version with different manifest or schema digests returns `409` and leaves the
+stored registration unchanged. A missing `dataset` parameter or an invalid declaration returns
+`400`. Both rejections use the flat `error_code`/`error_type`/`message` body described above
+(`REST_BAD_REQUEST`, `REST_CONFLICT`), so a client classifies them like any other route.
+Registration is a deployment-scoped producer operation:
+it requires a trusted authenticated producer and is not yet bound to a governed table
+identity or tenant allowlist, so do not expose it to untrusted tenants.
 
 ### Cancel a Query
 
@@ -358,7 +518,7 @@ All error responses use a consistent format:
 
 ```json
 {
-  "error_code": "NOT_FOUND",
+  "error_code": "REST_NOT_FOUND",
   "error_type": "USER_ERROR",
   "message": "Query not found: invalid-id"
 }
@@ -366,11 +526,56 @@ All error responses use a consistent format:
 
 | HTTP Status | Error Code | Meaning |
 |-------------|-----------|---------|
-| 400 | `BAD_REQUEST` | Malformed request (missing query field) |
-| 404 | `NOT_FOUND` | Query ID not found |
-| 409 | `CONFLICT` | Unregistered worker (registration conflict) |
-| 422 | `API_VERSION_UNSUPPORTED` | Invalid or unsupported API version on a version-checked endpoint |
-| 500 | `INTERNAL_ERROR` | Server-side failure |
+| 400 | `REST_BAD_REQUEST` | Malformed request (missing query field) |
+| 401 | `REST_AUTHENTICATION_REQUIRED` | Authentication is required |
+| 403 | `REST_ACCESS_DENIED` | Access denied |
+| 404 | `REST_NOT_FOUND` | Query ID not found |
+| 405 | `REST_METHOD_NOT_ALLOWED` | HTTP method not supported |
+| 406 | `REST_NOT_ACCEPTABLE` | Request media type not acceptable |
+| 409 | `REST_CONFLICT` | Unregistered worker (registration conflict) |
+| 413 | `REST_PAYLOAD_TOO_LARGE` | Request payload exceeds limit |
+| 415 | `REST_UNSUPPORTED_MEDIA_TYPE` | Request media type not supported |
+| 422 | `REST_API_VERSION_UNSUPPORTED` | Invalid or unsupported API version |
+| 429 | `REST_RATE_LIMITED` | Rate limit exceeded |
+| 500 | `REST_INTERNAL_ERROR` | Server-side failure |
+| 503 | `REST_SERVICE_UNAVAILABLE` | Service temporarily unavailable |
+
+SQL session lifecycle errors use the `SESSION_*` family:
+
+| HTTP Status | Error Code | Meaning |
+|-------------|-----------|---------|
+| 404 | `SESSION_UNAVAILABLE` | Session does not exist or has expired |
+| 409 | `SESSION_REVISION_CONFLICT` | Session revision conflict |
+| 409 | `SESSION_MUTATION_CONFLICT` | Session mutation conflict |
+| 409 | `SESSION_OPEN_CONFLICT` | Session open conflict |
+| 409 | `SESSION_REVISION_LIMIT` | Session revision limit exceeded |
+| 429 | `SESSION_ACTIVE_QUOTA` | Session active quota exceeded |
+| 410 | `SESSION_RECEIPT_EXPIRED` | Session receipt has expired |
+
+A query that fails after acceptance is a different channel: `HTTP 200` status carries the failure in
+its `error` object, whose `error_code` is the Coordinator domain code rather than one of the values
+above. `COORDINATOR-0001` means no active Worker served the required capability and can converge on a
+later attempt, while a governance or catalog refusal such as `AI-0001` or `AI-0009` is permanent for
+that query. See
+[Model Resolution and Failure Semantics](../../sql-reference/functions/ai-functions.md#model-resolution-and-failure-semantics).
+
+The Java HTTP SDK maps each body to a typed exception. A flat `ErrorDetail` body
+raises `PangrovaClientException` for 4xx and `PangrovaServerException` for 5xx,
+carrying `error_code` as `errorCode()`. An Iceberg REST catalog error body
+(`{"error":{"message","type","code"}}`) raises `PangrovaClientException` whose
+`errorCode()` is the published `type`, such as `NoSuchTableException` or
+`NotAuthorizedException`, so a caller classifies on the catalog contract instead
+of the status alone. A catalog body missing `type` or `message` is malformed and
+raises `PangrovaProtocolException` with `UNEXPECTED_HTTP_STATUS`, whose `httpStatusCode()` reports the
+status that arrived. A failure the client detects on its own side
+carries a code from the shared client failure catalog on every HTTP channel, retried control request and
+bounded file, Dataset and diagnostic transfer alike: `REQUEST_TIMEOUT` when a per-request deadline expires,
+`CONNECTION_TIMEOUT` when a connection does not establish, `CONNECTION_REFUSED`, `DNS_RESOLUTION_FAILED`,
+`INTERRUPTED`, `CONNECTION_INTERRUPTED` and `CONNECTION_FAILED`. The channel is named in the message, for
+example `Dataset read request deadline expired`, rather than being invented as a code the catalog cannot
+resolve, so a caller branches on one taxonomy no matter which SDK method it called. The JDBC driver reports
+the timeout codes as `SQLTimeoutException` (SQLSTATE `HYT00`) and treats the connection codes as the
+endpoint's fault.
 
 ### Authentication Headers
 
@@ -378,8 +583,8 @@ All error responses use a consistent format:
 |--------|-------------|
 | `Authorization: Bearer <jwt-token>` | JWT authentication |
 | `Authorization: Basic <base64(user:password)>` | Base64-encoded UTF-8 credentials for password authentication; use TLS |
-| `X-Pangrova-Api-Version` | Clients send their API version. The response advertises the server’s current version. |
-| `X-Pangrova-Request-Id` | Client-generated request ID for tracing and idempotent retries |
+| `X-Pangrova-Api-Version` | Client's REST contract version. Send `2`. An omitted header is served at the current version; a value outside the supported range, or a non-integer, is rejected with HTTP 422 and `API_VERSION_UNSUPPORTED`. The response always advertises the server's current version. |
+| `X-Pangrova-Request-Id` | Client-generated request ID. The Coordinator does not read it today; only `Idempotency-Key` deduplicates retries. |
 | `Idempotency-Key` | Deduplicates retried `POST /v1/query/submit` requests |
 
 ### Health Check
@@ -498,6 +703,19 @@ from the active Flight batch and returned values can outlive the batch.
 After closing the cursor at EOF, use the query ID to confirm the terminal
 outcome before reporting success.
 
+To hand an unfinished result back to the worker instead of cancelling it, call
+`detach()` on the cursor and keep the returned `DetachedResult`, then open a
+reader that continues from the first batch the worker has not handed out with
+`client.resumeResult(authority)`. A resume never repeats a batch it has
+already released, but batches the transport had delivered to the reader
+process that the application had not surfaced are discarded when `detach()`
+closes the stream, so a detach does not preserve an exactly-once position. An
+authority is bound to its detach generation, so a superseded authority cannot
+resume a later detach, a detach requested after the attempt delivered its last
+batch is refused, and a resume after the worker's retention deadline fails
+explicitly. Closing a cursor that was never detached keeps cancelling the
+attempt.
+
 For the Java REST client, `useTls(true)` with `trustStorePath` loads the configured
 JKS/PKCS12 trust store into the HTTPS context. A store requires HTTPS; an orphan
 store password, missing file, or invalid password is rejected. A supplied shared
@@ -571,7 +789,42 @@ authorized observations, not a frozen cross-page snapshot or access grants;
 progress may legitimately advance between page reads. A verified source is
 not a published job, and the response never authorizes reading media bytes.
 
+## Java SDK versioned Blob reads
+
+Use an open `PangrovaRestClient` with the required result transport credentials.
+The last two coordinates are the exact table version and stable row ID.
+Resolution uses the catalog's `read_blob` procedure and fetches only a descriptor.
+An [enrolled OSS reader](../connectors/lance.md#reading-a-sealed-oss-publication)
+accepts only the current sealed version. Each window verifies that same
+version, so a concurrent append may terminate a read.
+
+```java
+var value = client.mediaRef("lake_lance", "sales", "assets", "payload", 5, 4,
+        java.util.Map.of(), java.time.Duration.ofSeconds(30));
+if (value.isPresent() && value.get().size() >= 3) {
+    var media = value.get();
+    byte[] selected = media.readAt(1, 2);
+    try (var channel = media.open()) {
+        channel.position(media.size() - 3);
+        var tail = java.nio.ByteBuffer.allocate(3);
+        while (tail.hasRemaining() && channel.read(tail) != -1) {}
+    }
+}
+```
+
+An empty optional denotes SQL NULL. A present empty Blob reports zero bytes.
+Each range checks the manifest SHA-256 and size. Offsets start at zero.
+A single `readAt` accepts up to 65,536 bytes. Each channel has an independent
+position, borrows the same client and fetches at most one window per read.
+Session properties are captured at resolution. The timeout applies separately
+to each descriptor or range query. See [managed Blob storage](../connectors/lance.md#managed-blob-v2-on-s3).
+
 ## Java SDK streaming FILE reads
+
+Close each FILE scope after use. Closing its owning REST client seals new
+admissions and closes remaining FILE scopes, including active range readers
+and seekable channels. If cleanup fails, retain the owner and retry close
+after pending operations have exited.
 
 The Java client reads named Stage and Volume objects through the existing
 Coordinator authorization and the signed Worker FILE data plane. Configure the
@@ -798,6 +1051,8 @@ principal and current tenant, resource and publication authorization.
 | --- | --- | --- |
 | GET | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}` | Exact version metadata and state |
 | POST | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/open-snapshot` | Ordinary authorized snapshot query and Flight endpoint |
+| POST | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/blob-window` | One bounded media window from a qualified singleton Lance S3 snapshot |
+| POST | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/blob-flight` | Direct binary Flight result from an independently qualified Worker |
 | POST | `/v1/training-datasets/next-page` | Authorized bounded prefix of an immutable materialized range |
 | POST | `/v1/training-datasets/open-range` | One authorized immutable range and signed Worker endpoint |
 | DELETE | `/v1/training-datasets/reads/{readId}` | 204 close/cancel intent; not physical drain evidence |
@@ -814,7 +1069,7 @@ The Java REST SDK exposes this exact observation through the existing
 authenticated client owner:
 
 ```java
-import org.pangrova.common.client.metadata.DatasetVersionId;
+import org.pangrova.common.client.dataset.DatasetVersionId;
 
 var status = client.trainingDatasets().versionStatus(
         new DatasetVersionId("lakehouse", "training", "samples", 7));
@@ -831,7 +1086,7 @@ For a published, unexpired **materialized** version, the typed Java SDK also
 discovers a nonempty bounded prefix without opening a read:
 
 ```java
-import org.pangrova.common.client.metadata.DatasetRangeRequest;
+import org.pangrova.common.client.dataset.DatasetRangeRequest;
 
 var request = new DatasetRangeRequest(status, 0, Math.min(status.rowCount(), 1000),
         java.util.List.of("id"));
@@ -846,6 +1101,22 @@ prefix, with up to 256 referenced objects and 64 MiB of full referenced object
 bytes, not the bytes of a projected Arrow batch. The SDK checks the exact
 range echo, retention timestamp and counters in one bounded request; it does
 not retry the observation, follow object paths or acquire a read lease.
+To plan all pages of the logical range under a single deadline, use the
+single-consumer lazy metadata iterator (the same planner used internally by
+the logical-range row cursor and Arrow IPC exporter):
+
+```java
+var pages = client.trainingDatasets().iteratePages(
+        request, java.time.Duration.ofMinutes(5));
+while (pages.hasNext()) {
+    var planned = pages.next();
+    System.out.println(planned.request().start() + ":" + planned.request().stop());
+    System.out.println(planned.fullObjectBytes());
+}
+```
+
+Only `next()` makes a metadata request; no data stream or read lease is
+opened, and planning does not acknowledge application consumption.
 Actual data reads remain a separate operation. Use the returned exact page
 to open one bounded row cursor:
 
@@ -873,10 +1144,81 @@ close intent and the independently observed drain flag, not an inferred
 physical drain. Application consumption and checkpoint advancement remain
 the caller's responsibility.
 
+For a complete nonempty logical materialized range, an application can also
+stream all its pages into one native Arrow IPC draft without decoding Java
+rows or collecting an Arrow Table:
+
+```java
+try (var draft = java.nio.channels.FileChannel.open(
+        java.nio.file.Path.of("dataset.arrow.draft"),
+        java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE)) {
+    long rows = client.trainingDatasets().exportLogicalRangeArrowIpc(
+            request, draft, java.time.Duration.ofMinutes(5));
+    draft.force(true);
+    System.out.println(rows);
+}
+// Publish the caller-owned draft only after successful export and file close.
+```
+
+The SDK keeps one reusable Arrow writer/schema and bounded native result
+buffers. Each exact admitted page reaches terminal FINISHED and accepted
+close before the next plan. Dictionary values, nulls, and field/schema
+metadata are preserved across pages. To export only the planned page, use
+`exportRangeArrowIpc(page.request(), draft, timeout)`; a logical snapshot uses
+`exportSnapshotArrowIpc(status, draft, timeout)` and reports only observed rows.
+These methods do not close the output or commit an application checkpoint.
+Discard an unpublished draft whenever reading, writing or completing its
+read lifecycle fails.
+
 | Strategy | Capability | Published manifest | Physical fields |
 | --- | --- | --- | --- |
 | `SNAPSHOT` | `SNAPSHOT_SQL` | Logical source, selection, schema, policy and retention identity | `generation`, `splitRowCounts`, `orderVersion`, `epoch`, `jobId` have no value |
 | `MATERIALIZED` | `MATERIALIZED_RANGE` | Exact immutable output manifest | Generation, row counts, order, epoch and export job identity |
+
+
+### Read retained Blob bytes
+
+Use the Dataset version's `manifestSha256`, the directly projected Blob column,
+the source's stable `rowId` (not a Dataset page ordinal), and a byte `offset` and
+`length`. Each POST to the version's `blob-window` is a separate request under
+the current caller's authorization. It reads at most 65,536 bytes without
+exposing a storage path or credential. Declare the projected field as
+`ROW(data VARBINARY, uri VARCHAR)` in the singleton snapshot's `schema` object.
+The planner checks the child names and types, not just the outer ROW.
+The S3 route requires both public singleton and public S3 Blob qualification.
+OSS is not a production-qualified Dataset Blob route. OSS implementation
+testing requires an independently signed public REST role, the original retained
+OSS source, and the matching enrolled Worker. Private qualification and
+table-level media reads do not grant public Dataset access.
+
+The JSON result echoes `manifestSha256` and includes `sourceManifestSha256`,
+`isNull`, `sizeBytes`, and `dataBase64`. Use offset and length zero to check
+the whole cell's size without downloading payload bytes. NULL returns null
+size and bytes. An empty, non-NULL cell has size zero and an empty encoded
+string. Invalid ranges fail instead of returning a partial window. Combine
+windows only when both manifest identifiers agree.
+
+For a direct binary result, send the same five fields to `blob-flight`. In
+addition to the public singleton Lance S3 Blob qualifications, this route
+requires a separately qualified Worker. An OSS test deployment also needs
+its own signed public Flight role; neither OSS REST nor S3 Flight qualification
+opens it. The Coordinator returns `manifestSha256`, `readId`, `resultEndpoint`,
+and `admissionDeadlineEpochMs` in the same shape as a snapshot admission.
+The bytes are delivered by the Worker, not through the REST response.
+
+The Flight result is exactly one row with two required 32-byte binary values
+(`manifest_sha256` and `source_manifest_sha256`), then nullable BIGINT
+`size_bytes` and nullable binary `data`. NULL cells have null size and data;
+an empty non-NULL window has a zero-length binary value. Finish consuming the
+stream and confirm the originating Coordinator's FINISHED status and accepted
+read close before using the result. Closing early requests cancellation; it
+does not prove physical drain. Do not fall back to REST on a failed Flight read.
+
+The Java SDK validates the binary schema before returning a cursor. For one
+detached result after confirmed completion, use
+`client.trainingDatasets().readBlobWindowFlight(status, window, timeout)`.
+The Python SDK's `pangrova.dataset_blob.read_dataset_blob_window_flight`
+returns the same detached window using the optional Arrow dependency.
 
 ### Ordinary snapshot read
 
@@ -1092,8 +1434,11 @@ statistics schema, including nullable metadata and 64-bit revision/statistics
 values. An uncollected statistic remains the native `-1` sentinel.
 
 `listStreams` and `describeStream` expose only the declared public stream
-metadata and observed lifecycle state. Provider configuration and private
-runtime diagnostics do not cross this metadata boundary. `listIndexes`
+metadata and observed lifecycle state. For event streams, inspect
+`row.value("target_kind")` and `row.value("event_worker_capacity")` on
+the [description row](../../sql-reference/streaming.md#describe-stream).
+Worker capacity is sampled for the requesting tenant. Provider configuration
+and private runtime diagnostics stay on the Coordinator. `listIndexes`
 returns actual native index descriptors, including the 32-bit generation
 field. `listBranches` and `listTags` retain their connector-defined native
 schemas. Unavailable relations are reported by the actual query; the client

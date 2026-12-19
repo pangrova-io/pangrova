@@ -29,12 +29,12 @@ public final class MarquezTestBackend implements AutoCloseable {
         String runId = UUID.randomUUID().toString();
         try (var transport = transport(20_000)) {
             var time = java.time.Instant.now();
-            var input = new DatasetRef(namespace, "readiness.source", List.of());
+            var input = new DatasetRef(namespace, "readiness.source", List.of(), null);
             var source = new DatasetRef.SourceColumnRef(namespace, "readiness.source", "value");
             var columns = java.util.Arrays.stream(
                     ColumnDerivationKind.values())
                     .map(kind -> new DatasetRef.ColumnLineage(kind.name(), List.of(source), kind)).toList();
-            var output = new DatasetRef(namespace, "readiness.target", columns);
+            var output = new DatasetRef(namespace, "readiness.target", columns, null);
             transport.send(new LineageEvent(LineageEventType.START, runId, "fixture-readiness",
                     "SELECT 1", List.of(input), List.of(output), java.util.Map.of(), time));
             transport.send(new LineageEvent(LineageEventType.COMPLETE, runId, "fixture-readiness",

@@ -6,6 +6,8 @@
 #include "engine/memory/BlockAllocationListener.h"
 
 #include <exception>
+#include <stdexcept>
+#include <string>
 #include <utility>
 
 #include "engine/memory/PangrovaAllocationListener.h"
@@ -48,6 +50,19 @@ int64_t BlockAllocationListener::allocationChanged(int64_t diff) {
                         << " clamped_to=" << changed;
   }
   return changed;
+}
+
+void BlockAllocationListener::closeAfterDrain() {
+  const auto state = reservation_.snapshot();
+  const auto external = nonJvmAllocatedBytes();
+  if (state.used_bytes != 0 || state.transfers_in_flight != 0 || external != 0) {
+    throw std::logic_error("Native allocation listener still in use: used=" +
+        std::to_string(state.used_bytes) + " reserved=" + std::to_string(state.reserved_bytes) +
+        " transfers=" + std::to_string(state.transfers_in_flight) +
+        " non_jvm=" + std::to_string(external));
+  }
+  reservation_.closeAfterDrain();
+  delegate_->verifyDrained();
 }
 
 int64_t BlockAllocationListener::nonJvmAllocatedBytes() const {

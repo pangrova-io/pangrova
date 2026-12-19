@@ -179,7 +179,11 @@ public record WorkerBootstrapConfig(
             String privateKeyPath,
             String rootCaPath,
             String tlsIdentity,
-            int copyTaskTlsPort) {
+            int copyTaskTlsPort, int fileCustodyTlsPort) {
+        public TransportSecurityConfig(boolean enabled, String certificateChainPath, String privateKeyPath,
+                String rootCaPath, String tlsIdentity, int copyTaskTlsPort) {
+            this(enabled, certificateChainPath, privateKeyPath, rootCaPath, tlsIdentity, copyTaskTlsPort, 0);
+        }
         private static final int MAX_TCP_PORT = 65535;
 
         public TransportSecurityConfig(boolean enabled, String certificateChainPath,
@@ -194,6 +198,9 @@ public record WorkerBootstrapConfig(
             privateKeyPath = normalize(privateKeyPath);
             rootCaPath = normalize(rootCaPath);
             tlsIdentity = normalize(tlsIdentity);
+            if (fileCustodyTlsPort < 0 || fileCustodyTlsPort > MAX_TCP_PORT || (!enabled && fileCustodyTlsPort != 0)) {
+                throw new IllegalArgumentException("Task custody requires a configured private mTLS port");
+            }
             if (copyTaskTlsPort < 0 || copyTaskTlsPort > MAX_TCP_PORT) {
                 throw new IllegalArgumentException("COPY task TLS port must be in [0, 65535]");
             }
@@ -411,6 +418,7 @@ public record WorkerBootstrapConfig(
             long checkpointIntervalBytes,
             String artifactCachePath,
             long artifactCacheBytes,
+            long artifactTenantBytes,
             long artifactIndexMemoryBytes) {
 
         public CacheConfig {
@@ -422,12 +430,15 @@ public record WorkerBootstrapConfig(
             }
             checkMemoryConfiguration(enabled, memoryCacheBytes, ssdShards);
             checkCheckpointInterval(checkpointIntervalBytes);
+            if (artifactTenantBytes < 0 || artifactTenantBytes > artifactCacheBytes) {
+                throw new IllegalArgumentException("artifactTenantBytes must be between zero and artifactCacheBytes");
+            }
             checkArtifactConfiguration(
                     enabled, artifactCachePath, artifactCacheBytes, artifactIndexMemoryBytes);
         }
 
         public static CacheConfig defaults() {
-            return new CacheConfig(false, 0, "/dev/null", 0, 1, 0, "/dev/null", 0, 0);
+            return new CacheConfig(false, 0, "/dev/null", 0, 1, 0, "/dev/null", 0, 0, 0);
         }
 
         private static void checkMemoryConfiguration(

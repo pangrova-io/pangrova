@@ -51,8 +51,8 @@ public final class CpuUsageReader {
         }
         try {
             double load = OS_BEAN.getProcessCpuLoad();
-            // JMX may return negative value if not yet computed
-            return load < 0.0 ? 0.0 : load;
+            // JMX may return negative or non-finite values before the first sample.
+            return Double.isFinite(load) && load >= 0.0 ? Math.min(load, 1.0) : 0.0;
         } catch (RuntimeException e) {
             LOG.debug("event=cpu_usage_read_failed error={}", e.getMessage());
             return 0.0;

@@ -135,7 +135,8 @@ class ManagedLanceCleanupIntegrationTest extends ContainerTestBase {
                 java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         assertThat(fixture.cleanupRequest(execution)).isEmpty();
         var request = fixture.legacyCleanupRequest(batch);
-        assertThatThrownBy(() -> prepared.sdk().cleanupPage(request)).hasMessageContaining("storage generation");
+        assertThatThrownBy(() -> prepared.sdk().cleanupPage(request))
+                .hasMessageContaining("Storage generations require the bound S3 backend");
         assertThatThrownBy(() -> fixture.authority().completeCleanup(fixture.reservation(execution), batch))
                 .hasMessageContaining("storage generation");
         assertThat(Files.readAllBytes(path)).isEqualTo(replacement);

@@ -46,6 +46,7 @@ public final class CoordinatorPeerInterceptor implements ServerInterceptor {
         this.privilegedMethods = Set.of(
                 ShuffleServiceGrpc.getRegisterShuffleMethod().getFullMethodName(),
                 ShuffleServiceGrpc.getFinalizeShuffleMethod().getFullMethodName(),
+                ShuffleServiceGrpc.getObserveFinalizedShuffleMethod().getFullMethodName(),
                 ShuffleServiceGrpc.getCleanupMethod().getFullMethodName());
     }
 
@@ -76,6 +77,9 @@ public final class CoordinatorPeerInterceptor implements ServerInterceptor {
             if (!coordinator) {
                 return close(call, Status.PERMISSION_DENIED.withDescription(
                         "client certificate is not an authorized Coordinator identity"));
+            }
+            if (method.equals(ShuffleServiceGrpc.getObserveFinalizedShuffleMethod().getFullMethodName())) {
+                return Contexts.interceptCall(Context.current().withValue(COORDINATOR_PEER, true), call, headers, next);
             }
             return next.startCall(call, headers);
         } catch (SSLPeerUnverifiedException | CertificateParsingException failure) {

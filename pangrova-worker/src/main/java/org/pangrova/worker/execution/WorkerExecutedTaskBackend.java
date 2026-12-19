@@ -18,6 +18,11 @@ public interface WorkerExecutedTaskBackend extends AutoCloseable {
 
     boolean supports(TaskKind taskKind);
 
+    /** COMPACT requires positive qualification of the exact request, not a task-kind advertisement. */
+    default boolean supportsRequest(TaskRequest request) {
+        return request.getTaskKind() != TaskKind.TASK_KIND_COMPACT_STAGE && supports(request.getTaskKind());
+    }
+
     /** Creates one backend-owned task; the returned handle must be positive. */
     long create(TaskRequest request);
 

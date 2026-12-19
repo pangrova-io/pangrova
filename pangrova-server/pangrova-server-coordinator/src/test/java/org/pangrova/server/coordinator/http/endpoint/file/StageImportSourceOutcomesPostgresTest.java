@@ -3,7 +3,7 @@ package org.pangrova.server.coordinator.http.endpoint.file;
 import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
 import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader;
 import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority;
-import org.pangrova.persistence.file.api.enums.StoredStageSourcePhase;
+import org.pangrova.persistence.file.api.importing.enums.StoredStageSourcePhase;
 import org.pangrova.common.enums.StagePublicationMode;
 
 import jakarta.ws.rs.container.ContainerRequestContext;

@@ -24,6 +24,181 @@ A failed HTTP startup releases acquired endpoint resources and preserves the
 original startup exception, with cleanup failures suppressed. An unstarted Jetty
 context is stopped directly instead of attempting graceful request drain.
 
+## Native runtime shutdown
+
+An embedded host must drain its tasks and call `NativeRuntime.shutdownNativeRuntime()`
+before releasing the runtime. It can initialize the runtime again in the same
+process. At JVM exit a single shutdown hook finalizes the stopped runtime's
+process-wide SDK resources before Native static destruction. A running Worker
+owns its shutdown sequence and finalizes the SDK after draining. Explicit
+process finalization is permanent.
+
+## Authoritative Iceberg writes
+
+For [issued Iceberg writes](coordinator.md#authoritative-iceberg-writes),
+set the same trust key and release as the Coordinator. Pass a private local
+directory as `--iceberg-write-drafts` and the absolute Coordinator artifact
+path as `--iceberg-write-coordinator-artifact`. The Worker checks its running
+artifact and Native inventory before registration, then checks the catalog
+revision and authenticated tenant before acquiring each task's resources.
+Use separate draft directories and signed releases for Iceberg and Paimon.
+
+## Authoritative Paimon writes
+
+For [issued Paimon writes](coordinator.md#authoritative-paimon-writes), supply the same
+trust key and release as the Coordinator, a dedicated writable local directory
+via `--paimon-write-drafts`, and the absolute Coordinator artifact path via
+`--paimon-write-coordinator-artifact`. Configure the isolated plugin directory
+and the registered file custody mTLS channel. The Worker verifies the running
+artifact and Native inventory before registration and checks the original
+catalog revision and tenant on each issued task. The draft spool limit is
+1 GiB per task. Enabling the compaction stage alone grants no write role.
+
+## Paimon snapshot history
+
+For S3 snapshot history, provision the independent `PAIMON_SNAPSHOT_HISTORY`
+role described in the [Coordinator release settings](coordinator.md). The
+Worker uses the same three manifest options as the OSS routes below. It checks
+the current inventory and admission domain before accepting a history task.
+
+## Private selected OSS Dataset reads
+
+The standalone Worker can load independently signed
+`LANCE_OSS_SELECTED_PARTITION_READ`, `PAIMON_OSS_LOGICAL_READ` and
+`OSS_RETAINED_BLOB_READ` proofs using
+the same operator-provisioned Dataset manifest as the [Coordinator](coordinator.md),
+together with an absolute path to the exact Coordinator role artifact.
+
+```sh
+--dataset-trust-key /etc/pangrova/acceptance.der --dataset-release /etc/pangrova/datasets.json \
+  --dataset-coordinator-artifact /opt/pangrova/coordinator.jar
+```
+
+Set all three options or none. The manifest's Worker path must identify the
+running Worker artifact; the detached signature, artifacts, report and Native
+inventory must match. Public Dataset grants present in the manifest are not
+installed by the Worker. Each private route is disabled without its own proof.
+
+Install a retained Blob proof only on the Worker named by its
+`LANCE:OSS:RETAINED_BLOB_V1:<worker.id>` cohort. Use a Native build linked
+with the OSS reader and set `worker.task.file-custody.coordinator-tls-port`
+to the [enrolled mTLS port](security.md#private-native-file-receipts).
+Startup rejects a proof naming a different Worker. A replacement process
+needs fresh certificate and process enrollment on the Coordinator.
+
+For the selected Lance OSS Dataset role, use the phased Worker startup instead
+of a pre-existing signed manifest. Add `--dataset-await-signed-release` to the
+three options above. The absolute trust-key and release paths must be in the
+same real POSIX directory, without symlink aliases or group/other write access.
+Use a regular trust key owned by the directory owner and a fresh, initially
+absent release path.
+
+The Worker first holds its existing process admission lock and publishes its
+new incarnation to the configured admission ledger, without registering or
+starting task listeners. Have the independent release signer verify the actual
+Worker incarnation, exact source/catalog cohort, artifacts and Native inventory,
+then atomically move the signed manifest into the protected directory. The
+manifest must be a regular file with the same owner and write restrictions as
+the trust key. The Worker verifies it using the existing release verifier and
+fails startup if it is missing after two minutes or verification fails. A
+restart requires a new manifest for the new incarnation.
+
+The signed selected role is independent of the retained Blob role and the
+public REST and Flight grants. No selected OSS public read is admitted until
+its own evidence and the live Worker match. Ordinary startup without the
+selected OSS role still uses the three-option form above.
+
+For an S3 B-tree, BM25 or IVF_FLAT build, install the [signed pair](coordinator.md#signed-dataset-deployment)
+on the producer and observer using the same three arguments. Each Worker
+installs only the role matching its own `worker.id`. Both require the Native
+catalog runtime and enrolled mTLS receipt port. Keep the pair out of the
+manifest on unrelated Workers.
+
+For indexed equality or ranked search reads, the [separate reader grant](coordinator.md#signed-dataset-deployment)
+must name this `worker.id`. The Worker verifies the artifact and inventory at
+startup and requires the authenticated catalog runtime. Build and observation
+roles alone leave this read path disabled.
+
+## Qualified compaction stage
+
+Separately qualified Lance planning, rewrite, and finalization Workers present their
+existing Worker transport certificate on the private Coordinator stage channel.
+The channel still uses the dedicated stage CA and the original stage peer
+credential. This does not enable a Lance role or change other stage clients.
+
+The packaged read-only planning role is opt-in. Supply all four paths:
+`--lance-planner-trust-key`, `--lance-planner-release`,
+`--lance-planner-coordinator-artifact`, and `--lance-planner-coordinator-leaf`.
+The release must contain only the independent Lance recorded-planning proof;
+the leaf file pins the Coordinator's existing client certificate. These flags
+do not enable physical rewrites or final publication.
+
+The optional JVM compaction stage is installed only for an explicitly qualified
+Worker deployment. The stage service has an independently provisioned credential
+and an explicit trust root; neither the normal cluster HTTP credential nor
+the JVM's global TLS trust store substitutes for them.
+
+Set `worker.compaction.stage.roles` to the comma-separated stage roles that this
+Worker is provisioned to execute. The installed roles are `paimon`,
+`paimon-fixed-mow`, `iceberg-ordinary`, `iceberg-native-sort` and
+`iceberg-delete-aware`. The default selection is `paimon`. Each selected role
+also requires its matching Coordinator stage authority and the original catalog
+deployment. The Worker rejects unknown or duplicate selections at startup.
+
+The admitted JVM working-set grant is reserved in full from the existing node,
+global memory and tenant budgets before the stage is visible to the Worker
+executor. The allowance stays reserved until the task's real resources have
+joined. It is not a measurement of Native memory consumption. Provision the
+Worker JVM with enough heap for its concurrent stage grants and runtime
+headroom, and size the node and global memory budgets for both regular
+execution and maintenance reservations. The Worker rejects an unavailable
+full grant rather than partially admitting a maintenance task.
+
+Cancelling a stage task interrupts the Worker runner **and** delivers the request
+to the connector through the stage lease, because a format SDK can run part of a
+rewrite on an executor the interrupted thread never joins. The lease therefore has
+a required cancellation entry point that every provider states explicitly, and the
+Paimon stage forwards it to the cooperative checkpoint of its live SDK writer. A
+cancelled stage never returns a staged receipt, so nothing it produced can be
+published. Delivery is cooperative: the Worker reports `CANCELLED` only after the
+lease has actually closed, and a cancellation request is safe to repeat or to
+deliver while the lease is already being retired.
+
+In an isolated installation, the host and plugin must load the same
+Iceberg stage and Lance recorded planning interfaces. Keep the runtime
+and connector artifacts from the same release. The SDK implementations
+remain private to each connector. Discovery alone does not qualify a
+Worker for a stage.
+
+A Native rewrite role transfers its staged output through the object-store accessor
+providers installed in this Worker process. The deployment therefore owns one accessor
+factory, hands it to the stage backend, and retires it with that backend. Only the
+exact accepted source receipts cross the JNI boundary; no provider credential or second
+storage owner does. A role that needs a storage type this Worker does not install fails
+its output transfer instead of selecting another route.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `worker.compaction.stage.enabled` | bool | `false` | Install the qualified stage resources before Worker startup |
+| `worker.compaction.stage.roles` | CSV | `paimon` | Exact installed roles selected for this Worker |
+| `worker.compaction.stage.control-origin` | string | — | Dedicated Coordinator HTTPS origin |
+| `worker.compaction.stage.root-ca` | string | — | Absolute path to the PEM roots for the stage HTTPS service |
+| `worker.compaction.stage.peer-credential-file` | string | — | Absolute path to the independently provisioned Worker-incarnation credential |
+| `worker.compaction.stage.directory` | string | — | Existing absolute directory for stage drafts |
+| `worker.compaction.stage.max-file-bytes` | long | 1073741824 | Maximum bytes in one draft file |
+| `worker.compaction.stage.max-spool-bytes` | long | 4294967296 | Maximum draft bytes per active stage |
+| `worker.compaction.stage.max-concurrent` | int | 1 | Maximum concurrently executing stages |
+| `worker.compaction.stage.queue-capacity` | int | 1 | Maximum queued stages |
+| `worker.compaction.lance-indexed-finalizer.spill-directory` | string | — | Existing dedicated absolute local spill directory, required only by the signed Lance BTree producer |
+| `worker.compaction.lance-indexed-finalizer.spill-bytes` | long | 0 | Total dedicated indexed finalization spill capacity per Worker; zero disables reservation |
+
+The two indexed-finalizer settings do not enable the role. The Worker also needs
+the independently signed S3 BTree producer release, its matching Native inventory,
+and the existing private mutual-TLS compaction channel. The observer never uses this
+directory. A producer reserves the actual task's spill grant against this separate
+Worker-wide limit; it cannot borrow ordinary stage or Shuffle capacity.
+
+
 ## worker (root)
 
 | Key | Type | Default | Description |
@@ -65,6 +240,12 @@ policy must allow Coordinator nodes to reach the advertised private port.
 Production deployments should configure a fixed `worker.copy.task-tls-port` and
 expose it only to Coordinator nodes. A nonzero port without transport TLS is
 rejected during configuration.
+
+The same private listener hosts qualified Lance compaction planning and
+finalization. On those Workers, keeping the packaged `worker.file.*` defaults
+starts the listener without installing COPY stage endpoints. If you also
+configure FILE storage, supply the staging root and a managed COPY provider.
+
 The URI form of `COPY INTO` remains disabled until source staging, Native scan,
 claim publication, and Iceberg commit reconciliation are connected.
 
@@ -154,13 +335,42 @@ is in-process; the SSD cache persists across restarts.
 | `worker.native.cache.checkpoint-interval-bytes` | long | `1073741824` (1 GB) | SSD cache checkpoint interval in bytes. The native engine persists its SSD cache index every N bytes so the cache survives process restart. Set to `0` to disable checkpointing |
 | `worker.native.cache.artifact-path` | string | `""` | Dedicated local path for immutable search and model artifacts |
 | `worker.native.cache.artifact-bytes` | long | `107374182400` (100 GB) | Disk budget for cached immutable objects |
+| `worker.native.cache.artifact-tenant-bytes` | long | `0` | Maximum disk bytes per tenant for immutable objects. Zero uses the Worker artifact capacity |
 | `worker.native.cache.artifact-index-memory-bytes` | long | `2147483648` (2 GB) | RAM budget for parsed immutable indexes |
 
 Workers that build or read immutable search artifacts require the Native cache
 to be enabled and a writable artifact path with a separate budget. Each Worker
 process must own its artifact-cache directory; sharing one directory between
 processes fails the Native ownership lock. This local content-addressed cache is
-rebuildable and is not the durable index store.
+rebuildable. The durable index remains in storage. A cache entry binds the
+admitted task tenant, object URI, SHA-256 and storage authority. Versioned
+reads also bind the original object receipt. Different tenants and different
+physical keys therefore occupy distinct files even for identical bytes.
+Parsed indexes use these scoped local paths. When concurrent tasks ask for
+the same index, one task loads it. Waiting tasks check their own deadline
+and cancellation state every 50 ms while blocked. Cancelling a
+waiter leaves the loader and its memory reservation intact.
+
+Set `worker.native.cache.artifact-tenant-bytes` between zero and
+`worker.native.cache.artifact-bytes`. Each tenant shares one allowance
+across all its tasks on that Worker. Resident files, pending downloads and
+files awaiting confirmed cleanup count against it. A tighter limit requires
+an admitted tenant. When a tenant reaches its limit, only that tenant's
+unpinned files can make room for another download. The Worker can still
+evict unpinned files across tenants under global pressure. This ceiling
+does not reserve space or limit parsed index RAM or Velox scan pages.
+
+Use a dedicated empty directory on first deployment. Warm restarts recover
+tenant usage from opaque file names and enforce both limits before serving
+requests. Reducing a limit can remove local cached copies during startup.
+The first access still checks file contents against the authorized object.
+
+The query profile attributes verified artifact hits, completed fills, evictions
+and admission rejections to the task attempt that triggered each event.
+A cold miss exceeding the remaining read grant is rejected before eviction.
+A verified hit can still be served when the read grant is exhausted. These
+counters cover the immutable object files under `worker.native.cache.artifact-path`.
+Velox RAM and SSD page activity and parsed index reuse are outside this scope.
 
 ## worker.registration
 
@@ -185,6 +395,10 @@ rebuildable and is not the durable index store.
 | `worker.internal-auth-secret` | string | — | Shared secret for the `X-Internal-Auth` header between Coordinator and Worker. Must be identical on all nodes |
 
 ---
+
+For [verified multipart training exports](security.md#verified-multipart-training-exports), set
+`worker.task.file-custody.coordinator-tls-port` to the enrolled Coordinator port. A Worker without
+the private transport rejects the task before it opens a provider upload.
 
 ## FileSpace storage credentials
 
@@ -248,6 +462,8 @@ token, cost or billing statistics.
 | `worker.ai.models.<id>.provider` | string | — | Exact wire dialect: `openai-compatible` (chat/embedding/rerank), `openai-responses` (text/image/document), `openai-transcription` (audio multipart), or `qwen` (Model Studio text chat) |
 | `worker.ai.models.<id>.provider-model` | string | — | Exact upstream provider model identifier; never inferred from the SQL-visible name |
 | `worker.ai.models.<id>.version` | string | — | Immutable, exact model/config version used in dispatch and audit |
+| `worker.ai.models.<id>.provider-revision-sha256` | string | — | Operator-supplied digest of an immutable upstream revision, encoded as 64 lowercase hexadecimal characters. The model signature includes this digest. |
+| `worker.ai.models.<id>.generated-embedding-reuse` | bool | `false` | Allow [exact generated-column batch reuse](../sql-reference/functions/ai-functions.md#backfill-operations) on this Worker. Requires a deterministic embedding capability and `provider-revision-sha256`. |
 | `worker.ai.models.<id>.endpoint` | URI | — | Absolute HTTP(S) endpoint without URI user-info, query, or fragment; Responses and transcription require their exact canonical paths |
 | `worker.ai.models.<id>.secret-reference` | string | — | Opaque secret reference. The standard Worker includes the ENV provider for `env://VARIABLE`. Other schemes require an installed `SecretProviderFactory`. |
 | `worker.ai.models.<id>.authentication` | string | `bearer` | `bearer` requires `secret-reference`; `none` forbids it and is intended only for explicitly trusted endpoints |
@@ -355,6 +571,20 @@ responses, a still-present upload and an uncertain probe remain held. Closed
 upload evidence never proves absence or deletion of completed FILE content.
 
 SQL file spaces discover their own `ObjectStoreAccessorProvider` implementations.
+The separately linked private Native OSS qualification can use an operator-owned
+absolute PEM trust bundle via the Worker process environment
+`PANGROVA_NATIVE_OSS_CA_BUNDLE`. Unset selects the normal transport CA store.
+This does not activate public OSS Native I/O or accept task-supplied trust;
+certificate and hostname verification remain mandatory.
+
+For Native S3 exact-version reads and conditional creates, the Worker
+can add an operator-controlled PEM root bundle through
+`PANGROVA_NATIVE_S3_CA_BUNDLE`. Use an absolute path to a regular file
+of at most 1 MiB. The first S3 client loads it for the process. Restart
+the Worker to rotate these roots. An unset variable preserves system trust.
+The scoped SDK client and the range reader both verify the server name
+and certificate. Catalog and query options cannot supply this path.
+
 The standard Worker installs LOCAL, S3 and OSS file-space accessors through the
 shared filesystem SPI. The current governed COPY stage listener still requires
 its managed S3 cohort; ordinary FILE access or an OSS Blob factory does not
@@ -529,6 +759,11 @@ every `min(60, worker.task.result-retention-seconds)` seconds; cleanup occurs on
 the retention age is exceeded. This setting does not extend result authorization deadlines
 or impose a new timeout on running tasks. Resource release must succeed before registry removal.
 The timer is closed with the task subsystem, including partial bootstrap failure.
+The registry also owns per-query live task membership, so a terminal transition retires that
+query's execution-owner fence without scanning every tracked task.
+Terminal truth comes from the task state transition table alone: drain, cleanup, admission
+sealing and executor release all read it, so a state with no declared successor is terminal
+everywhere and an undeclared state fails fast instead of being treated as terminal.
 
 ### External connector plugins
 

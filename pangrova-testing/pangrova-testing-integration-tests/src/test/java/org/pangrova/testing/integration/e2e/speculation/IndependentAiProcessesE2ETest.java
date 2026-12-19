@@ -10,6 +10,7 @@ import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.integration.e2e.ai.SharedAiProvider;
+import org.pangrova.testing.integration.e2e.ai.GeneratedSqlPublicationAssertions;
 
 import java.time.Duration;
 import java.util.Arrays;
@@ -63,6 +64,183 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
                 }
             }
         }
+    }
+
+    @Test
+    void generatedBatchesAreReusedAcrossSnapshotsOnIndependentWorkers() throws Exception {
+        try (var provider = new SharedAiProvider();
+                var processes = IndependentLocalProcesses.indexed(provider.prepare())) {
+            try {
+                startGeneratedTables(processes, provider);
+                String table = createGeneratedTable(processes);
+                String qualified = "spec_catalog.default." + table;
+                long before = provider.requestCount("/v1/embeddings");
+                var first = appendAndAwaitPublication(processes, table, 1);
+                assertThat(first.workerIncarnations()).hasSize(1);
+                processes.startSecondWorker();
+                long firstPid = processes.pid("local-worker-1");
+                assertThat(Set.of(firstPid, processes.pid("local-worker-2"), processes.coordinatorPid(),
+                        ProcessHandle.current().pid())).hasSize(4);
+                var second = appendAndAwaitPublication(processes, table, 2);
+                var third = appendAndAwaitPublication(processes, table, 3);
+                assertThat(List.of(first.snapshot(), second.snapshot(), third.snapshot())).doesNotHaveDuplicates();
+                assertThat(List.of(first.commitFingerprint(), second.commitFingerprint(), third.commitFingerprint()))
+                        .doesNotHaveDuplicates();
+                // Three uses of the original object on two Workers guarantee at least one local reuse.
+                // A page assigned to a different Worker must pay for a cold miss.
+                long calls = provider.requestCount("/v1/embeddings") - before;
+                assertThat(calls).as("three commits, six source pages, no cross-process cache").isBetween(3L, 5L);
+                processes.stopAndRestartFirstWorker(() -> {
+                    var fourth = appendAndAwaitPublication(processes, table, 4);
+                    assertThat(fourth.workerIncarnations()).hasSize(1)
+                            .doesNotContainAnyElementsOf(first.workerIncarnations());
+                    assertThat(fourth.snapshot()).isNotIn(first.snapshot(), second.snapshot(), third.snapshot());
+                });
+                assertThat(processes.pid("local-worker-1")).isNotEqualTo(firstPid);
+                verifyGeneratedVectors(processes, provider, qualified);
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Generated value diagnostics retained at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void startGeneratedTables(IndependentLocalProcesses processes, SharedAiProvider provider)
+            throws Exception {
+        processes.configureLocalMaterializedArtifactRoot();
+        processes.allowModel(SharedAiProvider.EMBEDDING_LOGICAL_MODEL);
+        processes.startCoordinatorAndFirstWorker();
+        processes.createSourceCatalog();
+        var created = processes.query("CREATE EMBEDDING MODEL \"" + SharedAiProvider.EMBEDDING_LOGICAL_MODEL
+                + "\" (provider = 'openai-compatible', endpoint = '" + provider.endpoint("/v1/embeddings")
+                + "', dimension = " + SharedAiProvider.EMBEDDING_DIMENSION + ", authentication = 'none', "
+                + "query_prefix = '" + SharedAiProvider.QUERY_PREFIX + "', document_prefix = '"
+                + SharedAiProvider.DOCUMENT_PREFIX + "', max_batch_size = 8, max_requests_per_second = 32)",
+                ResultProtocol.GRPC_TLS);
+        assertThat(created.output()).contains("Embedding model '" + SharedAiProvider.EMBEDDING_LOGICAL_MODEL
+                + "' created");
+    }
+
+    private static String createGeneratedTable(IndependentLocalProcesses processes) throws Exception {
+        String table = "generation_" + UUID.randomUUID().toString().replace("-", "");
+        String qualified = "spec_catalog.default." + table;
+        processes.command("CREATE TABLE " + qualified + " (id BIGINT, content VARCHAR, embedding VECTOR("
+                + SharedAiProvider.EMBEDDING_DIMENSION + ") GENERATED ALWAYS AS (AI_EMBED('"
+                + SharedAiProvider.EMBEDDING_LOGICAL_MODEL + "', content)) EMBEDDING MODE ASYNC)",
+                ResultProtocol.GRPC_TLS);
+        return table;
+    }
+
+    @Test
+    void tenantCeilingEvictsColdGeneratedValuesWhileWorkerHasFreeSpace() throws Exception {
+        try (var provider = new SharedAiProvider();
+                var processes = IndependentLocalProcesses.indexed(provider.prepare())) {
+            try {
+                long ceiling = 2048;
+                processes.limitTenantArtifactBytes(ceiling);
+                startGeneratedTables(processes, provider);
+                var first = createGeneratedTable(processes);
+                var second = createGeneratedTable(processes);
+                var firstReceipt = appendAndAwaitPublication(processes, first, 1);
+                var secondReceipt = appendAndAwaitPublication(processes, second, 1);
+                assertThat(firstReceipt.totalBytes()).isLessThanOrEqualTo(ceiling);
+                assertThat(secondReceipt.totalBytes()).isLessThanOrEqualTo(ceiling);
+                assertThat(firstReceipt.totalBytes() + secondReceipt.totalBytes()).isGreaterThan(ceiling);
+                long beforeReads = provider.requestCount("/v1/embeddings");
+                verifyArtifactRead(processes, first, firstReceipt.totalBytes(), false, false);
+                verifyArtifactRead(processes, first, firstReceipt.totalBytes(), true, false);
+                verifyArtifactRead(processes, second, secondReceipt.totalBytes(), false, true);
+                verifyArtifactRead(processes, first, firstReceipt.totalBytes(), false, true);
+                assertThat(provider.requestCount("/v1/embeddings")).isEqualTo(beforeReads);
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Cache diagnostics retained at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void verifyArtifactRead(IndependentLocalProcesses processes, String table, long bytes,
+            boolean warm, boolean eviction) throws Exception {
+        var result = processes.query("SELECT id FROM spec_catalog.default." + table
+                + " WHERE embedding IS NOT NULL", ResultProtocol.GRPC_TLS);
+        assertThat(rows(result.output())).containsExactly(List.of("1"));
+        Awaitility.await("Native cache use for " + result.queryId()).atMost(Duration.ofSeconds(15))
+                .untilAsserted(() -> {
+                    var observations = new java.util.ArrayList<org.pangrova.protocol.v2.NativeTaskStats>();
+                    for (var delivery : processes.reports().deliveries()) {
+                        var report = delivery.report();
+                        if (!result.queryId().equals(report.queryId()) || report.canonicalTaskReport() == null
+                                || delivery.response().get() == null || delivery.response().get().statusCode() != 200) {
+                            continue;
+                        }
+                        TaskReport task = TaskReport.parseFrom(report.canonicalTaskReport());
+                        var stats = task.getNativeTaskStats();
+                        if (task.getState() == TaskState.TASK_STATE_FINISHED
+                                && task.getExecutionDrainState()
+                                == ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED
+                                && stats.getCacheHitCount() + stats.getCacheMissCount() > 0) {
+                            assertThat(task.getAttempt().getQueryOrJobId()).isEqualTo(result.queryId());
+                            observations.add(stats);
+                        }
+                    }
+                    assertThat(observations).singleElement().satisfies(stats -> {
+                        assertThat(stats.getCacheHitCount()).isEqualTo(warm ? 2 : 0);
+                        assertThat(stats.getCacheMissCount()).isEqualTo(warm ? 0 : 2);
+                        assertThat(stats.getCacheHitBytes() + stats.getCacheMissBytes()).isEqualTo(bytes);
+                        assertThat(stats.getCacheEvictionCount() > 0).isEqualTo(eviction);
+                        assertThat(stats.getCacheAdmissionRejectionCount()).isZero();
+                    });
+                });
+    }
+
+    private static GeneratedSqlPublicationAssertions.PublicationReceipt appendAndAwaitPublication(
+            IndependentLocalProcesses processes, String table, int id) throws Exception {
+        processes.command("INSERT INTO spec_catalog.default." + table + " (id, content) VALUES ("
+                + id + ", 'generated document " + id + "')", ResultProtocol.GRPC_TLS);
+        Awaitility.await("committed generated snapshot " + id).atMost(Duration.ofMinutes(2))
+                .pollInterval(Duration.ofMillis(250)).untilAsserted(() ->
+                        GeneratedSqlPublicationAssertions.requireColumnPublished(processes.metadataDataSource(),
+                                "spec_catalog", table, "embedding", id));
+        var receipt = GeneratedSqlPublicationAssertions.requireColumnPublished(processes.metadataDataSource(),
+                "spec_catalog", table, "embedding", id);
+        org.slf4j.LoggerFactory.getLogger(IndependentAiProcessesE2ETest.class)
+                .info("event=verified_generated_publication rows={} receipt={}", id, receipt);
+        return receipt;
+    }
+
+    private static void verifyGeneratedVectors(IndependentLocalProcesses processes, SharedAiProvider provider,
+            String qualified) throws Exception {
+        float[][] expected = new float[4][];
+        for (int index = 0; index < expected.length; index++) {
+            expected[index] = provider.directEmbedding(SharedAiProvider.DOCUMENT_PREFIX
+                    + "generated document " + (index + 1));
+        }
+        long beforeRead = provider.requestCount("/v1/embeddings");
+        try (var connection = processes.openJdbc(); var statement = connection.createStatement();
+                var result = statement.executeQuery("SELECT id, embedding FROM " + qualified + " ORDER BY id")) {
+            for (int index = 0; index < expected.length; index++) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getInt(1)).isEqualTo(index + 1);
+                var vector = result.getArray(2);
+                try {
+                    Object values = vector.getArray();
+                    assertThat(java.lang.reflect.Array.getLength(values)).isEqualTo(expected[index].length);
+                    for (int i = 0; i < expected[index].length; i++) {
+                        Number value = (Number) java.lang.reflect.Array.get(values, i);
+                        assertThat(value.floatValue()).isCloseTo(expected[index][i],
+                                org.assertj.core.data.Offset.offset(0.00001f));
+                    }
+                } finally {
+                    vector.free();
+                }
+            }
+            assertThat(result.next()).isFalse();
+        }
+        assertThat(provider.requestCount("/v1/embeddings")).isEqualTo(beforeRead);
     }
 
     private static void verifyArithmetic(IndependentLocalProcesses processes, String table) throws Exception {

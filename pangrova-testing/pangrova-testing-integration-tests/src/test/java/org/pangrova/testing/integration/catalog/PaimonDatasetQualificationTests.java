@@ -23,7 +23,6 @@ import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploy
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
@@ -419,7 +418,10 @@ final class PaimonDatasetQualificationTests {
         var state = new QueryStateMachine();
         var owner = state.bindConnectorAuthority(fixture.tracker().openQueryIssuance(queryId));
         var caller = new QuerySession(queryId, actor.sessionProperties(), actor.userIdentity(), actor.tenantId(),
-                Optional.empty(), actor.traceContext()).withQueryAuthority(owner);
+                Optional.empty(), actor.traceContext(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(owner);
         var now = qualificationClock(pinned.definition().retentionUntil()).instant();
         var request = ReadRequest.snapshot(key, receipt.manifestSha256(), pinned.intent().orElseThrow().principal(),
                 queryId, pinned.definition().columns(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
@@ -488,7 +490,10 @@ final class PaimonDatasetQualificationTests {
         var state = new QueryStateMachine();
         var owner = state.bindConnectorAuthority(fixture.tracker().openQueryIssuance(queryId));
         var caller = new QuerySession(queryId, actor.sessionProperties(), actor.userIdentity(), actor.tenantId(),
-                Optional.empty(), actor.traceContext()).withQueryAuthority(owner);
+                Optional.empty(), actor.traceContext(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(owner);
         var request = ReadRequest.snapshot(key, receipt.manifestSha256(), pinned.intent().orElseThrow().principal(),
                 queryId, pinned.definition().columns(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
                 pinned.definition().retentionUntil());
@@ -500,7 +505,8 @@ final class PaimonDatasetQualificationTests {
         });
         try {
             assertThatThrownBy(() -> service.prepareQualificationRead(request, caller))
-                    .hasStackTraceContaining("Dataset candidate metadata query closed during planning");
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("Dataset retained metadata query closed during planning");
             assertThat(authority.beforeInspection.get()).isNull();
             assertThat(authority.inspected.get()).isEqualTo(inspected);
             assertThat(store.snapshotQualifications().findQualification(caller.tenantId(), queryId)).isEmpty();
@@ -516,7 +522,7 @@ final class PaimonDatasetQualificationTests {
     }
 
     private static JdbcTrainingDatasetLifecycleStore qualifiedStore(DataSource db) {
-        var generation = new PostgresGenerationStores(new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
+        var generation = new PostgresGenerationStores(new JdbcCurrentModelAuthority(),
                 CoordinatorTableWriteAuthority.create());
         return new JdbcTrainingDatasetLifecycleStore(db, (c, job, dispatch, pages) -> {
             throw new AssertionError("No export from private qualification");

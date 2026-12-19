@@ -99,7 +99,7 @@ final class SpeculativeTaskReportCompletion {
         if (!isSpeculationActive()) {
             // The DAG terminal callback may finalize a distributed write.
             // Retain its physical fragment before making the stage terminal.
-            writes.collectWriteCommitMetadata(queryId, report);
+            writes.collectWriteCommitMetadata(queryId, report, taskTracker.getTaskRequest(taskId));
             TaskReportCompletion.notifyStageTerminal(stageCompletionCallback, taskId, report);
             evaluate.accept(queryId, report);
             return true;
@@ -121,7 +121,7 @@ final class SpeculativeTaskReportCompletion {
             }
             // A speculative loser may finish concurrently with its winner.
             // Only the elected attempt contributes objects to the catalog commit.
-            writes.collectWriteCommitMetadata(queryId, report);
+            writes.collectWriteCommitMetadata(queryId, report, taskTracker.getTaskRequest(taskId));
             String logicalTaskId = resolveOriginalTaskId(taskId);
             String counterpart = findCounterpartTaskId(taskId);
             cancelLoserTask(queryId, taskId, report);

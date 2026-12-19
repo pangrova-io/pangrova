@@ -8,8 +8,6 @@ import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.TrustManagerFactory;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.net.InetSocketAddress;
@@ -18,8 +16,6 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.security.KeyStore;
-import java.security.cert.CertificateFactory;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -41,7 +37,6 @@ final class SparseExactRangeFixture implements AutoCloseable {
     private final Path replacement;
     private final TestTlsAuthority ca;
     private final HttpsServer server;
-    private final TrustManagerFactory managers;
     private final List<Request> requests = new CopyOnWriteArrayList<>();
     private volatile String current = ORIGINAL;
 
@@ -55,14 +50,6 @@ final class SparseExactRangeFixture implements AutoCloseable {
         ca = new TestTlsAuthority(directory);
         HttpsServer started = null;
         try {
-            var trust = KeyStore.getInstance("JKS");
-            trust.load(null, null);
-            try (var certificate = Files.newInputStream(ca.root())) {
-                trust.setCertificateEntry("test-ca",
-                        CertificateFactory.getInstance("X.509").generateCertificate(certificate));
-            }
-            managers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-            managers.init(trust);
             started = HttpsServer.create(new InetSocketAddress("localhost", 0), 0);
             started.setHttpsConfigurator(new HttpsConfigurator(TestHttpsEndpoint.serverContext(
                     ca.root(), ca.issue("sparse-range", "localhost", false))));
@@ -94,7 +81,9 @@ final class SparseExactRangeFixture implements AutoCloseable {
 
     String endpoint() { return "https://localhost:" + server.getAddress().getPort(); }
     SSLContext trustContext() throws Exception { return TestHttpsEndpoint.trustContext(ca.root()); }
-    TrustManager[] trustManagers() { return managers.getTrustManagers().clone(); }
+    void writeTrustStore(Path store, char[] password) throws Exception {
+        TestHttpsEndpoint.writeTrustStore(store, ca.root(), password);
+    }
     List<Request> requests() { return List.copyOf(requests); }
     long originalSize() throws IOException { return Files.size(original); }
     long replacementSize() throws IOException { return Files.size(replacement); }

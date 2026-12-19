@@ -127,6 +127,24 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
     }
 
     @Test
+    void survivingPublishedJobHoldsNativeRetirementWithoutManifest() throws Exception {
+        var manifest = publishCompleteBundle();
+        assertThat(manifest.objectCount()).isPositive();
+        try (var connection = dataSource.getConnection();
+                var delete = connection.prepareStatement("""
+                        DELETE FROM index_generation_manifests
+                        WHERE index_id=? AND manifest_sha256=?
+                        """)) {
+            delete.setString(1, "index-1");
+            delete.setString(2, manifest.manifestSha256());
+            assertThat(delete.executeUpdate()).isEqualTo(1);
+        }
+        var reopened = new JdbcIndexMetadataStore(dataSource, TableWriteAuthorityFixture.create()::requireCurrent);
+        assertThat(reopened.findActiveIndexGeneration("index-1")).isEmpty();
+        assertThat(reopened.hasPendingNativeGenerationRetirement("index-1")).isTrue();
+    }
+
+    @Test
     void stagingReservationPreventsRetirementOfItsBasePublication() {
         GenerationJob claim = completedAndClaimedJob(completeBundle());
         publicationStore.publishClaimed(claim, "maintenance-a", 7, START.plusSeconds(3));

@@ -121,10 +121,13 @@ class StatementDispatcherPropertyTest {
         return qualifiedNames().flatMap(name -> Arbitraries.of(
                 new CreateTableStatement(
                         name,
-                        List.of(new CreateTableStatement.ColumnDefinition("id", org.pangrova.parser.build.type.RawSqlTypeParser.parse("INTEGER"))),
-                        false, List.of(), List.of(), Optional.empty(), Map.of()),
+                        List.of(new CreateTableStatement.ColumnDefinition("id",
+                                org.pangrova.parser.build.type.RawSqlTypeParser.parse("INTEGER"), true,
+                                Optional.empty(), Optional.empty())),
+                        false, List.of(), List.of(), List.of(), false, Optional.empty(), Map.of()),
                 new DropTableStatement(name, false),
-                new AlterTableStatement.AddColumn(name, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR")),
+                new AlterTableStatement.AddColumn(name, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"),
+                        Optional.empty(), Optional.empty()),
                 new AlterTableStatement.DropColumn(name, "col"),
                 new AlterTableStatement.RenameColumn(name, "old", "new_col"),
                 new AlterTableStatement.ChangeColumnType(name, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT")),
@@ -140,7 +143,7 @@ class StatementDispatcherPropertyTest {
         return qualifiedNames().flatMap(name -> Arbitraries.of(
                 new InsertStatement(name, Optional.of(List.of("id")),
                         List.of(List.of(Literal.ofInteger(1)))),
-                new InsertOverwriteStatement(name, Optional.of(List.of("id")),
+                new InsertOverwriteStatement(name, Optional.of(List.of("id")), Optional.empty(),
                         List.of(List.of(Literal.ofInteger(1)))),
                 new InsertSelectStatement(name, Optional.empty(), false,
                         new SetQuery(List.of(minimalQuery()))),
@@ -195,15 +198,18 @@ class StatementDispatcherPropertyTest {
 
     @Provide
     Arbitrary<Statement> unsupportedStatements() {
-        return Arbitraries.of(new org.pangrova.parser.api.ast.statement.CancelBackfillStatement(
-                Identifier.of("catalog", "schema", "table"), "col"));
+        return Arbitraries.of(true, false).map(batch ->
+                new org.pangrova.parser.api.ast.statement.BackfillColumnStatement(
+                        Identifier.of("catalog", "schema", "table"), "col", Optional.empty(),
+                        batch ? java.util.OptionalInt.of(8) : java.util.OptionalInt.empty(),
+                        batch ? java.util.OptionalInt.empty() : java.util.OptionalInt.of(2)));
     }
 
     @Provide
     Arbitrary<Statement> indexStatements() {
         return qualifiedNames().flatMap(name -> Arbitraries.of(
                 new CreateIndexStatement("idx", name, List.of("col"),
-                        "VECTOR", false, Map.of()),
+                        "VECTOR", false, Map.of(), false),
                 new DropIndexStatement("idx", name, false),
                 new ShowIndexesStatement(name),
                 new AlterIndexStatement("idx", name)
@@ -408,9 +414,9 @@ class StatementDispatcherPropertyTest {
     @Tag("Feature: statement-routing-unification, Property 1: Classification delegation preserves semantics")
     void plainQueryCategorizesToQuery(@ForAll("qualifiedNames") Identifier name) {
         Query query = new Query(false, List.of(new AllColumns()),
-                List.of(new TableRef(name)),
-                Optional.empty(), List.of(), Optional.empty(),
-                List.of(), Optional.empty());
+                List.of(new TableRef(name)), List.of(),
+                Optional.empty(), List.of(), Optional.empty(), Optional.empty(), List.of(),
+                List.of(), Optional.empty(), Optional.empty(), Optional.empty());
         assertThat(StatementClassifier.categorize(query))
                 .as("Plain SELECT must categorize to QUERY")
                 .isEqualTo(StatementCategory.QUERY);
@@ -428,7 +434,7 @@ class StatementDispatcherPropertyTest {
         return qualifiedNames().flatMap(name -> Arbitraries.of(
                 new InsertStatement(name, Optional.of(List.of("id")),
                         List.of(List.of(Literal.ofInteger(1)))),
-                new InsertOverwriteStatement(name, Optional.of(List.of("id")),
+                new InsertOverwriteStatement(name, Optional.of(List.of("id")), Optional.empty(),
                         List.of(List.of(Literal.ofInteger(1)))),
                 new InsertSelectStatement(name, Optional.empty(), false,
                         new SetQuery(List.of(minimalQuery()))),
@@ -469,7 +475,7 @@ class StatementDispatcherPropertyTest {
         return qualifiedNames().flatMap(name -> Arbitraries.of(
                 new InsertStatement(name, Optional.of(List.of("id")),
                         List.of(List.of(Literal.ofInteger(1)))),
-                new InsertOverwriteStatement(name, Optional.of(List.of("id")),
+                new InsertOverwriteStatement(name, Optional.of(List.of("id")), Optional.empty(),
                         List.of(List.of(Literal.ofInteger(1)))),
                 new InsertSelectStatement(name, Optional.empty(), false,
                         new SetQuery(List.of(minimalQuery())))
@@ -486,9 +492,12 @@ class StatementDispatcherPropertyTest {
         return qualifiedNames().flatMap(name -> Arbitraries.of(
                 new CreateTableStatement(
                         name,
-                        List.of(new CreateTableStatement.ColumnDefinition("id", org.pangrova.parser.build.type.RawSqlTypeParser.parse("INTEGER"))),
-                        false, List.of(), List.of(), Optional.empty(), Map.of()),
-                new AlterTableStatement.AddColumn(name, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR")),
+                        List.of(new CreateTableStatement.ColumnDefinition("id",
+                                org.pangrova.parser.build.type.RawSqlTypeParser.parse("INTEGER"), true,
+                                Optional.empty(), Optional.empty())),
+                        false, List.of(), List.of(), List.of(), false, Optional.empty(), Map.of()),
+                new AlterTableStatement.AddColumn(name, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"),
+                        Optional.empty(), Optional.empty()),
                 new AlterTableStatement.DropColumn(name, "col"),
                 new AlterTableStatement.RenameColumn(name, "old", "new_col"),
                 new AlterTableStatement.ChangeColumnType(name, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT"))
@@ -499,7 +508,7 @@ class StatementDispatcherPropertyTest {
     Arbitrary<Statement> indexWithTableName() {
         return qualifiedNames().flatMap(name -> Arbitraries.of(
                 new CreateIndexStatement("idx", name, List.of("col"),
-                        "VECTOR", false, Map.of()),
+                        "VECTOR", false, Map.of(), false),
                 new DropIndexStatement("idx", name, false),
                 new AlterIndexStatement("idx", name)
         ));
@@ -538,7 +547,10 @@ class StatementDispatcherPropertyTest {
     void deleteInvokesCheckCanDeleteFromTable(
             @ForAll("deleteStatements") Statement stmt) {
         var recorder = new RecordingAccessControl();
-        PermissionChecker.check(stmt, new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()), recorder);
+        PermissionChecker.check(stmt, new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()), recorder);
 
         assertThat(recorder.calls)
                 .as("DELETE must invoke checkCanDeleteFromTable")
@@ -555,7 +567,10 @@ class StatementDispatcherPropertyTest {
     void updateAndUpdateOnlyMergeInvokeOnlyUpdatePrivilege(
             @ForAll("updateMergeStatements") Statement stmt) {
         var recorder = new RecordingAccessControl();
-        PermissionChecker.check(stmt, new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()), recorder);
+        PermissionChecker.check(stmt, new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()), recorder);
 
         assertThat(recorder.calls)
                 .as("Physical overwrite must not widen SQL UPDATE permission requirements")
@@ -572,7 +587,10 @@ class StatementDispatcherPropertyTest {
     void insertInvokesCheckCanInsertIntoTable(
             @ForAll("insertStatements") Statement stmt) {
         var recorder = new RecordingAccessControl();
-        PermissionChecker.check(stmt, new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()), recorder);
+        PermissionChecker.check(stmt, new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()), recorder);
 
         assertThat(recorder.calls)
                 .as("INSERT must invoke checkCanInsertIntoTable")
@@ -589,7 +607,10 @@ class StatementDispatcherPropertyTest {
     void dropTableInvokesCheckCanDropTable(
             @ForAll("dropTableStatements") Statement stmt) {
         var recorder = new RecordingAccessControl();
-        PermissionChecker.check(stmt, new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()), recorder);
+        PermissionChecker.check(stmt, new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()), recorder);
 
         assertThat(recorder.calls)
                 .as("DROP TABLE must invoke checkCanDropTable")
@@ -606,7 +627,10 @@ class StatementDispatcherPropertyTest {
     void ddlNonDropInvokesItsExactPrivilege(
             @ForAll("ddlNonDropWithTableName") Statement stmt) {
         var recorder = new RecordingAccessControl();
-        PermissionChecker.check(stmt, new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()), recorder);
+        PermissionChecker.check(stmt, new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()), recorder);
 
         assertThat(recorder.calls)
                 .as("CREATE and ALTER must invoke their exact privilege")
@@ -621,7 +645,10 @@ class StatementDispatcherPropertyTest {
                 : new DropCatalogStatement("catalog");
         var recorder = new RecordingAccessControl();
         PermissionChecker.check(statement,
-                new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()), recorder);
+                new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                        new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                        java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                        java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()), recorder);
         assertThat(recorder.calls).containsExactly(create
                 ? "checkCanCreateCatalog" : "checkCanDropCatalog");
     }
@@ -636,7 +663,10 @@ class StatementDispatcherPropertyTest {
     void indexInvokesCheckCanAlterTable(
             @ForAll("indexWithTableName") Statement stmt) {
         var recorder = new RecordingAccessControl();
-        PermissionChecker.check(stmt, new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()), recorder);
+        PermissionChecker.check(stmt, new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()), recorder);
 
         assertThat(recorder.calls)
                 .as("INDEX must invoke checkCanAlterTable")
@@ -653,7 +683,10 @@ class StatementDispatcherPropertyTest {
     void clusteringInvokesCheckCanAlterTable(
             @ForAll("clusteringWithTableName") Statement stmt) {
         var recorder = new RecordingAccessControl();
-        PermissionChecker.check(stmt, new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()), recorder);
+        PermissionChecker.check(stmt, new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()), recorder);
 
         assertThat(recorder.calls)
                 .as("CLUSTERING must invoke checkCanAlterTable")
@@ -670,7 +703,10 @@ class StatementDispatcherPropertyTest {
     void dynamicTableInvokesCheckCanAlterTable(
             @ForAll("dynamicTableWithTableName") Statement stmt) {
         var recorder = new RecordingAccessControl();
-        PermissionChecker.check(stmt, new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()), recorder);
+        PermissionChecker.check(stmt, new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()), recorder);
 
         String permission = stmt instanceof CreateDynamicTableStatement ? "checkCanCreateTable"
                 : stmt instanceof DropDynamicTableStatement ? "checkCanDropTable" : "checkCanAlterTable";
@@ -696,6 +732,11 @@ class StatementDispatcherPropertyTest {
                 tenantStatements(),
                 streamStatements(),
                 explainStatements(),
+                qualifiedNames().flatMap(name -> Arbitraries.of(
+                        new org.pangrova.parser.api.ast.statement.BackfillColumnStatement(name, "col",
+                                Optional.empty(), java.util.OptionalInt.empty(), java.util.OptionalInt.empty()),
+                        new org.pangrova.parser.api.ast.statement.CancelBackfillStatement(name, "col"),
+                        new org.pangrova.parser.api.ast.statement.ShowBackfillStatusStatement(name))),
                 unsupportedStatements()
         );
     }
@@ -704,7 +745,10 @@ class StatementDispatcherPropertyTest {
     @Property(tries = 100)
     void missingAccessControlRejectsProtectedOperations(@ForAll("allStatements") Statement stmt) {
         var session = new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a",
-                java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         assertMissingAuthorityBehavior(stmt, session, null);
     }
 
@@ -724,6 +768,9 @@ class StatementDispatcherPropertyTest {
         if (stmt instanceof GrantTenantStatement || stmt instanceof RevokeTenantStatement
                 || stmt instanceof CreateCatalogStatement || stmt instanceof DropCatalogStatement
                 || stmt instanceof AlterCatalogStatement || stmt instanceof DescribeCatalogStatement
+                || stmt instanceof org.pangrova.parser.api.ast.statement.BackfillColumnStatement
+                || stmt instanceof org.pangrova.parser.api.ast.statement.CancelBackfillStatement
+                || stmt instanceof org.pangrova.parser.api.ast.statement.ShowBackfillStatusStatement
                 || stmt instanceof DescribeTableStatement) {
             assertThatThrownBy(() -> PermissionChecker.check(stmt, session, control))
                     .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
@@ -778,9 +825,9 @@ class StatementDispatcherPropertyTest {
     @Tag("Feature: statement-routing-unification, Property 4: Routing completeness")
     void queryStatementsAreNotRoutable(@ForAll("qualifiedNames") Identifier name) {
         Query query = new Query(false, List.of(new AllColumns()),
-                List.of(new TableRef(name)),
-                Optional.empty(), List.of(), Optional.empty(),
-                List.of(), Optional.empty());
+                List.of(new TableRef(name)), List.of(),
+                Optional.empty(), List.of(), Optional.empty(), Optional.empty(), List.of(),
+                List.of(), Optional.empty(), Optional.empty(), Optional.empty());
         assertThat(allTypesDispatcher.isRoutable(query))
                 .as("Plain SELECT must NOT be routable")
                 .isFalse();
@@ -806,7 +853,10 @@ class StatementDispatcherPropertyTest {
 
         assertThatThrownBy(() -> dispatcher.executeDirect(
                 stmt, null, "q-unsupported",
-                new QuerySession("q-unsupported", Map.of(), TEST_USER, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())))
+                new QuerySession("q-unsupported", Map.of(), TEST_USER, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                        new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                        java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                        java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())))
                 .as("Unsupported %s must be rejected", stmt.getClass().getSimpleName())
                 .isInstanceOfAny(
                         UnsupportedOperationException.class,
@@ -845,7 +895,10 @@ class StatementDispatcherPropertyTest {
         // executeDirect with null QueryStateMachine — factory executes, events fire
         dispatcher.executeDirect(
                 stmt, null, "q-direct",
-                new QuerySession("q-direct", Map.of(), TEST_USER, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+                new QuerySession("q-direct", Map.of(), TEST_USER, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                        new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                        java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                        java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
 
         // Verify factory executed and completion event fired
         assertThat(recordingListener.events)
@@ -876,7 +929,10 @@ class StatementDispatcherPropertyTest {
         String queryId = "q-completion-" + stmt.getClass().getSimpleName();
         dispatcher.executeDirect(
                 stmt, null, queryId,
-                new QuerySession(queryId, Map.of(), TEST_USER, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+                new QuerySession(queryId, Map.of(), TEST_USER, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                        new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                        java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                        java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
 
         // Both listeners must have received exactly one event
         assertThat(listener1.events)
@@ -1207,8 +1263,8 @@ class StatementDispatcherPropertyTest {
 
     private static Query minimalQuery() {
         return new Query(false, List.of(new AllColumns()),
-                List.of(new TableRef(Identifier.of("src"))),
-                Optional.empty(), List.of(), Optional.empty(),
-                List.of(), Optional.empty());
+                List.of(new TableRef(Identifier.of("src"))), List.of(),
+                Optional.empty(), List.of(), Optional.empty(), Optional.empty(), List.of(),
+                List.of(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 }

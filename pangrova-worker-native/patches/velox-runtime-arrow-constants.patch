@@ -1,0 +1,7 @@
+diff --git a/velox/vector/arrow/Bridge.h b/velox/vector/arrow/Bridge.h
+index 278d82d..1175121 100644
+--- a/velox/vector/arrow/Bridge.h
++++ b/velox/vector/arrow/Bridge.h
+@@ -37 +37 @@ struct ArrowOptions {
+-  // NOTE: flattenConstant is only supported for scalar types.
++  // Complex constants preserve visible nested payload through row selection.

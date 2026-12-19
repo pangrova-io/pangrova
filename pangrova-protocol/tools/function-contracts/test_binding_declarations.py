@@ -38,10 +38,14 @@ class BindingDeclarationsTest(unittest.TestCase):
                         if entry["id"] == "pangrova.table.generate_series")
         self.assertEqual(2, contract["argumentLayout"]["minArguments"])
         self.assertEqual(3, contract["argumentLayout"]["maxArguments"])
-        self.assertEqual("UNSUPPORTED", contract["argumentLayout"]["lateral"])
+        self.assertEqual("CONSTANT_OR_INPUT_FIELD", contract["argumentLayout"]["lateral"])
+        self.assertEqual("INPUT_PREFIX", contract["output"]["replicate"])
         for mutate in (lambda item: item["argumentLayout"].update(maxArguments=4),
                        lambda item: item["argumentLayout"].update(standalone="ANY_EXPRESSION"),
-                       lambda item: item["argumentLayout"].update(lateral="CONSTANT_OR_INPUT_FIELD"),
+                       lambda item: item["argumentLayout"].update(lateral="UNSUPPORTED"),
+                       lambda item: item["argumentLayout"].update(lateral="ANY_EXPRESSION"),
+                       lambda item: item["output"].update(replicate="NONE"),
+                       lambda item: item.update(version="1.0.0"),
                        lambda item: item["output"]["columns"][0].update(type="INTEGER")):
             changed = deepcopy(declaration)
             target = next(entry for entry in changed["structuralContracts"]

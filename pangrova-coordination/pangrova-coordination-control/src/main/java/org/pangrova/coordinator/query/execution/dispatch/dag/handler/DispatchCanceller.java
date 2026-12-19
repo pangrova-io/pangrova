@@ -26,19 +26,16 @@ public final class DispatchCanceller {
     private static final Logger LOG = LoggerFactory.getLogger(DispatchCanceller.class);
 
     private final CoordinatorTaskTracker taskTracker;
-    private final TaskCancelRetrier cancelRetrier;
+    private final TaskCancelRetrier.CancelTask cancelTask;
 
     public DispatchCanceller(TaskDispatcher dispatcher,
                       CoordinatorTaskTracker taskTracker) {
-        this.taskTracker = taskTracker;
-        this.cancelRetrier = new TaskCancelRetrier(dispatcher, taskTracker);
+        this(taskTracker, new TaskCancelRetrier(dispatcher, taskTracker)::cancelWithRetry);
     }
 
-    public DispatchCanceller(TaskDispatcher dispatcher,
-                      CoordinatorTaskTracker taskTracker,
-                      TaskCancelRetrier cancelRetrier) {
+    public DispatchCanceller(CoordinatorTaskTracker taskTracker, TaskCancelRetrier.CancelTask cancelTask) {
         this.taskTracker = taskTracker;
-        this.cancelRetrier = cancelRetrier;
+        this.cancelTask = cancelTask;
     }
 
     /**
@@ -49,22 +46,28 @@ public final class DispatchCanceller {
     public void cancelAllTasks(String queryId,
                         List<StageDispatchRecord> dispatched) {
         LOG.warn("event=cancel_all_tasks queryId={} taskCount={}", queryId, dispatched.size());
+        Throwable firstFailure = null;
         for (StageDispatchRecord rec : dispatched) {
-            cancelRetrier.cancelWithRetry(queryId, rec.result().taskId(),
-                    rec.result().workerHost(), rec.workerHttpPort());
+            try {
+                cancelTask.cancelWithRetry(queryId, rec.result().taskId(),
+                        rec.result().workerHost(), rec.workerHttpPort());
+            } catch (RuntimeException | LinkageError failure) {
+                // This is an attempt to cancel; neither success nor a transport failure proves exit.
+                // Keep each original peer eligible for cancellation even after a prior peer failed.
+                if (firstFailure == null) {
+                    firstFailure = failure;
+                } else if (firstFailure != failure) {
+                    firstFailure.addSuppressed(failure);
+                }
+            }
         }
-    }
-
-    /**
-     * Returns the cancel retrier for periodic retry integration.
-     */
-    public TaskCancelRetrier cancelRetrier() {
-        return cancelRetrier;
+        if (firstFailure instanceof RuntimeException runtime) throw runtime;
+        if (firstFailure instanceof LinkageError linkage) throw linkage;
     }
 
     /** Cancels through the retained exact request, not a raw task-id network command. */
     public void cancelTask(String queryId, String taskId, String workerHost, int workerHttpPort) {
-        cancelRetrier.cancelWithRetry(queryId, taskId, workerHost, workerHttpPort);
+        cancelTask.cancelWithRetry(queryId, taskId, workerHost, workerHttpPort);
     }
 
     /**

@@ -73,6 +73,8 @@ SplitConfig makeIcebergSplit(const std::string& filePath) {
 
 class IcebergVeloxIntegrationTest : public ::testing::Test {
  protected:
+  static void TearDownTestSuite() { pool_.reset(); }
+
   static void SetUpTestSuite() {
     pool_ = pangrova::test::testLeafPool("IcebergVeloxIntegrationTest");
   }

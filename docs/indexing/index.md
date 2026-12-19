@@ -40,6 +40,8 @@ published generation, and the actual query plan.
 
 ## Query eligibility
 
+<!-- behaviour: index.schema-eligibility -->
+
 - Pangrova index-based pruning requires a `READY` index bound to the scan's table identity, snapshot,
   predicate shape and exact indexed-column schema fingerprint.
 - Missing connector schema evidence or a fingerprint mismatch excludes the index.

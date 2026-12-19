@@ -12,6 +12,17 @@ Pangrova is an AI-native distributed SQL query engine. AI capabilities are expos
 > does not install a model service. Batching depends on the function and provider.
 > Generation settings do not guarantee deterministic, valid, or policy-compliant output.
 
+> **Access:** every call that names a governed model — text generation, multimodal
+> generation, `AI_EMBED`, and the Cross-Encoder reranker in
+> [RERANK BY](vector-search.md#rerank-by-clause) — requires the authenticated principal
+> to hold `USAGE_MODEL` on that exact model name, or a provisioned account-wide `*`
+> model grant. The Coordinator checks the privilege before it resolves a Worker
+> deployment, so an unauthorized query receives no model binding; without a configured
+> access-control provider the invocation is denied rather than allowed. Grant and revoke
+> syntax is in [DDL](../ddl.md#governed-ai-model-privileges). Embedding models are
+> additionally gated by the admin and usage roles recorded on the catalog entry, so both
+> gates apply to them.
+
 ---
 
 ## Inference Functions
@@ -367,6 +378,10 @@ SELECT AI_EMBED('configured_binary_embedding',
 - The built-in OpenAI-compatible `/v1/embeddings` dialect is text-only; it never base64-encodes media as ordinary text
 - FILE input requires a separately installed provider implementation that advertises the exact binary modality
 - The model must be registered via `CREATE EMBEDDING MODEL`
+- Executing the function requires `USAGE_MODEL` on that model name, read from the
+  caller's current role grants; `MANAGE_MODEL` alone does not authorize invocation
+- A name that is not registered fails with `AI-0001` rather than being reported as an
+  unavailable Worker; see [Model Resolution and Failure Semantics](#model-resolution-and-failure-semantics)
 
 **See Also:** [Vector Search](vector-search.md), [CREATE EMBEDDING MODEL](#create-embedding-model)
 
@@ -607,11 +622,44 @@ SELECT FILE_FROM_BYTES(X'68656C6C6F', 'text/plain') AS text_file;
 
 ---
 
+## Model Resolution and Failure Semantics
+
+Every `AI_*` call resolves the SQL model name to exactly one active Worker deployment before any
+fragment is dispatched. The resolution can fail for four distinct reasons, and they are deliberately
+reported as different conditions so that a caller can tell a fixable deployment gap apart from a
+query that must be rewritten:
+
+| Condition | Error | Retryable by the caller? | Resolution |
+|-----------|-------|--------------------------|------------|
+| The caller lacks `USAGE_MODEL` on the model name | authorization denial | No | Grant `USAGE_MODEL` to a role held by the caller |
+| The model name is absent from the embedding catalog | `AI-0001` | No | `CREATE EMBEDDING MODEL` for that name, or reference a registered model |
+| The Coordinator has no embedding catalog wired | `AI-0009` | No | Configure the AI control-plane store for the Coordinator |
+| No active Worker advertises the exact model and capability, or several disagree on its identity | no-available-worker failure | Yes, once the topology converges | Wait for or start a Worker that advertises the model; reconcile mismatched deployments |
+
+The last class is the only one the engine treats as transient: dispatch may be rescheduled onto a
+Worker that appears later. The first three are permanent for the life of the query, so they are never
+reported as worker absence — retrying a fragment cannot register a model or grant a privilege.
+
+The catalog and the Worker inventory are both required and neither implies the other. A model can be
+registered through `CREATE EMBEDDING MODEL` while no running Worker advertises that deployment, and a
+Worker can advertise a model the caller is not allowed to use.
+
 ## Embedding Model DDL
 
 Embedding models must be registered before use with `AI_EMBED` or auto-embedding columns.
 
 ### CREATE EMBEDDING MODEL
+
+Set `embedding.enabled: true` on the Coordinator and keep
+`metadata.enabled: true` with a PostgreSQL metadata store. The catalog is
+disabled by default. Configure the matching deployment on each eligible
+Worker before creating the model. For asynchronous generated columns,
+set `indexing.enabled: true`, `indexing.commit-listener.enabled: true`
+and `indexing.base-path` on the Coordinator. Use a maintenance-capable
+Coordinator and an artifact root accessible to the Workers. A generated
+page requests a 1 GiB memory grant. A Worker must have this much
+unreserved memory for the scheduler to dispatch that page. Grant
+`MANAGE_MODEL` for DDL and `USAGE_MODEL` to callers that invoke the model.
 
 **Synopsis:**
 
@@ -826,19 +874,62 @@ CREATE TABLE products (
 
 ## Backfill Operations
 
-The parser reserves the following forms, but the current Coordinator does not dispatch them. Do not execute them as a backfill workflow or assume any status/result schema. Generated-value materialization is currently driven by the connector commit lifecycle described above.
+In ASYNC mode a committed write schedules generation for the declared
+columns. The Coordinator uses the original writer's authorization and the
+exact source snapshot when preparing the protected query. Each later commit
+has its own source snapshot and generation.
+
+For a deterministic text embedding model, operators can opt in to exact batch
+reuse with [Worker model settings](../../configuration/worker.md). Set
+`worker.ai.models.<id>.provider-revision-sha256` to the digest of the immutable
+provider revision and `worker.ai.models.<id>.generated-embedding-reuse` to
+`true`. Keep reuse off for a mutable endpoint or when retaining vectors in
+Worker memory is unsuitable. The operator must verify which revision the
+endpoint serves. Both settings affect the model signature, so update the
+deployment and its admitted model identity together.
+
+Each generation still scans the protected snapshot, assigns its own row
+positions and writes its own sidecars. A Worker can skip a provider call when
+the complete ordered batch of nonempty `DOCUMENT` text matches an audited
+result from another generation and snapshot. The tenant, principal, roles,
+policy, column definition, source object ID and model deployment must match.
+Changes to these inputs or to batch boundaries require a new call. A hit
+consumes the new task's logical input allowance and records
+`generatedEmbeddingReuse=exact` without counting an HTTP send.
+
+Reuse is local to one Worker AI service. It keeps vector outputs and digests
+for up to 4,096 batches with an 8 MiB accounting limit. Entries become
+ineligible after five minutes and are evicted on access. A restart or a task
+assigned to another Worker can require recomputation. Existing snapshot
+retention, cancellation and publication checks still apply.
 
 ### ALTER TABLE BACKFILL COLUMN
 
-Reserved statement: `ALTER TABLE table_name BACKFILL COLUMN column_name` (with optional filter and batch/concurrency syntax).
+`ALTER TABLE table_name BACKFILL COLUMN column_name` resumes the current
+asynchronous generation after an explicit `CANCEL BACKFILL`. Run it as the
+original principal with ALTER and the original source and model permissions.
+Wait for in-flight work to drain. The original snapshot must still be retained.
+
+The result is `resumed_jobs = 1` for a resumed generation or `0` if the
+current generation is already queued, running, ready to publish or published.
+Completed pages remain intact. Outstanding pages keep their original inputs
+and remaining attempt budgets. Missing, failed or released generations cannot
+be resumed. A row filter, batch size or concurrency override is rejected.
 
 ### CANCEL BACKFILL
 
-Reserved statement: `CANCEL BACKFILL ON table_name COLUMN column_name`.
+`CANCEL BACKFILL ON table_name COLUMN column_name` requires ALTER permission
+and returns `cancelled_jobs`. It applies to cancellable jobs for the current
+tenant, principal and generated column. A completed publication remains
+visible and cancelling it returns zero.
 
 ### SHOW BACKFILL STATUS
 
-Reserved statement: `SHOW BACKFILL STATUS ON table_name`.
+`SHOW BACKFILL STATUS ON table_name` requires SELECT and unfiltered metadata
+access. Each row identifies the caller's current target generation by
+`column_name` and `source_snapshot` and reports `state`, `expected_pages`,
+`completed_pages` and `updated_at`. A completed page count alone does not
+prove publication. Check for `PUBLISHED` at the expected source snapshot.
 
 For current boundaries, see [Auto-Embedding](#auto-embedding-generated-columns) and [AI_EMBED](#ai_embed).
 

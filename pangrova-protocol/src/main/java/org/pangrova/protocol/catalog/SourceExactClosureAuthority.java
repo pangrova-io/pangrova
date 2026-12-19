@@ -11,15 +11,13 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.function.Consumer;
 
 /**
  * Private format-control extension of the existing catalog authority. It does not negotiate a
  * producer, issue a qualified Native call, enable any SQL route, or authorize physical cleanup.
  */
-public interface SourceExactClosureAuthority {
-    int MAX_SELECTED_MEMBERS = 256;
+public interface SourceExactClosureAuthority extends AcceptedSourceClosure.Lookup {
     int MAX_SELECTED_PATH_BYTES = 512 * 1024;
 
     /**
@@ -46,9 +44,6 @@ public interface SourceExactClosureAuthority {
             SourcePrepareInvocation invocation, ExactReceipt manifest, long dataCount, String dataSha256,
             Iterator<Required> selected, Iterator<ExactReceipt> receipts);
 
-    /** Return only the original durable exact closure of the accepted publication, if it exists. */
-    Optional<AcceptedSourceClosure> acceptedExactClosure(AcceptedSourceSnapshot reference);
-
     /**
      * Resolve a bounded set of explicit format-selected objects (e.g. one fragment's carriers)
      * from the original accepted publication. Return the original manifest seal and precisely
@@ -56,6 +51,16 @@ public interface SourceExactClosureAuthority {
      * requiring every member use the streaming visit, not this subset API.
      */
     SelectedMembers selectAcceptedExactMembers(AcceptedSourceSnapshot reference, List<Required> selected);
+
+    /**
+     * Original terminal/query-drained metadata cleanup only. The durable owner must independently
+     * prove that no Worker task, write intent, receipt, or source publication was ever issued.
+     * A false result leaves the exact hold untouched.
+     */
+    default boolean releaseOriginalMediaBeforeWrite(org.pangrova.connector.api.metadata.SourceTableKey key,
+            org.pangrova.connector.api.metadata.SourceRetentionIdentity identity, String executionId) {
+        return false;
+    }
 
     /** Visit normalized retained exact data receipts from the same original accepted authority. */
     void visitAcceptedExactMembers(AcceptedSourceSnapshot reference, Consumer<ExactReceipt> visitor);

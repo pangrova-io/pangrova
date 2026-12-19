@@ -13,6 +13,9 @@
  */
 package org.pangrova.planner.analysis;
 
+import org.pangrova.planner.substrait.enums.OriginalMergeAction;
+import org.pangrova.connector.api.enums.DeleteMutationMode;
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.planner.enums.PlannedDmlOperation;
 import org.pangrova.planner.enums.StageTerminalPurpose;
 import org.pangrova.planner.metadata.PlanTable;
@@ -24,6 +27,7 @@ import org.pangrova.planner.lineage.ColumnLineageExtractor;
 import org.pangrova.planner.security.ColumnMaskApplier;
 import org.pangrova.planner.security.RowFilterApplier;
 import org.pangrova.planner.stability.PlanHasher;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -120,6 +124,13 @@ public final class PlannedQuery {
         }
         org.apache.calcite.sql.type.SqlTypeName sqlType = type.getSqlTypeName();
         return switch (sqlType) {
+            case ROW -> new org.pangrova.parser.api.ast.type.DataTypeSpec.StructType(
+                    type.getFieldList().stream().map(field -> new org.pangrova.parser.api.ast.type.FieldSpec(
+                            field.getName(), org.pangrova.parser.build.type.RawSqlTypeParser.parse(
+                                    mapSqlTypeName(field.getType())))).toList()).toCanonicalString();
+            case ARRAY -> "ARRAY(" + mapSqlTypeName(type.getComponentType()) + ")";
+            case MAP -> "MAP(" + mapSqlTypeName(type.getKeyType()) + ", "
+                    + mapSqlTypeName(type.getValueType()) + ")";
             case INTEGER -> "INT";
             case BIGINT -> "BIGINT";
             case SMALLINT -> "SMALLINT";
@@ -129,7 +140,7 @@ public final class PlannedQuery {
             case BOOLEAN -> "BOOLEAN";
             case VARCHAR, CHAR -> "VARCHAR";
             case VARBINARY, BINARY -> "VARBINARY";
-            case DECIMAL -> "DECIMAL";
+            case DECIMAL -> org.pangrova.planner.type.DecimalTypeMapping.toPangrova(type).getDisplayName();
             case DATE -> "DATE";
             case TIMESTAMP -> type.getPrecision() > 6 ? "TIMESTAMP_NS" : "TIMESTAMP";
             case TIMESTAMP_TZ, TIMESTAMP_WITH_LOCAL_TIME_ZONE -> throw new IllegalArgumentException(
@@ -190,7 +201,29 @@ public final class PlannedQuery {
 
     /** Serializes this protected relation without reparsing an unprotected SQL string. */
     public byte[] serializeValidated(SqlCompiler compiler) {
-        return compiler.convertValidateAndSerializeFragment(plan, columnNames).planBytes();
+        return serializeValidatedFragment(compiler).planBytes();
+    }
+
+    private org.pangrova.planner.api.fragment.SerializedPlanFragment serializeValidatedFragment(SqlCompiler compiler) {
+        return compiler.convertValidateAndSerializeFragment(plan, columnNames);
+    }
+
+    /** The compiler-owned protected write input and its exact synchronous INSERT observations. */
+    @org.pangrova.common.api.annotation.Internal
+    public record CompiledWriteInput(org.pangrova.planner.api.fragment.SerializedPlanFragment serialized,
+                                     Optional<GeneratedSynchronousInsertProof> synchronousInsert) { }
+
+    /** Observes the actual protected compilation once; callers cannot supply a different serialized plan. */
+    public CompiledWriteInput observeWriteInput(SqlCompiler compiler) {
+        var fragment = serializeValidatedFragment(compiler);
+        if (!(plan instanceof TableModify modify) || modify.getOperation() != TableModify.Operation.INSERT) {
+            return new CompiledWriteInput(fragment, Optional.empty());
+        }
+        var metadata = org.pangrova.planner.declaration.CompiledWriteDeclaration.metadata(modify);
+        var declaration = org.pangrova.planner.declaration.CompiledWriteDeclaration.capture(modify);
+        var proof = metadata.flatMap(value -> declaration.flatMap(current ->
+                GeneratedSynchronousInsertProof.observe(current, value, fragment)));
+        return new CompiledWriteInput(fragment, proof);
     }
 
     /** Whether this plan can be evaluated independently on each source partition. */
@@ -362,7 +395,87 @@ public final class PlannedQuery {
                         PlanTable.require(modify).getQualifiedName(),
                         PlannedDmlOperation.fromCalciteName(
                                 modify.getOperation().name()),
-                        org.pangrova.planner.declaration.CompiledWriteDeclaration.capture(modify)));
+                        org.pangrova.planner.declaration.CompiledWriteDeclaration.capture(modify),
+                        modify.getOperation() == TableModify.Operation.DELETE ? PlanTable.deleteMutationMode(modify)
+                                : DeleteMutationMode.COPY_ON_WRITE,
+                        mergeMutationMode(modify)));
+    }
+
+    private static MergeMutationMode
+            mergeMutationMode(TableModify modify) {
+        return modify instanceof org.apache.calcite.rel.logical.LogicalTableModify logical
+                && !PlanTable.usesStableRowUpdate(modify)
+                && OriginalMergeAction.selected(logical)
+                        != OriginalMergeAction.NONE
+                ? MergeMutationMode.ORDERED_ACTIONS
+                : MergeMutationMode.COPY_ON_WRITE;
+    }
+
+    public static final int MAX_STABLE_TAKE_ROWS = 4096;
+
+    /** Reorder an authenticated projection by caller-supplied logical IDs, preserving repeated requests. */
+    public PlannedQuery withStableTake(List<Long> ids, long version, String ordinal) {
+        if (!physicalToLogical.isEmpty() || !ordinal.matches("[a-zA-Z_][a-zA-Z_0-9]{0,62}")) {
+            throw new IllegalArgumentException("Stable take requires an original protected projection");
+        }
+        var names = new java.util.ArrayList<>(queryOutputColumns());
+        names.add(ordinal);
+        return new PlannedQuery(StableTake.take(plan, List.copyOf(ids), version, ordinal), names, physicalToLogical);
+    }
+
+    /** The protected target supplies an internal old row ID for each matched update. */
+    public boolean usesStableRowUpdate() {
+        return plan instanceof TableModify modify && PlanTable.usesStableRowUpdate(modify);
+    }
+
+    /** Reject rebinding the old row IDs to a different source revision or table incarnation. */
+    public void requireCurrentStableRowUpdateTarget(ConnectorTableHandle current) {
+        if (!(plan instanceof TableModify modify) || !PlanTable.usesStableRowUpdate(modify)
+                || !current.supportsStableRowUpdate()
+                || PlanTable.selectedHandle(modify).filter(current::equals).isEmpty()) {
+            throw new IllegalStateException("Stable row update target changed after protected compilation");
+        }
+    }
+
+    /** An anti join against an older target cannot be committed as an append to a newer head. */
+    public void requireCurrentMergeTarget(ConnectorTableHandle current) {
+        if (!(plan instanceof TableModify modify) || modify.getOperation() != TableModify.Operation.MERGE) {
+            throw new IllegalArgumentException("Expected a protected MERGE target");
+        }
+        var original = PlanTable.selectedHandle(modify);
+        if ((current.requiresStableRowIdentity()
+                || original.filter(ConnectorTableHandle::requiresStableRowIdentity).isPresent())
+                && original.filter(current::equals).isEmpty()) {
+            throw new IllegalStateException("Stable MERGE target changed after protected compilation");
+        }
+    }
+
+    /** Captures the original parsed MERGE actions only after the normal protected compilation. */
+    public PlannedQuery withOriginalMergeActions(org.pangrova.parser.api.ast.statement.dml.MergeStatement statement) {
+        if (!(plan instanceof org.apache.calcite.rel.logical.LogicalTableModify modify)
+                || modify.getOperation() != TableModify.Operation.MERGE) {
+            throw new IllegalArgumentException("Original MERGE requires one protected root modification");
+        }
+        var selected = OriginalMergeAction.attach(modify, statement);
+        if (selected == plan) {
+            return this;
+        }
+        // Each action branch may re-evaluate the same source. The original fixed
+        // snapshot contract permits only stable protected inputs, not volatile calls.
+        var action = OriginalMergeAction.selected(selected);
+        boolean repeats = action.inserts() && (action.deletes() || action.updates());
+        if (action.updates() && PlanTable.mergeMutationMode(modify) == MergeMutationMode.ORDERED_ACTIONS) {
+            // Key relocation has two matched branches even without an INSERT clause.
+            var updated = modify.getUpdateColumnList();
+            if (updated == null || updated.isEmpty()) {
+                throw new IllegalArgumentException("Original MERGE requires its update assignments");
+            }
+            repeats |= PlanTable.mutationKeyColumns(modify).stream().anyMatch(updated::contains);
+        }
+        if (!RelationalReplaySafety.mergeInput(modify.getInput(), repeats)) {
+            throw new IllegalArgumentException("Original MERGE requires stable protected source expressions");
+        }
+        return withPlan(selected);
     }
 
     /**
@@ -392,6 +505,12 @@ public final class PlannedQuery {
     }
 
     // ── Plan fragmentation ──
+
+    /** A file-only output grant cannot also authorize independent table scans. */
+    public PlannedQuery withIsolatedWriteInputs() {
+        var isolated = PlanFragmenter.isolateWriteInputs(plan);
+        return isolated == plan ? this : withPlan(isolated);
+    }
 
     public FragmentedPlan fragment(int parallelismOverride) {
         return PlanFragmenter.fragment(plan, parallelismOverride);
@@ -466,23 +585,8 @@ public final class PlannedQuery {
                 compiler, columnNames, purpose);
     }
 
-    // ── AQE re-optimization ──
-
-    public PlannedQuery reoptimize(PangrovaPlanner planner) {
-        RelNode reoptimized = planner.reoptimize(plan);
-        return new PlannedQuery(reoptimized, columnNames, physicalToLogical);
-    }
-
     /** Package-private: returns a copy with the plan replaced (used by security appliers). */
     PlannedQuery withPlan(RelNode newPlan) {
         return new PlannedQuery(newPlan, columnNames, physicalToLogical);
-    }
-
-    /**
-     * Test-only factory: wraps a raw RelNode as a PlannedQuery with empty metadata.
-     * Production code MUST use {@link SqlCompiler#compileToPlannedQuery} instead.
-     */
-    public static PlannedQuery forTesting(RelNode plan) {
-        return new PlannedQuery(plan, List.of(), Map.of());
     }
 }

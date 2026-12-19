@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/velox/plan/ArtifactInputMemory.h"
 #include "indexing/text/bm25/Bm25Analyzer.h"
 #include "indexing/text/bm25/Bm25CorpusStats.h"
 #include "indexing/text/bm25/Bm25Scoring.h"
@@ -127,6 +128,65 @@ TEST(Bm25SegmentTest, RejectedDocumentDoesNotCommitEarlierEmittedTermsOrOrdinal)
   EXPECT_EQ(read(actual_statistics.path()), read(reference_statistics.path()));
 }
 
+TEST(Bm25SegmentTest, TaskOwnedBuilderStagesAndWritesExactSegmentAndStatistics) {
+  TestFile segment_path, statistics_path, baseline_segment, baseline_statistics;
+  constexpr size_t documents = 4096;
+  constexpr uint64_t grant = 16 * 1024 * 1024;
+  pangrova::velox::ArtifactInputMemory aggregate(resource::standaloneHeapResource(), grant);
+  pangrova::velox::ArtifactInputMemory builder_owner(aggregate, grant);
+  {
+    resource::OwnerVector<uint64_t> locators(&aggregate);
+    locators.reserve(documents);
+    Bm25SegmentBuilder builder(builder_owner);
+    Bm25SegmentBuilder baseline;
+    size_t checkpoints = 0;
+    const auto checkpoint = [&] { ++checkpoints; };
+    for (size_t doc = 0; doc < documents; ++doc) {
+      locators.push_back(doc * 2 + 1);
+      std::string text;
+      if (doc % 23 != 0) {
+        text = "Alpha alpha pangrova 世界 ordinarylongnormalizedterm" +
+            std::to_string(doc % 1024) + " topic" + std::to_string(doc % 521);
+      }
+      if (doc % 997 == 0) text += " " + std::string(8193, 'x');
+      builder.addDocument(text, checkpoint);
+      baseline.addDocument(text);
+      // The same original conservative check excludes the builder's live
+      // bytes, even though the aggregate owner now also charges them.
+      EXPECT_LE(builder.estimatedMemoryBytes(), aggregate.availableBytes() + builder_owner.liveBytes());
+    }
+    EXPECT_EQ(builder.documentCount(), documents);
+    EXPECT_EQ(builder.estimatedMemoryBytes(), baseline.estimatedMemoryBytes());
+    const auto resident = builder_owner.liveBytes();
+    EXPECT_GT(resident, 0);
+    const auto before = checkpoints;
+    builder.write(segment_path.path(), checkpoint);
+    builder.writeStatistics(statistics_path.path(), checkpoint);
+    EXPECT_GT(checkpoints, before);
+    EXPECT_EQ(builder_owner.liveBytes(), resident);
+    EXPECT_GT(builder_owner.peakBytes(), resident);
+    EXPECT_LE(aggregate.peakBytes(), grant);
+    baseline.write(baseline_segment.path());
+    baseline.writeStatistics(baseline_statistics.path());
+  }
+  EXPECT_EQ(builder_owner.liveBytes(), 0);
+  EXPECT_EQ(aggregate.liveBytes(), 0);
+  const auto read = [](const std::string& path) {
+    std::ifstream input(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(input), {});
+  };
+  EXPECT_EQ(read(segment_path.path()), read(baseline_segment.path()));
+  EXPECT_EQ(read(statistics_path.path()), read(baseline_statistics.path()));
+  auto segment = Bm25Segment::load(segment_path.path(), Bm25Segment::residentBytesFromDisk(segment_path.path()));
+  auto statistics = Bm25CorpusStats::load(statistics_path.path(),
+      Bm25CorpusStats::residentBytesFromDisk(statistics_path.path()));
+  EXPECT_EQ(segment.documentCount(), documents);
+  EXPECT_EQ(statistics.documentCount(), documents);
+  const auto tokens = Bm25Analyzer::tokenize("alpha 世界 ordinarylongnormalizedterm17");
+  const auto rank = segment.search(tokens, 32, 1.2, 0.75, statistics);
+  EXPECT_EQ(rank.size(), 32);
+}
+
 TEST(Bm25SegmentTest, RepeatedTermsAndMultilingualDocumentsRetainExactFrequencies) {
   Bm25SegmentBuilder builder;
   std::string large;
@@ -206,6 +266,69 @@ TEST(Bm25SegmentTest, PhysicalRowTiesUseCanonicalPositionsBeforeTopK) {
       std::array<uint64_t, 4>{0, 4, 4, 8}), std::runtime_error);
   EXPECT_THROW(segment.searchPhysicalRows({}, 2, 1.2, 0.75, corpus,
       std::array<uint64_t, 4>{0, 1, 2, std::numeric_limits<uint64_t>::max()}), std::runtime_error);
+}
+
+TEST(Bm25SegmentTest, PhysicalRankingUsesTaskOwnerAndReleasesPostingScratch) {
+  class MeasuredOwner final : public resource::OwnerMemoryResource {
+   public:
+    size_t current = 0;
+    size_t peak = 0;
+   private:
+    void* do_allocate(size_t bytes, size_t alignment) override {
+      auto* value = resource::standaloneHeapResource().allocate(bytes, alignment);
+      current += bytes;
+      peak = std::max(peak, current);
+      return value;
+    }
+    void do_deallocate(void* value, size_t bytes, size_t alignment) override {
+      current -= bytes;
+      resource::standaloneHeapResource().deallocate(value, bytes, alignment);
+    }
+    bool do_is_equal(const resource::OwnerMemoryResource& other) const noexcept override {
+      return this == &other;
+    }
+  } owner;
+  Bm25SegmentBuilder builder;
+  constexpr size_t count = 8193;
+  std::vector<uint64_t> positions;
+  std::vector<uint8_t> mask;
+  for (size_t index = 0; index < count; ++index) {
+    builder.addDocument(index % 2 == 0 ? "alpha beta gamma delta epsilon" : "alpha beta");
+    positions.push_back(100 + count - index);
+    mask.push_back(index % 3 != 0);
+  }
+  TestFile segment_file;
+  TestFile stats_file;
+  builder.write(segment_file.path());
+  builder.writeStatistics(stats_file.path());
+  auto segment = Bm25Segment::load(segment_file.path(), Bm25Segment::residentBytesFromDisk(segment_file.path()));
+  auto corpus = std::make_shared<Bm25CorpusStats>(Bm25CorpusStats::load(
+      stats_file.path(), Bm25CorpusStats::residentBytesFromDisk(stats_file.path())));
+  const std::vector<std::string> terms{"alpha", "beta", "gamma", "delta", "epsilon"};
+  auto query = Bm25PreparedQuery::prepare(terms, 1.2, 0.75, corpus);
+  auto expected = segment.searchPhysicalRows(query, 127, positions);
+  {
+    auto actual = segment.searchPhysicalRows(query, 127, positions, owner);
+    ASSERT_EQ(actual.size(), expected.size());
+    EXPECT_GE(owner.peak, count * sizeof(uint64_t));
+    EXPECT_EQ(owner.current, actual.capacity() * sizeof(Bm25SearchResult));
+    for (size_t i = 0; i < actual.size(); ++i) {
+      EXPECT_EQ(actual[i].document, expected[i].document);
+      EXPECT_EQ(std::bit_cast<uint64_t>(actual[i].score), std::bit_cast<uint64_t>(expected[i].score));
+    }
+  }
+  EXPECT_EQ(owner.current, 0);
+  auto expectedFiltered = segment.searchEligiblePhysicalRows(query, 127, positions, mask);
+  {
+    auto actual = segment.searchEligiblePhysicalRows(query, 127, positions, mask, owner);
+    ASSERT_EQ(actual.size(), expectedFiltered.size());
+    EXPECT_EQ(owner.current, actual.capacity() * sizeof(Bm25SearchResult));
+    for (size_t i = 0; i < actual.size(); ++i) {
+      EXPECT_EQ(actual[i].document, expectedFiltered[i].document);
+      EXPECT_EQ(std::bit_cast<uint64_t>(actual[i].score), std::bit_cast<uint64_t>(expectedFiltered[i].score));
+    }
+  }
+  EXPECT_EQ(owner.current, 0);
 }
 
 TEST(Bm25SegmentTest, PhysicalRankingMatchesExhaustiveScoresAcrossPostingWindowsAndTies) {
@@ -441,6 +564,60 @@ TEST(Bm25SegmentTest, QualifiedEligibilityPrecedesTopKAndPreservesGlobalScoreBit
   auto emptyQuery = Bm25PreparedQuery::prepare({}, 1.2, 0.75, corpus);
   EXPECT_THROW(segment.searchEligiblePhysicalRows(emptyQuery, 2, positions,
       std::vector<uint8_t>{0, 1}), std::invalid_argument);
+}
+
+TEST(Bm25SegmentTest, CancellationDuringPostingTraversalOrFinalRankReleasesOwnerAndReplays) {
+  constexpr size_t rows = 8193;
+  Bm25SegmentBuilder builder;
+  for (size_t i = 0; i < rows; ++i) {
+    builder.addDocument(i % 5 == 0 ? "alpha beta gamma delta epsilon alpha" : "alpha beta gamma delta");
+  }
+  TestFile file, statistics;
+  builder.write(file.path());
+  builder.writeStatistics(statistics.path());
+  auto segment = Bm25Segment::load(file.path(), Bm25Segment::residentBytesFromDisk(file.path()));
+  auto corpus = std::make_shared<Bm25CorpusStats>(Bm25CorpusStats::load(
+      statistics.path(), Bm25CorpusStats::residentBytesFromDisk(statistics.path())));
+  std::vector<uint64_t> positions(rows);
+  std::iota(positions.begin(), positions.end(), 100);
+  std::vector<uint8_t> mask(rows, 1);
+  for (size_t i = 0; i < rows; i += 3) mask[i] = 0;
+  struct Cancelled {};
+  for (const auto& terms : {std::vector<std::string>{"alpha"},
+                            std::vector<std::string>{"alpha", "beta", "gamma", "delta", "epsilon"}}) {
+    for (const bool filtered : {false, true}) {
+      auto prepared = Bm25PreparedQuery::prepare(terms, 1.2, 0.75, corpus);
+      pangrova::velox::ArtifactInputMemory owner(resource::standaloneHeapResource(), 2 << 20);
+      const auto run = [&](const std::function<void()>& checkpoint) {
+        return filtered ? segment.searchEligiblePhysicalRows(prepared, 1024, positions, mask, owner, checkpoint)
+                        : segment.searchPhysicalRows(prepared, 1024, positions, owner, checkpoint);
+      };
+      const auto expected = segment.searchPhysicalRows(terms, rows, 1.2, 0.75, *corpus, positions);
+      size_t checkpoints = 0;
+      {
+        const auto actual = run([&] { ++checkpoints; });
+        size_t matched = 0;
+        for (const auto& row : expected) {
+          if (filtered && !mask[row.document]) continue;
+          if (matched == actual.size()) break;
+          EXPECT_EQ(actual[matched].document, row.document);
+          EXPECT_EQ(std::bit_cast<uint64_t>(actual[matched].score), std::bit_cast<uint64_t>(row.score));
+          ++matched;
+        }
+        EXPECT_EQ(matched, 1024);
+      }
+      EXPECT_EQ(owner.liveBytes(), 0);
+      ASSERT_GT(checkpoints, 32);
+      for (const auto stop : {size_t{1}, checkpoints / 2, checkpoints}) {
+        size_t observed = 0;
+        EXPECT_THROW(run([&] { if (++observed == stop) throw Cancelled{}; }), Cancelled);
+        EXPECT_EQ(observed, stop);
+        EXPECT_EQ(owner.liveBytes(), 0);
+      }
+      EXPECT_EQ(run([] {}).size(), 1024);
+      EXPECT_EQ(owner.liveBytes(), 0);
+    }
+  }
 }
 
 TEST(Bm25SegmentTest, RejectsLoadBeforeExceedingResidentQuota) {

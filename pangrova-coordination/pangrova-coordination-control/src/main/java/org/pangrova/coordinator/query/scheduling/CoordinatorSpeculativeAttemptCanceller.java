@@ -6,14 +6,18 @@ import org.pangrova.scheduler.api.speculation.SpeculativeAttemptCanceller;
 /** Adapts the coordinator's scheduled cancel retry owner to the scheduler port. */
 public final class CoordinatorSpeculativeAttemptCanceller implements SpeculativeAttemptCanceller {
 
-    private final TaskCancelRetrier retrier;
+    private final TaskCancelRetrier.CancelTask cancelTask;
 
     public CoordinatorSpeculativeAttemptCanceller(TaskCancelRetrier retrier) {
-        this.retrier = retrier;
+        this(retrier::cancelWithRetry);
+    }
+
+    public CoordinatorSpeculativeAttemptCanceller(TaskCancelRetrier.CancelTask cancelTask) {
+        this.cancelTask = cancelTask;
     }
 
     @Override
     public void cancelWithRetry(String queryId, String taskId, String workerHost, int httpPort) {
-        retrier.cancelWithRetry(queryId, taskId, workerHost, httpPort);
+        cancelTask.cancelWithRetry(queryId, taskId, workerHost, httpPort);
     }
 }

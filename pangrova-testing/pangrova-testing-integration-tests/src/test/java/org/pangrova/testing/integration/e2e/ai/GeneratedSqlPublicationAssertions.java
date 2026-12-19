@@ -12,10 +12,34 @@ import org.pangrova.protocol.v2.TaskState;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Reads only terminal metadata produced by the actual SQL/queue/Native path; never submits work. */
-final class GeneratedSqlPublicationAssertions {
+public final class GeneratedSqlPublicationAssertions {
     private GeneratedSqlPublicationAssertions() {}
 
     static void requirePublished(DataSource dataSource, String table) throws SQLException {
+        requireColumnPublished(dataSource, table, "embedding");
+    }
+
+    public record PublicationReceipt(String snapshot, String commitFingerprint, long totalBytes,
+            String manifestDigest, java.util.Set<String> workerIncarnations) {}
+
+    /** Each generated target must have its own actual publication while retaining the original commit identity. */
+    static PublicationReceipt requireColumnPublished(DataSource dataSource, String table, String target)
+            throws SQLException {
+        return requireColumnPublished(dataSource, table, target, 1);
+    }
+
+    /** The fixture commits one physical source object per row, each with its own independently fenced pair. */
+    static PublicationReceipt requireColumnPublished(DataSource dataSource, String table, String target,
+            int expectedRows) throws SQLException {
+        return requireColumnPublished(dataSource, "default", table, target, expectedRows);
+    }
+
+    public static PublicationReceipt requireColumnPublished(DataSource dataSource, String catalog, String table,
+            String target, int expectedRows) throws SQLException {
+        String snapshot;
+        String fingerprint;
+        String digest;
+        long bytes;
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
                 SELECT g.active_generation, g.active_source_snapshot, m.manifest_sha256,
                        m.object_count, m.row_count, m.total_bytes, j.state, j.expected_pages,
@@ -31,30 +55,39 @@ final class GeneratedSqlPublicationAssertions {
                   ON e.tenant_id=g.tenant_id AND e.catalog_name=g.catalog_name
                  AND e.schema_name=g.schema_name AND e.table_name=g.table_name
                  AND e.snapshot_id=m.source_snapshot
-                WHERE g.catalog_name='default' AND g.schema_name='default'
-                  AND g.table_name=? AND g.target_column='embedding' AND m.state='ACTIVE'
+                WHERE g.catalog_name=? AND g.schema_name='default'
+                  AND g.table_name=? AND g.target_column=? AND m.state='ACTIVE'
                 """)) {
-            statement.setString(1, table);
+            statement.setString(1, catalog);
+            statement.setString(2, table);
+            statement.setString(3, target);
             try (var rows = statement.executeQuery()) {
                 assertThat(rows.next()).as("Native generation must be published from the authentic commit event").isTrue();
                 assertThat(rows.getString(1)).isNotBlank();
                 assertThat(rows.getString(2)).isNotBlank();
                 assertThat(rows.getString(3)).matches("[0-9a-f]{64}");
-                assertThat(rows.getLong(4)).isGreaterThanOrEqualTo(2);
-                assertThat(rows.getLong(5)).isPositive();
+                assertThat(rows.getLong(4)).isEqualTo(2L * expectedRows);
+                assertThat(rows.getLong(5)).isEqualTo(expectedRows);
                 assertThat(rows.getLong(6)).isPositive();
                 assertThat(rows.getString(7)).isEqualTo("PUBLISHED");
-                assertThat(rows.getInt(8)).isPositive();
+                assertThat(rows.getInt(8)).isEqualTo(expectedRows);
                 assertThat(rows.getInt(9)).isEqualTo(rows.getInt(8));
                 assertThat(rows.getString(10)).matches("[0-9a-f]{64}");
                 assertThat(rows.getBoolean(11)).isTrue();
-                assertThat(rows.next()).as("Exactly one generation/event identity for this write").isFalse();
+                snapshot = rows.getString(2);
+                fingerprint = rows.getString(10);
+                bytes = rows.getLong(6);
+                digest = rows.getString(3);
+                assertThat(rows.next()).as("Exactly one generation/event identity for this target and write").isFalse();
             }
         }
-        requireNativeOutputs(dataSource, table);
+        var workers = requireNativeOutputs(dataSource, catalog, table, target, expectedRows, digest);
+        return new PublicationReceipt(snapshot, fingerprint, bytes, digest, workers);
     }
 
-    private static void requireNativeOutputs(DataSource dataSource, String table) throws SQLException {
+    private static java.util.Set<String> requireNativeOutputs(DataSource dataSource, String catalog,
+            String table, String target, int expectedPages, String digest) throws SQLException {
+        var workers = new java.util.HashSet<String>();
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
                 SELECT o.object_role,o.size_bytes,o.row_count,o.checksum_sha256,
                        p.report_bytes,p.report_sha256,p.execution_owner_token,
@@ -69,24 +102,34 @@ final class GeneratedSqlPublicationAssertions {
                   AND p.state='SUCCEEDED' AND p.page_kind='SOURCE_MAP'
                 JOIN artifact_build_outputs o ON o.tenant_id=p.tenant_id AND o.job_id=p.job_id AND o.page_id=p.page_id
                 JOIN artifact_execution_routes r ON r.tenant_id=j.tenant_id AND r.job_id=j.job_id
-                WHERE g.catalog_name='default' AND g.schema_name='default' AND g.table_name=?
+                JOIN generated_value_generation_manifests m
+                  ON m.tenant_id=g.tenant_id AND m.artifact_id=g.artifact_id AND m.generation=g.active_generation
+                WHERE g.catalog_name=? AND g.schema_name='default' AND g.table_name=? AND g.target_column=?
+                  AND m.manifest_sha256=? AND m.state='ACTIVE'
                 """)) {
-            statement.setString(1, table);
-            var roles = new java.util.ArrayList<String>();
+            statement.setString(1, catalog);
+            statement.setString(2, table);
+            statement.setString(3, target);
+            statement.setString(4, digest);
+            var roles = new java.util.HashMap<String, java.util.List<String>>();
             try (var rows = statement.executeQuery()) {
                 while (rows.next()) {
-                    roles.add(rows.getString(1));
+                    roles.computeIfAbsent(rows.getString("page_id"), ignored -> new java.util.ArrayList<>())
+                            .add(rows.getString(1));
                     assertThat(rows.getLong(2)).isPositive();
                     assertThat(rows.getLong(3)).isEqualTo(1);
                     assertThat(rows.getString(4)).matches("[0-9a-f]{64}");
-                    requireFencedReport(rows);
+                    workers.add(requireFencedReport(rows));
                 }
             }
-            assertThat(roles).containsExactlyInAnyOrder("GENERATED_VALUES", "ROW_LOCATORS");
+            assertThat(roles).hasSize(expectedPages);
+            roles.values().forEach(pair -> assertThat(pair)
+                    .containsExactlyInAnyOrder("GENERATED_VALUES", "ROW_LOCATORS"));
+            return java.util.Set.copyOf(workers);
         }
     }
 
-    private static void requireFencedReport(ResultSet row) throws SQLException {
+    private static String requireFencedReport(ResultSet row) throws SQLException {
         byte[] bytes = row.getBytes("report_bytes");
         assertThat(bytes).isNotEmpty();
         assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(row.getString("report_sha256"));
@@ -124,5 +167,8 @@ final class GeneratedSqlPublicationAssertions {
             assertThat(row.getString("publication_execution_owner_id")).isEqualTo(owner.getOwnerId());
             assertThat(row.getString("publication_execution_owner_incarnation")).isEqualTo(owner.getOwnerIncarnation());
         }
+        String worker = report.getAttempt().getWorkerExecutionIdentity().getIncarnationId();
+        assertThat(worker).isNotBlank();
+        return worker;
     }
 }

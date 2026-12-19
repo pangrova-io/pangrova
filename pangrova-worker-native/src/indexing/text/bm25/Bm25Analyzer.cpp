@@ -19,7 +19,8 @@ bool isCjk(uint32_t code_point) {
       (code_point >= 0xAC00 && code_point <= 0xD7AF);
 }
 
-void appendCodePoint(std::string& output, uint32_t code_point) {
+template <typename String>
+void appendCodePoint(String& output, uint32_t code_point) {
   if (code_point <= 0x7F) {
     output.push_back(static_cast<char>(code_point));
   } else if (code_point <= 0x7FF) {
@@ -89,23 +90,25 @@ bool isWord(uint32_t code_point) {
       !(code_point >= 0xFF00 && code_point <= 0xFF65);
 }
 
-template <typename Emit>
-void flush(std::string& token, Emit& emit) {
+template <typename String, typename Emit>
+void flush(String& token, Emit& emit) {
   if (!token.empty()) {
     emit(token);
     token.clear();
   }
 }
 
-template <typename Emit>
-void scanTokens(std::string_view text, std::string_view analyzer, Emit emit) {
+template <typename String, typename Emit>
+void scanTokens(std::string_view text, std::string_view analyzer, String& token, Emit emit,
+    const std::function<void()>* checkpoint = nullptr) {
   if (analyzer != kStandardAnalyzer) {
     throw std::invalid_argument("Unsupported BM25 analyzer: " +
                                 std::string(analyzer));
   }
-  std::string token;
   size_t offset = 0;
+  size_t work = 0;
   while (offset < text.size()) {
+    if (checkpoint && (++work % 4096) == 0) (*checkpoint)();
     uint32_t code_point = nextCodePoint(text, offset);
     if (isCjk(code_point)) {
       flush(token, emit);
@@ -134,17 +137,32 @@ void Bm25Analyzer::visitTokens(
   }
   // A consumer that only inspects a token retains the tokenizer buffer.
   // A consumer that needs ownership may move it, just like tokenize().
-  scanTokens(text, analyzer, [&](std::string& token) {
-    visitor(std::move(token));
+  std::string token;
+  scanTokens(text, analyzer, token, [&](std::string& word) {
+    visitor(std::move(word));
   });
+}
+
+void Bm25Analyzer::visitOwnedTokens(
+    std::string_view text, const std::function<void(OwnedToken&&)>& visitor,
+    resource::OwnerMemoryResource& owner, const std::function<void()>& checkpoint,
+    std::string_view analyzer) {
+  if (!visitor || !checkpoint) {
+    throw std::invalid_argument("BM25 owned token visitation requires visitor and checkpoint");
+  }
+  OwnedToken token(&owner);
+  scanTokens(text, analyzer, token, [&](OwnedToken& word) {
+    visitor(std::move(word));
+  }, &checkpoint);
 }
 
 std::vector<std::string> Bm25Analyzer::tokenize(
     std::string_view text,
     std::string_view analyzer) {
   std::vector<std::string> tokens;
-  scanTokens(text, analyzer, [&](std::string& token) {
-    tokens.push_back(std::move(token));
+  std::string token;
+  scanTokens(text, analyzer, token, [&](std::string& word) {
+    tokens.push_back(std::move(word));
   });
   return tokens;
 }

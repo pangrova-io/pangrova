@@ -28,7 +28,9 @@ public class StragglerDetector {
      * Creates a detector with default configuration (median multiplier 1.5, all heuristics enabled).
      */
     public StragglerDetector() {
-        this(new SpeculationConfig(true, SpeculationConfig.DEFAULT_DETECTION_INTERVAL_MS));
+        this(new SpeculationConfig(true, SpeculationConfig.DEFAULT_DETECTION_INTERVAL_MS,
+                true, true, SpeculationConfig.DEFAULT_DATA_SKEW_MULTIPLIER,
+                java.util.Map.of(), SpeculationConfig.DEFAULT_MEDIAN_MULTIPLIER, 0L));
     }
 
     /**

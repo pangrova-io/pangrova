@@ -2,6 +2,7 @@ package org.pangrova.filesystem.api.object;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Instant;
 import java.util.List;
 
 import org.pangrova.common.api.annotation.Experimental;
@@ -74,6 +75,18 @@ public interface ObjectStoreAccessor {
      */
     default FileStat statRevision(ObjectLocation location, ExactObjectRevision receipt) {
         throw new UnsupportedOperationException("Typed exact object revision stat is unavailable");
+    }
+
+    /**
+     * Read-only proof that the exact admitted immutable revision cannot be removed or overwritten
+     * before a fixed horizon. Return the actual provider-confirmed minimum retain-until time.
+     * Implementations must use the original scoped version metadata, not mutable current objects,
+     * bucket defaults, revocable holds or an inferred retention policy. This is not a grant, a
+     * write, or a replacement for the original durable snapshot owner.
+     */
+    default Instant requireImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
+            Instant through) {
+        throw new UnsupportedOperationException("Exact immutable retention evidence is unavailable");
     }
 
     /**

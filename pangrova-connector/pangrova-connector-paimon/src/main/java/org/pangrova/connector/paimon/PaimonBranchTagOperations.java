@@ -11,12 +11,33 @@ import org.slf4j.LoggerFactory;
 final class PaimonBranchTagOperations {
 
     private static final Logger LOG = LoggerFactory.getLogger(PaimonBranchTagOperations.class);
+    private static final String DEFAULT_BRANCH = "main";
 
     private PaimonBranchTagOperations() {}
+
+    /**
+     * Rejects a branch name that is not a user-managed branch.
+     *
+     * <p>An empty name reaches the SDK as a malformed path, and the default branch is what retained
+     * publication pins the table to ({@link PaimonRetainedPublicationTag}), so dropping it as a side
+     * effect of a procedure would strand the publication authority rather than clean up a branch.</p>
+     *
+     * @param branchName requested branch name
+     */
+    static void requireOrdinaryBranch(String branchName) {
+        if (branchName == null || branchName.isBlank()) {
+            throw new IllegalArgumentException("Branch name is required");
+        }
+        if (DEFAULT_BRANCH.equals(branchName)) {
+            throw new IllegalArgumentException(
+                    "The default main branch is not a user-managed branch: retained publication requires it");
+        }
+    }
 
     static void createBranch(Table table, PaimonTableHandle handle, String branchName,
             org.pangrova.connector.api.metadata.BranchCreationOptions options) {
         java.util.Objects.requireNonNull(options, "options");
+        requireOrdinaryBranch(branchName);
         if (options.sourceSnapshotId().isPresent() || options.maxReferenceAgeMillis().isPresent()) {
             throw new UnsupportedOperationException(
                     "Paimon branch creation does not support a snapshot source or reference lifetime");
@@ -28,6 +49,7 @@ final class PaimonBranchTagOperations {
     }
 
     static void dropBranch(Table table, PaimonTableHandle handle, String branchName) {
+        requireOrdinaryBranch(branchName);
         table.deleteBranch(branchName);
         LOG.info("event=branch_dropped table={}.{} branch={}",
                 handle.schemaName(), handle.tableName(), branchName);

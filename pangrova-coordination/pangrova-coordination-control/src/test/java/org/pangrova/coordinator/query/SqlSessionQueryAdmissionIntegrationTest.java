@@ -185,6 +185,9 @@ class SqlSessionQueryAdmissionIntegrationTest extends ContainerTestBase {
     private static QuerySession session(String queryId) {
         return new QuerySession(queryId, Map.of("timezone", "UTC"),
                 new UserIdentity(OWNER.principal(), Set.of(), Map.of(), Instant.EPOCH), null,
-                Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 }

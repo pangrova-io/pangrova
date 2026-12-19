@@ -17,7 +17,7 @@ import org.pangrova.protocol.catalog.PaimonServingCatalog;
 
 /** Same-transaction authoritative Paimon source and deployment selection, shared by read and maintenance ports. */
 final class JdbcPaimonCatalogSelection {
-    private static final String SOURCES = """
+    private static final String SOURCE_BASE = """
             FROM paimon_catalog_heads h JOIN table_control_name_reservation n
               ON n.catalog_name=h.catalog_name AND n.schema_name=h.schema_name AND n.table_name=h.table_name
             JOIN table_control_registry t ON t.table_id=n.table_id AND t.format='PAIMON'
@@ -27,8 +27,9 @@ final class JdbcPaimonCatalogSelection {
               AND t.catalog_revision=h.catalog_revision
             JOIN catalog_definitions d ON d.name=h.catalog_name AND d.deployment_use='SERVING'
             WHERE h.catalog_name=? AND h.catalog_incarnation=? AND h.catalog_revision=? AND h.tenant_id=?
-              AND h.branch='main' AND h.snapshot_id>0
+              AND h.branch='main'
             """;
+    private static final String SOURCES = SOURCE_BASE + " AND h.snapshot_id>0";
 
     private final Connections connections;
     private final SourceCatalogDeployment deployment;
@@ -51,8 +52,45 @@ final class JdbcPaimonCatalogSelection {
         return Optional.of(new PaimonServingCatalog.Selected(accepted, head.seed(), catalog));
     }
 
+    Optional<PaimonServingCatalog.Initial> initial(Connection c, SourceTableKey key,
+            SourceCatalogDeclaration catalog) throws SQLException {
+        var id = tableId(c, key, SOURCE_BASE + " AND h.snapshot_id=0");
+        if (id.isEmpty()) return Optional.empty();
+        var head = JdbcPaimonInitialSchemas.head(c, deployment, key.tenant(), id.orElseThrow(), false);
+        if (head.snapshot() != 0) {
+            throw new IllegalStateException("Paimon initial head changed during selection");
+        }
+        return Optional.of(new PaimonServingCatalog.Initial(head.root(), head.revision(), head.seed(), catalog));
+    }
+
+    Optional<PaimonServingCatalog.Initial> initialForRead(Connection c, SourceTableKey key,
+            SourceCatalogDeclaration catalog, PaimonServingCatalog.Initial observed) throws SQLException {
+        var id = tableId(c, key, SOURCE_BASE);
+        if (id.isEmpty() || !id.orElseThrow().equals(observed.root().tableUuid())) return Optional.empty();
+        var head = JdbcPaimonInitialSchemas.head(c, deployment, key.tenant(), id.orElseThrow(), false);
+        if (!head.root().equals(observed.root()) || !head.seed().equals(observed.seed())
+                || !catalog.equals(observed.declaration())) return Optional.empty();
+        if (head.snapshot() == 0) {
+            return head.revision().equals(observed.revision()) ? Optional.of(observed) : Optional.empty();
+        }
+        // The immutable accepted first SDK publication preserves the original
+        // snapshot-zero parent revision even after the live pointer has advanced.
+        // It does not grant another write, a new snapshot or an object owner.
+        var first = JdbcPaimonAcceptedRequests.requireSnapshot(c, head.root(), 1);
+        JdbcPaimonInitialSchemas.requireAcceptedSeed(c, first, head.seed());
+        var accepted = JdbcPaimonAcceptedRequests.accepted(c, first);
+        if (accepted.kind() != org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind.APPEND
+                || accepted.original().parentSnapshot() != 0
+                || !accepted.original().parentRevision().equals(observed.revision())) return Optional.empty();
+        return Optional.of(observed);
+    }
+
     Optional<UUID> activeTable(Connection c, SourceTableKey key) throws SQLException {
-        try (var sql = c.prepareStatement("SELECT h.table_uuid " + SOURCES
+        return tableId(c, key, SOURCES);
+    }
+
+    private Optional<UUID> tableId(Connection c, SourceTableKey key, String source) throws SQLException {
+        try (var sql = c.prepareStatement("SELECT h.table_uuid " + source
                 + " AND h.schema_name=? AND h.table_name=? FOR SHARE OF h,n,t")) {
             bind(sql, key.tenant());
             sql.setString(5, key.table().schema());
@@ -69,7 +107,7 @@ final class JdbcPaimonCatalogSelection {
     List<SchemaTableName> tables(String tenant) {
         return read(tenant, (c, catalog) -> {
             var tables = new ArrayList<SchemaTableName>();
-            try (var sql = c.prepareStatement("SELECT h.schema_name,h.table_name " + SOURCES
+            try (var sql = c.prepareStatement("SELECT h.schema_name,h.table_name " + SOURCE_BASE
                     + " ORDER BY h.schema_name,h.table_name")) {
                 bind(sql, tenant);
                 try (var rows = sql.executeQuery()) {

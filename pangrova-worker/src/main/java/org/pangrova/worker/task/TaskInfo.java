@@ -10,8 +10,6 @@ import java.time.Instant;
 import org.pangrova.worker.task.memory.TaskMemoryAccount;
 
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.worker.resource.memory.TaskMemoryPool;
-import org.pangrova.protocol.execution.TaskDescriptor;
 
 /**
  * Task tracking record: immutable metadata + delegated mutable execution state.
@@ -27,7 +25,6 @@ public final class TaskInfo {
     private final String taskId;
     private final String queryId;
     private final SubmitTaskRequest request;
-    private final TaskDescriptor descriptor;
     private final String taskType;
     private final Instant startTime;
 
@@ -41,28 +38,22 @@ public final class TaskInfo {
     private TaskResultRelease resultRelease;
 
     TaskInfo(String taskId, SubmitTaskRequest request, Instant startTime) {
-        this(taskId, request.taskRequest().getAttempt().getQueryOrJobId(), request, null,
+        this(taskId, request.taskRequest().getAttempt().getQueryOrJobId(), request,
                 request.taskType(), startTime);
-    }
-
-    TaskInfo(String taskId, String queryId, TaskDescriptor descriptor, Instant startTime) {
-        this(taskId, queryId, null, descriptor, descriptor == null ? "unknown" : descriptor.taskType(), startTime);
     }
 
     private TaskInfo(
             String taskId,
             String queryId,
             SubmitTaskRequest request,
-            TaskDescriptor descriptor,
             String taskType,
             Instant startTime) {
         this.taskId = taskId;
         this.queryId = queryId;
         this.request = request;
-        this.descriptor = descriptor;
         this.taskType = taskType;
         this.startTime = startTime;
-        this.memoryAccount = new TaskMemoryAccount(taskId, queryId, request, descriptor, taskType);
+        this.memoryAccount = new TaskMemoryAccount(taskId, request);
     }
 
     // --- Immutable accessors ---
@@ -84,15 +75,15 @@ public final class TaskInfo {
     }
 
     boolean hasTaskMetadata() {
-        return request != null || descriptor != null;
+        return request != null;
     }
 
     int stageId() {
-        return request == null ? descriptor.stageId() : request.taskRequest().getAttempt().getStageId();
+        return request.taskRequest().getAttempt().getStageId();
     }
 
     int partitionId() {
-        return request == null ? descriptor.partitionId() : request.taskRequest().getAttempt().getPartitionId();
+        return request.taskRequest().getAttempt().getPartitionId();
     }
 
     public Instant startTime() {
@@ -162,6 +153,14 @@ public final class TaskInfo {
      */
     public Instant terminalTime() {
         return execution.terminalTime();
+    }
+
+    boolean claimRunningObservation() {
+        return execution.claimRunningObservation();
+    }
+
+    boolean releaseRunningObservation() {
+        return execution.releaseRunningObservation();
     }
 
     // --- Executor handle (delegated) ---
@@ -301,46 +300,8 @@ public final class TaskInfo {
         return memoryAccount;
     }
 
-    public long allocatedMemory() {
-        return memoryAccount.allocatedMemory();
-    }
-
-    public void setAllocatedMemory(long bytes) {
-        memoryAccount.setAllocatedMemory(bytes);
-    }
-
     public long allocatedBufferMemory() {
         return memoryAccount.allocatedBufferMemory();
-    }
-
-    public void setAllocatedBufferMemory(long bytes) {
-        memoryAccount.setAllocatedBufferMemory(bytes);
-    }
-
-    public TaskMemoryPool taskMemoryPool() {
-        return execution.taskMemoryPool();
-    }
-
-    public void setTaskMemoryPool(TaskMemoryPool pool) {
-        execution.setTaskMemoryPool(pool);
-    }
-
-    // --- Output stats (delegated) ---
-
-    public long outputBatches() {
-        return execution.outputBatches();
-    }
-
-    public void addOutputBatches(long count) {
-        execution.addOutputBatches(count);
-    }
-
-    public long outputBytes() {
-        return execution.outputBytes();
-    }
-
-    public void addOutputBytes(long bytes) {
-        execution.addOutputBytes(bytes);
     }
 
     // --- Derived queries ---
@@ -353,8 +314,7 @@ public final class TaskInfo {
 
     /** True when this task is executed by a Worker-JVM backend rather than Native. */
     public boolean isWorkerExecuted() {
-        return request != null && request.taskRequest().getTaskKind()
-                == org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST;
+        return request != null && TaskCompletionMonitor.isWorkerExecuted(request.taskRequest());
     }
 
     // --- Write commit metadata (delegated) ---
@@ -371,6 +331,16 @@ public final class TaskInfo {
 
     TaskReportEvidence terminalTaskEvidence() {
         return execution.terminalTaskEvidence();
+    }
+
+    org.pangrova.protocol.v2.ExecutionError retainFailure(org.pangrova.protocol.v2.ExecutionError error) {
+        return execution.retainFailure(error);
+    }
+
+    org.pangrova.protocol.v2.ExecutionError classifiedFailure() { return execution.classifiedFailure(); }
+
+    TaskReportEvidence initialTerminalTaskEvidence() {
+        return execution.initialTerminalTaskEvidence();
     }
 
     void setTerminalTaskEvidence(TaskReportEvidence status) {

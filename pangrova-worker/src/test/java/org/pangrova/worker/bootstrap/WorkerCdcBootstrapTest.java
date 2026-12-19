@@ -86,7 +86,7 @@ class WorkerCdcBootstrapTest {
     void registersTheInstalledBackendAndClosesItOnceAfterTransfer() {
         var closes = new AtomicInteger();
         bootstrap = createCdcEnabledBootstrap();
-        bootstrap.setWorkerExecutedTaskBackend(
+        bootstrap.registerWorkerExecutedTaskBackend(
                 new WorkerBootstrapPrestartOwnershipTest.CloseOnlyBackend(closes::incrementAndGet));
 
         bootstrap.start();

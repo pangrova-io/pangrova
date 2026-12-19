@@ -6,16 +6,14 @@ import com.google.protobuf.Any;
 import com.google.protobuf.Message;
 import org.pangrova.protocol.function.catalog.FunctionCatalogStartupContracts;
 import org.pangrova.protocol.v2.EvictCacheRequest;
-import org.pangrova.protocol.task.TaskRuntimeFilterWire;
+import org.pangrova.protocol.catalog.TaskRuntimeFilterWire;
 import org.pangrova.protocol.v2.RuntimeFilterBinding;
 import org.pangrova.protocol.v2.PrefetchArtifactsRequest;
 import org.pangrova.protocol.v2.ProtocolVersion;
 import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 import org.pangrova.protocol.v2.RuntimeCommandType;
-import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.TaskAttemptId;
-import org.pangrova.protocol.v2.UpdateResourceGrantRequest;
 
 /** Builds the canonical v2 JVM-to-Native control protocol. */
 public final class NativeCommandBuilder {
@@ -23,20 +21,6 @@ public final class NativeCommandBuilder {
     private static final ProtocolVersion PROTOCOL = CanonicalProtocolIdentity.current();
 
     private NativeCommandBuilder() {}
-
-    /** Builds a resource-grant update for the native runtime. */
-    public static byte[] updateMemoryLimit(long newLimitBytes) {
-        if (newLimitBytes <= 0) {
-            throw new IllegalArgumentException("newLimitBytes must be positive");
-        }
-        UpdateResourceGrantRequest payload = UpdateResourceGrantRequest.newBuilder()
-                .setResourceGrant(StageResourceGrant.newBuilder()
-                        .setNativeMemoryBytes(newLimitBytes))
-                .build();
-        return buildCommand(
-                RuntimeCommandType.RUNTIME_COMMAND_TYPE_UPDATE_RESOURCE_GRANT,
-                payload);
-    }
 
     /** Builds a metrics snapshot request. */
     public static byte[] getMetrics() {

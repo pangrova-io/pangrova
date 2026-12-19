@@ -11,6 +11,7 @@ import java.util.Set;
 
 import com.google.protobuf.ByteString;
 import java.util.HexFormat;
+import org.pangrova.coordinator.query.stage.ShuffleInputLayout;
 import org.pangrova.coordinator.query.stage.ShuffleInputLayout.Consumer;
 import org.pangrova.coordinator.query.stage.Stage;
 import org.pangrova.coordinator.query.stage.StageDAG;
@@ -19,15 +20,22 @@ import org.pangrova.coordinator.query.stage.StageNode;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.v2.DirectExchangeInput;
 import org.pangrova.protocol.v2.ExchangeInputBinding;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.ExchangePartitionSource;
 import org.pangrova.protocol.v2.ExternalShuffleInput;
+import org.pangrova.protocol.v2.ShuffleAccessCapability;
 import org.pangrova.protocol.v2.ShufflePartitionPublication;
 import org.pangrova.protocol.v2.ShuffleServiceEndpoint;
+import org.pangrova.shuffle.api.ShuffleCommitReceipt;
 import org.pangrova.shuffle.api.ShuffleCommitReceipt.Partition;
 import org.pangrova.shuffle.api.ShuffleCommitReceipt.ReadRange;
+import org.pangrova.shuffle.api.ShuffleServerEndpoint;
+import org.pangrova.shuffle.api.ShuffleServiceAddress;
+import org.pangrova.shuffle.api.coordinator.RecoveredShuffleRoutes;
 
 /** Freezes an admitted producer cohort before binding individual consumer partitions. */
-final class ExchangeSourceBuilder {
+@org.pangrova.common.api.annotation.Internal
+public final class ExchangeSourceBuilder {
     private static final long MIN_TICKET_VALIDITY_MS = 30_000L;
 
     private ExchangeSourceBuilder() {}
@@ -167,48 +175,19 @@ final class ExchangeSourceBuilder {
         var receipt = published.receipt();
         var handle = published.handle();
         handle.validatePartitionCoverage(edge.partitionCount());
-        ExternalShuffleInput.Builder external = ExternalShuffleInput.newBuilder()
-                .setShuffleId(receipt.publication().allocationId())
-                .setPartitionCount(edge.partitionCount())
-                .setPlanEpoch(receipt.publication().generation())
-                .setExecutionOwner(published.owner())
-                .setExpectedProducerPartitions(receipt.producerCount())
-                .setExpectedProducerSetChecksum(org.pangrova.protocol.v2.Checksum
-                        .newBuilder()
-                        .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm
-                                .ALGORITHM_SHA256)
-                        .setDigest(ByteString.copyFrom(
-                                HexFormat.of().parseHex(receipt.producerSetSha256())))
-                        .build())
-                .setCommitAddress(org.pangrova.protocol.v2.ShuffleServiceAddress
-                        .newBuilder()
-                        .setHost(handle.commitAddress().host())
-                        .setPort(handle.commitAddress().port())
-                        .setTlsIdentity(handle.commitAddress().tlsIdentity()))
-                .setReadCapability(org.pangrova.protocol.v2.ShuffleAccessCapability
-                        .newBuilder()
+        var shared = externalBinding(receipt, edge, published.owner(), handle.commitAddress(),
+                handle.endpoints(), ShuffleAccessCapability.newBuilder()
                         .setToken(ByteString.copyFrom(handle.readAccess().token()))
-                        .setExpiresAtEpochMs(handle.readAccess().expiresAtEpochMs()));
-        handle.endpoints().forEach(endpoint -> external.addEndpoints(
-                ShuffleServiceEndpoint.newBuilder()
-                        .setHost(endpoint.host())
-                        .setPort(endpoint.port())
-                        .setPartitionStart(endpoint.partitionStart())
-                        .setPartitionEnd(endpoint.partitionEnd())
-                        .setTlsIdentity(endpoint.tlsIdentity())));
-        var shared = ExchangeInputBinding.newBuilder()
-                .setPlanNodeId("exchange-input-" + edge.exchangeId())
-                .setExchangeId(edge.exchangeId())
-                .setExpectedSourcePartitions(1)
-                .setNoMoreSources(true)
-                .setReadMode(protocolReadMode(edge))
-                .setExternal(external)
-                .build();
+                        .setExpiresAtEpochMs(handle.readAccess().expiresAtEpochMs()).build());
         if (layout.isEmpty()) {
-            return (partitionId, worker) -> shared.toBuilder().setExternal(shared.getExternal().toBuilder()
-                    .setSourcePartitionStart(partitionId)
-                    .addPublications(wholePartition(receipt.partitions().get(partitionId)))).build();
+            return (partitionId, worker) -> bindWholePartition(shared, receipt, partitionId);
         }
+        var frozen = bindLayout(shared, receipt, edge, layout);
+        return (partitionId, worker) -> frozen.get(partitionId);
+    }
+
+    private static List<ExchangeInputBinding> bindLayout(ExchangeInputBinding shared, ShuffleCommitReceipt receipt,
+            StageEdge edge, List<Consumer> layout) {
         var whole = new HashMap<Integer, ShufflePartitionPublication>();
         var ranges = new HashMap<ReadRange, ShufflePartitionPublication>();
         var bound = new ArrayList<ExchangeInputBinding>(layout.size());
@@ -226,8 +205,89 @@ final class ExchangeSourceBuilder {
             }
             bound.add(shared.toBuilder().setExternal(binding).build());
         }
-        List<ExchangeInputBinding> frozen = List.copyOf(bound);
-        return (partitionId, worker) -> frozen.get(partitionId);
+        return List.copyOf(bound);
+    }
+
+    /** Formats the exact saved adaptive mapping, without issuing any Worker capability. */
+    public static List<ExchangeInputBinding> recoveredAdaptivePartitions(ShuffleCommitReceipt receipt, StageEdge edge,
+            ExecutionOwnerIdentity owner, RecoveredShuffleRoutes routes, ShuffleInputLayout layout) {
+        requireRecoveredEdge(receipt, edge);
+        if (layout.originalCount() != edge.partitionCount() || layout.consumers().isEmpty()) {
+            throw new IllegalArgumentException("Recovered adaptive layout does not cover the original exchange");
+        }
+        for (var consumer : layout.consumers()) {
+            var range = consumer.ranges().get(edge.exchangeId());
+            if (range != null) {
+                var part = receipt.partitions().get(consumer.partitions().startInclusive());
+                if (part == null || !part.readRanges().contains(range)) {
+                    throw new IllegalArgumentException("Recovered adaptive range is not in the original publication");
+                }
+            }
+        }
+        var shared = externalBinding(receipt, edge, owner, routes.control(), routes.data(), null);
+        return bindLayout(shared, receipt, edge, layout.consumers());
+    }
+
+    /** Formats a confirmed original whole-partition read, without issuing any Worker capability. */
+    public static ExchangeInputBinding recoveredOriginalPartition(ShuffleCommitReceipt receipt, StageEdge edge,
+            ExecutionOwnerIdentity owner, RecoveredShuffleRoutes routes, int partition) {
+        requireRecoveredEdge(receipt, edge);
+        var shared = externalBinding(receipt, edge, owner, routes.control(), routes.data(), null);
+        return bindWholePartition(shared, receipt, partition);
+    }
+
+    private static void requireRecoveredEdge(ShuffleCommitReceipt receipt, StageEdge edge) {
+        if (!edge.requireComplete() || edge.upstreamStageId() != receipt.publication().stageId()
+                || edge.partitionCount() != receipt.partitions().size()) {
+            throw new IllegalArgumentException("Recovered exchange does not match the original finalized edge");
+        }
+    }
+
+    private static ExchangeInputBinding externalBinding(ShuffleCommitReceipt receipt, StageEdge edge,
+            ExecutionOwnerIdentity owner, ShuffleServiceAddress address, List<ShuffleServerEndpoint> endpoints,
+            ShuffleAccessCapability capability) {
+        ExternalShuffleInput.Builder external = ExternalShuffleInput.newBuilder()
+                .setShuffleId(receipt.publication().allocationId())
+                .setPartitionCount(edge.partitionCount())
+                .setPlanEpoch(receipt.publication().generation())
+                .setExecutionOwner(owner)
+                .setExpectedProducerPartitions(receipt.producerCount())
+                .setExpectedProducerSetChecksum(org.pangrova.protocol.v2.Checksum
+                        .newBuilder()
+                        .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm
+                                .ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(
+                                HexFormat.of().parseHex(receipt.producerSetSha256())))
+                        .build())
+                .setCommitAddress(org.pangrova.protocol.v2.ShuffleServiceAddress
+                        .newBuilder()
+                        .setHost(address.host())
+                        .setPort(address.port())
+                        .setTlsIdentity(address.tlsIdentity()));
+        if (capability != null) external.setReadCapability(capability);
+        endpoints.forEach(endpoint -> external.addEndpoints(
+                ShuffleServiceEndpoint.newBuilder()
+                        .setHost(endpoint.host())
+                        .setPort(endpoint.port())
+                        .setPartitionStart(endpoint.partitionStart())
+                        .setPartitionEnd(endpoint.partitionEnd())
+                        .setTlsIdentity(endpoint.tlsIdentity())));
+        return ExchangeInputBinding.newBuilder()
+                .setPlanNodeId("exchange-input-" + edge.exchangeId())
+                .setExchangeId(edge.exchangeId())
+                .setExpectedSourcePartitions(1)
+                .setNoMoreSources(true)
+                .setReadMode(protocolReadMode(edge))
+                .setExternal(external)
+                .build();
+    }
+
+    private static ExchangeInputBinding bindWholePartition(
+            ExchangeInputBinding shared, ShuffleCommitReceipt receipt, int partition) {
+        return shared.toBuilder().setExternal(shared.getExternal().toBuilder()
+                .setSourcePartitionStart(partition)
+                .addPublications(wholePartition(receipt.partitions().get(partition))))
+                .build();
     }
 
     private static ShufflePartitionPublication wholePartition(Partition partition) {

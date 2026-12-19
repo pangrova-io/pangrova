@@ -180,7 +180,7 @@ class DAGDispatchEngineShuffleCleanupTest {
                 PipelineConfig.DISABLED,
                 shuffleManager,
                 null,  // resilienceRegistry
-                null); // stateJournal
+                null, new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts(), new org.pangrova.coordinator.query.audit.QueryLineageCapture()); // stateJournal
         return new DAGDispatchEngine(
                 deps, handlers, null, null, null);
     }

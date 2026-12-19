@@ -18,15 +18,10 @@
 #include "engine/executor/driver/TaskExecutor.h"
 #include "engine/executor/driver/TaskLifecycle.h"
 
-#include "TestMemoryHelper.h"
-
 namespace pangrova::executor::test {
 namespace {
 
 using std::chrono::milliseconds;
-
-// Ensure Velox runtime is initialized before any test in this file.
-static auto* g_init_memory = pangrova::test::testMemoryManager();
 
 bool waitForTerminal(TaskExecutor& exec, milliseconds timeout) {
   auto deadline = std::chrono::steady_clock::now() + timeout;

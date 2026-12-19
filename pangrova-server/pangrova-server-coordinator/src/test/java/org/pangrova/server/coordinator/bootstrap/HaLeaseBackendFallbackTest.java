@@ -110,6 +110,8 @@ class HaLeaseBackendFallbackTest {
         assertThat(lease).isInstanceOf(
                 org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease.class);
         assertThat(bootstrap.ensureDistributedLease()).isSameAs(lease);
+        assertThat(bootstrap.coordinatorRegistry()).isInstanceOf(
+                org.pangrova.persistence.coordination.memory.membership.InMemoryCoordinatorRegistry.class);
     }
 
     @Test

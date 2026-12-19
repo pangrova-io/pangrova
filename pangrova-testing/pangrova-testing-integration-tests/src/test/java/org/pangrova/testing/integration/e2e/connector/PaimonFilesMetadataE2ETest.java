@@ -13,6 +13,7 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.system.FilesTable;
 import org.apache.paimon.table.system.PartitionsTable;
 import org.apache.paimon.types.DataTypes;
@@ -34,6 +35,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
@@ -216,6 +218,69 @@ class PaimonFilesMetadataE2ETest extends PangrovaE2ETestBase {
             assertThat(executeQuery("SELECT * FROM " + CATALOG + ".default." + tableName + "$files"))
                     .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(expected);
         }
+    }
+
+    @Test
+    void wideDenseStatisticsFollowHistoricalSourceNamesAndFieldIds() throws Exception {
+        String tableName = "dense_stats_" + UUID.randomUUID().toString().replace("-", "");
+        String qualified = CATALOG + ".default." + tableName + "$files";
+        Options options = new Options();
+        options.setString("warehouse", paimonWarehouse().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase("default", true);
+            int sensorCount = 512;
+            var schema = Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .option("bucket", "-1").option("file.format", "parquet")
+                    .option("metadata.stats-dense-store", "true").option("metadata.stats-mode", "full");
+            for (int sensor = 0; sensor < sensorCount; sensor++) {
+                String name = denseSensorName(sensor);
+                schema.column(name, DataTypes.INT());
+                if (sensor % 2 != 0) schema.option("fields." + name + ".stats-mode", "none");
+            }
+            var id = Identifier.create("default", tableName);
+            catalog.createTable(id, schema.build(), false);
+            var old = (FileStoreTable) catalog.getTable(id);
+            write(old, denseStatsRow(old, 1, 0), denseStatsRow(old, 1, 1));
+            var historical = sdkFiles(old);
+            long version = old.latestSnapshot().orElseThrow().id();
+            catalog.alterTable(id, List.of(SchemaChange.renameColumn(denseSensorName(0), "original_sensor"),
+                    SchemaChange.addColumn(denseSensorName(0), DataTypes.INT()),
+                    SchemaChange.updateColumnPosition(SchemaChange.Move.after("original_sensor",
+                            denseSensorName(10)))), false);
+            var current = (FileStoreTable) catalog.getTable(id);
+            write(current, denseStatsRow(current, 2, 0), denseStatsRow(current, 2, 1));
+
+            var activeFiles = current.newReadBuilder().newScan().plan().splits().stream()
+                    .map(DataSplit.class::cast).flatMap(split -> split.dataFiles().stream()).toList();
+            assertThat(activeFiles).hasSize(2).allSatisfy(file -> {
+                assertThat(file.valueStatsCols()).isNotNull().hasSizeBetween(257, 258);
+                assertThat(file.valueStats().minValues().getFieldCount()).isEqualTo(file.valueStatsCols().size());
+            });
+            var expected = sdkFiles(current);
+            assertThat(expected).hasSize(2);
+            assertThat(expected).anySatisfy(row -> {
+                assertThat(row.get("min_value_stats").toString()).contains("original_sensor=10001",
+                        "sensor_0000=null", "sensor_0001=null");
+                assertThat(row.get("null_value_counts").toString()).contains("sensor_0000=2");
+            });
+            assertThat(executeQuery("SELECT * FROM " + qualified)).extracting(TypedRow::toRawMap)
+                    .containsExactlyInAnyOrderElementsOf(expected);
+            assertThat(executeQuery("SELECT * FROM " + qualified + " FOR VERSION AS OF " + version))
+                    .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(historical);
+        }
+    }
+
+    private static String denseSensorName(int sensor) {
+        return String.format(Locale.ROOT, "sensor_%04d", sensor);
+    }
+
+    private static GenericRow denseStatsRow(FileStoreTable table, int group, int row) {
+        var value = new GenericRow(table.rowType().getFieldCount());
+        value.setField(0, group * 1000L + row);
+        for (int ordinal = 1; ordinal < value.getFieldCount(); ordinal++) {
+            value.setField(ordinal, group * 10000 + table.schema().fields().get(ordinal).id() + row);
+        }
+        return value;
     }
 
     private static Schema.Builder scalarStatisticsSchema() {

@@ -183,7 +183,10 @@ final class SchedulingWriteFixture implements AutoCloseable {
     WriteDeclarationSnapshot declaration() {
         var session = SessionContextConverter.toConnectorSession(new QuerySession(
                 "fixture-compilation", Map.of(), new org.pangrova.security.api.identity.UserIdentity(
-                        "alice", Set.of(), Map.of(), java.time.Instant.EPOCH), "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+                        "alice", Set.of(), Map.of(), java.time.Instant.EPOCH), "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
         var handle = metadata.getTableHandle(session, new SchemaTableName(TABLE.schema(), TABLE.table()));
         var actual = metadata.getTableMetadata(session, handle);
         var definitions = GeneratedColumnMetadataCodec.decode(actual.properties());

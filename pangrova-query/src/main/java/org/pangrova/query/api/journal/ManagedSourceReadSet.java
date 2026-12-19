@@ -91,7 +91,8 @@ public record ManagedSourceReadSet(String attemptSha256, List<Membership> member
             Objects.requireNonNull(namingScheme);
             // Old persisted journal JSON did not carry this optional proof.
             exactRevisionScopeSha256 = Objects.requireNonNullElse(exactRevisionScopeSha256, "");
-            AcceptedSourceSnapshot.requireRevisionScope(datasetUri, exactRevisionScopeSha256);
+            AcceptedSourceSnapshot.requireAcceptedRevisionScope(datasetUri, exactRevisionScopeSha256, version,
+                    namingScheme, originRevision, revision);
             if (!Sha256Digests.isSha256Hex(fingerprint) || !Sha256Digests.isSha256Hex(manifestSha256)
                     || !Sha256Digests.isSha256Hex(schemaSha256) || revision <= 0 || originRevision <= 0
                     || originRevision > revision || generation <= 0 || version <= 0 || manifestSize <= 0) {

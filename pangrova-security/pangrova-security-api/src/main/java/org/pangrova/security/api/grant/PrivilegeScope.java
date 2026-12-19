@@ -13,7 +13,8 @@ public record PrivilegeScope(PrivilegeObjectType objectType, String catalog, Str
     public PrivilegeScope {
         Objects.requireNonNull(objectType, "objectType");
         requireName(catalog);
-        if (objectType == PrivilegeObjectType.CATALOG || objectType == PrivilegeObjectType.STORAGE_PROFILE) {
+        if (objectType == PrivilegeObjectType.CATALOG || objectType == PrivilegeObjectType.STORAGE_PROFILE
+                || objectType == PrivilegeObjectType.MODEL) {
             if (schema != null || object != null) throw new IllegalArgumentException("Unexpected scope coordinates");
         } else {
             requireName(schema);

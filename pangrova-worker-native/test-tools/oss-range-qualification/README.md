@@ -91,7 +91,14 @@ Native test also checks that the task-owned OSS read file can open and close
 without issuing a provider request. This does not qualify public dispatch,
 an OSS artifact writer, or a complete distributed DWIO scan.
 
-The separate opt-in Linux target `pangrova_oss_dwio_qualification` builds the
+With `PANGROVA_LINK_OSS_READER=ON`, Linux and macOS test builds can run
+`cmake --build build --target pangrova_oss_transport_qualification`.
+This runs the pinned SDK against local TLS endpoints. It checks direct
+multipart transfer, cancellation, deadline narrowing and the ordinary
+transfer driver's exact-version readback. The driver uses a recorded
+in-process journal. Test durable journal recovery separately.
+
+The separate opt-in target `pangrova_oss_dwio_qualification` builds the
 full linked Native runtime. It generates two actual Parquet generations,
 serves original/current fixture versions over loopback TLS, and reads the
 original retained Iceberg and Paimon whole-file shapes with the official OSS
@@ -184,7 +191,7 @@ and verification of its selected curl/OpenSSL inputs), fixture log, and
 SHA-256 manifest. Downloaders must validate the selected run's repository,
 commit and artifact digest, followed by every entry of the internal manifest;
 a different run or copied archive is not equivalent qualification.
-Only Linux component qualification is covered. It does not qualify a shared
+The benchmark and ELF artifact record cover Linux only. It does not qualify a shared
 Worker process SDK lifecycle, production Native linkage, macOS, or actual cloud
 operations, and does not change public OSS admission.
 
@@ -196,9 +203,14 @@ arguments after all existing qualification gates pass. It reuses the same
 pinned OSS SDK archive, canonical generated protobuf and scoped read owner;
 no production provider registration or new SDK graph is added. The existing
 modern SDK proof graph may use these link arguments for its explicit fixture
-feature. The test-only callback table returns actual historical metadata and
-bounded joined ranges through the ordinary Iceberg qualification owner, not
-a Lance-managed receipt or a Worker route.
+feature. The ordinary Iceberg callback returns actual historical metadata and
+bounded joined ranges under its original owner. The same opt-in archive
+also provides a selected Lance ABI23 fixture: its local SDK-file and isolated
+versioned-S3 variants use the actual original Worker StorageReadLease and
+retained scoped reader. The actual S3 variant shares one original storage
+context, checks the host lease before/after selected output, and joins
+the same SDK cursor. These are private qualifications, not a public Worker
+task or newly admitted catalog route.
 
 The same `stable_fixture.py` and `lifecycle_fixture.py` support an explicit
 `<test-executable> joined-owner <test arguments>` invocation. The first asserts

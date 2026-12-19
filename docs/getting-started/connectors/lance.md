@@ -12,12 +12,21 @@ authority. The connector never opens its own JDBC connection.
 
 > **Status.** The adapter supports catalog/schema/table creation, snapshot-pinned reads,
 > `INSERT`, `INSERT OVERWRITE`, distributed writes with abort, and time travel to a published
-> version. Row-level `UPDATE`/`DELETE`/`MERGE`, column DDL, views, system tables, and table
-> maintenance are not supported by this adapter. See the
+> version. Published column DDL and stable-row DELETE require an ordinary managed S3 table with exact revision
+> receipts and two independent Workers. `MERGE`, `UPDATE` and `COMPACT` require qualified
+> Worker deployments and have additional snapshot restrictions. Views and
+> system tables are unavailable. See the
 > [Lance compatibility matrix](lance-compatibility.md) for pinned SDK and file-format boundaries.
-> Managed writes use the V2.0 file encoding. `MAP` columns, including Maps
+> The ordinary managed writer uses V2.0 file encoding. `MAP` columns, including Maps
 > nested in arrays or rows, are rejected at CREATE and write allocation because
 > the pinned SDK cannot encode their dataset schema.
+
+The packaged Lance SDK enables its S3 provider for dataset operations. Workers pass the storage settings captured for the catalog revision when opening and writing S3 datasets.
+
+For ordinary scalar INSERT on versioned S3, configure the [Worker receipt channel](../../configuration/security.md#private-native-file-receipts)
+and grant the task enough spill space for its bounded data files. Each Worker reports the exact versions
+of its closed data and transaction files. The Coordinator claims the write journal and enrolls its
+reservation in the same PostgreSQL transaction. A subsequent append opens the accepted manifest version.
 
 ### Physical cleanup after commit or abort
 
@@ -119,6 +128,8 @@ FROM lake_lance.sales.orders
 GROUP BY region;
 ```
 
+- SQL scans skip partitions with zero physical rows or an exact visible row count of zero.
+  Every page still contributes to manifest coverage and row-count checks.
 - Every scan is pinned to one catalog version. Splits and metadata for the query resolve the
   same hidden publication evidence, including the dataset manifest digest.
 - The Native control plane validates the physical manifest and schema fingerprint before a
@@ -127,6 +138,69 @@ GROUP BY region;
   adapter, so the optimizer must not infer them.
 - Reads fail closed when the table incarnation was dropped or replaced after the snapshot
   was selected.
+
+### Reading nested values on versioned S3
+
+In an ordinary managed V2.0 table, qualify a struct field with the
+table alias. Array indexes start at one. For example, if `payload` is
+`STRUCT(city VARCHAR, score INT)` and `nums` is `ARRAY(INT)`, use
+
+```sql
+SELECT r.nums[2], r.payload.city, r.id, r.nums[1]
+FROM lake_lance.sales.records AS r
+WHERE r.payload.score >= 4
+ORDER BY r.id;
+```
+
+The reader requests each selected top-level column with its complete
+nested structure. The SQL engine then applies field access, array indexes
+and filters. A null array element remains null in the result. To read a
+historical version, place `FOR VERSION AS OF 1` before `AS r`.
+
+When a `CASE` returns a named row, field access applies to the selected
+branch. For example, this query returns `101` for a record with `id = 1`
+and `score = 4`, and `202` for `id = 2` and `score = 1`.
+
+```sql
+SELECT g.item.adjusted_id
+FROM (
+  SELECT r.id, CASE
+    WHEN r.payload.score >= 4 THEN ROW(adjusted_id => r.id + 100, city => r.payload.city)
+    ELSE ROW(adjusted_id => r.id + 200, city => r.payload.city)
+  END AS item
+  FROM lake_lance.sales.records AS r
+) AS g
+ORDER BY g.id;
+```
+
+### Reading rows in a specified order
+
+Use `STABLE_TAKE` on a published ordinary S3 snapshot if you already know
+its stable logical row IDs. The official Lance SDK exposes these as
+`_rowid` when scanning with row IDs enabled. A business key and a physical
+row address are separate values. Tables with vector columns, managed
+blobs or real-time declarations are outside this read mode.
+
+```sql
+SELECT id, score, STABLE_TAKE(ARRAY[3, 0, 3, 5]) AS pos
+FROM lake_lance.sales.records FOR VERSION AS OF 5
+ORDER BY pos;
+```
+
+The final column is the one-based position in your request. If rows 3
+and 5 are visible and row 0 is missing, the result has positions 1, 3
+and 4. Repeated IDs repeat the row. Deleted, unavailable and policy-hidden
+rows leave gaps. The query applies normal SELECT permissions, row filters
+and column masks.
+
+Use one table, a positive version number, distinct column names and one
+final `STABLE_TAKE` expression with a unique alias. Order by that alias
+ascending. The array accepts 1 through 4,096 integer literals in the range
+0 through 9,223,372,036,854,775,807. Clients can also bind individual
+IDs as integers using `ARRAY[?, ?, ?]`. This form rejects other clauses
+such as `LIMIT`, table aliases and computed columns. It scans the authorized snapshot and
+joins its stable IDs with the requested positions. Its read cost depends
+on the snapshot size.
 
 ### Time travel
 
@@ -138,6 +212,11 @@ FOR SYSTEM_VERSION AS OF 42;
 
 The requested version must be positive and must resolve to a published manifest with the
 same table UUID, dataset URI, and schema fingerprint. Version 0 is the internal EMPTY snapshot for a created but unwritten table; an explicit SQL time-travel version must be positive.
+
+For a managed OSS publication, the task journal retains the exact storage-scope
+digest from the selected V2 manifest and the catalog revision that accepted it.
+The Coordinator checks the same identity when issuing a task. A changed
+catalog revision requires a new authorization before a Worker can read it.
 
 ## Writing data
 
@@ -161,18 +240,440 @@ SELECT * FROM lake_iceberg.sales.orders;
 | `INSERT OVERWRITE` | Yes | Replaces table contents with a new version |
 | Distributed write commit | Yes | Reserved through the shared authority, finalized through the Native publication barrier, and idempotent per attempt |
 | Abort | Yes | An uncommitted attempt can be aborted with its exact durable journal context |
-| `UPDATE` / `DELETE` / `MERGE` | No | The adapter declares no row-level delete capability |
-| Column DDL | Version-zero only | ADD, DROP, RENAME, and exact CHANGE TYPE before first publication; published tables remain unsupported |
+| `DELETE` | Conditional | Published ordinary S3 tables with a bounded exact snapshot and stable IDs |
+| Insert-only `MERGE` | Conditional | Published ordinary S3 target with independent source and target reads |
+| `UPDATE` and matched `MERGE` | Conditional | Bounded replacements on published ordinary scalar S3 tables with no index or one eligible B-tree |
+| Column DDL before the first write | Yes | ADD, DROP, RENAME and exact CHANGE TYPE |
+| Published column DDL | Conditional | RENAME, DROP, nullable scalar ADD and bounded INTEGER to BIGINT on exact managed S3 snapshots |
 | Views | No | View creation and replacement are unsupported |
-| Maintenance | No | `COMPACT`, `OPTIMIZE`, `VACUUM`, and connector procedures are not declared |
+| Maintenance | Conditional | `COMPACT` requires an independently qualified Worker deployment. `OPTIMIZE`, `VACUUM`, and local connector procedures are unavailable |
 | System tables | No | `$snapshots`, `$files`, and similar suffixes are not served |
 
-Version-zero column DDL replaces the exact empty catalog definition before any
-unresolved or accepted write. Type changes preserve the complete typed declaration and
-replace its FILE/array/vector attributes through the existing schema fingerprint and
-catalog CAS. The pinned Java SDK can advance an empty physical dataset's version on
-a cast without changing its schema; a new version alone is therefore not evidence of a
-successful published type change. Published schema evolution remains unsupported.
+For `COMPACT` on a published ordinary S3 table, the connector checks the
+current snapshot against its accepted manifest and data inventory. The
+deployment must authorize that catalog, tenant and Worker fleet. An absent
+seal or deployment prevents a rewrite. Managed Blob and realtime event
+tables are outside this route.
+
+The Coordinator limits the run to the earlier of the configured timeout
+and the initial execution lease expiry. Renewals do not extend that deadline.
+When the signed producer and observer qualify for BTree remapping, planning
+requires the accepted BTree coverage for the exact source snapshot.
+The single rewrite group must identify the same index segment, field and
+object inventory throughout execution. A different contributor or an
+unqualified finalizer prevents publication.
+
+### Inserting missing rows on versioned S3
+
+For a published ordinary table, use a single unconditional `WHEN NOT MATCHED`
+clause to append source rows whose keys are absent in the selected target version.
+
+```sql
+MERGE INTO lake_lance.sales.records t
+USING lake_lance.sales.changes s ON t.id = s.id
+WHEN NOT MATCHED THEN INSERT (id, score, payload)
+VALUES (s.id, s.score, s.payload);
+```
+
+The deployment must authorize both table reads and the ordinary Native
+writer. The read stages deliver the selected rows through the exchange.
+A single writer performs the anti join and appends the unmatched rows.
+Existing rows keep their values and stable IDs. Supply distinct source
+keys if you need one new row per key. The statement does not deduplicate
+the source or update matched rows.
+
+### Updating rows on versioned S3
+
+On a published ordinary scalar table with stable row IDs, you can update
+matching rows or update matches and insert new rows in a single commit.
+Use one source row per matching target row.
+
+```sql
+UPDATE lake_lance.sales.records
+SET score = score + 10 WHERE id = 20;
+
+MERGE INTO lake_lance.sales.records t
+USING lake_lance.sales.changes s ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET score = s.score, payload = s.payload
+WHEN NOT MATCHED THEN INSERT (id, score, payload)
+VALUES (s.id, s.score, s.payload);
+```
+
+Each updated row keeps its original logical ID. Only inserted rows consume new
+IDs. The affected count includes both groups. A previous version keeps its
+original values. With a single matched update you can add a match condition.
+When combining an update and an insert, use unconditional actions and a
+versioned source. Ambiguous matches, matched deletes, unpinned inputs and
+changes to the accepted target version fail the write.
+
+An `UPDATE` that matches no rows still publishes a new version of a
+previously published table. This also applies after deleting the last
+row. The visible rows and their logical IDs stay unchanged. A subsequent
+insert consumes fresh IDs, including when a `MERGE` inserts into the
+empty snapshot.
+
+The target must have an exact S3 manifest revision and inline row lineage.
+This path accepts up to 4,096 affected rows per statement, 256 affected
+parent fragments and 1,048,576 physical rows in the parent. The ordinary
+file and metadata limits still apply. A single directly published BIGINT
+B-tree with full coverage is eligible under the [index rules below](#rewriting-rows-after-a-b-tree-build).
+Other indexed tables, vector columns, managed Blobs, realtime tables and
+OSS targets are outside this path.
+
+### Replacing all rows on versioned S3
+
+For an ordinary scalar table, use `INSERT OVERWRITE` with a complete set of
+replacement rows. The catalog checks the exact previous version at commit.
+The new version references only the replacement files. Older versions
+remain readable with `FOR VERSION AS OF`. The SDK assigns new field and row
+IDs even when a replacement has the same business key. An append to the
+replacement preserves these newly allocated IDs. This procedure does not
+apply to indexed datasets, vectors, managed Blobs or realtime event tables.
+
+On both S3 and OSS, a whole-table replacement allocates fresh row IDs.
+Permission to replace an OSS table therefore cannot authorize the engine
+to implement a row-level `DELETE`, `UPDATE` or matched `MERGE` through an
+overwrite. The stable-row `DELETE` path requires versioned S3.
+
+### Managed Blob v2 on S3
+
+Declare a single logical Blob column on a managed, versioned S3 dataset.
+Both properties are required. The two fields of the struct must be named
+`data` and `uri`, in that order. Other struct columns do not acquire Blob
+semantics.
+
+```sql
+CREATE TABLE lake_lance.sales.assets (
+  id BIGINT,
+  payload STRUCT(data VARBINARY, uri VARCHAR)
+) WITH (
+  'lance.blob.managed' = 'true',
+  'lance.blob.column.payload' = 'true'
+);
+
+INSERT INTO lake_lance.sales.assets
+SELECT CAST(101 AS BIGINT), ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR));
+```
+
+Use a plain, unpartitioned `INSERT`. The Worker sends the original Arrow
+values to the official writer. The SDK chooses placement in file format
+2.2. An empty binary value is a present object of length zero. A null
+struct is SQL NULL. A present struct with missing data or an external URI
+is rejected. A failed write does not advance the accepted version.
+
+The table holds at most 4,096 rows on this route. The Worker enforces a
+16 MiB batch limit including Arrow overhead. A statement can stage up to
+16 Arrow objects, 8 MiB each and 16 MiB in total. The existing snapshot,
+staged input and output must each meet their corresponding object and byte
+budgets. Overwrite, row mutations and schema changes are unavailable for
+this profile.
+
+#### Reading a Blob window
+
+Project ordinary columns by name to avoid fetching the media. Use
+`read_blob` for one range on a specific published version. For the first
+row of the example above, the second statement returns `/wA=` for the
+last two bytes.
+
+```sql
+SELECT id FROM lake_lance.sales.assets;
+CALL lake_lance.read_blob('sales.assets', 'payload', 1, 0, 1, 2);
+```
+
+The arguments are the schema-qualified table, column, published version,
+stable row ID, byte offset and byte count. Use integer literals. The
+append-only writer assigns stable IDs from zero in physical write order.
+A stable ID is independent of the business key. Windows may be requested
+in any order. Each call rechecks SELECT permissions, binds the requested
+snapshot and reads at most 65,536 bytes. Row filters and column masks
+prevent a raw media read. A request past the end fails without returning
+partial bytes. The procedure never accepts an object path.
+
+Use offset and count zero to inspect the descriptor without fetching
+payload bytes. A SQL NULL returns `is_null=true`, with `size_bytes` and
+`data_base64` both NULL. An empty object returns `false`, zero and an
+empty string. For a nonempty object, `size_bytes` always reports the
+whole object size and `data_base64` contains only the requested bytes.
+The fourth column, `manifest_sha256`, identifies the accepted manifest.
+Check it before combining windows from separate calls.
+
+The Python client with the Arrow extra checks that identity on every
+read. Resolving a reference fetches metadata. The stream fetches up to
+64 KiB per read and supports seeking without downloading skipped bytes.
+The client must remain open while using a reference.
+
+```python
+ref = client.media_ref(("lake_lance", "sales"), "assets", "payload",
+                       version=1, row_id=0)
+if ref is not None:
+    with ref.open() as stream:
+        stream.seek(1)
+        tail = stream.read(2)
+    assert ref.read_at(1, 2) == tail
+```
+
+#### Reading a sealed OSS publication
+
+The packaged [Coordinator](../../configuration/coordinator.md#signed-dataset-deployment)
+and [Worker](../../configuration/worker.md#private-selected-oss-dataset-reads)
+can serve an explicitly selected retained version of a managed OSS Blob through `read_blob`.
+The deployment must have a sealed original publication
+and a separately verified `OSS_RETAINED_BLOB_READ` role installed for the
+registered Worker. The Worker build must include the OSS reader. The catalog
+URL alone cannot enable this path.
+
+Use the same stable row ID and explicit version arguments as for S3. The
+Coordinator verifies the selected sealed publication, its route, field and
+tenant, and pins a separate read for each window. The enrolled Worker checks
+the manifest and reads the exact object version. A later append does not
+change the selected version. A retired publication, replaced table or changed
+enrolled Worker fails the request. Discard any incomplete output and resolve
+the desired retained version again. This read path does not enable public OSS
+writes or SQL `BLOB_SLICE` on OSS.
+
+#### Copying bytes from a managed object
+
+Use `BLOB_SLICE(column, version, stable_row_id, offset, length)` in a
+single-row `INSERT ... SELECT` to copy a range from the current version
+of the same table and column. For example, suppose version 4 contains a
+96 KiB managed object at stable row ID 3. This statement copies 98,275
+bytes, skipping the first 17 and last 12 bytes.
+
+```sql
+INSERT INTO lake_lance.sales.assets
+SELECT CAST(505 AS BIGINT), BLOB_SLICE('payload', 4, 3, 17, 98275);
+```
+
+To copy the whole value, omit both the offset and length. If the previous
+statement published version 5, this copies all 96 KiB of the original row.
+The server takes the length from the selected value's descriptor, even
+when several values share the same storage object.
+
+```sql
+INSERT INTO lake_lance.sales.assets
+SELECT CAST(606 AS BIGINT), BLOB_SLICE('payload', 5, 3);
+```
+
+Both forms require INSERT on the target and unrestricted SELECT on the
+source field. The server pins the source and verifies the selected bytes
+before publication. Supply columns in table order. Use literals or cast
+literals for the remaining values. A column list, FROM, filters and
+multiple slices are unsupported. The whole value or selected range must
+contain 1 to 67,043,328 bytes (64 MiB minus 64 KiB) and fit within a managed
+value in `_blobs/`. Larger requests fail without truncation. Inline values,
+empty values, NULL, external paths and stale versions are rejected.
+Use `read_blob` to read a small inline value.
+
+
+### Publishing a format-owned B-tree
+
+For a managed, nonempty table on versioned S3, a deployment with the
+[signed producer and independent observer](../../configuration/coordinator.md#signed-dataset-deployment)
+can publish a B-tree on one top-level BIGINT column. Use the exact current
+version of the table. For example, if the published version is 1:
+
+```sql
+CREATE INDEX by_id ON lake.default.records (id) USING BTREE
+WITH ('storage'='format', 'snapshot'='1');
+```
+
+The caller needs ALTER and unrestricted SELECT on the indexed column.
+The connector resolves the field ID from the retained manifest. The producer
+builds against the accepted data objects, and a separate Worker reopens the
+candidate before the catalog advances. This operation requires a bounded
+ordinary source with stable row IDs. Its limits are 8 MiB of source reads,
+8 MiB of index writes, eight index members and 4 MiB of metadata.
+Stale versions, `FORCE`, `IF NOT EXISTS` and extra options are rejected.
+
+This index belongs to the published format snapshot. The generic file-pruning
+index registry does not track it. Publication alone gives no assurance that
+a query used the index.
+
+With the [separate reader grant](../../configuration/coordinator.md#signed-dataset-deployment)
+an ordinary single-source query such as
+`SELECT score FROM lake.default.records WHERE id = 2` can use the B-tree
+when the original read contains a direct BIGINT equality, a BIGINT projection
+and all partitions of the indexed publication. The predicate remains in the
+execution plan. Other predicates and later publications do not inherit the
+index grant. A failure during selected metadata planning fails the query.
+
+### Rewriting rows after a B-tree build
+
+An ordinary S3 `UPDATE` or matched `MERGE` can follow a directly published,
+independently observed B-tree on one BIGINT column. The index must have
+one segment covering every source fragment. The operation rejects
+partial coverage, remapped segments, multiple segments and other index
+types. This capability does not extend to appends or table replacements.
+
+The new version has no active index coverage, including when an update
+matches no rows. The old version keeps its original B-tree and row
+addresses. A query against the new version scans its current data.
+To rebuild the B-tree, issue the same `CREATE INDEX` with the new snapshot
+number. The ordinary build requirements still apply. Fragments with
+inline deletions require compaction before a fresh build.
+
+The new Lance transaction records the original name, field, segment UUID
+and version in `pangrova.invalidated_index`. Operators with access to the
+metadata database can inspect the corresponding publication transitions.
+For example, in PostgreSQL, bind the tenant, catalog, schema and table
+to a prepared query.
+
+```sql
+SELECT indexed_version, invalidated_version, index_name, index_uuid,
+       status, covered_rows
+FROM managed_lance_btree_invalidations
+WHERE tenant_id = $1 AND catalog_name = $2
+  AND schema_name = $3 AND table_name = $4
+ORDER BY invalidated_version;
+```
+
+Each transition reports `INVALIDATED` and zero covered rows for that
+successor version. Rebuilding the same name publishes a new snapshot
+and leaves earlier transitions intact.
+
+### Publishing format-owned search indexes
+
+The [signed search roles](../../configuration/coordinator.md#signed-dataset-deployment)
+can publish one index against a nonempty, stable-ID S3 source. Each example
+uses a separate table whose current snapshot is 1.
+
+```sql
+CREATE INDEX by_body ON lake.default.documents (body) USING INVERTED
+WITH ('storage'='format', 'snapshot'='1');
+
+CREATE INDEX by_embedding ON lake.default.images (embedding) USING VECTOR
+WITH ('storage'='format', 'snapshot'='1');
+```
+
+For ordinary VECTOR tables on versioned S3, CREATE and INSERT use the
+same fixed-size layout. Subsequent INSERTs append to the exact accepted
+manifest. OVERWRITE on these tables is unsupported.
+
+The INVERTED profile uses a VARCHAR field and Lance 15 simple English
+BM25. VECTOR uses IVF_FLAT with L2 distance. The declared FLOAT width,
+query length and signed Worker profile must agree. Each width from 1 to
+4096 requires its own release evidence. The four-component example grants
+no other width. The limits are 8 MiB of source reads, 16 MiB of index
+writes, 16 members, 4 MiB of metadata and 28 MiB for independent observation.
+Publication requires the same privileges and exact snapshot checks as the
+B-tree example. These grants cover publication only.
+
+### Reading a ranked index
+
+An independently enrolled reader can query the current observed S3
+publication. Select the searched field and any required ordinary fields
+directly. Put the score last, order by that score and specify a positive
+literal LIMIT no greater than the indexed row count or 4096.
+
+```sql
+SELECT id, body, lance_bm25(body, 'rarebird') AS _score
+FROM lake.default.documents ORDER BY _score DESC LIMIT 1;
+
+SELECT id, embedding, lance_ivf_flat_l2(embedding, ARRAY[2, 0, 0, 0]) AS _distance
+FROM lake.default.images ORDER BY _distance ASC LIMIT 1;
+```
+
+JDBC, REST, CLI and Python clients can bind the BM25 text as one string
+parameter or bind individual numeric components inside the vector ARRAY.
+The last column carries the similarity score or the squared L2 distance.
+For example, bind the string `rarebird` to `lance_bm25(body, ?)` and
+keep `ORDER BY _score DESC LIMIT 1` in the query.
+
+These ranked reads require a fully qualified source and simple lowercase
+identifiers. Joins, filters, offsets, aliases on physical columns, row
+policies and column masks are rejected. The query fails when the exact
+observed publication, signed profile or matching reader is unavailable.
+
+To verify both generations independently, run the packaged
+`IndependentLancePartitionDatasetE2ETest` with
+`-Dpangrova.e2e.lance.python=/path/to/python` pointing to the
+[official Python SDK environment](../clients/python-acceptance.md)
+with `pylance==15.0.0`. The test reopens the exact object versions and
+checks the index name, type, field, complete fragment coverage, predicate
+plan and row result. The older Java reader can check ordinary rows but
+ignores the version 1 B-tree metadata.
+
+### Deleting rows
+
+For a published ordinary S3 table, use an unqualified BIGINT column and an integer
+literal for equality. For example, the following statement removes all matching
+rows, including duplicate values in different files.
+
+```sql
+DELETE FROM records WHERE score = 20;
+```
+
+Omitting `WHERE` selects every visible row. A selection with no matches keeps
+the current version. The reader resolves stable row IDs from the accepted
+manifest and its exact object revisions. A separate Worker checks the frozen
+transaction and surviving rows before the catalog publishes the new version.
+Earlier snapshots retain their original objects.
+
+A subsequent `INSERT INTO` uses the accepted deletion manifest. It counts
+only visible rows and keeps all previously allocated row IDs reserved,
+including after deleting the entire table contents. For example, after
+the delete above, inserting another row with score 20 makes only that new
+row visible for this score. The original matching rows stay deleted.
+
+This route requires SELECT and DELETE on the same table, without row filters,
+column masks or generated columns. It accepts up to 4,096 physical rows including
+tombstones and 256 data objects within an 8 MiB read grant. It rejects other
+predicates, indexes, overlays, managed Blobs and mutations needing external
+deletion vectors. A rejected operation does not issue a replacement overwrite.
+
+### Changing columns
+
+On an ordinary managed table, change a column type before the first write.
+The catalog checks that the definition is still at version zero and has no
+unresolved write. It replaces the typed declaration, including any FILE, array
+or vector attributes, and records the new schema fingerprint atomically.
+
+```sql
+CREATE TABLE records (id BIGINT, score BIGINT, payload INTEGER);
+ALTER TABLE records ALTER COLUMN payload TYPE BIGINT;
+INSERT INTO records VALUES (1, 10, 100);
+```
+
+After publication, an ordinary managed S3 table can widen a nullable
+`INTEGER` column to `BIGINT` when its single fragment contains one data file,
+1 to 4,096 rows and only ordinary signed INTEGER or BIGINT columns. Both the
+original file and the replacement must fit within 512 KiB. Indexes, deletion
+vectors, other casts and empty published tables are outside this operation.
+Managed Blob and realtime event tables retain their original column types.
+
+```sql
+CREATE TABLE counters (id BIGINT, reading INTEGER);
+INSERT INTO counters VALUES (1, 10);
+ALTER TABLE counters ALTER COLUMN reading TYPE BIGINT;
+INSERT INTO counters VALUES (2, 4294967297);
+```
+
+The replacement file is written under the original transaction identity and
+read back at its exact version before publication. The logical column keeps
+its position and receives a fresh physical field ID. Historical snapshots keep
+the original INTEGER data. Existing row IDs and row addresses are preserved.
+
+For an ordinary managed table on versioned S3, use the current table definition and
+a principal with ALTER and unfiltered, unmasked SELECT on the original user columns.
+The following example continues with the published table above.
+
+```sql
+ALTER TABLE records RENAME COLUMN score TO points;
+ALTER TABLE records DROP COLUMN payload;
+ALTER TABLE records ADD COLUMN quality BIGINT;
+SELECT id, points, quality FROM records;
+```
+
+Each ALTER publishes one new version. Existing rows read NULL for `quality`.
+The original version still exposes `score` and `payload` through `FOR VERSION AS OF`.
+A drop must leave a user column and preserve the original data objects. ADD requires
+the manifest's non-reusable field allocator and accepts no supplied field ID or
+default value. Realtime event tables and managed Blob declarations are excluded.
+
+The Coordinator resolves the original field names and IDs from the accepted manifest
+on a Worker. Another Worker verifies the candidate manifest and transaction before
+the catalog advances the table head. If that observation or the catalog commit is
+unconfirmed, check the accepted version before submitting another statement.
 
 A write commits only after the Native publication barrier returns the accepted manifest.
 An `UNKNOWN` preparation outcome keeps reserved objects for replay rather than reporting a

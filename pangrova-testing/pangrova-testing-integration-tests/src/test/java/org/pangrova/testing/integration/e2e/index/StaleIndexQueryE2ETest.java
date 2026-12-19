@@ -15,7 +15,7 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * E2E tests for STALE index query participation as best-effort filters.
+ * E2E tests for query correctness and catalog visibility while an index is STALE.
  *
  * <p>Validates: Requirements 38.1–38.4
  */
@@ -52,12 +52,12 @@ class StaleIndexQueryE2ETest extends SqlE2ETestBase {
     private String fqn() { return FQN_PREFIX + tableName; }
 
     @Nested
-    @DisplayName("STALE Index Filtering (include_stale=true)")
-    class StaleIndexIncluded {
+    @DisplayName("Filtered query while the index is STALE")
+    class FilteredQueryWhileStale {
 
         @Test
-        @DisplayName("STALE index still filters old splits — partial benefit")
-        void staleIndexFiltering() {
+        @DisplayName("Filtered query returns correct rows while the index is STALE")
+        void filteredQueryWhileStale() {
             sqlRunner.executeDdl("CREATE INDEX idx_stale ON " + fqn()
                     + "(user_id) USING BLOOM_FILTER");
 
@@ -74,12 +74,12 @@ class StaleIndexQueryE2ETest extends SqlE2ETestBase {
     }
 
     @Nested
-    @DisplayName("STALE Index Excluded (include_stale=false)")
-    class StaleIndexExcluded {
+    @DisplayName("Full scan while the index is STALE")
+    class FullScanWhileStale {
 
         @Test
-        @DisplayName("STALE index excluded — all splits retained, correct results")
-        void staleIndexExcluded() {
+        @DisplayName("Full scan returns every row while the index is STALE")
+        void fullScanWhileStale() {
             sqlRunner.executeDdl("CREATE INDEX idx_stale_ex ON " + fqn()
                     + "(user_id) USING BLOOM_FILTER");
 
@@ -92,12 +92,12 @@ class StaleIndexQueryE2ETest extends SqlE2ETestBase {
     }
 
     @Nested
-    @DisplayName("SHOW INDEXES Warning")
-    class ShowIndexesWarning {
+    @DisplayName("SHOW INDEXES while the index is STALE")
+    class ShowIndexesWhileStale {
 
         @Test
-        @DisplayName("SHOW INDEXES shows stale index with warning indicator")
-        void showIndexesStaleWarning() {
+        @DisplayName("SHOW INDEXES still lists the index after it becomes STALE")
+        void showIndexesWhileStale() {
             sqlRunner.executeDdl("CREATE INDEX idx_stale_warn ON " + fqn()
                     + "(user_id) USING BLOOM_FILTER");
 

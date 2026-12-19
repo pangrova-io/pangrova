@@ -171,9 +171,9 @@ final class QueryTerminalNativeFixture implements AutoCloseable {
             assertThat(canonical.getExecutionDrainState())
                     .isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED);
             assertThat(tracker.executionDrainReceipt(report.taskId())).isPresent();
-            assertThat(org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(
+            assertThat(org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(
                     tracker.executionDrainReceipt(report.taskId()).orElseThrow()))
-                    .isEqualTo(org.pangrova.protocol.task.CanonicalTaskAdmissionSeals
+                    .isEqualTo(org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
                             .compactExecutionDrainReceipt(canonical));
             observed.accept(report);
         });

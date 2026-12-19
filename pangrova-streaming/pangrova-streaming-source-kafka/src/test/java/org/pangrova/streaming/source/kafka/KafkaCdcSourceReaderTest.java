@@ -13,6 +13,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.common.exception.SourceUnavailableException;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.source.SourceRecord;
+import org.pangrova.streaming.api.source.CdcBufferBudget;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
 import org.pangrova.streaming.api.source.CdcTraversedPosition;
 
@@ -41,6 +42,28 @@ class KafkaCdcSourceReaderTest {
                 .isEqualTo(InitialOffsetPolicy.EARLIEST);
         assertThat(KafkaCdcSourceReader.initialPolicy(Map.of()))
                 .isEqualTo(InitialOffsetPolicy.LATEST);
+    }
+
+    @Test
+    void admissionAndDataConsumerRequireCommittedTransactionVisibility() {
+        var factory = new KafkaCdcSourceFactory();
+        var required = Map.of("bootstrap.servers", "localhost:9092", "topic", TOPIC);
+        factory.validate(required);
+        factory.validateTaskSource(TOPIC, required);
+        assertThat(KafkaCdcSourceReader.consumerProperties("local", "group", required))
+                .containsEntry(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
+
+        var explicit = new java.util.HashMap<>(required);
+        explicit.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
+        factory.validate(explicit);
+        assertThat(KafkaCdcSourceReader.consumerProperties("local", "group", explicit))
+                .containsEntry(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
+
+        explicit.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_uncommitted");
+        assertThatThrownBy(() -> factory.validate(explicit))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("isolation.level");
+        assertThatThrownBy(() -> KafkaCdcSourceReader.consumerProperties("local", "group", explicit))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("isolation.level");
     }
 
     @Test
@@ -78,7 +101,8 @@ class KafkaCdcSourceReaderTest {
             assertThatThrownBy(() -> expired.rebalance(List.of(FIRST)))
                     .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("history has expired");
             assertThatThrownBy(() -> reader.pollBatch(10, Duration.ZERO))
-                    .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("initial subscription position");
+                    .isInstanceOf(SourceUnavailableException.class)
+                    .hasMessageContaining("initial subscription position");
         }
     }
 
@@ -133,6 +157,32 @@ class KafkaCdcSourceReaderTest {
     }
 
     @Test
+    void completedPartitionsStopConsumingTheSharedPollBudgetUntilNextExactSeek() {
+        var consumer = consumer(0, 10);
+        try (var reader = reader(consumer, InitialOffsetPolicy.EARLIEST)) {
+            reader.seekToOffsets(Map.of(FIRST_OFFSET, 0L, SECOND_OFFSET, 0L));
+            consumer.addRecord(record(0));
+            assertThat(reader.pollBatch(1, Duration.ZERO)).extracting(SourceRecord::offset).containsExactly(0L);
+            reader.pauseCompletedPartitions(List.of(FIRST_OFFSET));
+
+            // The real SDK consumer must not hand the now irrelevant records to the Worker.
+            consumer.addRecord(record(1));
+            consumer.addRecord(record(2));
+            consumer.addRecord(new ConsumerRecord<>(TOPIC, 1, 0L, new byte[]{1}, new byte[]{2}));
+            assertThat(reader.pollBatch(1, Duration.ZERO)).extracting(SourceRecord::partition).containsExactly(1);
+            assertThat(consumer.assignment()).containsExactlyInAnyOrder(FIRST, SECOND);
+            assertThat(consumer.paused()).containsExactly(FIRST);
+            assertThat(consumer.position(FIRST)).isEqualTo(1);
+            assertThat(reader.traversedPositions(List.of(SECOND_OFFSET))).containsExactlyEntriesOf(Map.of(
+                    SECOND_OFFSET, new CdcTraversedPosition(0, 1, 0, 10)));
+
+            reader.seekToOffsets(Map.of(FIRST_OFFSET, 1L, SECOND_OFFSET, 1L));
+            assertThat(consumer.paused()).isEmpty();
+            assertThat(consumer.position(FIRST)).isEqualTo(1);
+        }
+    }
+
+    @Test
     void compactedInteriorHolesAndTruncatedPollSeekBackRemainValid() {
         var consumer = consumer(0, 10);
         try (var reader = reader(consumer, InitialOffsetPolicy.EARLIEST)) {
@@ -150,6 +200,43 @@ class KafkaCdcSourceReaderTest {
             assertThat(consumer.position(FIRST)).isEqualTo(6);
             assertThat(reader.traversedPositions(List.of(FIRST_OFFSET))).containsExactlyEntriesOf(Map.of(
                     FIRST_OFFSET, new CdcTraversedPosition(4, 6, 0, 10)));
+        }
+    }
+
+    @Test
+    void ordinaryLargeRecordsUseBoundedDeliveryPagesWithoutSkippingOffsets() {
+        var consumer = consumer(0, 10);
+        var budget = new CdcBufferBudget(96 * 1024L, 128 * 1024L);
+        var props = KafkaCdcSourceReader.consumerProperties("local", "group", Map.of(
+                ConsumerConfig.FETCH_MAX_BYTES_CONFIG, "1000000",
+                ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG, "65536"), budget);
+        assertThat(props.getProperty(ConsumerConfig.FETCH_MAX_BYTES_CONFIG))
+                .isEqualTo(Long.toString(budget.payloadBytes()));
+        assertThat(props.getProperty(ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG)).isEqualTo("65536");
+
+        byte[] payload = "normal-picture-feature".repeat(3000).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        try (var reader = reader(consumer, InitialOffsetPolicy.EARLIEST)) {
+            reader.seekToOffsets(Map.of(FIRST_OFFSET, 0L));
+            var first = new ConsumerRecord<>(TOPIC, 0, 0L, new byte[]{1}, payload);
+            var second = new ConsumerRecord<>(TOPIC, 0, 1L, new byte[]{2}, payload);
+            consumer.addRecord(first);
+            consumer.addRecord(second);
+            var firstPage = reader.pollBatch(10, budget.payloadBytes(), Duration.ZERO);
+            assertThat(firstPage).singleElement().satisfies(record -> {
+                assertThat(record.offset()).isZero();
+                assertThat(record.value()).isEqualTo(payload);
+                assertThat(record.payloadBytes()).isEqualTo(payload.length + 1L);
+            });
+            assertThat(consumer.position(FIRST)).isOne();
+            assertThat(reader.traversedPositions(List.of(FIRST_OFFSET))).containsExactlyEntriesOf(Map.of(
+                    FIRST_OFFSET, new CdcTraversedPosition(0, 1, 0, 10)));
+
+            // The SDK's MockConsumer has no broker refetch; replay its original unconsumed record.
+            consumer.addRecord(second);
+            assertThat(reader.pollBatch(10, budget.payloadBytes(), Duration.ZERO))
+                    .extracting(SourceRecord::offset).containsExactly(1L);
+            assertThat(reader.traversedPositions(List.of(FIRST_OFFSET))).containsExactlyEntriesOf(Map.of(
+                    FIRST_OFFSET, new CdcTraversedPosition(1, 2, 0, 10)));
         }
     }
 
@@ -192,7 +279,8 @@ class KafkaCdcSourceReaderTest {
             assertThatThrownBy(() -> reader.seekToOffsets(Map.of(FIRST_OFFSET, 2L)))
                     .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("history has expired");
             assertThatThrownBy(() -> reader.pollBatch(10, Duration.ZERO))
-                    .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("assignment is not established");
+                    .isInstanceOf(SourceUnavailableException.class)
+                    .hasMessageContaining("assignment is not established");
             assertThatThrownBy(() -> reader.seekToOffsets(Map.of(FIRST_OFFSET, 11L)))
                     .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("beyond the current log end");
             var unknown = new TopicPartitionOffset(TOPIC, 2);
@@ -226,7 +314,8 @@ class KafkaCdcSourceReaderTest {
             assertThatThrownBy(() -> reader.pollBatch(10, Duration.ZERO))
                     .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("no longer covers");
             assertThatThrownBy(() -> reader.pollBatch(10, Duration.ZERO))
-                    .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("assignment is not established");
+                    .isInstanceOf(SourceUnavailableException.class)
+                    .hasMessageContaining("assignment is not established");
         }
     }
 

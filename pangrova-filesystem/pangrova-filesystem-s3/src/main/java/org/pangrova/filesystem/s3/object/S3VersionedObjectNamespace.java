@@ -1,11 +1,12 @@
 package org.pangrova.filesystem.s3.object;
 
-import org.pangrova.filesystem.api.enums.ObjectNamespaceCreateOutcome;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.VersionedObjectNamespace;
-import org.pangrova.common.enums.PangrovaErrorCode;
-import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.filesystem.api.object.enums.ObjectNamespaceCreateOutcome;
+import org.pangrova.filesystem.s3.client.S3ClientRoutes;
 
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -49,7 +50,7 @@ public final class S3VersionedObjectNamespace implements VersionedObjectNamespac
         java.util.Objects.requireNonNull(client);
         try {
             if (location.baseKey().isEmpty()) throw new IllegalArgumentException("Expected a nonempty namespace");
-            S3SdkClients.requireRoute(client, location.profile());
+            S3ClientRoutes.requireRoute(client, location.profile());
             return new S3VersionedObjectNamespace(client, location);
         } catch (RuntimeException | Error failure) {
             org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, client);

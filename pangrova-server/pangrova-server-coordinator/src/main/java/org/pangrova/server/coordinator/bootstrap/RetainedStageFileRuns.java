@@ -1,0 +1,115 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.coordinator.file.importing.RetainedStageFileIssuer;
+import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
+import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
+import org.pangrova.protocol.catalog.CompactionStageFrames;
+import org.pangrova.protocol.stage.RetainedStageFileExchange;
+import org.pangrova.protocol.stage.RetainedStageFileWindow;
+
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
+
+/** Bounded reverse lookup of the original committed FILE read; does not confer publication or recovery rights. */
+final class RetainedStageFileRuns {
+    private record Run(RetainedStageFileIssuer.Issued issued, RetainedStageFileWindow window,
+            ExactManagedFileReference reference, Runnable requireCurrent, AtomicInteger state) {}
+
+    private final ConcurrentHashMap<UUID, Run> active = new ConcurrentHashMap<>();
+    private final Semaphore slots;
+
+    RetainedStageFileRuns(int maximum) {
+        if (maximum <= 0 || maximum > 1024) throw new IllegalArgumentException("Invalid FILE read capacity");
+        slots = new Semaphore(maximum);
+    }
+
+    RetainedStageFileWindow.Joined dispatch(RetainedStageFileIssuer.Issued issued, ExactManagedFileReference reference,
+            Runnable requireCurrent, Supplier<RetainedStageFileWindow.Joined> transport) {
+        var window = issued.assignment().window(issued.event().context().eventId());
+        var identity = issued.assignment().identity();
+        if (!reference.publicationId().equals(identity.filePublication())
+                || !Sha256Digests.sha256Hex(reference.uri()).equals(identity.locatorSha256())
+                || !reference.object().checksum().equals(identity.contentSha256())
+                || reference.object().size() != identity.revision().sizeBytes()) {
+            throw new IllegalArgumentException("Retained FILE receiver differs from its committed selection");
+        }
+        if (!slots.tryAcquire()) throw new IllegalStateException("Retained FILE reverse control capacity reached");
+        var run = new Run(issued, window, reference, Objects.requireNonNull(requireCurrent), new AtomicInteger());
+        try {
+            if (active.putIfAbsent(window.issuance(), run) != null) {
+                throw new IllegalStateException("The retained FILE task is already dispatched");
+            }
+            var joined = transport.get();
+            joined.require(window);
+            if (run.state().get() != 2) throw new IllegalStateException("No original FILE claim close was observed");
+            requireCurrent.run();
+            return joined;
+        } finally {
+            active.remove(window.issuance(), run);
+            slots.release();
+        }
+    }
+
+    List<CompactionStageControlTransport.Endpoint<?>> endpoints() {
+        return List.of(
+                new CompactionStageControlTransport.Endpoint<>(RetainedStageFileExchange.CLAIM,
+                        RetainedStageFileWindow.class, (peer, window) -> CompactionStageFrames.encode(
+                                claim(peer, window), RetainedStageFileExchange.MAX_BYTES),
+                        RetainedStageFileWindow.MAX_REQUEST_BYTES),
+                new CompactionStageControlTransport.Endpoint<>(RetainedStageFileExchange.CHECK,
+                        RetainedStageFileWindow.class, (peer, window) -> CompactionStageFrames.encode(
+                                check(peer, window), RetainedStageFileExchange.MAX_BYTES),
+                        RetainedStageFileWindow.MAX_REQUEST_BYTES),
+                new CompactionStageControlTransport.Endpoint<>(RetainedStageFileExchange.CLOSE,
+                        RetainedStageFileWindow.class, (peer, window) -> CompactionStageFrames.encode(
+                                close(peer, window), RetainedStageFileExchange.MAX_BYTES),
+                        RetainedStageFileWindow.MAX_REQUEST_BYTES));
+    }
+
+    private RetainedStageFileExchange.Opened claim(IssuedCompactionStages.Peer peer, RetainedStageFileWindow window) {
+        var run = requireOriginal(peer, window);
+        run.requireCurrent().run();
+        if (!run.state().compareAndSet(0, 1) || active.get(window.issuance()) != run) {
+            throw new IllegalStateException("Retained FILE original claim is no longer available");
+        }
+        var assignment = run.issued().assignment();
+        return new RetainedStageFileExchange.Opened(window, assignment.seal().toByteArray(), assignment.identity(),
+                run.reference().uri(), run.reference().mimeType());
+    }
+
+    private RetainedStageFileExchange.Acknowledged check(
+            IssuedCompactionStages.Peer peer, RetainedStageFileWindow window) {
+        var run = requireOriginal(peer, window);
+        run.requireCurrent().run();
+        if (run.state().get() != 1 || active.get(window.issuance()) != run) {
+            throw new IllegalStateException("Retained FILE original claim has exited");
+        }
+        return new RetainedStageFileExchange.Acknowledged(window);
+    }
+
+    private RetainedStageFileExchange.Acknowledged close(
+            IssuedCompactionStages.Peer peer, RetainedStageFileWindow window) {
+        var run = requireOriginal(peer, window);
+        // Exit only: revocation must prevent new reads, not prevent the same original Worker from closing.
+        if (!run.state().compareAndSet(1, 2) && run.state().get() != 2) {
+            throw new IllegalStateException("No original retained FILE claim to close");
+        }
+        return new RetainedStageFileExchange.Acknowledged(window);
+    }
+
+    private Run requireOriginal(IssuedCompactionStages.Peer peer, RetainedStageFileWindow window) {
+        var run = active.get(window.issuance());
+        if (run == null || !run.window().equals(window) || !run.issued().event().workerId().equals(peer.id())
+                || !run.issued().assignment().seal().getAttempt().getWorkerExecutionIdentity()
+                        .equals(peer.identity().toProto())) {
+            throw new IllegalArgumentException("Retained FILE request differs from its originally assigned Worker");
+        }
+        return run;
+    }
+}

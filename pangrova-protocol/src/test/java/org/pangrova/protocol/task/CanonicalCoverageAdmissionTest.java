@@ -1,5 +1,9 @@
 package org.pangrova.protocol.task;
 
+import org.pangrova.protocol.catalog.WorkerTerminalTaskReports;
+
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
+
 import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 
 import static org.assertj.core.api.Assertions.assertThat;

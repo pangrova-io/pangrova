@@ -77,7 +77,7 @@ final class JournalManagedSourceReadRoots {
                 || write.catalogRevision() != source.revision()
                 || !write.targetTable().equals(source.schema() + "." + source.table())
                 || write.baseSnapshotId() != source.snapshot()
-                || !write.objectLocation().startsWith(source.tableRoot() + "/")) {
+                || write.locations().stream().anyMatch(uri -> !uri.startsWith(source.tableRoot() + "/"))) {
             throw new IllegalArgumentException("Expected the sole original Paimon write parent");
         }
     }

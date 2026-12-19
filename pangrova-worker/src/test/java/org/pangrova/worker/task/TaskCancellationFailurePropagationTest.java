@@ -16,7 +16,7 @@ class TaskCancellationFailurePropagationTest {
             var request = runtime.valuesRequest(false);
             var info = tasks.preparePending(request);
             var manager = tasks.manager();
-            var seal = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(request);
+            var seal = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request);
             var release = new java.util.concurrent.FutureTask<Void>(() -> {
                 manager.releaseTaskExecutor(info.taskId());
                 return null;
@@ -51,7 +51,7 @@ class TaskCancellationFailurePropagationTest {
             var request = runtime.valuesRequest(false);
             var info = tasks.preparePending(request);
             var manager = tasks.manager();
-            var seal = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(request);
+            var seal = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request);
             byte[] actual = runtime.executor().releaseTask(info.executorHandle()).orElseThrow();
             try {
                 assertThatThrownBy(() -> manager.sealAdmission(seal))

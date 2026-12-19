@@ -41,19 +41,19 @@ class StateEnumUniquenessPropertyTest {
             "pangrova-streaming-api:CdcWatermarkState",
             "pangrova-common:DatasetVersionState", // Public immutable SDK observation.
             "pangrova-common:StageImportState", // Public immutable SDK observation.
-            "pangrova-streaming-pipeline:CdcBatchPublicationState",
+            // SDK read copy of the engine lifecycle; pangrova-common imports nothing, so the wire text is
+            // pinned by QueryLifecycleWireContractTest instead of a shared enum.
+            "pangrova-common:QueryLifecycleState",
             "pangrova-coordination-control:ScheduledTaskState",
             "pangrova-scheduler-api:HealthState",
             "pangrova-worker:TaskState",
+            "pangrova-worker:NativeRuntimeState", // process-local JNI runtime teardown lifecycle
             // One-shot local assembly admission/cleanup phases, not distributed Worker health or task state.
             "pangrova-worker:WorkerBootstrapState",
             "pangrova-shuffle-pangrova:ProducerStreamState",
             "pangrova-shuffle-pangrova:TaskEgressState",
-            "pangrova-operations:DdlJobState",
             "pangrova-metadata-api:CatalogState",
-            "pangrova-streaming-pipeline:WatermarkState",
             "pangrova-security-api:TenantStatus",
-            "pangrova-coordination-control:SplitRetryState",
             "pangrova-connector-api:ConnectorHealthStatus",
             "pangrova-observability-api:StatusCode",  // trace outcome, not query/task lifecycle
             "pangrova-planner:ValidationStatus",
@@ -65,9 +65,7 @@ class StateEnumUniquenessPropertyTest {
             "pangrova-semantic:SemanticViewValidationState",
             "pangrova-ai-control:EvaluationRunState",
             "pangrova-connector-api:ClusteringState",
-            "pangrova-coordination-control:ReclusterJobState",  // data recluster lifecycle
             "pangrova-streaming-api:CdcCommitState",  // CDC two-phase commit coordinator (Req 10.6)
-            "pangrova-operations:JfrState",  // JFR profiling lifecycle
             "pangrova-indexing-lifecycle:IndexFileReadStatus",  // index file read result status
             "pangrova-persistence-indexing-api:IndexSchemaEvolutionState",
             "pangrova-persistence-generation-api:SnapshotPinState",
@@ -77,7 +75,15 @@ class StateEnumUniquenessPropertyTest {
             "pangrova-materialization-api:PinState",
             "pangrova-materialization-api:ScheduleState",
             "pangrova-shuffle-service:ShuffleAllocationState",
-            "pangrova-testing-benchmark:PerformanceRegressionStatus"
+            "pangrova-testing-benchmark:PerformanceRegressionStatus",
+            // Module-owned physical maintenance/topology observations, not distributed query lifecycles.
+            "pangrova-coordination-control:DomainStatus",
+            "pangrova-coordination-control:PurgeState",
+            "pangrova-coordination-control:Status",
+            "pangrova-coordination-control:TransactionState",
+            "pangrova-persistence-indexing-api:MappingRetirementState",
+            "pangrova-protocol:LanceBlobRetirementState",
+            "pangrova-table:ExecutionState"
     );
 
     private static final java.util.regex.Pattern STATE_TERM =

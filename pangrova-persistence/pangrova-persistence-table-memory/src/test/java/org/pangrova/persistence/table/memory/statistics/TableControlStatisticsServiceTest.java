@@ -186,6 +186,11 @@ class TableControlStatisticsServiceTest {
             }
 
             @Override
+            public java.util.List<TableControlRecord> listAfter(java.util.Optional<UUID> after, int limit) {
+                return delegate.listAfter(after, limit);
+            }
+
+            @Override
             public void save(TableControlRecord value) {
                 delegate.save(value);
             }

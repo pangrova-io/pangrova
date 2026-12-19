@@ -16,9 +16,13 @@ only restates the Dynamic Table-specific SQL and scheduling surface.
 The execution path is implemented, but independent Native and distributed
 qualification remains open. Exact retained-source execution currently requires
 the constrained original FULL path: one Iceberg source, no base generation,
-and matching requester and definer. Ordinary held source pins without complete
-physical acquisition and execution-drain evidence remain retained; an
-unavailable release proof is not a physical-cleanup receipt.
+and matching requester and definer. Qualified single-source ordinary FULL targets
+on a provider with an ordinary hold observer record their original physical
+selection and first SDK acquisition before execution, receive the ordinary
+source-hold drain receipt in the original positive retirement transaction, and
+are physically released only after that receipt and a positive provider release
+observation. Other ordinary held source-pin rows without complete evidence
+remain retained; an unavailable release proof is not a physical-cleanup receipt.
 
 ![Dynamic table refresh: trigger, plan, execute, publish, and record with explicit attempt state](../../website/static/img/diagrams/refresh-flow.svg)
 
@@ -82,11 +86,14 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
 - `REFRESH_MODE = SNAPSHOT` selects full recomputation.
 - `REFRESH_MODE = AUTO` persists incremental mode. It never degrades to full
   behind the user's back: creation or refresh fails closed unless a registered
-  incremental strategy applies to the definition. Append-only and partition
-  replacement are registered; partition replacement requires a partition-aligned
-  definition and a connector-proven change set. Affected-key and CDC strategies
-  are not registered and are rejected rather than approximated.
-- `REFRESH_MODE = CDC`, `WAREHOUSE`, and `WITH` properties are rejected.
+  incremental strategy applies to the definition. Append-only, partition
+  replacement, affected-key, and snapshot CDC are registered. Partition
+  replacement requires a partition-aligned definition and a connector-proven
+  change set; affected-key and snapshot CDC require an exact single-source
+  Iceberg grouping aggregate on an official JDBC catalog with local
+  HadoopFileIO and declared required identifier fields.
+- `REFRESH_MODE = CDC` selects the snapshot CDC strategy for the same qualified
+  grouping aggregate; `WAREHOUSE` and `WITH` properties are rejected.
 - For scheduled tables, `SUSPEND` pauses scheduling and rejects explicit refreshes
   until `RESUME`. It does not remove the published head: both existing and new
   direct SQL readers use the same committed generation with their own reader
@@ -98,9 +105,20 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
 
 ## Refresh guarantees
 
+A full refresh can publish an empty generation from an Iceberg table that has
+never had a data snapshot. The Coordinator pins the connector's empty-state
+identity and checks it in both the candidate schema plan and the protected
+INSERT. A first commit or table replacement that changes either selection
+rejects the refresh. Once the selected read is bound, later appends cannot
+enter that generation. The Worker commits an empty candidate with a real
+manifest, and subsequent rows become visible only after another refresh.
+An empty identity cannot serve as an incremental snapshot boundary.
+
 - The definition revision, its captured session defaults, and the definer
   identity are immutable; a later refresh re-plans the stored definition under
-  the same authority.
+  the same authority. The candidate schema and Native INSERT use those same
+  defaults. An unqualified source resolves in the definition schema, not the
+  caller's current schema when they issue `ALTER ... REFRESH`.
 - An attempt belongs to one query execution. A retry with the same command
   identity reconciles the reserved attempt instead of launching native work
   again, and a settled attempt returns its original commit evidence.
@@ -116,10 +134,13 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
   check that distinction.
 - Ambiguous execution retains its already acquired original source holds and
   base reader. Existing synchronous pre-dispatch and confirmed successful
-  execution release paths are unchanged. The ordinary source-pin recovery rows
-  lack complete original physical acquisition and execution-drain membership;
-  the automatic sweeper therefore retains them regardless of age or logical
-  terminal state. This intentionally over-retains unresolved crash leftovers
+  execution release paths are unchanged. Qualified ordinary FULL target holds
+  on an observing provider (`evidence_contract = 1`) persist their selected
+  physical identity, first positive acquisition and original execution drain
+  receipt before the automatic sweeper observes their release; the sweeper
+  records the positive release observation and never infers release from age,
+  expiry or a logical terminal state. Legacy or unobserved ordinary source-pin
+  rows lack complete acquisition and drain membership and remain retained
   until exact recovery authority is qualified. No historical receipt is inferred.
 - A materialization definition never rewrites recursively through another
   published materialization; dependency revisions form an acyclic graph
@@ -127,12 +148,23 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
 
 ## Operational notes
 
+Scheduled refreshes run on the bounded refresh executor. Each one enters
+ordinary query admission under its stored definer and tenant, obtains a
+journaled execution grant and advances to planning before CTAS dispatch.
+The scheduler waits for publication before settling the lease. A tenant
+mismatch, rejected admission or failed write cannot acknowledge a refresh.
+
 `SHOW` and `DESCRIBE` report the published revision, refresh strategy, schedule
 state, target lag, and published generation. The maintenance tick is
-leader-gated. Scheduled refreshes run on a dedicated executor, independently
+leader-gated. Scheduled refreshes claim independent due schedules in a bounded pool
+(four concurrent callbacks by default, including queued admissions), independently
 of the control-plane executor that processes attempt reconciliation, source-pin
-sweeping, and GC in that order. A due claim returns the persisted schedule row
-from its versioned update, including database timestamp precision. The ordinary
+sweeping, and GC in that order. A new callback rechecks the elected epoch before
+its claim and before refresh admission. If leadership ends after claiming but
+before entry, the existing lease remains for ordinary expiry and replay; no
+refresh outcome is invented. Shutdown seals admission and joins entered callbacks.
+A due claim returns the persisted schedule row from its versioned update,
+including database timestamp precision. The ordinary
 sweeper has no eligible holds without positive original authority; the original retained-read release lifecycle
 remains distinct and exact. Recovery resumes from the published head rather
 than treating a process timeout as a release receipt.
@@ -141,9 +173,37 @@ The scheduler distinguishes that callback outcome from durable schedule
 settlement and reports a lost claim without recording success, backoff or
 deferral for the stale lease. Reclaiming the same due window reuses its command
 identity and reconciles any already-published generation.
-The reconciliation scan reads each attempt together with its persisted commit
-evidence. Attempts without evidence remain eligible for reconciliation; an
-expired execution lease does not discard evidence already recorded by a writer.
+The reconciliation scan visits at most 64 active attempt IDs per maintenance tick,
+including live or otherwise ineligible rows, before reading exact commit evidence
+for eligible attempts. V291 persists an immutable-ID sweep cursor and upper bound;
+a failure on one attempt cannot indefinitely prevent later attempts from being
+visited. A restarted Coordinator resumes the acknowledged cursor, and an incomplete
+page can be reobserved. The cursor is scheduling state only: existing execution
+fences, exact publication evidence, recovery probes and original physical drain
+obligations remain authoritative. Attempts without evidence remain eligible for
+reconciliation under the existing recovery conditions; an expired execution lease
+does not discard evidence already recorded by a writer.
+
+### Distributed recovery scheduler
+
+The `MaterializationRecoveryScheduler` wraps the `MaterializationReconciler` with
+a recovery-pass entry point and cross-node Worker failure detection. It is
+designed for leader-coordinator invocation; role wiring remains separate. It provides:
+
+- **Reconciliation pass**: uses one authoritative repository observation to recover
+  attempts left unsettled by crashes or lost acknowledgements.
+- **Cross-node failure detection**: identifies BUILDING attempts whose execution
+  anchor is no longer live (Worker crashed mid-refresh) and surfaces them for
+  reconciliation rather than waiting for the grace period.
+- **Quarantine recovery**: live-anchor quarantined attempts are eligible after the
+  configured grace period; dead-anchor attempts are eligible immediately.
+
+The scheduler reports outcomes through `DistributedRecoveryReport`, which combines
+the standard reconciliation counters (examined, adopted, superseded, abandoned,
+quarantined, failed) with dead-worker detection counts. Recovery never re-runs the
+data plane: an attempt with exact evidence is published under a fresh fence; an
+attempt proven uncommitted is abandoned; ambiguous outcomes remain quarantined for
+the next pass.
 
 Validation that needs a real catalog and native workers runs through the
 Docker-based end-to-end suite in CI; unit and JDBC integration tests cover the
@@ -165,8 +225,9 @@ services. A provider JAR lists one public factory per algorithm in
 Each factory supplies its API version, persisted `RefreshKind` and a thread-safe, resource-free strategy.
 A registry validates versions and unique kinds before constructing strategies, checks each product against
 the declared kind and strategy ID, and shares it across its SQL handlers. FULL is required to create
-the initial generation. The bundled provider also implements APPEND_ONLY and PARTITION_REPLACE.
-AFFECTED_KEY and CDC have persisted kind identifiers but no registered strategy.
+the initial generation. The bundled provider also implements APPEND_ONLY, PARTITION_REPLACE,
+AFFECTED_KEY and snapshot CDC; keyed strategies require exact retained Iceberg snapshots on a
+qualified JDBC catalog deployment.
 
 A pinned incremental strategy must be installed and supported by the planned definition. For automatic
 incremental refresh the kernel tries partition replacement before append-only, independently of provider
@@ -189,16 +250,25 @@ both endpoints even for an empty change interval. Existing completed v2 and v3
 receipts are retained; unfinished legacy plans must be replanned because they
 lack physical identity evidence. Identity DECIMAL partitions retain exact SQL
 precision, including values wider than BIGINT.
-A private Iceberg affected-key proof now demonstrates a narrower endpoint
-comparison: exact versioned physical snapshot tokens, independent retained
-pins, required unique top-level identifier fields, a bounded primitive
-Parquet schema and position deletes with complete physical row counts. It
+The Iceberg affected-key and snapshot CDC proofs compare exact versioned
+physical snapshot tokens, independent retained pins, required unique top-level
+identifier fields, a bounded primitive Parquet schema and position deletes
+with complete physical row counts. It
 compares both retained logical states, including old and new grouping keys
 for a changed identifier, and excludes physical-only compaction from the
 change set. Its canonical evidence binds the source, tenant, shape, exact
 endpoints and typed grouping values. Missing history, duplicate identifiers,
 equality deletes and exceeded proof bounds are rejected. Existing numeric
 snapshot tokens remain unchanged; they cannot authorize this proof.
+
+When an affected-key or snapshot CDC strategy is admitted, the refresh attempt
+passes its planned aggregate column mapping to the catalog's connector. The
+proof uses directly exposed **source** grouping columns, not projection aliases.
+A missing or different grouping, mismatched retained endpoint, or unsupported
+per-source capability stops planning before SQL execution. Both strategies are
+registered and qualified through the public Native CTAS path for exact
+single-source Iceberg grouping aggregates on official JDBC catalogs with local
+HadoopFileIO and declared required identifier fields.
 
 All change-set verification now receives the two actual retained endpoint
 values from the attempt, not only a serialized plan. The connector checks
@@ -212,8 +282,9 @@ to exact physical freshness evidence.
 Local SDK tests compare the complete row multiset from a fresh pinned target
 with base plus interval append (Iceberg and Paimon), and with an Iceberg
 partition replacement assembled from the proven affected partition membership.
-They preserve duplicates, removed partitions and unchanged partitions. The
-private proofs do not qualify Native dispatch or add another public strategy.
+They preserve duplicates, removed partitions and unchanged partitions. These
+proofs back the registered AFFECTED_KEY and snapshot CDC strategies through the
+ordinary protected INSERT and Native CTAS route.
 The publication status query now reads its exact canonical source vector and
 checks its stored hash in the same PostgreSQL snapshot as the visible head.
 An explicit authenticated definer-only observation reuses the same
@@ -249,8 +320,8 @@ A local integration oracle independently reads the retained Iceberg target
 through the existing split and page source, executes the generated SQL in
 PostgreSQL, and compares each result with a fresh aggregate. It covers
 group moves, other unchanged contributors to the moved-to group, nullable
-keys, quoted text, older selected targets and physical compaction. It
-does not qualify Native execution or durable materialization publication.
+keys, quoted text, older selected targets and physical compaction. The same comparison is exercised through the public SQL Native CTAS path and
+durable materialization publication.
 Native scan classification now distinguishes append intervals from target
 snapshots. The private INSERT-input evidence uses the actual protected
 TableModify input, including target coercions, not a separately reparsed
@@ -286,8 +357,8 @@ control epoch, without changing the public read-only session fence. Split
 planning uses the retained identity and does not use index or latest fallback.
 The private local control-plane test covers this path, including the original
 owner in a real canonical task request. It does not run a Native Worker.
-The same internal admission now qualifies an unregistered affected-key
-control-plane cohort. It accepts only the original requesting definer with
+The same internal admission now qualifies the affected-key control-plane
+cohort. It accepts only the original requesting definer with
 actual retained target, before and previously published physical-base SDK holds.
 Both the initial selected read plan and the original durable admission verify
 the typed membership and exact physical reads. Non-empty membership scans
@@ -296,8 +367,8 @@ base while the before/target proof is still independently verified. The local
 fixture exercises real protected INSERT compilation, SDK allocation, original
 V199 admission before scheduler write-context publication, canonical task
 owner, and historical replay rejection. Later source and base commits remain
-outside the selected physical read scope. This is control-plane evidence,
-not Native query execution or a public strategy activation.
+outside the selected physical read scope. This control-plane admission feeds the qualified Native CTAS route for the
+public strategy.
 The durable retained-read lifecycle supports two exact member sets.
 The single-source Iceberg FULL shape reserves only the original TARGET,
 including its canonical planner relation key; it has no base and does not
@@ -310,7 +381,12 @@ I/O; only the exact non-expiring retained snapshot and selected physical
 identity can confirm HELD. Uncertain acquisitions are not synthesized from
 later observations. When present, the existing protected base reader and
 generation row serialize collection. The ordinary automatic source-pin sweeper
-cannot release these role-owned inputs.
+cannot release these role-owned inputs. Qualified ordinary target holds use
+their own V309/V355 evidence lifecycle: reservation records the original
+selected physical identity, acquisition records the first positive SDK
+observation, original execution retirement writes the drain receipt, and the
+sweeper releases and records a positive provider observation only after that
+receipt exists.
 
 The existing V199 admission enrolls the complete original held set and live
 Coordinator work reservation before the first actual task issuance. The FULL
@@ -336,8 +412,9 @@ Dynamic Table (including Continuous Query), no upstream materialization, and
 the connector's explicitly supported original release authority. The first
 cohort is the official JDBC Iceberg catalog with local HadoopFileIO; Hadoop
 catalog and other storage cohorts keep their existing ordinary route.
-The planner does not use the internal exact-token path for incremental or
-Materialized View plans. A retained FULL attempt requires the original
+The planner uses the internal exact-token path for original retained FULL and
+for incremental Iceberg grouping aggregates (affected-key and snapshot CDC);
+Materialized View plans remain ordinary numeric plans. A retained FULL attempt requires the original
 requesting definer; a scheduled execution carries the same registered query
 authority. The V203/V205 TARGET record, admission and release remain the sole
 retained owner evidence. Independent Native scheduled-refresh, read and release
@@ -355,13 +432,14 @@ affected-key membership. Nonempty membership consumes exact target and base
 snapshot scans; empty membership consumes only the original base, but all three
 physical holds still require positive drain and release. Ordinary immutable
 snapshot fences cannot be substituted with an append-range reading the same
-upper snapshot. Real Native/cloud execution and typed APPEND interval
-admission remain separately unqualified.
+upper snapshot. Cloud execution requires separate qualification.
 Row filters or column masks remain excluded until affected keys can be proven
-under the same policy transformations. Affected-key and CDC remain unregistered.
+under the same policy transformations. Affected-key and CDC are registered for
+qualified exact single-source Iceberg grouping aggregates; other sources fail
+closed before execution.
 
 V228 extends the original retained execution to single-source Iceberg
-`APPEND_ONLY` only in the private control-plane qualification. Source TARGET
+`APPEND_ONLY`. Source TARGET
 and BEFORE are both actual held SDK identities; the BASE_PHYSICAL member is
 the previous published output snapshot. The protected definition must still
 be a replay-safe projection/filter of that exact source, checked by the
@@ -381,12 +459,29 @@ an older data sequence and must not silently disappear. Missing intervening
 history, changed definition/policy/schema, mismatched physical identity or
 unqualified scope rejects the refresh rather than binding a later snapshot.
 The same original three-member enrollment, positive execution drain and SDK
-release receipts are required before releasing the base reader. No public
-Native incremental dispatch or real multi-Worker/cloud execution is qualified
-by these local SDK/PostgreSQL fixtures.
+release receipts are required before releasing the base reader.
+
+For an explicit incremental refresh, first publish the FULL base. Use
+`ALTER DYNAMIC TABLE catalog_name.schema_name.table_name SET REFRESH_MODE = INCREMENTAL INCREMENTAL_STRATEGY = APPEND_ONLY`
+or select `PARTITION_REPLACE` for an eligible identity partition. After the
+source advances, run `ALTER DYNAMIC TABLE catalog_name.schema_name.table_name REFRESH`.
+The schema check and the protected INSERT resolve the quoted logical base
+in the UNION ALL branches under the admitted publication. The planner keeps
+the logical identity for authorization and the physical generation for the
+scan. It preserves duplicate rows, aliases and set-level ordering and limits.
+The local packaged SQL checks cover a single Worker with PostgreSQL and
+Iceberg. Multi-Worker and cloud deployments require separate qualification.
 
 The elected Coordinator's existing materialization maintenance loop also
-processes original V204-positive retained-read releases. It shares the
+processes original V204-positive retained-read releases. Each generation GC
+pass removes at most 1,024 expired query-lease rows, separately from physical
+generation collection; refresh-attempt reader pins are never removed by this
+expiry sweep. The existing generation collector visits at most 16 ordered
+metadata pages (at most 1,024 potential collection rows per page), subject to
+the configured collection count. A durable cursor advances even through protected
+rows or ordinary failed drops; it revisits them next sweep. Every physical drop
+still uses the original retention, reference, ledger and collection checks.
+The maintenance log distinguishes visited rows from eligible generations. It shares the
 existing per-tick capacity with ordinary source-pin reclamation (alternating
 the extra slot for an odd capacity). The retained member cursor is bounded
 and advances past a failed member, wrapping on a later tick. Pending pages

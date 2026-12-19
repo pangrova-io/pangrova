@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <arrow/status.h>
 #include <folly/futures/Future.h>
 
 #include "engine/executor/driver/TaskFailureReporter.h"
@@ -26,6 +27,7 @@
 #include "engine/shuffle/ShufflePartitionAccumulator.h"
 #include "engine/velox/plan/ShuffleOutputSpec.h"
 #include "engine/velox/runner/BuildKeyRanges.h"
+#include "engine/velox/runner/TaskSpillDirectory.h"
 #include "engine/result/ResultColumnType.h"
 #include "pangrova/protocol/v2/result.pb.h"
 #include "velox/common/memory/Memory.h"
@@ -44,6 +46,8 @@ namespace pangrova::result {
 class ResultPayloadProducer;
 class ResultPayloadQueue;
 }
+
+namespace pangrova::lance { class SelectedLanceTaskFactory; }
 
 namespace pangrova::velox {
 
@@ -114,6 +118,8 @@ struct VeloxTaskRunnerConfig {
   // P0-VELOX-2: Per-task memory limit from Java-side ResourceLimit.
   // When > 0, used as createTaskPool max_bytes instead of totalMemory().
   int64_t max_memory_bytes = 0;
+  // Never sourced from session settings or network task fields.
+  std::shared_ptr<const lance::SelectedLanceTaskFactory> selected_lance_task;
 
   // Session properties from TaskRequest, forwarded to Velox connector configs.
   std::unordered_map<std::string, std::string> session_properties;
@@ -248,6 +254,7 @@ class VeloxTaskRunner
   // successful terminal state. A failed flush must leave the stream abortable.
   void finalizeShuffleOutput();
   bool commitResultOutput();
+  void abortResultOutput(const arrow::Status& failure);
   void failResultOutput(const std::string& failure);
 
   void cleanup();
@@ -260,6 +267,8 @@ class VeloxTaskRunner
   void releaseTaskAndWaitForDeletion();
 
  private:
+  void closeSpillDirectory();
+
   // Completion handler invoked from startAsync() continuation.
   // Checks task state and sets finished_/error_message_ accordingly.
   // Called on Velox's internal executor thread — must be thread-safe.
@@ -272,6 +281,8 @@ class VeloxTaskRunner
   std::atomic<uint64_t> index_splits_skipped_{0};
   std::unordered_map<std::string, std::vector<split::SplitConfig>>
       scan_split_overrides_;
+  // Owned scratch must outlive the runner's reference to its Velox task.
+  std::unique_ptr<TaskSpillDirectory> spill_directory_;
   std::shared_ptr<facebook::velox::exec::Task> velox_task_;
   pangrova::executor::OutputQueue* output_queue_;
   pangrova::shuffle::SerializedShuffleQueue* shuffle_queue_{nullptr};

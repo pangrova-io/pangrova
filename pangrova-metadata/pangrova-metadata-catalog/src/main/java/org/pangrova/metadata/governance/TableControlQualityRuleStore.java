@@ -35,6 +35,24 @@ public final class TableControlQualityRuleStore implements QualityRuleStore {
     }
 
     @Override
+    public void createRule(DataQualityRule rule) {
+        storage.createRule(requireAssignable(rule));
+    }
+
+    @Override
+    public boolean deleteRule(DataQualityRule selected) {
+        return storage.deleteRule(requireAssignable(selected));
+    }
+
+    private DataQualityRule requireAssignable(DataQualityRule rule) {
+        var current = tables.requireAssignableTable(rule.catalogName(), rule.schemaName(), rule.tableName());
+        if (rule.tableId() == null || !current.tableId().equals(rule.tableId())) {
+            throw new AccessDeniedException("Quality rule belongs to a replaced table identity");
+        }
+        return at(rule, current);
+    }
+
+    @Override
     public Optional<DataQualityRule> getRule(long ruleId) {
         return storage.getRule(ruleId).map(rule -> {
             if (rule.tableId() == null && !rule.enabled()) return rule;
@@ -66,6 +84,30 @@ public final class TableControlQualityRuleStore implements QualityRuleStore {
             tables.requireCurrentCatalog(record, "Quality schedule read");
             return java.util.stream.Stream.of(at(rule, record));
         }).toList();
+    }
+
+    @Override
+    public long schedulingHorizon() {
+        return storage.schedulingHorizon();
+    }
+
+    @Override
+    public SchedulePage schedulingPage(long after, long through, int limit) {
+        var page = storage.schedulingPage(after, through, limit);
+        var resolved = new java.util.ArrayList<DataQualityRule>();
+        for (var rule : page.rules()) {
+            if (!rule.enabled() || rule.schedule() == null || rule.schedule().isBlank()) {
+                // A durable disabled/unset binding only cancels its timer and grants no read.
+                resolved.add(rule);
+            } else {
+                try {
+                    resolved.add(at(rule, current(rule.tableId(), true)));
+                } catch (AccessDeniedException notCurrent) {
+                    // Still observed in this page. Do not confuse failed authority with an absent rule.
+                }
+            }
+        }
+        return new SchedulePage(page.lastVisited(), page.observedIds(), resolved);
     }
 
     @Override

@@ -15,4 +15,7 @@ public interface WriteCommitOutbox {
 
     /** Acknowledges an exact COMMITTED declaration with no generated columns, never a generated build. */
     void acknowledgeNoDeferredWork(String commitFingerprint);
+
+    /** Acknowledges the same COMMITTED generated write only with its actual joined Native output proof. */
+    void acknowledgeSynchronousGeneratedWrite(String commitFingerprint);
 }

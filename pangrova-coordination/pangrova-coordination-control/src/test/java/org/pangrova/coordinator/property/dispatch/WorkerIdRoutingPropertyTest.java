@@ -60,13 +60,7 @@ class WorkerIdRoutingPropertyTest {
     }
 
     private static WorkerInfo buildWorker(String workerId, String host, int resultPort) {
-        return new WorkerInfo(
-                workerId, host, 8080, 9090, resultPort,
-                HealthState.ACTIVE, MemoryPressure.NONE, 0.1, 0,
-                4L * 1024 * 1024 * 1024, Instant.now(), 1.0,
-                "default", 2, null, List.of(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(workerId));
+        return new WorkerInfo(workerId, host, 8080, 9090, resultPort, HealthState.ACTIVE, MemoryPressure.NONE, 0.1, 0, 4L * 1024 * 1024 * 1024, Instant.now(), 1.0, "default", 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(workerId));
     }
 
     record WorkerPair(WorkerInfo worker1, WorkerInfo worker2) {}

@@ -132,17 +132,33 @@ final class FileTransferDeadline extends FilterInputStream {
         reservation.finishDelivery();
     }
 
+    /** Both cleanup steps must run before the terminal read outcome is made visible to other callers. */
+    private Throwable closeTransport() {
+        Throwable alarmFailure = null;
+        var scheduled = alarm.getAndSet(null);
+        try {
+            if (scheduled != null) scheduled.cancel(false);
+        } catch (RuntimeException | Error failure) {
+            alarmFailure = failure;
+        }
+        try {
+            in.close();
+            return alarmFailure;
+        } catch (IOException | RuntimeException | Error failure) {
+            if (alarmFailure == null || alarmFailure == failure) return failure;
+            if (alarmFailure instanceof Error && !(failure instanceof Error)) {
+                alarmFailure.addSuppressed(failure);
+                return alarmFailure;
+            }
+            failure.addSuppressed(alarmFailure);
+            return failure;
+        }
+    }
+
     @Override
     public void close() throws IOException {
         if (closing.compareAndSet(false, true)) {
-            var scheduled = alarm.getAndSet(null);
-            if (scheduled != null) scheduled.cancel(false);
-            Throwable failure = null;
-            try {
-                in.close();
-            } catch (IOException | RuntimeException | Error closeFailure) {
-                failure = closeFailure;
-            }
+            Throwable failure = closeTransport();
             owner.released(this, failure);
             if (failure == null) reservation.close();
             else reservation.failedCleanup(failure);

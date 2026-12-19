@@ -41,7 +41,7 @@ struct Header final {
 };
 
 struct IndexEntry final {
-  std::string first_term;
+  std::string_view first_term;
   uint64_t file_offset;
 };
 
@@ -169,8 +169,10 @@ void writeTerm(
   writeU64(output, frequency);
 }
 
-void writeIndex(std::ostream& output, const std::vector<IndexEntry>& entries) {
+void writeIndex(std::ostream& output, std::span<const IndexEntry> entries,
+    const std::function<void()>& checkpoint) {
   for (const auto& entry : entries) {
+    checkpoint();
     writeU32(output, static_cast<uint32_t>(entry.first_term.size()));
     output.write(
         entry.first_term.data(),
@@ -184,9 +186,9 @@ void finalizeFile(
     uint64_t document_count,
     uint64_t total_document_length,
     uint64_t term_count,
-    const std::vector<IndexEntry>& index) {
+    std::span<const IndexEntry> index, const std::function<void()>& checkpoint) {
   const uint64_t index_offset = streamOffset(output, "index offset");
-  writeIndex(output, index);
+  writeIndex(output, index, checkpoint);
   output.seekp(0, std::ios::beg);
   writeHeader(
       output, document_count, total_document_length, term_count,
@@ -438,18 +440,38 @@ void Bm25CorpusStats::writeShard(
     throw std::invalid_argument("BM25 statistics shard is outside safe bounds");
   }
   std::sort(document_frequencies.begin(), document_frequencies.end());
-  std::ofstream output(path, std::ios::binary | std::ios::trunc);
+  auto& owner = resource::standaloneHeapResource();
+  resource::OwnerVector<std::pair<std::string_view, uint64_t>> views(&owner);
+  views.reserve(document_frequencies.size());
+  for (const auto& [term, frequency] : document_frequencies) views.emplace_back(term, frequency);
+  writeSortedShard(path, document_count, total_document_length, views, owner, [] {});
+}
+
+void Bm25CorpusStats::writeSortedShard(const std::string& path, uint64_t document_count,
+    uint64_t total_document_length,
+    std::span<const std::pair<std::string_view, uint64_t>> document_frequencies,
+    resource::OwnerMemoryResource& owner, const std::function<void()>& checkpoint) {
+  if (document_count == 0 ||
+      document_frequencies.size() > std::numeric_limits<uint32_t>::max()) {
+    throw std::invalid_argument("BM25 statistics shard is outside safe bounds");
+  }
+  checkpoint();
+  resource::OwnerVector<char> stream_buffer(kMergeStreamBufferBytes, &owner);
+  std::ofstream output;
+  output.rdbuf()->pubsetbuf(stream_buffer.data(), stream_buffer.size());
+  output.open(path, std::ios::binary | std::ios::trunc);
   if (!output) {
     throw std::runtime_error("Cannot create BM25 statistics shard: " + path);
   }
   writeHeader(output, document_count, total_document_length,
               document_frequencies.size(), 0, 0);
-  std::vector<IndexEntry> index;
+  resource::OwnerVector<IndexEntry> index(&owner);
   index.reserve(expectedBlockCount(document_frequencies.size()));
-  std::string previous;
+  std::string_view previous;
   uint64_t ordinal = 0;
   for (const auto& [term, frequency] : document_frequencies) {
-    if ((!previous.empty() && term == previous) || frequency == 0 ||
+    if ((ordinal % 4096) == 0) checkpoint();
+    if ((!previous.empty() && term <= previous) || frequency == 0 ||
         frequency > document_count) {
       throw std::invalid_argument("BM25 statistics shard contains an invalid term");
     }
@@ -462,7 +484,12 @@ void Bm25CorpusStats::writeShard(
   }
   finalizeFile(
       output, document_count, total_document_length,
-      document_frequencies.size(), index);
+      document_frequencies.size(), index, checkpoint);
+  output.close();
+  if (!output) {
+    throw std::runtime_error("Cannot close indexed BM25 statistics");
+  }
+  checkpoint();
 }
 
 void Bm25CorpusStats::mergeSortedShards(

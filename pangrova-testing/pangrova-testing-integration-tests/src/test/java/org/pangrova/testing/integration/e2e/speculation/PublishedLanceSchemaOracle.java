@@ -1,0 +1,647 @@
+package org.pangrova.testing.integration.e2e.speculation;
+
+import com.lancedb.lance.Dataset;
+import com.lancedb.lance.ReadOptions;
+import com.lancedb.lance.ipc.ScanOptions;
+import com.lancedb.lance.schema.LanceField;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.VarCharVector;
+import org.apache.arrow.vector.complex.StructVector;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
+import org.pangrova.testing.integration.control.file.FrozenStagePublicationAssertions;
+import software.amazon.awssdk.services.s3.S3Client;
+
+import java.math.BigInteger;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import javax.sql.DataSource;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Reopens the CLI's original S3 revisions in an independent Java SDK without running the product reader. */
+final class PublishedLanceSchemaOracle {
+    private static final long LIMIT = 8L << 20;
+
+    private PublishedLanceSchemaOracle() {}
+
+    static void verify(DataSource database, String catalog, long before, S3Client s3, Path root) throws Exception {
+        var original = read(database, catalog, before, s3, root, List.of("id", "score", "payload"));
+        var renamed = read(database, catalog, before + 1, s3, root, List.of("id", "points", "payload"));
+        var dropped = read(database, catalog, before + 2, s3, root, List.of("id", "points"));
+        var added = read(database, catalog, before + 3, s3, root, List.of("id", "points", "quality"));
+        var names = List.of("id", "points", "quality");
+        var appended = read(database, catalog, before + 4, s3, root, names, true);
+        assertThat(appended).isEqualTo(added);
+        verifyTransactions(database, catalog, before, before + 4, s3);
+        assertThat(renamed).isEqualTo(original);
+        assertThat(dropped).isEqualTo(original.subList(0, 2));
+        assertThat(added.subList(0, 2)).isEqualTo(dropped);
+        assertThat(added.get(2)).isGreaterThan(java.util.Collections.max(original));
+    }
+
+    private record Identity(long stable, long address) {}
+
+    static void verifyWidening(DataSource db, String catalog, long original, S3Client s3, Path parent)
+            throws Exception {
+        var identities = new java.util.HashMap<Long, Identity>();
+        List<Integer> oldIds = List.of();
+        List<Integer> newIds = List.of();
+        for (int offset = 0; offset <= 2; offset++) {
+            long version = original + offset;
+            var root = Files.createDirectory(parent.resolve(Long.toString(version)));
+            copySnapshot(db, catalog, version, s3, root);
+            try (var allocator = new RootAllocator(32L << 20);
+                    var dataset = Dataset.open(allocator, root.toString(),
+                            new ReadOptions.Builder().setVersion(Math.toIntExact(version)).build());
+                    var scan = dataset.newScan(new ScanOptions.Builder().columns(List.of("id", "score"))
+                            .withRowId(true).withRowAddress(true).batchSize(2).build());
+                    var batches = scan.scanBatches()) {
+                assertThat(dataset.version()).isEqualTo(version);
+                var fields = dataset.getLanceSchema().fields();
+                assertThat(fields).extracting(LanceField::getName).containsExactly("id", "score");
+                var ids = fields.stream().map(LanceField::getId).toList();
+                if (offset == 0) {
+                    oldIds = ids;
+                } else if (offset == 1) {
+                    newIds = ids;
+                    assertThat(ids.get(0)).isEqualTo(oldIds.get(0));
+                    assertThat(ids.get(1)).isGreaterThan(java.util.Collections.max(oldIds));
+                } else {
+                    assertThat(ids).isEqualTo(newIds);
+                }
+                var seen = new java.util.HashSet<Long>();
+                while (batches.loadNextBatch()) {
+                    var batch = batches.getVectorSchemaRoot();
+                    var scores = batch.getVector("score");
+                    assertThat(scores.getField().getType()).isEqualTo(
+                            new org.apache.arrow.vector.types.pojo.ArrowType.Int(offset == 0 ? 32 : 64, true));
+                    for (int row = 0; row < batch.getRowCount(); row++) {
+                        var key = (Long) batch.getVector("id").getObject(row);
+                        assertThat(seen.add(key)).isTrue();
+                        var identity = new Identity((Long) batch.getVector("_rowid").getObject(row),
+                                (Long) batch.getVector("_rowaddr").getObject(row));
+                        if (offset == 0 || key == 4L) {
+                            assertThat(identities.values()).doesNotContain(identity);
+                            assertThat(identities.put(key, identity)).isNull();
+                        } else {
+                            assertThat(identity).isEqualTo(identities.get(key));
+                        }
+                        if (key == 2L) {
+                            assertThat(scores.isNull(row)).isTrue();
+                        } else {
+                            long value = ((Number) scores.getObject(row)).longValue();
+                            long expected = key == 1L ? -2147483647L : key == 3L ? 2147483647L : 4294967297L;
+                            assertThat(value).isEqualTo(expected);
+                        }
+                    }
+                }
+                assertThat(seen).containsExactlyInAnyOrderElementsOf(
+                        offset == 2 ? List.of(1L, 2L, 3L, 4L) : List.of(1L, 2L, 3L));
+            }
+        }
+        assertThat(identities.values()).extracting(Identity::stable).doesNotHaveDuplicates();
+        assertThat(identities.values()).extracting(Identity::address).doesNotHaveDuplicates();
+        verifyTransactions(db, catalog, original, original + 2, s3);
+    }
+
+    record BtreeSnapshot(Path manifest, LanceBtreeRowsOracle.Snapshot contents) {
+        Map<Long, LanceBtreeRowsOracle.Row> rows() { return contents.rows(); }
+
+        long address(long key) {
+            var address = contents.addresses().get(key);
+            if (address == null) throw new IllegalArgumentException("Missing physical BTree probe key: " + key);
+            return address;
+        }
+    }
+
+    static BtreeSnapshot observeBtree(DataSource database, String catalog, long version, S3Client s3,
+            Path parent, boolean indexed, Map<Long, Long> expectedScores, long probeId) throws Exception {
+        long probeScore = Objects.requireNonNull(expectedScores.get(probeId), "BTree probe must select a known row");
+        var root = Files.createDirectory(parent.resolve(Long.toString(version)));
+        copySnapshot(database, catalog, version, s3, root);
+        var observed = LanceBtreeRowsOracle.readSnapshot(root, version, expectedScores);
+        // Java SDK 0.39 does not enumerate the Lance 15 scalar index. Check both generations
+        // with the pinned independent SDK, including fragment coverage and the executed predicate.
+        var python = System.getProperty("pangrova.e2e.lance.python", "python3");
+        var report = parent.resolve("btree-" + version + ".log");
+        var process = new ProcessBuilder(python, "-I", "-c", """
+                import lance, sys
+                assert lance.__version__ == "15.0.0"
+                ds = lance.dataset(sys.argv[1])
+                assert ds.version == int(sys.argv[2])
+                indexed = sys.argv[3] == "true"
+                indices = ds.list_indices()
+                assert len(indices) == int(indexed), indices
+                if indexed:
+                    index, = indices
+                    assert (index["name"], index["type"], index["fields"]) == ("by_id", "BTree", ["id"]), index
+                    assert set(index["fragment_ids"]) == {f.fragment_id for f in ds.get_fragments()}
+                probe_id, probe_score = int(sys.argv[4]), int(sys.argv[5])
+                scan = ds.scanner(columns=["score"], filter=f"id = {probe_id}")
+                plan = scan.explain_plan(True)
+                assert ("ScalarIndexQuery:" in plan) == indexed, plan
+                assert scan.to_table().to_pylist() == [{"score": probe_score}]
+                print("BTREE_FRAGMENT_COUNT", len(ds.get_fragments()))
+                print("Lance SDK", lance.__version__, plan)
+                """, root.toString(), Long.toString(version), Boolean.toString(indexed),
+                Long.toString(probeId), Long.toString(probeScore))
+                .redirectErrorStream(true).redirectOutput(report.toFile()).start();
+        return new BtreeSnapshot(checkedManifest(root, report, process, indexed), observed);
+    }
+
+    static Path verifySearch(DataSource database, String catalog, long version, S3Client s3,
+            Path parent, int dimensions, boolean indexed) throws Exception {
+        var root = Files.createDirectory(parent.resolve(Long.toString(version)));
+        copySnapshot(database, catalog, version, s3, root);
+        var python = System.getProperty("pangrova.e2e.lance.python", "python3");
+        var report = parent.resolve("search-" + version + ".log");
+        var process = new ProcessBuilder(python, "-I", "-c", """
+                import lance, sys
+                assert lance.__version__ == "15.0.0"
+                ds = lance.dataset(sys.argv[1])
+                assert ds.version == int(sys.argv[2])
+                width, indexed = int(sys.argv[3]), sys.argv[4] == "true"
+                vector = width > 0
+                field = "embedding" if vector else "body"
+                expected = {i: ([float(i)] + [0.] * (width - 1) if vector else
+                                ("rarebird" if i == 2 else "common")) for i in range(1, 17)}
+                rows = ds.to_table().to_pylist()
+                assert len(rows) == len(expected) and {r["id"]: r[field] for r in rows} == expected, rows
+                indices = ds.list_indices()
+                assert len(indices) == int(indexed), indices
+                if indexed:
+                    index, = indices
+                    assert index["name"] == "by_field" and index["fields"] == [field], index
+                    assert index["type"] == ("IVF_FLAT" if vector else "Inverted"), index
+                    assert set(index["fragment_ids"]) == {f.fragment_id for f in ds.get_fragments()}
+                    if vector:
+                        scan = ds.scanner(columns=["id", "_distance"],
+                            nearest={"column":field, "q":expected[2], "k":1, "nprobes":1})
+                    else:
+                        scan = ds.scanner(columns=["id", "_score"],
+                            full_text_query={"query":"rarebird", "columns":[field]}, limit=1)
+                    plan = scan.explain_plan(True)
+                    assert ("ANNSubIndex: name=by_field" if vector else "MatchQuery: column=body") in plan, plan
+                    hit, = scan.to_table().to_pylist()
+                    assert hit["id"] == 2 and (hit["_distance"] == 0 if vector else hit["_score"] > 0), hit
+                    print("Lance SDK", lance.__version__, index, plan, hit)
+                    print("score=" + str(hit["_distance" if vector else "_score"]))
+                """, root.toString(), Long.toString(version), Integer.toString(dimensions), Boolean.toString(indexed))
+                .redirectErrorStream(true).redirectOutput(report.toFile()).start();
+        return checkedManifest(root, report, process, indexed);
+    }
+
+    private static Path checkedManifest(Path root, Path report, Process process, boolean indexed) throws Exception {
+        try {
+            assertThat(process.waitFor(60, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            var evidence = Files.readString(report);
+            assertThat(process.exitValue()).as("%s", evidence).isZero();
+            org.slf4j.LoggerFactory.getLogger(PublishedLanceSchemaOracle.class).info("{}", evidence);
+        } finally {
+            if (process.isAlive()) process.destroyForcibly().waitFor();
+        }
+        if (indexed) {
+            try (var paths = Files.walk(root.resolve("_indices"))) {
+                assertThat(paths.filter(Files::isRegularFile).count()).isPositive();
+            }
+        }
+        try (var manifests = Files.list(root.resolve("_versions"))) {
+            var files = manifests.toList();
+            assertThat(files).hasSize(1);
+            return files.get(0);
+        }
+    }
+
+    static void verifyOriginalMediaHold(DataSource db, String parent, String execution) throws Exception {
+        var owner = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(execution);
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT released_at FROM managed_source_retained_snapshot_pins
+                WHERE fingerprint=? AND owner_namespace=? AND owner_generation=? AND owner_attempt=?
+                """)) {
+            query.setString(1, parent);
+            query.setString(2, owner.indexId());
+            query.setInt(3, owner.generation());
+            query.setString(4, owner.attemptId());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getTimestamp(1)).isNotNull();
+                assertThat(row.next()).isFalse();
+            }
+        }
+        var entry = OriginalBlobAdmissionEvidence.read(db, execution);
+        var scope = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
+                .decode(entry.authorizationScope());
+        assertThat(scope.permissions()).anyMatch(permission ->
+                permission.readMode() == org.pangrova.security.api.enums.AuthorizedReadMode.RAW_READ
+                && permission.privilege() == org.pangrova.security.api.enums.Privilege.SELECT
+                && permission.columns().equals(java.util.Set.of("payload")));
+    }
+
+    static void verifyBlob(DataSource database, String catalog, S3Client s3, Path parent) throws Exception {
+        String destination = System.getenv("PANGROVA_LANCE_BLOB_ORACLE_ROOT");
+        var output = destination == null ? parent : Files.createDirectory(Path.of(destination));
+        for (long version = 1; version <= 6; version++) {
+            copySnapshot(database, catalog, version, s3, Files.createDirectory(output.resolve(Long.toString(version))));
+        }
+        verifyTransactions(database, catalog, 1, 6, s3);
+        try (var connection = database.getConnection(); var query = connection.prepareStatement("""
+                SELECT parent.fingerprint,child.execution_id FROM managed_source_publications parent
+                JOIN managed_source_publications child USING(catalog_name,schema_name,table_name)
+                WHERE parent.catalog_name=? AND parent.schema_name='default' AND parent.table_name='records'
+                    AND parent.published_version IN (4,5) AND child.published_version=parent.published_version+1
+                    AND parent.state='ACCEPTED' AND child.state='ACCEPTED'
+                ORDER BY parent.published_version
+                """)) {
+            query.setString(1, catalog);
+            try (var rows = query.executeQuery()) {
+                for (int copy = 0; copy < 2; copy++) {
+                    assertThat(rows.next()).isTrue();
+                    verifyOriginalMediaHold(database, rows.getString(1), rows.getString(2));
+                }
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
+    static void requireNoUnacceptedBlobStage(DataSource database, String catalog, int last) throws Exception {
+        try (var connection = database.getConnection(); var query = connection.prepareStatement("""
+                SELECT p.state,p.published_version,p.row_count,
+                    (SELECT count(*) FROM managed_lance_blob_stage_members m
+                       WHERE m.fingerprint=p.fingerprint AND m.role='MEDIA' AND m.state='VERIFIED') AS media
+                FROM managed_source_publications p
+                WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name='records'
+                ORDER BY p.published_version
+                """)) {
+            query.setString(1, catalog);
+            try (var rows = query.executeQuery()) {
+                for (long version = 1; version <= last; version++) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getString("state")).isEqualTo("ACCEPTED");
+                    assertThat(rows.getLong("published_version")).isEqualTo(version);
+                    assertThat(rows.getLong("row_count")).isEqualTo(version);
+                    if (version >= 4) assertThat(rows.getLong("media")).isPositive();
+                    else assertThat(rows.getLong("media")).isZero();
+                }
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
+    static Map<Long, Long> mergeRows(DataSource database, String catalog, long version, S3Client s3, Path parent)
+            throws Exception {
+        var root = Files.createDirectory(parent.resolve(Long.toString(version)));
+        copySnapshot(database, catalog, version, s3, root);
+        var identities = new java.util.HashMap<Long, Long>();
+        try (var allocator = new RootAllocator(32L << 20);
+                var dataset = Dataset.open(allocator, root.toString(),
+                        new ReadOptions.Builder().setVersion(Math.toIntExact(version)).build());
+                var scan = dataset.newScan(new ScanOptions.Builder().columns(List.of("id", "score", "payload"))
+                        .withRowId(true).batchSize(2).build());
+                var batches = scan.scanBatches()) {
+            assertThat(dataset.version()).isEqualTo(version);
+            while (batches.loadNextBatch()) {
+                var batch = batches.getVectorSchemaRoot();
+                var ids = (org.apache.arrow.vector.UInt8Vector) batch.getVector("_rowid");
+                for (int row = 0; row < batch.getRowCount(); row++) {
+                    long key = (long) batch.getVector("id").getObject(row);
+                    assertThat(batch.getVector("score").getObject(row)).isEqualTo(key * 10);
+                    assertThat(batch.getVector("payload").getObject(row)).isEqualTo(key * 100);
+                    assertThat(ids.isNull(row)).isFalse();
+                    assertThat(identities.put(key, ids.get(row))).isNull();
+                }
+            }
+        }
+        assertThat(identities.values()).doesNotHaveDuplicates();
+        return Map.copyOf(identities);
+    }
+
+    static void verifyReplacements(DataSource database, String catalog, long before, S3Client s3, Path parent)
+            throws Exception {
+        for (long version = before; version <= before + 7; version++) {
+            var root = Files.createDirectory(parent.resolve(Long.toString(version)));
+            copySnapshot(database, catalog, version, s3, root);
+        }
+        var report = parent.resolve("replacements.log");
+        var python = System.getProperty("pangrova.e2e.lance.python", "python3");
+        var process = new ProcessBuilder(python, "-I", "-c", """
+                import lance, sys
+                from pathlib import Path
+                assert lance.__version__ == "15.0.0"
+                lineage, previous, expected = {}, {}, {}
+                changes = [
+                    {10: (1, 100), 20: (2, 200), 30: (3, 300)},
+                    {20: (12, 200)},
+                    {20: (22, 222), 40: (44, 444)},
+                    {20: (44, 222), 40: (88, 444)},
+                    {10: None},
+                    {30: (9, 300)},
+                    {50: (5, 500)},
+                    {120: (22, 222), 140: (44, 444)},
+                ]
+                for i, delta in enumerate(changes):
+                    version = int(sys.argv[2]) + i
+                    ds = lance.dataset(str(Path(sys.argv[1]) / str(version)))
+                    assert ds.version == version
+                    rows = ds.scanner(columns=["id", "score", "payload"], with_row_id=True,
+                                      with_row_address=True).to_table().to_pylist()
+                    for key, value in delta.items():
+                        if value is None:
+                            del expected[key]
+                        else:
+                            expected[key] = value
+                    assert len(rows) == ds.count_rows() == len(expected), rows
+                    assert {r["id"]: (r["score"], r["payload"]) for r in rows} == expected, rows
+                    addresses = {r["id"]: r["_rowaddr"] for r in rows}
+                    assert len(set(addresses.values())) == len(expected) and None not in addresses.values(), rows
+                    for row in rows:
+                        key, identity = row["id"], row["_rowid"]
+                        assert identity is not None and lineage.setdefault(key, identity) == identity, rows
+                        if key in previous:
+                            assert (previous[key] != addresses[key]) == (key in delta), (previous, addresses)
+                    assert len(set(lineage.values())) == len(lineage), lineage
+                    previous = addresses
+                    print("Lance SDK", lance.__version__, "version", version, "identities", lineage, addresses)
+                """, parent.toString(), Long.toString(before))
+                .redirectErrorStream(true).redirectOutput(report.toFile()).start();
+        checkedManifest(parent.resolve(Long.toString(before + 7)), report, process, false);
+    }
+
+    static void verifyDeletion(DataSource database, String catalog, long before, S3Client s3, Path parent)
+            throws Exception {
+        assertThat(before).isOne();
+        // Java SDK 0.39 cannot decode Lance 15's inline deletion flag (524288).
+        // Export unchanged SDK inputs for the independent Rust SDK consumer.
+        String destination = System.getenv("PANGROVA_LANCE_DELETE_ORACLE_ROOT");
+        var output = destination == null ? parent : Files.createDirectory(Path.of(destination));
+        for (long version = before; version <= before + 9; version++) {
+            var root = Files.createDirectory(output.resolve(Long.toString(version)));
+            copySnapshot(database, catalog, version, s3, root);
+        }
+        // Independently check the original stable identities through the Java SDK as well.
+        try (var allocator = new RootAllocator(32L << 20);
+                var dataset = Dataset.open(allocator, output.resolve("1").toString(),
+                        new ReadOptions.Builder().setVersion(1).build());
+                var scan = dataset.newScan(new ScanOptions.Builder().columns(List.of("id"))
+                        .withRowId(true).batchSize(2).build());
+                var batches = scan.scanBatches()) {
+            var keys = new java.util.HashMap<Long, Long>();
+            while (batches.loadNextBatch()) {
+                var batch = batches.getVectorSchemaRoot();
+                var ids = (org.apache.arrow.vector.UInt8Vector) batch.getVector("_rowid");
+                for (int row = 0; row < batch.getRowCount(); row++) {
+                    long key = (long) batch.getVector("id").getObject(row);
+                    assertThat(ids.isNull(row)).isFalse();
+                    assertThat(keys.put(key, ids.get(row))).isNull();
+                }
+            }
+            assertThat(keys.keySet()).containsExactlyInAnyOrder(101L, 205L, 303L, 409L);
+            assertThat(keys.values()).doesNotHaveDuplicates();
+        }
+        verifyTransactions(database, catalog, before, before + 9, s3);
+        verifyReplacement(database, catalog, before + 8);
+    }
+
+    private static void verifyReplacement(DataSource database, String catalog, long version) throws Exception {
+        try (var connection = database.getConnection(); var query = connection.prepareStatement("""
+                SELECT p.fingerprint, p.inherited_membership, b.published_version AS read_version,
+                    m.receipt_fingerprint, p.row_count, w.write_mode, w.base_snapshot_id
+                FROM managed_source_publications p
+                JOIN managed_source_exact_closure_intents ci ON ci.fingerprint=p.fingerprint
+                JOIN managed_source_publications b ON b.fingerprint=ci.base_membership
+                    AND b.table_id=p.table_id AND b.state='ACCEPTED' AND b.dataset_uri=p.dataset_uri
+                JOIN managed_source_exact_closure_members m ON m.fingerprint=p.fingerprint
+                JOIN write_commit_receipts w ON w.commit_fingerprint=p.fingerprint AND w.query_id=p.execution_id
+                WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name='records'
+                    AND p.published_version=? AND p.state='ACCEPTED' AND w.state='COMMITTED'
+                """)) {
+            query.setString(1, catalog);
+            query.setLong(2, version);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString("write_mode")).isEqualTo("OVERWRITE");
+                assertThat(rows.getLong("read_version")).isEqualTo(version - 1);
+                assertThat(rows.getLong("base_snapshot_id")).isEqualTo(version - 1);
+                assertThat(rows.getObject("inherited_membership")).isNull();
+                assertThat(rows.getString("receipt_fingerprint")).isEqualTo(rows.getString("fingerprint"));
+                assertThat(rows.getLong("row_count")).isOne();
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
+    private static void verifyTransactions(DataSource database, String catalog, long before, long last, S3Client s3)
+            throws Exception {
+        try (var connection = database.getConnection(); var statement = connection.prepareStatement("""
+                WITH published AS (
+                    SELECT p.published_version,p.fingerprint,p.execution_id,p.dataset_uri,
+                        p.exact_revision_scope_sha256,s.invocation_id,s.response_sha256
+                    FROM managed_source_publications p
+                    JOIN managed_source_exact_closure_seals s USING(fingerprint)
+                    WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name='records'
+                        AND p.published_version BETWEEN ? AND ? AND p.state='ACCEPTED'
+                )
+                SELECT p.published_version,p.invocation_id,m.transaction_object_key,m.transaction_version_id,
+                    m.transaction_size,m.transaction_sha256
+                FROM published p JOIN managed_source_mutation_preparations m USING(fingerprint,execution_id,invocation_id)
+                WHERE m.transaction_provider='S3' AND m.response_bytes IS NOT NULL
+                    AND m.response_sha256=p.response_sha256
+                UNION ALL
+                SELECT p.published_version,p.invocation_id,t.object_key,t.object_version,t.bytes,encode(t.sha256,'hex')
+                FROM published p JOIN write_commit_reserved_objects t USING(fingerprint)
+                WHERE t.uri=p.dataset_uri||'/'||ordinary_final_transaction_relative(p.fingerprint)
+                    AND t.provider='S3' AND t.storage_scope=p.exact_revision_scope_sha256 AND t.state='VERIFIED'
+                UNION ALL
+                SELECT p.published_version,p.invocation_id,t.object_key,t.version_id,t.bytes,t.sha256
+                FROM published p JOIN managed_lance_blob_stages b USING(fingerprint,invocation_id)
+                JOIN managed_lance_blob_stage_members t USING(fingerprint)
+                WHERE t.role='TRANSACTION' AND t.provider='S3' AND t.scope_sha256=p.exact_revision_scope_sha256
+                    AND t.state='VERIFIED' AND sha256(b.retirement_bytes)=p.response_sha256
+                ORDER BY published_version
+                """)) {
+            statement.setString(1, catalog);
+            statement.setLong(2, before);
+            statement.setLong(3, last);
+            try (var rows = statement.executeQuery()) {
+                for (long version = before; version <= last; version++) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getLong("published_version")).isEqualTo(version);
+                    String key = rows.getString("transaction_object_key");
+                    String revision = rows.getString("transaction_version_id");
+                    long size = rows.getLong("transaction_size");
+                    assertThat(size).isBetween(1L, LIMIT);
+                    try (var object = s3.getObject(r -> r.bucket("fixture-bucket").key(key).versionId(revision))) {
+                        assertThat(object.response().versionId()).isEqualTo(revision);
+                        var bytes = object.readNBytes(Math.toIntExact(size) + 1);
+                        assertThat(bytes).hasSize(Math.toIntExact(size));
+                        String digest = Sha256Digests.sha256Hex(bytes);
+                        assertThat(digest).isEqualTo(rows.getString("transaction_sha256"));
+                        org.slf4j.LoggerFactory.getLogger(PublishedLanceSchemaOracle.class)
+                                .info("Lance invocation={} transaction={}", rows.getString("invocation_id"), digest);
+                    }
+                }
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
+    private static List<Integer> read(DataSource database, String catalog, long version, S3Client s3,
+            Path parent, List<String> names) throws Exception {
+        return read(database, catalog, version, s3, parent, names, false);
+    }
+
+    private static List<Integer> read(DataSource database, String catalog, long version, S3Client s3,
+            Path parent, List<String> names, boolean appended) throws Exception {
+        var root = Files.createDirectory(parent.resolve(Long.toString(version)));
+        copySnapshot(database, catalog, version, s3, root);
+        try (var allocator = new RootAllocator(32L << 20);
+                var dataset = Dataset.open(allocator, root.toString(),
+                        new ReadOptions.Builder().setVersion(Math.toIntExact(version)).build());
+                var scan = dataset.newScan(new ScanOptions.Builder().columns(names).batchSize(2).build());
+                var batches = scan.scanBatches()) {
+            assertThat(dataset.version()).isEqualTo(version);
+            var fields = dataset.getLanceSchema().fields();
+            assertThat(fields).extracting(LanceField::getName).containsExactlyElementsOf(names);
+            var seen = new java.util.HashSet<Long>();
+            while (batches.loadNextBatch()) {
+                var batch = batches.getVectorSchemaRoot();
+                for (int row = 0; row < batch.getRowCount(); row++) {
+                    var id = (Long) batch.getVector(0).getObject(row);
+                    assertThat(seen.add(id)).isTrue();
+                    assertThat(batch.getVector(1).getObject(row)).isEqualTo(id == 1L ? 10L : 22L);
+                    if (names.contains("payload")) {
+                        assertThat(batch.getVector("payload").getObject(row)).isEqualTo(4_294_967_297L);
+                    }
+                    if (names.contains("quality")) {
+                        assertThat(batch.getVector("quality").getObject(row)).isEqualTo(id == 1L ? null : 202L);
+                    }
+                }
+            }
+            assertThat(seen).containsExactlyInAnyOrderElementsOf(appended ? List.of(1L, 2L) : List.of(1L));
+            return fields.stream().map(LanceField::getId).toList();
+        }
+    }
+
+    private record SnapshotTarget(String catalog, String table, String bucket, String fingerprint) {}
+
+    static void verifyStageFile(DataSource database, String catalog, String table, String column,
+            IndependentStageStorage storage, Path root, FrozenStagePublicationAssertions.Published publication)
+            throws Exception {
+        var target = new SnapshotTarget(catalog, table, storage.managedBucket(), publication.fingerprint());
+        long version = publication.version();
+        copySnapshot(database, target, version, storage.objects(), Files.createDirectory(root));
+        assertThat(publication.sources()).hasSize(1);
+        var source = publication.sources().get(0);
+        try (var allocator = new RootAllocator(32L << 20);
+                var dataset = Dataset.open(allocator, root.toString(),
+                        new ReadOptions.Builder().setVersion(Math.toIntExact(version)).build());
+                var scan = dataset.newScan(new ScanOptions.Builder().columns(List.of(column)).batchSize(1).build());
+                var batches = scan.scanBatches()) {
+            assertThat(dataset.version()).isEqualTo(version);
+            int rows = 0;
+            while (batches.loadNextBatch()) {
+                var batch = batches.getVectorSchemaRoot();
+                if (batch.getRowCount() == 0) continue;
+                assertThat(batch.getRowCount()).isEqualTo(1);
+                assertThat(++rows).as("one FILE row in the accepted snapshot").isEqualTo(1);
+                var file = (StructVector) batch.getVector(column);
+                assertThat(file.isNull(0)).isFalse();
+                var reference = ExactManagedFileReference.parse(
+                        file.getChild("uri", VarCharVector.class).getObject(0).toString(),
+                        file.getChild("mime_type", VarCharVector.class).getObject(0).toString(),
+                        file.getChild("size", BigIntVector.class).get(0),
+                        file.getChild("checksum", VarCharVector.class).getObject(0).toString());
+                assertThat(Sha256Digests.sha256Hex(reference.uri()))
+                        .as("published FILE locator matches its original frozen binding")
+                        .isEqualTo(source.locatorSha256());
+                assertThat(reference.mimeType()).isEqualTo("application/octet-stream");
+                assertThat(reference.object().size()).isEqualTo(source.bytes());
+                assertThat(reference.object().checksum()).isEqualTo(source.contentSha256());
+            }
+            assertThat(rows).isEqualTo(1);
+        }
+    }
+
+    static String sdkManifestPath(long version) {
+        var reverse = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE).subtract(BigInteger.valueOf(version));
+        return String.format(Locale.ROOT, "_versions/%020d.manifest", reverse);
+    }
+
+    private static void copySnapshot(DataSource database, String catalog, long version,
+            S3Client s3, Path root) throws Exception {
+        copySnapshot(database, new SnapshotTarget(catalog, "records", "fixture-bucket", null), version, s3, root);
+    }
+
+    private static void copySnapshot(DataSource database, SnapshotTarget target, long version,
+            S3Client s3, Path root) throws Exception {
+        try (var connection = database.getConnection(); var query = connection.prepareStatement("""
+                WITH published AS (
+                    SELECT p.fingerprint,p.manifest_relative_path,p.manifest_sha256,p.execution_id,s.data_count
+                    FROM managed_source_publications p JOIN managed_source_exact_closure_seals s USING(fingerprint)
+                    WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name=?
+                        AND p.published_version=? AND p.state='ACCEPTED' AND p.naming_scheme='V2'
+                        AND (CAST(? AS text) IS NULL OR p.fingerprint=?)
+                ), members AS (
+                    SELECT fingerprint, fingerprint AS receipt_fingerprint, manifest_relative_path AS relative_path
+                    FROM published
+                    UNION ALL
+                    SELECT m.fingerprint,m.receipt_fingerprint,m.relative_path
+                    FROM managed_source_exact_closure_members m JOIN published USING(fingerprint)
+                )
+                SELECT p.*,r.relative_path,r.object_key,r.version_id,r.size_bytes,r.content_sha256
+                FROM published p JOIN members m ON p.fingerprint=m.fingerprint
+                JOIN managed_source_exact_closure_receipts r ON r.fingerprint=m.receipt_fingerprint
+                    AND r.relative_path=m.relative_path AND r.provider='S3'
+                """)) {
+            query.setString(1, target.catalog());
+            query.setString(2, target.table());
+            query.setLong(3, version);
+            query.setString(4, target.fingerprint());
+            query.setString(5, target.fingerprint());
+            int remaining = -1;
+            long budget = LIMIT;
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    int count = rows.getInt("data_count");
+                    if (remaining == -1) remaining = count + 1;
+                    assertThat(remaining).isPositive();
+                    remaining--;
+                    long size = rows.getLong("size_bytes");
+                    assertThat(size).isBetween(1L, budget);
+                    budget -= size;
+                    String key = rows.getString("object_key");
+                    String revision = rows.getString("version_id");
+                    String relative = rows.getString("relative_path");
+                    AcceptedSourceSnapshot.requireRelativePath(relative);
+                    try (var object = s3.getObject(r -> r.bucket(target.bucket()).key(key).versionId(revision))) {
+                        assertThat(object.response().versionId()).isEqualTo(revision);
+                        var bytes = object.readNBytes(Math.toIntExact(size) + 1);
+                        assertThat(bytes).hasSize(Math.toIntExact(size));
+                        var digest = Sha256Digests.sha256().digest(bytes);
+                        assertThat(HexFormat.of().formatHex(digest)).isEqualTo(rows.getString("content_sha256"));
+                        if (relative.equals(rows.getString("manifest_relative_path"))) {
+                            assertThat(digest).containsExactly(rows.getBytes("manifest_sha256"));
+                            // Only the independent SDK's local lookup name changes. The manifest bytes stay intact.
+                            relative = sdkManifestPath(version);
+                            org.slf4j.LoggerFactory.getLogger(PublishedLanceSchemaOracle.class)
+                                    .info("Lance version={} execution={} membership={} manifest={}", version,
+                                            rows.getString("execution_id"), rows.getString("fingerprint"),
+                                            rows.getString("content_sha256"));
+                        }
+                        var destination = root.resolve(relative);
+                        Files.createDirectories(destination.getParent());
+                        Files.write(destination, bytes, java.nio.file.StandardOpenOption.CREATE_NEW);
+                    }
+                }
+            }
+            assertThat(remaining).isZero();
+        }
+    }
+}

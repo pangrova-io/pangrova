@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 
@@ -14,6 +15,19 @@ import java.util.Optional;
 @Experimental
 public record ExactObjectRevision(StorageType provider, String scopeSha256, String objectKey,
         String versionId, long sizeBytes) {
+
+    /** Validate the persisted projection. Authorization and the accepted root remain with the caller. */
+    public boolean matchesArtifact(URI uri, long bytes, String s3VersionId) {
+        return sizeBytes == bytes && matchesObjectUri(uri, provider, objectKey)
+                && (provider == StorageType.S3 ? versionId.equals(s3VersionId) : "".equals(s3VersionId));
+    }
+
+    private static boolean matchesObjectUri(URI object, StorageType provider, String objectKey) {
+        String scheme = provider == StorageType.S3 ? "s3" : "oss";
+        return scheme.equals(object.getScheme()) && object.getHost() != null && object.getUserInfo() == null
+                && object.getPort() == -1 && object.getQuery() == null && object.getFragment() == null
+                && ("/" + objectKey).equals(object.getRawPath()) && object.normalize().equals(object);
+    }
 
     public ExactObjectRevision {
         requireTarget(provider, scopeSha256, objectKey, sizeBytes);
@@ -28,6 +42,10 @@ public record ExactObjectRevision(StorageType provider, String scopeSha256, Stri
     public record Target(StorageType provider, String scopeSha256, String objectKey, long sizeBytes) {
         public Target {
             requireTarget(provider, scopeSha256, objectKey, sizeBytes);
+        }
+
+        public boolean matchesUri(URI object) {
+            return matchesObjectUri(object, provider, objectKey);
         }
 
         /** Attach only the genuine immutable version acknowledged by the provider's write. */
@@ -66,7 +84,7 @@ public record ExactObjectRevision(StorageType provider, String scopeSha256, Stri
 
     private static void requireObjectKey(String key) {
         if (!boundedUtf8(key, 1024) || key.indexOf('%') >= 0 || key.indexOf('\\') >= 0
-                || key.indexOf('?') >= 0 || key.indexOf('#') >= 0) {
+                || key.indexOf('?') >= 0 || key.indexOf('#') >= 0 || key.indexOf(' ') >= 0) {
             throw new IllegalArgumentException("Invalid canonical object key");
         }
         for (String part : key.split("/", -1)) {

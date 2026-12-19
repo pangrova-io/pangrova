@@ -21,11 +21,14 @@ import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.maintenance.AnalyzeStatement;
 import org.pangrova.connector.api.plugin.Connector;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.coordinator.task.TestConnectorQuery;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -125,6 +128,26 @@ class AnalyzeExecutorTest {
     }
 
     @Test
+    void analysisUsesTheAdmittedMetadataUntilTheQueryDrains() {
+        managed("orders", version("v1"));
+        var query = context();
+        var lifecycle = new TestConnectorQuery(query.queryId());
+        var owner = lifecycle.authority();
+        metadata.statistics = new TableStatistics(42, 840);
+        metadata.onRead = () -> assertThat(metadata.activeOwner).isSameAs(owner);
+        try {
+            executor.execute(analyze("orders"), query.withQueryAuthority(owner));
+            assertThat(metadata.activeOwner).isSameAs(owner);
+            assertThat(metadata.statisticsReads).isOne();
+        } finally {
+            lifecycle.seal();
+            owner.cleanupMetadata().requireSuccess();
+            lifecycle.retire();
+        }
+        assertThat(metadata.activeOwner).isNull();
+    }
+
+    @Test
     void statisticsThatAdvanceTheRecordedVersionAreNotBornStale() {
         managed("orders", version("v1"));
         metadata.version = () -> Optional.of(version("v2"));
@@ -217,12 +240,26 @@ class AnalyzeExecutorTest {
         private Supplier<Optional<TableVersionToken>> version =
                 () -> Optional.of(TableVersionToken.of("ICEBERG", "uuid", "v1"));
         private TableStatistics statistics = TableStatistics.UNKNOWN;
+        private ConnectorQueryAuthority activeOwner;
         private int statisticsReads;
         private Runnable onRead = () -> {};
 
+        @Override
+        public void beginQuery(ConnectorQueryAuthority authority) {
+            assertThat(activeOwner).isNull();
+            activeOwner = authority;
+        }
+
+        @Override
+        public void cleanupQuery(ConnectorQueryAuthority authority) {
+            assertThat(activeOwner).isSameAs(authority);
+            authority.requireDrained();
+            activeOwner = null;
+        }
+
         void create(String schema, String table, String uuid) {
             SchemaTableName name = new SchemaTableName(schema, table);
-            tables.put(key(name), new ConnectorTableMetadata(name, List.of("id"), Map.of()));
+            tables.put(key(name), new ConnectorTableMetadata(name, List.of("id"), List.of(), Map.of()));
             identities.put(key(name), uuid);
         }
 
@@ -263,6 +300,19 @@ class AnalyzeExecutorTest {
         @Override
         public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schema) {
             return tables.values().stream().map(ConnectorTableMetadata::table).toList();
+        }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
         }
 
         @Override

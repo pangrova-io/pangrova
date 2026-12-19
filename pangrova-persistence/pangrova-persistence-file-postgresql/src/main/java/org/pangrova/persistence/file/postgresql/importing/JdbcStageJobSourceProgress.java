@@ -7,8 +7,8 @@ import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore.Job;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore.SourceObservation;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore.SourcePage;
-import org.pangrova.persistence.file.api.enums.StoredStageSourcePhase;
-import org.pangrova.persistence.file.api.enums.StageImportTerminal;
+import org.pangrova.persistence.file.api.importing.enums.StoredStageSourcePhase;
+import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import org.pangrova.persistence.file.api.importing.StageImportStore.SnapshotPublication;
 
 import java.sql.Connection;

@@ -28,8 +28,7 @@ final class PostgresGenerationPageClaim {
     static Optional<GenerationLease> claim(Connection connection, PostgresGenerationJobStoreMappings.PageRow page,
             ExecutionAnchor anchor, long ownerEpoch, Duration duration, Instant now, boolean readsSplits)
             throws SQLException {
-        if (attemptsExhausted(page)) {
-            PostgresGenerationJobStoreTransitions.failExhaustedPage(connection, page, now);
+        if (stopReissue(connection, page, now)) {
             return Optional.empty();
         }
         var inputs = readInputs(connection, page, readsSplits);
@@ -48,8 +47,19 @@ final class PostgresGenerationPageClaim {
         return new PageInputs(splits, dependencies);
     }
 
-    static boolean attemptsExhausted(PostgresGenerationJobStoreMappings.PageRow page) {
-        return Math.incrementExact(page.attemptId()) >= page.maxAttempts();
+    /** Check the original attempt before any member of a locked partition cohort is reissued. */
+    static boolean stopReissue(Connection connection, PostgresGenerationJobStoreMappings.PageRow page,
+            Instant now) throws SQLException {
+        String reason;
+        if (PostgresGenerationMultipartJournal.blocksReissue(connection, page)) {
+            reason = PostgresGenerationMultipartJournal.RECONCILIATION_REQUIRED;
+        } else if (Math.incrementExact(page.attemptId()) >= page.maxAttempts()) {
+            reason = "artifact work page exhausted its retry budget";
+        } else {
+            return false;
+        }
+        PostgresGenerationJobStoreTransitions.failLockedPage(connection, page, reason, now);
+        return true;
     }
 
     /** Issues one locked page whose attempt budget was validated before the first cohort mutation. */

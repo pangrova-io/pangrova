@@ -1,9 +1,12 @@
 package org.pangrova.parser.api.ast.statement;
 
 import java.time.Duration;
+import java.util.Objects;
+import java.util.Optional;
 
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Query;
+import org.pangrova.parser.api.enums.IncrementalStrategy;
 import org.pangrova.parser.api.enums.RefreshMode;
 
 /**
@@ -24,7 +27,16 @@ public sealed interface AlterDynamicTableAction {
     record SetTargetLag(Duration newLag) implements AlterDynamicTableAction {}
 
     /** Change the refresh mode; the kernel follows with a full publication. */
-    record SetRefreshMode(RefreshMode mode) implements AlterDynamicTableAction {}
+    record SetRefreshMode(RefreshMode mode, Optional<IncrementalStrategy> incrementalStrategy)
+            implements AlterDynamicTableAction {
+        public SetRefreshMode {
+            Objects.requireNonNull(mode, "mode");
+            Objects.requireNonNull(incrementalStrategy, "incrementalStrategy");
+            if (incrementalStrategy.filter(strategy -> strategy == IncrementalStrategy.AUTO).isPresent()) {
+                throw new IllegalArgumentException("ALTER requires a named incremental strategy");
+            }
+        }
+    }
 
     /** Rename the logical object. */
     record Rename(Identifier newName) implements AlterDynamicTableAction {}

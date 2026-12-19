@@ -54,6 +54,20 @@ class NativeWriteExecutorTest extends NativeWriteLifecycleTestBase {
     }
 
     @Test
+    void unknownOrReadOnlyFileFormatsCannotEnterTheConnectorSink() {
+        try (var fixture = lifecycle()) {
+            for (String format : List.of("parquet", "METADATA_JSON", "METADATA_DIRECTORY", "METADATA_AVRO",
+                    "ICEBERG", "UNKNOWN", "")) {
+                var descriptor = descriptor(Map.of("taskId", "write-task", WriteDescriptor.FILE_FORMAT_PROPERTY, format));
+                assertThatThrownBy(() -> fixture.executor().beginWrite(descriptor))
+                        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("PARQUET or ORC");
+            }
+            assertThat(fixture.executor().activeSessionCount()).isZero();
+            assertThat(fixture.cachedCatalogRevisionCount()).isZero();
+        }
+    }
+
+    @Test
     void blankDrainTaskIdIsRejectedRatherThanDrainingAnotherTask() {
         try (var fixture = lifecycle()) {
             assertThatThrownBy(() -> fixture.executor().drainCommitMetadataForTask(" "))

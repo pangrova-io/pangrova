@@ -2,11 +2,18 @@ package org.pangrova.governance.runtime.lineage;
 
 import org.pangrova.governance.api.lineage.LineageBackend;
 import org.pangrova.governance.api.lineage.LineageEvent;
+import org.pangrova.governance.api.enums.LineageEventType;
+import org.pangrova.persistence.query.api.lineage.QueryLineageOutbox;
+import org.pangrova.query.api.lineage.QueryLineageFact;
+import org.pangrova.query.api.lineage.QueryLineageMetadata;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -43,12 +50,11 @@ class LineageEventEmitterShutdownTest {
     }
 
     @Test
-    void closeUnblocksConsumerThreadBlockedOnTake() throws InterruptedException {
+    void closeWakesConsumerAfterItsLastObservation() throws InterruptedException {
         var backend = new ImmediateBackend();
         emitter = new LineageEventEmitter(backend);
-
-        // Let consumer thread block on empty queue take()
-        Thread.sleep(100);
+        emitter.emitStartEvent("q-idle", "SELECT 1", List.of(), List.of());
+        assertThat(backend.firstDelivered.await(5, TimeUnit.SECONDS)).isTrue();
 
         long start = System.nanoTime();
         emitter.close();
@@ -71,17 +77,41 @@ class LineageEventEmitterShutdownTest {
         for (int i = 0; i < 5; i++) {
             emitter.emitStartEvent("q-" + i, "SELECT " + i, List.of(), List.of());
         }
-        Thread.sleep(50);
+        assertThat(backend.entered.await(5, TimeUnit.SECONDS)).isTrue();
 
-        // Release the blocking backend so consumer can process
+        // Close the owner as the first normal send finishes: every accepted event is drained in order.
         blockingLatch.countDown();
-        Thread.sleep(50);
-
-        // Close should drain remaining events
         emitter.close();
 
-        // All events should have been sent (either by consumer or drain)
-        assertThat(received.size()).isGreaterThanOrEqualTo(1);
+        assertThat(received).extracting(LineageEvent::runId)
+                .containsExactly("q-0", "q-1", "q-2", "q-3", "q-4");
+        assertThat(emitter.shutdownTimedOut()).isFalse();
+        assertThat(emitter.eventsDroppedTotal()).isZero();
+    }
+
+    @Test
+    void committedLocalAndJournalFactsWakeTheSameOrderedDeliveryOwner() throws InterruptedException {
+        var backend = new ImmediateBackend();
+        var outbox = new OrderedOutbox();
+        emitter = new LineageEventEmitter(backend, outbox, "test-deployment");
+        assertThat(outbox.emptyObserved.await(5, TimeUnit.SECONDS)).isTrue();
+
+        var start = new QueryLineageFact("test-deployment", "query", LineageEventType.START,
+                1000, "SELECT 1", null, QueryLineageMetadata.empty());
+        var complete = new QueryLineageFact("test-deployment", "query", LineageEventType.COMPLETE,
+                1001, null, null, QueryLineageMetadata.empty());
+        emitter.record(start);
+        // A journal-owned fact is already committed. Its wake must not append it a second time.
+        outbox.append(complete);
+        emitter.committedFactAvailable();
+
+        assertThat(outbox.acknowledged.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(outbox.pendingCount()).isZero();
+        assertThat(outbox.appendCount()).isEqualTo(2);
+        assertThat(backend.received).extracting(LineageEvent::eventType)
+                .containsExactly(LineageEventType.START, LineageEventType.COMPLETE);
+        emitter.close();
+        assertThat(emitter.shutdownTimedOut()).isFalse();
     }
 
     @Test
@@ -129,7 +159,7 @@ class LineageEventEmitterShutdownTest {
 
         // Emit an event so consumer thread picks it up and blocks in backend.send()
         emitter.emitStartEvent("q-slow", "SELECT 1", List.of(), List.of());
-        Thread.sleep(50);
+        assertThat(backend.entered.await(5, TimeUnit.SECONDS)).isTrue();
 
         emitter.close();
 
@@ -174,10 +204,12 @@ class LineageEventEmitterShutdownTest {
      */
     private static final class ImmediateBackend implements LineageBackend {
         private final CopyOnWriteArrayList<LineageEvent> received = new CopyOnWriteArrayList<>();
+        private final CountDownLatch firstDelivered = new CountDownLatch(1);
 
         @Override
         public void send(LineageEvent event) {
             received.add(event);
+            firstDelivered.countDown();
         }
 
         @Override
@@ -190,6 +222,7 @@ class LineageEventEmitterShutdownTest {
      */
     private static final class LatchBlockingBackend implements LineageBackend {
         private final CountDownLatch blockLatch;
+        private final CountDownLatch entered = new CountDownLatch(1);
         private final CopyOnWriteArrayList<LineageEvent> received;
 
         LatchBlockingBackend(CountDownLatch blockLatch, CopyOnWriteArrayList<LineageEvent> received) {
@@ -199,6 +232,7 @@ class LineageEventEmitterShutdownTest {
 
         @Override
         public void send(LineageEvent event) {
+            entered.countDown();
             try {
                 blockLatch.await();
             } catch (InterruptedException e) {
@@ -211,4 +245,45 @@ class LineageEventEmitterShutdownTest {
         @Override
         public void close() {}
     }
+
+    /** A normal in-process outbox fixture for the consumer wake contract, not a persistence qualification. */
+    private static final class OrderedOutbox implements QueryLineageOutbox {
+        private final ArrayDeque<QueryLineageFact> facts = new ArrayDeque<>();
+        private final CountDownLatch emptyObserved = new CountDownLatch(1);
+        private final CountDownLatch acknowledged = new CountDownLatch(2);
+        private long claims;
+        private int appended;
+
+        @Override public synchronized void append(QueryLineageFact fact) {
+            facts.addLast(fact);
+            appended++;
+        }
+
+        @Override public synchronized Optional<Delivery> claim(String namespace, Duration lease) {
+            var fact = facts.peekFirst();
+            if (fact == null) {
+                emptyObserved.countDown();
+                return Optional.empty();
+            }
+            return Optional.of(new Delivery(fact, ++claims));
+        }
+
+        @Override public synchronized void acknowledge(Delivery delivery) {
+            assertThat(facts.removeFirst()).isEqualTo(delivery.fact());
+            acknowledged.countDown();
+        }
+
+        @Override public void release(Delivery delivery) {
+            throw new AssertionError("Normal successful delivery should not release its claim");
+        }
+
+        @Override public synchronized long pendingCount() {
+            return facts.size();
+        }
+
+        synchronized int appendCount() {
+            return appended;
+        }
+    }
+
 }

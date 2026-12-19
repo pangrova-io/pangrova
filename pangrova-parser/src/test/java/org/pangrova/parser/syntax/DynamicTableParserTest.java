@@ -224,8 +224,25 @@ class DynamicTableParserTest {
                     "ALTER DYNAMIC TABLE my_dt SET REFRESH_MODE = INCREMENTAL");
             assertThat(stmt.action())
                     .isInstanceOfSatisfying(AlterDynamicTableAction.SetRefreshMode.class,
-                            action -> assertThat(action.mode())
-                                    .isEqualTo(RefreshMode.INCREMENTAL));
+                            action -> {
+                                assertThat(action.mode()).isEqualTo(RefreshMode.INCREMENTAL);
+                                assertThat(action.incrementalStrategy()).isEmpty();
+                            });
+        }
+
+        @Test
+        void namedAppendSelectionRoundTripsWithoutChangingTheCommand() {
+            String sql = "ALTER DYNAMIC TABLE my_dt SET REFRESH_MODE = INCREMENTAL INCREMENTAL_STRATEGY = APPEND_ONLY";
+            var stmt = (AlterDynamicTableStatement) parse(sql);
+            assertThat(stmt.action()).isInstanceOfSatisfying(AlterDynamicTableAction.SetRefreshMode.class,
+                    action -> assertThat(action.incrementalStrategy()).contains(IncrementalStrategy.APPEND_ONLY));
+            assertThat(parse(printer.print(stmt))).isEqualTo(stmt);
+        }
+
+        @Test
+        void rejectsAmbiguousAutomaticStrategyOnAlter() {
+            assertThatThrownBy(() -> parse("ALTER DYNAMIC TABLE my_dt SET REFRESH_MODE = INCREMENTAL"
+                    + " INCREMENTAL_STRATEGY = AUTO")).isInstanceOf(ParseException.class);
         }
 
         @Test

@@ -35,6 +35,10 @@ import java.util.function.LongSupplier;
  * @param fileSpaceFilesResource optional Volume/Stage Files API ticket endpoint
  * @param sqlSessionResource    optional exact durable SQL session endpoint
  * @param metricsProvider       process metrics provider (nullable for standalone tests)
+ * @param tenantResolver        tenant resolution for authenticated identities (nullable)
+ * @param accessControl         authorization decisions for authenticated identities (nullable)
+ * @param lineageResource       optional query lineage lookup endpoint (nullable)
+ * @param lanceSnapshotResource optional Lance snapshot registration endpoint (nullable)
  */
 public record CoordinatorHttpServerContext(
         TaskStatusReceiver receiver,
@@ -55,7 +59,11 @@ public record CoordinatorHttpServerContext(
         org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource,
         org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource,
         org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource stageImportSourceResource,
-        SqlSessionResource sqlSessionResource) {
+        SqlSessionResource sqlSessionResource,
+        org.pangrova.security.tenant.TenantResolver tenantResolver,
+        org.pangrova.security.api.authorization.AccessControl accessControl,
+        org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource,
+        org.pangrova.server.coordinator.http.endpoint.LanceSnapshotResource lanceSnapshotResource) {
 
     public CoordinatorHttpServerContext {
         checkNotNull(receiver, "receiver must not be null");
@@ -64,144 +72,11 @@ public record CoordinatorHttpServerContext(
                 : coordinatorEpochSupplier;
     }
 
-    // CHECKSTYLE.OFF: ParameterNumber
-    /** Existing HTTP context without durable SQL session endpoints. */
-    public CoordinatorHttpServerContext(TaskStatusReceiver receiver, QueryManager queryManager,
-            TracingHttpFilter tracingHttpFilter, AuthenticationManager authenticationManager,
-            HealthCheckEndpoint healthCheckEndpoint, WorkerManager workerManager,
-            ProfilerEndpoint profilerEndpoint, CdcLifecycleManager cdcHandler,
-            QueryProfileService queryProfileService, MetadataService metadataService, String internalAuthSecret,
-            LongSupplier coordinatorEpochSupplier, CopySourceReadResource copySourceReadResource,
-            org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource fileSpaceFilesResource,
-            MetricsProvider metricsProvider,
-            org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource,
-            org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource,
-            org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource stageImportSourceResource) {
-        this(receiver, queryManager, tracingHttpFilter, authenticationManager, healthCheckEndpoint, workerManager,
-                profilerEndpoint, cdcHandler, queryProfileService, metadataService, internalAuthSecret,
-                coordinatorEpochSupplier, copySourceReadResource, fileSpaceFilesResource, metricsProvider,
-                trainingDatasetsResource, stageImportsResource, stageImportSourceResource, null);
-    }
-    // CHECKSTYLE.ON: ParameterNumber
-
-    // CHECKSTYLE.OFF: ParameterNumber
-    /** Existing HTTP context without Stage import endpoints. */
-    public CoordinatorHttpServerContext(TaskStatusReceiver receiver, QueryManager queryManager,
-            TracingHttpFilter tracingHttpFilter, AuthenticationManager authenticationManager,
-            HealthCheckEndpoint healthCheckEndpoint, WorkerManager workerManager,
-            ProfilerEndpoint profilerEndpoint, CdcLifecycleManager cdcHandler,
-            QueryProfileService queryProfileService, MetadataService metadataService, String internalAuthSecret,
-            LongSupplier coordinatorEpochSupplier, CopySourceReadResource copySourceReadResource,
-            org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource fileSpaceFilesResource,
-            MetricsProvider metricsProvider,
-            org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource) {
-        this(receiver, queryManager, tracingHttpFilter, authenticationManager,
-                healthCheckEndpoint, workerManager, profilerEndpoint, cdcHandler, queryProfileService, metadataService,
-                internalAuthSecret, coordinatorEpochSupplier, copySourceReadResource, fileSpaceFilesResource,
-                metricsProvider, trainingDatasetsResource, null, null);
-    }
-    // CHECKSTYLE.ON: ParameterNumber
-
-    // CHECKSTYLE.OFF: ParameterNumber
-    /** Existing HTTP context without Training Dataset endpoints. */
-    public CoordinatorHttpServerContext(TaskStatusReceiver receiver, QueryManager queryManager,
-            TracingHttpFilter tracingHttpFilter, AuthenticationManager authenticationManager,
-            HealthCheckEndpoint healthCheckEndpoint, WorkerManager workerManager,
-            ProfilerEndpoint profilerEndpoint, CdcLifecycleManager cdcHandler,
-            QueryProfileService queryProfileService, MetadataService metadataService, String internalAuthSecret,
-            LongSupplier coordinatorEpochSupplier, CopySourceReadResource copySourceReadResource,
-            org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource fileSpaceFilesResource,
-            MetricsProvider metricsProvider) {
-        this(receiver, queryManager, tracingHttpFilter, authenticationManager,
-                healthCheckEndpoint, workerManager, profilerEndpoint, cdcHandler, queryProfileService, metadataService,
-                internalAuthSecret, coordinatorEpochSupplier, copySourceReadResource, fileSpaceFilesResource,
-                metricsProvider, null);
-    }
-    // CHECKSTYLE.ON: ParameterNumber
-
-    // CHECKSTYLE.OFF: ParameterNumber
-    /** Existing HTTP context without a COPY source-read endpoint. */
-    public CoordinatorHttpServerContext(
-            TaskStatusReceiver receiver,
-            QueryManager queryManager,
-            TracingHttpFilter tracingHttpFilter,
-            AuthenticationManager authenticationManager,
-            HealthCheckEndpoint healthCheckEndpoint,
-            WorkerManager workerManager,
-            ProfilerEndpoint profilerEndpoint,
-            CdcLifecycleManager cdcHandler,
-            QueryProfileService queryProfileService,
-            MetadataService metadataService,
-            String internalAuthSecret,
-            LongSupplier coordinatorEpochSupplier) {
-        this(receiver, queryManager, tracingHttpFilter, authenticationManager,
-                healthCheckEndpoint, workerManager, profilerEndpoint, cdcHandler,
-                queryProfileService, metadataService,
-                internalAuthSecret, coordinatorEpochSupplier, null, null, null);
-    }
-    // CHECKSTYLE.ON: ParameterNumber
-
-    // CHECKSTYLE.OFF: ParameterNumber
-    /** Constructor with internal auth and single-node epoch. */
-    public CoordinatorHttpServerContext(
-            TaskStatusReceiver receiver,
-            QueryManager queryManager,
-            TracingHttpFilter tracingHttpFilter,
-            AuthenticationManager authenticationManager,
-            HealthCheckEndpoint healthCheckEndpoint,
-            WorkerManager workerManager,
-            ProfilerEndpoint profilerEndpoint,
-            CdcLifecycleManager cdcHandler,
-            QueryProfileService queryProfileService,
-            MetadataService metadataService,
-            String internalAuthSecret) {
-        this(receiver, queryManager, tracingHttpFilter, authenticationManager,
-                healthCheckEndpoint, workerManager, profilerEndpoint, cdcHandler,
-                queryProfileService, metadataService,
-                internalAuthSecret, () -> 1L);
-    }
-    // CHECKSTYLE.ON: ParameterNumber
-
-    // CHECKSTYLE.OFF: ParameterNumber
-    /** Constructor using the default internal authentication settings. */
-    public CoordinatorHttpServerContext(
-            TaskStatusReceiver receiver,
-            QueryManager queryManager,
-            TracingHttpFilter tracingHttpFilter,
-            AuthenticationManager authenticationManager,
-            HealthCheckEndpoint healthCheckEndpoint,
-            WorkerManager workerManager,
-            ProfilerEndpoint profilerEndpoint,
-            CdcLifecycleManager cdcHandler,
-            QueryProfileService queryProfileService,
-            MetadataService metadataService) {
-        this(receiver, queryManager, tracingHttpFilter, authenticationManager,
-                healthCheckEndpoint, workerManager, profilerEndpoint, cdcHandler,
-                queryProfileService, metadataService, null, () -> 1L);
-    }
-    // CHECKSTYLE.ON: ParameterNumber
-
-    // CHECKSTYLE.OFF: ParameterNumber
-    /** Convenience constructor for servers without profiling or metadata services. */
-    public CoordinatorHttpServerContext(
-            TaskStatusReceiver receiver,
-            QueryManager queryManager,
-            TracingHttpFilter tracingHttpFilter,
-            AuthenticationManager authenticationManager,
-            HealthCheckEndpoint healthCheckEndpoint,
-            WorkerManager workerManager,
-            ProfilerEndpoint profilerEndpoint,
-            CdcLifecycleManager cdcHandler) {
-        this(receiver, queryManager, tracingHttpFilter, authenticationManager,
-                healthCheckEndpoint, workerManager, profilerEndpoint, cdcHandler,
-                null, null, null, () -> 1L);
-    }
-    // CHECKSTYLE.ON: ParameterNumber
-
     /** Minimal dependencies — only receiver, all others null. */
     public static CoordinatorHttpServerContext minimal(TaskStatusReceiver receiver) {
         return new CoordinatorHttpServerContext(
                 receiver, null, null, null, null, null, null, null,
-                null, null, null, () -> 1L);
+                null, null, null, () -> 1L, null, null, null, null,
+                null, null, null, null, null, null, null);
     }
 }

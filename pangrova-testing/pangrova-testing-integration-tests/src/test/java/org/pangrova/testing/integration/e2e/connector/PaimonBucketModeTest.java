@@ -1,262 +1,201 @@
 package org.pangrova.testing.integration.e2e.connector;
 
-import org.pangrova.types.value.TypedRow;
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.CatalogFactory;
+import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.disk.IOManagerImpl;
+import org.apache.paimon.index.HashBucketAssigner;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.PostponeUtils;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.DynamicBucketRowKeyExtractor;
+import org.apache.paimon.types.DataTypes;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.DisplayName;
-import org.junit.jupiter.api.Nested;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.TestInfo;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/**
- * Paimon dynamic bucket (bucket=-1) and postpone bucket (bucket=-2) E2E tests.
- *
- * <p>Validates that Paimon tables with non-fixed bucket modes work correctly
- * through the full pipeline: automatic bucket assignment on write, bucket
- * auto-expansion under data growth, and correct bucketing after compaction
- * for postpone mode.
- *
- * <p>Full pipeline: SQL → Parser → Planner → Substrait → Native →
- * transport → Client.
- *
- * <p>Requirements: C2 (Dynamic Bucket), C3 (Postpone Bucket)
- */
-@DisplayName("Paimon Bucket Mode - E2E Tests")
+/** Ordinary SQL rejects unqualified bucket writing and reads official bucket layouts through Native. */
 class PaimonBucketModeTest extends SqlE2ETestBase {
-
     private static final String CATALOG = "paimon_catalog";
     private static final String SCHEMA = "default";
-    private static final String FQN_PREFIX = CATALOG + "." + SCHEMA + ".";
 
     @Override
     protected List<ConnectorTestConfig> connectorConfigs() {
-        return List.of(
-                ConnectorTestConfig.paimon(CATALOG, SCHEMA, paimonWarehouse().toString()));
+        return List.of(ConnectorTestConfig.paimon(CATALOG, SCHEMA, paimonWarehouse().toString()));
     }
 
-    private String tableName;
-
-    @BeforeEach
-    void assignUniqueTableName(TestInfo testInfo) {
-        String method = testInfo.getTestMethod().map(m -> m.getName()).orElse("unknown");
-        tableName = "t_" + method + "_" + System.nanoTime();
-    }
-
-    private String fqn() {
-        return FQN_PREFIX + tableName;
-    }
-
-    // --- Task 1.6.3: Dynamic bucket (bucket=-1) write and auto-assignment ---
-
-    @Nested
-    @DisplayName("1.6.3 - Dynamic Bucket Write and Auto-Assignment")
-    class DynamicBucketWrite {
-
-        @Test
-        @DisplayName("bucket=-1 table accepts writes and data is readable")
-        void dynamicBucketWriteAndRead() {
-            // Create a PK table with dynamic bucket mode (bucket=-1).
-            // Paimon automatically assigns buckets based on data distribution.
-            sqlRunner.executeDdl("CREATE TABLE " + fqn()
-                    + " (id BIGINT, name VARCHAR, score DOUBLE,"
-                    + " PRIMARY KEY (id) NOT ENFORCED)"
-                    + " TBLPROPERTIES ("
-                    + "   'bucket' = '-1',"
-                    + "   'file.format' = 'parquet'"
-                    + " )");
-
-            // Insert data — Paimon should auto-assign buckets
-            sqlRunner.execute("INSERT INTO " + fqn()
-                    + " (id, name, score) VALUES "
-                    + "(1, 'alice', 90.0), (2, 'bob', 85.0), (3, 'carol', 92.0)");
-
-            // Verify data is readable and correct
-            List<TypedRow> rows = sqlRunner.execute(
-                    "SELECT * FROM " + fqn() + " ORDER BY id");
-
-            assertThat(rows).hasSize(3);
-            assertThat(rows.get(0).getLong("id")).isEqualTo(1L);
-            assertThat(rows.get(0).getString("name")).isEqualTo("alice");
-            assertThat(rows.get(1).getLong("id")).isEqualTo(2L);
-            assertThat(rows.get(1).getString("name")).isEqualTo("bob");
-            assertThat(rows.get(2).getLong("id")).isEqualTo(3L);
-            assertThat(rows.get(2).getString("name")).isEqualTo("carol");
+    @ParameterizedTest
+    @CsvSource({"-1,HASH_DYNAMIC", "-2,POSTPONE_MODE"})
+    void unqualifiedSqlWriterLeavesTheOfficialEmptyTableUnchanged(int bucketMode, String expectedMode)
+            throws Exception {
+        var identifier = unique("unqualified");
+        sqlRunner.executeDdl("CREATE TABLE " + qualified(identifier)
+                + " (id BIGINT, name VARCHAR, PRIMARY KEY (id) NOT ENFORCED)"
+                + " TBLPROPERTIES ('bucket' = '" + bucketMode + "', 'file.format' = 'parquet')");
+        try (var catalog = openSdkCatalog()) {
+            var initial = reload(catalog, identifier);
+            assertThat(initial.bucketMode().name()).isEqualTo(expectedMode);
+            assertThat(initial.latestSnapshot()).isEmpty();
+            var files = files(initial);
+            assertThatThrownBy(() -> sqlRunner.execute(
+                    "INSERT INTO " + qualified(identifier) + " (id, name) VALUES (1, 'unqualified')"))
+                    .hasMessageContaining(expectedMode)
+                    .hasMessageContaining("independent qualified bucket writer");
+            var current = reload(catalog, identifier);
+            assertThat(current.latestSnapshot()).isEmpty();
+            assertThat(files(current)).isEqualTo(files);
         }
     }
 
-    // --- Task 1.6.4: Dynamic bucket auto-expansion under data growth ---
-
-    @Nested
-    @DisplayName("1.6.4 - Dynamic Bucket Auto-Expansion")
-    class DynamicBucketAutoExpansion {
-
-        @Test
-        @DisplayName("bucket=-1 handles data growth with correct query results")
-        void dynamicBucketAutoExpansionQueryCorrect() {
-            sqlRunner.executeDdl("CREATE TABLE " + fqn()
-                    + " (id BIGINT, category VARCHAR, amount DOUBLE,"
-                    + " PRIMARY KEY (id) NOT ENFORCED)"
-                    + " TBLPROPERTIES ("
-                    + "   'bucket' = '-1',"
-                    + "   'file.format' = 'parquet'"
-                    + " )");
-
-            // First batch: small dataset
-            sqlRunner.execute("INSERT INTO " + fqn()
-                    + " (id, category, amount) VALUES "
-                    + "(1, 'A', 100.0), (2, 'B', 200.0), (3, 'A', 150.0)");
-
-            List<TypedRow> firstRead = sqlRunner.execute(
-                    "SELECT * FROM " + fqn() + " ORDER BY id");
-            assertThat(firstRead).hasSize(3);
-
-            // Second batch: more data to trigger potential bucket expansion
-            sqlRunner.execute("INSERT INTO " + fqn()
-                    + " (id, category, amount) VALUES "
-                    + "(4, 'C', 300.0), (5, 'B', 250.0), (6, 'A', 175.0),"
-                    + " (7, 'C', 350.0), (8, 'B', 225.0)");
-
-            // Third batch: even more data
-            sqlRunner.execute("INSERT INTO " + fqn()
-                    + " (id, category, amount) VALUES "
-                    + "(9, 'A', 400.0), (10, 'C', 450.0)");
-
-            // Verify all data is queryable and correct after growth
-            List<TypedRow> allRows = sqlRunner.execute(
-                    "SELECT * FROM " + fqn() + " ORDER BY id");
-            assertThat(allRows).hasSize(10);
-
-            // Verify first and last rows
-            assertThat(allRows.get(0).getLong("id")).isEqualTo(1L);
-            assertThat(allRows.get(9).getLong("id")).isEqualTo(10L);
-
-            // Verify filtered query works correctly across buckets
-            List<TypedRow> categoryA = sqlRunner.execute(
-                    "SELECT * FROM " + fqn()
-                            + " WHERE category = 'A' ORDER BY id");
-            assertThat(categoryA).hasSize(4);
-            assertThat(categoryA.get(0).getLong("id")).isEqualTo(1L);
-            assertThat(categoryA.get(1).getLong("id")).isEqualTo(3L);
-            assertThat(categoryA.get(2).getLong("id")).isEqualTo(6L);
-            assertThat(categoryA.get(3).getLong("id")).isEqualTo(9L);
-
-            // Verify upsert works correctly with dynamic buckets
-            sqlRunner.execute("INSERT INTO " + fqn()
-                    + " (id, category, amount) VALUES (1, 'A', 999.0)");
-
-            List<TypedRow> afterUpsert = sqlRunner.execute(
-                    "SELECT * FROM " + fqn() + " WHERE id = 1");
-            assertThat(afterUpsert).hasSize(1);
-            assertThat(afterUpsert.get(0).getDouble("amount")).isEqualTo(999.0);
-        }
-    }
-
-    // --- Task 1.6.5: Postpone bucket (bucket=-2) write and compaction ---
-
-    @Nested
-    @DisplayName("1.6.5 - Postpone Bucket Write and Compaction")
-    class PostponeBucketCompaction {
-
-        @Test
-        @DisplayName("bucket=-2 table accepts writes and compaction assigns correct buckets")
-        void postponeBucketWriteAndCompact() {
-            // Create a PK table with postpone bucket mode (bucket=-2).
-            // Writes go to an unassigned bucket; compaction assigns real buckets.
-            sqlRunner.executeDdl("CREATE TABLE " + fqn()
-                    + " (id BIGINT, label VARCHAR, value DOUBLE,"
-                    + " PRIMARY KEY (id) NOT ENFORCED)"
-                    + " TBLPROPERTIES ("
-                    + "   'bucket' = '-2',"
-                    + "   'file.format' = 'parquet'"
-                    + " )");
-
-            // Insert data — goes to unassigned bucket initially
-            sqlRunner.execute("INSERT INTO " + fqn()
-                    + " (id, label, value) VALUES "
-                    + "(1, 'x', 10.0), (2, 'y', 20.0), (3, 'z', 30.0)");
-
-            // Verify data is readable before compaction
-            List<TypedRow> beforeCompact = sqlRunner.execute(
-                    "SELECT * FROM " + fqn() + " ORDER BY id");
-            assertThat(beforeCompact).hasSize(3);
-
-            // Trigger compaction via CALL procedure.
-            // The compact procedure assigns real buckets to postpone-mode data.
-            sqlRunner.execute("CALL " + CATALOG + ".sys.compact('"
-                    + SCHEMA + "." + tableName + "')");
-
-            // Verify data is still correct after compaction
-            List<TypedRow> afterCompact = sqlRunner.execute(
-                    "SELECT * FROM " + fqn() + " ORDER BY id");
-            assertThat(afterCompact).hasSize(3);
-
-            assertThat(afterCompact.get(0).getLong("id")).isEqualTo(1L);
-            assertThat(afterCompact.get(0).getString("label")).isEqualTo("x");
-            assertThat(afterCompact.get(1).getLong("id")).isEqualTo(2L);
-            assertThat(afterCompact.get(1).getString("label")).isEqualTo("y");
-            assertThat(afterCompact.get(2).getLong("id")).isEqualTo(3L);
-            assertThat(afterCompact.get(2).getString("label")).isEqualTo("z");
-        }
-    }
-
-    // --- Task 1.6.6: Postpone bucket query consistency before and after compaction ---
-
-    @Nested
-    @DisplayName("1.6.6 - Postpone Bucket Query Consistency")
-    class PostponeBucketQueryConsistency {
-
-        @Test
-        @DisplayName("bucket=-2 query results identical before and after compaction")
-        void postponeBucketQueryConsistentBeforeAndAfterCompaction() {
-            sqlRunner.executeDdl("CREATE TABLE " + fqn()
-                    + " (id BIGINT, tag VARCHAR, amount DOUBLE,"
-                    + " PRIMARY KEY (id) NOT ENFORCED)"
-                    + " TBLPROPERTIES ("
-                    + "   'bucket' = '-2',"
-                    + "   'file.format' = 'parquet'"
-                    + " )");
-
-            // Insert multiple batches
-            sqlRunner.execute("INSERT INTO " + fqn()
-                    + " (id, tag, amount) VALUES "
-                    + "(1, 'alpha', 100.0), (2, 'beta', 200.0)");
-            sqlRunner.execute("INSERT INTO " + fqn()
-                    + " (id, tag, amount) VALUES "
-                    + "(3, 'gamma', 300.0), (1, 'alpha', 150.0)");
-
-            // Snapshot before compaction
-            List<TypedRow> beforeCompact = sqlRunner.execute(
-                    "SELECT * FROM " + fqn() + " ORDER BY id");
-
-            // Trigger compaction
-            sqlRunner.execute("CALL " + CATALOG + ".sys.compact('"
-                    + SCHEMA + "." + tableName + "')");
-
-            // Snapshot after compaction
-            List<TypedRow> afterCompact = sqlRunner.execute(
-                    "SELECT * FROM " + fqn() + " ORDER BY id");
-
-            // Row count must be identical
-            assertThat(afterCompact).hasSameSizeAs(beforeCompact);
-
-            // Each row must match exactly
-            for (int i = 0; i < beforeCompact.size(); i++) {
-                TypedRow before = beforeCompact.get(i);
-                TypedRow after = afterCompact.get(i);
-                assertThat(after.getLong("id")).isEqualTo(before.getLong("id"));
-                assertThat(after.getString("tag")).isEqualTo(before.getString("tag"));
-                assertThat(after.getDouble("amount")).isEqualTo(before.getDouble("amount"));
+    @Test
+    void nativeReadsAnOfficialMultiBucketDynamicSnapshot() throws Exception {
+        var identifier = unique("dynamic");
+        try (var catalog = openSdkCatalog()) {
+            createSdkTable(catalog, identifier, "-1");
+            var table = reload(catalog, identifier);
+            int target = 4;
+            String user = "sdk-" + UUID.randomUUID();
+            var extractor = new DynamicBucketRowKeyExtractor(table.schema());
+            var assigner = new HashBucketAssigner(table.snapshotManager(), user, table.store().newIndexFileHandler(),
+                    1, 1, 0, target, 16);
+            var buckets = new HashSet<Integer>();
+            try (var io = new IOManagerImpl(paimonWarehouse().resolve(user).toString());
+                    var writer = table.newWrite(user); var commit = table.newCommit(user)) {
+                writer.withIOManager(io);
+                for (long id = 1; id <= 24; id++) {
+                    var row = item(id, "dynamic-" + id);
+                    extractor.setRecord(row);
+                    int bucket = assigner.assign(extractor.partition(), extractor.trimmedPrimaryKey().hashCode());
+                    buckets.add(bucket);
+                    writer.write(row, bucket);
+                }
+                var messages = writer.prepareCommit();
+                assigner.prepareCommit(BatchWriteBuilder.COMMIT_IDENTIFIER);
+                commit.commit(messages);
             }
-
-            // Verify upsert was applied: id=1 should have amount=150.0
-            assertThat(afterCompact).hasSize(3);
-            assertThat(afterCompact.get(0).getLong("id")).isEqualTo(1L);
-            assertThat(afterCompact.get(0).getDouble("amount")).isEqualTo(150.0);
+            assertThat(buckets).hasSizeGreaterThan(1);
+            assertThat(reload(catalog, identifier).latestSnapshot().orElseThrow().indexManifest()).isNotNull();
+            var rows = sqlRunner.execute("SELECT id, name FROM " + qualified(identifier) + " ORDER BY id");
+            assertThat(rows).hasSize(24);
+            for (int i = 0; i < rows.size(); i++) {
+                assertThat(rows.get(i).getLong("id")).isEqualTo(i + 1L);
+                assertThat(rows.get(i).getString("name")).isEqualTo("dynamic-" + (i + 1));
+            }
         }
+    }
+
+    @Test
+    void officialPostponeFilesBecomeVisibleOnlyAfterSqlCompaction() throws Exception {
+        var identifier = unique("postpone");
+        try (var catalog = openSdkCatalog()) {
+            createSdkTable(catalog, identifier, "-2");
+            appendFixed(reload(catalog, identifier), postponeItem(1, "fixed", 1));
+            var table = reload(catalog, identifier);
+            var writerBuilder = table.newBatchWriteBuilder();
+            try (var writer = writerBuilder.newWrite(); var commit = writerBuilder.newCommit()) {
+                writer.write(postponeItem(1, "updated", 2));
+                writer.write(postponeItem(2, "new", 1));
+                commit.commit(writer.prepareCommit());
+            }
+            var raw = reload(catalog, identifier);
+            var parent = raw.latestSnapshot().orElseThrow();
+            assertThat(PostponeUtils.getPostponeRowCounts(raw, parent.id()).values()).containsExactly(2L);
+            var before = sqlRunner.execute("SELECT id, name FROM " + qualified(identifier) + " ORDER BY id");
+            assertThat(before).hasSize(1);
+            assertThat(before.get(0).getLong("id")).isEqualTo(1L);
+            assertThat(before.get(0).getString("name")).isEqualTo("fixed");
+
+            sqlRunner.execute("CALL " + CATALOG + ".sys.compact('" + SCHEMA + "." + identifier.getObjectName() + "')");
+
+            var current = reload(catalog, identifier);
+            var compacted = current.latestSnapshot().orElseThrow();
+            assertThat(compacted.id()).isEqualTo(parent.id() + 1);
+            assertThat(compacted.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
+            assertThat(PostponeUtils.getPostponeRowCounts(current, compacted.id())).isEmpty();
+            var after = sqlRunner.execute("SELECT id, name FROM " + qualified(identifier) + " ORDER BY id");
+            assertThat(after).hasSize(2);
+            assertThat(after.get(0).getLong("id")).isEqualTo(1L);
+            assertThat(after.get(0).getString("name")).isEqualTo("updated");
+            assertThat(after.get(1).getLong("id")).isEqualTo(2L);
+            assertThat(after.get(1).getString("name")).isEqualTo("new");
+        }
+    }
+
+    private static void appendFixed(FileStoreTable table, GenericRow row) throws Exception {
+        var extractor = table.createRowKeyExtractor();
+        extractor.setRecord(row);
+        var partition = extractor.partition().copy();
+        int bucketCount = 2;
+        var router = PostponeUtils.createPostponeBucketRouter(table, Map.of(partition, bucketCount));
+        var builder = table.newPostponeFixedBucketWriteBuilder();
+        try (var writer = builder.newWrite(); var commit = builder.newCommit()) {
+            writer.writeAndReturn(row, router.bucket(partition, row), bucketCount);
+            commit.commit(writer.prepareCommit());
+        }
+    }
+
+    private static Catalog openSdkCatalog() throws Exception {
+        var options = new Options();
+        options.setString("warehouse", paimonWarehouse().toString());
+        return CatalogFactory.createCatalog(CatalogContext.create(options));
+    }
+
+    private static void createSdkTable(Catalog catalog, Identifier identifier, String bucket) throws Exception {
+        catalog.createDatabase(SCHEMA, true);
+        var schema = Schema.newBuilder().column("id", DataTypes.BIGINT()).column("name", DataTypes.STRING())
+                .primaryKey("id").option("bucket", bucket).option("file.format", "parquet")
+                .option("compaction.min.file-num", "2");
+        if ("-1".equals(bucket)) {
+            schema.option("write-only", "true");
+        } else {
+            schema.column("seq", DataTypes.BIGINT()).option("sequence.field", "seq")
+                    .option("postpone.default-bucket-num", "2");
+        }
+        catalog.createTable(identifier, schema.build(), false);
+    }
+
+    private static FileStoreTable reload(Catalog catalog, Identifier identifier) throws Exception {
+        catalog.invalidateTable(identifier);
+        return (FileStoreTable) catalog.getTable(identifier);
+    }
+
+    private static List<Path> files(FileStoreTable table) throws Exception {
+        try (var files = Files.walk(Path.of(table.location().toUri()))) {
+            return files.filter(Files::isRegularFile).sorted().toList();
+        }
+    }
+
+    private static Identifier unique(String prefix) {
+        return Identifier.create(SCHEMA, prefix + "_" + UUID.randomUUID().toString().replace("-", ""));
+    }
+
+    private static String qualified(Identifier identifier) {
+        return CATALOG + "." + SCHEMA + "." + identifier.getObjectName();
+    }
+
+    private static GenericRow item(long id, String name) {
+        return GenericRow.of(id, BinaryString.fromString(name));
+    }
+
+    private static GenericRow postponeItem(long id, String name, long sequence) {
+        return GenericRow.of(id, BinaryString.fromString(name), sequence);
     }
 }

@@ -24,7 +24,7 @@ final class PaimonTableProcedures {
             procedure("expire_snapshots",
                     "Expires old snapshots using Paimon's ExpireSnapshots API, cleaning "
                             + "up data and manifest files for expired snapshots while preserving "
-                            + "tagged snapshots. Supports dry_run.",
+                            + "tagged snapshots, respecting the table's per-run expiration limit. Supports dry_run.",
                     List.of(TableProcedure.PropertyDefinition.required("table_name",
                                     "Schema-qualified table name (schema.table)"),
                             TableProcedure.PropertyDefinition.optional("retain_max",
@@ -32,7 +32,7 @@ final class PaimonTableProcedures {
                             TableProcedure.PropertyDefinition.optional("retain_min",
                                     "Minimum number of snapshots to retain", "10"),
                             TableProcedure.PropertyDefinition.optional("dry_run",
-                                    "Report what would expire without committing", "false"))),
+                                    "Estimate count-window candidates within the per-run limit", "false"))),
             procedure("remove_orphan_files",
                     "Removes orphan files not referenced by any snapshot using Paimon's "
                             + "LocalOrphanFilesClean. The cutoff must be at least 24 hours old; "

@@ -60,7 +60,7 @@ import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.rest.file.StageImportSourceHttp;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
@@ -400,9 +400,11 @@ class StageOriginalLateReceiptIntegrationTest {
             var incoming = http.location("incoming");
             var destination = http.location("managed");
             var draft = sourceDraft(source.accessor(incoming.profile()), incoming, new byte[]{7, 8});
-            var old = open(db, destination, draft);
+            var current = MigratedPostgres.create();
+            var old = open(current, destination, draft);
             var accessor = provider.accessor(destination.profile());
             var selected = publish(old, accessor, destination, draft, new Budget());
+            seedOriginalPublication(current, db);
             var upgraded = Flyway.configure().dataSource(db).locations("classpath:db/migration").target("202").load();
             assertThat(upgraded.migrate().migrationsExecuted).isOne();
             upgraded.validate();
@@ -422,6 +424,29 @@ class StageOriginalLateReceiptIntegrationTest {
             assertThat(count(db, "stage_import_exact_late_observations")).isZero();
             assertThat(count(db, "stage_import_exact_publication_acks")).isOne();
             assertThat(count(db, "managed_file_exact_publication_selection")).isOne();
+        }
+    }
+
+    // The current discovery writer needs the later rejection table. Exercise that writer on its
+    // own schema, then use only V201 columns from the actual selected object as the historical fixture.
+    private static void seedOriginalPublication(DataSource current, DataSource previous) throws java.sql.SQLException {
+        try (var from = current.getConnection(); var into = previous.getConnection()) {
+            into.setAutoCommit(false);
+            for (String table : List.of("stage_import_manifests", "stage_import_manifest_sources",
+                    "stage_import_copy_admissions", "stage_import_copy_receipts",
+                    "stage_import_exact_publication_reservations", "stage_import_exact_publication_acks",
+                    "stage_import_exact_publication_verifications", "managed_file_exact_publication_selection")) {
+                try (var select = from.prepareStatement("SELECT row_to_json(t) FROM " + table + " t");
+                        var rows = select.executeQuery();
+                        var insert = into.prepareStatement("INSERT INTO " + table
+                                + " SELECT * FROM json_populate_record(NULL::" + table + ", ?::json)")) {
+                    assertThat(rows.next()).as(table).isTrue();
+                    insert.setString(1, rows.getString(1));
+                    assertThat(insert.executeUpdate()).as(table).isOne();
+                    assertThat(rows.next()).as(table).isFalse();
+                }
+            }
+            into.commit();
         }
     }
 
@@ -786,6 +811,46 @@ class StageOriginalLateReceiptIntegrationTest {
                 Connection c, StageImportManifest m, StageImportAccess.Attempt attempt) throws java.sql.SQLException {
             return issuance == null ? java.util.Optional.empty() : issuance.originalIssuance(c, m, attempt);
         }
+        @Override public void requireFrozenReadIssuance(Connection connection, StageImportManifest manifest,
+                StageImportStore.FrozenExactIntent frozen, StageImportAccess.FrozenReadIssue issue,
+                ExecutionAnchor anchor) throws java.sql.SQLException {
+            if (issuance == null) throw new AccessDeniedException("Fixture has no frozen read issuance authority");
+            issuance.requireFrozenReadIssuance(connection, manifest, frozen, issue, anchor);
+        }
+        @Override public void claimFrozenReadIssuance(Connection connection, StageImportManifest manifest,
+                StageImportStore.FrozenExactIntent frozen, StageImportAccess.FrozenReadIssue issue,
+                ExecutionAnchor anchor) throws java.sql.SQLException {
+            if (issuance == null) throw new AccessDeniedException("Fixture has no frozen read claim authority");
+            issuance.claimFrozenReadIssuance(connection, manifest, frozen, issue, anchor);
+        }
+        @Override public void requireClaimedFrozenRead(Connection connection, StageImportManifest manifest,
+                StageImportStore.StageWriteIntent binding, StageImportAccess.FrozenReadIssue issue,
+                ExecutionAnchor anchor) throws java.sql.SQLException {
+            if (issuance == null) throw new AccessDeniedException("Fixture has no frozen read claim authority");
+            issuance.requireClaimedFrozenRead(connection, manifest, binding, issue, anchor);
+        }
+
+        @Override public void recordFrozenReadback(Connection connection, StageImportManifest manifest,
+                StageImportStore.FrozenExactIntent frozen, StageImportAccess.FrozenReadIssue issue,
+                long verifiedBytes, ExecutionAnchor anchor) throws java.sql.SQLException {
+            if (issuance == null) throw new AccessDeniedException("Fixture has no frozen readback authority");
+            issuance.recordFrozenReadback(connection, manifest, frozen, issue, verifiedBytes, anchor);
+        }
+
+        @Override public void recordFrozenReadStoppedBeforeStorage(Connection connection,
+                StageImportManifest manifest, StageImportStore.StageWriteIntent binding,
+                StageImportAccess.FrozenReadIssue issue, ExecutionAnchor anchor) throws java.sql.SQLException {
+            if (issuance == null) throw new AccessDeniedException("Fixture has no frozen stop receipt authority");
+            issuance.recordFrozenReadStoppedBeforeStorage(connection, manifest, binding, issue, anchor);
+        }
+
+        @Override public void recordFrozenReadStoppedAfterStorageJoined(Connection connection,
+                StageImportManifest manifest, StageImportStore.StageWriteIntent binding,
+                StageImportAccess.FrozenReadIssue issue, ExecutionAnchor anchor) throws java.sql.SQLException {
+            if (issuance == null) throw new AccessDeniedException("Fixture has no frozen storage exit authority");
+            issuance.recordFrozenReadStoppedAfterStorageJoined(connection, manifest, binding, issue, anchor);
+        }
+
         @Override public void requireVerified(Connection c, StageImportManifest m, StageImportAccess.Attempt a,
                 StageImportManifest.VerifiedCopy receipt) {}
         @Override public java.util.Optional<StageImportAccess.JoinedExactPublication> requireJoined(
@@ -807,6 +872,13 @@ class StageOriginalLateReceiptIntegrationTest {
                 StageImportStore.FrozenExactIntent intent, List<StageImportManifest.JoinedExactCopy> joined,
                 UserIdentity actor, boolean initial) throws java.sql.SQLException {
             StageExactIntentFixture.requireCurrentIntent(c, state, intent, joined, exactKeys, initial);
+        }
+
+        @Override public void requireCurrentFrozenWriteBase(Connection c, StageImportManifest manifest,
+                StageImportStore.StageWriteIntent binding, UserIdentity actor) throws java.sql.SQLException {
+            if (issuance == null || exactKeys == null) throw new AccessDeniedException("No test write authority");
+            requireCurrent(c, manifest, actor);
+            StageExactIntentFixture.requireOriginalWriteBase(c, manifest, binding);
         }
 
         @Override public void requireBinding(Connection c, StageImportStore.State state,

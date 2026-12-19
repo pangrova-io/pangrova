@@ -6,7 +6,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * SPI for observing query lifecycle events. Modeled on Trino's {@code EventListener}
  * ({@code queryCreated}/{@code queryCompleted}).
  *
- * <p>Events describe admission, completion, and split execution. Delivery is local to
+ * <p>Events describe admission and completion. Delivery is local to
  * the running process: this SPI does not guarantee persistence, replay, deduplication,
  * or exactly-once delivery across retries and restarts. A security denial may produce
  * a completion event without an admission event. Statistics contain only the measurements
@@ -35,20 +35,6 @@ public interface QueryEventListener {
      * @param event the completed-query event
      */
     default void queryCompleted(QueryCompletedEvent event) {
-        // intentional no-op: implementations override as needed
-    }
-
-    /**
-     * Called when a split completes processing (succeeded or failed).
-     *
-     * <p>This callback carries split-level timing and I/O metrics. The publisher
-     * determines the dispatch thread; implementations must not assume asynchronous
-     * delivery or any ordering relative to
-     * {@link #queryCompleted(QueryCompletedEvent)} for the same query.</p>
-     *
-     * @param event the split-completed event
-     */
-    default void splitCompleted(SplitCompletedEvent event) {
         // intentional no-op: implementations override as needed
     }
 }

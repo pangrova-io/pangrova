@@ -62,7 +62,7 @@ public final class AnalyzeExecutor {
         ConnectorSession session =
                 SessionContextConverter.toConnectorSession(context, ref.catalog(), ref.schema());
         ConnectorMetadata metadata =
-                ConnectorTableLookup.getMetadata(catalogs, ref.catalog(), session);
+                catalogs.metadataForQuery(ref.catalog(), session);
         ConnectorTableHandle handle =
                 ConnectorTableLookup.requireTableHandle(metadata, session, ref);
         control.requireActiveIdentity(record, metadata.getTableIdentity(session, handle), "ANALYZE");

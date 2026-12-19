@@ -10,6 +10,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -27,6 +30,9 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -92,6 +98,8 @@ import org.pangrova.connector.api.materialization.CommitEvidence;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.PostgresCommitWireFault;
+import org.postgresql.ds.PGSimpleDataSource;
 
 /**
  * Exercises the JDBC authority against the actual canonical migration chain.
@@ -136,6 +144,291 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
     void reservesCommitsAndPublishesExactlyOnceWithIdempotentReplay(
             Throwable failure, SQLException rollbackFailure) throws Exception {
         exercisePublicationLifecycle(MigratedPostgres.create(), failure, rollbackFailure);
+    }
+
+    @Test
+    void concurrentSameCommandReturnsTheOriginalPublicationWithoutASecondWrite() throws Exception {
+        verifyConcurrentExactPublicationReplay(MigratedPostgres.create());
+    }
+
+    static void verifyConcurrentExactPublicationReplay(DataSource dataSource) throws Exception {
+        var fixture = committedPublication(dataSource);
+        var repository = fixture.repository();
+        var publish = fixture.command();
+        var audit = fixture.audit();
+        var header = fixture.header();
+        var definition = fixture.definition();
+        var now = fixture.audit().occurredAt();
+        var attempt = publish.attempt();
+        var object = publish.object();
+        var evidence = publish.evidence();
+        var results = publishAgainstSameLockedHead(dataSource, publish, audit);
+        assertThat(results).extracting(PublicationResult::newlyPublished).containsExactlyInAnyOrder(true, false);
+        assertThat(results).allSatisfy(result -> {
+            assertThat(result.generation().id()).isEqualTo(publish.generation().id());
+            assertThat(result.generation().producingAttempt()).isEqualTo(attempt.id());
+            assertThat(result.generation().evidence()).contains(evidence);
+        });
+        assertThat(repository.findObject(object).orElseThrow().revision()).isEqualTo(header.revision() + 1);
+        assertThat(repository.findGenerations(object)).hasSize(1);
+        requireExactReplayIdentity(repository, publish, audit, header, definition, now);
+    }
+
+    @Test
+    void acknowledgesTheExactPublicationWhenPostgresLosesTheCommitReply() throws Exception {
+        verifyLostPublicationReply((PGSimpleDataSource) MigratedPostgres.create());
+    }
+
+    static void verifyLostPublicationReply(PGSimpleDataSource dataSource) throws Exception {
+        var fixture = committedPublication(dataSource);
+        var command = fixture.command();
+        try (var wire = new PostgresCommitWireFault(dataSource.getServerNames()[0], dataSource.getPortNumbers()[0])) {
+            var relayed = new PGSimpleDataSource();
+            relayed.setURL(dataSource.getURL());
+            relayed.setServerNames(new String[]{java.net.InetAddress.getLoopbackAddress().getHostAddress()});
+            relayed.setPortNumbers(new int[]{wire.port()});
+            relayed.setUser(dataSource.getUser());
+            relayed.setPassword(dataSource.getPassword());
+            relayed.setCurrentSchema(dataSource.getCurrentSchema());
+            relayed.setSslMode("disable");
+            relayed.setGssEncMode("disable");
+            wire.armCommitResponseLoss();
+            var caller = Executors.newSingleThreadExecutor();
+            try {
+                var pending = caller.submit(() -> new JdbcMaterializationRepository(relayed)
+                        .publish(command, fixture.audit()));
+                try {
+                    assertThat(wire.awaitActualCommit()).isTrue();
+                    assertOriginalPublication(fixture);
+                } finally {
+                    wire.allowReconciliation();
+                }
+                var recovered = pending.get(10, TimeUnit.SECONDS);
+                assertThat(recovered.newlyPublished()).isFalse();
+                assertThat(recovered.generation().id()).isEqualTo(command.generation().id());
+                assertThat(recovered.generation().evidence()).contains(command.evidence());
+                assertOriginalPublication(fixture);
+            } finally {
+                caller.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    void rolledBackPublicationDoesNotRecoverAnUnrelatedOwnersReceipt() throws Exception {
+        verifyRejectedPublicationReply(MigratedPostgres.create(), true);
+    }
+
+    @Test
+    void rolledBackPublicationWithNoReceiptRetainsTheOriginalConnectionFailure() throws Exception {
+        verifyRejectedPublicationReply(MigratedPostgres.create(), false);
+    }
+
+    static void verifyRejectedPublicationReply(DataSource dataSource, boolean successorPublished) throws Exception {
+        var fixture = committedPublication(dataSource);
+        var command = fixture.command();
+        var failure = new SQLException("lost connection before commit", "08006");
+        var failingSource = failBeforeCommit(dataSource, failure, () -> {
+            if (!successorPublished) return;
+            long nextEpoch = CONTROL_EPOCH + 1;
+            var authority = seedCoordinatorAuthority(dataSource, nextEpoch, "coordinator-2", "incarnation-2", 12);
+            var successorFence = new ExecutionFence(
+                    authority.anchor(), nextEpoch, fixture.audit().occurredAt().plusSeconds(60));
+            var successor = new PublishCommand(command.object(), command.generation(), command.attempt(),
+                    command.evidence(), successorFence);
+            var audit = publicationAudit(successor, fixture.audit().occurredAt());
+            assertThat(fixture.repository().publish(successor, audit).newlyPublished()).isTrue();
+        });
+        assertThatThrownBy(() -> new JdbcMaterializationRepository(failingSource).publish(command, fixture.audit()))
+                .isInstanceOf(MaterializationException.class).hasCause(failure);
+        if (successorPublished) {
+            // Matching command, generation, evidence and timestamp do not identify the failed invocation.
+            assertOriginalPublication(fixture);
+        } else {
+            assertThat(fixture.repository().findObject(command.object())).contains(fixture.header());
+            assertThat(fixture.repository().findGeneration(command.generation().id()))
+                    .hasValueSatisfying(generation -> assertThat(generation.state()).isEqualTo(GenerationState.COMMITTED));
+            assertThat(fixture.repository().findAttemptCommand(command.object().tenant(), command.attempt().commandId())
+                    .orElseThrow().publication()).isEmpty();
+        }
+    }
+
+    @FunctionalInterface
+    private interface RollbackCallback {
+        void run() throws SQLException;
+    }
+
+    private static DataSource failBeforeCommit(DataSource delegate, SQLException failure, RollbackCallback afterRollback) {
+        var armed = new AtomicBoolean(true);
+        return (DataSource) Proxy.newProxyInstance(JdbcMaterializationRepositoryTest.class.getClassLoader(),
+                new Class<?>[]{DataSource.class}, (source, method, arguments) -> {
+                    Object value = invokeJdbc(delegate, method, arguments);
+                    if (!(value instanceof Connection connection)) return value;
+                    return Proxy.newProxyInstance(JdbcMaterializationRepositoryTest.class.getClassLoader(),
+                            new Class<?>[]{Connection.class}, (wrapper, operation, parameters) -> {
+                                if (operation.getName().equals("commit") && armed.compareAndSet(true, false)) {
+                                    connection.rollback();
+                                    afterRollback.run();
+                                    throw failure;
+                                }
+                                return invokeJdbc(connection, operation, parameters);
+                            });
+                });
+    }
+
+    private static Object invokeJdbc(Object target, Method method, Object[] arguments) throws Throwable {
+        try {
+            return method.invoke(target, arguments);
+        } catch (InvocationTargetException failure) {
+            throw failure.getCause();
+        }
+    }
+
+    private static void assertOriginalPublication(CommittedPublication fixture) {
+        var command = fixture.command();
+        var repository = fixture.repository();
+        assertThat(repository.findObject(command.object())).hasValueSatisfying(header -> {
+            assertThat(header.revision()).isEqualTo(fixture.header().revision() + 1);
+            assertThat(header.publishedGeneration()).contains(command.generation().id());
+        });
+        assertThat(repository.findGenerations(command.object())).singleElement().satisfies(generation -> {
+            assertThat(generation.id()).isEqualTo(command.generation().id());
+            assertThat(generation.evidence()).contains(command.evidence());
+        });
+        assertThat(repository.findAttemptCommand(command.object().tenant(), command.attempt().commandId())
+                .orElseThrow().publication()).hasValueSatisfying(original -> {
+                    assertThat(original.attempt()).isEqualTo(command.attempt().id());
+                    assertThat(original.generation()).isEqualTo(command.generation().id());
+                });
+    }
+
+    private record CommittedPublication(MaterializationRepository repository, PublishCommand command,
+            MaterializationEvent audit, MaterializationObject header, DefinitionRevision definition) { }
+
+    private static CommittedPublication committedPublication(DataSource dataSource) throws Exception {
+        var repository = new JdbcMaterializationRepository(dataSource);
+        var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        var object = objectId(uniqueTenant());
+        var principal = new Principal("user:alice");
+        var source = new SourceRef("iceberg", "lake", "raw", "orders");
+        var snapshot = new SourceSnapshotRef("iceberg", "snap-1", "b".repeat(64), "c".repeat(64), now, true);
+        var vector = new SourceVector(Map.of(source, snapshot), 1);
+        var header = MaterializationObject.creating(object, MaterializationKind.DYNAMIC_TABLE,
+                IncarnationId.random(), principal, SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now);
+        var definition = definition(object, source, principal, now);
+        var schedule = Schedule.manual(object);
+        var command = CommandId.random();
+        repository.createObject(header, definition, schedule, command, definitionIntent(header, definition, schedule),
+                event(MaterializationEventType.OBJECT_CREATED, object, principal, principal, now));
+        var reserved = reserveRetentionAttempt(dataSource, repository, header, definition, vector,
+                command, TriggerKind.CREATION, now);
+        var attempt = reserved.attempt();
+        repository.markAttemptBuilding(attempt.id(), now);
+        var evidence = new CommitEvidence("iceberg", Sha256Digests.sha256Hex(attempt.id().value().toString()),
+                MANIFEST_HASH, "iceberg-v3", now);
+        seedCommittedJournal(dataSource, reserved.authority(), object.tenant().value(), principal,
+                attempt.candidateTable(), evidence, now);
+        repository.recordCommitEvidence(attempt.id(), evidence, now);
+        var publish = new PublishCommand(object, reserved.generation(), attempt, evidence, attempt.fence());
+        return new CommittedPublication(repository, publish, publicationAudit(publish, now), header, definition);
+    }
+
+    private static MaterializationEvent publicationAudit(PublishCommand publish, Instant now) {
+        var attempt = publish.attempt();
+        return new MaterializationEvent(UUID.randomUUID().toString(), MaterializationEventType.GENERATION_PUBLISHED,
+                publish.object(), Optional.of(attempt.commandId()), Optional.of(attempt.id()),
+                Optional.of(publish.generation().id()), Optional.empty(), attempt.requesting(), attempt.definer(), "", now);
+    }
+
+    private static void requireExactReplayIdentity(MaterializationRepository repository, PublishCommand original,
+            MaterializationEvent audit, MaterializationObject header, DefinitionRevision definition, Instant now) {
+        var attempt = original.attempt();
+        var object = original.object();
+        var command = attempt.commandId();
+        var receipt = repository.findAttemptCommand(object.tenant(), command).orElseThrow();
+        assertThat(receipt.publication()).hasValueSatisfying(result ->
+                assertThat(result.generation()).isEqualTo(original.generation().id()));
+
+        var anotherGeneration = Generation.candidate(GenerationId.random(), object, header.incarnation(),
+                definition.revision(), attempt.id(), Optional.empty(), attempt.candidateTable(),
+                RefreshKind.FULL, attempt.sourceVector(), now);
+        assertThatThrownBy(() -> repository.publish(new PublishCommand(object, anotherGeneration, attempt,
+                original.evidence(), attempt.fence()), audit)).isInstanceOf(MaterializationException.class)
+                .hasMessageContaining("different reserved attempt");
+
+        var other = RefreshAttempt.reserve(AttemptId.random(), command, header, definition, attempt.requesting(),
+                new RefreshAttempt.AttemptScope(Optional.empty(), RefreshKind.FULL, attempt.sourceVector(),
+                        TriggerKind.CREATION, attempt.fence(), candidateTable()), now);
+        var otherGeneration = Generation.candidate(GenerationId.random(), object, header.incarnation(),
+                definition.revision(), other.id(), Optional.empty(), other.candidateTable(), RefreshKind.FULL,
+                other.sourceVector(), now);
+        assertThatThrownBy(() -> repository.publish(new PublishCommand(object, otherGeneration, other,
+                original.evidence(), other.fence()), audit)).isInstanceOf(MaterializationException.class);
+        assertThat(repository.findAttemptCommand(object.tenant(), command)).contains(receipt);
+        assertThat(repository.findGenerations(object)).singleElement().satisfies(generation -> {
+            assertThat(generation.id()).isEqualTo(original.generation().id());
+            assertThat(generation.evidence()).contains(original.evidence());
+        });
+    }
+
+    private static List<PublicationResult> publishAgainstSameLockedHead(DataSource dataSource, PublishCommand publish,
+            MaterializationEvent audit) throws Exception {
+        var peers = Executors.newScheduledThreadPool(3);
+        try (var lock = dataSource.getConnection()) {
+            lock.setAutoCommit(false);
+            int blocker;
+            try (var statement = lock.createStatement();
+                    var rows = statement.executeQuery("SELECT pg_backend_pid()")) {
+                assertThat(rows.next()).isTrue();
+                blocker = rows.getInt(1);
+            }
+            try (var statement = lock.prepareStatement(
+                    "SELECT 1 FROM materialization.objects WHERE tenant_id=? AND object_name=? FOR UPDATE")) {
+                statement.setString(1, publish.object().tenant().value());
+                statement.setString(2, publish.object().name().toString());
+                try (var rows = statement.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                }
+            }
+            var first = peers.submit(() -> new JdbcMaterializationRepository(dataSource).publish(publish, audit));
+            var second = peers.submit(() -> new JdbcMaterializationRepository(dataSource).publish(publish, audit));
+            awaitPublicationWaiters(dataSource, peers, blocker);
+            lock.commit();
+            return List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
+        } finally {
+            peers.shutdownNow();
+            assertThat(peers.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private static void awaitPublicationWaiters(DataSource dataSource, ScheduledExecutorService executor, int blocker)
+            throws Exception {
+        var ready = new CompletableFuture<Void>();
+        var poll = executor.scheduleWithFixedDelay(() -> {
+            try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
+                    WITH RECURSIVE waiters(pid) AS (
+                      VALUES (?::integer)
+                      UNION
+                      SELECT activity.pid FROM pg_stat_activity activity JOIN waiters
+                        ON waiters.pid=ANY(pg_blocking_pids(activity.pid))
+                      WHERE activity.datname=current_database()
+                        AND activity.query LIKE '%FROM materialization.objects WHERE tenant_id=%FOR UPDATE%'
+                    )
+                    SELECT count(*) FROM waiters
+                    """)) {
+                statement.setInt(1, blocker);
+                try (var rows = statement.executeQuery()) {
+                    if (rows.next() && rows.getInt(1) == 3) ready.complete(null);
+                }
+            } catch (SQLException failure) {
+                ready.completeExceptionally(failure);
+            }
+        }, 0, 20, TimeUnit.MILLISECONDS);
+        try {
+            ready.get(10, TimeUnit.SECONDS);
+        } finally {
+            poll.cancel(false);
+        }
     }
 
     @Test
@@ -184,6 +477,71 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
             assertThat(stored.lease()).isEmpty();
             assertThat(stored.consecutiveFailures()).isZero();
         });
+    }
+
+    @Test
+    void independentDueSchedulesCanClaimAndPublishConcurrently() throws Exception {
+        verifyParallelDueClaims(MigratedPostgres.create());
+    }
+
+    static void verifyParallelDueClaims(DataSource dataSource) throws Exception {
+        var repository = new JdbcMaterializationRepository(dataSource);
+        var now = Instant.now().minusSeconds(10).truncatedTo(ChronoUnit.MICROS);
+        var principal = new Principal("role:analytics");
+        var source = new SourceRef("iceberg", "lake", "raw", "events");
+        var objects = new java.util.HashMap<MaterializationId, DefinitionRevision>();
+        for (int i = 0; i < 3; i++) {
+            var object = objectId(uniqueTenant());
+            var header = MaterializationObject.creating(object, MaterializationKind.DYNAMIC_TABLE,
+                    IncarnationId.random(), principal, SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now);
+            var definition = definition(object, source, principal, now);
+            var lag = new TargetLag(Duration.ofSeconds(2));
+            var schedule = Schedule.scheduled(object, lag, now.plus(lag.value()));
+            var command = CommandId.random();
+            repository.createObject(header, definition, schedule, command,
+                    definitionIntent(header, definition, schedule),
+                    event(MaterializationEventType.OBJECT_CREATED, object, principal, principal, now));
+            var first = reserveRetentionAttempt(dataSource, repository, header, definition,
+                    scheduledVector(source, now, 1), command, TriggerKind.CREATION, now);
+            publishRetentionAttempt(dataSource, repository, first, now.plusSeconds(1));
+            objects.put(object, definition);
+        }
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(3);
+        var start = new java.util.concurrent.CountDownLatch(1);
+        try {
+            var claims = new java.util.ArrayList<java.util.concurrent.Future<ScheduleClaim>>();
+            for (int i = 0; i < 3; i++) {
+                int slot = i;
+                claims.add(pool.submit(() -> {
+                    assertThat(start.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                    return new JdbcMaterializationRepository(dataSource)
+                            .claimDueSchedule("parallel-" + slot, Duration.ofMinutes(1)).orElseThrow();
+                }));
+            }
+            start.countDown();
+            var accepted = new java.util.ArrayList<ScheduleClaim>();
+            for (var claim : claims) accepted.add(claim.get(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertThat(accepted).extracting(ScheduleClaim::object)
+                    .containsExactlyInAnyOrderElementsOf(objects.keySet());
+            assertThat(repository.claimDueSchedule("other", Duration.ofMinutes(1))).isEmpty();
+            // Publish one exact claim while the other independent schedules are still leased.
+            var completed = accepted.get(0);
+            var current = repository.findObject(completed.object()).orElseThrow();
+            var next = reserveRetentionAttempt(dataSource, repository, current, objects.get(completed.object()),
+                    scheduledVector(source, now.plusSeconds(3), 2), completed.commandId(), TriggerKind.SCHEDULED,
+                    now.plusSeconds(3), Optional.of(completed));
+            publishRetentionAttempt(dataSource, repository, next, Instant.now().truncatedTo(ChronoUnit.MICROS));
+            assertThat(repository.settleScheduleClaim(completed, new ScheduleSettlement.Success())).isTrue();
+            assertThat(repository.findSchedule(completed.object()).orElseThrow().lease()).isEmpty();
+            for (var waiting : accepted.subList(1, accepted.size())) {
+                assertThat(repository.findSchedule(waiting.object())).contains(waiting.schedule());
+                assertThat(repository.settleScheduleClaim(waiting,
+                        new ScheduleSettlement.Deferred(Duration.ofMinutes(1)))).isTrue();
+            }
+        } finally {
+            pool.shutdown();
+            assertThat(pool.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        }
     }
 
     @Test
@@ -309,6 +667,93 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void upstreamGenerationPublishedDuringLeaseTriggersAnotherScheduledRefresh() throws Exception {
+        verifyDependencyPublicationDuringLease(MigratedPostgres.create());
+    }
+
+    static void verifyDependencyPublicationDuringLease(DataSource dataSource) throws Exception {
+        var repository = new JdbcMaterializationRepository(dataSource);
+        var peer = new JdbcMaterializationRepository(dataSource);
+        var tenant = new TenantId(uniqueTenant());
+        var upstream = new MaterializationId(tenant, QualifiedName.parse("analytics.upstream"));
+        var downstream = new MaterializationId(tenant, QualifiedName.parse("analytics.downstream"));
+        var principal = new Principal("user:alice");
+        var source = new SourceRef("iceberg", "lake", "raw", "orders");
+        var now = Instant.now().minusSeconds(30).truncatedTo(ChronoUnit.MICROS);
+        var upstreamHeader = MaterializationObject.creating(upstream, MaterializationKind.DYNAMIC_TABLE,
+                IncarnationId.random(), principal, SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now);
+        var upstreamDefinition = definition(upstream, source, principal, now);
+        var manual = Schedule.manual(upstream);
+        var createUpstream = CommandId.random();
+        repository.createObject(upstreamHeader, upstreamDefinition, manual, createUpstream,
+                definitionIntent(upstreamHeader, upstreamDefinition, manual),
+                event(MaterializationEventType.OBJECT_CREATED, upstream, principal, principal, now));
+        var firstUpstream = reserveRetentionAttempt(dataSource, repository, upstreamHeader, upstreamDefinition,
+                scheduledVector(source, now, 1), createUpstream, TriggerKind.CREATION, now);
+        var currentUpstream = publishRetentionAttempt(dataSource, repository, firstUpstream, now.plusSeconds(1));
+
+        var firstPhysical = generationSource(firstUpstream);
+        var firstVector = scheduledVector(firstPhysical, now, 1);
+        var downstreamHeader = MaterializationObject.creating(downstream, MaterializationKind.MATERIALIZED_VIEW,
+                IncarnationId.random(), principal, SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now);
+        var downstreamDefinition = new DefinitionRevision(downstream, 1, "SELECT order_id FROM " + upstream.name(),
+                new DefinitionFingerprint("SELECT order_id FROM " + upstream.name(), "d".repeat(64)),
+                new OutputSchema(List.of(new ColumnDefinition("order_id", "BIGINT", false, 0))),
+                Set.of(firstPhysical), Set.of(new Dependency(upstream, downstream, 1,
+                        org.pangrova.materialization.api.enums.DependencyKind.DIRECT)),
+                new PolicySnapshot(Map.of(firstPhysical, "c".repeat(64))),
+                SecurityMode.DEFINER, principal, Map.of(), now);
+        var lag = new TargetLag(Duration.ofMinutes(5));
+        var due = Schedule.scheduled(downstream, lag, now.plusSeconds(2));
+        var createDownstream = CommandId.random();
+        repository.createObject(downstreamHeader, downstreamDefinition, due, createDownstream,
+                definitionIntent(downstreamHeader, downstreamDefinition, due),
+                event(MaterializationEventType.OBJECT_CREATED, downstream, principal, principal, now));
+        var initial = reserveRetentionAttempt(dataSource, repository, downstreamHeader, downstreamDefinition,
+                firstVector, createDownstream, TriggerKind.CREATION, now);
+        var currentDownstream = publishRetentionAttempt(dataSource, repository, initial, now.plusSeconds(2));
+
+        var firstClaim = repository.claimDueSchedule("scheduler-first", Duration.ofMinutes(1)).orElseThrow();
+        assertThat(firstClaim.object()).isEqualTo(downstream);
+        var oldRead = reserveRetentionAttempt(dataSource, repository, currentDownstream, downstreamDefinition,
+                firstVector, firstClaim.commandId(), TriggerKind.SCHEDULED, now.plusSeconds(3),
+                Optional.of(firstClaim));
+
+        var secondUpstream = reserveRetentionAttempt(dataSource, peer, currentUpstream, upstreamDefinition,
+                scheduledVector(source, now, 2), CommandId.random(), TriggerKind.MANUAL, now.plusSeconds(4));
+        publishRetentionAttempt(dataSource, peer, secondUpstream, now.plusSeconds(5));
+        assertThat(peer.findSchedule(downstream)).contains(firstClaim.schedule());
+
+        var stalePublication = now.plusSeconds(6);
+        var staleHead = publishRetentionAttempt(dataSource, repository, oldRead, stalePublication);
+        assertThat(repository.settleScheduleClaim(firstClaim, new ScheduleSettlement.Success())).isTrue();
+        var pending = peer.findSchedule(downstream).orElseThrow();
+        assertThat(pending.version()).isEqualTo(firstClaim.schedule().version() + 1);
+        assertThat(pending.lease()).isEmpty();
+        assertThat(pending.lastSuccessAt()).contains(stalePublication);
+        assertThat(pending.nextDueAt().orElseThrow()).isBefore(stalePublication.plus(lag.value()));
+
+        var followup = peer.claimDueSchedule("scheduler-followup", Duration.ofMinutes(1)).orElseThrow();
+        assertThat(followup.object()).isEqualTo(downstream);
+        assertThat(followup.commandId()).isNotEqualTo(firstClaim.commandId());
+        var newRead = reserveRetentionAttempt(dataSource, peer, staleHead, downstreamDefinition,
+                scheduledVector(generationSource(secondUpstream), now, 2),
+                followup.commandId(), TriggerKind.SCHEDULED, now.plusSeconds(7), Optional.of(followup));
+        var latestPublication = now.plusSeconds(8);
+        publishRetentionAttempt(dataSource, peer, newRead, latestPublication);
+        assertThat(peer.settleScheduleClaim(followup, new ScheduleSettlement.Success())).isTrue();
+        var settled = repository.findSchedule(downstream).orElseThrow();
+        assertThat(settled.lastSuccessAt()).contains(latestPublication);
+        assertThat(settled.nextDueAt()).contains(latestPublication.plus(lag.value()));
+        assertThat(repository.claimDueSchedule("scheduler-idle", Duration.ofMinutes(1))).isEmpty();
+    }
+
+    private static SourceRef generationSource(RetentionAttempt attempt) {
+        var table = attempt.generation().physicalTable();
+        return new SourceRef("iceberg", table.catalog(), table.schema(), table.table());
+    }
+
     private static SourceVector scheduledVector(SourceRef source, Instant now, int number) {
         return new SourceVector(Map.of(source,
                 new SourceSnapshotRef("iceberg", "snap-" + number, "b".repeat(64), "c".repeat(64), now, true)), number);
@@ -376,7 +821,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         var expiredQuery = new ReaderPin(retired.id(), queryReader, "query", now.minusSeconds(1), now.minusSeconds(2));
         repository.pinReader(expiredRefresh);
         peer.pinReader(expiredQuery);
-        assertThat(peer.purgeExpiredReaderPins(future)).isOne();
+        assertThat(peer.purgeExpiredReaderPins(future, 1024)).isOne();
         assertThat(repository.findReaderPins(retired.id())).containsExactly(expiredRefresh);
         assertThat(peer.findCollectableGenerations(future, future, 100)).extracting(Generation::id)
                 .doesNotContain(retired.id());
@@ -568,13 +1013,21 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                 .satisfies(found -> assertThat(found.state())
                         .isEqualTo(GenerationState.CANDIDATE));
 
-        CommitEvidence evidence = new CommitEvidence("iceberg", "d".repeat(64), MANIFEST_HASH,
-                "iceberg-v3", now);
-        seedCommittedJournal(dataSource, authority, tenant, requester, candidateTable,
-                evidence, now);
+        var commits = new JdbcNativeMaterializationCommits(dataSource);
+        assertThat(commits.capture(authority.anchor())).isEmpty();
+        var written = new CommitEvidence("iceberg", "d".repeat(64), MANIFEST_HASH, "iceberg-v3", now);
+        seedCommittedJournal(dataSource, authority, tenant, requester, candidateTable, written, now);
+        assertThat(commits.journalState(authority.anchor())).contains("COMMITTED");
         // The coordinator purges the redo journal after retiring the write; evidence must
         // already be captured durably at that point.
         purgeJournal(dataSource, authority.anchor());
+        assertThat(commits.journalState(authority.anchor())).isEmpty();
+        var persisted = commits.capture(authority.anchor()).orElseThrow();
+        assertThat(persisted.belongsTo(attempt)).isTrue();
+        var evidence = persisted.evidence("iceberg");
+        assertThat(evidence.commitFingerprint()).isEqualTo(written.commitFingerprint());
+        assertThat(evidence.manifestHash()).isEqualTo(written.manifestHash());
+        assertThat(persisted.matches(evidence)).isTrue();
         repository.recordCommitEvidence(attemptId, evidence, now);
 
         assertThat(repository.findAttempt(attemptId)).get()
@@ -809,7 +1262,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         assertThat(repository.findReaderPins(generation)).containsExactly(attemptPin);
         repository.pinReader(queryPin);
         repository.renewReaderPins(attemptReader, now.plusSeconds(200), now.plusSeconds(10));
-        assertThat(repository.purgeExpiredReaderPins(now.plusSeconds(50))).isOne();
+        assertThat(repository.purgeExpiredReaderPins(now.plusSeconds(50), 1024)).isOne();
         assertThat(repository.findReaderPins(generation)).extracting(ReaderPin::reader)
                 .containsExactly(attemptReader);
         repository.releaseReaderPins(queryReader);
@@ -945,6 +1398,80 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
     }
 
     @Test
+    void boundedRecoveryScanSurvivesReopenAndDoesNotRevisitHeadFailuresForever() throws Exception {
+        verifyBoundedRecoveryScan(MigratedPostgres.create());
+    }
+
+    static void verifyBoundedRecoveryScan(DataSource source) throws Exception {
+        var repository = new JdbcMaterializationRepository(source);
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        Principal principal = new Principal("role:analytics");
+        SourceRef reference = new SourceRef("iceberg", "lake", "raw", "events");
+        var reserved = new java.util.ArrayList<RetentionAttempt>();
+        for (int i = 0; i < 3; i++) {
+            var object = objectId(uniqueTenant());
+            var header = MaterializationObject.creating(object, MaterializationKind.DYNAMIC_TABLE,
+                    IncarnationId.random(), principal, SecurityMode.DEFINER, RefreshMode.FULL,
+                    Optional.empty(), now);
+            var definition = definition(object, reference, principal, now);
+            var schedule = Schedule.manual(object);
+            var command = CommandId.random();
+            repository.createObject(header, definition, schedule, command,
+                    definitionIntent(header, definition, schedule),
+                    event(MaterializationEventType.OBJECT_CREATED, object, principal, principal, now));
+            reserved.add(reserveRetentionAttempt(source, repository, header, definition,
+                    scheduledVector(reference, now, 1), command, TriggerKind.CREATION, now));
+        }
+        reserved.sort(java.util.Comparator.comparing(row -> row.attempt().id().value().toString()));
+        var live = reserved.get(0);
+        var committed = reserved.get(1);
+        var pending = reserved.get(2);
+        var evidence = new CommitEvidence("iceberg",
+                Sha256Digests.sha256Hex(committed.attempt().id().value().toString()), MANIFEST_HASH, "iceberg-v3", now);
+        repository.markAttemptBuilding(committed.attempt().id(), now);
+        seedCommittedJournal(source, committed.authority(), committed.attempt().object().tenant().value(),
+                principal, committed.attempt().candidateTable(), evidence, now);
+        repository.recordCommitEvidence(committed.attempt().id(), evidence, now);
+        expireAnchor(source, committed.authority().anchor());
+        repository.markAttemptBuilding(pending.attempt().id(), now);
+        expireAnchor(source, pending.authority().anchor());
+
+        Instant cutoff = now.minusSeconds(60);
+        var first = repository.scanReconciliationPage(cutoff, 1);
+        assertThat(first.visited()).isOne();
+        assertThat(first.lastVisited()).contains(live.attempt().id());
+        assertThat(first.upper()).contains(pending.attempt().id());
+        assertThat(first.candidates()).isEmpty();
+        assertThat(first.exhausted()).isFalse();
+        var peer = new JdbcMaterializationRepository(source);
+        assertThat(peer.scanReconciliationPage(cutoff, 1)).isEqualTo(first);
+        assertThat(repository.completeReconciliationPage(first)).isTrue();
+        assertThat(peer.completeReconciliationPage(first)).isFalse();
+
+        var second = peer.scanReconciliationPage(cutoff, 1);
+        assertThat(second.visited()).isOne();
+        assertThat(second.candidates()).singleElement().satisfies(candidate -> {
+            assertThat(candidate.id()).isEqualTo(committed.attempt().id());
+            assertThat(candidate.evidence()).contains(evidence);
+        });
+        // A failed recovery leaves its original committed attempt unchanged but must not pin the cursor.
+        assertThat(peer.completeReconciliationPage(second)).isTrue();
+        var reopened = new JdbcMaterializationRepository(source);
+        var third = reopened.scanReconciliationPage(cutoff, 1);
+        assertThat(third.candidates()).extracting(RefreshAttempt::id).containsExactly(pending.attempt().id());
+        assertThat(third.exhausted()).isTrue();
+        assertThat(reopened.completeReconciliationPage(third)).isTrue();
+
+        expireAnchor(source, live.authority().anchor());
+        var next = new JdbcMaterializationRepository(source).scanReconciliationPage(cutoff, 3);
+        assertThat(next.visited()).isEqualTo(3);
+        assertThat(next.candidates()).extracting(RefreshAttempt::id).containsExactly(
+                live.attempt().id(), committed.attempt().id(), pending.attempt().id());
+        assertThat(next.exhausted()).isTrue();
+        assertThat(reopened.completeReconciliationPage(next)).isTrue();
+    }
+
+    @Test
     void rejectsExpiredFenceAndConflictingEvidence() throws Exception {
         DataSource dataSource = MigratedPostgres.create();
         MaterializationRepository repository = new JdbcMaterializationRepository(dataSource);
@@ -997,7 +1524,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                 evidence, now);
         repository.recordCommitEvidence(attemptId, evidence, now);
 
-        assertThat(repository.findReconcilableAttempts(now.plusSeconds(1)))
+        assertThat(repository.scanReconciliationPage(now.plusSeconds(1), 64).candidates())
                 .extracting(RefreshAttempt::id)
                 .doesNotContain(attemptId);
 
@@ -1009,7 +1536,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                                 .isEqualTo(PangrovaErrorCode.MATERIALIZATION_EVIDENCE_MISMATCH));
 
         expireAnchor(dataSource, authority.anchor());
-        assertThat(repository.findReconcilableAttempts(now.plusSeconds(1)))
+        assertThat(repository.scanReconciliationPage(now.plusSeconds(1), 64).candidates())
                 .filteredOn(reconciled -> reconciled.id().equals(attemptId))
                 .singleElement().satisfies(reconciled ->
                         assertThat(reconciled.evidence()).contains(evidence));
@@ -1200,24 +1727,33 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
     }
 
     private static Authority seedCoordinatorAuthority(DataSource dataSource) throws SQLException {
+        return seedCoordinatorAuthority(dataSource, CONTROL_EPOCH, "coordinator-1", "incarnation-1", 11);
+    }
+
+    private static Authority seedCoordinatorAuthority(DataSource dataSource, long epoch, String coordinator,
+            String incarnation, long token) throws SQLException {
         String anchor = "anchor-" + UUID.randomUUID();
         try (Connection connection = dataSource.getConnection()) {
             try (PreparedStatement statement = connection.prepareStatement(
                     "INSERT INTO distributed_lease (lease_key, holder_id, epoch, acquired_at, "
-                            + "expires_at, version) VALUES ('coordinator_leader', 'coordinator-1', "
+                            + "expires_at, version) VALUES ('coordinator_leader', ?, "
                             + "?, clock_timestamp(), clock_timestamp() + interval '1 hour', 1) "
                             + "ON CONFLICT (lease_key) DO UPDATE SET epoch=EXCLUDED.epoch, "
                             + "holder_id=EXCLUDED.holder_id, "
                             + "expires_at=EXCLUDED.expires_at")) {
-                statement.setLong(1, CONTROL_EPOCH);
+                statement.setString(1, coordinator);
+                statement.setLong(2, epoch);
                 statement.executeUpdate();
             }
             try (PreparedStatement statement = connection.prepareStatement(
                     "INSERT INTO execution_anchor (execution_id, owner_id, owner_incarnation, "
                             + "fencing_token, acquired_at, expires_at, version) VALUES "
-                            + "(?, 'coordinator-1', 'incarnation-1', 11, clock_timestamp(), "
+                            + "(?, ?, ?, ?, clock_timestamp(), "
                             + "clock_timestamp() + interval '1 hour', 1)")) {
                 statement.setString(1, anchor);
+                statement.setString(2, coordinator);
+                statement.setString(3, incarnation);
+                statement.setLong(4, token);
                 statement.executeUpdate();
             }
         }

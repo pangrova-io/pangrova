@@ -5,10 +5,11 @@ import org.pangrova.worker.enums.TaskAdmissionReason;
 import org.pangrova.worker.exception.TaskAdmissionException;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.protocol.constants.TerminalReportDeliveryPolicy;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.security.MessageDigest;
@@ -63,6 +64,122 @@ final class TaskAdmissionRegistry {
         return reserve(authority.getAttempt(), authority.getDeadlineEpochMs(),
                 authority.getCanonicalRequestChecksum().getDigest().toByteArray(), "",
                 TaskAdmissionOwnerKind.SOURCE_PREPARATION);
+    }
+
+    Reservation reserveRetainedStageFileRead(TaskAdmissionSealRequest authority) {
+        CanonicalTaskAdmissionSeals.validate(authority, authority.getAttempt().getTaskId());
+        return reserve(authority.getAttempt(), authority.getDeadlineEpochMs(),
+                authority.getCanonicalRequestChecksum().getDigest().toByteArray(), "",
+                TaskAdmissionOwnerKind.RETAINED_STAGE_FILE_READ);
+    }
+
+    /** The private JVM reader can settle only after its exact source and provider have joined. */
+    void retainedStageFileReadJoined(TaskAdmissionSealRequest authority, TaskReport result) {
+        TaskReport compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(result);
+        synchronized (entries) {
+            var entry = entries.get(authority.getAttempt().getTaskId());
+            if (entry == null || entry.ownerKind != TaskAdmissionOwnerKind.RETAINED_STAGE_FILE_READ
+                    || !entry.handedOff || !entry.attempt.equals(compact.getAttempt())) {
+                throw new IllegalStateException("Retained Stage FILE read has no original joined Worker task");
+            }
+            requireSealMatch(entry, authority);
+            if (compact.getExecutionDrainState() != ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED
+                    && !compact.equals(CanonicalTaskAdmissionSeals.closedWithoutOwner(authority))) {
+                throw new IllegalArgumentException("Retained Stage FILE read has no joined JVM receipt");
+            }
+            if (entry.drainReceipt != null) {
+                if (!entry.drainReceipt.equals(compact)) {
+                    throw new IllegalStateException("Original retained Stage FILE drain changed");
+                }
+                return;
+            }
+            entry.sealed = true;
+            closeOwnership(entry);
+            entry.drainReceipt = compact;
+            entry.drainRecordedNanos = nanoTime.getAsLong();
+        }
+    }
+
+    Reservation reserveRecordedLancePlanning(TaskAdmissionSealRequest authority) {
+        return reserveLanceMaintenance(authority, TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING);
+    }
+
+    Reservation reserveLanceMaintenance(TaskAdmissionSealRequest authority, TaskAdmissionOwnerKind kind) {
+        CanonicalTaskAdmissionSeals.validate(authority, authority.getAttempt().getTaskId());
+        return reserve(authority.getAttempt(), authority.getDeadlineEpochMs(),
+                authority.getCanonicalRequestChecksum().getDigest().toByteArray(), "",
+                kind);
+    }
+
+    void bindRecordedPlanningCancellation(TaskAdmissionSealRequest seal, Runnable cancel) {
+        bindLanceMaintenanceCancellation(seal, TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING, cancel);
+    }
+
+    void bindLanceMaintenanceCancellation(TaskAdmissionSealRequest seal, TaskAdmissionOwnerKind kind, Runnable cancel) {
+        boolean alreadySealed;
+        synchronized (entries) {
+            var entry = entries.get(seal.getAttempt().getTaskId());
+            if (entry == null || entry.ownerKind != kind
+                    || !entry.handedOff || entry.drainReceipt != null || entry.recordedPlanningCancellation != null) {
+                throw new IllegalStateException("No active original recorded planning owner");
+            }
+            requireSealMatch(entry, seal);
+            alreadySealed = entry.sealed;
+            if (!alreadySealed) entry.recordedPlanningCancellation = cancel;
+        }
+        if (alreadySealed) cancel.run();
+    }
+
+    boolean cancelRecordedPlanning(TaskAdmissionSealRequest seal) {
+        return cancelLanceMaintenance(seal);
+    }
+
+    boolean cancelLanceMaintenance(TaskAdmissionSealRequest seal) {
+        Runnable cancel;
+        synchronized (entries) {
+            var entry = entries.get(seal.getAttempt().getTaskId());
+            if (entry == null || (entry.ownerKind != TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING
+                    && entry.ownerKind != TaskAdmissionOwnerKind.RECORDED_LANCE_FINALIZATION)) {
+                return false;
+            }
+            requireSealMatch(entry, seal);
+            if (!entry.sealed) throw new IllegalStateException("Original recorded planner has not been sealed");
+            cancel = entry.recordedPlanningCancellation;
+        }
+        if (cancel != null) cancel.run();
+        return true;
+    }
+
+    /** Retains exit only after the synchronous private planner has actually joined and closed its Native owner. */
+    void recordedLancePlanningJoined(TaskAdmissionSealRequest authority, TaskReport receipt) {
+        lanceMaintenanceJoined(authority, TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING, receipt);
+    }
+
+    void lanceMaintenanceJoined(TaskAdmissionSealRequest authority, TaskAdmissionOwnerKind kind, TaskReport receipt) {
+        TaskReport compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(receipt);
+        synchronized (entries) {
+            Entry entry = entries.get(authority.getAttempt().getTaskId());
+            if (entry == null || entry.ownerKind != kind
+                    || !entry.handedOff || !authority.getAttempt().equals(compact.getAttempt())) {
+                throw new IllegalStateException("Recorded Lance planning has no original joined owner");
+            }
+            requireSealMatch(entry, authority);
+            if (entry.drainReceipt != null) {
+                if (!entry.drainReceipt.equals(compact)) {
+                    throw new IllegalStateException("Recorded Lance planning exit receipt changed");
+                }
+                return;
+            }
+            if (compact.getExecutionDrainState()
+                    != org.pangrova.protocol.v2.ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED) {
+                throw new IllegalArgumentException("Recorded Lance planning requires actual Native release evidence");
+            }
+            entry.sealed = true;
+            closeOwnership(entry);
+            entry.recordedPlanningCancellation = null;
+            entry.drainReceipt = compact;
+            entry.drainRecordedNanos = nanoTime.getAsLong();
+        }
     }
 
     private Reservation reserve(TaskAttemptId attempt, long deadline, byte[] digest, String workerTaskId,
@@ -344,6 +461,13 @@ final class TaskAdmissionRegistry {
     }
 
     /** Permanently seals new reservations/publication without joining the current callback. */
+    /** Read-only observation; actual admission still owns the checked reservation. */
+    boolean acceptingAdmissions() {
+        synchronized (entries) {
+            return !closed;
+        }
+    }
+
     void closeAdmissions() {
         synchronized (entries) {
             closed = true;
@@ -508,6 +632,7 @@ final class TaskAdmissionRegistry {
         private boolean sealed;
         private boolean noOwnerExited;
         private boolean handedOff;
+        private Runnable recordedPlanningCancellation;
         private TaskReport drainReceipt;
         private long drainRecordedNanos;
         private PreparationTerminal preparationTerminal;

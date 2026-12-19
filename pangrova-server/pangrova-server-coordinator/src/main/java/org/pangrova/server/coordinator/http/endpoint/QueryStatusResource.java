@@ -13,10 +13,10 @@ import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.pangrova.query.runtime.QueryManager;
+import org.pangrova.query.lifecycle.QueryRegistry;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.common.client.error.ErrorDetail;
 
-import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -59,27 +59,28 @@ public final class QueryStatusResource {
             @QueryParam("pageSize") @DefaultValue("50") int pageSize,
             @QueryParam("state") String stateFilter) {
 
+        if (pageToken < 0 || pageToken > QueryRegistry.MAX_PAGE_OFFSET) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(new ErrorDetail("BAD_REQUEST", null,
+                            "pageToken must be between 0 and " + QueryRegistry.MAX_PAGE_OFFSET))
+                    .build();
+        }
         int effectivePageSize = Math.max(1, Math.min(pageSize, MAX_PAGE_SIZE));
-        int offset = Math.max(0, pageToken);
+        String requestedState = stateFilter == null || stateFilter.isBlank() ? null : stateFilter;
 
-        Map<String, QueryStateMachine> allQueries = queryManager.getStateMachines();
+        var page = queryManager.pageStateMachines(
+                state -> requestedState == null || state.getState().name().equalsIgnoreCase(requestedState),
+                pageToken, effectivePageSize);
 
-        List<QueryInfo> filtered = allQueries.entrySet().stream()
-                .filter(entry -> stateFilter == null || stateFilter.isBlank()
-                        || entry.getValue().getState().name().equalsIgnoreCase(stateFilter))
-                .sorted(Comparator.<Map.Entry<String, QueryStateMachine>, Instant>comparing(
-                        entry -> entry.getValue().getCreatedAt()).reversed())
+        List<QueryInfo> queries = page.entries().stream()
                 .map(entry -> toQueryInfo(entry.getKey(), entry.getValue()))
                 .toList();
 
-        int totalCount = filtered.size();
-        int fromIndex = Math.min(offset, totalCount);
-        int toIndex = Math.min(fromIndex + effectivePageSize, totalCount);
-        List<QueryInfo> page = filtered.subList(fromIndex, toIndex);
+        int totalCount = page.totalMatches();
+        int nextOffset = pageToken + queries.size();
+        String nextPageToken = nextOffset < totalCount ? String.valueOf(nextOffset) : null;
 
-        String nextPageToken = toIndex < totalCount ? String.valueOf(toIndex) : null;
-
-        var result = new QueryListResponse(page, totalCount, nextPageToken);
+        var result = new QueryListResponse(queries, totalCount, nextPageToken);
         return Response.ok(result).build();
     }
 

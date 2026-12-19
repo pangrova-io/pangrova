@@ -1,6 +1,7 @@
 package org.pangrova.planner.substrait;
 
 import io.substrait.expression.Expression;
+import io.substrait.expression.FieldReference;
 import io.substrait.expression.ImmutableExpression;
 import io.substrait.type.Type;
 import org.apache.calcite.rel.type.RelDataType;
@@ -38,6 +39,21 @@ class ExpressionConverterNullabilityTest {
         converter = new ExpressionConverter(
                 typeMapper, functionMapper, windowConverter, rexBuilder,
                 literalConverter, ignored -> {});
+    }
+
+    @Test
+    void nestedAccessKeepsTheComputedRowInsteadOfReadingAnUnrelatedInput() {
+        var child = typeFactory.builder().add("score", SqlTypeName.BIGINT).build();
+        var row = typeFactory.builder().add("name", SqlTypeName.VARCHAR).add("payload", child).build();
+        var flag = rexBuilder.makeInputRef(typeFactory.createSqlType(SqlTypeName.BOOLEAN), 0);
+        var computed = rexBuilder.makeCall(SqlStdOperatorTable.CASE, flag,
+                rexBuilder.makeInputRef(row, 2), rexBuilder.makeInputRef(row, 3));
+        var payload = rexBuilder.makeFieldAccess(computed, 1);
+        var score = (FieldReference) converter.convert(rexBuilder.makeFieldAccess(payload, 0));
+
+        assertThat(score.inputExpression()).contains(converter.convert(computed));
+        assertThat(score.segments()).containsExactly(
+                FieldReference.StructField.of(0), FieldReference.StructField.of(1));
     }
 
     @Test

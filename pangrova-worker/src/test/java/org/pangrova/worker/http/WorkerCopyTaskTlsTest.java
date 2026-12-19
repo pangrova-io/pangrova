@@ -174,8 +174,7 @@ class WorkerCopyTaskTlsTest {
         refs.setHttpServer(server);
         refs.setTaskManager(taskManager);
         refs.setNativeCapabilityInventory(org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.encode(
-                org.pangrova.protocol.v2.CapabilityInventory.parseFrom(
-                        org.pangrova.testing.testkit.function.ActualNativeCatalogue.bytes())));
+                org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory()));
         var defaults = WorkerBootstrapConfig.withDefaults("w-copy");
         var config = new WorkerBootstrapConfig(
                 "w-copy", server.getPort(), defaults.transportPort(),

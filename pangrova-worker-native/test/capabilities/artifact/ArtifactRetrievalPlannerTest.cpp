@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "capabilities/artifact/ArtifactRetrievalPlanner.h"
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "pangrova/protocol/v2/plan_extension.pb.h"
@@ -94,9 +94,9 @@ class TestDirectory final {
     path_ = created;
   }
   ~TestDirectory() {
-    ImmutableArtifactCache::instance().shutdown();
-    if (pangrova::artifact::ParsedArtifactCache::instance().enabled()) {
-      pangrova::artifact::ParsedArtifactCache::instance().shutdown();
+    resource::ImmutableArtifactCache::instance().shutdown();
+    if (pangrova::resource::ParsedArtifactCache::instance().enabled()) {
+      pangrova::resource::ParsedArtifactCache::instance().shutdown();
     }
     std::error_code ignored;
     std::filesystem::remove_all(path_, ignored);
@@ -463,9 +463,9 @@ TEST(ArtifactRetrievalPlannerTest, RejectsIncompatibleVersionBeforeRetrievalInsp
 TEST(ArtifactRetrievalPlannerTest, DiskAnnPreparationRequiresItsOwnLiveMemoryAndCancellation) {
   TestDirectory directory;
   buildArtifacts(directory.path());
-  ImmutableArtifactCache::instance().configure(
+  resource::ImmutableArtifactCache::instance().configure(
       (directory.path() / "cache").string(), 16 * 1024 * 1024);
-  pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
+  pangrova::resource::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
   auto bindings = std::unordered_map<std::string, proto::OperatorBinding>{
       {"diskann-1", buildBinding(directory.path())}};
   split::SplitConfig split;
@@ -495,9 +495,9 @@ TEST(ArtifactRetrievalPlannerTest, DiskAnnPreparationRequiresItsOwnLiveMemoryAnd
 TEST(ArtifactRetrievalPlannerTest, MaterializesSearchesAndReusesImmutableCache) {
   TestDirectory directory;
   buildArtifacts(directory.path());
-  ImmutableArtifactCache::instance().configure(
+  resource::ImmutableArtifactCache::instance().configure(
       (directory.path() / "cache").string(), 16 * 1024 * 1024);
-  pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
+  pangrova::resource::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
   auto binding = buildBinding(directory.path());
   split::SplitConfig split;
   split.split_id = "split-1";
@@ -566,9 +566,9 @@ TEST(ArtifactRetrievalPlannerTest, HnswAndIvfPqExecuteInNativeWithExactRescore) 
   for (AnnAlgorithm algorithm : {AnnAlgorithm::HNSW, AnnAlgorithm::IVF_PQ}) {
     TestDirectory directory;
     buildArtifacts(directory.path(), algorithm);
-    ImmutableArtifactCache::instance().configure(
+    resource::ImmutableArtifactCache::instance().configure(
         (directory.path() / "cache").string(), 16 * 1024 * 1024);
-    pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
+    pangrova::resource::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
     auto binding = buildBinding(directory.path(), algorithm);
     split::SplitConfig split;
     split.split_id = "split-1";
@@ -613,9 +613,9 @@ TEST(ArtifactRetrievalPlannerTest, EveryAnnMetricUsesMatchingExactRescore) {
       TestDirectory directory;
       buildArtifacts(directory.path(), algorithm,
           vector::distanceMetricFromName(metric_name), vectors);
-      ImmutableArtifactCache::instance().configure(
+      resource::ImmutableArtifactCache::instance().configure(
           (directory.path() / "cache").string(), 16 * 1024 * 1024);
-      pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
+      pangrova::resource::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
       auto binding = buildBinding(directory.path(), algorithm, metric_name, 4);
       split::SplitConfig split;
       split.split_id = "split-1";
@@ -650,9 +650,9 @@ TEST(ArtifactRetrievalPlannerTest, AnnExactTieUsesPhysicalPositionBeforeLocalTru
     RowLocatorSidecar::writePhysicalRowPositions(
         (directory.path() / "segment.locators").string(),
         std::array<uint64_t, 4>{40, 10, 30, 20});
-    ImmutableArtifactCache::instance().configure(
+    resource::ImmutableArtifactCache::instance().configure(
         (directory.path() / "cache").string(), 16 * 1024 * 1024);
-    pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
+    pangrova::resource::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
     auto binding = buildBinding(directory.path(), algorithm, "L2", 4);
     split::SplitConfig split;
     split.split_id = "split-1";
@@ -673,9 +673,9 @@ TEST(ArtifactRetrievalPlannerTest, AnnMetricFencesQueryBindingAndPersistedBytes)
   for (auto algorithm : {AnnAlgorithm::HNSW, AnnAlgorithm::IVF_PQ}) {
     TestDirectory directory;
     buildArtifacts(directory.path(), algorithm); // Persisted L2 bytes.
-    ImmutableArtifactCache::instance().configure(
+    resource::ImmutableArtifactCache::instance().configure(
         (directory.path() / "cache").string(), 16 * 1024 * 1024);
-    pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
+    pangrova::resource::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
     const auto plan_node = annName(algorithm) + "-1";
     split::SplitConfig split;
     split.split_id = "split-1";
@@ -720,8 +720,8 @@ TEST(ArtifactRetrievalPlannerTest, DisjointSourceRangesUseTheSameCandidatesAndSc
     auto ann = kind == 0 ? AnnAlgorithm::DISKANN : kind == 1 ? AnnAlgorithm::HNSW : AnnAlgorithm::IVF_PQ;
     if (bm25) buildBm25Artifacts(directory.path());
     else buildArtifacts(directory.path(), ann);
-    ImmutableArtifactCache::instance().configure((directory.path() / "cache").string(), 16 * 1024 * 1024);
-    pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
+    resource::ImmutableArtifactCache::instance().configure((directory.path() / "cache").string(), 16 * 1024 * 1024);
+    pangrova::resource::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
     const auto plan = bm25 ? buildBm25Plan() : buildPlan(ann);
     const auto binding = bm25 ? buildBm25Binding(directory.path()) : buildBinding(directory.path(), ann);
     const auto node = bm25 ? "bm25-1" : annName(ann) + "-1";
@@ -771,9 +771,9 @@ TEST(ArtifactRetrievalPlannerTest, DisjointSourceRangesUseTheSameCandidatesAndSc
 TEST(ArtifactRetrievalPlannerTest, FailsClosedOnDimensionDrift) {
   TestDirectory directory;
   buildArtifacts(directory.path());
-  ImmutableArtifactCache::instance().configure(
+  resource::ImmutableArtifactCache::instance().configure(
       (directory.path() / "cache").string(), 16 * 1024 * 1024);
-  pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
+  pangrova::resource::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
   auto binding = buildBinding(directory.path());
   binding.mutable_artifacts(0)
       ->mutable_properties(0)
@@ -792,9 +792,9 @@ TEST(ArtifactRetrievalPlannerTest, FailsClosedOnDimensionDrift) {
 TEST(ArtifactRetrievalPlannerTest, MaterializesBm25CandidatesAndExactScores) {
   TestDirectory directory;
   buildBm25Artifacts(directory.path());
-  ImmutableArtifactCache::instance().configure(
+  resource::ImmutableArtifactCache::instance().configure(
       (directory.path() / "cache").string(), 16 * 1024 * 1024);
-  pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
+  pangrova::resource::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
   auto binding = buildBm25Binding(directory.path());
   split::SplitConfig split;
   split.split_id = "split-1";
@@ -833,8 +833,8 @@ TEST(ArtifactRetrievalPlannerTest, Bm25TruncatesEqualScoresByPhysicalPositionNot
   builder.writeStatistics((directory.path() / "corpus.stats").string());
   RowLocatorSidecar::writePhysicalRowPositions((directory.path() / "segment.locators").string(),
       std::array<uint64_t, 4>{40, 10, 30, 20});
-  ImmutableArtifactCache::instance().configure((directory.path() / "cache").string(), 16 * 1024 * 1024);
-  pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
+  resource::ImmutableArtifactCache::instance().configure((directory.path() / "cache").string(), 16 * 1024 * 1024);
+  pangrova::resource::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
   auto binding = buildBm25Binding(directory.path());
   split::SplitConfig split;
   split.split_id = "split-1";
@@ -853,9 +853,9 @@ TEST(ArtifactRetrievalPlannerTest, Bm25TruncatesEqualScoresByPhysicalPositionNot
 TEST(ArtifactRetrievalPlannerTest, Bm25AnalyzerDriftFailsClosed) {
   TestDirectory directory;
   buildBm25Artifacts(directory.path());
-  ImmutableArtifactCache::instance().configure(
+  resource::ImmutableArtifactCache::instance().configure(
       (directory.path() / "cache").string(), 16 * 1024 * 1024);
-  pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
+  pangrova::resource::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
   auto binding = buildBm25Binding(directory.path());
   binding.mutable_artifacts(0)
       ->mutable_properties(0)

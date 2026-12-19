@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pangrova-io.github.io/pangrova/schemas/lineage/delivery-v1.json",
+  "title": "PangrovaDeliveryRunFacet",
+  "allOf": [
+    { "$ref": "https://openlineage.io/spec/2-0-2/OpenLineage.json#/$defs/RunFacet" },
+    {
+      "type": "object",
+      "properties": { "eventId": { "type": "string", "format": "uuid" } },
+      "required": ["eventId"]
+    }
+  ]
+}

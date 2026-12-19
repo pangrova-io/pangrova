@@ -81,6 +81,13 @@ public final class MaintenanceLeaderElection {
                 ? OptionalLong.of(held.epoch()) : OptionalLong.empty();
     }
 
+    /** Renew only this pass's original epoch; never reacquire a replacement on its behalf. */
+    public boolean renewHeldEpoch(long epoch) {
+        LeaseEntry held = heldLease.get();
+        return held != null && held.epoch() == epoch
+                && lease.tryRenew(LEASE_KEY, coordinatorId, epoch, LEASE_DURATION);
+    }
+
     /** Confirms that a captured epoch is still held at a side-effecting boundary. */
     public boolean holdsEpoch(long epoch) {
         LeaseEntry held = heldLease.get();

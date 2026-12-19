@@ -12,4 +12,16 @@ import java.sql.SQLException;
 public interface TableControlRegistrationTransaction {
     /** Inserts a new registration and its normal name reservation and invalidation, never replacing an old owner. */
     void insertFresh(Connection connection, TableControlRecord record) throws SQLException;
+
+    /** Reserve only the original pending CREATE's isolated registration; never enables an ordinary write. */
+    default void reserveOriginalCreate(Connection connection, TableControlRecord record,
+            String executionId, String fingerprint, String tenant) throws SQLException {
+        throw new UnsupportedOperationException("Original CREATE preparation is not installed");
+    }
+
+    /** Activate that same isolated registration only with the original committed exact seed receipt. */
+    default void activateOriginalCreate(Connection connection, TableControlRecord expected,
+            String executionId, String fingerprint, String tenant) throws SQLException {
+        throw new UnsupportedOperationException("Original CREATE completion is not installed");
+    }
 }

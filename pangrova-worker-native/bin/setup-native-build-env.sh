@@ -122,7 +122,7 @@ check_prerequisites() {
   if [[ "$OS" == "Darwin" && -x "$PANGROVA_HOME/homebrew/bin/brew" ]]; then
     export PATH="$PANGROVA_HOME/homebrew/bin:$PANGROVA_HOME/homebrew/sbin:$PATH"
   fi
-  for cmd in cmake ninja git cargo rustc rg; do
+  for cmd in cmake ninja git cargo rustc; do
     command -v "$cmd" >/dev/null 2>&1 || die "$cmd not found. Install it first."
   done
   # A package-manager-installed cmake can be a shim without its Modules
@@ -488,6 +488,8 @@ prepare_velox_dependencies() {
     git apply --check "$atomic_patch"
     git apply "$atomic_patch"
   fi
+  export VELOX_ARCHIVE_CACHE="${VELOX_ARCHIVE_CACHE:-$VELOX_DIR/archive-cache}"
+  export PANGROVA_BOOST_PREPARE_SCRIPT="$PANGROVA_BOOTSTRAP_SCRIPT_DIR/prepare-boost-source.sh"
   if [[ "$OS" == "Darwin" ]]; then
     export PROMPT_ALWAYS_RESPOND="${PROMPT_ALWAYS_RESPOND:-Y}"
     export CURL_OPTIONS="${CURL_OPTIONS:---retry 20 --retry-all-errors --connect-timeout 30}"
@@ -639,8 +641,7 @@ prepare_velox_dependencies() {
       # Velox and Folly do not use Boost.Log, and its ASIO backend fails to link
       # against the SDK libc++ with Homebrew Clang on Intel. Install all other
       # pinned Boost libraries.
-      wget_and_untar \
-        https://github.com/boostorg/boost/releases/download/"${BOOST_VERSION}"/"${BOOST_VERSION}".tar.gz boost
+      SUDO="${SUDO:-}" bash "$PANGROVA_BOOST_PREPARE_SCRIPT" "$BOOST_VERSION" "$DEPENDENCY_DIR" || return 1
       (
         cd "$DEPENDENCY_DIR/boost" || exit 1
         ./bootstrap.sh --prefix="$INSTALL_PREFIX"
@@ -727,6 +728,11 @@ prepare_velox_dependencies() {
     if ! git apply --reverse --check "$verified_archive_patch" >/dev/null 2>&1; then
       git apply --check "$verified_archive_patch"
       git apply "$verified_archive_patch"
+    fi
+    local boost_source_patch="$PANGROVA_BOOTSTRAP_SCRIPT_DIR/../patches/velox-linux-boost-release-source.patch"
+    if ! git apply --reverse --check "$boost_source_patch" >/dev/null 2>&1; then
+      git apply --check "$boost_source_patch"
+      git apply "$boost_source_patch"
     fi
     if [[ "$PANGROVA_PRODUCTION_BUILD" == "ON" ]]; then
       local boost_patch="$PANGROVA_BOOTSTRAP_SCRIPT_DIR/../patches/velox-linux-production-pic-boost.patch"
@@ -845,10 +851,12 @@ build_velox() {
     [[ -n "$FLEX_PREFIX" ]] && velox_platform_args+=("-DFLEX_INCLUDE_DIR=$FLEX_PREFIX/include")
     [[ -n "$HOMEBREW_PREFIX" ]] && velox_prefix_path+=";$HOMEBREW_PREFIX"
   fi
+  "${PANGROVA_FUNCTION_CONTRACT_PYTHON:-python3}" "$PANGROVA_BOOTSTRAP_SCRIPT_DIR/materialize-velox-patch.py" \
+    "$VELOX_DIR/_build/release/pangrova-velox-runtime.patch"
   cmake -B _build/release -GNinja $CMAKE_LAUNCHER_FLAGS \
     -DPANGROVA_FUNCTION_SELECTION_TOOLS="$PANGROVA_BOOTSTRAP_SCRIPT_DIR/../../pangrova-protocol/tools/function-contracts" \
     -DPANGROVA_FUNCTION_SELECTION_DECLARATION="$PANGROVA_BOOTSTRAP_SCRIPT_DIR/../../pangrova-protocol/src/main/resources/function-contracts/execution-selection.json" \
-    -DPANGROVA_FUNCTION_SDK_PATCH_FILE="$PANGROVA_BOOTSTRAP_SCRIPT_DIR/../patches/velox-function-metadata-snapshot.patch" \
+    -DPANGROVA_FUNCTION_SDK_PATCH_FILE="$VELOX_DIR/_build/release/pangrova-velox-runtime.patch" \
     -DPython3_EXECUTABLE="${PANGROVA_FUNCTION_CONTRACT_PYTHON:-python3}" \
     -DCMAKE_C_COMPILER="$CC" \
     -DCMAKE_CXX_COMPILER="$CXX" \

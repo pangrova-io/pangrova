@@ -3,6 +3,12 @@ package org.pangrova.coordinator.query.execution.dispatch.dag;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.StageSplitPartitions;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.shuffle.api.ShuffleCommitReceipt;
+import org.pangrova.shuffle.api.ShufflePublication;
+import org.pangrova.shuffle.api.ShuffleServerEndpoint;
+import org.pangrova.shuffle.api.ShuffleServiceAddress;
+import org.pangrova.shuffle.api.coordinator.RecoveredShuffleRoutes;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -32,6 +38,81 @@ import org.junit.jupiter.api.Test;
  * Verifies exchange partition identity and alignment between scan allocations and cache-affinity paths.
  */
 class LeafStageDispatcherPartitionAlignmentTest {
+
+    @Test
+    void recoveredShuffleRequiresExplicitEmptyPartitionProof() {
+        var stageEdge = new StageEdge(1, 2, ShuffleType.HASH, List.of(0), "exchange-original",
+                2, BatchSerde.BATCH_SERDE_ARROW_BATCH, true);
+        var published = new ShufflePublication("original-query", 1, 2, "original-allocation");
+        var populated = new ShuffleCommitReceipt.Partition(0, 20, 1, "a".repeat(64));
+        var empty = new ShuffleCommitReceipt.Partition(-1, 0, 0, "b".repeat(64));
+        var complete = new ShuffleCommitReceipt(published, 1, "c".repeat(64), Map.of(0, populated, 1, empty));
+        var accessOwner = ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator")
+                .setOwnerIncarnation("replacement").setFencingToken(3).build();
+        var routes = new RecoveredShuffleRoutes(new ShuffleServiceAddress("control", 8081, "control-tls"),
+                List.of(new ShuffleServerEndpoint("data", 8082, 0, 2, "data-tls")));
+        var bound = ExchangeSourceBuilder.recoveredOriginalPartition(complete, stageEdge, accessOwner, routes, 1);
+        var external = bound.getExternal();
+        assertThat(external.hasReadCapability()).isFalse();
+        assertThat(external.getSourcePartitionStart()).isOne();
+        assertThat(external.getPublicationsCount()).isOne();
+        var proof = external.getPublications(0);
+        assertThat(proof.hasLastSequence()).isTrue();
+        assertThat(proof.getLastSequence()).isEqualTo(-1);
+        assertThat(proof.hasTotalBytes() && proof.hasTotalRows()).isTrue();
+        assertThat(proof.getTotalBytes()).isZero();
+        assertThat(proof.getTotalRows()).isZero();
+        assertThat(java.util.HexFormat.of().formatHex(proof.getManifestSha256().toByteArray()))
+                .isEqualTo(empty.manifestSha256());
+
+        var missing = new ShuffleCommitReceipt(published, 1, "c".repeat(64), Map.of(0, populated));
+        assertThatThrownBy(() -> ExchangeSourceBuilder.recoveredOriginalPartition(
+                missing, stageEdge, accessOwner, routes, 1)).hasMessageContaining("original finalized edge");
+    }
+
+    @Test
+    void frozenStageWriteOnlySelectsItsExactQualifiedActiveNativeProcess() {
+        var candidate = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active(
+                "stage", "worker.test", 8080, 9090);
+        var identity = candidate.workerExecutionIdentity();
+        String inventory = org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                candidate.capabilityInventory().toByteArray());
+        var target = new org.pangrova.query.api.session.StageImportWritePermit.FrozenNativeWriter(
+                candidate.workerId(), identity.admissionDomainId(), identity.incarnationId(), inventory);
+        assertThat(LeafStageDispatcher.matchesFrozenStageWriter(target, candidate)).isTrue();
+        var replacementIdentity = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                identity.admissionDomainId(), java.util.UUID.randomUUID().toString());
+        var restarted = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active(
+                candidate.workerId(), candidate.host(), 8080, 9090, replacementIdentity);
+        assertThat(LeafStageDispatcher.matchesFrozenStageWriter(target, restarted)).isFalse();
+        var saturated = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.withState(
+                candidate.workerId(), candidate.host(), 8080, 9090,
+                org.pangrova.scheduler.api.enums.HealthState.SUSPECT);
+        assertThat(LeafStageDispatcher.matchesFrozenStageWriter(target, saturated)).isFalse();
+        var differentInventory = new org.pangrova.query.api.session.StageImportWritePermit.FrozenNativeWriter(
+                candidate.workerId(), identity.admissionDomainId(), identity.incarnationId(), "0".repeat(64));
+        assertThat(LeafStageDispatcher.matchesFrozenStageWriter(differentInventory, candidate)).isFalse();
+    }
+
+    @Test
+    void retainedPaimonHistoryRequiresItsOwnExactPlacementRole() {
+        var ports = new NativeReadReceiptPorts();
+        var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("lake").build();
+        var accepted = new org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource(
+                catalog, "tenant", "s3://bucket/warehouse/table", "lake.db.table$snapshots");
+        var other = new org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource(
+                catalog, "other", "s3://bucket/warehouse/table", "lake.db.table$snapshots");
+        var worker = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active("history", "worker.test", 8080, 9090);
+        var unrelated = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active("ordinary", "other.test", 8080, 9090);
+        ports.bindPrivatePaimonOssLogicalRead((source, candidate) -> true);
+        assertThat(ports.supportsPaimonSnapshotHistory(accepted, worker)).isFalse();
+        ports.bindPrivatePaimonSnapshotHistory((scope, candidate) -> scope.equals(accepted) && candidate == worker);
+        assertThat(ports.supportsPaimonSnapshotHistory(accepted, worker)).isTrue();
+        assertThat(ports.supportsPaimonSnapshotHistory(other, worker)).isFalse();
+        assertThat(ports.supportsPaimonSnapshotHistory(accepted, unrelated)).isFalse();
+        assertThatThrownBy(() -> ports.bindPrivatePaimonSnapshotHistory((scope, candidate) -> true))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("already installed");
+    }
 
     @Test
     void everyMaterializedDistributionStartsTheNativeProducer() {
@@ -112,7 +193,7 @@ class LeafStageDispatcherPartitionAlignmentTest {
     }
 
     @Test
-    void uniformSplits_twoPartitions() {
+    void uniformSplitsTwoPartitions() {
         List<QuerySplit> splits = List.of(
                 new QuerySplit(split("aaaa"), List.of("s3://bucket/file0.parquet")),
                 new QuerySplit(split("bbbb"), List.of("s3://bucket/file1.parquet")),
@@ -130,7 +211,7 @@ class LeafStageDispatcherPartitionAlignmentTest {
     }
 
     @Test
-    void singlePartition_getsAllPaths() {
+    void singlePartitionGetsAllPaths() {
         List<QuerySplit> splits = List.of(
                 new QuerySplit(split("aaa"), List.of("s3://f1")),
                 new QuerySplit(split("bb"), List.of("s3://f2")),
@@ -143,7 +224,7 @@ class LeafStageDispatcherPartitionAlignmentTest {
     }
 
     @Test
-    void emptyInput_producesEmptyPartitions() {
+    void emptyInputProducesEmptyPartitions() {
         List<List<String>> paths = pathsFor(List.of(), 3);
 
         assertThat(paths).hasSize(3);
@@ -153,7 +234,7 @@ class LeafStageDispatcherPartitionAlignmentTest {
     }
 
     @Test
-    void multiFileSplits_allPathsDistributed() {
+    void multiFileSplitsAllPathsDistributed() {
         List<QuerySplit> splits = List.of(
                 new QuerySplit(split("serialized-small-scan"),
                         List.of("s3://bucket/level-0/f1.parquet", "s3://bucket/level-1/f2.parquet"), 512),
@@ -250,7 +331,7 @@ class LeafStageDispatcherPartitionAlignmentTest {
     }
 
     @Test
-    void morePartitionsThanSplits_extraPartitionsEmpty() {
+    void morePartitionsThanSplitsExtraPartitionsEmpty() {
         List<QuerySplit> splits = List.of(
                 new QuerySplit(split("aaa"), List.of("s3://f1")));
 

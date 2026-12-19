@@ -63,7 +63,14 @@ class CoordinatorTaskTrackerTest {
 
         tracker.prepareTaskDispatch(request, worker);
         assertThat(tracker.runningReadTarget(QUERY_ID, "probe")).isNull();
+        assertThat(tracker.enteredRetainedReadTarget(QUERY_ID, "probe")).isNull();
+        var prepared = tracker.scheduledJournalEvent("probe");
         tracker.enterTaskDispatch(request);
+        var beforeAck = tracker.enteredRetainedReadTarget(QUERY_ID, "probe");
+        assertThat(beforeAck.request()).isSameAs(request);
+        assertThat(beforeAck.worker()).isSameAs(worker);
+        assertThat(tracker.scheduledJournalEvent("probe")).isEqualTo(prepared);
+        assertThat(tracker.enteredRetainedReadTarget("another-query", "probe")).isNull();
         assertThat(tracker.updateTaskState(QUERY_ID, "probe", "RUNNING")).isTrue();
         var destinations = new ArrayList<String>();
         tracker.visitRunningTasks(QUERY_ID, destinations::add);

@@ -56,16 +56,14 @@ final class GovernanceBootstrapTestAuthority {
                 new org.pangrova.governance.api.quality.QualityExecutionIdentity("quality-owner", "quality-tenant"),
                 owner.tableId()));
 
-        var result = gate.validate("quality_catalog", "default", "quality_source");
-        org.assertj.core.api.Assertions.assertThat(result.allowed()).isFalse();
-        org.assertj.core.api.Assertions.assertThat(result.blockReason()).contains("was not evaluated");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.allowsWrite(
+                "quality-tenant", "quality_catalog", "default", "quality_source"))
+                .isInstanceOf(org.pangrova.governance.api.exception.GovernanceQueryException.class)
+                .hasMessageContaining("was not evaluated");
+        org.assertj.core.api.Assertions.assertThat(store.getRule(1)).hasValueSatisfying(rule ->
+                org.assertj.core.api.Assertions.assertThat(rule.tableId()).isEqualTo(owner.tableId()));
         try (var connection = source.getConnection(); var query = connection.createStatement();
-                var audit = query.executeQuery("SELECT passed,table_id,error_message FROM quality_check_results")) {
-            org.assertj.core.api.Assertions.assertThat(audit.next()).isTrue();
-            org.assertj.core.api.Assertions.assertThat(audit.getBoolean("passed")).isFalse();
-            org.assertj.core.api.Assertions.assertThat(audit.getObject("table_id", java.util.UUID.class))
-                    .isEqualTo(owner.tableId());
-            org.assertj.core.api.Assertions.assertThat(audit.getString("error_message")).contains("was not evaluated");
+                var audit = query.executeQuery("SELECT result_id FROM quality_check_results")) {
             org.assertj.core.api.Assertions.assertThat(audit.next()).isFalse();
         }
     }

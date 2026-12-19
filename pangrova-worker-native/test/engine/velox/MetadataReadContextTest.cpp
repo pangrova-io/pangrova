@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <unistd.h>
 
@@ -12,6 +14,7 @@
 #include "engine/velox/connector/MetadataReadContext.h"
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
 #include "velox/type/Type.h"
+#include "velox/vector/FlatVector.h"
 
 namespace pangrova::velox::test {
 namespace {
@@ -117,6 +120,68 @@ TEST_F(MetadataReadContextTest, ConsecutiveMetadataSplitsShareOneTaskGrant) {
   input.addSplit(source());
   EXPECT_THROW(input.next(1, future), std::runtime_error);
   EXPECT_EQ(budget->requestedBytes(), length);
+  EXPECT_EQ(budget->activeReads(), 0);
+}
+
+TEST_F(MetadataReadContextTest, ReadsConsecutiveAcceptedReceiptsWithoutObjectIo) {
+  auto budget = std::make_shared<resource::TaskObjectReadBudget>(0);
+  auto columns = ROW({"snapshot_id", "schema_id", "commit_kind", "total_record_count"},
+      {BIGINT(), BIGINT(), VARCHAR(), BIGINT()});
+  PangrovaVeloxDataSource input(pool.get(), columns, columns);
+  input.setReadBudget(budget);
+  const auto makeReceipt = [&](int64_t snapshot, int64_t schema, int64_t rows, const std::string& kind) {
+    auto receipt = source();
+    auto& config = receipt->splitConfig;
+    const std::string fingerprint(64, 'a');
+    config.system_table = split::SystemTableKind::PAIMON_ACCEPTED_SNAPSHOT;
+    config.system_table_snapshot_id = snapshot;
+    config.system_table_schema_id = schema;
+    config.system_table_paimon_accepted_fingerprint = fingerprint;
+    config.system_table_paimon_accepted_json = R"({"id":)" + std::to_string(snapshot) +
+        R"(,"schemaId":)" + std::to_string(schema) + R"(,"commitUser":")" + fingerprint +
+        R"(","commitKind":")" + kind + R"(","totalRecordCount":)" + std::to_string(rows) + "}";
+    const auto& json = config.system_table_paimon_accepted_json;
+    config.length = json.size();
+    auto& hash = config.system_table_object_sha256;
+    unsigned int hashSize = 0;
+    if (EVP_Digest(json.data(), json.size(), reinterpret_cast<unsigned char*>(hash.data()),
+            &hashSize, EVP_sha256(), nullptr) != 1 || hashSize != 32) {
+      throw std::runtime_error("Could not hash the Paimon test receipt");
+    }
+    config.file_path = "paimon-receipt:";
+    constexpr char hex[] = "0123456789abcdef";
+    for (unsigned char value : hash) {
+      config.file_path.push_back(hex[value >> 4]);
+      config.file_path.push_back(hex[value & 0xf]);
+    }
+    return receipt;
+  };
+
+  ContinueFuture future;
+  input.addSplit(makeReceipt(7, 2, 9, "APPEND"));
+  auto first = input.next(1, future);
+  ASSERT_TRUE(first.has_value());
+  ASSERT_NE(first.value(), nullptr);
+  const auto& firstRow = first.value();
+  ASSERT_EQ(firstRow->size(), 1);
+  EXPECT_EQ(firstRow->childAt(0)->asFlatVector<int64_t>()->valueAt(0), 7);
+  EXPECT_EQ(firstRow->childAt(2)->asFlatVector<StringView>()->valueAt(0).str(), "APPEND");
+  auto end = input.next(1, future);
+  ASSERT_TRUE(end.has_value());
+  EXPECT_EQ(end.value(), nullptr);
+
+  input.addSplit(makeReceipt(8, 2, 9, "COMPACT"));
+  auto next = input.next(1, future);
+  ASSERT_TRUE(next.has_value());
+  ASSERT_NE(next.value(), nullptr);
+  const auto& nextRow = next.value();
+  ASSERT_EQ(nextRow->size(), 1);
+  EXPECT_EQ(nextRow->childAt(0)->asFlatVector<int64_t>()->valueAt(0), 8);
+  EXPECT_EQ(nextRow->childAt(1)->asFlatVector<int64_t>()->valueAt(0), 2);
+  EXPECT_EQ(nextRow->childAt(2)->asFlatVector<StringView>()->valueAt(0).str(), "COMPACT");
+  EXPECT_EQ(nextRow->childAt(3)->asFlatVector<int64_t>()->valueAt(0), 9);
+  EXPECT_EQ(budget->requestedBytes(), 0);
+  EXPECT_EQ(budget->snapshot().metadata_calls, 0);
   EXPECT_EQ(budget->activeReads(), 0);
 }
 

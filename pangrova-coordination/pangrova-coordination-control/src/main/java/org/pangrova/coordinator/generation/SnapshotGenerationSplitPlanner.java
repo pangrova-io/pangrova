@@ -7,7 +7,6 @@ import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.coordinator.query.execution.split.NativeSplitAuthorizer;
 import org.pangrova.coordinator.query.execution.split.SplitFetcher;
 import org.pangrova.generation.api.page.GenerationSplit;
-import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.v2.DataSplit;
@@ -18,12 +17,9 @@ import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
-import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
-import org.pangrova.connector.api.metadata.ConnectorSplitSource;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.DynamicFilter;
-import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
@@ -33,7 +29,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
-import java.util.function.Function;
 
 /**
  * Enumerates the exact canonical splits of one immutable source snapshot.
@@ -45,51 +40,34 @@ import java.util.function.Function;
  */
 public final class SnapshotGenerationSplitPlanner {
 
-    public static final String EMPTY_SNAPSHOT = "pangrova:empty-snapshot";
+    public static final String EMPTY_SNAPSHOT =
+            org.pangrova.generation.api.dependency.GenerationDependencySet.EMPTY_SOURCE_SNAPSHOT;
 
     private static final int MAX_SPLITS = 1_000_000;
     private static final Duration ENUMERATION_TIMEOUT = Duration.ofMinutes(5);
 
-    private final Function<String, CatalogHandle> catalogLookup;
+    private final CatalogRegistry catalogs;
 
     public SnapshotGenerationSplitPlanner(CatalogRegistry catalogRegistry) {
-        this(Objects.requireNonNull(
-                catalogRegistry, "catalogRegistry must not be null")::getCatalog);
+        catalogs = Objects.requireNonNull(catalogRegistry, "catalogRegistry must not be null");
     }
 
-    SnapshotGenerationSplitPlanner(Function<String, CatalogHandle> catalogLookup) {
-        this.catalogLookup = Objects.requireNonNull(
-                catalogLookup, "catalogLookup must not be null");
-    }
+    /** Exact read and owning deployment used by both compilation and split enumeration. */
+    public record ProtectedSource(RetainedCatalogDeployment deployment, ConnectorReadSelection read) {}
 
-    /** Returns stable, checksummed v2 split descriptors for the requested snapshot. */
-    public List<GenerationSplit> enumerate(
-            QualifiedTableName table,
-            String snapshotToken,
-            ConnectorSession session) {
-        Objects.requireNonNull(table, "table must not be null");
-        Objects.requireNonNull(session, "session must not be null");
-        if (snapshotToken == null || snapshotToken.isBlank()) {
-            throw validation("Native artifact build requires an immutable snapshot token");
+    /** Resolve the historical selector before any planner access can bind the current head. */
+    public ProtectedSource selectProtected(QualifiedTableName source, String snapshot, ConnectorSession session) {
+        var deployment = RetainedCatalogDeployment.open(catalogs, source.catalog(),
+                session.getProperties().get("tenant_id"));
+        var metadata = deployment.queryCatalog(session).metadata();
+        var pinned = ProtectedSourceSchemaVerifier.selectCompatible(source, snapshot, session, metadata);
+        var selected = metadata.bindRead(session, pinned);
+        if (selected.state() != ReadSnapshotState.SNAPSHOT
+                || !Long.toString(selected.snapshotId().orElseThrow()).equals(snapshot)) {
+            throw validation("Feature source did not select its requested snapshot");
         }
-        if (EMPTY_SNAPSHOT.equals(snapshotToken)) {
-            return List.of();
-        }
-        CatalogHandle catalog = Objects.requireNonNull(
-                catalogLookup.apply(table.catalog()),
-                "catalog lookup returned null for " + table.catalog());
-        ConnectorMetadata metadata = catalog.getMetadata(session);
-        ConnectorTableHandle current = metadata.getTableHandle(
-                session, new SchemaTableName(table.schema(), table.table()));
-        if (current == null) {
-            throw validation("Table disappeared while planning artifact build: " + table);
-        }
-        ConnectorTableHandle pinned = current.withTimeTravelSnapshot(snapshotToken);
-        if (pinned == current) {
-            throw validation(
-                    "Connector did not produce a snapshot-pinned table handle for " + table);
-        }
-        return drain(catalog, session, pinned, snapshotToken);
+        deployment.verifyCurrent();
+        return new ProtectedSource(deployment, selected);
     }
 
     /**
@@ -98,6 +76,18 @@ public final class SnapshotGenerationSplitPlanner {
      */
     public List<GenerationSplit> enumerateSelected(QualifiedTableName table, String snapshotToken,
             ConnectorSession session, ConnectorReadSelection selected, RetainedCatalogDeployment deployment) {
+        return enumerateSelected(table, snapshotToken, session, selected, deployment, selectedBudget());
+    }
+
+    /** One deadline, split capacity and metadata-byte budget across all sources of a protected export. */
+    public static SplitPlanningBudget selectedBudget() {
+        return new SplitPlanningBudget(System.nanoTime() + ENUMERATION_TIMEOUT.toNanos(), MAX_SPLITS);
+    }
+
+    /** Enumerates the selected retained source with a shared planning budget. */
+    public List<GenerationSplit> enumerateSelected(QualifiedTableName table, String snapshotToken,
+            ConnectorSession session, ConnectorReadSelection selected, RetainedCatalogDeployment deployment,
+            SplitPlanningBudget budget) {
         var owned = deployment.queryCatalog(session);
         var catalog = owned.handle();
         var descriptor = catalog.getDescriptor();
@@ -116,7 +106,6 @@ public final class SnapshotGenerationSplitPlanner {
         metadata.validateReadBinding(session, selected);
         var authorizer = NativeSplitAuthorizer.prepare(catalog, session);
         var expectedCatalog = CatalogExecutionBindingFactory.from(descriptor);
-        var budget = new SplitPlanningBudget(System.nanoTime() + ENUMERATION_TIMEOUT.toNanos(), MAX_SPLITS);
         List<GenerationSplit> result = new ArrayList<>();
         Set<String> objectIds = new HashSet<>();
         var source = catalog.getSplitManager().getBoundSplits(ConnectorTransactionHandle.empty(), session, metadata,
@@ -128,59 +117,11 @@ public final class SnapshotGenerationSplitPlanner {
                     || (split.hasCatalog() && !split.getCatalog().equals(expectedCatalog))) {
                 throw validation("Protected artifact split differs from its exact source deployment");
             }
-            result.add(validateSplit(split, snapshotToken, objectIds));
+            result.add(canonicalGenerationSplit(split, snapshotToken, objectIds));
         });
         metadata.validateReadBinding(session, selected);
         deployment.verifyCurrent();
         return List.copyOf(result);
-    }
-
-    private static List<GenerationSplit> drain(
-            CatalogHandle catalog,
-            ConnectorSession session,
-            ConnectorTableHandle pinned,
-            String snapshotToken) {
-        var nativeBinding = NativeSplitAuthorizer.prepare(catalog, session);
-        ConnectorSplitSource source = catalog.getSplitManager().getSplits(
-                ConnectorTransactionHandle.empty(),
-                session,
-                pinned,
-                DynamicFilter.ALL,
-                Constraint.EMPTY);
-        List<GenerationSplit> result = new ArrayList<>();
-        Set<String> objectIds = new HashSet<>();
-        long deadline = System.nanoTime() + ENUMERATION_TIMEOUT.toNanos();
-        try {
-            while (!source.isFinished()) {
-                if (System.nanoTime() > deadline) {
-                    throw validation(
-                            "Snapshot split enumeration exceeded " + ENUMERATION_TIMEOUT);
-                }
-                List<ConnectorSplit> batch = source.getNextBatch(1_000);
-                if (batch.isEmpty() && !source.isFinished()) {
-                    throw validation("Connector returned an empty non-terminal split batch");
-                }
-                for (ConnectorSplit split : batch) {
-                    result.add(validateSplit(
-                            nativeBinding.bind(split), snapshotToken, objectIds));
-                    if (result.size() > MAX_SPLITS) {
-                        throw validation(
-                                "Snapshot exceeds the durable split planning limit: "
-                                        + MAX_SPLITS);
-                    }
-                }
-            }
-        } finally {
-            source.close();
-        }
-        return List.copyOf(result);
-    }
-
-    private static GenerationSplit validateSplit(
-            ConnectorSplit connectorSplit,
-            String snapshotToken,
-            Set<String> objectIds) {
-        return validateSplit(canonicalSplit(connectorSplit), snapshotToken, objectIds);
     }
 
     private static DataSplit canonicalSplit(ConnectorSplit connectorSplit) {
@@ -191,7 +132,10 @@ public final class SnapshotGenerationSplitPlanner {
         }
     }
 
-    private static GenerationSplit validateSplit(DataSplit split, String snapshotToken, Set<String> objectIds) {
+    /** Qualifies one selected physical object within its existing source-local generation allocation. */
+    @org.pangrova.common.api.annotation.Internal
+    public static GenerationSplit canonicalGenerationSplit(
+            DataSplit split, String snapshotToken, Set<String> objectIds) {
         if (!split.getUnknownFields().asMap().isEmpty()
                 || split.getSplitId().isBlank()
                 || split.getConnectorId().isBlank()

@@ -21,7 +21,10 @@ class CoordinatorSessionTraceContextTest {
     void sessionPropertiesCannotReplaceItsExecutionTraceAndCopiesKeepItsExactSnapshot() throws Exception {
         var actor = new UserIdentity("actual-actor", Set.of(), Map.of(), Instant.now());
         var session = new QuerySession("before-admission",
-                Map.of("trace_id", "spoofed", "span_id", "spoofed"), actor, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                Map.of("trace_id", "spoofed", "span_id", "spoofed"), actor, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var admitted = session.withQueryId("admitted-query");
         assertThat(admitted.traceContext()).isSameAs(session.traceContext());
         assertThat(admitted.traceContext().traceId()).isNotEqualTo("spoofed");
@@ -45,7 +48,10 @@ class CoordinatorSessionTraceContextTest {
     void freezesActualCurrentQuerySpanRatherThanRecapturingTheDispatchThread() {
         var root = new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture();
         try (var scope = root.makeCurrent()) {
-            var session = new QuerySession("query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+            var session = new QuerySession("query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             assertThat(session.traceContext().traceId()).isEqualTo(root.traceId());
             assertThat(session.withQueryId("query-copy").traceContext()).isSameAs(session.traceContext());
         }

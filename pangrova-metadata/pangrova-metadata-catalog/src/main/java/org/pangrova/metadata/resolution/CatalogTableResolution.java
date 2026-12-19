@@ -3,7 +3,6 @@ package org.pangrova.metadata.resolution;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
-import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -13,7 +12,7 @@ import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.api.cache.MetadataCache;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
-import org.pangrova.metadata.api.exception.MetadataException;
+import org.pangrova.metadata.api.exception.TableNotFoundException;
 import org.pangrova.metadata.api.object.ColumnMetadata;
 import org.pangrova.metadata.api.object.ColumnType;
 import org.pangrova.metadata.api.object.QualifiedTableRef;
@@ -87,7 +86,8 @@ public final class CatalogTableResolution {
 
     /** Resolves a table under the current catalog deployment and its admitted control record. */
     public ResolvedTable resolveTable(MetadataSessionContext session, QualifiedTableRef tableRef) {
-        CatalogDeploymentIdentity deployment = catalogRegistry.requireCurrentCatalogIdentity(tableRef.catalog());
+        CatalogDeploymentIdentity deployment = catalogRegistry.requireCurrentMetadataReadIdentity(
+                tableRef.catalog(), session.tenantId());
         TableControlView admitted = ownership(tableRef);
         MetadataResolutionCacheKey cacheKey = MetadataResolutionCacheKey.of(session, tableRef, deployment);
         ResolvedTable cached = resolvedTableCache.getIfPresent(cacheKey);
@@ -142,8 +142,7 @@ public final class CatalogTableResolution {
         SchemaTableName schemaTable = new SchemaTableName(tableRef.schema(), tableRef.table());
         ConnectorTableHandle tableHandle = connMetadata.getTableHandle(connSession, schemaTable);
         if (tableHandle == null) {
-            throw new MetadataException(
-                    PangrovaErrorCode.METADATA_TABLE_NOT_FOUND,
+            throw new TableNotFoundException(
                     "Table not found: catalog=%s, schema=%s, table=%s".formatted(
                             tableRef.catalog(), tableRef.schema(), tableRef.table()));
         }

@@ -18,6 +18,7 @@ import java.util.function.LongConsumer;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.transport.http.client.HttpClientFactory;
+import org.pangrova.common.client.constants.ApiVersion;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -281,6 +282,7 @@ public class HeartbeatSender {
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create(url))
                 .header("Content-Type", "application/json")
+                .header(ApiVersion.HEADER_NAME, String.valueOf(ApiVersion.CURRENT))
                 .timeout(HTTP_TIMEOUT)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body));
         if (internalAuthSecret != null && !internalAuthSecret.isBlank()) {

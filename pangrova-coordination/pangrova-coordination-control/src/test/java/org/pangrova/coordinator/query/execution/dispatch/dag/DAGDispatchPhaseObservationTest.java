@@ -2,6 +2,12 @@ package org.pangrova.coordinator.query.execution.dispatch.dag;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.time.Instant;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.execution.authority.OriginalSdkWritePlan;
+import org.pangrova.execution.authority.StageExecutionContext;
+import org.pangrova.protocol.rest.config.WriteConfig;
 import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
 import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.plan.volcano.VolcanoPlanner;
@@ -19,12 +25,15 @@ import org.pangrova.coordinator.query.task.QueryOperatorStatsRegistry;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.testinfra.SourceFreeQueryFixture;
+import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.execution.stage.QueryExecutionScope;
 import org.pangrova.planner.analysis.CompiledStagePlan;
 import org.pangrova.planner.analysis.PlanFragment;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.ConnectorWriteBinding;
+import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.query.api.enums.StageState;
 import org.pangrova.query.profiling.OperatorStatsSource.StageDispatchWork;
@@ -38,6 +47,89 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class DAGDispatchPhaseObservationTest {
 
     private static final StageSplitSource EMPTY = (fragment, sources, overrides, session, granularity) -> List.of();
+
+    @Test
+    void ordinarySdkAdmissionRetainsTheOriginalWriterPlanBeforeDagRegistration() {
+        var session = SourceFreeQueryFixture.session("sdk-live-owner");
+        var owner = new ExecutionAnchor(session.queryId(), "coordinator", "process", 1,
+                Instant.EPOCH, Instant.EPOCH.plusSeconds(60));
+        var output = WriteOutputBinding.newBuilder().setConnector(ConnectorWriteBinding.getDefaultInstance())
+                .build().toByteString();
+        var writer = new OriginalSdkWritePlan(owner, session.tenantId(), output,
+                ignored -> { throw new AssertionError("No Worker was scheduled in this scope test"); }, true);
+        var actual = new StageExecutionContext.Live(session, Optional.empty(), Optional.of(writer));
+        var write = new WriteConfig("catalog.default.table", "APPEND", null, null, 0,
+                java.util.Base64.getEncoder().encodeToString(output.toByteArray()));
+        var scope = new QueryExecutionScope(actual, Map.of(), null, List.of(), write, List.of(),
+                Optional.empty(), Optional.empty());
+
+        var admitted = DAGDispatchEngine.originalLiveScope(session, scope);
+        assertThat(admitted).isSameAs(actual);
+        assertThat(admitted.sdkWrite()).containsSame(writer);
+        assertThatThrownBy(() -> admitted.sdkWrite().orElseThrow().requireWriterCohort(2))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("one issued writer");
+        assertThat(DAGDispatchEngine.originalLiveScope(session, null).sdkWrite()).isEmpty();
+    }
+
+    @Test
+    void ordinarySdkWriteCannotSendToAWorkerWithoutTheDurableJournal() {
+        var session = SourceFreeQueryFixture.session("sdk-no-journal");
+        var owner = new ExecutionAnchor(session.queryId(), "coordinator", "process", 1,
+                Instant.EPOCH, Instant.EPOCH.plusSeconds(60));
+        var output = WriteOutputBinding.newBuilder().setConnector(ConnectorWriteBinding.getDefaultInstance())
+                .build().toByteString();
+        var plan = new OriginalSdkWritePlan(owner, session.tenantId(), output,
+                ignored -> { throw new IllegalStateException("Unexpected original allocation"); }, true);
+        var live = new StageExecutionContext.Live(session, Optional.empty(), Optional.of(plan));
+        var write = new WriteConfig("catalog.default.table", "APPEND", null, null, 0,
+                java.util.Base64.getEncoder().encodeToString(output.toByteArray()));
+        var scope = new QueryExecutionScope(live, Map.of(), null, List.of(), write, List.of(),
+                Optional.empty(), Optional.empty());
+        var sends = new java.util.concurrent.atomic.AtomicInteger();
+        var context = new DAGDispatchContext((request, worker) -> {
+            sends.incrementAndGet();
+            throw new NoAvailableWorkerException("Fixture must not send an unjournaled write");
+        }, new CoordinatorTaskTracker(), null, null, 30, null, null, PipelineConfig.DISABLED,
+                null, null, null, new NativeReadReceiptPorts(),
+                new org.pangrova.coordinator.query.audit.QueryLineageCapture());
+        WorkerSelector placement = new WorkerSelector() {
+            @Override
+            public WorkerInfo select(String tenantId) {
+                return TestWorkerInfoBuilder.active("sdk-no-journal-worker", "127.0.0.1", 8080, 8081);
+            }
+
+            @Override
+            public StageResourceGrant computeResourceLimit(int parallelism, int concurrentStages, WorkerInfo worker) {
+                return StageResourceGrant.newBuilder().setCpuSlots(1).setNativeMemoryBytes(64L * 1024 * 1024).build();
+            }
+        };
+        var dag = singleStage(session.queryId());
+        try (var engine = new DAGDispatchEngine(context, List.of(), EMPTY, null, null)) {
+            assertThatThrownBy(() -> engine.start(session, dag, new SqlCompiler(), placement, 5000, scope,
+                    ignored -> { }).toCompletableFuture().join())
+                    .hasStackTraceContaining("SDK write dispatch requires the durable task journal");
+            assertThat(dag.findStage(1).stateMachine().getState()).isEqualTo(StageState.FAILED);
+            assertThat(sends).hasValue(0);
+        }
+    }
+
+    @Test
+    void mismatchedScopeNeverInstallsTheLiveDagOrDispatches() {
+        var session = SourceFreeQueryFixture.session("real-query");
+        var dag = singleStage(session.queryId());
+        var scope = QueryExecutionScope.readOnly(SourceFreeQueryFixture.session("other-query"));
+        var context = new DAGDispatchContext((request, worker) -> {
+            throw new AssertionError("A mismatched original owner must never reach Worker dispatch");
+        }, new CoordinatorTaskTracker(), null, null, 30, null, null, PipelineConfig.DISABLED,
+                null, null, null, new NativeReadReceiptPorts(),
+                new org.pangrova.coordinator.query.audit.QueryLineageCapture());
+        try (var engine = new DAGDispatchEngine(context, List.of(), EMPTY, null, null)) {
+            assertThatThrownBy(() -> engine.start(session, dag, new SqlCompiler(), null, 5000, scope, ignored -> {}))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("actual query session");
+            assertThat(engine.ownsQueryCompletion(session.queryId())).isFalse();
+            assertThat(dag.findStage(1).stateMachine().getState()).isEqualTo(StageState.PLANNED);
+        }
+    }
 
     @Test
     void serializationFailureRetainsItsMeasuredPhaseWithoutInventingLaterPhases() {
@@ -85,7 +177,7 @@ class DAGDispatchPhaseObservationTest {
         var context = new DAGDispatchContext((request, worker) -> {
             throw new AssertionError("A failed preparation must not dispatch a task");
         }, new CoordinatorTaskTracker(), null, null, 30, null, null, PipelineConfig.DISABLED,
-                null, null, null);
+                null, null, null, new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts(), new org.pangrova.coordinator.query.audit.QueryLineageCapture());
         WorkerSelector rejectAdmission = new WorkerSelector() {
             @Override
             public WorkerInfo select(String tenantId) {

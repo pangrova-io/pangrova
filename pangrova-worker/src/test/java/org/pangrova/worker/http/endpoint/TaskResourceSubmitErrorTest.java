@@ -96,7 +96,7 @@ class TaskResourceSubmitErrorTest {
                 .setExecutionOptions(org.pangrova.protocol.v2.TaskExecutionOptions.newBuilder()
                         .setDirectResultOutput(true))
                 .build();
-        org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(canonical);
+        org.pangrova.protocol.catalog.CanonicalTaskRequests.validateForAdmission(canonical);
         try (Response response = resource.submitTask(new ByteArrayInputStream(SubmitTaskRequest.from(canonical).encode()), null).toCompletableFuture().join()) {
             assertThat(response.getStatus()).isEqualTo(500);
             var error = TaskSubmitAck.parseFrom((byte[]) response.getEntity());

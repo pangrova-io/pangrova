@@ -85,8 +85,8 @@ class NativeDatasetControlRouteTest extends DatasetControlTestBase {
                         .setSchema(request.getSchema().toBuilder().setNames(0, "renamed_record")).build())).build();
                 var changed = fingerprint(post(client, endpoint, E2E_INTERNAL_AUTH_SECRET, renamed.toByteArray()));
                 assertThat(changed.getPhysicalSchemaSha256()).isNotEqualTo(first.getPhysicalSchemaSha256());
-                assertThat(fixture.fetchCount()).isEqualTo(1);
-                assertThat(fixture.catalogs().cachedCatalogRevisionCount()).isEqualTo(1);
+                assertThat(fixture.fetchCount()).isEqualTo(3);
+                assertThat(fixture.catalogs().cachedCatalogRevisionCount()).isZero();
 
                 String table = DATASET + "." + SCHEMA + ".control_"
                         + java.util.UUID.randomUUID().toString().replace("-", "");

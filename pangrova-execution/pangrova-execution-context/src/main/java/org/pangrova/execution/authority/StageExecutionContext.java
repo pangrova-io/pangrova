@@ -31,12 +31,21 @@ public sealed interface StageExecutionContext permits StageExecutionContext.Live
         throw new IllegalStateException("Deferred stage execution has no authenticated live session capability");
     }
 
-    record Live(QuerySession session, Optional<MaterializationScanScope> materializationScan)
+    record Live(QuerySession session, Optional<MaterializationScanScope> materializationScan,
+            Optional<OriginalSdkWritePlan> sdkWrite)
             implements StageExecutionContext {
         public Live {
             Objects.requireNonNull(session, "session");
             Objects.requireNonNull(materializationScan, "materializationScan");
+            Objects.requireNonNull(sdkWrite, "sdkWrite");
+            if (materializationScan.isPresent() && sdkWrite.isPresent()) {
+                throw new IllegalArgumentException("Ordinary SDK writes cannot carry a materialization grant");
+            }
+            sdkWrite.ifPresent(plan -> plan.requireQuery(session.queryId(), session.tenantId()));
             materializationScan.ifPresent(scope -> scope.requireSession(session));
+        }
+        public Live(QuerySession session, Optional<MaterializationScanScope> materializationScan) {
+            this(session, materializationScan, Optional.empty());
         }
         public Live(QuerySession session) { this(session, Optional.empty()); }
         public String executionId() { return session.queryId(); }

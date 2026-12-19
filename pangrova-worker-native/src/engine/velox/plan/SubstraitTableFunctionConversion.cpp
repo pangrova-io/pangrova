@@ -20,12 +20,13 @@ VeloxPlanConverter::convertExtensionMultiRel(
   (void)relation;
   (void)splits;
   throw std::runtime_error(
-      "GENERATE_SERIES requires a zero-input ExtensionLeafRel");
+      "GENERATE_SERIES accepts at most one relational input");
 }
 
 std::shared_ptr<const facebook::velox::core::PlanNode>
 VeloxPlanConverter::convertTableFunctionDetail(
-    const pangrova::protocol::v2::TableFunctionDetail& detail) {
+    const pangrova::protocol::v2::TableFunctionDetail& detail,
+    std::shared_ptr<const facebook::velox::core::PlanNode> input) {
   const auto& reference = detail.invocation().capability();
   const auto& identity = pangrova::capability::generated::pangrova_table_generate_series;
   const std::string signature(reinterpret_cast<const char*>(identity.signature.data()),
@@ -58,26 +59,49 @@ VeloxPlanConverter::convertTableFunctionDetail(
     throw std::runtime_error("Table function missing complete output_schema: " + functionName);
   }
   const auto declared = convertNamedStruct(detail.output_schema());
-  if (declared->size() != 1 || declared->nameOf(0) != "val" ||
-      !(*declared->childAt(0) == *BIGINT())) {
-    throw std::runtime_error("GENERATE_SERIES output must be one BIGINT val column");
+  const auto inputType = input ? input->outputType() : ROW({}, {});
+  const auto width = inputType->size();
+  if (declared->size() != width + 1 || declared->nameOf(width) != "val" ||
+      !(*declared->childAt(width) == *BIGINT())) {
+    throw std::runtime_error("GENERATE_SERIES output requires one BIGINT val after its input");
+  }
+  for (size_t i = 0; i < width; ++i) {
+    if (!(*declared->childAt(i) == *inputType->childAt(i))) {
+      throw std::runtime_error("GENERATE_SERIES input prefix type mismatch");
+    }
   }
   std::vector<core::TypedExprPtr> arguments;
+  bool correlated = false;
   for (const auto& argument : detail.invocation().arguments()) {
-    if (!argument.has_expression()) {
-      throw std::runtime_error("Table-function argument is missing expression");
+    const auto& expression = argument.expression();
+    if (expression.has_selection()) {
+      const auto& selection = expression.selection();
+      if (!input || !selection.has_root_reference() || !selection.has_direct_reference() ||
+          !selection.direct_reference().has_struct_field() ||
+          selection.direct_reference().struct_field().has_child()) {
+        throw std::runtime_error("GENERATE_SERIES requires direct lateral input references");
+      }
+      const auto index = selection.direct_reference().struct_field().field();
+      if (index < 0 || static_cast<size_t>(index) >= width) {
+        throw std::runtime_error("GENERATE_SERIES input reference out of range");
+      }
+      correlated = true;
+    } else if (!expression.has_literal() ||
+               (!expression.literal().has_i32() && !expression.literal().has_i64())) {
+      throw std::runtime_error("GENERATE_SERIES requires non-null integer literals or input fields");
     }
-    arguments.push_back(convertExpression(argument.expression(), ROW({}, {})));
-    if (arguments.back()->type()->kind() != TypeKind::BIGINT &&
-        arguments.back()->type()->kind() != TypeKind::INTEGER) {
+    const auto value = convertExpression(expression, inputType);
+    if (value->type()->kind() != TypeKind::BIGINT && value->type()->kind() != TypeKind::INTEGER) {
       throw std::runtime_error("GENERATE_SERIES arguments must be integer-typed");
     }
-    if (!std::dynamic_pointer_cast<const core::ConstantTypedExpr>(arguments.back())) {
-      throw std::runtime_error("GENERATE_SERIES arguments must be constants");
-    }
+    arguments.push_back(value);
   }
-  // The source has no input; its one declared output is the complete schema.
   auto physical = physicalRowType(declared);
+  if (input) {
+    if (!correlated) throw std::runtime_error("Lateral GENERATE_SERIES must reference its input");
+    return std::make_shared<TableFunctionNode>(detail.plan_node_id(), functionName,
+        std::move(arguments), std::move(physical), std::move(input));
+  }
   return std::make_shared<TableFunctionNode>(detail.plan_node_id(), functionName,
       std::move(arguments), std::move(physical));
 }

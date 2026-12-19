@@ -1,6 +1,5 @@
 package org.pangrova.persistence.file.postgresql.importing;
 
-import org.pangrova.filesystem.api.enums.ManagedMultipartDisposition;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -11,13 +10,16 @@ import org.pangrova.file.api.exception.FileStorageException;
 import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportAccess;
+import org.pangrova.file.api.importing.FrozenStageFile;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
 import org.pangrova.filesystem.api.blob.ManagedFileRevision;
+import org.pangrova.filesystem.api.blob.enums.ManagedMultipartDisposition;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
-import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
+import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import org.pangrova.persistence.file.api.importing.StageImportTransactionAuthority;
+import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.security.api.exception.AccessDeniedException;
@@ -28,6 +30,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -111,6 +114,42 @@ public final class JdbcStageImportStore implements StageImportStore {
     @Override
     public State read(UUID id, String digest, UserIdentity identity, ExecutionAnchor anchor) {
         return transaction(anchor, connection -> lockedState(connection, id, digest, identity, anchor));
+    }
+
+    @Override
+    public Optional<DisplacedVersion> inspectDisplacedVersion(UUID importId, String manifestSha256, UUID candidate,
+            UserIdentity actor, ExecutionAnchor owner) {
+        Objects.requireNonNull(candidate);
+        if (exactDestination.isEmpty()) return Optional.empty();
+        return transaction(owner, connection -> {
+            // Use the same parent/manifest order as cancel or settle. This only reads custody; it cannot delete.
+            lockPublicJob(connection, importId);
+            StageImportManifest manifest;
+            try (var select = connection.prepareStatement("""
+                    SELECT manifest_json::text,manifest_sha256
+                    FROM stage_import_manifests WHERE import_id=? FOR UPDATE
+                    """)) {
+                select.setObject(1, importId);
+                try (var rows = select.executeQuery()) {
+                    if (!rows.next() || !Sha256Digests.equalSha256(manifestSha256, rows.getString(2))) throw denied();
+                    manifest = decode(rows.getString(1), StageImportManifest.class);
+                }
+            }
+            if (manifest.publicationMode() != StagePublicationMode.EXACT_VERSIONED
+                    || !Sha256Digests.equalSha256(manifestSha256, manifest.sha256())) throw denied();
+            requireIdentity(connection, manifest, actor, owner);
+            var destination = exactDestination.orElseThrow();
+            return JdbcStageDisplacedObjectEvidence.find(connection, manifest.tenantId(), importId, candidate)
+                    .map(evidence -> {
+                        String exactPath = destination.requireRevisionPath(destination.profile().type(),
+                                evidence.revision());
+                        String tenantScope = Sha256Digests.sha256Hex(manifest.tenantId());
+                        if (!exactPath.equals(StageExactPublication.publicationPath(candidate, tenantScope))) {
+                            throw denied();
+                        }
+                        return evidence;
+                    });
+        });
     }
 
     @Override
@@ -578,6 +617,363 @@ public final class JdbcStageImportStore implements StageImportStore {
         });
     }
 
+    @Override
+    public FrozenExactIntent requireCurrentFrozenWrite(UUID id, String digest, UserIdentity identity,
+            ExecutionAnchor anchor) {
+        return requireFrozenWrite(id, digest, identity, anchor, false);
+    }
+
+    @Override
+    public FrozenNativeClaim claimFrozenNativeWrite(UUID id, String digest, FrozenNativeClaim claim,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        Objects.requireNonNull(claim);
+        return transaction(anchor, connection -> {
+            lockPublicJob(connection, id);
+            var state = lockedState(connection, id, digest, identity, anchor, null, true);
+            var joined = joinedExactFiles(connection, state, true);
+            var frozen = JdbcStageExactIntent.requireFrozen(connection, state, joined, identity, authority);
+            var existing = JdbcStageExactIntent.readClaim(connection, state.manifest());
+            if (existing.isPresent()) {
+                if (!existing.orElseThrow().equals(claim)) throw denied();
+                JdbcStageExactIntent.requireUncancelledJob(connection, state.manifest(), true);
+                return claim;
+            }
+            JdbcStageExactIntent.requireUncancelledJob(connection, state.manifest(), false);
+            var actual = observeFrozenRead(connection, state.manifest(), frozen.write(), joined);
+            if (!(actual instanceof FrozenReadObservation.Joined read)
+                    || !read.issued().equals(claim.readIssuanceId())
+                    || !Sha256Digests.equalSha256(frozen.write().rowManifestSha256(), claim.rowManifestSha256())
+                    || !frozen.write().childExecutionId().equals(claim.childExecutionId())) {
+                throw denied();
+            }
+            authority.requireCurrentFrozenWriteBase(connection, state.manifest(), frozen.write(), identity);
+            JdbcStageExactIntent.insertClaim(connection, state.manifest(), claim);
+            try (var hold = connection.prepareStatement("""
+                    INSERT INTO query_evidence_retention(execution_id,owner_kind,owner_id) VALUES(?,?,?)
+                    """)) {
+                hold.setString(1, claim.childExecutionId());
+                hold.setString(2, HOLD_KIND);
+                hold.setString(3, id.toString());
+                if (hold.executeUpdate() != 1) throw denied();
+            }
+            return claim;
+        });
+    }
+
+    @Override
+    public Optional<FrozenNativeClaim> observeFrozenNativeClaim(UUID id, String digest, UserIdentity identity,
+            ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> {
+            lockPublicJob(connection, id);
+            var state = lockedState(connection, id, digest, identity, anchor, null, true);
+            requireManifestMode(state, StagePublicationMode.EXACT_VERSIONED);
+            return JdbcStageExactIntent.readClaim(connection, state.manifest());
+        });
+    }
+
+    @Override
+    public FrozenExactIntent requireStartedFrozenWrite(UUID id, String digest, UserIdentity identity,
+            ExecutionAnchor anchor) {
+        return requireFrozenWrite(id, digest, identity, anchor, true);
+    }
+
+    private FrozenExactIntent requireFrozenWrite(UUID id, String digest, UserIdentity identity,
+            ExecutionAnchor anchor, boolean started) {
+        return transaction(anchor, connection -> {
+            lockPublicJob(connection, id);
+            var state = lockedState(connection, id, digest, identity, anchor, null, true);
+            JdbcStageExactIntent.requireUncancelledJob(connection, state.manifest(), started);
+            if (started && JdbcStageExactIntent.readClaim(connection, state.manifest()).isEmpty()) throw denied();
+            var joined = joinedExactFiles(connection, state, true);
+            var frozen = JdbcStageExactIntent.requireFrozen(connection, state, joined, identity, authority);
+            if (started && !(observeFrozenRead(connection, state.manifest(), frozen.write(), joined)
+                    instanceof FrozenReadObservation.Joined)) {
+                throw denied();
+            }
+            authority.requireCurrentFrozenWriteBase(connection, state.manifest(), frozen.write(), identity);
+            return frozen;
+        });
+    }
+
+    @Override
+    public Optional<StageImportTerminal> observeFrozenWriteTerminal(StageImportManifest manifest,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> {
+            if (manifest.publicationMode() != StagePublicationMode.EXACT_VERSIONED) throw denied();
+            lockPublicJob(connection, manifest.importId());
+            requireIdentity(connection, manifest, identity, anchor);
+            try (var query = connection.prepareStatement("""
+                    SELECT snapshot_version,commit_identity,snapshot_manifest_sha256,aborted
+                    FROM stage_import_manifests WHERE import_id=? AND manifest_sha256=? FOR UPDATE
+                    """)) {
+                query.setObject(1, manifest.importId());
+                query.setString(2, manifest.sha256());
+                try (var rows = query.executeQuery()) {
+                    if (!rows.next()) throw denied();
+                    var version = rows.getObject(1, Long.class);
+                    if (rows.getBoolean(4)) {
+                        if (version != null) throw denied();
+                        return Optional.of(StageImportTerminal.ABORTED);
+                    }
+                    if (version == null) return Optional.empty();
+                    var publication = new SnapshotPublication(manifest.destinationTableId(), version,
+                            rows.getString(2), manifest.sha256(), rows.getString(3));
+                    var state = lockedState(connection, manifest.importId(), manifest.sha256(), identity, anchor,
+                            null, true);
+                    JdbcStageExactIntent.requireObservedNativeWrite(connection, state.writeBinding().orElseThrow(),
+                            publication);
+                    return Optional.of(StageImportTerminal.PUBLISHED);
+                }
+            }
+        });
+    }
+
+    @Override
+    public Optional<SnapshotPublication> observeCommittedFrozenWrite(UUID id, String digest, UserIdentity identity,
+            ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> {
+            lockPublicJob(connection, id);
+            var state = lockedState(connection, id, digest, identity, anchor, null, true);
+            if (state.published().isPresent()) {
+                JdbcStageExactIntent.requireObservedNativeWrite(connection, state.writeBinding().orElseThrow(),
+                        state.published().orElseThrow());
+                return state.published();
+            }
+            var joined = joinedExactFiles(connection, state, true);
+            var frozen = JdbcStageExactIntent.requireFrozen(connection, state, joined, identity, authority);
+            if (!JdbcStageExactIntent.childStarted(connection, state.manifest())) return Optional.empty();
+            if (JdbcStageExactIntent.readClaim(connection, state.manifest()).isEmpty()) throw denied();
+            if (!(observeFrozenRead(connection, state.manifest(), frozen.write(), joined)
+                    instanceof FrozenReadObservation.Joined)) {
+                throw denied();
+            }
+            var publication = authority.observeCommittedFrozenWrite(connection, state.manifest(), frozen,
+                    joined, identity);
+            if (publication.isPresent()) {
+                JdbcStageExactIntent.requireObservedNativeWrite(connection, frozen.write(), publication.orElseThrow());
+            }
+            return publication;
+        });
+    }
+
+    @Override
+    public FrozenStageFile requireFrozenExactFile(UUID id, String digest, String sourceSha256,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> {
+            lockPublicJob(connection, id);
+            var state = lockedState(connection, id, digest, identity, anchor, null, true);
+            state.manifest().requireSource(sourceSha256);
+            var joined = joinedExactFiles(connection, state, true);
+            JdbcStageExactIntent.requireUncancelledJob(connection, state);
+            var frozen = JdbcStageExactIntent.requireFrozen(connection, state, joined, identity, authority);
+            return JdbcStageExactIntent.selectFrozenFile(state.manifest(), frozen, joined, sourceSha256);
+        });
+    }
+
+    @Override
+    public boolean frozenReadMayRelease(UUID id, String digest, UserIdentity identity, ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> {
+            lockPublicJob(connection, id);
+            var state = lockedState(connection, id, digest, identity, anchor, null, true);
+            var joined = joinedExactFiles(connection, state, true);
+            var frozen = JdbcStageExactIntent.requireFrozen(connection, state, joined, identity, authority);
+            if (JdbcStageExactIntent.readClaim(connection, state.manifest()).isPresent()) return false;
+            return !(observeFrozenRead(connection, state.manifest(), frozen.write(), joined)
+                    instanceof FrozenReadObservation.Pending);
+        });
+    }
+
+    @Override
+    public FrozenReadObservation observeFrozenRead(UUID id, String digest, UserIdentity identity,
+            ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> {
+            lockPublicJob(connection, id);
+            var state = lockedState(connection, id, digest, identity, anchor, null, true);
+            var joined = joinedExactFiles(connection, state, true);
+            var frozen = JdbcStageExactIntent.requireFrozen(connection, state, joined, identity, authority);
+            return observeFrozenRead(connection, state.manifest(), frozen.write(), joined);
+        });
+    }
+
+    private static FrozenReadObservation observeFrozenRead(Connection connection, StageImportManifest manifest,
+            StageWriteIntent binding, List<StageImportManifest.JoinedExactCopy> joined) throws SQLException {
+        var issued = StageImportAccess.FrozenReadIdentity.issue(manifest.importId(), manifest.sha256(),
+                binding.rowManifestSha256());
+        String task = StageImportAccess.FrozenReadIdentity.task(issued);
+        long expectedBytes = joined.stream().mapToLong(copy -> copy.revision().object().size())
+                .reduce(0L, Math::addExact);
+        try (var query = connection.prepareStatement("""
+                SELECT original.query_id,original.task_id,original.state,original.worker_id,
+                    EXISTS (
+                        SELECT 1 FROM task_state_journal terminal
+                        WHERE terminal.event_id=? AND terminal.query_id=original.query_id
+                            AND terminal.task_id=original.task_id AND terminal.worker_id=original.worker_id
+                            AND terminal.coordinator_id=original.coordinator_id
+                            AND terminal.owner_incarnation=original.owner_incarnation
+                            AND terminal.owner_fencing_token=original.owner_fencing_token
+                            AND terminal.state='FINISHED' AND terminal.frozen_stage_read_bytes=?
+                    ) AS joined, (
+                        SELECT terminal.event_id FROM task_state_journal terminal
+                        WHERE terminal.event_id IN (?,?) AND terminal.query_id=original.query_id
+                            AND terminal.task_id=original.task_id AND terminal.worker_id=original.worker_id
+                            AND terminal.coordinator_id=original.coordinator_id
+                            AND terminal.owner_incarnation=original.owner_incarnation
+                            AND terminal.owner_fencing_token=original.owner_fencing_token
+                            AND terminal.state='CANCELLED' AND terminal.report_sequence=2
+                            AND terminal.frozen_stage_read_bytes IS NULL
+                    ) AS stopped
+                FROM task_state_journal original WHERE original.event_id=?
+                """)) {
+            query.setObject(1, StageImportAccess.FrozenReadIdentity.result(issued));
+            query.setLong(2, expectedBytes);
+            UUID beforeStorage = StageImportAccess.FrozenReadIdentity.stoppedBeforeStorage(issued);
+            UUID afterStorage = StageImportAccess.FrozenReadIdentity.stoppedAfterStorageJoined(issued);
+            query.setObject(3, beforeStorage);
+            query.setObject(4, afterStorage);
+            query.setObject(5, issued);
+            try (var found = query.executeQuery()) {
+                if (!found.next()) return new FrozenReadObservation.Absent();
+                if (!manifest.executionId().equals(found.getString("query_id"))
+                        || !task.equals(found.getString("task_id"))
+                        || !"SCHEDULED".equals(found.getString("state"))) {
+                    throw denied();
+                }
+                String workerId = found.getString("worker_id");
+                if (workerId == null || workerId.isBlank()) throw denied();
+                var stopped = found.getObject("stopped", UUID.class);
+                if (stopped != null) {
+                    if (found.getBoolean("joined")) throw denied();
+                    return beforeStorage.equals(stopped)
+                            ? new FrozenReadObservation.StoppedBeforeStorage(issued, workerId)
+                            : new FrozenReadObservation.StoppedAfterStorageJoined(issued, workerId);
+                }
+                return found.getBoolean("joined")
+                        ? new FrozenReadObservation.Joined(issued, workerId, expectedBytes,
+                                binding.rowManifestSha256())
+                        : new FrozenReadObservation.Pending(issued, workerId);
+            }
+        }
+    }
+
+    @Override
+    public List<FrozenStageFile> requireFrozenExactRoster(UUID id, String digest, UserIdentity identity,
+            ExecutionAnchor anchor) {
+        return requireRoster(id, digest, null, false, identity, anchor);
+    }
+
+    @Override
+    public List<FrozenStageFile> requireIssuedFrozenExactRoster(UUID id, String digest,
+            StageImportAccess.FrozenReadIssue issue, UserIdentity identity, ExecutionAnchor anchor) {
+        return requireRoster(id, digest, Objects.requireNonNull(issue), false, identity, anchor);
+    }
+
+    @Override
+    public List<FrozenStageFile> claimIssuedFrozenExactRoster(UUID id, String digest,
+            StageImportAccess.FrozenReadIssue issue, UserIdentity identity, ExecutionAnchor anchor) {
+        return requireRoster(id, digest, Objects.requireNonNull(issue), true, identity, anchor);
+    }
+
+    private List<FrozenStageFile> requireRoster(UUID id, String digest, StageImportAccess.FrozenReadIssue issue,
+            boolean claim, UserIdentity identity, ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> {
+            lockPublicJob(connection, id);
+            var state = lockedState(connection, id, digest, identity, anchor, null, true);
+            JdbcStageExactIntent.requireUncancelledJob(connection, state);
+            var joined = joinedExactFiles(connection, state, true);
+            var frozen = JdbcStageExactIntent.requireFrozen(connection, state, joined, identity, authority);
+            if (claim) {
+                authority.claimFrozenReadIssuance(connection, state.manifest(), frozen, issue, anchor);
+            } else if (issue != null) {
+                authority.requireFrozenReadIssuance(connection, state.manifest(), frozen, issue, anchor);
+            }
+            return JdbcStageExactIntent.selectFrozenRoster(state.manifest(), frozen, joined);
+        });
+    }
+
+    @Override
+    public void requireLiveFrozenRead(UUID id, String digest, StageImportAccess.FrozenReadIssue issue,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        Objects.requireNonNull(issue);
+        transaction(anchor, connection -> {
+            lockPublicJob(connection, id);
+            StageImportManifest manifest;
+            StageWriteIntent binding;
+            try (var select = connection.prepareStatement("""
+                    SELECT m.manifest_json::text,b.binding_json::text
+                    FROM stage_import_manifests m JOIN stage_import_write_bindings b ON b.import_id=m.import_id
+                    WHERE m.import_id=? AND m.manifest_sha256=? AND NOT m.aborted AND m.snapshot_version IS NULL
+                        AND b.publication_mode='EXACT_VERSIONED' AND b.exact_key_generation IS NOT NULL
+                    FOR UPDATE OF m
+                    """)) {
+                select.setObject(1, id);
+                select.setString(2, digest);
+                try (var rows = select.executeQuery()) {
+                    if (!rows.next()) throw denied();
+                    manifest = decode(rows.getString(1), StageImportManifest.class);
+                    binding = decode(rows.getString(2), StageWriteIntent.class);
+                }
+            }
+            if (!Sha256Digests.equalSha256(digest, manifest.sha256())
+                    || manifest.publicationMode() != StagePublicationMode.EXACT_VERSIONED
+                    || binding.expectedRows() != manifest.sources().size()) throw denied();
+            requireIdentity(connection, manifest, identity, anchor);
+            JdbcStageExactIntent.requireUncancelledJob(connection, manifest);
+            authority.requireClaimedFrozenRead(connection, manifest, binding, issue, anchor);
+            return null;
+        });
+    }
+
+    @Override
+    public void recordFrozenReadback(UUID id, String digest, StageImportAccess.FrozenReadIssue issue,
+            long verifiedBytes, UserIdentity identity, ExecutionAnchor anchor) {
+        Objects.requireNonNull(issue);
+        transaction(anchor, connection -> {
+            lockPublicJob(connection, id);
+            var state = lockedState(connection, id, digest, identity, anchor, null, true);
+            JdbcStageExactIntent.requireUncancelledJob(connection, state);
+            var joined = joinedExactFiles(connection, state, true);
+            var frozen = JdbcStageExactIntent.requireFrozen(connection, state, joined, identity, authority);
+            long expected = 0;
+            for (var copy : joined) {
+                expected = Math.addExact(expected, copy.revision().object().size());
+            }
+            if (verifiedBytes != expected || verifiedBytes > issue.maxReadBytes()) throw denied();
+            authority.recordFrozenReadback(connection, state.manifest(), frozen, issue, verifiedBytes, anchor);
+            return null;
+        });
+    }
+
+    @Override
+    public void recordFrozenReadStoppedBeforeStorage(UUID id, String digest, StageImportAccess.FrozenReadIssue issue,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        recordFrozenReadStop(id, digest, issue, identity, anchor, false);
+    }
+
+    @Override
+    public void recordFrozenReadStoppedAfterStorageJoined(UUID id, String digest,
+            StageImportAccess.FrozenReadIssue issue, UserIdentity identity, ExecutionAnchor anchor) {
+        recordFrozenReadStop(id, digest, issue, identity, anchor, true);
+    }
+
+    private void recordFrozenReadStop(UUID id, String digest, StageImportAccess.FrozenReadIssue issue,
+            UserIdentity identity, ExecutionAnchor anchor, boolean storageJoined) {
+        Objects.requireNonNull(issue);
+        transaction(anchor, connection -> {
+            lockPublicJob(connection, id);
+            var state = lockedState(connection, id, digest, identity, anchor, null, true);
+            requireOpen(state);
+            requireManifestMode(state, StagePublicationMode.EXACT_VERSIONED);
+            var binding = state.writeBinding().orElseThrow(JdbcStageImportStore::denied);
+            if (storageJoined) {
+                authority.recordFrozenReadStoppedAfterStorageJoined(connection, state.manifest(),
+                        binding, issue, anchor);
+            } else {
+                authority.recordFrozenReadStoppedBeforeStorage(connection, state.manifest(), binding, issue, anchor);
+            }
+            return null;
+        });
+    }
+
     private void joinExact(Connection connection, StageImportAccess.Request request, Admission admission,
             StageImportAccess.JoinedExactPublication joined, String resultSha256) throws SQLException {
         var candidate = currentExactSelection(connection, request, admission).orElseThrow(JdbcStageImportStore::denied);
@@ -733,20 +1129,67 @@ public final class JdbcStageImportStore implements StageImportStore {
             JdbcStageCopyEvidence.lockPublicationTable(connection, state.manifest().tenantId(), publication.tableId());
             authority.requireCommitted(connection, state, publication, identity);
             JdbcStageCopyEvidence.retainSnapshotRoots(connection, state, publication, binding);
-            try (var update = connection.prepareStatement("""
-                    UPDATE stage_import_manifests
-                    SET snapshot_version=?,commit_identity=?,snapshot_manifest_sha256=?
-                    WHERE import_id=? AND snapshot_version IS NULL AND NOT aborted
-                    """)) {
-                update.setLong(1, publication.snapshotVersion());
-                update.setString(2, publication.commitFingerprint());
-                update.setString(3, publication.snapshotManifestSha256());
-                update.setObject(4, id);
-                if (update.executeUpdate() != 1) throw denied();
-            }
+            recordPublication(connection, id, publication);
             releaseEvidence(connection, id, binding);
             return lockedState(connection, id, digest, identity, anchor);
         });
+    }
+
+    @Override
+    public State publishFrozenWrite(UUID id, String digest, SnapshotPublication publication,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        Objects.requireNonNull(publication);
+        return transaction(anchor, connection -> {
+            lockPublicJob(connection, id);
+            var state = lockedState(connection, id, digest, identity, anchor, null, true);
+            requireManifestMode(state, StagePublicationMode.EXACT_VERSIONED);
+            var binding = state.writeBinding().orElseThrow(JdbcStageImportStore::denied);
+            var claim = JdbcStageExactIntent.readClaim(connection, state.manifest()).orElseThrow(
+                    JdbcStageImportStore::denied);
+            if (!claim.childExecutionId().equals(binding.childExecutionId())
+                    || !binding.destinationTableId().equals(publication.tableId())
+                    || !Sha256Digests.equalSha256(digest, publication.manifestSha256())
+                    || publication.snapshotVersion() != Math.addExact(binding.baseVersion(), 1)
+                    || !Sha256Digests.equalSha256(claim.rowManifestSha256(), binding.rowManifestSha256())) {
+                throw denied();
+            }
+            JdbcStageExactIntent.requireObservedNativeWrite(connection, binding, publication);
+            if (state.published().isPresent()) {
+                if (!state.published().orElseThrow().equals(publication)) throw denied();
+                return state;
+            }
+            var joined = joinedExactFiles(connection, state, true);
+            var frozen = JdbcStageExactIntent.requireFrozen(connection, state, joined, identity, authority);
+            if (!(observeFrozenRead(connection, state.manifest(), frozen.write(), joined)
+                    instanceof FrozenReadObservation.Joined read)
+                    || !read.issued().equals(claim.readIssuanceId())) {
+                throw denied();
+            }
+            JdbcStageCopyEvidence.lockPublicationTable(connection, state.manifest().tenantId(), publication.tableId());
+            if (!authority.observeCommittedFrozenWrite(connection, state.manifest(), frozen, joined, identity)
+                    .filter(publication::equals).isPresent()) {
+                throw denied();
+            }
+            recordPublication(connection, id, publication);
+            JdbcStageExactIntent.requirePublishedExactRoots(connection, state.manifest(), binding, publication);
+            releaseEvidence(connection, id, binding);
+            return lockedState(connection, id, digest, identity, anchor, null, true);
+        });
+    }
+
+    private static void recordPublication(Connection connection, UUID id, SnapshotPublication publication)
+            throws SQLException {
+        try (var update = connection.prepareStatement("""
+                UPDATE stage_import_manifests
+                SET snapshot_version=?,commit_identity=?,snapshot_manifest_sha256=?
+                WHERE import_id=? AND snapshot_version IS NULL AND NOT aborted
+                """)) {
+            update.setLong(1, publication.snapshotVersion());
+            update.setString(2, publication.commitFingerprint());
+            update.setString(3, publication.snapshotManifestSha256());
+            update.setObject(4, id);
+            if (update.executeUpdate() != 1) throw denied();
+        }
     }
 
     @Override
@@ -755,7 +1198,7 @@ public final class JdbcStageImportStore implements StageImportStore {
             // Public cancellation and terminal reconciliation lock the job before its manifest.
             // Use the same order before the exact unbound-copy retirement witness is recorded.
             lockPublicJob(connection, id);
-            var state = lockedState(connection, id, digest, identity, anchor);
+            var state = lockedState(connection, id, digest, identity, anchor, null, exactDestination.isPresent());
             if (state.aborted()) return state;
             requireOpen(state);
             try (var query = connection.prepareStatement("""
@@ -769,6 +1212,13 @@ public final class JdbcStageImportStore implements StageImportStore {
             if (!JdbcStageMultipartEvidence.pending(connection, id).isEmpty()) {
                 throw new IllegalStateException("Stage managed multipart transfer remains unresolved");
             }
+            // Copy attempts and the SQL child do not own the private frozen FILE reader.
+            // Keep its journal eligible for recovery until the original Worker joins.
+            if (state.manifest().publicationMode() == StagePublicationMode.EXACT_VERSIONED
+                    && state.writeBinding().isPresent()
+                    && frozenReadHasUnjoinedClaim(connection, state)) {
+                throw new IllegalStateException("Original frozen FILE read drain is not proved");
+            }
             authority.requireAborted(connection, state, identity);
             try (var update = connection.prepareStatement("""
                     UPDATE stage_import_manifests SET aborted=TRUE,abort_code=?
@@ -778,9 +1228,44 @@ public final class JdbcStageImportStore implements StageImportStore {
                 update.setObject(2, id);
                 if (update.executeUpdate() != 1) throw denied();
             }
-            if (state.writeBinding().isPresent()) releaseEvidence(connection, id, state.writeBinding().orElseThrow());
-            return lockedState(connection, id, digest, identity, anchor);
+            if (state.writeBinding().isPresent()) {
+                // A private exact freeze creates the binding, not the Native child's evidence hold.
+                // Only the atomic original writer claim creates that hold. Never waive its release
+                // for a started child or for the governed binding that owns a hold at bind time.
+                boolean beforeNativeClaim = state.manifest().publicationMode() == StagePublicationMode.EXACT_VERSIONED
+                        && JdbcStageExactIntent.readClaim(connection, state.manifest()).isEmpty()
+                        && !JdbcStageExactIntent.childStarted(connection, state.manifest());
+                if (!beforeNativeClaim) releaseEvidence(connection, id, state.writeBinding().orElseThrow());
+            }
+            return lockedState(connection, id, digest, identity, anchor, null, exactDestination.isPresent());
         });
+    }
+
+    private boolean frozenReadHasUnjoinedClaim(Connection connection, State state) throws SQLException {
+        var observed = observeFrozenRead(connection, state.manifest(), state.writeBinding().orElseThrow(),
+                joinedExactFiles(connection, state, true));
+        if (!(observed instanceof FrozenReadObservation.Pending pending)) return false;
+        // Claim and abort hold the same job/manifest locks. A scheduled but unclaimed
+        // read cannot enter provider I/O after the abort commits.
+        try (var query = connection.prepareStatement("""
+                SELECT EXISTS (
+                    SELECT 1 FROM task_state_journal original
+                    JOIN task_state_journal claimed ON claimed.event_id=?
+                        AND claimed.query_id=original.query_id AND claimed.task_id=original.task_id
+                        AND claimed.worker_id=original.worker_id
+                        AND claimed.coordinator_id=original.coordinator_id
+                        AND claimed.owner_incarnation=original.owner_incarnation
+                        AND claimed.owner_fencing_token=original.owner_fencing_token
+                        AND claimed.state='RUNNING'
+                    WHERE original.event_id=?)
+                """)) {
+            query.setObject(1, StageImportAccess.FrozenReadIdentity.claim(pending.issued()));
+            query.setObject(2, pending.issued());
+            try (var result = query.executeQuery()) {
+                if (!result.next()) throw denied();
+                return result.getBoolean(1);
+            }
+        }
     }
 
     private static void lockPublicJob(Connection connection, UUID id) throws SQLException {

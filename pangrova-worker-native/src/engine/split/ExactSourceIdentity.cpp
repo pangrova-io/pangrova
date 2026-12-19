@@ -1,11 +1,15 @@
 #include "engine/split/ExactSourceIdentity.h"
 #include "engine/split/ExactSourceReadGate.h"
+#include "engine/split/SplitConfig.h"
 
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_set>
+#include <utility>
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -70,7 +74,8 @@ std::string identity(const DataSplit& split, const ExactObjectRevisionRef& recei
     frame(input, split.paimon_exact_table_root());
   }
   if (split.connector_id() == "paimon") {
-    frame(input, "paimon-append-whole-file-v1");
+    frame(input, requiresPaimonExactMorReader(split) ? "paimon-primary-key-mor-v1"
+        : (isPaimonMow(split) ? "paimon-primary-key-mow-v1" : "paimon-append-whole-file-v1"));
     frame(input, split.file_detail().SerializeAsString());
     frame(input, std::to_string(split.partition_values_size()));
     for (const auto& value : split.partition_values()) frame(input, value.SerializeAsString());
@@ -84,6 +89,16 @@ std::string identity(const DataSplit& split, const ExactObjectRevisionRef& recei
     frame(input, split.iceberg_exact_table_root());
     frame(input, split.file_detail().iceberg().SerializeAsString());
     frame(input, split.file_detail().schema_evolution().SerializeAsString());
+  }
+  if (split.has_external_iceberg_read()) {
+    const auto& external = split.external_iceberg_read();
+    frame(input, "iceberg-external-v161-read-v1");
+    frame(input, external.external_root());
+    frame(input, external.registration_id());
+    frame(input, external.registration_sha256());
+  }
+  // Match the Java sealing order: external registration precedes partition values.
+  if (split.has_iceberg_exact_table_root()) {
     frame(input, std::to_string(split.partition_values_size()));
     for (const auto& value : split.partition_values()) frame(input, value.SerializeAsString());
   }
@@ -95,7 +110,8 @@ const ExactObjectRevisionRef& requireSourceReceipt(const DataSplit& split,
   const auto& catalog = split.catalog();
   const auto& fingerprint = catalog.configuration_fingerprint();
   const auto& receipt = split.exact_source_revision();
-  if (!split.has_catalog() || !split.has_exact_source_revision()
+  if (split.has_external_iceberg_read() ||
+      !split.has_catalog() || !split.has_exact_source_revision()
       || split.connector_id() != connector || catalog.connector_provider() != connector
       || !nonblank(catalog.catalog_name()) || !nonblank(catalog.catalog_incarnation_id())
       || catalog.catalog_revision() == 0 || catalog.catalog_revision() > INT64_MAX
@@ -217,6 +233,74 @@ void requirePaimonPartitions(const DataSplit& split) {
   }
 }
 
+[[noreturn]] void unsupportedPaimonMow() {
+  throw std::invalid_argument("Exact Paimon MOW requires one visible immutable Parquet file and its retained vector");
+}
+
+void requirePaimonMowSidecar(const DataSplit& split, const ExactObjectRevisionRef& primary,
+    const DeletionVectorReference& vector, uint64_t physicalRows) {
+  constexpr uint64_t kMaximumVectorBytes = 64ULL * 1024 * 1024;
+  const auto& revision = vector.exact_revision();
+  if (!vector.has_exact_revision() || !known(vector) || !resource::validExactObjectRevisionEnvelope(revision)
+      || vector.byte_offset() > INT64_MAX || vector.byte_length() < 4 || vector.byte_length() > kMaximumVectorBytes
+      || vector.physical_rows() != physicalRows || vector.opaque_location() == split.opaque_location()
+      || (vector.has_cardinality() && vector.cardinality() > physicalRows)
+      || revision.provider() != primary.provider()
+      || CRYPTO_memcmp(revision.scope_sha256().data(), primary.scope_sha256().data(), 32) != 0
+      || vector.byte_offset() > revision.size_bytes()
+      || vector.byte_length() > revision.size_bytes() - vector.byte_offset()) unsupportedPaimonMow();
+  const auto [bucket, key] = resource::requireExactObjectLocation(revision.provider(), vector.opaque_location(), false);
+  (void)bucket;
+  if (key != revision.object_key()) unsupportedPaimonMow();
+}
+
+void requirePaimonMow(const DataSplit& split, const ExactObjectRevisionRef& primary) {
+  const auto& detail = split.file_detail();
+  const auto& paimon = detail.paimon();
+  const auto& scan = detail.physical_file_scan();
+  auto physicalScan = scan;
+  physicalScan.clear_deletion_vector();
+  requirePaimonScan(physicalScan);
+  if (scan.physical_rows() == 0 || paimon.lsm_levels_size() != 1 || paimon.snapshot_id() <= 0
+      || split.source_snapshot() != std::to_string(paimon.snapshot_id()) || paimon.bucket_id() < 0
+      || paimon.primary_keys().empty() || split.partition_values_size() != 0) unsupportedPaimonMow();
+  PaimonSplitDetail expected;
+  expected.set_read_mode(PAIMON_READ_MODE_PRIMARY_KEY);
+  expected.set_bucket_id(paimon.bucket_id());
+  expected.set_snapshot_id(paimon.snapshot_id());
+  expected.set_deletion_vectors_enabled(true);
+  expected.set_merge_engine(PAIMON_MERGE_ENGINE_DEDUPLICATE);
+  expected.set_changelog_producer(PAIMON_CHANGELOG_PRODUCER_NONE);
+  expected.mutable_merge_policy();
+  std::unordered_set<std::string> keys;
+  for (const auto& key : paimon.primary_keys()) {
+    if (javaBlank(key) || !keys.emplace(key).second) unsupportedPaimonMow();
+    expected.add_primary_keys(key);
+  }
+  *expected.add_lsm_levels() = paimon.lsm_levels(0);
+  if (!sameShape(paimon, expected)) unsupportedPaimonMow();
+  const auto& level = paimon.lsm_levels(0);
+  if (level.level() <= 0 || level.files_size() != 1) unsupportedPaimonMow();
+  LsmLevelDetail expectedLevel;
+  expectedLevel.set_level(level.level());
+  expectedLevel.set_total_record_count(static_cast<int64_t>(scan.physical_rows()));
+  *expectedLevel.add_files() = level.files(0);
+  if (!sameShape(level, expectedLevel)) unsupportedPaimonMow();
+  const auto& file = level.files(0);
+  if (file.min_sequence_number() > INT64_MAX || file.max_sequence_number() > INT64_MAX
+      || file.max_sequence_number() < file.min_sequence_number()) unsupportedPaimonMow();
+  PhysicalFileReference expectedFile;
+  expectedFile.set_opaque_location(split.opaque_location());
+  expectedFile.set_file_format(FILE_FORMAT_PARQUET);
+  *expectedFile.mutable_scan() = scan;
+  expectedFile.set_file_size(split.length());
+  expectedFile.set_min_sequence_number(file.min_sequence_number());
+  expectedFile.set_max_sequence_number(file.max_sequence_number());
+  *expectedFile.mutable_exact_revision() = primary;
+  if (!sameShape(file, expectedFile)) unsupportedPaimonMow();
+  if (scan.has_deletion_vector()) requirePaimonMowSidecar(split, primary, scan.deletion_vector(), scan.physical_rows());
+}
+
 void requirePaimonShape(const DataSplit& split, const ExactObjectRevisionRef& receipt) {
   const auto& detail = split.file_detail();
   if (!split.has_file_detail() || !detail.has_paimon() || !detail.has_physical_file_scan()
@@ -229,10 +313,146 @@ void requirePaimonShape(const DataSplit& split, const ExactObjectRevisionRef& re
   *expected.mutable_paimon() = detail.paimon();
   *expected.mutable_physical_file_scan() = detail.physical_file_scan();
   if (!sameShape(detail, expected)) unsupportedPaimon();
+  if (isPaimonMow(split)) {
+    requirePaimonMow(split, receipt);
+    return;
+  }
   requirePaimonScan(detail.physical_file_scan());
   requirePaimonAppend(split, detail.paimon());
   requirePaimonFile(split, detail.physical_file_scan(), detail.paimon().lsm_levels(0));
   requirePaimonPartitions(split);
+}
+
+[[noreturn]] void unsupportedPaimonMor() {
+  throw std::invalid_argument("Exact Paimon MOR requires its original fixed-bucket primary-key group");
+}
+
+void requirePaimonMorDetail(const DataSplit& split, const ExactObjectRevisionRef& primary) {
+  const auto& detail = split.file_detail();
+  const auto& paimon = detail.paimon();
+  if (!requiresPaimonExactMorReader(split) || split.has_iceberg_exact_table_root()
+      || split.paimon_exact_table_root().empty() || split.paimon_exact_table_root().ends_with('/')
+      || !detail.has_physical_file_scan() || split.partition_values_size() != 0
+      || split.start_offset() != 0 || split.length() == 0 || split.length() != primary.size_bytes()
+      || split.length() > INT64_MAX || split.data_object_id() != split.opaque_location()
+      || paimon.snapshot_id() <= 0 || split.source_snapshot() != std::to_string(paimon.snapshot_id())
+      || paimon.bucket_id() < 0 || paimon.primary_keys().empty() || paimon.lsm_levels().empty()) {
+    unsupportedPaimonMor();
+  }
+  FileSplitDetail expected;
+  expected.set_file_format(FILE_FORMAT_PARQUET);
+  *expected.mutable_paimon() = paimon;
+  *expected.mutable_physical_file_scan() = detail.physical_file_scan();
+  if (!sameShape(detail, expected)) unsupportedPaimonMor();
+  requirePaimonScan(detail.physical_file_scan());
+
+  PaimonSplitDetail expectedPaimon;
+  expectedPaimon.set_read_mode(PAIMON_READ_MODE_PRIMARY_KEY);
+  expectedPaimon.set_bucket_id(paimon.bucket_id());
+  expectedPaimon.set_snapshot_id(paimon.snapshot_id());
+  expectedPaimon.set_merge_engine(PAIMON_MERGE_ENGINE_DEDUPLICATE);
+  expectedPaimon.set_changelog_producer(PAIMON_CHANGELOG_PRODUCER_NONE);
+  expectedPaimon.set_needs_merge(true);
+  expectedPaimon.mutable_merge_policy();
+  std::unordered_set<std::string> keys;
+  for (const auto& key : paimon.primary_keys()) {
+    if (javaBlank(key) || !keys.emplace(key).second) unsupportedPaimonMor();
+    expectedPaimon.add_primary_keys(key);
+  }
+  *expectedPaimon.mutable_lsm_levels() = paimon.lsm_levels();
+  if (!sameShape(paimon, expectedPaimon)) unsupportedPaimonMor();
+}
+
+bool unsignedUriBefore(std::string_view left, std::string_view right) {
+  return std::lexicographical_compare(left.begin(), left.end(), right.begin(), right.end(),
+      [](unsigned char a, unsigned char b) { return a < b; });
+}
+bool canonicalMorFileBefore(const PhysicalFileReference& previous, const PhysicalFileReference& current) {
+  if (previous.min_sequence_number() != current.min_sequence_number()) {
+    return previous.min_sequence_number() < current.min_sequence_number();
+  }
+  if (previous.max_sequence_number() != current.max_sequence_number()) {
+    return previous.max_sequence_number() < current.max_sequence_number();
+  }
+  return unsignedUriBefore(previous.opaque_location(), current.opaque_location());
+}
+
+void requireMorFileShape(const PhysicalFileReference& file, const ExactObjectRevisionRef& primary,
+    uint64_t schemaId) {
+  const auto& receipt = file.exact_revision();
+  if (!file.has_exact_revision() || !resource::validExactObjectRevisionEnvelope(receipt)
+      || receipt.provider() != primary.provider()
+      || CRYPTO_memcmp(receipt.scope_sha256().data(), primary.scope_sha256().data(), 32) != 0
+      || !file.has_scan() || file.scan().file_schema_id() != schemaId
+      || file.file_size() == 0 || file.file_size() > INT64_MAX || file.file_size() != receipt.size_bytes()
+      || file.min_sequence_number() > INT64_MAX || file.max_sequence_number() > INT64_MAX
+      || file.max_sequence_number() < file.min_sequence_number()) {
+    unsupportedPaimonMor();
+  }
+  requirePaimonScan(file.scan());
+  const auto [bucket, key] = resource::requireExactObjectLocation(receipt.provider(), file.opaque_location(), false);
+  (void)bucket;
+  if (key != receipt.object_key()) unsupportedPaimonMor();
+  PhysicalFileReference expected;
+  expected.set_opaque_location(file.opaque_location());
+  expected.set_file_format(FILE_FORMAT_PARQUET);
+  expected.set_file_size(file.file_size());
+  *expected.mutable_scan() = file.scan();
+  expected.set_min_sequence_number(file.min_sequence_number());
+  expected.set_max_sequence_number(file.max_sequence_number());
+  *expected.mutable_exact_revision() = receipt;
+  if (!sameShape(file, expected)) unsupportedPaimonMor();
+}
+
+std::vector<ExactSourceIdentity> requirePaimonMorMembers(const DataSplit& split) {
+  constexpr size_t kMaximumGroupMembers = 256; // PaimonRetainedFileRead.MAX_BATCH
+  const auto& primary = requireSourceReceipt(split, "paimon",
+      "Exact Paimon MOR source requires its original catalog and publication");
+  if (javaBlank(split.catalog().catalog_name()) || javaBlank(split.catalog().catalog_incarnation_id())
+      || javaBlank(split.source_id()) || javaBlank(primary.version_id()) || javaBlank(primary.object_key())) {
+    unsupportedPaimonMor();
+  }
+  requirePaimonMorDetail(split, primary);
+  const auto& detail = split.file_detail();
+  if (static_cast<size_t>(detail.paimon().lsm_levels_size()) > kMaximumGroupMembers) unsupportedPaimonMor();
+  const auto& first = detail.paimon().lsm_levels(0);
+  if (first.files().empty()) unsupportedPaimonMor();
+  const auto& primaryFile = first.files(0);
+  if (primaryFile.opaque_location() != split.opaque_location()
+      || !sameShape(primaryFile.exact_revision(), primary)
+      || !sameShape(primaryFile.scan(), detail.physical_file_scan())) unsupportedPaimonMor();
+
+  const auto catalog = split.catalog().SerializeAsString();
+  std::vector<ExactSourceIdentity> members;
+  std::unordered_set<std::string> files;
+  int64_t previousLevel = std::numeric_limits<int64_t>::max();
+  for (const auto& level : detail.paimon().lsm_levels()) {
+    if (level.level() < 0 || level.level() >= previousLevel || level.files().empty()) unsupportedPaimonMor();
+    previousLevel = level.level();
+    const PhysicalFileReference* previousFile = nullptr;
+    uint64_t rows = 0;
+    for (const auto& file : level.files()) {
+      if (members.size() >= kMaximumGroupMembers || !files.emplace(file.opaque_location()).second
+          || (previousFile && !canonicalMorFileBefore(*previousFile, file))) unsupportedPaimonMor();
+      requireMorFileShape(file, primary, detail.physical_file_scan().file_schema_id());
+      if (file.scan().physical_rows() > static_cast<uint64_t>(INT64_MAX) - rows) unsupportedPaimonMor();
+      rows += file.scan().physical_rows();
+      const auto& receipt = file.exact_revision();
+      members.push_back({receipt.provider(), file.opaque_location(), receipt.object_key(), receipt.version_id(),
+          receipt.scope_sha256(), catalog, {}, receipt.size_bytes(), split.paimon_exact_table_root(), true});
+      previousFile = &file;
+    }
+    LsmLevelDetail expectedLevel;
+    expectedLevel.set_level(level.level());
+    expectedLevel.set_total_record_count(static_cast<int64_t>(rows));
+    *expectedLevel.mutable_files() = level.files();
+    if (!sameShape(level, expectedLevel)) unsupportedPaimonMor();
+  }
+  const auto group = requireReceiptIdentity(split, primary);
+  for (size_t ordinal = 0; ordinal < members.size(); ++ordinal) {
+    members[ordinal].read_name = group + ":member:" + std::to_string(ordinal);
+  }
+  return members;
 }
 }  // namespace
 
@@ -279,9 +499,274 @@ std::string inspectPaimonExactSourceIdentity(const DataSplit& split) {
   return requireReceiptIdentity(split, receipt);
 }
 
+namespace {
+
+void requireIcebergDeleteScope(const DataSplit& source, const DeleteFileDetail& file,
+    const ExactObjectRevisionRef& base, const ExactObjectRevisionRef& original) {
+  const auto [bucket, key] = resource::requireExactObjectLocation(original.provider(), file.opaque_location(), false);
+  const auto [baseBucket, baseKey] = resource::requireExactObjectLocation(base.provider(), source.opaque_location(), false);
+  const auto [rootBucket, rootKey] = resource::requireExactObjectLocation(
+      base.provider(), source.iceberg_exact_table_root(), true);
+  const auto prefix = std::string(rootKey) + "/";
+  if (bucket != rootBucket || baseBucket != rootBucket || rootKey.empty() ||
+      key != original.object_key() || baseKey != base.object_key() || key == baseKey ||
+      !key.starts_with(prefix) || !baseKey.starts_with(prefix)) {
+    throw std::invalid_argument("Retained Iceberg delete dependency differs from its original table root");
+  }
+}
+
+}  // namespace
+
+IcebergPositionDependencyConfig requireIcebergPositionDependencyShape(
+    const DataSplit& source, const DeleteFileDetail& file) {
+  const auto& evidence = file.position_dependency();
+  const auto& original = evidence.original_revision();
+  const auto& base = source.exact_source_revision();
+  const auto& iceberg = source.file_detail().iceberg();
+  if (!source.has_file_detail() || !source.file_detail().has_iceberg() ||
+      !source.has_iceberg_exact_table_root() || !source.has_exact_source_revision() ||
+      !file.has_position_dependency() || file.has_equality_dependency() ||
+      file.delete_type() != DELETE_FILE_TYPE_POSITION || !file.equality_field_ids().empty() ||
+      !file.equality_fields().empty() || !file.deletion_vector_location().empty() ||
+      !known(file) || !known(evidence) || !resource::validExactObjectRevisionEnvelope(base) ||
+      !evidence.has_original_revision() || !resource::validExactObjectRevisionEnvelope(original) ||
+      original.provider() != base.provider() || original.scope_sha256() != base.scope_sha256() ||
+      evidence.content_sha256().size() != 32 || !evidence.has_data_record_count() ||
+      evidence.data_record_count() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+      file.file_size() <= 0 || original.size_bytes() != static_cast<uint64_t>(file.file_size()) ||
+      file.record_count() < 0 || iceberg.data_sequence_number() < 0 ||
+      file.data_sequence_number() < iceberg.data_sequence_number()) {
+    throw std::invalid_argument("Invalid retained Iceberg position dependency descriptor");
+  }
+  requireIcebergDeleteScope(source, file, base, original);
+  return {original.SerializeAsString(), evidence.content_sha256(), evidence.data_record_count()};
+}
+
+IcebergEqualityDependencyConfig requireIcebergEqualityDependencyShape(
+    const DataSplit& source, const DeleteFileDetail& file) {
+  const auto& evidence = file.equality_dependency();
+  const auto& original = evidence.original_revision();
+  const auto& base = source.exact_source_revision();
+  const auto& iceberg = source.file_detail().iceberg();
+  if (!source.has_file_detail() || !source.file_detail().has_iceberg() ||
+      !file.has_equality_dependency() || file.has_position_dependency() ||
+      file.delete_type() != DELETE_FILE_TYPE_EQUALITY ||
+      !file.GetReflection()->GetUnknownFields(file).empty() ||
+      !evidence.GetReflection()->GetUnknownFields(evidence).empty() ||
+      !source.has_iceberg_exact_table_root() || !source.has_exact_source_revision() ||
+      !resource::validExactObjectRevisionEnvelope(base) ||
+      !evidence.has_original_revision() || !resource::validExactObjectRevisionEnvelope(original) ||
+      original.provider() != base.provider() || original.scope_sha256() != base.scope_sha256() ||
+      evidence.content_sha256().size() != 32 || file.file_size() <= 0 ||
+      original.size_bytes() != static_cast<uint64_t>(file.file_size()) ||
+      file.record_count() < 0 || !file.deletion_vector_location().empty() ||
+      iceberg.data_sequence_number() < 0 || file.data_sequence_number() <= iceberg.data_sequence_number() ||
+      evidence.fields_size() == 0 || evidence.fields_size() != file.equality_field_ids_size() ||
+      evidence.fields_size() != file.equality_fields_size()) {
+    throw std::invalid_argument("Invalid retained Iceberg equality dependency descriptor");
+  }
+  requireIcebergDeleteScope(source, file, base, original);
+  IcebergEqualityDependencyConfig result{original.SerializeAsString(), evidence.content_sha256(), {}};
+  result.columns.reserve(evidence.fields_size());
+  std::unordered_set<int32_t> fieldIds;
+  std::unordered_set<std::string_view> dataColumns;
+  std::unordered_set<std::string_view> deleteColumns;
+  for (int i = 0; i < evidence.fields_size(); ++i) {
+    const auto& field = evidence.fields(i);
+    if (!field.GetReflection()->GetUnknownFields(field).empty() ||
+        field.field_id() <= 0 || !fieldIds.insert(field.field_id()).second ||
+        field.field_id() != file.equality_field_ids(i) || field.data_column() != file.equality_fields(i) ||
+        !resource::boundedExactObjectField(field.data_column(), 1024) || javaBlank(field.data_column()) ||
+        !resource::boundedExactObjectField(field.delete_column(), 1024) || javaBlank(field.delete_column()) ||
+        !dataColumns.insert(field.data_column()).second || !deleteColumns.insert(field.delete_column()).second) {
+      throw std::invalid_argument("Retained Iceberg equality dependency differs from its ordered physical keys");
+    }
+    result.columns.push_back({field.field_id(), field.data_column(), field.delete_column()});
+  }
+  return result;
+}
+
+namespace {
+
+ExactSourceIdentity inspectIcebergDeleteCandidate(const DataSplit& original, bool mixed) {
+  const auto& iceberg = original.file_detail().iceberg();
+  if (!original.has_iceberg_exact_table_root() || original.has_paimon_exact_table_root() ||
+      original.has_lance_exact_table_root() || iceberg.delete_files().empty()) {
+    throw std::invalid_argument("Expected a sealed Iceberg equality candidate");
+  }
+  const auto& receipt = requireSourceReceipt(original, "iceberg", "Invalid Iceberg equality base receipt");
+  const auto exactCandidate = requireReceiptIdentity(original, receipt);
+  // Reuse the original whole-file shape rules without accepting the dependent
+  // candidate on the ordinary reader. No synthetic split leaves this function.
+  auto base = original;
+  base.mutable_file_detail()->mutable_iceberg()->clear_delete_files();
+  base.set_split_id(identity(base, receipt));
+  auto data = requireExactSourceIdentity(base);
+  std::string_view previous;
+  std::optional<uint64_t> dataRows;
+  size_t equalityFiles = 0;
+  for (const auto& file : iceberg.delete_files()) {
+    if (!previous.empty() && previous >= file.opaque_location()) {
+      throw std::invalid_argument("Iceberg delete dependencies are not in unique canonical order");
+    }
+    if (mixed && file.has_position_dependency()) {
+      const auto position = requireIcebergPositionDependencyShape(original, file);
+      if (dataRows && *dataRows != position.data_record_count) {
+        throw std::invalid_argument("Iceberg position dependencies disagree on the original data row count");
+      }
+      dataRows = position.data_record_count;
+    } else {
+      (void)requireIcebergEqualityDependencyShape(original, file);
+      ++equalityFiles;
+    }
+    previous = file.opaque_location();
+  }
+  if (equalityFiles == 0 || (mixed && !dataRows)) {
+    throw std::invalid_argument("Iceberg mixed candidate requires both original delete dependency types");
+  }
+  data.read_name = exactCandidate;
+  return data;
+}
+
+}  // namespace
+
+ExactSourceIdentity inspectIcebergEqualityCandidate(const DataSplit& original) {
+  return inspectIcebergDeleteCandidate(original, false);
+}
+
+ExactSourceIdentity inspectIcebergMixedCandidate(const DataSplit& original) {
+  return inspectIcebergDeleteCandidate(original, true);
+}
+
+ExactSourceIdentity inspectExternalIcebergMixedCandidate(const DataSplit& original) {
+  const auto& external = original.external_iceberg_read();
+  const auto& receipt = original.exact_source_revision();
+  const auto& id = external.registration_id();
+  if (!original.has_external_iceberg_read() || !original.has_iceberg_exact_table_root() ||
+      !known(external) || id.empty() || id.size() > 128 || external.registration_sha256().size() != 32 ||
+      !std::all_of(id.begin(), id.end(), [](unsigned char c) {
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_';
+      })) {
+    throw std::invalid_argument("Invalid external Iceberg read owner");
+  }
+  const auto [ownerBucket, ownerKey] =
+      resource::requireExactObjectLocation(receipt.provider(), external.external_root(), true);
+  const auto [tableBucket, tableKey] =
+      resource::requireExactObjectLocation(receipt.provider(), original.iceberg_exact_table_root(), true);
+  if (ownerKey.empty() || ownerBucket != tableBucket ||
+      !(ownerKey == tableKey || tableKey.starts_with(std::string(ownerKey) + "/"))) {
+    throw std::invalid_argument("External Iceberg table root differs from its admitted root");
+  }
+  const auto originalId = requireReceiptIdentity(original, receipt);
+  auto unmarked = original;
+  unmarked.clear_external_iceberg_read();
+  unmarked.set_split_id(identity(unmarked, receipt));
+  auto selected = inspectIcebergMixedCandidate(unmarked);
+  selected.read_name = originalId;
+  selected.external_root = external.external_root();
+  selected.external_registration_sha256 = external.registration_sha256();
+  return selected;
+}
+
+ExactSourceIdentity requirePaimonExactDeletionVectorIdentity(const DataSplit& split) {
+  if (!split.has_paimon_exact_table_root() || !isPaimonMow(split)
+      || !hasPaimonExactDeletionVector(split)) unsupportedPaimonMow();
+  const auto original = inspectPaimonExactSourceIdentity(split);
+  const auto& vector = split.file_detail().physical_file_scan().deletion_vector();
+  const auto& receipt = vector.exact_revision();
+  return {receipt.provider(), vector.opaque_location(), receipt.object_key(), receipt.version_id(),
+      receipt.scope_sha256(), split.catalog().SerializeAsString(), original + ":deletion-vector",
+      receipt.size_bytes(), split.paimon_exact_table_root(), true};
+}
+
+std::shared_ptr<const ExactPaimonMorReadContext> ExactPaimonMorReadContext::fromOriginal(
+    const DataSplit& split, std::shared_ptr<const ObjectStoreExecutionBinding> storage,
+    const std::string& tenant, uint64_t deadlineEpochMs) {
+  if (!storage || deadlineEpochMs == 0) unsupportedPaimonMor();
+  auto members = requirePaimonMorMembers(split);
+  // The exact original member set is validated against the same local
+  // storage binding before any provider is constructed.
+  for (const auto& member : members) {
+    (void)requireExactSourceStorageRoute(member, *storage, tenant);
+  }
+  return std::shared_ptr<const ExactPaimonMorReadContext>(
+      new ExactPaimonMorReadContext(std::move(members), std::move(storage), deadlineEpochMs));
+}
+
+ExactPaimonMorReadContext::ExactPaimonMorReadContext(std::vector<ExactSourceIdentity> members,
+    std::shared_ptr<const ObjectStoreExecutionBinding> storage, uint64_t deadlineEpochMs)
+    : members_(std::move(members)), storage_(std::move(storage)), deadline_epoch_ms_(deadlineEpochMs) {}
+
+std::shared_ptr<const ExactIcebergEqualityReadContext> ExactIcebergEqualityReadContext::fromOriginal(
+    const DataSplit& split, std::shared_ptr<const ObjectStoreExecutionBinding> storage, const std::string& tenant,
+    uint64_t deadlineEpochMs, std::string_view originalTaskDigest, size_t dependentSplits) {
+  if (!storage || !storage->has_qualified_iceberg_equality_read() || deadlineEpochMs == 0 ||
+      originalTaskDigest.size() != 32 || dependentSplits == 0) {
+    throw std::invalid_argument("Iceberg equality read requires its original admitted Worker task");
+  }
+  const auto& marker = storage->qualified_iceberg_equality_read();
+  const auto& deletes = split.file_detail().iceberg().delete_files();
+  const bool mixed = std::any_of(deletes.begin(), deletes.end(),
+      [](const auto& file) { return file.has_position_dependency(); });
+  if (mixed && (!marker.has_maximum_decoded_position_rows() || marker.maximum_decoded_position_rows() == 0)) {
+    throw std::invalid_argument("Retained position dependency requires its independently admitted mixed reader");
+  }
+  auto data = split.has_external_iceberg_read() ? inspectExternalIcebergMixedCandidate(split)
+      : (mixed ? inspectIcebergMixedCandidate(split) : inspectIcebergEqualityCandidate(split));
+  if ((!data.external_root.empty() && data.provider != ExactObjectRevisionRef::PROVIDER_OSS) ||
+      marker.external_registration_sha256() != data.external_registration_sha256 ||
+      !known(marker) || marker.task_sha256().size() != originalTaskDigest.size() ||
+      CRYPTO_memcmp(marker.task_sha256().data(), originalTaskDigest.data(), originalTaskDigest.size()) != 0 ||
+      marker.scope_sha256() != data.scope_sha256 || marker.maximum_decoded_keys() < dependentSplits ||
+      marker.maximum_encoded_key_bytes() < dependentSplits ||
+      marker.maximum_decoded_keys() > std::numeric_limits<size_t>::max() ||
+      marker.maximum_encoded_key_bytes() > std::numeric_limits<size_t>::max()) {
+    throw std::invalid_argument("Iceberg equality read differs from its original Worker-local binding");
+  }
+  (void)requireExactSourceStorageRoute(data, *storage, tenant);
+  std::vector<ExactSourceIdentity> dependencies;
+  dependencies.reserve(deletes.size());
+  for (const auto& file : deletes) {
+    const bool positional = file.has_position_dependency();
+    const auto& revision = positional ? file.position_dependency().original_revision()
+                                      : file.equality_dependency().original_revision();
+    ExactSourceIdentity identity{data.provider, file.opaque_location(), revision.object_key(),
+        revision.version_id(), data.scope_sha256, data.catalog,
+        data.read_name + (positional ? ":position:" : ":equality:") + std::to_string(dependencies.size()),
+        revision.size_bytes(), data.table_root, false, data.external_root, data.external_registration_sha256};
+    (void)requireExactSourceStorageRoute(identity, *storage, tenant);
+    dependencies.push_back(std::move(identity));
+  }
+  return std::shared_ptr<const ExactIcebergEqualityReadContext>(
+      new ExactIcebergEqualityReadContext(std::move(data), std::move(dependencies),
+          std::move(storage), deadlineEpochMs, dependentSplits));
+}
+
+ExactIcebergEqualityReadContext::ExactIcebergEqualityReadContext(ExactSourceIdentity data,
+    std::vector<ExactSourceIdentity> dependencies, std::shared_ptr<const ObjectStoreExecutionBinding> storage,
+    uint64_t deadlineEpochMs, size_t dependentSplits)
+    : data_(std::move(data)), dependencies_(std::move(dependencies)), storage_(std::move(storage)),
+      deadline_epoch_ms_(deadlineEpochMs), dependent_splits_(dependentSplits) {}
+
 resource::ExactObjectRoute requireExactSourceStorageRoute(const ExactSourceIdentity& source,
     const ObjectStoreExecutionBinding& storage, const std::string& tenant) {
   using Profile = resource::ExactObjectRouteProfile;
+  if (!source.external_root.empty()) {
+    if (source.external_registration_sha256.size() != 32 || source.paimon || source.table_root.empty()) {
+      throw std::invalid_argument("External Iceberg original receipt lacks its registration identity");
+    }
+    const auto [tableBucket, tablePrefix] =
+        resource::requireExactObjectLocation(source.provider, source.table_root, true);
+    const auto [objectBucket, key] = resource::requireExactObjectLocation(source.provider, source.uri, false);
+    if (tableBucket != objectBucket || tablePrefix.empty() || !key.starts_with(std::string(tablePrefix) + "/")) {
+      throw std::invalid_argument("External Iceberg object escapes its original table");
+    }
+    return resource::requireExactObjectRoute({source.provider, source.uri, source.object_key,
+        source.scope_sha256, source.catalog, source.external_root, Profile::IcebergExternalRead}, storage, tenant);
+  }
+  if (!source.external_registration_sha256.empty()) {
+    throw std::invalid_argument("External Iceberg registration lacks its original route");
+  }
   return resource::requireExactObjectRoute({source.provider, source.uri, source.object_key,
       source.scope_sha256, source.catalog, source.table_root,
       source.table_root.empty() ? Profile::OrdinarySource

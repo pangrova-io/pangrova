@@ -292,6 +292,41 @@ class QueryManagerDurableAcceptanceTest {
     }
 
     @Test
+    void onlyAuthenticatedOrdinaryDuplicateCanOfferTheSameOriginalReadAfterCandidateRelease() throws Exception {
+        var journal = new InMemoryQueryStateJournal();
+        var first = manager(firstDispatcher, journal);
+        var second = manager(secondDispatcher, journal);
+        var key = acceptance("alice", FINGERPRINT);
+        var original = first.submitAuthenticatedQueryAsync("q-original", "SELECT 1",
+                session("q-original", "alice"), key).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        var observed = new java.util.concurrent.CopyOnWriteArrayList<QueryManager.OrdinaryQueryRetry>();
+        second.bindOrdinaryRetryObserver(replay -> {
+            assertThat(second.getStateMachine("q-http-retry")).isNull();
+            observed.add(replay);
+        });
+        assertThat(second.submitQueryAsync("q-untrusted", "SELECT 1", session("q-untrusted", "alice"), key)
+                .toCompletableFuture().get(5, TimeUnit.SECONDS)).isEqualTo(original);
+        assertThat(observed).isEmpty();
+        assertThat(second.submitAuthenticatedQueryAsync("q-http-retry", "SELECT 1",
+                session("q-http-retry", "alice"), key).toCompletableFuture().get(5, TimeUnit.SECONDS))
+                .isEqualTo(original);
+        assertThat(observed).hasSize(1);
+        assertThat(observed.get(0).original().receipt()).isEqualTo(original);
+        assertThat(observed.get(0).session().queryId()).isEqualTo(original.queryId());
+        assertThat(observed.get(0).request().ownerEndpoint()).isNull();
+        assertThat(observed.get(0).sql()).isEqualTo("SELECT 1");
+        assertThat(secondDispatcher.calls).hasValue(0);
+
+        var atCapacity = manager(secondDispatcher, journal, new CountingAdmission(true));
+        atCapacity.bindOrdinaryRetryObserver(observed::add);
+        assertThat(atCapacity.submitAuthenticatedQueryAsync("q-full", "SELECT 1", session("q-full", "alice"), key)
+                .toCompletableFuture().get(5, TimeUnit.SECONDS)).isEqualTo(original);
+        assertThat(observed).hasSize(2);
+        assertThat(atCapacity.getStateMachine("q-full")).isNull();
+        assertThat(secondDispatcher.calls).hasValue(0);
+    }
+
+    @Test
     void capacityDenialOnlyReplaysTheMatchingPrincipalAndExplicitKey() throws Exception {
         var journal = new InMemoryQueryStateJournal();
         var original = manager(firstDispatcher, journal).submitQueryAsync("q-original", "SELECT 1",
@@ -393,7 +428,10 @@ class QueryManagerDurableAcceptanceTest {
     private static QuerySession session(String queryId, String principal) {
         return new QuerySession(queryId, Map.of(),
                 new UserIdentity(principal, Set.of(), Map.of(), Instant.EPOCH), null,
-                Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static final class CountingAdmission implements org.pangrova.query.lifecycle.QueryAdmissionPort {

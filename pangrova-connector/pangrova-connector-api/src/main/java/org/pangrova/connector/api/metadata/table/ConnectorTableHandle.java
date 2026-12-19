@@ -1,5 +1,7 @@
 package org.pangrova.connector.api.metadata.table;
 
+import org.pangrova.connector.api.enums.DeleteMutationMode;
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.common.api.annotation.Experimental;
 
 /**
@@ -11,6 +13,16 @@ import org.pangrova.common.api.annotation.Experimental;
  */
 @Experimental
 public interface ConnectorTableHandle {
+
+    /** Whether this exact publication can serve a logical media selection without exposing physical addresses. */
+    default boolean supportsBlobWindow(String column, long stableRowId) {
+        return false;
+    }
+
+    /** A protected INSERT requires a bounded original Arrow producer for this exact table definition. */
+    default java.util.Optional<NativeOriginalInputLimits> sqlOriginalInputLimits() {
+        return java.util.Optional.empty();
+    }
 
     /**
      * Returns a new handle pinned to the specified snapshot for time-travel queries.
@@ -73,6 +85,80 @@ public interface ConnectorTableHandle {
     default java.util.Optional<TableIdentity> tableIdentity() {
         return java.util.Optional.empty();
     }
+
+    /**
+     * Returns the table format version the connector captured for this handle.
+     *
+     * <p>Empty means the format does not declare a version; callers must never
+     * substitute a default version.</p>
+     */
+    default java.util.OptionalInt declaredFormatVersion() {
+        return java.util.OptionalInt.empty();
+    }
+
+    /**
+     * Returns the format-assigned identifier of the schema this handle captured.
+     *
+     * <p>Empty means the format does not assign one; callers must never substitute a
+     * placeholder identifier for a schema the connector cannot prove.</p>
+     */
+    default java.util.OptionalInt declaredSchemaId() {
+        return java.util.OptionalInt.empty();
+    }
+
+    /**
+     * Returns the format-assigned identifier of the default partition spec this handle captured.
+     *
+     * <p>Empty means the format does not assign one; callers must never substitute a
+     * placeholder identifier for a spec the connector cannot prove.</p>
+     */
+    default java.util.OptionalInt declaredPartitionSpecId() {
+        return java.util.OptionalInt.empty();
+    }
+
+    /** Returns the format-assigned fields of the default partition spec; empty when unproven. */
+    default java.util.List<DeclaredPartitionField> declaredPartitionFields() {
+        return java.util.List.of();
+    }
+
+    /**
+     * Returns the location of the metadata file of the exact metadata this handle captured.
+     *
+     * <p>Empty means the connector cannot prove which metadata file its declaration came from.
+     * Callers must never substitute the table root, and must never re-read a newer metadata file
+     * than the one the captured schema, spec and identity belong to.</p>
+     */
+    default java.util.Optional<String> declaredMetadataLocation() {
+        return java.util.Optional.empty();
+    }
+
+    /**
+     * Returns the format's own metadata document for the exact metadata this handle captured.
+     *
+     * <p>The document is the format's native serialization, not a Pangrova projection: a consumer that
+     * speaks the format's protocol must be able to parse it with the format's own parser. Empty means
+     * the connector cannot publish one; callers must never synthesize a document for such a table.</p>
+     */
+    default java.util.Optional<String> declaredFormatMetadataJson() {
+        return java.util.Optional.empty();
+    }
+
+    /** Row mutations must preserve logical row IDs even when the physical file changes. */
+    default boolean requiresStableRowIdentity() { return false; }
+
+    /** Whether this exact snapshot can return protected rows by stable logical identity. */
+    default boolean supportsStableRowTake() { return false; }
+
+    /** Updates are bound to authenticated logical row IDs from the exact selected snapshot. */
+    default boolean supportsStableRowUpdate() { return false; }
+
+    /** Matched rows are the complete physical previous rows selected by the protected predicate. */
+    default DeleteMutationMode plannedDeleteMode() { return DeleteMutationMode.COPY_ON_WRITE; }
+
+    default MergeMutationMode mergeMutationMode() { return MergeMutationMode.COPY_ON_WRITE; }
+
+    /** Exact row identity columns for the ordered-action contract, never inferred from names. */
+    default java.util.List<String> mutationKeyColumns() { return java.util.List.of(); }
 
     /** Returns capabilities declared by the handle; undeclared means unsupported. */
     default TableCapabilities capabilities() {

@@ -51,8 +51,9 @@ class WritePathRoundTripTest {
         assertThat(DmlOperation.fromNativeCode(0)).isEqualTo(DmlOperation.INSERT);
         assertThat(DmlOperation.fromNativeCode(1)).isEqualTo(DmlOperation.OVERWRITE);
         assertThat(DmlOperation.fromNativeCode(2)).isEqualTo(DmlOperation.DELETE);
+        assertThat(DmlOperation.fromNativeCode(3)).isEqualTo(DmlOperation.MERGE);
         assertThatThrownBy(() -> DmlOperation.fromNativeCode(-1)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> DmlOperation.fromNativeCode(3)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> DmlOperation.fromNativeCode(4)).isInstanceOf(IllegalArgumentException.class);
     }
 
     @AfterEach

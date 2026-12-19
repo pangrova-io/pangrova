@@ -4,6 +4,7 @@
 #include "engine/split/ExactSourceIdentity.h"
 #include "engine/velox/connector/PangrovaTableHandle.h"
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
+#include "engine/velox/runtime/NativeEngineLifecycle.h"
 
 #include <folly/futures/Future.h>
 #include <folly/init/Init.h>
@@ -169,6 +170,7 @@ int main(int argc, char** argv) {
     status = 1;
   }
   pg::jni::shutdownVeloxRuntime();
+  pg::jni::NativeEngineLifecycle::instance().finalizeProcess();
   google::protobuf::ShutdownProtobufLibrary();
   return status;
 }

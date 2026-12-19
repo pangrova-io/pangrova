@@ -1,0 +1,293 @@
+package org.pangrova.testing.integration.e2e.speculation;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.E2ETest;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Checks the durable admission of manual and write-time quality reads on a one-slot tenant. */
+@E2ETest
+class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
+    @Test
+    void directoryUsersManageIndependentRulesOnOneSharedTable() throws Exception {
+        try (var processes = new IndependentLocalProcesses()) {
+            processes.enableSecondTenant();
+            try {
+                processes.startCoordinatorAndFirstWorker();
+                processes.createSourceCatalog();
+                processes.startSecondWorker();
+                verifyTenantRules(processes);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Tenant diagnostics: " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void verifyTenantRules(IndependentLocalProcesses processes) throws Exception {
+        String name = "quality_shared_" + UUID.randomUUID().toString().replace("-", "");
+        String table = "spec_catalog.default." + name;
+        processes.command("CREATE TABLE " + table + " (id BIGINT)", ResultProtocol.GRPC_TLS);
+        processes.command("INSERT INTO " + table + " VALUES (1)", ResultProtocol.GRPC_TLS);
+        String create = "CREATE DATA QUALITY RULE positive ON " + table;
+        long localId;
+        long peerId;
+        UUID tableId;
+        try (var first = processes.openJdbc(); var second = processes.openSecondTenantJdbc();
+                var local = first.createStatement(); var peer = second.createStatement()) {
+            try (var rule = local.executeQuery(create + " CHECK (id > 0) SEVERITY ERROR")) {
+                assertThat(rule.next()).isTrue();
+                localId = rule.getLong("rule_id");
+                tableId = UUID.fromString(rule.getString("table_id"));
+            }
+            try (var hidden = peer.executeQuery("SHOW DATA QUALITY RULES ON " + table)) {
+                assertThat(hidden.next()).isFalse();
+            }
+            try (var rule = peer.executeQuery(create + " CHECK (id > 100) SEVERITY ERROR")) {
+                assertThat(rule.next()).isTrue();
+                peerId = rule.getLong("rule_id");
+                assertThat(peerId).isNotEqualTo(localId);
+                assertThat(rule.getString("table_id")).isEqualTo(tableId.toString());
+            }
+            verifyOwnedRule(local, table, localId, true);
+            verifyOwnedRule(peer, table, peerId, false);
+            var write = processes.command("INSERT INTO " + table + " VALUES (2)", ResultProtocol.GRPC_TLS);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> peer.execute("INSERT INTO " + table + " VALUES (3)"))
+                    .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("Write blocked by quality rules");
+            try (var writerConnection = processes.openPeerWriterJdbc();
+                    var writer = writerConnection.createStatement()) {
+                try (var hidden = writer.executeQuery("SHOW DATA QUALITY RULES ON " + table)) {
+                    assertThat(hidden.next()).isFalse();
+                }
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.execute(
+                        "DROP DATA QUALITY RULE positive ON " + table))
+                        .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("No matching quality rule");
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.execute(
+                        "INSERT INTO " + table + " VALUES (4)"))
+                        .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("Write blocked by quality rules")
+                        .hasMessageNotContaining("positive").hasMessageNotContaining("> 100")
+                        .hasMessageNotContaining("rows violate").hasMessageNotContaining("Sample violations");
+            }
+            try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
+                var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+                var snapshot = source.currentSnapshot();
+                try (var rows = org.apache.iceberg.data.IcebergGenerics.read(source)
+                        .useSnapshot(snapshot.snapshotId()).build()) {
+                    assertThat(rows).extracting(row -> row.get(0, Long.class)).containsExactlyInAnyOrder(1L, 2L);
+                }
+                try (var input = source.io().newInputFile(snapshot.manifestListLocation()).newStream()) {
+                    org.slf4j.LoggerFactory.getLogger(IndependentQualityAdmissionE2ETest.class).info(
+                            "event=tenant_rules_verified queryId={} tableId={} local={} peer={} "
+                                    + "snapshot={} manifestSha256={}", write.queryId(), tableId, localId, peerId,
+                            snapshot.snapshotId(),
+                            org.pangrova.common.crypto.Sha256Digests.sha256Hex(input.readAllBytes()));
+                }
+            }
+        }
+        try (var connection = processes.metadataDataSource().getConnection();
+                var query = connection.prepareStatement("""
+                        SELECT r.execution_tenant, r.rule_id, count(*), bool_and(c.passed), bool_or(c.passed)
+                        FROM quality_rules r JOIN quality_check_results c USING (table_id, rule_id)
+                        WHERE r.table_id=? GROUP BY r.execution_tenant, r.rule_id
+                        """)) {
+            query.setObject(1, tableId);
+            var owners = new java.util.HashMap<String, Long>();
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    owners.put(rows.getString(1), rows.getLong(2));
+                    assertThat(rows.getLong(3)).as("manual and write-time checks")
+                            .isEqualTo(rows.getLong(2) == localId ? 2 : 3);
+                    assertThat(rows.getBoolean(4)).isEqualTo(rows.getLong(2) == localId);
+                    assertThat(rows.getBoolean(5)).isEqualTo(rows.getLong(2) == localId);
+                }
+            }
+            assertThat(owners).containsExactlyInAnyOrderEntriesOf(java.util.Map.of(
+                    ProcessSecurityAuthority.TENANT, localId, ProcessSecurityAuthority.SECOND_TENANT, peerId));
+        }
+        verifyRuleRemoval(processes, name, tableId, localId, peerId);
+    }
+
+    private static void verifyRuleRemoval(IndependentLocalProcesses processes, String name, UUID tableId,
+            long localId, long peerId) throws Exception {
+        String table = "spec_catalog.default." + name;
+        String dropId;
+        String writeId;
+        try (var connection = processes.openSecondTenantJdbc(); var peer = connection.createStatement()) {
+            try (var dropped = peer.executeQuery("DROP DATA QUALITY RULE positive ON " + table)) {
+                assertThat(dropped.next()).isTrue();
+                assertThat(dropped.getLong("rule_id")).isEqualTo(peerId);
+                assertThat(dropped.next()).isFalse();
+            }
+            var jdbc = peer.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class);
+            dropId = jdbc.lastAcceptedSubmission().orElseThrow().queryId();
+            try (var remaining = peer.executeQuery("SHOW DATA QUALITY RULES ON " + table)) {
+                assertThat(remaining.next()).isFalse();
+            }
+            peer.execute("INSERT INTO " + table + " VALUES (5)");
+            writeId = jdbc.lastAcceptedSubmission().orElseThrow().queryId();
+        }
+        try (var connection = processes.metadataDataSource().getConnection();
+                var query = connection.prepareStatement("""
+                        SELECT (SELECT count(*) FROM quality_check_results WHERE table_id=? AND rule_id=?),
+                               (SELECT count(*) FROM quality_rules WHERE table_id=? AND rule_id=?),
+                               (SELECT count(*) FROM quality_rules WHERE table_id=? AND rule_id=?)
+                        """)) {
+            query.setObject(1, tableId);
+            query.setLong(2, peerId);
+            query.setObject(3, tableId);
+            query.setLong(4, peerId);
+            query.setObject(5, tableId);
+            query.setLong(6, localId);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).as("previous checks retained").isEqualTo(3);
+                assertThat(rows.getInt(2)).as("retired peer rule").isZero();
+                assertThat(rows.getInt(3)).as("other tenant rule").isOne();
+            }
+        }
+        try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
+            var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+            var snapshot = source.currentSnapshot();
+            try (var rows = org.apache.iceberg.data.IcebergGenerics.read(source)
+                    .useSnapshot(snapshot.snapshotId()).build()) {
+                assertThat(rows).extracting(row -> row.get(0, Long.class)).containsExactlyInAnyOrder(1L, 2L, 5L);
+            }
+            try (var input = source.io().newInputFile(snapshot.manifestListLocation()).newStream()) {
+                org.slf4j.LoggerFactory.getLogger(IndependentQualityAdmissionE2ETest.class).info(
+                        "event=quality_drop_verified drop={} write={} tableId={} rule={} snapshot={} manifestSha256={}",
+                        dropId, writeId, tableId, peerId, snapshot.snapshotId(),
+                        org.pangrova.common.crypto.Sha256Digests.sha256Hex(input.readAllBytes()));
+            }
+        }
+    }
+
+    private static void verifyOwnedRule(java.sql.Statement statement, String table, long id, boolean passed)
+            throws Exception {
+        try (var rules = statement.executeQuery("SHOW DATA QUALITY RULES ON " + table)) {
+            assertThat(rules.next()).isTrue();
+            assertThat(rules.getString("rule_name")).isEqualTo("positive");
+            assertThat(rules.getLong("rule_id")).isEqualTo(id);
+            assertThat(rules.next()).isFalse();
+        }
+        try (var results = statement.executeQuery("RUN DATA QUALITY CHECK ON " + table)) {
+            assertThat(results.next()).isTrue();
+            assertThat(results.getLong("rule_id")).isEqualTo(id);
+            assertThat(results.getBoolean("passed")).isEqualTo(passed);
+            assertThat(results.next()).isFalse();
+        }
+    }
+
+    @Test
+    void qualityReadsShareOneChargedExecutionWithoutSharingItsIdentity() throws Exception {
+        try (var processes = new IndependentLocalProcesses()) {
+            processes.useSingleQuerySlot();
+            try {
+                processes.startCoordinatorAndFirstWorker();
+                processes.createSourceCatalog();
+                processes.startSecondWorker();
+                verifyAdmission(processes);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Quality diagnostics: " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void verifyAdmission(IndependentLocalProcesses processes) throws Exception {
+        var tenants = new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(
+                processes.metadataDataSource());
+        var tenant = tenants.getTenant(ProcessSecurityAuthority.TENANT).orElseThrow();
+        assertThat(tenant.quota().maxConcurrentQueries()).isOne();
+        String name = "quality_slot_" + UUID.randomUUID().toString().replace("-", "");
+        String table = "spec_catalog.default." + name;
+        processes.command("CREATE TABLE " + table + " (id BIGINT)", ResultProtocol.GRPC_TLS);
+        processes.command("INSERT INTO " + table + " VALUES (7),(-1)", ResultProtocol.GRPC_TLS);
+        observeReadAdmissions(processes);
+        String manual;
+        long ruleId;
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            try (var rule = sql.executeQuery("CREATE DATA QUALITY RULE positive ON " + table
+                    + " CHECK (id > 0) SEVERITY WARNING")) {
+                assertThat(rule.next()).isTrue();
+                ruleId = rule.getLong("rule_id");
+            }
+            try (var results = sql.executeQuery("RUN DATA QUALITY CHECK ON " + table)) {
+                assertThat(results.next()).isTrue();
+                assertThat(results.getLong("rule_id")).isEqualTo(ruleId);
+                assertThat(results.getLong("total_rows")).isEqualTo(2);
+                assertThat(results.getLong("failed_rows")).isOne();
+                assertThat(results.getBoolean("passed")).isFalse();
+                assertThat(results.next()).isFalse();
+            }
+            manual = sql.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class)
+                    .lastAcceptedSubmission().orElseThrow().queryId();
+        }
+        awaitRetirement(processes);
+        var write = processes.command("INSERT INTO " + table + " VALUES (8)", ResultProtocol.GRPC_TLS);
+        awaitRetirement(processes);
+        try (var connection = processes.metadataDataSource().getConnection();
+                var query = connection.prepareStatement("""
+                        SELECT parent_id, count(DISTINCT child_id), min(active_count), max(active_count),
+                               bool_and(exact_owner) FROM quality_admissions GROUP BY parent_id
+                        """); var rows = query.executeQuery()) {
+            List<String> parents = new ArrayList<>();
+            while (rows.next()) {
+                parents.add(rows.getString(1));
+                assertThat(rows.getInt(2)).as("distinct counts and samples").isEqualTo(2);
+                assertThat(rows.getInt(3)).isOne();
+                assertThat(rows.getInt(4)).isOne();
+                assertThat(rows.getBoolean(5)).isTrue();
+            }
+            assertThat(parents).containsExactlyInAnyOrder(manual, write.queryId());
+        }
+        try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
+            var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+            var snapshot = source.currentSnapshot();
+            try (var rows = org.apache.iceberg.data.IcebergGenerics.read(source)
+                    .useSnapshot(snapshot.snapshotId()).build()) {
+                assertThat(rows).extracting(row -> row.get(0, Long.class)).containsExactlyInAnyOrder(7L, -1L, 8L);
+            }
+            try (var input = source.io().newInputFile(snapshot.manifestListLocation()).newStream()) {
+                org.slf4j.LoggerFactory.getLogger(IndependentQualityAdmissionE2ETest.class).info(
+                        "event=single_slot_quality_verified manual={} write={} ruleId={} snapshot={} manifestSha256={}",
+                        manual, write.queryId(), ruleId, snapshot.snapshotId(),
+                        org.pangrova.common.crypto.Sha256Digests.sha256Hex(input.readAllBytes()));
+            }
+        }
+    }
+
+    private static void awaitRetirement(IndependentLocalProcesses processes) {
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30))
+                .untilAsserted(() -> assertThat(processes.activeTenantReservations()).isZero());
+    }
+
+    private static void observeReadAdmissions(IndependentLocalProcesses processes) throws Exception {
+        try (var connection = processes.metadataDataSource().getConnection();
+                var statement = connection.createStatement()) {
+            statement.execute("""
+                    CREATE TABLE quality_admissions(parent_id text, child_id text, active_count int, exact_owner boolean);
+                    CREATE FUNCTION observe_quality_reader() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        INSERT INTO quality_admissions
+                        SELECT a.execution_id, NEW.execution_id, s.active_count,
+                               a.fencing_token=NEW.quality_parent_token AND a.owner_id=NEW.owner_id
+                               AND a.owner_incarnation=NEW.owner_incarnation AND q.execution_bound
+                        FROM execution_anchor a JOIN tenant_concurrency_queries q ON q.query_id=a.execution_id
+                        JOIN tenant_concurrency_slots s USING (tenant_id)
+                        WHERE a.execution_id=NEW.quality_parent_id;
+                        RETURN NEW;
+                    END;
+                    $$;
+                    CREATE TRIGGER observe_quality_reader AFTER INSERT ON execution_anchor
+                    FOR EACH ROW WHEN (NEW.quality_parent_id IS NOT NULL) EXECUTE FUNCTION observe_quality_reader()
+                    """);
+        }
+    }
+}

@@ -13,11 +13,6 @@ public record CreateViewStatement(
         boolean orReplace,
         String viewSql) implements Statement {
 
-    /** Backward-compatible constructor without orReplace. */
-    public CreateViewStatement(Identifier viewName, boolean ifNotExists, String viewSql) {
-        this(viewName, ifNotExists, false, viewSql);
-    }
-
     @Override
     public StatementType type() {
         return StatementType.CREATE_VIEW;

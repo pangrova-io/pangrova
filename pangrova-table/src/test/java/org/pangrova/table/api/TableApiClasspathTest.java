@@ -49,13 +49,13 @@ class TableApiClasspathTest {
             assertThat(java.util.Collections.list(loader.getResources(
                     "META-INF/maven/org.pangrova/" + artifact + "/pom.properties"))).isEmpty();
         }
+        // Jackson is allowed as a transitive dependency via pangrova-common.
         for (String name : List.of(
                 "org.pangrova.metadata.catalog.registry.CatalogRegistry",
                 "org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore",
                 "org.pangrova.security.authorization.deferred.DeferredAuthorization",
                 "org.pangrova.protocol.v2.TaskRequest",
                 "org.apache.arrow.vector.VectorSchemaRoot",
-                "com.fasterxml.jackson.databind.ObjectMapper",
                 "org.apache.calcite.rel.type.RelDataType",
                 "org.postgresql.Driver")) {
             assertThatThrownBy(() -> Class.forName(name, false, loader))

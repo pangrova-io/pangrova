@@ -35,6 +35,8 @@ namespace pangrova::memory { class ColumnarMemoryPool; }
 
 namespace pangrova::lance {
 
+class LanceSelectedPartitionReader;
+
 class LanceBatchReader {
  public:
   // Construct a reader for a Lance file.
@@ -54,6 +56,13 @@ class LanceBatchReader {
       const std::string& storageBinding,
       const std::string& fileScanDetail,
       uint64_t physicalFileSize);
+
+  // Selected, already owned cursor and its exact immutable physical projection.
+  // It is deliberately separate from the ordinary FileDetail constructor;
+  // no ordinary reader, route fallback or task admission can be selected here.
+  LanceBatchReader(facebook::velox::memory::MemoryPool* pool,
+      const facebook::velox::RowTypePtr& exactPhysicalType,
+      std::unique_ptr<LanceSelectedPartitionReader> selectedCursor);
 
   ~LanceBatchReader();
 
@@ -92,6 +101,7 @@ class LanceBatchReader {
     void operator()(LanceCReader* reader) const noexcept;
   };
   std::unique_ptr<LanceCReader, ReaderDeleter> lance_reader_handle_;
+  std::unique_ptr<LanceSelectedPartitionReader> selected_cursor_;
   facebook::velox::memory::MemoryPool* pool_;
   facebook::velox::RowTypePtr output_type_;
   std::shared_ptr<memory::ColumnarMemoryPool> columnar_pool_;

@@ -40,6 +40,7 @@ import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder;
 import org.pangrova.planner.substrait.SubstraitConverter;
 import org.pangrova.planner.substrait.SubstraitPlanSerializer;
+import org.pangrova.coordinator.materialization.contract.PinnedEmptySourceRead;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -76,7 +77,7 @@ class EmptyMaterializationSourceSdkIntegrationTest {
     @TempDir Path warehouse;
 
     @Test
-    void ordinarySelectedEmptyReadSurvivesFirstCommitButNativeMaterializationRequiresAnExactSelector() throws Exception {
+    void materializationRequiresTheSameEmptySelectionAcrossTheFirstCommit() throws Exception {
         try (var sdk = open()) {
             sdk.createNamespace(Namespace.of("db"));
             Table table = sdk.createTable(TableIdentifier.of("db", "events"),
@@ -89,6 +90,7 @@ class EmptyMaterializationSourceSdkIntegrationTest {
                         Map.of("type", "hadoop", "warehouse", warehouse.toString()), "", Set.of(TENANT.value())));
                 var metadata = new CatalogMetadata(registry, null, null, null);
                 var authority = authority();
+                String originalIdentity;
                 var lifetime = lifetime();
                 metadata.beginQuery(lifetime.metadataSession());
                 try {
@@ -97,12 +99,24 @@ class EmptyMaterializationSourceSdkIntegrationTest {
                     var planned = compiler.compileDefinitionQuery(SQL);
                     var binding = planned.splitSources().get(0).readBinding().orElseThrow();
                     assertThat(binding.state()).isEqualTo(ReadSnapshotState.EMPTY);
+                    originalIdentity = binding.sourceIdentity();
                     assertThat(binding.statistics().rowCount()).isZero();
                     var planner = new CoordinatorMaterializationPlanner(compiler, actor, registry,
                             new DynamicTablePublicationFixtures.InMemoryCatalog(), TENANT, authority);
                     for (MaterializationKind kind : MaterializationKind.values()) {
-                        assertThatThrownBy(() -> planner.plan(request(kind)))
-                                .isInstanceOf(MaterializationException.class).hasMessageContaining("exact empty-source selection");
+                        var vector = planner.plan(request(kind)).sourceVector();
+                        assertThat(vector.snapshots().values()).singleElement().satisfies(snapshot ->
+                                assertThat(snapshot.snapshotToken()).isEqualTo("empty:" + binding.sourceIdentity()));
+                    }
+                    var selection = new QuerySession.SourceSelection(Map.of(), Map.of(),
+                            Map.of("lake.db.events", binding.sourceIdentity()));
+                    var internal = actor.withInternalMaterializationExecution();
+                    PinnedEmptySourceRead.verifyEmptySources(internal.withSourceSelection(selection), planned);
+                    for (var changed : java.util.List.of(Map.of("lake.db.events", "different"),
+                            Map.of("lake.db.other", binding.sourceIdentity()))) {
+                        var invalid = internal.withSourceSelection(new QuerySession.SourceSelection(Map.of(), Map.of(), changed));
+                        assertThatThrownBy(() -> PinnedEmptySourceRead.verifyEmptySources(invalid, planned))
+                                .isInstanceOf(MaterializationException.class);
                     }
                     append(table);
                     assertThat(table.currentSnapshot()).isNotNull();
@@ -112,7 +126,8 @@ class EmptyMaterializationSourceSdkIntegrationTest {
                 } finally {
                     closeQuery(metadata, lifetime);
                 }
-                verifyNewNonemptySelection(registry, metadata, authority, table.currentSnapshot().snapshotId());
+                verifyNewNonemptySelection(registry, metadata, authority, table.currentSnapshot().snapshotId(),
+                        originalIdentity);
             } finally {
                 registry.shutdown();
             }
@@ -126,12 +141,18 @@ class EmptyMaterializationSourceSdkIntegrationTest {
     }
 
     private static void verifyNewNonemptySelection(CatalogRegistry registry, CatalogMetadata metadata,
-            DynamicRbacAccessControl authority, long snapshot) {
+            DynamicRbacAccessControl authority, long snapshot, String originalIdentity) {
         var lifetime = lifetime();
         metadata.beginQuery(lifetime.metadataSession());
         try {
             var actor = actor(lifetime);
-            var planner = new CoordinatorMaterializationPlanner(compiler(metadata, registry, actor), actor, registry,
+            var compiler = compiler(metadata, registry, actor);
+            var rebound = compiler.compileDefinitionQuery(SQL);
+            var internal = actor.withInternalMaterializationExecution().withSourceSelection(
+                    new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of("lake.db.events", originalIdentity)));
+            assertThatThrownBy(() -> PinnedEmptySourceRead.verifyEmptySources(internal, rebound))
+                    .isInstanceOf(MaterializationException.class).hasMessageContaining("selection changed");
+            var planner = new CoordinatorMaterializationPlanner(compiler, actor, registry,
                     new DynamicTablePublicationFixtures.InMemoryCatalog(), TENANT, authority);
             var planned = planner.plan(request(MaterializationKind.DYNAMIC_TABLE));
             assertThat(planned.sourceVector().snapshots().values()).singleElement().satisfies(selected -> {
@@ -157,7 +178,10 @@ class EmptyMaterializationSourceSdkIntegrationTest {
 
     private static QuerySession actor(TestConnectorQuery lifetime) {
         return new QuerySession(lifetime.authority().queryId(), PROPERTIES, READER, TENANT.value(), Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture()).withQueryAuthority(lifetime.authority());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(lifetime.authority());
     }
 
     private static void closeQuery(CatalogMetadata metadata, TestConnectorQuery lifetime) {

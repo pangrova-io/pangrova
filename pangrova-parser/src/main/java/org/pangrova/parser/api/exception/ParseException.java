@@ -2,7 +2,7 @@ package org.pangrova.parser.api.exception;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
-import org.pangrova.parser.api.ast.SourceLocation;
+import org.pangrova.parser.api.diagnostic.SourceLocation;
 
 /**
  * Parse error carrying the exact source position (line and column).

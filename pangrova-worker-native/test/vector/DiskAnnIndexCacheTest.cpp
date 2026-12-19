@@ -23,14 +23,14 @@ namespace {
 class DiskAnnIndexCacheTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    if (pangrova::artifact::ParsedArtifactCache::instance().enabled()) {
-      pangrova::artifact::ParsedArtifactCache::instance().shutdown();
+    if (pangrova::resource::ParsedArtifactCache::instance().enabled()) {
+      pangrova::resource::ParsedArtifactCache::instance().shutdown();
     }
   }
 
   void TearDown() override {
-    if (pangrova::artifact::ParsedArtifactCache::instance().enabled()) {
-      pangrova::artifact::ParsedArtifactCache::instance().shutdown();
+    if (pangrova::resource::ParsedArtifactCache::instance().enabled()) {
+      pangrova::resource::ParsedArtifactCache::instance().shutdown();
     }
   }
 
@@ -65,13 +65,13 @@ TEST_F(DiskAnnIndexCacheTest, RejectsGraphBeforeLoadWhenResidentQuotaIsTooSmall)
   auto graph = buildGraph("quota.graph");
   const uint64_t required = declaredBytes(graph);
   ASSERT_GT(required, 1);
-  pangrova::artifact::ParsedArtifactCache::instance().configure(required - 1);
+  pangrova::resource::ParsedArtifactCache::instance().configure(required - 1);
 
   EXPECT_EQ(
       DiskAnnIndexCache::instance().getOrLoad(graph.string(), 4), nullptr);
-  EXPECT_EQ(pangrova::artifact::ParsedArtifactCache::instance().size(), 0);
-  EXPECT_EQ(pangrova::artifact::ParsedArtifactCache::instance().usedBytes(), 0);
-  EXPECT_EQ(pangrova::artifact::ParsedArtifactCache::instance().reservedBytes(), 0);
+  EXPECT_EQ(pangrova::resource::ParsedArtifactCache::instance().size(), 0);
+  EXPECT_EQ(pangrova::resource::ParsedArtifactCache::instance().usedBytes(), 0);
+  EXPECT_EQ(pangrova::resource::ParsedArtifactCache::instance().reservedBytes(), 0);
 }
 
 TEST_F(DiskAnnIndexCacheTest, NeverEvictsPinnedGraphToAdmitAnotherGraph) {
@@ -79,22 +79,22 @@ TEST_F(DiskAnnIndexCacheTest, NeverEvictsPinnedGraphToAdmitAnotherGraph) {
   auto second_graph = buildGraph("second.graph", 10);
   const uint64_t capacity = std::max(
       declaredBytes(first_graph), declaredBytes(second_graph));
-  pangrova::artifact::ParsedArtifactCache::instance().configure(capacity);
+  pangrova::resource::ParsedArtifactCache::instance().configure(capacity);
 
   auto pinned = DiskAnnIndexCache::instance().getOrLoad(first_graph.string(), 4);
   ASSERT_NE(pinned, nullptr);
   EXPECT_EQ(
       DiskAnnIndexCache::instance().getOrLoad(second_graph.string(), 4), nullptr);
-  EXPECT_EQ(pangrova::artifact::ParsedArtifactCache::instance().size(), 1);
+  EXPECT_EQ(pangrova::resource::ParsedArtifactCache::instance().size(), 1);
 
   pinned.reset();
   auto replacement =
       DiskAnnIndexCache::instance().getOrLoad(second_graph.string(), 4);
   ASSERT_NE(replacement, nullptr);
-  EXPECT_EQ(pangrova::artifact::ParsedArtifactCache::instance().size(), 1);
+  EXPECT_EQ(pangrova::resource::ParsedArtifactCache::instance().size(), 1);
   EXPECT_LE(
-      pangrova::artifact::ParsedArtifactCache::instance().usedBytes(),
-      pangrova::artifact::ParsedArtifactCache::instance().capacityBytes());
+      pangrova::resource::ParsedArtifactCache::instance().usedBytes(),
+      pangrova::resource::ParsedArtifactCache::instance().capacityBytes());
 }
 
 TEST_F(DiskAnnIndexCacheTest, SharesResidentQuotaWithBm25CorpusStats) {
@@ -107,7 +107,7 @@ TEST_F(DiskAnnIndexCacheTest, SharesResidentQuotaWithBm25CorpusStats) {
   ASSERT_GT(graph_bytes, 0u);
   ASSERT_GT(stats_bytes, graph_bytes);
 
-  auto& parsed = artifact::ParsedArtifactCache::instance();
+  auto& parsed = resource::ParsedArtifactCache::instance();
   auto& graphs = DiskAnnIndexCache::instance();
   auto& corpus = text::bm25::Bm25CorpusStatsCache::instance();
   // Both formats fit alone but cannot occupy the shared quota together.
@@ -144,7 +144,7 @@ TEST_F(DiskAnnIndexCacheTest, SharesResidentQuotaWithBm25CorpusStats) {
 
 TEST_F(DiskAnnIndexCacheTest, CoalescesConcurrentLoadsForTheSameGraph) {
   auto graph = buildGraph("coalesced.graph");
-  pangrova::artifact::ParsedArtifactCache::instance().configure(declaredBytes(graph));
+  pangrova::resource::ParsedArtifactCache::instance().configure(declaredBytes(graph));
   constexpr size_t kThreads = 12;
   std::barrier start(static_cast<std::ptrdiff_t>(kThreads));
   std::array<std::shared_ptr<VamanaIndex>, kThreads> results;
@@ -165,8 +165,8 @@ TEST_F(DiskAnnIndexCacheTest, CoalescesConcurrentLoadsForTheSameGraph) {
   for (const auto& result : results) {
     EXPECT_EQ(result.get(), results.front().get());
   }
-  EXPECT_EQ(pangrova::artifact::ParsedArtifactCache::instance().size(), 1);
-  EXPECT_EQ(pangrova::artifact::ParsedArtifactCache::instance().reservedBytes(), 0);
+  EXPECT_EQ(pangrova::resource::ParsedArtifactCache::instance().size(), 1);
+  EXPECT_EQ(pangrova::resource::ParsedArtifactCache::instance().reservedBytes(), 0);
 }
 
 TEST_F(DiskAnnIndexCacheTest, UnderstatedHeaderCannotEscapeReservation) {
@@ -179,12 +179,12 @@ TEST_F(DiskAnnIndexCacheTest, UnderstatedHeaderCannotEscapeReservation) {
     output.write(one.data(), static_cast<std::streamsize>(one.size()));
     ASSERT_TRUE(output.good());
   }
-  pangrova::artifact::ParsedArtifactCache::instance().configure(1024 * 1024);
+  pangrova::resource::ParsedArtifactCache::instance().configure(1024 * 1024);
 
   EXPECT_EQ(
       DiskAnnIndexCache::instance().getOrLoad(graph.string(), 4), nullptr);
-  EXPECT_EQ(pangrova::artifact::ParsedArtifactCache::instance().usedBytes(), 0);
-  EXPECT_EQ(pangrova::artifact::ParsedArtifactCache::instance().reservedBytes(), 0);
+  EXPECT_EQ(pangrova::resource::ParsedArtifactCache::instance().usedBytes(), 0);
+  EXPECT_EQ(pangrova::resource::ParsedArtifactCache::instance().reservedBytes(), 0);
 }
 
 }  // namespace

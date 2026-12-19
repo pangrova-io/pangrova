@@ -3,9 +3,12 @@ package org.pangrova.planner.sqlnode;
 import org.pangrova.parser.api.enums.BinaryExpressionOperator;
 import org.pangrova.parser.api.enums.WindowFrameType;
 import org.pangrova.parser.api.ast.Expression;
+import org.pangrova.parser.api.ast.expression.DefaultValueExpression;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.LiteralValue;
+import org.pangrova.parser.api.ast.NamedWindow;
+import org.pangrova.parser.api.ast.SortItem;
 import org.pangrova.parser.api.ast.WindowSpec;
 import org.pangrova.parser.api.ast.expression.ArrayConstructor;
 import org.pangrova.parser.api.ast.expression.BinaryExpression;
@@ -78,6 +81,7 @@ final class ExpressionToSqlNodeConverter {
     private Map<Class<? extends Expression>, Function<Expression, SqlNode>> buildExprDispatch() {
         return Map.ofEntries(
                 entry(Literal.class, e -> convertLiteral((Literal) e)),
+                entry(DefaultValueExpression.class, e -> SqlStdOperatorTable.DEFAULT.createCall(POS)),
                 entry(Identifier.class, e -> id((Identifier) e)),
                 entry(BinaryExpression.class, e -> convertBinary((BinaryExpression) e)),
                 entry(FunctionCall.class, e -> convertFunctionCall((FunctionCall) e)),
@@ -118,23 +122,28 @@ final class ExpressionToSqlNodeConverter {
 
     // ── Literals ──
 
-    private final Map<Class<? extends LiteralValue>, Function<LiteralValue, SqlNode>> literalDispatch = Map.of(
-            LiteralValue.NullValue.class, v -> SqlLiteral.createNull(POS),
-            LiteralValue.IntegerValue.class, v ->
-                    SqlLiteral.createExactNumeric(String.valueOf(((LiteralValue.IntegerValue) v).value()), POS),
-            LiteralValue.DecimalValue.class, v ->
-                    DecimalLiteralSqlNodes.exact(((LiteralValue.DecimalValue) v).value()),
-            LiteralValue.StringValue.class,
-                    v -> SqlLiteral.createCharString(((LiteralValue.StringValue) v).value(), POS),
-            LiteralValue.DateValue.class, v -> TemporalLiteralSqlNodes.date((LiteralValue.DateValue) v),
-            LiteralValue.UuidValue.class, v -> SqlLiteral.createUuid(((LiteralValue.UuidValue) v).value(), POS),
-            LiteralValue.TimestampValue.class, v ->
-                    TemporalLiteralSqlNodes.timestamp((LiteralValue.TimestampValue) v),
-            LiteralValue.BooleanValue.class,
-                    v -> SqlLiteral.createBoolean(((LiteralValue.BooleanValue) v).value(), POS),
-            LiteralValue.IntervalValue.class, v -> convertIntervalLiteral((LiteralValue.IntervalValue) v),
-            LiteralValue.BinaryHexValue.class, v -> SqlLiteral.createBinaryString(
-                    ((LiteralValue.BinaryHexValue) v).hexDigits(), POS)
+    private final Map<Class<? extends LiteralValue>, Function<LiteralValue, SqlNode>> literalDispatch =
+            Map.ofEntries(
+            Map.entry(LiteralValue.NullValue.class, v -> SqlLiteral.createNull(POS)),
+            Map.entry(LiteralValue.IntegerValue.class, v ->
+                    SqlLiteral.createExactNumeric(String.valueOf(((LiteralValue.IntegerValue) v).value()), POS)),
+            Map.entry(LiteralValue.DecimalValue.class, v ->
+                    DecimalLiteralSqlNodes.exact(((LiteralValue.DecimalValue) v).value())),
+            Map.entry(LiteralValue.StringValue.class,
+                    v -> SqlLiteral.createCharString(((LiteralValue.StringValue) v).value(), POS)),
+            Map.entry(LiteralValue.DateValue.class, v -> TemporalLiteralSqlNodes.date((LiteralValue.DateValue) v)),
+            Map.entry(LiteralValue.TimeValue.class, v -> TemporalLiteralSqlNodes.time((LiteralValue.TimeValue) v)),
+            Map.entry(LiteralValue.UuidValue.class, v ->
+                    SqlLiteral.createUuid(((LiteralValue.UuidValue) v).value(), POS)),
+            Map.entry(LiteralValue.TimestampValue.class, v ->
+                    TemporalLiteralSqlNodes.timestamp((LiteralValue.TimestampValue) v)),
+            Map.entry(LiteralValue.TimestampWithTimeZoneValue.class, v ->
+                    TemporalLiteralSqlNodes.timestampWithTimeZone((LiteralValue.TimestampWithTimeZoneValue) v)),
+            Map.entry(LiteralValue.BooleanValue.class,
+                    v -> SqlLiteral.createBoolean(((LiteralValue.BooleanValue) v).value(), POS)),
+            Map.entry(LiteralValue.IntervalValue.class, v -> convertIntervalLiteral((LiteralValue.IntervalValue) v)),
+            Map.entry(LiteralValue.BinaryHexValue.class, v -> SqlLiteral.createBinaryString(
+                    ((LiteralValue.BinaryHexValue) v).hexDigits(), POS))
     );
 
     private SqlNode convertLiteral(Literal lit) {
@@ -196,7 +205,7 @@ final class ExpressionToSqlNodeConverter {
     }
 
     private SqlNode convertWindowedFunctionCall(WindowedFunctionCall wf) {
-        SqlNode fn = convertFunctionCall(new FunctionCall(wf.name(), wf.arguments(), wf.distinct()));
+        SqlNode fn = convertFunctionCall(new FunctionCall(wf.name(), wf.arguments(), wf.distinct(), Optional.empty()));
         return buildOverCall(fn, wf.window());
     }
 
@@ -257,23 +266,31 @@ final class ExpressionToSqlNodeConverter {
     // ── Window ──
 
     SqlNode buildOverCall(SqlNode agg, WindowSpec window) {
-        SqlNodeList partitionList = window.partitionBy().isEmpty() ? SqlNodeList.EMPTY
-                : new SqlNodeList(window.partitionBy().stream().map(this::convert).toList(), POS);
-        SqlNodeList orderList = window.orderBy().isEmpty() ? SqlNodeList.EMPTY
-                : parent.convertOrderBy(window.orderBy());
+        SqlNode specification = window.windowName().isPresent()
+                ? new SqlIdentifier(window.windowName().get(), POS)
+                : buildWindow(null, window.partitionBy(), window.orderBy(), window.frame());
+        return SqlStdOperatorTable.OVER.createCall(POS, agg, specification);
+    }
+
+    SqlNode convertWindowDeclaration(NamedWindow window) {
+        return buildWindow(new SqlIdentifier(window.name(), POS),
+                window.partitionBy(), window.orderBy(), window.frame());
+    }
+
+    private SqlWindow buildWindow(SqlIdentifier declarationName, List<Expression> partitionBy,
+            List<SortItem> orderBy, Optional<WindowSpec.WindowFrame> frame) {
+        SqlNodeList partitionList = partitionBy.isEmpty() ? SqlNodeList.EMPTY
+                : new SqlNodeList(partitionBy.stream().map(this::convert).toList(), POS);
+        SqlNodeList orderList = orderBy.isEmpty() ? SqlNodeList.EMPTY : parent.convertOrderBy(orderBy);
         SqlNode lowerBound = null;
         SqlNode upperBound = null;
-        if (window.frame().isPresent()) {
-            WindowSpec.WindowFrame frame = window.frame().get();
-            lowerBound = convertFrameBound(frame.lowerBound());
-            upperBound = convertFrameBound(frame.upperBound());
+        if (frame.isPresent()) {
+            lowerBound = convertFrameBound(frame.get().lowerBound());
+            upperBound = convertFrameBound(frame.get().upperBound());
         }
-        SqlWindow sqlWindow = SqlWindow.create(
-                null, null, partitionList, orderList, SqlLiteral.createBoolean(
-                        window.frame().map(frame -> frame.frameType() == WindowFrameType.ROWS)
-                                .orElse(false), POS),
+        return SqlWindow.create(declarationName, null, partitionList, orderList, SqlLiteral.createBoolean(
+                frame.map(value -> value.frameType() == WindowFrameType.ROWS).orElse(false), POS),
                 lowerBound, upperBound, null, POS);
-        return SqlStdOperatorTable.OVER.createCall(POS, agg, sqlWindow);
     }
 
     private SqlNode convertFrameBound(WindowSpec.FrameBound bound) {
@@ -322,7 +339,7 @@ final class ExpressionToSqlNodeConverter {
 
     private SqlNode convertCast(CastExpression cast) {
         SqlNode operand = convert(cast.operand());
-        SqlDataTypeSpec typeSpec = mapCastType(cast.targetType());
+        SqlDataTypeSpec typeSpec = DataTypeSqlNodes.castSpec(cast.targetType());
         return SqlStdOperatorTable.CAST.createCall(POS, operand, typeSpec);
     }
 
@@ -454,60 +471,6 @@ final class ExpressionToSqlNodeConverter {
     }
 
     // ── Type mapping ──
-
-    private static SqlDataTypeSpec mapCastType(String typeName) {
-        if (typeName.startsWith("ARRAY(") && typeName.endsWith(")")) {
-            SqlDataTypeSpec element = mapCastType(typeName.substring(6, typeName.length() - 1));
-            return new SqlDataTypeSpec(new org.apache.calcite.sql.SqlCollectionTypeNameSpec(
-                    element.getTypeNameSpec(), SqlTypeName.ARRAY, POS), POS);
-        }
-        // Parameterized types: DECIMAL(p,s), NUMERIC(p,s), VARCHAR(n)
-        int parenIdx = typeName.indexOf('(');
-        String baseName = parenIdx >= 0 ? typeName.substring(0, parenIdx) : typeName;
-        int precision = -1;
-        int scale = -1;
-        boolean scaleSpecified = false;
-        if (parenIdx >= 0) {
-            String params = typeName.substring(parenIdx + 1, typeName.length() - 1);
-            String[] parts = params.split(",");
-            precision = Integer.parseInt(parts[0].trim());
-            if (parts.length > 1) {
-                scale = Integer.parseInt(parts[1].trim());
-                scaleSpecified = true;
-            }
-        }
-        if (baseName.equals("TIMESTAMP_NS")) {
-            precision = 9;
-        }
-        SqlTypeName sqlType = switch (baseName) {
-            case "BIGINT" -> SqlTypeName.BIGINT;
-            case "INT", "INTEGER" -> SqlTypeName.INTEGER;
-            case "SMALLINT" -> SqlTypeName.SMALLINT;
-            case "TINYINT" -> SqlTypeName.TINYINT;
-            case "VARCHAR", "STRING" -> SqlTypeName.VARCHAR;
-            case "DOUBLE" -> SqlTypeName.DOUBLE;
-            case "FLOAT" -> SqlTypeName.FLOAT;
-            case "BOOLEAN" -> SqlTypeName.BOOLEAN;
-            case "DATE" -> SqlTypeName.DATE;
-            case "UUID" -> SqlTypeName.UUID;
-            case "TIMESTAMP" -> SqlTypeName.TIMESTAMP;
-            case "DECIMAL", "NUMERIC" -> SqlTypeName.DECIMAL;
-            case "BINARY", "VARBINARY", "VARIANT" -> SqlTypeName.VARBINARY;
-            case "TIMESTAMP_NS" -> SqlTypeName.TIMESTAMP;
-            case "GEOMETRY", "GEOGRAPHY" -> SqlTypeName.VARBINARY;
-            case "TIME" -> SqlTypeName.TIME;
-            default -> throw new IllegalArgumentException("Unsupported CAST type: " + typeName);
-        };
-        SqlBasicTypeNameSpec spec;
-        if (precision < 0) {
-            spec = new SqlBasicTypeNameSpec(sqlType, POS);
-        } else if (scaleSpecified) {
-            spec = new SqlBasicTypeNameSpec(sqlType, precision, scale, POS);
-        } else {
-            spec = new SqlBasicTypeNameSpec(sqlType, precision, POS);
-        }
-        return new SqlDataTypeSpec(spec, POS);
-    }
 
     // ── Operator mapping ──
 

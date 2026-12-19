@@ -242,10 +242,12 @@ configure_asan_velox() {
   # several gigabytes and exhausts the runner before Pangrova can link.
   # Velox gives the environment selector precedence over CMake cache variables.
   # Use the bundled resolver so the matching Arrow patch target exists.
+  "${PANGROVA_FUNCTION_CONTRACT_PYTHON:-python3}" "$ASAN_SCRIPT_DIR/materialize-velox-patch.py" \
+    "$ASAN_VELOX_BUILD_DIR/pangrova-velox-runtime.patch"
   Arrow_SOURCE=BUNDLED cmake -S "$VELOX_HOME" -B "$ASAN_VELOX_BUILD_DIR" -GNinja $CMAKE_LAUNCHER_FLAGS \
     -DPANGROVA_FUNCTION_SELECTION_TOOLS="$ASAN_SCRIPT_DIR/../../pangrova-protocol/tools/function-contracts" \
     -DPANGROVA_FUNCTION_SELECTION_DECLARATION="$ASAN_SCRIPT_DIR/../../pangrova-protocol/src/main/resources/function-contracts/execution-selection.json" \
-    -DPANGROVA_FUNCTION_SDK_PATCH_FILE="$ASAN_SCRIPT_DIR/../patches/velox-function-metadata-snapshot.patch" \
+    -DPANGROVA_FUNCTION_SDK_PATCH_FILE="$ASAN_VELOX_BUILD_DIR/pangrova-velox-runtime.patch" \
     -DPython3_EXECUTABLE="${PANGROVA_FUNCTION_CONTRACT_PYTHON:-python3}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_FLAGS="$ASAN_FLAGS" \

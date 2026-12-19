@@ -79,7 +79,10 @@ class SecurityBootstrapGrantsTest extends ContainerTestBase {
                     org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
         try {
             bootstrap.start();
-            var session = new QuerySession("profile-show", Map.of(), user("alice", Set.of()), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+            var session = new QuerySession("profile-show", Map.of(), user("alice", Set.of()), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             var execution = new StatementExecutionContext(null, session.queryId(), session);
             var task = new ShowStorageProfilesTask(registry, bootstrap.accessControl());
             var show = new ShowStorageProfilesStatement();
@@ -160,6 +163,21 @@ class SecurityBootstrapGrantsTest extends ContainerTestBase {
             first.shutdown();
             second.shutdown();
         }
+    }
+
+    @Test
+    void missingGrantColumnPreventsStartupOnAnEmptyAuthority() throws Exception {
+        var source = SharedPostgresContainer.migratedDataSource("rbac_startup_column");
+        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("ALTER TABLE security_grants RENAME COLUMN granted_at TO missing_granted_at");
+        }
+        var bootstrap = new SecurityBootstrap(config(), source,
+                org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
+                org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
+        assertThatThrownBy(bootstrap::start).isInstanceOf(BootstrapFailedException.class)
+                .hasRootCauseInstanceOf(java.sql.SQLException.class);
+        assertThat(bootstrap.isHealthy()).isFalse();
+        assertThat(bootstrap.accessControl()).isNull();
     }
 
     @Test

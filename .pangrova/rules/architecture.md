@@ -37,6 +37,41 @@ through third-party artifacts. Contract all
 candidate groups of one batch in a single precheck, and state the cut edges, the
 owner of each contract and state, and the recheck result.
 
+## Durable State Budget
+
+The schema-migrations bundle owns the one reviewed
+[physical state catalog](../../pangrova-schema-migrations/src/main/resources/META-INF/pangrova/persistence-state.tsv).
+It describes installed PostgreSQL relations, their business-domain owner and
+their disposition. It is architecture evidence, not a runtime registry or
+permission to drop historical state. The migration ledger, not this catalog,
+owns immutable migration bytes. A fresh database test applies both canonical
+migration streams and compares every non-system table and view against the
+catalog, including relations in newly introduced schemas.
+
+Do not add a durable relation, provider-private duplicate, or another domain
+scheduler merely to implement a new capability. A proposed state change must
+identify its single authoritative domain and existing transaction contract;
+explain why an official format SDK, an immutable object manifest, an existing
+generic owner, or rebuildable in-memory/cache state is insufficient; state
+the active/historical cardinality and hot-path I/O budget (PostgreSQL bytes,
+WAL bytes and transactions per publication/generation, lock wait and latency);
+and demonstrate migration, retention, independent reopen, physical I/O and
+recovery on the affected real execution path. Review
+the proposed change explicitly and update the catalog, migration, owners and
+verification together. Merely adding a catalog row is not an approval.
+
+Keep the PostgreSQL hot path limited to current identity/head, atomic
+publication, active execution, leases, durable offsets and governance
+decisions. Preserve all existing transaction, retention and access semantics.
+Large immutable member sets, receipts and split pages belong in object
+manifests once their exact ownership and recovery are proven. Derived
+statistics and projections must be rebuildable from authoritative metadata.
+Export settled historical telemetry through its durable delivery boundary;
+training, model evaluation and model lifecycle management are external.
+A legacy or offload disposition is a reviewed direction, not a claim that the
+relation is unneeded or may be removed today: prove the replacement, verify
+historical records and dependent consumers, then use an approved migration.
+
 ## Module Families
 
 Leaf artifacts are `<family>-<leaf>`; a family with one artifact keeps its POM in
@@ -153,6 +188,14 @@ reads readiness directly from that owner. Algorithm-specific caches retain only
 artifact access and eviction, not global quota, readiness or accounting.
 `capabilities/`, `indexing/` and `vector/` may consume that resource without
 the indexing or vector implementations depending on capability-owned headers.
+The same ownership rule covers the bounded tabular chunk stream, the ordered
+cohort writer, the verified range reader, the immutable materialized-artifact
+cache and its completion wait: they are `pangrova::resource` byte-budget and
+file-identity infrastructure with no artifact planning dependency, so Lance,
+`indexing/` and `engine/` consume them from `engine/resource/` instead of
+reaching into `capabilities/artifact/`.
+Engine runtime, not JNI, activates and drains the Lance blob-stage owner so
+local transfer admission stops before its executor handles disappear.
 
 The BM25 equation and its sparse/dense numerical specializations belong to
 `indexing/text/bm25/`. The JNI dense scoring entry marshals arrays and delegates;

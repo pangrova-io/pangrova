@@ -1,9 +1,21 @@
 package org.pangrova.connector.paimon.read;
 
+import org.apache.paimon.data.DataGetters;
+import org.apache.paimon.data.InternalArray;
+import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.MapType;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.DecimalType;
+import org.apache.paimon.types.TimestampType;
+import org.apache.paimon.types.LocalZonedTimestampType;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.types.value.ColumnValue;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 
 /**
  * Extracts typed values from Paimon InternalRow by ordinal and DataType.
@@ -11,6 +23,8 @@ import org.pangrova.common.api.annotation.Internal;
  */
 @Internal
 public final class PaimonRowExtractor {
+
+    private static final long NANOS_PER_MILLISECOND = 1_000_000L;
 
     private PaimonRowExtractor() {}
 
@@ -22,7 +36,77 @@ public final class PaimonRowExtractor {
         return extractNonNull(row, ordinal, type);
     }
 
-    private static Object extractNonNull(InternalRow row, int ordinal, DataType type) {
+    /** Detaches a selected SDK field into the existing typed row representation. */
+    public static ColumnValue getColumnValue(InternalRow row, int ordinal, DataType type) {
+        return typed(row, ordinal, type);
+    }
+
+    private static ColumnValue typed(DataGetters values, int ordinal, DataType type) {
+        if (values.isNullAt(ordinal)) return new ColumnValue.NullValue();
+        return switch (type.getTypeRoot()) {
+            case DATE -> new ColumnValue.DateValue(java.time.LocalDate.ofEpochDay(values.getInt(ordinal)));
+            case TIME_WITHOUT_TIME_ZONE -> new ColumnValue.TimeValue(
+                    java.time.LocalTime.ofNanoOfDay(values.getInt(ordinal) * NANOS_PER_MILLISECOND));
+            case ARRAY -> array(values.getArray(ordinal), (ArrayType) type);
+            case MAP -> map(values.getMap(ordinal), (MapType) type);
+            case ROW -> {
+                var rowType = (RowType) type;
+                yield struct(values.getRow(ordinal, rowType.getFieldCount()), rowType);
+            }
+            default -> ColumnValue.of(extractNonNull(values, ordinal, type));
+        };
+    }
+
+    private static ColumnValue.ArrayValue array(InternalArray array, ArrayType type) {
+        var values = new ArrayList<Object>(array.size());
+        for (int i = 0; i < array.size(); i++) {
+            values.add(raw(array, i, type.getElementType()));
+        }
+        return new ColumnValue.ArrayValue(values);
+    }
+
+    private static ColumnValue.MapValue map(InternalMap map, MapType type) {
+        var keys = map.keyArray();
+        var values = map.valueArray();
+        var entries = new LinkedHashMap<Object, Object>();
+        for (int i = 0; i < map.size(); i++) {
+            entries.put(raw(keys, i, type.getKeyType()), raw(values, i, type.getValueType()));
+        }
+        return new ColumnValue.MapValue(entries);
+    }
+
+    private static ColumnValue.RowValue struct(InternalRow row, RowType type) {
+        var fields = type.getFields();
+        var values = new ArrayList<Object>(fields.size());
+        for (int i = 0; i < fields.size(); i++) {
+            values.add(raw(row, i, fields.get(i).type()));
+        }
+        return new ColumnValue.RowValue(values);
+    }
+
+    private static Object raw(DataGetters values, int ordinal, DataType type) {
+        return ColumnValue.toRaw(typed(values, ordinal, type));
+    }
+
+    /** Canonical non-null TypedRow representation of the exact SDK value. */
+    static Class<?> canonicalValueClass(DataType type) {
+        return switch (type.getTypeRoot()) {
+            case BOOLEAN -> Boolean.class;
+            case TINYINT, SMALLINT, INTEGER -> Integer.class;
+            case TIME_WITHOUT_TIME_ZONE -> java.time.LocalTime.class;
+            case DATE -> java.time.LocalDate.class;
+            case BIGINT -> Long.class;
+            case FLOAT -> Float.class;
+            case DOUBLE -> Double.class;
+            case CHAR, VARCHAR -> String.class;
+            case DECIMAL -> java.math.BigDecimal.class;
+            case TIMESTAMP_WITHOUT_TIME_ZONE, TIMESTAMP_WITH_LOCAL_TIME_ZONE -> java.time.LocalDateTime.class;
+            case BINARY, VARBINARY -> byte[].class;
+            default -> Object.class;
+        };
+    }
+
+    private static Object extractNonNull(DataGetters row, int ordinal, DataType type) {
         return switch (type.getTypeRoot()) {
             case BOOLEAN -> row.getBoolean(ordinal);
             case TINYINT -> row.getByte(ordinal);
@@ -36,8 +120,11 @@ public final class PaimonRowExtractor {
                 DecimalType dt = (DecimalType) type;
                 yield row.getDecimal(ordinal, dt.getPrecision(), dt.getScale()).toBigDecimal();
             }
-            case TIMESTAMP_WITHOUT_TIME_ZONE -> row.getTimestamp(ordinal, 6).toLocalDateTime();
-            case TIMESTAMP_WITH_LOCAL_TIME_ZONE -> row.getTimestamp(ordinal, 6).toLocalDateTime();
+            // Paimon uses the declared precision to choose compact versus extended binary row layout.
+            case TIMESTAMP_WITHOUT_TIME_ZONE ->
+                row.getTimestamp(ordinal, ((TimestampType) type).getPrecision()).toLocalDateTime();
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
+                row.getTimestamp(ordinal, ((LocalZonedTimestampType) type).getPrecision()).toLocalDateTime();
             case BINARY, VARBINARY -> row.getBinary(ordinal);
             case TIME_WITHOUT_TIME_ZONE -> row.getInt(ordinal);
             default -> throw new IllegalArgumentException("Unsupported Paimon type: " + type.getTypeRoot());

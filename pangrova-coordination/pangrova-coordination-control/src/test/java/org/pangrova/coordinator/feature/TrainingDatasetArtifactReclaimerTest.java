@@ -2,12 +2,17 @@ package org.pangrova.coordinator.feature;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ArtifactReclaim;
+import org.pangrova.common.enums.ExactObjectAbsenceReason;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.filesystem.api.object.ExactObjectReclaimVerifier;
+import org.pangrova.filesystem.api.object.enums.ExactDeleteFailure;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 
 import java.util.Map;
+import java.util.ArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -59,6 +64,57 @@ class TrainingDatasetArtifactReclaimerTest {
         var legacy = authority.toBuilder().clearExactRevisionScopeSha256().build();
         assertThatThrownBy(() -> TrainingDatasetArtifactReclaimer.revisionFor(legacy, "job", location, complete))
                 .hasMessageContaining("Historical authority");
+    }
+
+    @Test
+    void typedOssRetainsTheOriginalVersionWithoutS3Projection() {
+        var location = location(StorageType.OSS, "bucket", "warehouse/generation");
+        var authority = ArtifactStorageAuthority.newBuilder().setRootUri("oss://bucket/warehouse/generation")
+                .setExactRevisionProvider(org.pangrova.protocol.v2.ExactObjectRevisionRef.Provider.PROVIDER_OSS)
+                .setExactRevisionScopeSha256(com.google.protobuf.ByteString.copyFrom(
+                        java.util.HexFormat.of().parseHex(location.revisionScopeSha256()))).build();
+        var exact = location.exactRevision("part/one.bin", "original-oss-version", 7);
+        var receipt = new ArtifactReclaim("job", "page", "object",
+                "oss://bucket/warehouse/generation/part/one.bin", 7, "a".repeat(64), "",
+                java.util.Optional.of(exact));
+        assertThat(TrainingDatasetArtifactReclaimer.revisionFor(authority, "job", location, receipt)).isEqualTo(exact);
+        var evidence = new org.pangrova.common.file.ExactObjectReclaimEvidence(exact, receipt.checksumSha256(),
+                org.pangrova.common.enums.ExactObjectReclaimObservation.AFTER_DELETE_REQUEST,
+                org.pangrova.common.enums.ExactObjectAbsenceReason.NO_SUCH_VERSION);
+        var completion = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ArtifactReclaimCompletion(
+                receipt, java.util.Optional.of(evidence));
+        assertThat(completion.evidence()).contains(evidence);
+    }
+
+    @Test
+    void cachedProgressNeverReplacesProviderBoundaryOwnerChecks() {
+        var active = new AtomicBoolean(true);
+        var events = new ArrayList<String>();
+        var owner = new TrainingDatasetArtifactReclaimer.ReclaimOwner(() -> {
+            events.add("owner");
+            if (!active.get()) throw new IllegalStateException("Original retirement lost");
+        }, () -> 0L);
+        owner.run();
+        owner.checkReadProgress(); // Monotonic time has not reached the next digest-progress check.
+        assertThat(events).containsExactly("owner");
+        events.clear();
+        var result = ExactObjectReclaimVerifier.deleteAndConfirmAbsence(owner, () -> events.add("delete"),
+                failure -> ExactDeleteFailure.TERMINAL, () -> {
+                    events.add("observe");
+                    return ExactObjectAbsenceReason.NO_SUCH_VERSION;
+                });
+        assertThat(result).isEqualTo(ExactObjectAbsenceReason.NO_SUCH_VERSION);
+        assertThat(events).containsExactly("owner", "delete", "owner", "observe", "owner");
+
+        events.clear();
+        active.set(false);
+        owner.checkReadProgress();
+        assertThatThrownBy(() -> ExactObjectReclaimVerifier.deleteAndConfirmAbsence(owner,
+                () -> events.add("delete"), failure -> ExactDeleteFailure.TERMINAL, () -> {
+                    events.add("observe");
+                    return ExactObjectAbsenceReason.NO_SUCH_VERSION;
+                })).hasMessageContaining("Original retirement lost");
+        assertThat(events).containsExactly("owner");
     }
 
     private static ArtifactReclaim receipt(String job, String uri) {

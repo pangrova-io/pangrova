@@ -1,40 +1,40 @@
 package org.pangrova.testing.integration.control.file;
 
-import org.pangrova.persistence.file.api.enums.StageImportTerminal;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.enums.StageDiscoveryFailureCode;
 import org.pangrova.common.enums.StagePublicationMode;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
+import org.pangrova.coordinator.file.importing.StageDisplacedObjectRetirement;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.filesystem.s3.object.ObjectStoreS3ClientPolicy;
-import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessor;
-import org.pangrova.filesystem.s3.object.S3SdkClients;
+import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
+import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.protocol.storage.ExactManagedPublicationCodec;
+import org.pangrova.protocol.v2.PreparedFileSource;
+import org.pangrova.protocol.v2.SourcePreparationResult;
 import org.pangrova.testing.testkit.file.S3VersionedMultipartFixture;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
-import software.amazon.awssdk.http.apache5.Apache5HttpClient;
-import software.amazon.awssdk.services.s3.S3Client;
 
-import javax.sql.DataSource;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -45,11 +45,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Actual installed S3 SDK + database original Stage reservation/part recovery, not public or Native qualification. */
+@Isolated
 class StageS3ExactMultipartIntegrationTest {
     private static final UserIdentity USER = new UserIdentity("alice", Set.of(), Map.of("tenant_id", "tenant"),
             Instant.EPOCH);
@@ -63,18 +65,93 @@ class StageS3ExactMultipartIntegrationTest {
     @TempDir Path directory;
 
     @Test
-    void actualS3OriginalPartCustodySurvivesCanonicalPredecessorDrainAndCompletesOnlyUntouchedTail() throws Exception {
-        var db = MigratedPostgres.create();
-        try (var fixture = new S3VersionedMultipartFixture(directory, "bucket", OWNER)) {
+    void originalS3DisplacedStageVersionRetiresWithoutDeletingWinnerOrReplacement() throws Exception {
+        exerciseDisplacedStageVersion(MigratedPostgres.create(), directory);
+    }
+
+    static void exerciseDisplacedStageVersion(DataSource db, Path directory) throws Exception {
+        try (var fixture = new S3VersionedMultipartFixture(directory, "bucket", OWNER);
+                var ignored = fixture.trustInIsolatedJvm(); var provider = provider()) {
             var incoming = location(fixture, "source-profile", "incoming");
             var destination = location(fixture, "managed", "managed");
-            var draft = originalSource(fixture, incoming);
+            byte[] bytes = {19, 21, 36};
+            Path draft = Files.write(directory.resolve("retirement-draft.bin"), bytes);
+            var incomingAccessor = provider.accessor(incoming.profile());
+            var managed = provider.accessor(destination.profile());
+            var revision = incomingAccessor.putReservedRevision(incoming, "original.bin",
+                    new ByteArrayInputStream(bytes), bytes.length, null);
+            var original = new StageImportManifest.Source("original.bin", revision.versionId(),
+                    incomingAccessor.statReservedRevision(incoming, revision).etag(), bytes.length);
+            var content = new BlobObjectId(Sha256Digests.sha256Hex("tenant"), Sha256Digests.sha256Hex(bytes),
+                    bytes.length);
+            UUID winner = null;
+            StageOriginalLateReceiptIntegrationTest.Attempt latest = null;
+            for (int n = 0; n < 2; n++) {
+                var issued = StageOriginalLateReceiptIntegrationTest.openIssuedOriginal(db, destination,
+                        incoming.profile().name(), original, content, 120_000);
+                var attempt = issued.attempt();
+                latest = attempt;
+                var selected = StageExactPublication.publish(attempt.store().exactPublication(attempt.request(),
+                        USER, attempt.owner()), managed, destination, attempt.receipt(), draft,
+                        new Budget(Long.MAX_VALUE));
+                var source = PreparedFileSource.newBuilder().setSourceVersionId(original.immutableVersion())
+                        .setTenantScope(content.tenantScope()).setContentSha256(content.checksum())
+                        .setContentSize(content.size()).setMimeType(attempt.receipt().mimeType())
+                        .setExactManagedPublication(ExactManagedPublicationCodec.encode(
+                                selected.publicationId(), selected.revision()));
+                // Synthetic terminal bytes isolate S3 provider behavior; actual journal, store and join are used.
+                var result = SourcePreparationResult.newBuilder().setAttempt(issued.seal().getAttempt())
+                        .setRequestSha256(issued.seal().getCanonicalRequestChecksum()).setIoJoined(true)
+                        .setSource(source).build();
+                attempt.store().join(attempt.request(), result.toByteArray(), true, USER, attempt.owner());
+                if (winner == null) winner = selected.publicationId();
+                else assertThat(selected.publicationId()).isEqualTo(winner);
+            }
+            var owner = java.util.Objects.requireNonNull(latest);
+            var manifest = owner.manifest();
+            owner.jobs().cancel(manifest.importId(), manifest.tenantId(), USER);
+            assertThat(owner.store().abort(manifest.importId(), manifest.sha256(), USER, owner.owner()).aborted())
+                    .isTrue();
+            assertThat(owner.jobs().finish(manifest.importId(), StageImportTerminal.ABORTED, owner.owner()).terminal())
+                    .contains(StageImportTerminal.ABORTED);
+            var anchors = new JdbcExecutionAnchorStore(db);
+            assertThat(anchors.release(owner.owner())).isTrue();
+            var retirement = new StageDisplacedObjectRetirement(owner.store(),
+                    installed -> assertThat(installed.revisionScopeSha256())
+                            .isEqualTo(destination.revisionScopeSha256()));
+            try (var connection = db.getConnection()) {
+                StageDisplacedEvidenceAssertions.verifyProviderRetirement(connection, managed, destination, winner,
+                        candidate -> {
+                            var renewed = anchors.tryAcquire(manifest.executionId(), "maintenance", "fixture",
+                                    Duration.ofSeconds(30)).orElseThrow();
+                            assertThat(renewed.fencingToken()).isGreaterThan(owner.owner().fencingToken());
+                            try {
+                                return retirement.reclaim(manifest, candidate, USER, renewed, destination, managed)
+                                        .orElseThrow();
+                            } finally {
+                                assertThat(anchors.release(renewed)).isTrue();
+                            }
+                        });
+            }
+            assertThat(fixture.calls().stream().filter(value -> value.startsWith("delete-version:")).count()).isOne();
+            assertThat(fixture.observedSignedOwner()).isTrue();
+        }
+    }
+
+    @Test
+    void actualS3OriginalPartCustodySurvivesCanonicalPredecessorDrainAndCompletesOnlyUntouchedTail() throws Exception {
+        var db = MigratedPostgres.create();
+        try (var fixture = new S3VersionedMultipartFixture(directory, "bucket", OWNER);
+                var ignored = fixture.trustInIsolatedJvm()) {
+            var incoming = location(fixture, "source-profile", "incoming");
+            var destination = location(fixture, "managed", "managed");
+            var draft = originalSource(incoming);
             var issued = StageOriginalLateReceiptIntegrationTest.openIssuedOriginal(db, destination,
                     incoming.profile().name(), draft.source(), draft.object(), 120_000);
             var first = issued.attempt();
             var firstBudget = new Budget(FIRST);
-            try (var client = client(fixture, destination)) {
-                assertThatThrownBy(() -> publish(first, client, destination, draft, firstBudget))
+            try (var provider = provider()) {
+                assertThatThrownBy(() -> publish(first, provider.accessor(destination.profile()), destination, draft, firstBudget))
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("fixture transfer stopped");
             }
             assertThat(firstBudget.written).isEqualTo(FIRST);
@@ -91,8 +168,8 @@ class StageS3ExactMultipartIntegrationTest {
                     first.jobs(), first.manifest(), first.owner(), draft.source(), draft.object(), 120_000).attempt();
             var resumed = new Budget(Long.MAX_VALUE);
             StageExactPublication.Selection selected;
-            try (var client = client(fixture, destination)) {
-                selected = publish(successor, client, destination, draft, resumed);
+            try (var provider = provider()) {
+                selected = publish(successor, provider.accessor(destination.profile()), destination, draft, resumed);
             }
             assertThat(resumed.written).isEqualTo(TAIL);
             assertThat(resumed.read).isEqualTo(SIZE);
@@ -121,14 +198,39 @@ class StageS3ExactMultipartIntegrationTest {
     }
 
     @Test
+    void changedDraftBytesCannotFreezeOrIssueCompletion() throws Exception {
+        var db = MigratedPostgres.create();
+        try (var fixture = new S3VersionedMultipartFixture(directory, "bucket", OWNER);
+                var ignored = fixture.trustInIsolatedJvm()) {
+            var incoming = location(fixture, "source-profile", "incoming");
+            var destination = location(fixture, "managed", "managed");
+            var draft = originalSource(incoming);
+            var issued = StageOriginalLateReceiptIntegrationTest.openIssuedOriginal(db, destination,
+                    incoming.profile().name(), draft.source(), draft.object(), 120_000);
+            try (var output = Files.newOutputStream(draft.path(), java.nio.file.StandardOpenOption.WRITE)) {
+                output.write(0xff);
+            }
+            try (var provider = provider()) {
+                var accessor = provider.accessor(destination.profile());
+                assertThatThrownBy(() -> publish(issued.attempt(), accessor, destination, draft, new Budget(SIZE)))
+                        .isInstanceOf(java.io.IOException.class).hasMessageContaining("differs from original content");
+            }
+            assertThat(fixture.calls()).doesNotContain("complete");
+            assertThat(count(db, "stage_import_exact_multipart_complete_intents")).isZero();
+            assertThat(count(db, "stage_import_exact_publication_acks")).isZero();
+        }
+    }
+
+    @Test
     void actualS3PositiveHeadWithoutImmutableMetadataRetainsOnlyDiscoveryRejection() throws Exception {
         var db = MigratedPostgres.create();
         var jobs = new JdbcStageImportJobStore(db, new JdbcExecutionTransactionFence());
         var anchors = new JdbcExecutionAnchorStore(db);
-        try (var fixture = new S3VersionedMultipartFixture(directory, "bucket", OWNER)) {
+        try (var fixture = new S3VersionedMultipartFixture(directory, "bucket", OWNER);
+                var ignored = fixture.trustInIsolatedJvm()) {
             var incoming = location(fixture, "source-profile", "incoming");
-            try (var client = client(fixture, incoming)) {
-                var accessor = S3ObjectStoreAccessor.forScopedClient(client, incoming.profile());
+            try (var provider = provider()) {
+                var accessor = provider.accessor(incoming.profile());
                 byte[] bytes = {1, 2, 3};
                 var original = accessor.putReservedRevision(incoming, "a.png", new ByteArrayInputStream(bytes),
                         bytes.length, null);
@@ -194,13 +296,12 @@ class StageS3ExactMultipartIntegrationTest {
     }
 
     private static StageExactPublication.Selection publish(StageOriginalLateReceiptIntegrationTest.Attempt attempt,
-            S3Client client, ObjectLocation destination, Draft draft, Budget budget) throws IOException {
-        var accessor = S3ObjectStoreAccessor.forScopedClient(client, destination.profile());
+            ObjectStoreAccessor accessor, ObjectLocation destination, Draft draft, Budget budget) throws IOException {
         return StageExactMultipartPublication.publish(attempt.store().exactMultipartPublication(attempt.request(),
                 USER, attempt.owner()), accessor, destination, attempt.receipt(), draft.path(), budget);
     }
 
-    private Draft originalSource(S3VersionedMultipartFixture fixture, ObjectLocation source) throws IOException {
+    private Draft originalSource(ObjectLocation source) throws IOException {
         Path bytes = Files.createTempFile(directory, "original-source-", ".data");
         byte[] buffer = new byte[64 * 1024];
         var digest = Sha256Digests.sha256();
@@ -216,8 +317,8 @@ class StageS3ExactMultipartIntegrationTest {
         }
         String sha256 = HexFormat.of().formatHex(digest.digest());
         Path draft = Files.createTempFile(directory, "exact-stage-draft-", ".data");
-        try (var client = client(fixture, source); var input = Files.newInputStream(bytes)) {
-            var accessor = S3ObjectStoreAccessor.forScopedClient(client, source.profile());
+        try (var provider = provider(); var input = Files.newInputStream(bytes)) {
+            var accessor = provider.accessor(source.profile());
             String key = "original.bin";
             var original = accessor.putReservedRevision(source, key, input, SIZE, null);
             var stat = accessor.statReservedRevision(source, original);
@@ -247,13 +348,9 @@ class StageS3ExactMultipartIntegrationTest {
                 root);
     }
 
-    private static S3Client client(S3VersionedMultipartFixture fixture, ObjectLocation location) {
-        var profile = location.profile();
-        var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture"));
-        var builder = S3SdkClients.syncBuilder(profile.region(), URI.create(profile.endpoint()), true, credentials);
-        ObjectStoreS3ClientPolicy.configure(builder);
-        builder.httpClientBuilder(Apache5HttpClient.builder().tlsTrustManagersProvider(fixture::trustManagers));
-        return S3SdkClients.openSync(builder, profile);
+    private static S3ObjectStoreAccessorProvider provider() {
+        return new S3ObjectStoreAccessorProvider(
+                StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture")));
     }
 
     private static long count(DataSource db, String relation) throws Exception {

@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.task;
 
+// behaviour: write.commit-journal-idempotency
+
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 
 
@@ -39,6 +41,7 @@ import org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -100,7 +103,7 @@ class WriteCommitJournalIdempotencyTest {
                 qm, tracker, workerManager,
                 null, null, null, null,
                 catalogRegistry, writeCommitTracker, null, null,
-                writeCommitJournal);
+                writeCommitJournal, org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting());
         receiver = new TaskStatusReceiver(deps);
     }
 
@@ -373,8 +376,7 @@ class WriteCommitJournalIdempotencyTest {
     }
 
     private TaskStatusReport finishedWithWriteResult(String taskId, byte[] commitMetadata) {
-        WriteResultDescriptor wr = new WriteResultDescriptor(
-                List.of(), 100, 1024, commitMetadata, java.util.List.of());
+        WriteResultDescriptor wr = new WriteResultDescriptor(commitMetadata, java.util.List.of());
         return new TaskStatusReport(
                 taskId, QUERY_ID, 0, 0, "WRITE", WORKER_ID, "FINISHED",
                 null, null, wr, sequenceCounter++, System.currentTimeMillis(),
@@ -430,12 +432,7 @@ class WriteCommitJournalIdempotencyTest {
     }
 
     private static WorkerInfo workerInfo(String workerId) {
-        return new WorkerInfo(workerId, "host-1", 8080, 8081, 0,
-                HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0,
-                1024L * 1024 * 1024, Instant.now(), 1.0, null, 2,
-                null, List.of(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(workerId));
+        return new WorkerInfo(workerId, "host-1", 8080, 8081, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0, 1024L * 1024 * 1024, Instant.now(), 1.0, null, 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(workerId));
     }
 
     private static QueryManager buildQueryManager(WorkerManager wm,
@@ -472,18 +469,19 @@ class WriteCommitJournalIdempotencyTest {
                 Collections.synchronizedList(new ArrayList<>());
 
         @Override
-        public void finishDistributedWrite(ConnectorSession session,
+        public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                                            ConnectorOutputTableHandle outputHandle,
                                            List<byte[]> fragments) {
             finishCalls.add(new FinishCall(session, outputHandle, List.copyOf(fragments)));
+            return org.pangrova.connector.api.write.CommittedWrite.unproven();
         }
 
         @Override
-        public void finishDistributedWrite(ConnectorSession session,
+        public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                                            ConnectorOutputTableHandle outputHandle,
                                            List<byte[]> fragments,
                                            DistributedWriteCommitContext context) {
-            finishDistributedWrite(session, outputHandle, fragments);
+            return finishDistributedWrite(session, outputHandle, fragments);
         }
 
         record FinishCall(ConnectorSession session,
@@ -521,6 +519,16 @@ class WriteCommitJournalIdempotencyTest {
         @Override
         public List<SchemaTableName> listTables(ConnectorSession s, Optional<String> schema) {
             return List.of();
+        }
+
+        @Override
+        public void createSchema(ConnectorSession s, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession s, String schemaName) {
+            throw new SchemaNotFoundException(schemaName);
         }
     }
 

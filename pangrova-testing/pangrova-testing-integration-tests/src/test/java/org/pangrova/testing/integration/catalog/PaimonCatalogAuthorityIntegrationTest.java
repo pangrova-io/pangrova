@@ -25,7 +25,6 @@ import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
@@ -113,7 +112,7 @@ class PaimonCatalogAuthorityIntegrationTest {
         assertThatThrownBy(() -> sql(db, "UPDATE paimon_catalog_heads SET reference_revision=gen_random_uuid() "
                 + "WHERE table_uuid='" + head.tableId() + "'")).isInstanceOf(SQLException.class);
         var security = new JdbcPaimonCatalogAuthority.Security(new JdbcExecutionTransactionFence(),
-                new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
+                new JdbcCurrentModelAuthority(),
                 new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()),
                 PaimonSnapshotCommitPolicy::verifyJournalTarget, PaimonSnapshotCommitPolicy::verifyPlannedAppend);
         var first = new JdbcPaimonCatalogAuthority(db, deployment, security);
@@ -215,7 +214,7 @@ class PaimonCatalogAuthorityIntegrationTest {
             st.executeUpdate();
         }
         var security = new JdbcPaimonCatalogAuthority.Security(new JdbcExecutionTransactionFence(),
-                new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
+                new JdbcCurrentModelAuthority(),
                 new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()),
                 PaimonSnapshotCommitPolicy::verifyJournalTarget, PaimonSnapshotCommitPolicy::verifyPlannedAppend);
         var authority = new JdbcPaimonCatalogAuthority(db, deployment, security);

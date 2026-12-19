@@ -65,7 +65,7 @@ class SpeculativeExecutionSchedulerTest {
         taskTracker = new CoordinatorTaskTracker();
         launcher = new SpeculativeTaskLauncher();
         stageHandler = new SpeculativeStageHandler(
-                new SpeculationConfig(true, SpeculationConfig.DEFAULT_DETECTION_INTERVAL_MS),
+                new SpeculationConfig(true, SpeculationConfig.DEFAULT_DETECTION_INTERVAL_MS, true, true, SpeculationConfig.DEFAULT_DATA_SKEW_MULTIPLIER, java.util.Map.of(), SpeculationConfig.DEFAULT_MEDIAN_MULTIPLIER, 0L),
                 new StragglerDetector(), launcher, new CoordinatorSpeculativeTaskRegistry(taskTracker));
         workerManager = new WorkerManager(20_000, 60_000, new InMemoryWorkerRegistry());
         workerManager.registerWorker(worker("worker-a", "host-a"));
@@ -177,10 +177,6 @@ class SpeculativeExecutionSchedulerTest {
     }
 
     private static WorkerInfo worker(String id, String host) {
-        return new WorkerInfo(id, host, 8080, 8081, 0, HealthState.ACTIVE,
-                MemoryPressure.NONE, 0.5, 0, 1024L * 1024 * 1024,
-                Instant.now(), 1.0, null, 2, null, List.of(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(id));
+        return new WorkerInfo(id, host, 8080, 8081, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.5, 0, 1024L * 1024 * 1024, Instant.now(), 1.0, null, 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(id));
     }
 }

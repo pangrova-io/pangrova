@@ -3,8 +3,15 @@ package org.pangrova.connector.iceberg;
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.api.exception.ConnectorException;
+import org.pangrova.connector.api.exception.SchemaAlreadyExistsException;
+import org.pangrova.connector.api.exception.SchemaNotEmptyException;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
+import org.pangrova.connector.api.metadata.SchemaPropertyMutation;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.iceberg.type.IcebergTypeMapper;
+import org.pangrova.connector.iceberg.schema.IcebergDefaultLiterals;
+import org.pangrova.connector.iceberg.schema.IcebergSchemaBuilder;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.types.enums.PangrovaType;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.UpdateSchema;
@@ -12,6 +19,9 @@ import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.AlreadyExistsException;
+import org.apache.iceberg.exceptions.NamespaceNotEmptyException;
+import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Literal;
@@ -20,11 +30,16 @@ import org.apache.iceberg.types.Types;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
+import java.util.function.Consumer;
 import java.util.Locale;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 
 /**
  * Schema DDL operations for Iceberg tables: add/drop/rename/change column, partition spec.
@@ -87,7 +102,7 @@ final class IcebergDdlOperations {
         }
         UpdateSchema updateSchema;
         if (defaultValue != null) {
-            Literal<?> icebergDefault = toIcebergLiteral(defaultValue, icebergType);
+            Literal<?> icebergDefault = IcebergDefaultLiterals.convert(defaultValue, icebergType);
             updateSchema = icebergTable.updateSchema()
                     .addColumn(columnName, icebergType, icebergDefault);
             LOG.info("event=add_column_with_default table={}.{} column={} type={} default={}",
@@ -101,69 +116,44 @@ final class IcebergDdlOperations {
                 handle.schemaName(), handle.tableName());
     }
 
-    /**
-     * Converts a raw Java default value (from the coordinator expression evaluator)
-     * to an Iceberg {@link Literal} for use with {@link UpdateSchema#addColumn}.
-     *
-     * <p>Supported conversions: Long→long, Integer→int, Double→double, Float→double,
-     * String→string, Boolean→boolean, BigDecimal→decimal, UUID→uuid.</p>
-     */
-    static Literal<?> toIcebergLiteral(Object value) {
-        if (value instanceof Number n) {
-            return numericToLiteral(n);
-        } else if (value instanceof String s) {
-            return Literal.of(s);
-        } else if (value instanceof Boolean b) {
-            return Literal.of(b);
-        } else if (value instanceof UUID uuid) {
-            return Literal.of(uuid);
+    static void addDeclaredColumn(Catalog catalog, IcebergTableHandle handle,
+            ConnectorTableMetadata.Column column, Map<String, String> structuralProperties, Object defaultValue) {
+        // FILE retains its separate declaration contract. Ordinary typed declarations,
+        // including scalar defaults, share the exact CREATE mapping.
+        String arrayKey = IcebergTypeMapper.ARRAY_ELEMENT_KEY_PREFIX + column.name();
+        boolean plain = structuralProperties.isEmpty()
+                || (column.type() == PangrovaType.ARRAY && structuralProperties.size() == 1
+                        && structuralProperties.containsKey(arrayKey));
+        if (!plain || !hasOrdinaryDeclaredType(column.type())) {
+            addColumn(catalog, handle, column.name(), column.type(), defaultValue);
+            return;
         }
-        throw new IllegalArgumentException(
-                "Unsupported default value type: " + value.getClass().getName());
-    }
-
-    /**
-     * Same as {@link #toIcebergLiteral(Object)} but additionally casts the resulting
-     * literal to the target Iceberg primitive type. Required because SQL literals like
-     * {@code DEFAULT 10} are parsed as INTEGER, while the target column may be BIGINT;
-     * Iceberg requires the literal's logical type to match the column type exactly.
-     */
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    static Literal<?> toIcebergLiteral(Object value, Type targetType) {
-        Literal raw = toIcebergLiteral(value);
-        if (targetType instanceof Type.PrimitiveType primitive) {
-            Literal casted = raw.to(primitive);
-            if (casted == null) {
-                throw new IllegalArgumentException(
-                        "Default value " + value + " cannot be cast to " + targetType);
+        Table table = loadTable(catalog, handle);
+        Type type = IcebergSchemaBuilder.declaredColumnType(column, structuralProperties);
+        Literal<?> defaultLiteral = defaultValue == null ? null : IcebergDefaultLiterals.convert(defaultValue, type);
+        commitColumnChange(table, update -> {
+            if (defaultLiteral == null) {
+                update.addColumn(column.name(), type);
+            } else {
+                update.addColumn(column.name(), type, defaultLiteral);
             }
-            return casted;
-        }
-        throw new IllegalArgumentException(
-                "Default values for non-primitive column type " + targetType + " are unsupported");
+        }, structuralProperties, List.of());
+        LOG.info("Added declared column '{}' ({}) to {}.{}", column.name(), type,
+                handle.schemaName(), handle.tableName());
     }
 
-    private static Literal<?> numericToLiteral(Number value) {
-        if (value instanceof Long l) {
-            return Literal.of(l);
-        } else if (value instanceof Integer i) {
-            return Literal.of(i);
-        } else if (value instanceof Double d) {
-            return Literal.of(d);
-        } else if (value instanceof Float f) {
-            return Literal.of((double) f);
-        } else if (value instanceof BigDecimal bd) {
-            return Literal.of(bd);
-        }
-        throw new IllegalArgumentException(
-                "Unsupported numeric default value type: " + value.getClass().getName());
+    private static boolean hasOrdinaryDeclaredType(PangrovaType type) {
+        return switch (type) {
+            case DECIMAL, VARCHAR, ARRAY, MAP, STRUCT -> true;
+            default -> false;
+        };
     }
 
     static void dropColumn(Catalog catalog, IcebergTableHandle handle, String columnName) {
         Table icebergTable = loadTable(catalog, handle);
-        icebergTable.updateSchema()
-                .deleteColumn(columnName)
-                .commit();
+        List<String> removals = IcebergTypeMapper.columnPropertyPrefixes().stream()
+                .map(prefix -> prefix + columnName).filter(icebergTable.properties()::containsKey).toList();
+        commitColumnChange(icebergTable, update -> update.deleteColumn(columnName), Map.of(), removals);
         LOG.info("Dropped column '{}' from {}.{}", columnName,
                 handle.schemaName(), handle.tableName());
     }
@@ -171,11 +161,44 @@ final class IcebergDdlOperations {
     static void renameColumn(Catalog catalog, IcebergTableHandle handle,
                              String oldName, String newName) {
         Table icebergTable = loadTable(catalog, handle);
-        icebergTable.updateSchema()
-                .renameColumn(oldName, newName)
-                .commit();
+        Map<String, String> updates = new LinkedHashMap<>();
+        List<String> removals = new ArrayList<>();
+        if (!oldName.equals(newName)) {
+            for (String prefix : IcebergTypeMapper.columnPropertyPrefixes()) {
+                String previous = prefix + oldName;
+                String target = prefix + newName;
+                String value = icebergTable.properties().get(previous);
+                if (value != null) {
+                    removals.add(previous);
+                    updates.put(target, value);
+                } else if (icebergTable.properties().containsKey(target)) {
+                    removals.add(target);
+                }
+            }
+        }
+        commitColumnChange(icebergTable, update -> update.renameColumn(oldName, newName), updates, removals);
         LOG.info("Renamed column '{}' to '{}' in {}.{}", oldName, newName,
                 handle.schemaName(), handle.tableName());
+    }
+
+    /** Publishes column-owned structural properties in the same SDK metadata transaction. */
+    private static void commitColumnChange(Table table, Consumer<UpdateSchema> change,
+            Map<String, String> updates, List<String> removals) {
+        if (updates.isEmpty() && removals.isEmpty()) {
+            var schema = table.updateSchema();
+            change.accept(schema);
+            schema.commit();
+            return;
+        }
+        var transaction = table.newTransaction();
+        var schema = transaction.updateSchema();
+        change.accept(schema);
+        schema.commit();
+        var properties = transaction.updateProperties();
+        removals.forEach(properties::remove);
+        updates.forEach(properties::set);
+        properties.commit();
+        transaction.commitTransaction();
     }
 
     static void changeColumnType(Catalog catalog, IcebergTableHandle handle,
@@ -198,11 +221,172 @@ final class IcebergDdlOperations {
                 handle.schemaName(), handle.tableName());
     }
 
-    static void createSchema(Catalog catalog, String schemaName) {
+    /**
+     * Creates one Iceberg namespace with exactly the declared properties.
+     *
+     * <p>A catalog that cannot persist namespace properties is rejected for a non-empty
+     * declaration instead of silently dropping it, and the persisted result is read back so a
+     * catalog that merely echoes the request cannot be reported as a successful creation.</p>
+     *
+     * @param catalog    the Iceberg catalog owning the namespace
+     * @param schemaName the namespace to create
+     * @param properties the properties that must be persisted with the namespace
+     * @throws SchemaAlreadyExistsException when the namespace already exists
+     */
+    static void createSchema(Catalog catalog, String schemaName, Map<String, String> properties) {
+        SupportsNamespaces nsCatalog = requireNamespaceCatalog(catalog, "createSchema");
+        Namespace namespace = Namespace.of(schemaName);
+        Map<String, String> declared = properties == null ? Map.of() : Map.copyOf(properties);
+        if (nsCatalog.namespaceExists(namespace)) {
+            throw new SchemaAlreadyExistsException(schemaName);
+        }
+        try {
+            nsCatalog.createNamespace(namespace, declared);
+        } catch (AlreadyExistsException exists) {
+            throw new SchemaAlreadyExistsException(schemaName, exists);
+        } catch (UnsupportedOperationException unpersistable) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Iceberg catalog cannot persist schema properties for '" + schemaName + "'", unpersistable);
+        }
+        Map<String, String> persisted = loadNamespaceProperties(nsCatalog, schemaName);
+        for (Map.Entry<String, String> entry : declared.entrySet()) {
+            if (!entry.getValue().equals(persisted.get(entry.getKey()))) {
+                throw new ConnectorException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,
+                        "Iceberg schema property '" + entry.getKey() + "' was not persisted for " + schemaName);
+            }
+        }
+        LOG.info("Created Iceberg namespace '{}'", schemaName);
+    }
+
+    /**
+     * Removes one Iceberg namespace that owns no objects.
+     *
+     * @param catalog    the Iceberg catalog owning the namespace
+     * @param schemaName the namespace to remove
+     * @throws SchemaNotFoundException when the namespace does not exist
+     * @throws SchemaNotEmptyException when the namespace still owns tables, views or child namespaces
+     */
+    static void dropSchema(Catalog catalog, String schemaName) {
+        SupportsNamespaces nsCatalog = requireNamespaceCatalog(catalog, "dropSchema");
+        Namespace namespace = Namespace.of(schemaName);
+        if (!nsCatalog.namespaceExists(namespace)) {
+            throw new SchemaNotFoundException(schemaName);
+        }
+        final boolean dropped;
+        try {
+            dropped = nsCatalog.dropNamespace(namespace);
+        } catch (NamespaceNotEmptyException notEmpty) {
+            throw new SchemaNotEmptyException(schemaName, notEmpty);
+        } catch (NoSuchNamespaceException absent) {
+            throw new SchemaNotFoundException(schemaName, absent);
+        }
+        if (!dropped || nsCatalog.namespaceExists(namespace)) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,
+                    "Iceberg schema drop outcome could not be established: " + schemaName);
+        }
+        LOG.info("Dropped Iceberg namespace '{}'", schemaName);
+    }
+
+    /**
+     * Reads the namespace properties this catalog actually published for one schema.
+     *
+     * @param catalog    the Iceberg catalog owning the namespace
+     * @param schemaName the namespace to read
+     * @return the properties this catalog published, present even when the published set is empty
+     * @throws SchemaNotFoundException when the namespace does not exist
+     */
+    static Optional<Map<String, String>> schemaProperties(Catalog catalog, String schemaName) {
+        SupportsNamespaces nsCatalog = requireNamespaceCatalog(catalog, "schemaProperties");
+        return Optional.of(loadNamespaceProperties(nsCatalog, schemaName));
+    }
+
+    /**
+     * Applies property updates and removals to one existing Iceberg namespace.
+     *
+     * <p>Current metadata is read first so that only removals that exist are sent to the catalog,
+     * and the post-state is verified so the reported keys are the keys that actually changed.</p>
+     *
+     * @param catalog    the Iceberg catalog owning the namespace
+     * @param schemaName the namespace to mutate
+     * @param updates    the properties to set
+     * @param removals   the property keys requested for removal
+     * @return the keys actually updated, actually removed, and requested but absent
+     * @throws SchemaNotFoundException when the namespace does not exist
+     */
+    static SchemaPropertyMutation alterSchemaProperties(Catalog catalog, String schemaName,
+                                                        Map<String, String> updates, List<String> removals) {
+        SupportsNamespaces nsCatalog = requireNamespaceCatalog(catalog, "alterSchemaProperties");
+        Namespace namespace = Namespace.of(schemaName);
+        Map<String, String> current = loadNamespaceProperties(nsCatalog, schemaName);
+        Map<String, String> requestedUpdates = updates == null ? Map.of() : Map.copyOf(updates);
+        List<String> requestedRemovals = removals == null ? List.of() : List.copyOf(removals);
+
+        List<String> presentRemovals = new ArrayList<>();
+        List<String> missingRemovals = new ArrayList<>();
+        for (String key : requestedRemovals) {
+            if (current.containsKey(key)) {
+                presentRemovals.add(key);
+            } else {
+                missingRemovals.add(key);
+            }
+        }
+
+        if (!requestedUpdates.isEmpty()) {
+            try {
+                nsCatalog.setProperties(namespace, requestedUpdates);
+            } catch (NoSuchNamespaceException absent) {
+                throw new SchemaNotFoundException(schemaName, absent);
+            }
+        }
+        if (!presentRemovals.isEmpty()) {
+            try {
+                nsCatalog.removeProperties(namespace, new LinkedHashSet<>(presentRemovals));
+            } catch (NoSuchNamespaceException absent) {
+                throw new SchemaNotFoundException(schemaName, absent);
+            }
+        }
+
+        Map<String, String> after = loadNamespaceProperties(nsCatalog, schemaName);
+        Set<String> removalKeys = new LinkedHashSet<>(presentRemovals);
+        List<String> updated = new ArrayList<>();
+        for (Map.Entry<String, String> entry : requestedUpdates.entrySet()) {
+            if (removalKeys.contains(entry.getKey())) {
+                continue;
+            }
+            if (!entry.getValue().equals(after.get(entry.getKey()))) {
+                throw new ConnectorException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,
+                        "Iceberg schema property '" + entry.getKey() + "' was not persisted for " + schemaName);
+            }
+            updated.add(entry.getKey());
+        }
+        List<String> removed = new ArrayList<>();
+        for (String key : presentRemovals) {
+            if (after.containsKey(key)) {
+                throw new ConnectorException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,
+                        "Iceberg schema property '" + key + "' was not removed from " + schemaName);
+            }
+            removed.add(key);
+        }
+        LOG.info("event=schema_properties_altered schema={} updated={} removed={} missing={}",
+                schemaName, updated.size(), removed.size(), missingRemovals.size());
+        return new SchemaPropertyMutation(updated, removed, missingRemovals);
+    }
+
+    private static SupportsNamespaces requireNamespaceCatalog(Catalog catalog, String operation) {
+        Objects.requireNonNull(catalog, "catalog must not be null");
         if (catalog instanceof SupportsNamespaces nsCatalog) {
-            Namespace ns = Namespace.of(schemaName);
-            nsCatalog.createNamespace(ns);
-            LOG.info("Created Iceberg namespace '{}'", schemaName);
+            return nsCatalog;
+        }
+        throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                "Iceberg catalog " + catalog.getClass().getName()
+                        + " does not support namespaces, so " + operation + " cannot be established");
+    }
+
+    private static Map<String, String> loadNamespaceProperties(SupportsNamespaces nsCatalog, String schemaName) {
+        try {
+            return Map.copyOf(nsCatalog.loadNamespaceMetadata(Namespace.of(schemaName)));
+        } catch (NoSuchNamespaceException absent) {
+            throw new SchemaNotFoundException(schemaName, absent);
         }
     }
 

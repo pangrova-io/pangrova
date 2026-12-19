@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -123,8 +125,7 @@ class RetainedCatalogDeploymentIntegrationTest extends ContainerTestBase {
 
     private static SplitSourceDescriptor descriptor(String table,
             ConnectorReadSelection selected) {
-        return new SplitSourceDescriptor("bound", "db", table, Constraint.EMPTY,
-                selected.declaration().metadata().columns(), Optional.of(selected));
+        return new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("bound", "db", table)), Constraint.EMPTY, selected.declaration().metadata().columns(), Optional.of(selected));
     }
 
     /** All operations hit the real PG repository; only the instant of the peer's CAS is controlled. */

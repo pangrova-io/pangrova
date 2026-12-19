@@ -53,7 +53,7 @@ class StagePartitionAcknowledgementTest {
                     var issuance = facts.get(0).issuance();
                     assertThat(issuance.workerHost()).isEqualTo(target.host());
                     assertThat(issuance.workerHttpPort()).isEqualTo(target.httpPort());
-                    assertThat(org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(request.taskRequest())
+                    assertThat(org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request.taskRequest())
                             .toByteArray()).containsExactly(issuance.admissionSeal());
                     return CompletableFuture.completedFuture(result(TASK));
                 }
@@ -65,6 +65,46 @@ class StagePartitionAcknowledgementTest {
                     });
             assertThat(dispatcher.dispatch(request(5_000), worker).acknowledgement().join().taskId()).isEqualTo(TASK);
         }
+    }
+
+    @Test
+    void cohortRegistersEachActualTaskBeforeImmediateTransportEntry() {
+        var committed = new AtomicReference<List<TaskStateEvent>>();
+        var entered = new java.util.ArrayList<SubmitTaskRequest>();
+        var sent = new java.util.ArrayList<SubmitTaskRequest>();
+        TaskDispatcher immediate = new TaskDispatcher() {
+            @Override public DispatchResult dispatch(SubmitTaskRequest request, WorkerInfo target) {
+                throw new AssertionError("Expected asynchronous dispatch");
+            }
+
+            @Override public CompletableFuture<DispatchResult> dispatchAsync(
+                    SubmitTaskRequest request, WorkerInfo target) {
+                assertThat(committed.get()).hasSize(2);
+                assertThat(entered).contains(request);
+                assertThat(tracker.getTaskRequest(request.taskRequest().getAttempt().getTaskId()))
+                        .isEqualTo(request);
+                sent.add(request);
+                return CompletableFuture.completedFuture(result(request.taskRequest().getAttempt().getTaskId()));
+            }
+        };
+        var dispatcher = new StagePartitionDispatcher(immediate, new DispatchCanceller(immediate, tracker),
+                java.util.function.UnaryOperator.identity(), committed::set);
+        var other = SubmitTaskRequest.from(CanonicalTaskRequestTestFixture.builder(
+                "second-issued-task", QUERY, 0, 1, TaskKind.TASK_KIND_READ, new byte[] {1})
+                .setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
+                        .setGrantId("grant").setCpuSlots(1).setNativeMemoryBytes(1024))
+                .setDeadlineEpochMs(System.currentTimeMillis() + 5_000).build());
+        var issued = dispatcher.dispatchCohort(List.of(
+                new StagePartitionDispatcher.Candidate(request(5_000), worker),
+                new StagePartitionDispatcher.Candidate(other, worker)), bound -> {
+                    assertThat(committed.get()).hasSize(2);
+                    assertThat(sent).hasSize(entered.size());
+                    entered.add(bound);
+                });
+
+        assertThat(entered).containsExactlyElementsOf(sent);
+        assertThat(issued.stream().map(entry -> entry.acknowledgement().join().taskId()))
+                .containsExactly(TASK, "second-issued-task");
     }
 
     @Test

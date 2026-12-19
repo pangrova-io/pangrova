@@ -1,8 +1,13 @@
 #include "engine/resource/ExactSourceReadFile.h"
 #include "engine/resource/ExactRangePlan.h"
+#include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/TaskReadBuffer.h"
+#include "engine/resource/TaskVectorReadRanges.h"
 #include "engine/resource/WorkerStorageAuthority.h"
+#include "velox/common/base/Exceptions.h"
 
+#include <algorithm>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -29,7 +34,42 @@ std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::open(const protocol::v
   if (!budget || !pool || tenant.empty() || cancellation.isCancellationRequested()) {
     throw std::invalid_argument("Exact source requires an admitted, live task owner");
   }
-  auto source = split::requireExactSourceIdentity(selected);
+  const auto source = split::requireExactSourceIdentity(selected);
+  return openOriginal(source, deadlineEpochMs, std::move(budget), std::move(pool), std::move(cancellation),
+      [&] { return openScopedSourceReader(selected, storage, tenant, ossProvider); });
+}
+
+std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::openPaimonMorMember(
+    const split::ExactPaimonMorReadContext& group, size_t ordinal, std::shared_ptr<TaskObjectReadBudget> budget,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation) {
+  return openOriginal(group.member(ordinal), group.deadlineEpochMs(), std::move(budget), std::move(pool),
+      std::move(cancellation), [&] { return openScopedPaimonMorSourceReader(group, ordinal); });
+}
+
+std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::openIcebergEqualityMember(
+    const split::ExactIcebergEqualityReadContext& group, std::optional<size_t> dependency,
+    std::shared_ptr<TaskObjectReadBudget> budget,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation) {
+  return openOriginal(dependency ? group.dependency(*dependency) : group.data(), group.deadlineEpochMs(),
+      std::move(budget), std::move(pool), std::move(cancellation),
+      [&] { return openScopedIcebergEqualityMember(group, dependency); });
+}
+
+std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::openPaimonDeletionVector(
+    const split::ExactSourceReadContext& context, std::shared_ptr<TaskObjectReadBudget> budget,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation) {
+  const auto vector = split::requirePaimonExactDeletionVectorIdentity(context.split);
+  return openOriginal(vector, context.deadline_epoch_ms, std::move(budget), std::move(pool), std::move(cancellation),
+      [&] { return openScopedPaimonDeletionVectorReader(context); });
+}
+
+std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::openOriginal(const split::ExactSourceIdentity& source,
+    uint64_t deadlineEpochMs, std::shared_ptr<TaskObjectReadBudget> budget,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation,
+    const OriginalReader& readerFactory) {
+  if (!budget || !pool || cancellation.isCancellationRequested()) {
+    throw std::invalid_argument("Exact source requires an admitted, live task owner");
+  }
   auto deadline = budget->exactReadDeadline(deadlineEpochMs);
   if (!deadline || !deadline->callDeadline()) throw ScopedRangeReadError(RangeStatus::DEADLINE);
   // No network call at opening; keep the same task's drain fence through
@@ -39,9 +79,9 @@ std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::open(const protocol::v
     throw ScopedRangeReadError(RangeStatus::REVOKED);
   }
   if (!deadline->callDeadline()) throw ScopedRangeReadError(RangeStatus::DEADLINE);
-  auto reader = openScopedSourceReader(selected, storage, tenant, ossProvider);
+  auto reader = readerFactory();
   auto result = std::shared_ptr<ExactSourceReadFile>(new ExactSourceReadFile(
-      std::move(reader), std::move(source.read_name), source.size, std::move(budget), std::move(pool),
+      std::move(reader), source.read_name, source.size, std::move(budget), std::move(pool),
       std::move(cancellation), std::move(deadline)));
   result->checkpoint();
   return result;
@@ -61,6 +101,27 @@ ScopedTaskReadDeadline::Deadline ExactSourceReadFile::checkpoint() const {
   const auto until = deadline_->callDeadline();
   if (!until) throw ScopedRangeReadError(RangeStatus::DEADLINE);
   return *until;
+}
+
+facebook::velox::memory::MemoryPool& ExactSourceReadFile::requireDecodePool() const {
+  checkpoint();
+  return *pool_;
+}
+
+void ExactSourceReadFile::requireActive() const {
+  checkpoint();
+}
+
+void ExactSourceReadFile::requireContentSha256(std::string_view expected) const {
+  requireActive();
+  if (size_ == 0 || expected.size() != 32) {
+    throw std::invalid_argument("Exact source requires a non-empty object and accepted SHA-256");
+  }
+  constexpr uint64_t kProofWindowBytes = 256 * 1024;
+  TaskReadBuffer scratch(pool_, std::min(size_, kProofWindowBytes));
+  copyExactFileRanges({std::string(expected), size_}, std::span<char>(scratch.data(), scratch.size()),
+      [this](uint64_t offset, std::span<char> window) { return pread(offset, window.size(), window.data()); },
+      [](std::string_view) {}, [this] { requireActive(); });
 }
 
 uint64_t ExactSourceReadFile::getNaturalReadSize() const { return kExactReadRangeBytes; }
@@ -130,12 +191,19 @@ uint64_t ExactSourceReadFile::preadv(uint64_t offset, const std::vector<folly::R
   requireExactReadRange(size_, offset, logical);
   auto attempt = budget_->begin(payload);
   bytesRead_ += payload;
-  for (const auto& buffer : buffers) {
-    checkpoint();
-    if (buffer.data()) readRange(offset, buffer.size(), buffer.data(), attempt);
-    offset += buffer.size();
-  }
-  checkpoint();
+  readBoundedExactBorrowedVector(offset, buffers,
+      [&](uint64_t start, uint64_t count, char* destination) {
+        readChunk(start, count, destination, attempt);
+      }, [&](uint64_t count) -> std::unique_ptr<TaskReadBuffer> {
+        try {
+          return std::make_unique<TaskReadBuffer>(pool_, count);
+        } catch (const std::bad_alloc&) {
+          return {};
+        } catch (const facebook::velox::VeloxRuntimeError& failure) {
+          if (failure.errorCode() != facebook::velox::error_code::kMemCapExceeded) throw;
+          return {};
+        }
+      }, [&] { checkpoint(); });
   return logical;
 }
 
@@ -149,6 +217,7 @@ uint64_t ExactSourceReadFile::preadv(folly::Range<const facebook::velox::common:
   for (const auto& region : regions) {
     requireExactReadRange(size_, region.offset, region.length);
     payload = exactReadAdd(payload, region.length);
+    if (region.length != 0) (void)TaskReadBuffer::checkedSize(region.length);
   }
   // One drain owner covers the entire logical vector, the output ownership
   // transfer, and all bounded backend calls. No coalesced gaps or async lease.
@@ -158,15 +227,16 @@ uint64_t ExactSourceReadFile::preadv(folly::Range<const facebook::velox::common:
   completed.reserve(regions.size());
   for (const auto& region : regions) {
     checkpoint();
-    std::unique_ptr<folly::IOBuf> output;
-    forEachExactReadRange(size_, region.offset, region.length, [&](uint64_t offset, uint64_t count) {
-      auto owner = std::make_unique<TaskReadBuffer>(pool_, count);
-      readChunk(offset, count, owner->data(), attempt);
-      auto part = takeTaskReadBuffer(std::move(owner));
-      if (!output) output = std::move(part);
-      else output->appendToChain(std::move(part));
-    });
-    completed.push_back(output ? std::move(output) : folly::IOBuf::create(0));
+    if (region.length == 0) {
+      completed.push_back(folly::IOBuf::create(0));
+      continue;
+    }
+    // DWIO expects one contiguous output per region, not one IOBuf per
+    // provider window. Keep the actual task-pool owner while joining each
+    // original bounded backend call directly into its output slice.
+    auto owner = std::make_unique<TaskReadBuffer>(pool_, region.length);
+    readRange(region.offset, region.length, owner->data(), attempt);
+    completed.push_back(takeTaskReadBuffer(std::move(owner)));
   }
   // The final pre-publication checkpoint is this successful batch's
   // linearization point; moving the already complete outputs cannot fail.

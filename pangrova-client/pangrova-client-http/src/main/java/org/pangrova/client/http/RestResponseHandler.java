@@ -2,8 +2,10 @@ package org.pangrova.client.http;
 
 import org.pangrova.client.http.constants.HttpStatusCodes;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.client.error.ErrorDetail;
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.exception.PangrovaServerException;
@@ -36,7 +38,7 @@ final class RestResponseHandler {
             return objectMapper.readValue(body, responseType);
         } catch (JsonProcessingException | IllegalArgumentException e) {
             throw new PangrovaProtocolException(
-                    "DESERIALIZATION_FAILED",
+                    ClientFailureCode.DESERIALIZATION_FAILED.code(),
                     "Failed to deserialize response for " + context, HttpStatusCodes.OK, e);
         }
     }
@@ -68,7 +70,7 @@ final class RestResponseHandler {
         if (statusCode >= HttpStatusCodes.BAD_REQUEST) {
             throw parseClientHttpError(statusCode, body, includeRawFallback);
         }
-        throw new PangrovaProtocolException("UNEXPECTED_STATUS",
+        throw new PangrovaProtocolException(ClientFailureCode.UNEXPECTED_HTTP_STATUS.code(),
                 "Unexpected HTTP status " + statusCode + (includeRawFallback ? ": " + body : ""), statusCode);
     }
 
@@ -77,7 +79,7 @@ final class RestResponseHandler {
             ErrorDetail error = readError(body);
             return new PangrovaServerException(error.errorCode(), error.message(), statusCode);
         } catch (JsonProcessingException | IllegalArgumentException e) {
-            return new PangrovaServerException("SERVER_ERROR",
+            return new PangrovaServerException(ClientFailureCode.SERVER_ERROR_UNPARSEABLE.code(),
                     "HTTP " + statusCode + (includeRawFallback ? ": " + body : ""), statusCode,
                     includeRawFallback ? e : null);
         }
@@ -88,17 +90,36 @@ final class RestResponseHandler {
             ErrorDetail error = readError(body);
             return new PangrovaClientException(error.errorCode(), error.message());
         } catch (JsonProcessingException | IllegalArgumentException e) {
-            return new PangrovaProtocolException("HTTP_" + statusCode,
+            // The status belongs in the exception's status field and message; encoding it into the code
+            // would produce a value no catalog entry resolves, so no caller could branch on it.
+            return new PangrovaProtocolException(ClientFailureCode.UNEXPECTED_HTTP_STATUS.code(),
                     "HTTP " + statusCode + (includeRawFallback ? ": " + body : ""), statusCode,
                     includeRawFallback ? e : null);
         }
     }
 
     private ErrorDetail readError(String body) throws JsonProcessingException {
-        ErrorDetail error = objectMapper.readValue(body, ErrorDetail.class);
+        JsonNode node = objectMapper.readTree(body);
+        if (node != null && node.path("error").isObject()) {
+            return readCatalogError(node.get("error"));
+        }
+        ErrorDetail error = objectMapper.treeToValue(node, ErrorDetail.class);
         if (error == null || error.errorCode() == null || error.errorCode().isBlank() || error.message() == null) {
             throw new IllegalArgumentException("Error response must contain an error code and message");
         }
         return error;
+    }
+
+    /**
+     * Reads the Iceberg REST catalog error body, whose {@code type} is the exception name the
+     * catalog contract publishes and therefore the only code a caller can classify on.
+     */
+    private ErrorDetail readCatalogError(JsonNode error) {
+        String type = error.path("type").textValue();
+        String message = error.path("message").textValue();
+        if (type == null || type.isBlank() || message == null) {
+            throw new IllegalArgumentException("Catalog error response must contain a type and message");
+        }
+        return new ErrorDetail(type, type, message);
     }
 }

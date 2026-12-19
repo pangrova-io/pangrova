@@ -41,13 +41,15 @@ final class PostgresShuffleBatchStore implements ShuffleBatchStore {
         }
         return transaction(dataSource, connection -> {
             int partitions = lockWritableAllocation(connection, shuffleId, attempt);
+            var deadline = PostgresOriginalAdaptiveIntent.requireWrite(connection, shuffleId, attempt);
             requireAttemptFence(connection, shuffleId, attempt);
-            return reserveWindow(connection, shuffleId, attempt, partitions, recoveryDelayMs);
+            return reserveWindow(connection, shuffleId, attempt, partitions, recoveryDelayMs,
+                    deadline.isPresent() ? deadline.getAsLong() : null);
         });
     }
 
     private static WriteGrant reserveWindow(Connection connection, String shuffleId, TaskAttemptId attempt,
-            int partitions, long recoveryDelayMs) throws SQLException {
+            int partitions, long recoveryDelayMs, Long taskDeadline) throws SQLException {
         String sql = """
                 WITH admission AS MATERIALIZED (
                     SELECT clock_timestamp() AS started, e.expires_at, e.owner_id, e.owner_incarnation,
@@ -56,7 +58,8 @@ final class PostgresShuffleBatchStore implements ShuffleBatchStore {
                     WHERE e.execution_id = ? AND a.shuffle_id = ?
                       AND NOT EXISTS (SELECT 1 FROM shuffle_cleanup_intent WHERE query_id = e.execution_id)
                 ), permit AS MATERIALIZED (
-                    SELECT admission.*, LEAST(expires_at, started + ? * INTERVAL '1 millisecond') AS allowed_until
+                    SELECT admission.*, LEAST(expires_at, started + ? * INTERVAL '1 millisecond',
+                        to_timestamp(?::bigint / 1000.0)) AS allowed_until
                     FROM admission
                 ), reserved AS (
                     INSERT INTO shuffle_write_intent (reservation_id,shuffle_id,object_key,admission_until,
@@ -77,10 +80,11 @@ final class PostgresShuffleBatchStore implements ShuffleBatchStore {
             statement.setString(1, attempt.getQueryOrJobId());
             statement.setString(2, shuffleId);
             statement.setLong(3, ShuffleWriteSession.WINDOW_MILLIS);
-            statement.setString(4, reservation);
-            statement.setString(5, shuffleId);
-            statement.setString(6, reservationKey(shuffleId, attempt));
-            statement.setLong(7, recoveryDelayMs);
+            statement.setObject(4, taskDeadline, java.sql.Types.BIGINT);
+            statement.setString(5, reservation);
+            statement.setString(6, shuffleId);
+            statement.setString(7, reservationKey(shuffleId, attempt));
+            statement.setLong(8, recoveryDelayMs);
             try (ResultSet row = statement.executeQuery()) {
                 if (!row.next()) {
                     throw new SecurityException("shuffle write admission is expired or terminally fenced");
@@ -98,6 +102,7 @@ final class PostgresShuffleBatchStore implements ShuffleBatchStore {
         }
         transaction(dataSource, connection -> {
             int partitions = lockWritableAllocation(connection, shuffleId, attempt);
+            PostgresOriginalAdaptiveIntent.requireWrite(connection, shuffleId, attempt);
             for (StoredBatch batch : batches) {
                 requireWindowBatch(shuffleId, attempt, partitions, batch);
             }
@@ -182,6 +187,7 @@ final class PostgresShuffleBatchStore implements ShuffleBatchStore {
     public CommitResult commitAttempt(CommitCommand command) {
         return transaction(dataSource, connection -> {
             lockWritableAllocation(connection, command.shuffleId(), command.attempt());
+            PostgresOriginalAdaptiveIntent.requireWrite(connection, command.shuffleId(), command.attempt());
             Winner winner = findWinner(connection, command.shuffleId(),
                     command.attempt().getPartitionId());
             requireAttemptFence(connection, command.shuffleId(), command.attempt());

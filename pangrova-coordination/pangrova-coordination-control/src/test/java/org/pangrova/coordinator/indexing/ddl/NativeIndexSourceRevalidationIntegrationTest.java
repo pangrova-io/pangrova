@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.ddl;
 
+import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -129,8 +130,9 @@ class NativeIndexSourceRevalidationIntegrationTest {
             try (var fixture = new Fixture(db, connector, "paimon", directory.resolve("indexes"))) {
                 var jobs = GenerationAuthorityFixtures.artifacts().builds(db);
                 var service = new DurableIndexBuildService(jobs, fixture.indexes, fixture.registry,
-                        directory.resolve("native").toUri().toString(),
-                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider());
+                        NativeIndexOutputFixture.ROOT,
+                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider(),
+                        NativeIndexOutputFixture::admit);
                 String jobId = createNativeRunnable(fixture, service);
                 var job = jobs.findJob(TENANT, jobId).orElseThrow();
                 var intent = jobs.findSnapshotPinForJob(TENANT, jobId).orElseThrow();
@@ -184,8 +186,9 @@ class NativeIndexSourceRevalidationIntegrationTest {
                 var artifacts = GenerationAuthorityFixtures.artifacts();
                 var jobs = artifacts.builds(db);
                 var service = new DurableIndexBuildService(jobs, fixture.indexes, fixture.registry,
-                        directory.resolve("native").toUri().toString(),
-                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider());
+                        NativeIndexOutputFixture.ROOT,
+                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider(),
+                        NativeIndexOutputFixture::admit);
                 var legacyId = createSnapshotOnlyRunnable(fixture, snapshot);
                 var executions = new GenerationExecutionFixtures(db);
                 var anchor = executions.takeOwnership(TENANT, legacyId, "old-owner", 7);
@@ -220,7 +223,8 @@ class NativeIndexSourceRevalidationIntegrationTest {
 
                 Instant observedAt = Instant.now().plusSeconds(expiredOnly ? 2 : 0).truncatedTo(ChronoUnit.MICROS);
                 Instant nextRetry = observedAt.plusSeconds(30);
-                assertThat(jobs.listRunnableJobs(1, observedAt))
+                assertThat(jobs.listRunnableJobs(1, Long.MAX_VALUE, observedAt))
+                        .extracting(GenerationJobStore.RunnableJob::key)
                         .containsExactly(new GenerationJobKey(TENANT, legacyId));
                 var before = pageObservations(db, legacyId);
                 assertThat(before.stream().filter(page -> page.state().equals("LEASED")).toList())
@@ -243,7 +247,8 @@ class NativeIndexSourceRevalidationIntegrationTest {
                 assertThat(jobs.listSnapshotPinCleanupCandidates(10, observedAt, observedAt))
                         .noneMatch(pin -> pin.pinOwner().equals(oldPin.pinOwner()));
                 assertThat(jobs.findJob(TENANT, qualifiedId)).contains(qualified);
-                assertThat(jobs.listRunnableJobs(1, observedAt))
+                assertThat(jobs.listRunnableJobs(1, Long.MAX_VALUE, observedAt))
+                        .extracting(GenerationJobStore.RunnableJob::key)
                         .containsExactly(new GenerationJobKey(TENANT, qualifiedId));
                 var validOwner = executions.takeOwnership(TENANT, qualifiedId, "new-owner", 8);
                 assertThat(jobs.claimNextPage(TENANT, qualifiedId, validOwner, 8,
@@ -332,10 +337,9 @@ class NativeIndexSourceRevalidationIntegrationTest {
         var pages = DurableIndexBuildService.buildPages(jobId, splits, GenerationOutputTypeIds.TEXT_INDEX, 5);
         var plan = Bm25GenerationPlanBuilder.build(List.of("cat", "db", "items"), "id");
         var grant = new GenerationDispatchSpec.ResourceGrant(64L * 1024 * 1024, 1, 64L * 1024 * 1024, 60_000);
-        var submission = DurableIndexBuildSubmission.create(new DurableIndexBuildSubmission.Definition(
+        var submission = NativeIndexSubmissionFixture.create(new DurableIndexBuildSubmission.Definition(
                 TENANT, "builder", jobId, descriptor, TABLE, new NativeSourceIdentity(selected.sourceIdentity(), selected.physicalOwner().orElseThrow().identity()), plan,
-                GenerationOutputTypeIds.TEXT_INDEX, List.of(), pages, "0", fixture.directory.resolve(indexId)
-                        .toUri().toString(), jobId, grant, now));
+                GenerationOutputTypeIds.TEXT_INDEX, List.of(), pages, "0", "s3://index-fixture/staging/" + jobId, jobId, grant, now));
         // Construct the prior selected-only canonical dependency set, not an inconsistent
         // job/dispatch pair. No page is executed or Worker receipt fabricated.
         var oldDependencies = GenerationDependencySet.of(List.of(
@@ -441,7 +445,10 @@ class NativeIndexSourceRevalidationIntegrationTest {
     private static QuerySession actor() {
         return new QuerySession("native-source-revalidation", Map.of(),
                 new UserIdentity("builder", Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static final class Fixture implements AutoCloseable {

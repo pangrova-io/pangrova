@@ -133,6 +133,10 @@ public final class WriteCommitRecoveryService {
         recordTerminalOutcome(entry, token, WriteCommitState.COMMITTED);
         if (!entry.authorizationReceipt().declaration().hasGeneratedColumns()) {
             journal.acknowledgeNoDeferredWork(entry.commitFingerprint());
+        } else if (org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
+                .requireCompletedSynchronousWriteIfPresent(entry.authorizationReceipt(), entry.queryId(),
+                        entry.fragments())) {
+            journal.acknowledgeSynchronousGeneratedWrite(entry.commitFingerprint());
         }
         counters.committed++;
         LOG.info("event=write_commit_recovered outcome=COMMITTED queryId={} table={}",

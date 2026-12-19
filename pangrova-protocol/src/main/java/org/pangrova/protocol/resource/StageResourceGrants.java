@@ -47,6 +47,9 @@ public final class StageResourceGrants {
         requireAccountingDomain(grant.getProviderRequestBytes(), "provider_request_bytes");
         requireAccountingDomain(grant.getProviderResponseBytes(), "provider_response_bytes");
         requireAccountingDomain(grant.getProviderItems(), "provider_items");
+        if (grant.hasCompactionNativeSort()) {
+            org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortBudget.original(grant);
+        }
     }
 
     private static void requireAccountingDomain(long value, String fieldName) {

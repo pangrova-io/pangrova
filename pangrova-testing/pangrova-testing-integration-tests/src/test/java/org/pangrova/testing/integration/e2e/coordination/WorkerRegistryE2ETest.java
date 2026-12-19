@@ -5,7 +5,7 @@ import org.pangrova.coordinator.worker.TopologyListener;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry;
-import org.pangrova.persistence.jdbc.datasource.DriverManagerDataSource;
+import org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory;
 import org.pangrova.common.enums.MemoryPressure;
 import org.pangrova.coordination.api.membership.WorkerSnapshot;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -54,7 +54,7 @@ class WorkerRegistryE2ETest extends ContainerTestBase {
     @BeforeEach
     void setUp() throws Exception {
         var pg = RegistryPostgresFixture.requirePostgres();
-        dataSource = new DriverManagerDataSource(
+        dataSource = PooledDataSourceFactory.create(
                 pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
         MetadataSchemaInitializer.createSchema(dataSource);
         RegistryPostgresFixture.truncateAll(dataSource, "worker_registry");
@@ -66,7 +66,11 @@ class WorkerRegistryE2ETest extends ContainerTestBase {
         if (dataSource == null) {
             return;
         }
-        RegistryPostgresFixture.truncateAll(dataSource, "worker_registry");
+        try {
+            RegistryPostgresFixture.truncateAll(dataSource, "worker_registry");
+        } finally {
+            PooledDataSourceFactory.close(dataSource);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -321,13 +325,7 @@ class WorkerRegistryE2ETest extends ContainerTestBase {
 
     private static WorkerInfo createWorkerInfo(String workerId, String host,
                                                int httpPort, int transportPort) {
-        return new WorkerInfo(
-                workerId, host, httpPort, transportPort, 0,
-                HealthState.ACTIVE, MemoryPressure.NONE,
-                0.0, 0, 4L * 1024 * 1024 * 1024,
-                Instant.now(), 0.0, null,
-                2, null, List.of(), null, CanonicalWorkerInventory.actual(),
-                new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+        return new WorkerInfo(workerId, host, httpPort, transportPort, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0, 4L * 1024 * 1024 * 1024, Instant.now(), 0.0, null, 2, null, List.of(), null, CanonicalWorkerInventory.actual(), 0, new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
                         "00000000-0000-0000-0000-0000000000d1", "00000000-0000-0000-0000-0000000000e1"));
     }
 }

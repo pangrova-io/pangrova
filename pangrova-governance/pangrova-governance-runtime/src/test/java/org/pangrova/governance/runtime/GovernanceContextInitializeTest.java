@@ -67,6 +67,9 @@ class GovernanceContextInitializeTest {
         module.initialize(false);
         assertThat(names).isEmpty();
         assertThat(store.getAllEnabledRules()).hasSize(1);
+
+        assertThat(module.schedulePersistedRules()).isEqualTo(1);
+        assertThat(names).containsExactly("query_owned");
     }
 
     @Test

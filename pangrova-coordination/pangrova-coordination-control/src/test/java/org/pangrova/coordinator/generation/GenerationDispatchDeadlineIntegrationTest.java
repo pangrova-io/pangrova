@@ -79,14 +79,23 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
         builds = ModelAuthorityFixtures.artifacts().builds(dataSource);
         executions = new org.pangrova.coordinator.testinfra.CoordinatorGenerationExecutionFixtures(dataSource);
         factory = new GenerationDispatchRequestFactory(
-                ModelAuthorityFixtures.artifacts().stages(dataSource), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
+                ModelAuthorityFixtures.artifacts().stages(dataSource),
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(),
+                new org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation(
+                        ignored -> { throw new AssertionError("Index jobs have their existing pre-claim validator"); },
+                        java.time.Clock.fixed(NOW, java.time.ZoneOffset.UTC), (job, candidates) -> {
+                            throw new AssertionError("Index fixture has no retained receipt candidates");
+                        }));
     }
 
     @ParameterizedTest
     @ValueSource(longs = {30_000, 600_000})
     void canonicalDeadlineCannotExceedInitialLeaseEvenAfterDatabaseRenewal(long timeoutMillis) {
         var lease = claim(timeoutMillis);
-        var request = factory.prepare(lease, NOW).request().taskRequest();
+        var prepared = factory.prepare(lease, NOW);
+        assertThat(prepared.evidence().lease()).isEqualTo(lease);
+        assertThat(prepared.evidence().job().jobId()).isEqualTo(lease.jobId());
+        var request = prepared.request().taskRequest();
         long expected = Math.min(lease.expiresAt().toEpochMilli(), NOW.toEpochMilli() + timeoutMillis);
         assertThat(request.getDeadlineEpochMs()).isEqualTo(expected);
         assertThat(request.getOperatorBindingsList()).allSatisfy(binding ->
@@ -96,7 +105,7 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
                 .isNotEqualTo("00000000000000000000000000000000");
         assertThat(request.getTraceContext().getSpanId()).matches("[0-9a-f]{16}")
                 .isNotEqualTo("0000000000000000");
-        assertThat(org.pangrova.protocol.task.CanonicalTaskRequests.callbackFor(request).getTraceContext())
+        assertThat(org.pangrova.protocol.catalog.CanonicalTaskRequests.callbackFor(request).getTraceContext())
                 .isEqualTo(request.getTraceContext());
         assertThat(request.getAttempt().getFencingToken()).isEqualTo(lease.fencingToken());
         assertThat(request.getAttempt().getExecutionOwner().getOwnerId()).isEqualTo(lease.leaseOwner());
@@ -105,8 +114,16 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
                 .isEqualTo(lease.executionAnchor().ownerIncarnation());
         assertThat(request.getAttempt().getExecutionOwner().getFencingToken())
                 .isEqualTo(lease.executionAnchor().fencingToken());
-        assertThat(builds.renewPage(lease, Duration.ofMinutes(10), NOW.plusSeconds(10))).isTrue();
-        var rebound = factory.prepare(lease, NOW.plusSeconds(10)).request().taskRequest();
+        var renewedAt = NOW.plusSeconds(10).plusNanos(123);
+        var confirmedExpiry = builds.renewPage(lease, Duration.ofMinutes(10), renewedAt).orElseThrow();
+        assertThat(confirmedExpiry).isEqualTo(NOW.plusSeconds(10).plus(Duration.ofMinutes(10)));
+        var confirmedLease = lease.withConfirmedExpiry(confirmedExpiry);
+        var preparedLease = ModelAuthorityFixtures.artifacts().stages(dataSource)
+                .prepareLeasedPartition(confirmedLease, renewedAt, partition -> partition.lease());
+        assertThat(preparedLease).isEqualTo(confirmedLease);
+        var original = factory.prepare(lease, renewedAt);
+        assertThat(original.evidence().lease()).isEqualTo(lease);
+        var rebound = original.request().taskRequest();
         assertThat(rebound.getDeadlineEpochMs()).isLessThanOrEqualTo(lease.expiresAt().toEpochMilli());
         assertThat(request.getDeadlineEpochMs()).isEqualTo(expected);
         assertThatThrownBy(() -> factory.prepare(lease, lease.expiresAt()))

@@ -7,6 +7,7 @@ import org.pangrova.common.exception.ConfigurationException;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.connector.api.enums.ConnectorRole;
 
 import java.util.List;
@@ -28,6 +29,26 @@ class ConnectorFactoryRegistryTest {
         assertThat(registry.names()).containsExactlyInAnyOrder("iceberg", "paimon");
         assertThat(registry.find("iceberg")).containsSame(iceberg);
         assertThat(registry.require("paimon")).isSameAs(paimon);
+    }
+
+    @Test
+    void publishesAnImmutableRoleScopedStorageContract() {
+        var factory = new RoleFactory("lake", Set.of(ConnectorRole.COORDINATOR));
+        var coordinator = ConnectorFactoryRegistry.of(List.of(factory), ConnectorRole.COORDINATOR);
+        assertThat(coordinator.storageContract("lake")).isEqualTo(ConnectorStorageContract.unscoped("lake"));
+        var worker = ConnectorFactoryRegistry.of(List.of(factory), ConnectorRole.WORKER);
+        assertThat(worker.names()).isEmpty();
+    }
+
+    @Test
+    void rejectsMissingOrMismatchedStorageDeclaration() {
+        for (var invalid : java.util.Arrays.asList(null, ConnectorStorageContract.unscoped("different"))) {
+            var factory = new TestFactory("lake") {
+                @Override public ConnectorStorageContract storageContract() { return invalid; }
+            };
+            assertThatThrownBy(() -> ConnectorFactoryRegistry.of(List.of(factory)))
+                    .isInstanceOf(ConfigurationException.class).hasMessageContaining("storage contract");
+        }
     }
 
     @Test
@@ -167,6 +188,11 @@ class ConnectorFactoryRegistryTest {
         @Override
         public void validateConfiguration(Map<String, String> config) {
             java.util.Objects.requireNonNull(config, "config");
+        }
+
+        @Override
+        public ConnectorStorageContract storageContract() {
+            return ConnectorStorageContract.unscoped(getName());
         }
 
         @Override

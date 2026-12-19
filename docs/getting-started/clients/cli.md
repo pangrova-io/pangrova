@@ -30,6 +30,12 @@ trusted, isolated development instance using the NOOP authenticator:
 bin/pangrova-cli.sh --host localhost --port 8080
 ```
 
+`--help` (or `-h`) prints the accepted connection options and exits without connecting.
+
+Basic authentication accepts `--user` with either `--password` or `--password-env <NAME>`; the environment form keeps the secret out of the process argument list, which other local processes can read. The two password sources are mutually exclusive.
+
+Exit status: `0` on success or `--help`, `2` for an invalid invocation, and `1` for any other failure. Failures print a single `error: <reason>` line on standard error instead of a stack trace.
+
 For a credential-bearing connection, use the service's real authentication
 method and TLS options below. Do not disable authentication or endpoint
 verification to connect a client.
@@ -42,7 +48,15 @@ verification to connect a client.
 | `--port <port>` | `8080` | Coordinator port |
 | `--catalog <name>` | — | Default catalog |
 | `--schema <name>` | — | Default schema |
-| `--file <path>` | — | Execute one complete SQL statement from a UTF-8 file; failures exit nonzero |
+| `--session-property <name=value>` | — | Repeat for each SQL submission property. Values may contain additional equals signs. |
+| `--server-action info` | — | Check API compatibility and print server identity as JSON. Accepts only connection options. |
+| `--catalog-action <list/schemas/tables>` | — | List visible catalogs, schemas or tables via REST |
+| `--catalog-action <branches/tags/snapshots/files/manifests/partitions/indexes>` | — | Stream table metadata in JSON Lines over the configured SQL and Flight connection |
+| `--catalog-name <name>` | — | Required for every catalog action except `list` |
+| `--schema-name <name>` | — | Required for `tables` and table metadata |
+| `--table-name <name>` | — | Required for table metadata |
+| `--file <path>` | — | Execute one complete statement from a regular UTF-8 SQL file up to 8 MiB. |
+| `--parameters-file <path>` | — | Bind an ordered JSON array of scalar values to `?` in the SQL file. |
 | `--output <path>` | stdout | Write batch results to a new file; requires `--file` |
 | `--execution-receipt <path>` | — | Write a new JSON execution receipt after consuming results and confirming FINISHED; requires `--file` |
 | `--sql-session-action <open/head/receipt/close>` | — | Execute one standalone durable session lifecycle operation; incompatible with SQL batch options |
@@ -62,9 +76,22 @@ verification to connect a client.
 | `--result-tls-certificate-chain <path>` / `--result-tls-private-key <path>` | — | PEM client certificate and key for result-channel mutual TLS; both and explicit result trust roots are required |
 | `--query-diagnostics-action <history/profile>` | — | Observe one exact query without recovering its receipt |
 | `--query-profile-source <current/history>` | — | Required for profile only; select actual current Coordinator or durable history |
+| `--media-action describe` / `--media-action read` | — | Resolve a versioned Blob or read a pinned byte range |
+| `--media-catalog`, `--media-schema`, `--media-table`, `--media-column` | — | Exact published cell coordinates |
+| `--media-version`, `--media-row-id` | — | Positive version and nonnegative stable row ID |
+| `--media-manifest`, `--media-offset`, `--media-length`, `--media-output` | — | Required for reads. Use the descriptor digest, zero-based byte offset, positive byte count and a new output path. |
+| `--dataset-action history-source` / `--dataset-stream <name>` | — | Discover the original commit execution ID of a retained stream |
+| `--dataset-action history-range` / `--dataset-stream <name>` | — | List a closed interval of committed batches using `--dataset-history-request` |
+| `--dataset-action history-materialize` / `--dataset-stream <name>` | — | Export all stages of a committed interval to a single new IPC file |
+| `--dataset-action history-head` / `--dataset-stream <name>` | — | Pin the latest committed batch to a separate read version |
+| `--dataset-action history-enroll` / `--dataset-history-request <path>` | — | Enroll or reopen one exact retained Dataset version |
+| `--dataset-action history-export` / `--dataset-checkpoint <token>` | — | Export one complete retained stage. Supply the same request file and a new `--dataset-output`. Omit the checkpoint for the first stage. |
 | `--dataset-action status` | — | Observe one exact logical Dataset version without opening a read |
 | `--dataset-catalog <name>` / `--dataset-schema <name>` / `--dataset-name <name>` | — | Explicit Dataset identity; all three required |
 | `--dataset-version <integer>` | — | Exact positive signed 64-bit version; no implicit latest selection |
+| `--dataset-action export` / `--dataset-output <path>` | — | Export one published immutable Dataset to a new local Arrow IPC stream |
+| `--dataset-start <integer>` / `--dataset-stop <integer>` | — | Materialized export requires an explicit nonempty half-open ordinal range |
+| `--dataset-columns <JSON array>` | Published columns | Materialized export's exact ordered projection; snapshot exports the full defined projection |
 | `--stage-import-action <submit/status/sources/cancel/await>` | — | Execute one standalone authorized Stage lifecycle action |
 | `--stage-import-request <path>` | — | Submit-only canonical bounded JSON request file |
 | `--stage-import-id <uuid>` | — | Exact Stage job identity for status, sources, cancellation or await |
@@ -136,6 +163,145 @@ lease, proof of current availability, or authorization to read retained files.
 It neither submits a query nor starts a Dataset read, and cannot be combined
 with other standalone actions or SQL batch options.
 
+### Export a published Dataset to Arrow IPC
+
+Export a retained logical snapshot without inventing global row ordinals:
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --dataset-action export \
+  --dataset-catalog lake --dataset-schema training --dataset-name samples --dataset-version 42 \
+  --dataset-output /private/snapshot.arrow --query-timeout 30m
+```
+
+For an ordered materialization, select the exact nonempty logical range and
+optionally its ordered columns as a JSON string array:
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --dataset-action export \
+  --dataset-catalog lake --dataset-schema training --dataset-name samples --dataset-version 43 \
+  --dataset-start 0 --dataset-stop 100000 --dataset-columns '["id","payload"]' \
+  --dataset-output /private/range.arrow --query-timeout 30m
+```
+
+The CLI uses the existing exact Java Dataset/Flight path. A materialized
+export plans bounded pages and closes each admitted page before the next,
+while a snapshot exports its complete defined projection and reports only
+observed rows. The native Arrow IPC stream is written to a private local
+draft, forced and published atomically as a new file only after terminal
+query success and accepted read-close intent. Existing output is not
+replaced. One JSON receipt includes the exact version/source lineage,
+manifest/schema digests, projection, optional ordinal range, observed row
+count, file byte length and SHA-256. This receipt is local file integrity,
+not server read authority, a stable snapshot row count or an application
+checkpoint. The operation never combines with other standalone actions or SQL.
+
+### Pin the latest committed event batch
+
+For [a committed head read](../../sql-reference/streaming.md#read-the-latest-committed-event-batch),
+save a request with only `definition` in `head.json`. Omit
+`source_snapshots` from that definition. Use a fresh read version.
+
+```bash
+bin/pangrova-cli.sh --dataset-action history-head --dataset-stream orders_stream \
+  --dataset-catalog events_catalog --dataset-schema default \
+  --dataset-name orders_head --dataset-version 1 --dataset-history-request head.json
+```
+
+The receipt contains `source` and `history`. For `history-export`, keep
+the same version and definition, add `source.originalCommitExecutionId`
+as the top-level `originalCommitExecutionId` and restore
+`definition.source_snapshots` using the returned qualified table name
+and decimal `source.baseSnapshotId` as a string. This keeps the export
+bound to the recorded commit as ingestion continues.
+
+### List committed batches
+
+Save the required `lastExecutionId` and optional `firstExecutionId` in
+`range.json`. Use execution IDs returned by `history-source`. Both endpoints
+are included. Omitting the first starts at the current generation's first
+commit. The [range API](../../sql-reference/streaming.md#read-a-range-of-committed-event-batches)
+rejects requests over 64 batches.
+
+```bash
+bin/pangrova-cli.sh --dataset-action history-range --dataset-stream orders_stream \
+  --dataset-history-request range.json
+```
+
+The JSON array contains authorized sources in commit order.
+
+To export the entire interval into one Arrow IPC file, add a `definition`
+object to the range request. Use the same projection and retention as for
+`history-head`. Omit source selectors. Save it as `materialize.json`.
+Reserve consecutive Dataset versions starting at `--dataset-version`, one
+per batch, and supply a new output path.
+
+```bash
+bin/pangrova-cli.sh --dataset-action history-materialize --dataset-stream orders_stream \
+  --dataset-catalog events_catalog --dataset-schema default --dataset-name orders_range \
+  --dataset-version 1 --dataset-history-request materialize.json --dataset-output orders.arrow
+```
+
+The CLI publishes the file after every stage has finished and closed.
+The receipt includes `batches` in commit order, the file length in `bytes`
+and its `sha256`. Each batch identifies its source, immutable read version,
+stage and row counts, and final checkpoint. Repeating an identical export
+to a new path reuses the original versions until retention expires.
+
+### Read a frozen event history
+
+Use [retained event history](../../sql-reference/streaming.md) when the
+stream may advance during training. Select the original commit explicitly.
+Save a JSON request file containing exactly `originalCommitExecutionId`
+and `definition`. Use the commit returned by `history-source` and the
+Dataset definition for that source. The CLI reads a single JSON object
+up to 16 MiB. Duplicate keys and trailing documents are rejected.
+
+```bash
+bin/pangrova-cli.sh --dataset-action history-source --dataset-stream orders_stream
+
+version=(--dataset-catalog events_catalog --dataset-schema default \
+  --dataset-name orders_frozen --dataset-version 1 \
+  --dataset-history-request frozen.json)
+bin/pangrova-cli.sh --dataset-action history-enroll "${version[@]}"
+bin/pangrova-cli.sh --dataset-action history-export "${version[@]}" \
+  --dataset-output first.arrow
+```
+
+Include the usual connection and Flight TLS options for your deployment.
+Export reopens the original version, streams one stage and checks the next
+stage before publishing the Arrow file. Verify `bytes` and `sha256` and
+save the receipt with that file. If `complete` is false, supply the returned
+`nextCheckpoint` as `--dataset-checkpoint` with the same request file and
+a fresh output path. The `completedCheckpoint` records the stage just
+exported. It cannot start a new export. If the receipt is lost, use the
+same input checkpoint with another new output path.
+
+The `indexProgress` object accompanies the completed stage. Compare
+`shardVersion` only for matching `shardScopeSha256` values. The
+`indexedSstables` count describes the frozen primary-key and Bloom files
+held for that shard version. See the [retained history fields](../../sql-reference/streaming.md)
+for the full receipt and its scope.
+
+### Bind values to SQL
+
+For a file containing `SELECT score-? FROM orders WHERE id=?`, save
+`[-3, 42]` in a separate private JSON file. Supply both files together.
+
+```sh
+bin/pangrova-cli.sh --file query.sql --parameters-file values.json
+```
+
+Batch execution, a selected SQL session and detached job submission all
+bind before creating a receipt. The SQL digest covers the submitted text
+including rendered values. Protect SQL logs and parameter files accordingly.
+Markers inside comments, strings or quoted identifiers are ignored.
+Use null, booleans, strings and numbers within the SQL numeric range.
+The values file accepts one array of up to 65,536 scalars. Each input and
+the resulting UTF-8 SQL must fit in 8 MiB. Missing or excess values fail
+locally. Keep inputs separate from result files, receipts and locks.
+
 ### Detached query job lifecycle
 
 Submit one existing SQL file and retain the returned owner authority for
@@ -149,7 +315,7 @@ bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
 
 The local SQL text is limited to 8 MiB of valid UTF-8; the deployment's
 configured HTTP request limit still applies. Submit may use the
-same `--catalog`, `--schema` or explicit selected durable session
+same `--catalog`, `--schema`, `--session-property` or explicit selected durable session
 `--sql-session-id`, `--sql-session-revision`, and `--idempotency-key` as
 ordinary batch SQL. It creates a new permission-protected receipt on a
 POSIX-capable filesystem; use a private caller-owned directory. Before
@@ -202,6 +368,34 @@ file with an unconfirmed receipt); reconcile the original query rather
 than requesting its result again. An observed successful operation with
 no result set reports NO_RESULT and creates no output. Empty tabular
 results still produce a valid Arrow schema.
+
+### Read a versioned media range
+
+Use a stable row ID from a [managed Blob table](../connectors/lance.md#managed-blob-v2-on-s3).
+The descriptor request returns `absent`, `sizeBytes` and `manifestSha256`. An absent
+value means SQL NULL. An empty value has size zero. Only a present value with
+enough bytes can satisfy a read.
+
+```bash
+cell=(--media-catalog lake_lance --media-schema sales --media-table assets
+      --media-column payload --media-version 5 --media-row-id 4)
+bin/pangrova-cli.sh "${cell[@]}" --media-action describe
+```
+
+Set `MANIFEST` to the returned SHA-256 digest. For a value of at least 70,017
+bytes, read 70,000 bytes starting at offset 17. Supply the same connection,
+authentication and Flight options for both commands.
+
+```bash
+bin/pangrova-cli.sh "${cell[@]}" --media-action read --media-manifest "$MANIFEST" \
+  --media-offset 17 --media-length 70000 --media-output clip.bin
+```
+
+The CLI verifies the manifest before fetching data and checks each window
+of up to 65,536 bytes against the same descriptor. Each query has its own
+`--query-timeout`. The CLI publishes a private file only after the whole range
+has been written. It refuses an existing output path. The JSON receipt includes
+the range length in `bytes` and the output digest in `sha256`.
 
 ### Authorized FILE observations
 
@@ -391,6 +585,49 @@ detects terminal width, with `COLUMNS` as an optional override. Below 80 columns
 the CLI switches to a compact wordmark. Color is disabled automatically for
 piped or redirected output and whenever `NO_COLOR` is set; `TERM=dumb` also
 disables it.
+
+### Server version
+
+Run `bin/pangrova-cli.sh --server-action info` with the usual connection
+options. The command exits unsuccessfully if the advertised API range
+excludes this client. The JSON includes `server_name`, `api_version`,
+`min_api_version` and, when available, `server_version`.
+
+### SQL defaults and catalog discovery
+
+List visible tables, then resolve unqualified names in a SQL file using the
+same catalog and schema.
+
+```bash
+bin/pangrova-cli.sh --catalog-action tables --catalog-name lake --schema-name training
+bin/pangrova-cli.sh --file query.sql --session-property catalog=lake --session-property schema=training
+```
+
+Session properties apply to every SQL submission in the interactive shell,
+to batch execution and to `--query-job-action submit`. Duplicate names,
+including collisions with `--catalog` or `--schema`, are rejected. Use
+nonempty values and names without whitespace. Keep credentials out of
+command-line properties. Standalone metadata and lifecycle actions reject
+`--session-property`.
+
+### Table metadata
+
+To inspect a versioned Iceberg table, supply all three identifier components
+separately. Add your usual authentication and Flight TLS options.
+
+```bash
+bin/pangrova-cli.sh --catalog-action tags --catalog-name lake --schema-name training --table-name frames
+```
+
+Choose `branches`, `tags`, `snapshots`, `files`, `manifests`, `partitions` or
+`indexes` according to connector support. The CLI submits a native metadata
+query and streams one JSON object per line. The first event is `schema` with
+ordered `columns`. Each `row` carries a `values` array in that order. Use a
+parser that preserves signed 64-bit integers for snapshot IDs. A successful
+empty result has a schema and a `complete` event with `rows` equal to zero.
+Require both a zero exit code and the final `complete` event with its
+`query_id` and row count. Earlier rows alone cannot confirm success. The
+`--query-timeout` budget includes waiting for the query to drain.
 
 ### Durable SQL session lifecycle
 

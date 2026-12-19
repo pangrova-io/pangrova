@@ -5,10 +5,16 @@ import org.pangrova.connector.api.query.ConnectorQueryOperation;
 import org.pangrova.connector.api.metadata.ConnectorMetadataLease;
 import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
 import org.pangrova.connector.api.metadata.ConnectorQueryCleanupResult;
+import org.pangrova.connector.api.metadata.OriginalInputDefinitionScope;
+import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
@@ -19,6 +25,11 @@ final class QueryConnectorAuthority implements ConnectorMetadataScope {
     private final ConnectorQueryAuthority issued;
     private final Map<String, MetadataBegin> metadata = new LinkedHashMap<>();
     private boolean cleaning;
+    private OriginalInputDefinitionScope originalInputDefinition;
+    private volatile ProtectedExternalReads protectedExternalReads;
+
+    private record ProtectedExternalReads(ExecutionAnchor journalAnchor,
+            Map<QualifiedTableName, ConnectorReadSelection> bindings) {}
 
     QueryConnectorAuthority(QueryStateMachine state, ConnectorQueryAuthority issued) {
         this.state = state;
@@ -27,6 +38,67 @@ final class QueryConnectorAuthority implements ConnectorMetadataScope {
 
     boolean matches(ConnectorQueryAuthority other) {
         return issued == other;
+    }
+
+    synchronized void bindOriginalInputDefinition(OriginalInputDefinitionScope scope) {
+        if (isClosed() || !queryId().equals(scope.executionId())
+                || (originalInputDefinition != null && !originalInputDefinition.equals(scope))) {
+            throw new IllegalStateException("Original input definition differs from this query owner");
+        }
+        originalInputDefinition = scope;
+    }
+
+    @Override public synchronized Optional<OriginalInputDefinitionScope> originalInputDefinition() {
+        return Optional.ofNullable(originalInputDefinition);
+    }
+
+    synchronized void bindProtectedExternalReads(ExecutionAnchor journalAnchor,
+            Map<QualifiedTableName, ConnectorReadSelection> reads) {
+        if (isClosed() || protectedExternalReads != null || reads.isEmpty()
+                || reads.values().stream().anyMatch(selection -> !ExternalIcebergReadSnapshot.isExternalRead(selection)
+                        || selection.snapshotId().isEmpty() || selection.schemaIdentity().isEmpty()
+                        || selection.physicalOwner().isPresent() || selection.statisticsVersion().isPresent())) {
+            throw new SecurityException("Cannot change the original policy-protected external Iceberg selections");
+        }
+        protectedExternalReads = new ProtectedExternalReads(journalAnchor, Map.copyOf(reads));
+    }
+
+    @Override
+    public void requireProtectedExternalRead(
+            org.pangrova.connector.api.session.ConnectorSession session,
+            QualifiedTableName table, ConnectorReadSelection selection) {
+        var protectedReads = protectedExternalReads;
+        if (protectedReads == null || state.journalGrant() != protectedReads.journalAnchor()
+                || isClosed() || !state.hasJournalOwnership() || session.getQueryAuthority().orElse(null) != this
+                || !java.util.Objects.equals(state.getTenantId(), session.getProperties().get("tenant_id"))
+                || !state.isOwnedBy(session.getUser()) || !selection.equals(protectedReads.bindings().get(table))) {
+            throw new SecurityException("Missing original policy-protected external Iceberg selection");
+        }
+    }
+
+    QualifiedTableName requireIssuedExternalTable(ExecutionAnchor current, String tenant, String principal,
+            String catalog, String source, long snapshot, String registrationSha256) {
+        var reads = protectedExternalReads;
+        var original = reads == null ? null : reads.journalAnchor();
+        if (original == null || state.journalGrant() != original || !state.hasJournalOwnership() || isClosed()
+                || !queryId().equals(current.executionId()) || !original.ownerId().equals(current.ownerId())
+                || !original.ownerIncarnation().equals(current.ownerIncarnation())
+                || original.fencingToken() != current.fencingToken()
+                || tenant == null || !tenant.equals(state.getTenantId()) || !state.isOwnedBy(principal)) {
+            throw new SecurityException("Missing original policy-protected external Iceberg selection");
+        }
+        var matches = reads.bindings().entrySet().stream()
+                .filter(entry -> entry.getKey().catalog().equals(catalog) && entry.getKey().toString().equals(source))
+                .limit(2).toList();
+        if (matches.size() != 1) {
+            throw new SecurityException("Issued external Iceberg source is absent or ambiguous");
+        }
+        var match = matches.get(0);
+        if (snapshot <= 0 || match.getValue().snapshotId().orElse(0) != snapshot
+                || !ExternalIcebergReadSnapshot.hasRegistration(match.getValue(), registrationSha256)) {
+            throw new SecurityException("Issued external Iceberg source changed its snapshot or registration");
+        }
+        return match.getKey();
     }
 
     @Override public String queryId() {

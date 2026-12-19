@@ -112,7 +112,7 @@ pub unsafe extern "C" fn lance_ffi_reader_set_projection(
         if columns.is_null() || count == 0
                 || (count > 4096 && matches!(&reader.source, ReadSource::Physical { .. }))
                 || !reader.progress.projection_mutable() {
-            return Err("Physical projection is bounded and must precede scanning".into());
+            return Err("Physical projection is bounded and cannot change after scanning starts".into());
         }
         let mut names = Vec::with_capacity(count);
         for column in unsafe { slice::from_raw_parts(columns, count) } {

@@ -83,7 +83,7 @@ Supported operations:
 
 | Operation | Endpoint it unlocks | Required privileges (volume / stage) |
 |---|---|---|
-| `head` | `POST /v1/file-space/head` | `READ_VOLUME` / `USAGE_STAGE` + `READ_STAGE` |
+| `head` | `POST /v1/file-space/head`, `POST /v1/file-space/lookup` | `READ_VOLUME` / `USAGE_STAGE` + `READ_STAGE` |
 | `list` | `POST /v1/file-space/list` | `READ_VOLUME` / `USAGE_STAGE` + `READ_STAGE` |
 | `read` | `GET /v1/file-space/object` | `READ_VOLUME` / `USAGE_STAGE` + `READ_STAGE` |
 | `write` | `PUT /v1/file-space/object`, multipart endpoints | `READ_VOLUME` + `WRITE_VOLUME` / `USAGE_STAGE` + `WRITE_STAGE` |
@@ -185,9 +185,16 @@ managed import, Native, or physical GC qualification.
 
 ## SQL stage listing
 
-`LIST @stage` is the SQL entry point for the `list` operation. The statement
-takes one ticket authorized by `USAGE_STAGE` and `READ_STAGE` for the requested prefix, then asks a Worker to
-enumerate that prefix recursively:
+`LIST @stage` requires `USAGE_STAGE` and `READ_STAGE`. The Stage root and a path
+ending in `/` select descendants recursively. For a path without a trailing slash,
+the Worker first checks the exact object with a signed metadata grant. Only a
+confirmed absence allows LIST to enumerate the directory under that path.
+An error stops the statement. A pattern filters the selected objects after this
+decision. Use the trailing slash to list children when an object and a directory
+share a name. Visibility depends on the store. MinIO 2024.12.18 can hide a
+child from prefix listings while an object occupies its parent key, even
+though a direct GET of the child succeeds. Keep object and directory names
+distinct when recursive enumeration is required.
 
 ```sql
 LIST @media.raw.stage_landing;
@@ -216,7 +223,10 @@ does not match is dropped. An invalid expression fails with
 
 The Coordinator pages through the Worker listing internally, so one statement can
 return more rows than a single page; it gives up with `FILE_STORAGE_UNAVAILABLE`
-after 10,000 pages. The Coordinator records the list grant once. The Worker records
+after 10,000 pages. Repeated cursors or duplicate matched keys fail the statement.
+LIST and REMOVE each admit up to 100,000 matches and 32 Mi UTF-16 code units
+of retained metadata and cursors. Narrow the path or pattern for larger selections.
+The Coordinator records each grant. The Worker records
 `FILE_LISTED` for each page the storage provider returns. The statement fails with
 `FILE_STORAGE_NOT_CONFIGURED` when the file plane has no signing secret.
 
@@ -248,9 +258,11 @@ suspended `null`-version removal fails with `FILE_STORAGE_UNAVAILABLE` before th
 DELETE request. Enabling versioning supports exact-version deletion. A successful
 HEAD alone cannot make an unconditional delete safe against concurrent overwrites.
 
-`REMOVE @stage` deletes the objects matched under a prefix. It takes the same
-shape as `LIST` plus the `PATTERN` filter, and requires `WRITE_STAGE` on the
-stage in addition to `USAGE_STAGE` and `READ_STAGE` (used to enumerate the match set):
+`REMOVE @stage` requires `WRITE_STAGE`, `USAGE_STAGE` and `READ_STAGE`.
+A nonempty path without a trailing slash selects **only that key**. A missing
+key returns zero rows, even when the path has children. Use a trailing slash
+for recursive deletion. The Stage root selects all objects. Each quoted
+path segment must be nonempty and contain no slash or surrounding whitespace.
 
 ```sql
 REMOVE @media.raw.stage_landing/images/a.jpg;
@@ -266,12 +278,18 @@ The result has two columns:
 
 Behavior:
 
-- The whole match set is listed before the first delete, so a listing failure
+- Each delete rechecks the original Stage identity, revision and storage profile
+  incarnation and revision. Replacing the Stage stops further deletes.
+- The whole match set is selected before the first delete, so a listing failure
   leaves the prefix untouched. A delete invalidates nothing an in-flight list
   depends on.
-- Each object is deleted with the provider version or ETag observed in the
-  listing. An object that changed after the listing is reported as an error
-  instead of being silently overwritten away.
+- Each delete requires one observed identity. For an ETag-only listing, the
+  Worker checks the ETag against current metadata, then deletes with the
+  provider identity from that same response. On versioned OSS the delete
+  targets the exact version selected by that check. A later replacement
+  survives. Missing identity, mismatched ETag or expired grants fail the row.
+  An ETag cannot distinguish replacements with the same validator before
+  the metadata check.
 - The Worker records each successful listing page and each provider-acknowledged
   deletion. A failed version precondition produces no successful deletion event.
 - A single failed delete does not discard the results of the objects that were
@@ -297,7 +315,8 @@ and optional MD5 in PostgreSQL. No file bodies pass through the coordinator.
 
 Each page and its continuation checkpoint are stored atomically in a private
 refresh area. An empty page with a continuation token is not the end of the scan.
-Only a terminal page permits publication: the observed directory replaces its
+A repeated cursor or relative path aborts the refresh and preserves the previous
+generation. Only a terminal page permits publication. The observed directory replaces its
 published rows in a single transaction. Failures and privilege revocation leave
 the previous published rows intact. Starting another refresh fences the prior
 attempt; a stale completion or abort cannot modify the newer attempt.
@@ -329,6 +348,7 @@ it does not change the SQL availability stated above.
 | Endpoint | Purpose |
 |---|---|
 | `POST /v1/file-space/head?descriptor=&signature=` | Object metadata: size, last-modified, ETag, version |
+| `POST /v1/file-space/lookup` | Exact key with a signed HEAD descriptor, page size 1 and no cursor. Returns an empty page only for a missing object |
 | `POST /v1/file-space/list` | One page of a recursive listing under the descriptor path |
 | `PUT /v1/file-space/object` | Single-request upload of at most 5 GiB |
 | `GET /v1/file-space/object` | Read a byte range, optionally pinned to a version |

@@ -4,7 +4,7 @@ import org.pangrova.indexing.config.IndexingConfig;
 import org.pangrova.indexing.storage.IndexStorageManager;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.connector.api.index.FileSystemAccessor;
-import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 
 import java.util.function.Function;

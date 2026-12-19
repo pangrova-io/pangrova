@@ -226,6 +226,21 @@ TEST(BlockReservationAccountTest, CloseWaitsForOwnerToDrainAndDoesNotReuseRetire
   EXPECT_THROW(account.change(1), std::logic_error);
 }
 
+TEST(BlockReservationAccountTest, DrainRejectsLiveUseAndCannotForgiveFailedFinalRelease) {
+  int releases = 0;
+  BlockReservationAccount account(8, [&](int64_t diff) -> int64_t {
+    if (diff > 0) return diff == 8 ? 0 : diff;
+    ++releases;
+    throw std::runtime_error("release interrupted");
+  });
+  ASSERT_EQ(account.change(3), 3);
+  EXPECT_THROW(account.closeAfterDrain(), std::logic_error);
+  ASSERT_EQ(account.change(-3), 3);
+  EXPECT_THROW(account.closeAfterDrain(), std::runtime_error);
+  EXPECT_THROW(account.closeAfterDrain(), std::logic_error);
+  EXPECT_EQ(releases, 1);
+}
+
 TEST(BlockReservationAccountTest, UncertainExternalReleaseDoesNotRestoreUsableCredit) {
   BlockReservationAccount account(8, [](int64_t diff) {
     return diff > 0 ? diff : int64_t{0};
@@ -235,6 +250,7 @@ TEST(BlockReservationAccountTest, UncertainExternalReleaseDoesNotRestoreUsableCr
   EXPECT_EQ(account.snapshot().used_bytes, 0);
   EXPECT_EQ(account.snapshot().reserved_bytes, 0);
   EXPECT_EQ(account.snapshot().transfers_in_flight, 0);
+  EXPECT_THROW(account.closeAfterDrain(), std::logic_error);
 }
 
 }  // namespace

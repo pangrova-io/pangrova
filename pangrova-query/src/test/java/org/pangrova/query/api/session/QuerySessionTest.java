@@ -26,8 +26,9 @@ class QuerySessionTest {
         var authority = new UnusedAuthority("query");
         var actor = new UserIdentity("actor", Set.of(), Map.of(), Instant.EPOCH);
         var original = new QuerySession("query", Map.of("catalog", "catalog"), actor, "unresolved",
-                Optional.of(authority), trace, Map.of("catalog.schema.exact", 17L),
-                Map.of("catalog.schema.delta", new SnapshotRange(29, 23)), true, OptionalLong.of(19L));
+                Optional.of(authority), trace, new QuerySession.SourceSelection(Map.of("catalog.schema.exact", 17L), java.util.Map.of(), java.util.Map.of()),
+                Map.of("catalog.schema.delta", new SnapshotRange(29, 23)), true, OptionalLong.of(19L),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var copy = original.withTenantId("resolved").withSessionProperties(Map.of("schema", "schema"))
                 .withUserIdentity(actor).withQueryAuthority(authority).withTraceContext(trace);
         assertThat(copy.queryAuthority()).containsSame(authority);
@@ -49,7 +50,10 @@ class QuerySessionTest {
     void journalAdmissionPreservesTheExactIdentity() throws Exception {
         var actor = new UserIdentity("alice\"\\team", Set.of(), Map.of(), Instant.EPOCH);
         var session = new QuerySession("query\"1", Map.of("schema", "private"), actor, null,
-                Optional.empty(), trace);
+                Optional.empty(), trace,
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         String payload = JournalSessionPayload.encode(session);
         var json = CanonicalJsonMapper.readTree(payload);
@@ -73,7 +77,10 @@ class QuerySessionTest {
     @Test
     void authorityCannotBeReplacedOrReboundToAnotherQueryIdentity() {
         var authority = new UnusedAuthority("query");
-        var session = new QuerySession("query", Map.of(), null, null, Optional.empty(), trace);
+        var session = new QuerySession("query", Map.of(), null, null, Optional.empty(), trace,
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var admitted = session.withQueryAuthority(authority);
         assertThatThrownBy(() -> admitted.withQueryId("other")).isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> admitted.withQueryAuthority(new UnusedAuthority("query")))
@@ -87,7 +94,10 @@ class QuerySessionTest {
     void mutableInputsAreFrozenAndExactAndIncrementalSelectionsCannotOverlap() {
         var snapshots = new HashMap<>(Map.of("table", 42L));
         var props = new HashMap<>(Map.of("source_snapshots", "untrusted-client-text"));
-        var session = new QuerySession("query", props, null, null, Optional.empty(), trace)
+        var session = new QuerySession("query", props, null, null, Optional.empty(), trace,
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                 .withSourceSnapshots(snapshots);
         snapshots.put("table", 99L);
         props.clear();
@@ -99,7 +109,10 @@ class QuerySessionTest {
         assertThatThrownBy(() -> session.withSourceIncrementalRanges(Map.of("table", new SnapshotRange(1, 2))))
                 .isInstanceOf(IllegalArgumentException.class);
         var fromClientProperties = new QuerySession("client", session.sessionProperties(), null, null,
-                Optional.empty(), trace);
+                Optional.empty(), trace,
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         assertThat(fromClientProperties.sourceSnapshots()).isEmpty();
         assertThat(fromClientProperties.sourceIncrementalRanges()).isEmpty();
         assertThat(fromClientProperties.internalMaterializationExecution()).isFalse();
@@ -108,7 +121,10 @@ class QuerySessionTest {
     @Test
     void immutableSnapshotReadFenceBelongsOnlyToIssuedSelectorAndSurvivesCopies() {
         var session = new QuerySession("query", Map.of(), null, "tenant",
-                Optional.of(new UnusedAuthority("query")), trace)
+                Optional.of(new UnusedAuthority("query")), trace,
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                 .withSourceSnapshots(Map.of("lake.raw.source", 42L));
         var fence = new QuerySession.SnapshotReadFence("lake.raw.source", 42, "exact-source",
                 "a".repeat(64), "b".repeat(64));
@@ -120,7 +136,10 @@ class QuerySessionTest {
         assertThatThrownBy(guarded::withInternalMaterializationExecution).hasMessageContaining("issued source selectors");
         assertThatThrownBy(() -> guarded.withSourceSnapshots(Map.of("lake.raw.source", 43L)))
                 .hasMessageContaining("issued source selectors");
-        assertThatThrownBy(() -> new QuerySession("query", Map.of(), null, "tenant", Optional.empty(), trace)
+        assertThatThrownBy(() -> new QuerySession("query", Map.of(), null, "tenant", Optional.empty(), trace,
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                 .withSourceSnapshots(Map.of("lake.raw.source", 42L)).withSnapshotReadFence(fence))
                 .hasMessageContaining("issued source selectors");
     }
@@ -140,7 +159,10 @@ class QuerySessionTest {
         assertThat(fence.requireSource("cat.db.b")).isEqualTo(b);
         assertThatThrownBy(() -> fence.requireSource("cat.db.extra")).hasMessageContaining("Unexpected");
         var session = new QuerySession("query", Map.of(), null, "tenant",
-                Optional.of(new UnusedAuthority("query")), trace);
+                Optional.of(new UnusedAuthority("query")), trace,
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var guarded = session.withSourceSnapshots(Map.of("cat.db.b", 42L, "cat.db.a", 17L))
                 .withSnapshotReadFence(fence);
         assertThatThrownBy(() -> guarded.withSourceSnapshots(Map.of("cat.db.a", 17L)))
@@ -165,7 +187,10 @@ class QuerySessionTest {
         var permit = new StageImportWritePermit(importId, "child", "a".repeat(64), "b".repeat(64),
                 "c".repeat(64), anchor, "table-id", "lake", "raw", "table", "asset", "physical-id",
                 "catalog-incarnation", 1L, 0L);
-        var fresh = new QuerySession("child", Map.of(), null, "tenant", Optional.empty(), trace);
+        var fresh = new QuerySession("child", Map.of(), null, "tenant", Optional.empty(), trace,
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var child = fresh.withStageImportWrite(permit);
         var admitted = child.withQueryAuthority(new UnusedAuthority("child"))
                 .withSessionProperties(Map.of("schema", "raw")).withTraceContext(trace)
@@ -183,9 +208,15 @@ class QuerySessionTest {
 
     @Test
     void missingCorrelationCannotDiscoverAnImplicitProvider() {
-        assertThatThrownBy(() -> new QuerySession("query", Map.of(), null, null, Optional.empty(), null))
+        assertThatThrownBy(() -> new QuerySession("query", Map.of(), null, null, Optional.empty(), null,
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()))
                 .isInstanceOf(NullPointerException.class).hasMessageContaining("traceContext");
-        assertThatThrownBy(() -> new QuerySession("query", Map.of(), null, null, null, trace))
+        assertThatThrownBy(() -> new QuerySession("query", Map.of(), null, null, null, trace,
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()))
                 .isInstanceOf(NullPointerException.class).hasMessageContaining("queryAuthority");
     }
 

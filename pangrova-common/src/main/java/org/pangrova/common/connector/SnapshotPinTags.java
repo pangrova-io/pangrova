@@ -8,10 +8,19 @@ import java.util.HexFormat;
 /** Canonical persistent owner tags shared by snapshot-retaining connectors. */
 public final class SnapshotPinTags {
     public static final String PREFIX = "pangrova_index_";
+    public static final String GENERATED_VALUE_OWNER_PREFIX = "generated-value-generation:";
     private static final String VERSION = "_v3_";
     private static final HexFormat HEX = HexFormat.of();
 
     private SnapshotPinTags() {}
+
+    /** Canonical neutral tuple used only by the independent generated-value generation owner. */
+    public static String generatedValueOwnerId(String identityDigest) {
+        if (!Sha256Digests.isSha256Hex(identityDigest)) {
+            throw new IllegalArgumentException("Generated value generation requires its exact owner digest");
+        }
+        return GENERATED_VALUE_OWNER_PREFIX + identityDigest + ":generation:0:attempt:generated-v1";
+    }
 
     /** Returns the namespace for all snapshots held by this exact index identity. */
     public static String indexPrefix(String indexId) {

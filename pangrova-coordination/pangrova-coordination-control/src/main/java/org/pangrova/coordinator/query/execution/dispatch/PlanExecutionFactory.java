@@ -57,7 +57,7 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
     private final Consumer<String> writeCompleteCallback;
     private final BiFunction<String, QuerySession, String> explainCompiler;
     private final org.pangrova.metadata.catalog.registry.CatalogRegistry catalogRegistry;
-    private final org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
+    private final org.pangrova.coordinator.generation.port.GeneratedValueOperations
             generatedValueMaterialization;
 
     private final org.pangrova.coordinator.file.importing.StageImportWriteAdmission stageWrites;
@@ -193,10 +193,15 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
             } else {
                 ManagedFileWriteGuard.requireSupported(table, columns, rows);
             }
+        } else {
+            ManagedFileWriteGuard.requireComputedWritesSupported(table, statement);
         }
         GeneratedColumnWriteGuard.requireNativeMaterializationPlan(
                 table, connectorSession, ref, statement.getClass().getSimpleName(),
-                generatedValueMaterialization, querySession.userIdentity());
+                generatedValueMaterialization, querySession.userIdentity(),
+                (statement instanceof InsertStatement || statement instanceof InsertSelectStatement)
+                        && querySession.stageImportWrite().isEmpty()
+                        && !querySession.internalMaterializationExecution());
     }
 
     private StatementResult executeExplain(ExplainStatement stmt,

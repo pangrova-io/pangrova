@@ -178,6 +178,36 @@ class JdbcIndexStatisticsStoreIntegrationTest {
     }
 
     @Test
+    void replacesCompleteStatisticsAcrossBoundedFileAndColumnPages() throws SQLException {
+        var first = new FileColumnStatistics("first", "1", "10", 0, 10, 10, 40);
+        var second = new FileColumnStatistics("second", null, null, 10, 10, 0, 0);
+        var files = java.util.stream.IntStream.range(0, 1_201)
+                .mapToObj(index -> new DataFileStatistics("/warehouse/events/page-" + index + ".parquet",
+                        SNAPSHOT, 10, 512, List.of(first, second))).toList();
+
+        store.batchInsertFileStatistics(TENANT, CATALOG, SCHEMA, TABLE, files);
+        assertThat(rowCount()).isEqualTo(2L * files.size());
+        var paths = files.stream().map(DataFileStatistics::dataFilePath).toList();
+        var observed = store.getFileStatistics(TENANT, CATALOG, SCHEMA, TABLE, SNAPSHOT,
+                paths, List.of("first", "second"));
+        assertThat(observed).hasSize(files.size());
+        observed.values().forEach(columns -> assertThat(columns)
+                .containsExactlyInAnyOrder(first, second));
+
+        // Replacing a set removes omitted columns, even for an empty file.
+        var replacement = new FileColumnStatistics("first", "2", "20", 0, 10, 8, 80);
+        var refreshed = new DataFileStatistics(files.get(0).dataFilePath(), SNAPSHOT, 10, 512, List.of(replacement));
+        var removed = new DataFileStatistics(files.get(files.size() - 1).dataFilePath(), SNAPSHOT,
+                10, 512, List.of());
+        store.batchInsertFileStatistics(TENANT, CATALOG, SCHEMA, TABLE, List.of(refreshed, removed));
+        var reopened = store.getFileStatistics(TENANT, CATALOG, SCHEMA, TABLE, SNAPSHOT,
+                paths, List.of("first", "second"));
+        assertThat(reopened).hasSize(files.size() - 1).containsEntry(refreshed.dataFilePath(), List.of(replacement));
+        assertThat(reopened.get(files.get(1).dataFilePath())).containsExactlyInAnyOrder(first, second);
+        assertThat(rowCount()).isEqualTo(2L * files.size() - 3);
+    }
+
+    @Test
     void readsLargeFileAndColumnSelectionsWithoutExpandingJdbcBindParameters() {
         var committed = statistics(FILE, COLUMN);
         store.batchInsertFileStatistics(TENANT, CATALOG, SCHEMA, TABLE, List.of(committed));

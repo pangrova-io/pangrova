@@ -13,6 +13,8 @@
  */
 package org.pangrova.planner.analysis;
 
+import org.pangrova.connector.api.enums.DeleteMutationMode;
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.planner.enums.PlannedDmlOperation;
 
 import java.util.List;
@@ -26,11 +28,29 @@ import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 public record DmlWriteTarget(
         List<String> qualifiedTableName,
         PlannedDmlOperation operation,
-        Optional<WriteDeclarationSnapshot> declaration
+        Optional<WriteDeclarationSnapshot> declaration,
+        DeleteMutationMode deleteMutationMode,
+        MergeMutationMode mergeMutationMode
 ) {
+    public DmlWriteTarget(List<String> qualifiedTableName, PlannedDmlOperation operation,
+            Optional<WriteDeclarationSnapshot> declaration) {
+        this(qualifiedTableName, operation, declaration,
+                DeleteMutationMode.COPY_ON_WRITE,
+                MergeMutationMode.COPY_ON_WRITE);
+    }
+
+    public DmlWriteTarget(List<String> name, PlannedDmlOperation operation,
+            Optional<WriteDeclarationSnapshot> declaration,
+            DeleteMutationMode deleteMode) {
+        this(name, operation, declaration, deleteMode,
+                MergeMutationMode.COPY_ON_WRITE);
+    }
+
     public DmlWriteTarget {
         qualifiedTableName = List.copyOf(qualifiedTableName);
         Objects.requireNonNull(declaration, "declaration");
+        Objects.requireNonNull(deleteMutationMode, "deleteMutationMode");
+        Objects.requireNonNull(mergeMutationMode, "mergeMutationMode");
         if (operation == null) {
             throw new NullPointerException("operation must not be null");
         }

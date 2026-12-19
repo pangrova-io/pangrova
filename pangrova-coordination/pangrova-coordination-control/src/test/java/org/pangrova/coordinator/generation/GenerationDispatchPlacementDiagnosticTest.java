@@ -23,12 +23,7 @@ class GenerationDispatchPlacementDiagnosticTest {
         var ref = BuiltInCapabilityCatalog.hnswArtifactBuildPlanRef();
         var format = BuiltInCapabilityCatalog.hnswArtifactFormat();
         var inventory = TestWorkerInfoBuilder.canonicalInventory();
-        WorkerInfo worker = new WorkerInfo(
-                "worker", "localhost", 8080, 9090, 9191,
-                HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0,
-                GIB, Instant.now(), 1.0, null, 2,
-                null, List.of(), null, inventory,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("worker"));
+        WorkerInfo worker = new WorkerInfo("worker", "localhost", 8080, 9090, 9191, HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0, GIB, Instant.now(), 1.0, null, 2, null, List.of(), null, inventory, 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("worker"));
         OperatorBinding binding = OperatorBinding.newBuilder()
                 .setPlanNodeId("hnsw-build")
                 .setCapability(ref)

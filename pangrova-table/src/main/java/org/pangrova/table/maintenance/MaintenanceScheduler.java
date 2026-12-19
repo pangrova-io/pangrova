@@ -2,13 +2,15 @@ package org.pangrova.table.maintenance;
 
 import org.pangrova.table.maintenance.enums.TriggerPriority;
 
-import org.pangrova.table.api.maintenance.CompactionResult;
 import org.pangrova.table.api.maintenance.MaintenanceStatus;
+import org.pangrova.table.api.ownership.TableControlStore;
 import org.pangrova.table.api.maintenance.MaintenanceTableSource;
 import org.pangrova.table.api.enums.ScheduledMaintenanceOutcome;
 import org.pangrova.table.api.maintenance.TableMaintenance;
 
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
+import org.pangrova.common.concurrency.ExecutorDrain;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.connector.api.write.WriteResult;
 import org.slf4j.Logger;
@@ -18,7 +20,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.Comparator;
-import java.util.concurrent.CompletableFuture;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.PriorityBlockingQueue;
@@ -42,6 +46,7 @@ import java.util.concurrent.TimeUnit;
 public class MaintenanceScheduler implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(MaintenanceScheduler.class);
+    private static final long CLOSE_TIMEOUT_MS = 5_000;
     private static final Comparator<MaintenanceTask> READY_ORDER = Comparator
             .comparing(MaintenanceTask::priority).thenComparing(MaintenanceTask::createdAt);
 
@@ -50,12 +55,15 @@ public class MaintenanceScheduler implements AutoCloseable {
     private final Semaphore concurrencyLimiter;
     private final PriorityBlockingQueue<MaintenanceTask> taskQueue;
     private final ConcurrentHashMap<String, Instant> lastCompactionTime;
-    private final ConcurrentHashMap<String, Boolean> inFlightTasks;
+    private final ConcurrentHashMap<String, RunningMaintenance> inFlightTasks;
     private final ConcurrentHashMap<String, java.util.concurrent.locks.ReentrantLock> tableMaintenanceLocks;
     private final ExecutorService taskExecutor;
     private final ScheduledExecutorService scanScheduler;
+    // A timer never executes physical maintenance or releases its owner slot.
+    private final ScheduledExecutorService deadlines;
     private volatile boolean running = true;
-    private volatile ScheduledFuture<?> periodicScanFuture;
+    // Swapping this identity fences observations from an old leader-local scan.
+    private PeriodicScan periodicScan;
 
     /** Monitor lock protecting cross-map check-then-act operations. */
     private final Object lock = new Object();
@@ -73,6 +81,7 @@ public class MaintenanceScheduler implements AutoCloseable {
             "maintenance-scheduler", config.threads() + 1);
         this.scanScheduler = ManagedExecutorFactory.newSingleThreadScheduledExecutor(
             "maintenance-scan");
+        this.deadlines = ManagedExecutorFactory.newSingleThreadScheduledExecutor("maintenance-deadline");
     }
 
     /**
@@ -82,7 +91,7 @@ public class MaintenanceScheduler implements AutoCloseable {
      */
     public void onWriteComplete(String tableName, WriteResult result) {
         synchronized (lock) {
-            if (isInFlightUnsafe(tableName)) {
+            if (!running || isInFlightUnsafe(tableName)) {
                 return;
             }
             if (!isIntervalElapsed(tableName, config.compactionInterval())) {
@@ -98,21 +107,42 @@ public class MaintenanceScheduler implements AutoCloseable {
     /**
      * Periodic scan: evaluate priority for each table and enqueue if needed.
      *
-     * <p>Synchronized to make the isInFlight + evaluatePriority + enqueue sequence atomic
-     * for each table within a single scan pass.</p>
+     * <p>Connector and policy lookups can block on remote I/O. They are advisory and must
+     * never hold the scheduler lock. Recheck table ownership and completed compaction
+     * before admitting the observation; the executor retains its normal policy checks.</p>
      */
     public void scanAllTablesWithPriority(Collection<String> tableNames) {
+        for (String tableName : tableNames) {
+            if (!scanTable(tableName, null)) return;
+        }
+    }
+
+    /** False means retain this candidate (backpressure), or abandon an obsolete scan. */
+    private boolean scanTable(String tableName, PeriodicScan scan) {
+        Instant lastCompleted;
         synchronized (lock) {
-            for (String tableName : tableNames) {
-                if (isInFlightUnsafe(tableName)) {
-                    continue;
-                }
-                TriggerPriority priority = evaluatePriority(tableName);
-                if (priority != null) {
-                    enqueueWithBackpressureUnsafe(
-                        new MaintenanceTask(tableName, priority, Instant.now()));
-                }
+            if (!running || (scan != null && periodicScan != scan)) return false;
+            if (isInFlightUnsafe(tableName)) return true;
+            if (scan != null && taskQueue.size() >= config.taskQueueCapacity()) return false;
+            lastCompleted = lastCompactionTime.get(tableName);
+        }
+        TriggerPriority priority;
+        try {
+            priority = evaluatePriority(tableName);
+        } catch (RuntimeException failure) {
+            if (Thread.currentThread().isInterrupted()) return false;
+            LOG.warn("event=maintenance_probe_failed table={}", tableName, failure);
+            return true;
+        }
+        if (priority == null) return true;
+        synchronized (lock) {
+            if (!running || (scan != null && periodicScan != scan)) return false;
+            if (isInFlightUnsafe(tableName) || !Objects.equals(lastCompleted, lastCompactionTime.get(tableName))) {
+                return true;
             }
+            if (scan != null && taskQueue.size() >= config.taskQueueCapacity()) return false;
+            enqueueWithBackpressureUnsafe(new MaintenanceTask(tableName, priority, Instant.now()));
+            return true;
         }
     }
 
@@ -123,7 +153,7 @@ public class MaintenanceScheduler implements AutoCloseable {
      */
     public void enqueueWithBackpressure(MaintenanceTask task) {
         synchronized (lock) {
-            enqueueWithBackpressureUnsafe(task);
+            if (running) enqueueWithBackpressureUnsafe(task);
         }
     }
 
@@ -148,8 +178,9 @@ public class MaintenanceScheduler implements AutoCloseable {
                     concurrencyLimiter.release();
                     break;
                 }
-                inFlightTasks.put(task.tableName(), true);
-                taskExecutor.submit(() -> executeTask(task));
+                var execution = new RunningMaintenance(task);
+                inFlightTasks.put(task.tableName(), execution);
+                taskExecutor.execute(() -> ExecutorDrain.runOwned(taskExecutor, () -> executeTask(execution)));
             }
         }
     }
@@ -162,48 +193,112 @@ public class MaintenanceScheduler implements AutoCloseable {
      * @param tableSource provides the set of managed tables to scan
      */
     public void startPeriodicScan(MaintenanceTableSource tableSource) {
-        if (!running) {
-            return;
+        synchronized (lock) {
+            if (!running) return;
+            stopPeriodicScan();
+            periodicScan = new PeriodicScan(Objects.requireNonNull(tableSource, "tableSource"));
+            periodicScan.schedule(config.compactionScanInterval().toMillis());
         }
-        long intervalMs = config.compactionScanInterval().toMillis();
-        stopPeriodicScan();
-        periodicScanFuture = scanScheduler.scheduleAtFixedRate(() -> {
-            try {
-                Collection<String> tables = tableSource.listManagedTables();
-                scanAllTablesWithPriority(tables);
-                processTaskQueue();
-            } catch (Exception e) {
-                LOG.warn("event=periodic_scan_failed error={}", e.getMessage(), e);
-            }
-        }, intervalMs, intervalMs, TimeUnit.MILLISECONDS);
-        LOG.info("event=periodic_scan_started interval={}", config.compactionScanInterval());
     }
 
-    /**
-     * Stops the periodic scan thread if running.
-     */
+    /** Stops further discovery, including the publication of observations still blocked in I/O. */
     public void stopPeriodicScan() {
-        ScheduledFuture<?> future = periodicScanFuture;
-        if (future != null) {
-            future.cancel(false);
-            periodicScanFuture = null;
+        synchronized (lock) {
+            if (periodicScan != null) {
+                periodicScan.future.cancel(false);
+                periodicScan = null;
+                taskQueue.removeIf(task -> task.priority() == TriggerPriority.SCHEDULED_SCAN);
+                inFlightTasks.values().stream().filter(execution ->
+                        execution.task.priority() == TriggerPriority.SCHEDULED_SCAN)
+                        .forEach(RunningMaintenance::requestStop);
+            }
         }
     }
 
-    /** True while the leader-gated periodic scan is scheduled. */
     public boolean isPeriodicScanRunning() {
-        ScheduledFuture<?> future = periodicScanFuture;
-        return future != null && !future.isCancelled() && !future.isDone();
+        synchronized (lock) {
+            return periodicScan != null && !periodicScan.future.isDone();
+        }
+    }
+
+    /** Only the single scan thread mutates cursor, page and index. No catalog I/O holds lock. */
+    private final class PeriodicScan implements Runnable {
+        private final MaintenanceTableSource source;
+        private Optional<UUID> cursor = Optional.empty();
+        private MaintenanceTableSource.Page page;
+        private int index;
+        private ScheduledFuture<?> future;
+
+        private PeriodicScan(MaintenanceTableSource source) { this.source = source; }
+
+        private void schedule(long delayMs) {
+            synchronized (lock) {
+                if (running && periodicScan == this) {
+                    future = scanScheduler.schedule(() -> ExecutorDrain.runOwned(scanScheduler, this),
+                            delayMs, TimeUnit.MILLISECONDS);
+                }
+            }
+        }
+
+        @Override
+        public void run() {
+            long intervalMs = config.compactionScanInterval().toMillis();
+            long delayMs = intervalMs;
+            try {
+                if (page == null) {
+                    int limit = Math.min(config.taskQueueCapacity(), TableControlStore.MAX_PAGE_SIZE);
+                    var result = source.scanAfter(cursor, limit);
+                    if (result.candidates().size() > limit
+                            || (cursor.isPresent() && result.nextAfter().isPresent()
+                                && result.nextAfter().get().toString().compareTo(cursor.get().toString()) <= 0)) {
+                        throw new IllegalArgumentException(
+                                "Maintenance catalog page exceeded limit or failed to advance");
+                    }
+                    page = result;
+                }
+                while (index < page.candidates().size()) {
+                    boolean admitted = scanTable(page.candidates().get(index), this);
+                    processTaskQueue();
+                    if (!admitted) {
+                        delayMs = Math.min(1_000L, intervalMs);
+                        return;
+                    }
+                    index++;
+                }
+                cursor = page.nextAfter();
+                page = null;
+                index = 0;
+                if (cursor.isPresent()) delayMs = 0;
+            } catch (RuntimeException e) {
+                LOG.warn("event=periodic_scan_failed error={}", e.getMessage(), e);
+            } finally {
+                schedule(delayMs);
+            }
+        }
     }
 
     @Override
     public void close() {
+        closeAndDrain(CLOSE_TIMEOUT_MS);
+    }
+
+    /** Seals admission and waits for actual task and scan exit, never future cancellation alone. */
+    void closeAndDrain(long timeoutMillis) {
+        if (timeoutMillis <= 0) throw new IllegalArgumentException("Maintenance drain timeout must be positive");
         synchronized (lock) {
             running = false;
+            taskQueue.clear();
+            stopPeriodicScan();
+            inFlightTasks.values().forEach(RunningMaintenance::requestStop);
             taskExecutor.shutdown();
+            deadlines.shutdownNow();
+            scanScheduler.shutdownNow();
         }
-        stopPeriodicScan();
-        scanScheduler.shutdownNow();
+        // A timed-out close preserves these exact executor owners for a later join.
+        ResourceCloser.closeAll(null,
+                () -> ExecutorDrain.shutdownAndAwait(taskExecutor, timeoutMillis),
+                () -> ExecutorDrain.shutdownAndAwait(scanScheduler, timeoutMillis),
+                () -> ExecutorDrain.shutdownAndAwait(deadlines, timeoutMillis));
     }
 
     /**
@@ -211,7 +306,7 @@ public class MaintenanceScheduler implements AutoCloseable {
      * Safe for standalone reads (ConcurrentHashMap provides volatile semantics).
      */
     public boolean isInFlight(String tableName) {
-        return inFlightTasks.getOrDefault(tableName, false);
+        return inFlightTasks.containsKey(tableName);
     }
 
     public int queueSize() {
@@ -222,7 +317,7 @@ public class MaintenanceScheduler implements AutoCloseable {
 
     /** Must be called under {@code lock}. */
     private boolean isInFlightUnsafe(String tableName) {
-        return inFlightTasks.getOrDefault(tableName, false);
+        return inFlightTasks.containsKey(tableName);
     }
 
     private TriggerPriority evaluatePriority(String tableName) {
@@ -298,64 +393,84 @@ public class MaintenanceScheduler implements AutoCloseable {
         }
     }
 
-    private void executeTask(MaintenanceTask task) {
-        // F-STREAM-05: Acquire per-table maintenance lock to prevent concurrent
-        // CDC writes from racing with compaction (merge-tree corruption risk).
-        java.util.concurrent.locks.ReentrantLock tableLock =
-                tableMaintenanceLocks.computeIfAbsent(task.tableName(),
-                        k -> new java.util.concurrent.locks.ReentrantLock());
-        tableLock.lock();
-        // The future returned by the SPI must be cancelled on timeout; a derived
-        // future does not propagate cancellation upstream, so track it separately.
-        CompletableFuture<?> issued = null;
-        boolean completed = false;
+    /**
+     * One executor callback is the sole actual local operation owner. Timeout
+     * requests interruption, but does not release the table or concurrency slot.
+     */
+    private void executeTask(RunningMaintenance execution) {
+        var task = execution.task;
+        var tableLock = tableMaintenanceLocks.computeIfAbsent(task.tableName(),
+                ignored -> new java.util.concurrent.locks.ReentrantLock());
+        boolean locked = false;
+        ScheduledFuture<?> timeout = null;
         try {
-            // A write-triggered task is a compaction of the data just written. Only
-            // the periodic scan visits the full retention policy, so expiry and
-            // orphan cleanup cannot be triggered by a single write on a node that
-            // does not hold maintenance leadership.
-            CompletableFuture<ScheduledMaintenanceOutcome> awaited;
-            if (task.priority() == TriggerPriority.SCHEDULED_SCAN) {
-                awaited = maintenance.runScheduledMaintenanceAsync(task.tableName());
-                issued = awaited;
-            } else {
-                CompletableFuture<CompactionResult> compaction =
-                        maintenance.compactAsync(task.tableName());
-                issued = compaction;
-                awaited = compaction.thenApply(result -> ScheduledMaintenanceOutcome.forCompaction(result.outcome()));
-            }
-            ScheduledMaintenanceOutcome outcome = awaited
-                .orTimeout(config.taskTimeout().toMillis(), TimeUnit.MILLISECONDS)
-                .join();
-            completed = true;
+            execution.enter();
+            execution.requireActive();
+            timeout = deadlines.schedule(execution::requestStop,
+                    config.taskTimeout().toNanos(), TimeUnit.NANOSECONDS);
+            tableLock.lockInterruptibly();
+            locked = true;
+            execution.requireActive();
+            ScheduledMaintenanceOutcome outcome = task.priority() == TriggerPriority.SCHEDULED_SCAN
+                    ? maintenance.runScheduledMaintenance(task.tableName(), execution::requireActive)
+                    : ScheduledMaintenanceOutcome.forCompaction(
+                            maintenance.compact(task.tableName(), execution::requireActive).outcome());
             if (outcome == ScheduledMaintenanceOutcome.COMPACTION_COMPLETED) {
                 synchronized (lock) {
                     lastCompactionTime.put(task.tableName(), Instant.now());
                 }
             }
-            if (outcome == ScheduledMaintenanceOutcome.SKIPPED) {
-                LOG.info("event=maintenance_cycle_skipped table={} priority={}",
-                        task.tableName(), task.priority());
-            } else {
-                LOG.info("event=maintenance_cycle_completed table={} priority={} outcome={}",
-                        task.tableName(), task.priority(), outcome);
-            }
-        } catch (Exception e) {
-            // On timeout (or any failure), cancel the future issued by the SPI so the
-            // underlying operation is interrupted rather than left running indefinitely.
-            if (issued != null) {
-                issued.cancel(true);
-            }
-            LOG.warn("event=maintenance_failed table={} error={}", task.tableName(), e.getMessage(), e);
+            LOG.info("event=maintenance_cycle_finished table={} priority={} outcome={}",
+                    task.tableName(), task.priority(), outcome);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            LOG.info("event=maintenance_stop_requested table={}", task.tableName());
+        } catch (RuntimeException failure) {
+            LOG.warn("event=maintenance_failed table={} error={}", task.tableName(), failure.getMessage(), failure);
         } finally {
-            tableLock.unlock();
+            // Disarm the timer before recycling this execution thread.
+            execution.exit();
+            if (timeout != null) timeout.cancel(false);
+            if (locked) tableLock.unlock();
             synchronized (lock) {
-                inFlightTasks.remove(task.tableName());
+                inFlightTasks.remove(task.tableName(), execution);
             }
             concurrencyLimiter.release();
-            // A normal SPI outcome frees the scheduling slot. Pick another ready table immediately,
-            // rather than idling until the next write trigger or periodic catalog scan.
-            if (completed) processTaskQueue();
+            // Actual operation exit, including after a failure, is the only slot release.
+            if (running) processTaskQueue();
+        }
+    }
+
+    private final class RunningMaintenance {
+        private final MaintenanceTask task;
+        private Thread owner;
+        private boolean stopped;
+        private long startNanos;
+
+        RunningMaintenance(MaintenanceTask task) { this.task = task; }
+
+        synchronized void enter() {
+            owner = Thread.currentThread();
+            startNanos = System.nanoTime();
+        }
+
+        synchronized void requestStop() {
+            stopped = true;
+            if (owner != null) owner.interrupt();
+        }
+
+        synchronized void requireActive() {
+            if (stopped || !running || Thread.currentThread().isInterrupted()
+                    || System.nanoTime() - startNanos >= config.taskTimeout().toNanos()) {
+                requestStop();
+                throw new IllegalStateException("Maintenance execution reached its deadline or was stopped");
+            }
+        }
+
+        synchronized void exit() {
+            owner = null;
+            // A stop request belongs to the exiting execution, not its next task.
+            if (stopped) Thread.interrupted();
         }
     }
 

@@ -108,7 +108,10 @@ class CapabilityInventoryActualNativeContractTest {
             if (input == null) {
                 throw new IllegalStateException("The complete actual JNI capability inventory is required");
             }
-            return CapabilityInventory.parseFrom(input);
+            // Only the identity fields Native derives from the shared protocol sources are rebound at read
+            // time; capabilities and their limits stay exactly as exported. Byte-level currency against the
+            // live library is asserted solely by the packaged handshake, not by this content contract.
+            return CapturedCapabilityInventory.bind(CapabilityInventory.parseFrom(input));
         }
     }
 

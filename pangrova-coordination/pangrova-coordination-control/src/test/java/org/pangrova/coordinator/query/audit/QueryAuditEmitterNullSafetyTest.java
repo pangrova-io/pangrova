@@ -21,15 +21,18 @@ class QueryAuditEmitterNullSafetyTest {
     @Test
     void noOpEmitterDoesNotThrowOnEmit() {
         QueryAuditEmitter emitter = QueryAuditEmitter.noOp();
-        QuerySession session = new QuerySession("q-1", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession session = new QuerySession("q-1", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         assertThatCode(() -> emitter.emitQuerySubmitted("q-1", "SELECT 1", session))
                 .doesNotThrowAnyException();
         assertThatCode(() -> emitter.emitQueryTerminal(QueryState.FINISHED,
-                QueryAuditRecord.wallTimeOnly("q-1", "anonymous", null, null, 100, Instant.now(), true), null))
+                QueryAuditRecord.terminal("q-1", "anonymous", null, null, 0, null, 100, Instant.now(), true), null))
                 .doesNotThrowAnyException();
         assertThatCode(() -> emitter.emitQueryTerminal(QueryState.FAILED,
-                QueryAuditRecord.wallTimeOnly("q-1", "anonymous", null, null, 50, Instant.now(), false), "error"))
+                QueryAuditRecord.terminal("q-1", "anonymous", null, null, 0, null, 50, Instant.now(), false), "error"))
                 .doesNotThrowAnyException();
         assertThatCode(() -> emitter.emitTableAccessed("q-1", "cat", "sch", "tbl", session))
                 .doesNotThrowAnyException();
@@ -42,7 +45,7 @@ class QueryAuditEmitterNullSafetyTest {
         assertThatCode(() -> emitter.emitQuerySubmitted("q-2", "SELECT 2", null))
                 .doesNotThrowAnyException();
         assertThatCode(() -> emitter.emitQueryTerminal(QueryState.FINISHED,
-                QueryAuditRecord.wallTimeOnly("q-2", "anonymous", null, null, 200, Instant.now(), true), null))
+                QueryAuditRecord.terminal("q-2", "anonymous", null, null, 0, null, 200, Instant.now(), true), null))
                 .doesNotThrowAnyException();
     }
 

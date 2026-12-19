@@ -184,16 +184,65 @@ public final class JdbcWriteCommitObjectAuthority {
         Objects.requireNonNull(recover);
         Objects.requireNonNull(sdk);
         requirePublicationSdk();
-        var adopted = authorizedContext(owner, plan, null, false, (c, intent, declaration) ->
-                JdbcIcebergWorkerReceipts.adopt(c, intent, plan,
-                        uri -> security.sdk().verify(intent, declaration, plan, uri)));
+        var adopted = authorizedContext(owner, plan, null, false, (c, intent, declaration) -> {
+            java.util.function.Consumer<String> verify = uri -> security.sdk().verify(intent, declaration, plan, uri);
+            return intent.cdcSource() == null ? JdbcIcebergWorkerReceipts.adopt(c, intent, plan, verify)
+                    : JdbcIcebergCdcWorkerReceipts.adopt(c, intent, plan, verify);
+        });
         var authority = bind(owner, plan);
         for (var record : adopted) {
             if (record.state() == CatalogWriteObjectState.ACKNOWLEDGED) {
                 recover.verify(authority, record.slot());
             }
         }
+        // A previous SDK preparation may have durably acknowledged its own metadata after the Worker
+        // winners were adopted. Independently confirm those existing receipts before the complete-slot gate.
+        recoverOriginalAcknowledgements(authority, recover);
         return writeIceberg(owner, plan, baseUri, sdk);
+    }
+
+    /** Exact empty CDC result, using the original catalog/authorization/fence transaction and no provider mutation. */
+    public void commitEmptyIssuedIcebergCdc(ExecutionAnchor owner, CatalogWriteObjectReservation.Plan plan,
+            String baseUri, SdkPlan verifyEmpty) {
+        Objects.requireNonNull(verifyEmpty);
+        authorizedContext(owner, plan, null, false, (c, intent, declaration) -> {
+            verifyEmpty.verify(intent, declaration, plan, null);
+            JdbcIcebergCatalogPublication.commitEmptyCdc(c, intent, declaration, plan, baseUri);
+            return null;
+        });
+    }
+
+    /** Exact zero-row ordinary APPEND, using only the original catalog/fence transaction. */
+    public void commitEmptyIssuedIcebergAppend(ExecutionAnchor owner, CatalogWriteObjectReservation.Plan plan,
+            String baseUri, SdkPlan verifyEmpty) {
+        Objects.requireNonNull(verifyEmpty);
+        authorizedContext(owner, plan, null, false, (c, intent, declaration) -> {
+            verifyEmpty.verify(intent, declaration, plan, null);
+            JdbcIcebergCatalogPublication.commitEmptyAppend(c, intent, declaration, plan, baseUri);
+            return null;
+        });
+    }
+
+    private static void recoverOriginalAcknowledgements(CatalogWriteObjectReservation.Authority authority,
+            SdkRecover recover) throws IOException {
+        UUID after = null;
+        int seen = 0;
+        while (true) {
+            var page = authority.recoverPage(after, MAX_RECOVERY_PAGE);
+            if (page.isEmpty()) return;
+            seen = Math.addExact(seen, page.size());
+            if (page.size() > MAX_RECOVERY_PAGE || seen > IcebergCatalogPublication.MAX_MEMBERS) {
+                throw new IllegalStateException("Original Iceberg write recovery exceeds its inventory bound");
+            }
+            for (var original : page) {
+                // The durable original owner rechecks authority and immutable revision on every confirmation.
+                // RESERVED and STARTED are not completed here; originalWrite still requires all slots verified.
+                if (original.state() == CatalogWriteObjectState.ACKNOWLEDGED) {
+                    recover.verify(authority, original.slot());
+                }
+            }
+            after = page.get(page.size() - 1).slot().id();
+        }
     }
 
     /**

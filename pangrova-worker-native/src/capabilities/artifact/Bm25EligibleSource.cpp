@@ -38,9 +38,10 @@ Bm25EligibleQuery::Bm25EligibleQuery(std::shared_ptr<const Bm25CorpusLease> corp
     : corpus_(std::move(corpus)), prepared_(std::move(prepared)) {}
 
 Bm25EligibleQuery Bm25CorpusLease::prepare(std::shared_ptr<const Bm25CorpusLease> corpus,
-    const std::vector<std::string>& tokens, double k1, double b) {
+    const std::vector<std::string>& tokens, double k1, double b,
+    const std::function<void()>& checkpoint) {
   if (!corpus) throw std::invalid_argument("BM25 eligible query requires its retained corpus lease");
-  auto prepared = text::bm25::Bm25PreparedQuery::prepare(tokens, k1, b, corpus->statistics_);
+  auto prepared = text::bm25::Bm25PreparedQuery::prepare(tokens, k1, b, corpus->statistics_, checkpoint);
   return Bm25EligibleQuery(std::move(corpus), std::move(prepared));
 }
 
@@ -53,21 +54,23 @@ Bm25EligibleSource::Bm25EligibleSource(ArtifactSourceScope scope, std::string po
           locator_path, expected_count, owner, checkpoint), owner_(owner) {}
 
 resource::OwnerVector<EligibleBm25Row> Bm25EligibleSource::search(
-    Bm25EligibleQuery& query, uint64_t limit) const {
+    Bm25EligibleQuery& query, uint64_t limit, const std::function<void()>& checkpoint) const {
   if (query.corpus_.get() != corpus_.get()) {
     throw std::invalid_argument("BM25 prepared query does not own this retained corpus lease");
   }
   const auto positions = eligibility_.positions();
   const auto mask = eligibility_.mask();
-  auto ranked = segment_->searchEligiblePhysicalRows(query.prepared_, limit, positions, mask);
+  auto ranked = segment_->searchEligiblePhysicalRows(query.prepared_, limit, positions, mask, owner_, checkpoint);
   resource::OwnerVector<EligibleBm25Row> result(&owner_);
   result.reserve(ranked.size());
   for (const auto& row : ranked) {
+    if (checkpoint && result.size() % 256 == 0) checkpoint();
     if (row.document >= positions.size() || !mask[row.document]) {
       throw std::logic_error("BM25 rank does not identify an eligible document ordinal");
     }
     result.push_back({positions[row.document], row.score});
   }
+  if (checkpoint) checkpoint();
   return result;
 }
 

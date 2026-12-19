@@ -23,6 +23,46 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
 
     private final ConcurrentHashMap<String, WriteCommitEntry> entries = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, WriteCommitReceipt> receipts = new ConcurrentHashMap<>();
+
+    private record StreamGeneration(String tenantId, String streamId, String sourceEpoch) {}
+
+    private final ConcurrentHashMap<StreamGeneration, StreamCommits> committed = new ConcurrentHashMap<>();
+
+    private static final class StreamCommits {
+        private final java.util.ArrayList<CdcWriteCheckpoint> ordered = new java.util.ArrayList<>();
+        private final java.util.Map<String, Integer> positions = new java.util.HashMap<>();
+
+        private int latestEvent = -1;
+
+        synchronized void append(CdcWriteCheckpoint checkpoint) {
+            if (!checkpoint.provenEmptyEvents()) latestEvent = ordered.size();
+            positions.put(checkpoint.queryId(), ordered.size());
+            ordered.add(checkpoint);
+        }
+
+        synchronized Optional<CdcWriteCheckpoint> head() {
+            return ordered.isEmpty() ? Optional.empty() : Optional.of(ordered.get(ordered.size() - 1));
+        }
+
+        synchronized List<CdcWriteCheckpoint> eventHead() {
+            return latestEvent < 0 ? List.of() : interval(latestEvent, ordered.size() - 1);
+        }
+
+        synchronized List<CdcWriteCheckpoint> range(Optional<String> first, String last) {
+            int start = first.map(key -> positions.getOrDefault(key, -1)).orElse(0);
+            int end = positions.getOrDefault(last, -1);
+            return interval(start, end);
+        }
+
+        private List<CdcWriteCheckpoint> interval(int start, int end) {
+            if (start < 0 || end < start) return List.of();
+            if (end - start >= MAX_CDC_HISTORY_BATCHES) {
+                throw new IllegalArgumentException("CDC history range exceeds its batch bound");
+            }
+            return List.copyOf(ordered.subList(start, end + 1));
+        }
+    }
+
     private final java.util.Set<String> acknowledged = ConcurrentHashMap.newKeySet();
     private final java.util.Set<String> publicationStarts = ConcurrentHashMap.newKeySet();
 
@@ -34,6 +74,7 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
 
     @Override
     public WriteCommitState recordIntent(WriteCommitEntry entry) {
+        requireSynchronousWrite(entry);
         java.util.Objects.requireNonNull(entry, "entry");
         if (entry.state() != WriteCommitState.PENDING) {
             throw new IllegalArgumentException("Only PENDING write intents may be recorded");
@@ -72,10 +113,10 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
             if (existing.state() == WriteCommitState.ABORTED) {
                 throw new IllegalStateException("Cannot commit an aborted write intent: " + queryId);
             }
-            var committed = existing.state() == WriteCommitState.COMMITTED ? existing
+            var committedEntry = existing.state() == WriteCommitState.COMMITTED ? existing
                     : existing.withState(WriteCommitState.COMMITTED, System.currentTimeMillis());
-            retainReceipt(committed);
-            return committed;
+            retainReceipt(committedEntry);
+            return committedEntry;
         });
     }
 
@@ -177,10 +218,23 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
     }
 
     private void retainReceipt(WriteCommitEntry entry) {
-        receipts.putIfAbsent(entry.queryId(), new WriteCommitReceipt(entry.queryId(), entry.tenantId(),
+        var receipt = new WriteCommitReceipt(entry.queryId(), entry.tenantId(),
                 entry.catalogName(), entry.tableName(), entry.writeMode(), entry.baseSnapshotId(),
                 entry.commitFingerprint(), entry.state(), entry.timestampMs(), entry.copyFile() != null,
-                entry.cdcSource() != null, entry.cdcSource(), entry.publication()));
+                entry.cdcSource() != null, entry.cdcSource(), entry.publication());
+        var source = entry.cdcSource();
+        if (entry.state() != WriteCommitState.COMMITTED || source == null) {
+            receipts.putIfAbsent(entry.queryId(), receipt);
+            return;
+        }
+        var stream = new StreamGeneration(entry.tenantId(), source.streamId(), source.sourceEpoch());
+        // Publish in per-stream commit order. Replaying a previous receipt must never rewind the head.
+        committed.compute(stream, (key, current) -> {
+            if (receipts.putIfAbsent(entry.queryId(), receipt) != null) return current;
+            var history = current == null ? new StreamCommits() : current;
+            history.append(new CdcWriteCheckpoint(entry.queryId(), entry.commitFingerprint(), entry.state(), source));
+            return history;
+        });
     }
 
     @Override
@@ -198,14 +252,27 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
                         .thenComparing(WriteCommitEntry::queryId))
                 .map(entry -> new CdcWriteCheckpoint(
                         entry.queryId(), entry.commitFingerprint(), entry.state(), entry.cdcSource()));
-        return pending.or(() -> receipts.values().stream()
-                .filter(receipt -> receipt.state() == WriteCommitState.COMMITTED && receipt.cdcSource() != null
-                        && receipt.tenantId().equals(tenantId) && receipt.cdcSource().streamId().equals(streamId)
-                        && receipt.cdcSource().sourceEpoch().equals(sourceEpoch))
-                .max(java.util.Comparator.comparingLong(WriteCommitReceipt::finalizedAtMs)
-                        .thenComparing(WriteCommitReceipt::queryId))
-                .map(receipt -> new CdcWriteCheckpoint(
-                        receipt.queryId(), receipt.commitFingerprint(), receipt.state(), receipt.cdcSource())));
+        return pending.or(() -> findCommittedCdcCheckpoint(tenantId, streamId, sourceEpoch));
+    }
+
+    @Override
+    public Optional<CdcWriteCheckpoint> findCommittedCdcCheckpoint(
+            String tenantId, String streamId, String sourceEpoch) {
+        var history = committed.get(new StreamGeneration(tenantId, streamId, sourceEpoch));
+        return history == null ? Optional.empty() : history.head();
+    }
+
+    @Override
+    public List<CdcWriteCheckpoint> committedCdcEventHead(String tenantId, String streamId, String sourceEpoch) {
+        var history = committed.get(new StreamGeneration(tenantId, streamId, sourceEpoch));
+        return history == null ? List.of() : history.eventHead();
+    }
+
+    @Override
+    public List<CdcWriteCheckpoint> committedCdcRange(String tenantId, String streamId, String sourceEpoch,
+            Optional<String> firstExecutionId, String lastExecutionId) {
+        var history = committed.get(new StreamGeneration(tenantId, streamId, sourceEpoch));
+        return history == null ? List.of() : history.range(firstExecutionId, lastExecutionId);
     }
 
     @Override
@@ -221,6 +288,27 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
             throw new IllegalStateException("Deferred status requires a committed write");
         }
         return acknowledged.contains(fingerprint);
+    }
+
+    private static boolean requireSynchronousWrite(WriteCommitEntry entry) {
+        boolean synchronous = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
+                .requireCompletedSynchronousWriteIfPresent(entry.authorizationReceipt(), entry.queryId(),
+                        entry.fragments());
+        if (synchronous && (!"INSERT".equals(entry.writeMode()) || entry.copyFile() != null
+                || entry.cdcSource() != null)) {
+            throw new IllegalArgumentException("Synchronous generated write requires its original ordinary INSERT");
+        }
+        return synchronous;
+    }
+
+    @Override
+    public void acknowledgeSynchronousGeneratedWrite(String fingerprint) {
+        var entry = findByFingerprint(fingerprint).orElseThrow(() ->
+                new IllegalStateException("Synchronous acknowledgement needs its original committed intent"));
+        if (entry.state() != WriteCommitState.COMMITTED || !requireSynchronousWrite(entry)) {
+            throw new IllegalStateException("Synchronous acknowledgement needs a COMMITTED Native output proof");
+        }
+        acknowledged.add(fingerprint);
     }
 
     @Override

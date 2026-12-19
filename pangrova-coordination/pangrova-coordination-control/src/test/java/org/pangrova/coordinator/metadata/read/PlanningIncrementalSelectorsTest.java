@@ -19,7 +19,10 @@ class PlanningIncrementalSelectorsTest {
     void trustedRangesBindWhileClientSelectorsAreStripped() {
         var context = new QuerySession("query", Map.of(
                 "catalog", "cat",
-                "pangrova.source_incremental.cat.db.forged", "1:9"), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())
+                "pangrova.source_incremental.cat.db.forged", "1:9"), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                 .withSourceIncrementalRanges(Map.of(
                         PlanningSnapshotSelectors.tableKey("cat", "db", "orders"),
                         new SnapshotRange(7, 9)));
@@ -35,7 +38,10 @@ class PlanningIncrementalSelectorsTest {
     @Test
     void rangeLookupIsCaseNormalizedAndKeepsLiteralDotsDistinct() {
         var session = SessionContextConverter.toConnectorSession(new QuerySession(
-                "query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+                "query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
         var selected = PlanningIncrementalSelectors.bind(session, Map.of(
                 PlanningSnapshotSelectors.tableKey("Cat", "A.B", "Rows"),
                 new SnapshotRange(2, 5),
@@ -52,7 +58,10 @@ class PlanningIncrementalSelectorsTest {
     @Test
     void replacingRangesDoesNotCarryAnEarlierRangeForward() {
         var session = SessionContextConverter.toConnectorSession(new QuerySession(
-                "query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+                "query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
         var selected = PlanningIncrementalSelectors.bind(session, Map.of(
                 PlanningSnapshotSelectors.tableKey("cat", "db", "first"), new SnapshotRange(1, 2)));
         var replaced = PlanningIncrementalSelectors.bind(selected, Map.of(
@@ -65,7 +74,10 @@ class PlanningIncrementalSelectorsTest {
 
     @Test
     void exactSnapshotsAndRangesForDifferentSourcesCoexist() {
-        var context = new QuerySession("query", Map.of("catalog", "cat"), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())
+        var context = new QuerySession("query", Map.of("catalog", "cat"), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                 .withSourceSnapshots(Map.of(
                         PlanningSnapshotSelectors.tableKey("cat", "db", "customers"), 11L))
                 .withSourceIncrementalRanges(Map.of(
@@ -85,7 +97,10 @@ class PlanningIncrementalSelectorsTest {
         String key = PlanningSnapshotSelectors.tableKey("cat", "db", "orders");
 
         assertThatThrownBy(() -> new QuerySession(
-                "query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())
+                "query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                 .withSourceSnapshots(Map.of(key, 7L))
                 .withSourceIncrementalRanges(Map.of(key, new SnapshotRange(7, 9))))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -95,7 +110,10 @@ class PlanningIncrementalSelectorsTest {
     @Test
     void alreadyPrefixedKeysAreRejectedBeforeBinding() {
         var session = SessionContextConverter.toConnectorSession(new QuerySession(
-                "query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+                "query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
 
         assertThatThrownBy(() -> PlanningIncrementalSelectors.bind(session, Map.of(
                 PlanningIncrementalSelectors.PROPERTY_PREFIX
@@ -108,7 +126,10 @@ class PlanningIncrementalSelectorsTest {
     @Test
     void invalidRangesAreRejectedBeforeBinding() {
         var session = SessionContextConverter.toConnectorSession(new QuerySession(
-                "query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+                "query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
 
         assertThatThrownBy(() -> PlanningIncrementalSelectors.bind(session, Map.of(" ", new SnapshotRange(1, 2))))
                 .isInstanceOf(IllegalArgumentException.class)

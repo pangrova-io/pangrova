@@ -9,15 +9,74 @@ This page records the compatibility contract for the managed Lance connector. It
 snapshot of the pinned repository cohort, not a claim of parity with every LanceDB release.
 The [Lance connector guide](lance.md) describes the supported SQL operations.
 
+The private scalar index publication API admits BTree. The connector records the selected algorithm in the proposal fingerprint. The Coordinator uses that algorithm in the Worker prepare command and checks it again when reopening the request and verifying the observation.
+
 ## Pinned cohort
 
 | Component | Pinned version | Evidence |
 |---|---:|---|
-| Rust Lance SDK | 0.20.0 | `pangrova-worker-native/lance-ffi/Cargo.toml` and the owned SDK tree |
-| Lance C ABI | 17 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
-| Arrow Rust crates | 53 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
-| Object Store Rust crate | 0.10.2 | owned `object_store-0.10.2` tree |
+| Rust Lance SDK | 15.0.0 | `pangrova-worker-native/lance-ffi/Cargo.toml` (official registry cohort) |
+| Lance C ABI | 42 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
+| Arrow Rust crates | 59.3.3 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
+| Object Store Rust crate | 0.14.2 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Java Lance SDK used by Paimon's independent Lance reader | 0.39 | Paimon connector dependency; not the managed writer |
+
+### Production SDK and retired paths
+
+The production Lance C FFI archive is built from the official Lance 15 cohort and
+declares C ABI 42, including the internal selected-partition cursor and original
+managed S3 member reader. These use the same official SDK and Worker-owned exact
+read lease; they do not expand public READ or materialization qualification. `build-lance-ffi.sh` seals the archive and re-verifies
+the archive, header and canonical protocol inputs; the provenance gate rejects
+an archive whose exported symbols differ from the header. The private mutation and schema entries require same-revision Native qualification
+and the durable catalog publication lifecycle before public use.
+
+The linked C++ qualification probe reads original row positions from historical
+datasets and exercises ordinary compaction through ABI 42. It replans the
+three fixture groups, reads two closed output members and verifies release of
+all 14 source owners. The write probe passes Arrow C Data into the physical
+writer and checks the returned receipt against an independent SDK readback.
+
+For a deployment qualified for event tables, the original CREATE query
+resolves the target schema for its empty write. That declaration grants no
+access to event rows. An event read requires a retained shard selection.
+
+The same execution owns two publications. Version 1 records the empty table.
+Version 2 initializes MemWAL against that exact accepted version. The catalog
+checks the initialization intent, table identity, schema, storage scope and
+execution owner before admitting the second phase. A committed empty write
+alone cannot authorize ingestion or offset advancement.
+
+The Worker checks the original catalog revision, tenant and storage provider
+before opening an initialization receipt. A route mismatch rejects the
+operation. The Worker reports the command and error class without passing
+SDK diagnostics or storage credentials to the Coordinator.
+
+The Worker passes the original publication deadline through the C ABI.
+Both the replay fence and the new generation fence use the remaining time.
+On expiry the writer closes and joins its background work. Cleanup can
+outlast the deadline. The caller receives no successful receipt in that
+case. When the SDK opens an individual generation, it uses the same
+Worker-supplied storage settings as the admitted base.
+
+The Lance 15.0.0 MemWAL qualification checks compaction of a frozen shard
+prefix with the SDK's merge insert operation. The base rows and compacted
+generations commit together. A separate reader checks both event images in
+the reopened base, the later interval in the live shard and the original
+pre-compaction version. This test covers the SDK operation. Scheduled
+maintenance and release approval require separate verification.
+
+The MemWAL writer reserves the SDK's primary-key Bloom filter inside the
+admitted memtable budget. Reopening a prepared index verifies its persisted
+metadata, including the SDK's millisecond creation timestamp. BM25 validation
+uses at most a quarter of the admitted decoded-byte budget for its index cache.
+When the SDK combines adjacent reads, each physical request remains pinned to
+the originally observed object revision.
+
+The former owned 0.20 SDK path is retired: its vendored SDK tree, owned
+`object_store` patch, writer-drain patch and the private `lance_modern_*` read ABI
+no longer exist, and the modern qualification crate is the production crate. There
+is one archive and one ABI; no legacy compatibility path is retained.
 
 The roadmap reference baseline is LanceDB Embedded 0.41.0 and Enterprise 1.14.0. Those
 versions define the capability inventory to evaluate; they do not change the pinned
@@ -39,19 +98,21 @@ full Rust/C++/JNI/package requalification.
 | Format or capability | Legacy 0.1 | V2.0 | V2.1 | Managed Pangrova status |
 |---|---|---|---|---|
 | Scalar columns | Fixture verified | Supported | Fixture verified | Managed create/append/overwrite uses V2.0; V2.1 scalar SDK readback does not qualify managed reads or writes |
-| `LIST` and `STRUCT` | Fixture verified | Fixture verified | Rejected by pinned SDK structural encoder | V2.0 Native/Java qualification remains open; V2.1 nested writes are not enabled |
+| `LIST` and `STRUCT` | Fixture verified | Conditional | Rejected by pinned SDK structural encoder | [Ordinary S3 V2.0](lance.md#reading-nested-values-on-versioned-s3) supports named struct fields and integer arrays across append and historical reads. The reader requests complete top-level columns. |
 | Arrow `MAP` | Rejected | Rejected | Rejected | Managed CREATE and write allocation reject `MAP`, including nested Maps, before publication; pinned SDK rejects `Map` |
 | Legacy blob-marked `LargeBinary` | Not qualified | Fixture verified | Not qualified | V2.0 file encoding can be produced independently; managed dataset publication rejects `blob_dataset_version` |
-| Blob v2 (`lance.blob.v2` extension) | Not supported | Not supported | Not supported | Upstream requires file format 2.2 or later; pinned cohort does not provide it |
-| Stable row IDs | Not qualified | Fixture verified | Fixture verified | Managed publication rejects fragments with `row_id_meta` |
-| Deletion files | Not qualified | Fixture verified | Fixture verified | Managed publication rejects fragments with deletion files |
+| Blob v2 (`lance.blob.v2` extension) | Not supported | Not supported | Not supported | Separate [managed S3 writes and reads](lance.md#managed-blob-v2-on-s3) use the official V2.2 SDK outside the file versions shown here |
+| Stable row IDs | Not qualified | Fixture verified | Fixture verified | The ordinary managed SDK writer allocates stable IDs for exact retained snapshots |
+| Deletion files | Not qualified | Fixture verified | Fixture verified | Bounded ordinary S3 DELETE can retain inline vectors or remove complete fragments |
 | SDK scalar/vector indexes | Not qualified | Not qualified | Not qualified | Managed publication rejects manifests with `index_section` |
 | Unknown reader/writer feature flags | Rejected | Rejected | Rejected | SDK open fails before Pangrova can accept the dataset |
 | Table config feature flag | Not qualified | Not qualified | Not qualified | No compatibility claim |
 | External snapshot registration/import | Not implemented | Not implemented | Not implemented | No public entry point |
-| Row `UPDATE`/`DELETE`/`MERGE` | Unsupported | Unsupported | Unsupported | Connector declares no row-level mutation capability |
+| `DELETE` | Unsupported | Conditional | Not qualified | Stable-ID selection on [bounded ordinary S3 tables](lance.md#deleting-rows) |
+| Row `UPDATE`/`MERGE` | Unsupported | Conditional | Unsupported | [Stable row replacements](lance.md#updating-rows-on-versioned-s3) require a bounded, unindexed ordinary S3 parent and an exact read version |
 | Column DDL before first publication | Not applicable | Catalog-only V0 | Not applicable | ADD, DROP, RENAME, and exact CHANGE TYPE of an unpublished definition; no physical manifest mutation |
-| Published column DDL, views, system tables, maintenance | Unsupported | Unsupported | Unsupported | Published schema evolution and these operations are not qualified |
+| Published column DDL | Unsupported | Not qualified | Not qualified | Ordinary managed S3 V2.0 permits exact top-level RENAME, DROP and nullable scalar ADD under the [connector conditions](lance.md) |
+| Views, system tables, maintenance | Unsupported | Unsupported | Unsupported | No general production qualification |
 
 The file format version V2.0 is not the Blob v2 logical type. The current upstream
 [Blob v2 specification](https://lance.org/format/table/blob/) describes a logical
@@ -173,6 +234,22 @@ checks actual persisted fragments, descriptors and rows:
   stay stable as physical row addresses change; the exact V1 historical
   schema and rows remain readable.
 
+The ordinary writer also exercises `ordinary_create_row_delete_reopens_survivors_and_unchanged_parent`.
+This check reads each business key from a real two-file snapshot, resolves its
+stable ID independently, then reopens both the parent and the surviving rows.
+The assignment of stable IDs can vary with file order.
+
+Java SDK 0.39.0 cannot open a snapshot carrying the inline deletion reader flag
+(`1 << 19`). Consumers of these versions need an SDK that supports inline
+deletions. The independent Rust SDK 15 check reads ten exact snapshots
+from the SQL deletion test. It checks the empty snapshot, the first append
+after deleting every row, and appends with retained inline deletions. Each
+new row receives an ID above the previous allocation boundary. Earlier IDs
+stay reserved even after the last fragment disappears. A whole-table
+replacement allocates fresh fields and rows. Its first append preserves the
+replacement IDs. C ABI 42 passes the original operation to the finalizer so
+an append sidecar cannot be used to replace a dataset.
+
 The same Java JNI cohort has an upstream OSS provider with explicit endpoint,
 region and credential options. An isolated SDK open confirms that omitting the
 endpoint is rejected and that an explicit OSS endpoint selects the bucket's
@@ -216,8 +293,7 @@ Reproduce independent exact-wire and modern ABI checks with the pinned Rust tool
 ```sh
 cd pangrova-worker-native/lance-ffi
 cargo test --locked --manifest-path schema-fence/Cargo.toml
-cargo test --locked --manifest-path sdk-tests/semantic-schema-v2/Cargo.toml
-cargo test --locked --manifest-path sdk-tests/modern-catalog/Cargo.toml --no-default-features --features arrow-fence
+cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml --no-default-features --features arrow-fence
 ```
 
 These three commands also run in the Native build before compilation. The first
@@ -240,18 +316,19 @@ private digests must never be implicitly reinterpreted across versions. C Data
 carries no IPC dictionary ID. For external C Schema imports the V1 import semantics are retained; managed manifest schemas
 require the exact SDK field conversion semantics.
 
-### Modern cohort migration and acceptance sequence
+### Official cohort acceptance sequence
 
-The upgrade must replace the Rust Lance family coherently (including core, table,
-file, encoding, IO and Arrow); the production C ABI, canonical Pangrova protocol, and
-filesystem SPI remain the cross-language and cross-provider boundaries.
+The Rust Lance family (core, table, file, encoding, IO and Arrow) is now the official
+15.0.0 cohort in production; the production C ABI, canonical Pangrova protocol, and
+filesystem SPI remain the cross-language and cross-provider boundaries. The sequence
+below records the acceptance requirements that governed that migration.
 
 | SDK boundary | Official 15.0.0 migration requirement |
 |---|---|
 | Managed manifest authority | `CommitHandler` now returns `ManifestLocation` with opaque ETag/identity, receives the transaction during commit, and exposes version-exists, detached/list-since and predecessor APIs. Override every authority-sensitive path; never fall back to SDK latest/list/delete discovery, and keep catalog CAS as the sole publication authority. |
 | Filesystem SPI | `object_store` 0.14.2 has u64 ranges/sizes, `ObjectStoreExt`, `delete_stream`, static listing streams and typed copy/rename options. Use one scoped provider-neutral implementation and its exact revision receipts, not another S3/OSS client in format logic. Preserve frozen accepted manifest and immutable transaction protections. |
 | Physical file and writer | Reader/writer modules move from `v2` to the public version-dispatching APIs. File reader async decode/metadata-index paths and writer `FileWriteSummary` must retain exact range, projection, memory limits, row counts and receipt identity. Modern writer drain/abort behavior must be qualified against the original append/abort/recovery contract before retiring the owned patches. |
-| Native and persistence | Preserve the current C ABI 17 symbols and C Data release ownership through ordinary legacy reads/writes; any additive interface receives explicit version negotiation; preserve V1 accepted snapshot digests, manifest naming, transaction bytes/replay and source incarnations. Compare exact same-SHA Rust → C++ → JNI → SQL qualification before upgrading dependencies. |
+| Native and persistence | Preserve the established C ABI symbols and C Data release ownership through ordinary legacy reads/writes; any additive interface receives explicit version negotiation; preserve V1 accepted snapshot digests, manifest naming, transaction bytes/replay and source incarnations. Compare exact same-SHA Rust → C++ → JNI → SQL qualification before upgrading dependencies. |
 | Modern format enablement | Add versioned semantic Blob v2 schema identity, descriptor-to-object range resolution through the SPI, stable-row ID/physical address separation, exact owned revision inventory and retention evidence. Roll out read compatibility before writes; no external-object deletion or legacy GC inference. |
 
 #### Native OSS adapter cutover
@@ -280,7 +357,7 @@ hatch. The default OpenDAL adapter is not the shared Pangrova transport.
 
 | Cutover batch | Existing boundary and acceptance |
 |---|---|
-| 1. Dependency and legacy ABI | Replace the coherent SDK lock, `prepare-lance-sdk.sh` owned source checks and `lance-ffi-provenance.py` resolution checks together. Reconcile each existing writer-drain, scheduler, encoding and credential patch against the new source; remove only behavior proved equivalent. Build the pinned static archive and run old-source corpus, Arrow C Data and ABI 17 symbol/ownership tests before accepting any new file version. |
+| 1. Dependency and legacy ABI | Completed: the production crate resolves the official 15.0.0 cohort, the owned SDK lock and its patches are removed, and `lance-ffi-provenance.py` verifies the official resolution and the complete declared ABI symbol surface of the sealed archive. |
 | 2. Exact read-only adapter | Replace the default registry calls in `storage.rs` consumers, `managed.rs`, `physical.rs`, `physical_write.rs`, `preparation.rs` and `lib.rs`; keep read and write capability selection separate. Carry catalog/tenant, route scope, accepted membership, physical relative key, opaque provider version and size into the same scoped Native filesystem SPI. Extend `ScopedObjectVersionReader`/`StorageReadLease` for the general accepted-object route; reuse the existing Rust S3 exact reader and private C++ OSS 1.10.1 V4 transport. Any required Rust-to-C++ call surface is joined, bounded and versioned, with host ownership through all callbacks; no nested Rust runtime re-entry for S3, second OSS transport, or detached task past drain. |
 | 3. Complete accepted membership | `FrozenManifestStore` presently freezes only manifest bytes; ordinary data requests and `list` still delegate to the physical store. Use the actual V191 `SourceExactClosureAuthority` and `CatalogObjectMembership` seal, plus authorized exact transaction and other format dependencies. Reuse the modern accepted-object and file fixtures. Every SDK stat, range, multi-range and authorized base lookup must select the receipt, including implicit metadata/dictionary/Blob/row-lineage carriers. Bound metadata/receipt pages and range coalescing, charge actual bytes once, preserve task deadline and cancellation, use cached keys only with original immutable route/version and snapshot authority. No `latest`, unqualified listing, copy or deletion fallback; a missing member fails the qualification. |
 | 4. Original write receipts | Current `AtomicCommitStore` and `CatalogCommitHandler` require provider conditional create; `preparation.rs::candidate_reference` observes current-key metadata. These paths are not OSS-compatible. Reserve unique never-reused physical keys within the existing fenced attempt/publication authority, capture the original provider response for every new data, transaction, manifest and other owned object, and independently verify exact version/size/SHA-256. Preserve the original joined producer ACK and V191 closure enrollment instead of filling the legacy `s3_version_id` from a HEAD; qualify the existing durable write reservation/receipt authority extension before adding any new persistence. The catalog remains the only head CAS; no SDK publication or rebase against provider latest. Prefer the same reservation-addressed write contract for new exact S3 and OSS cohorts, preserving the legacy S3 conditional cohort separately. Start with bounded single-object writes before qualifying durable multipart ownership. |
@@ -304,7 +381,7 @@ Run the isolated actual modern catalog proof before building the complete runtim
 ```sh
 cd pangrova-worker-native/lance-ffi
 CARGO_BUILD_JOBS=1 cargo test --locked \
-  --manifest-path sdk-tests/modern-catalog/Cargo.toml --features catalog
+  --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml --features catalog
 ```
 
 Then generate the existing independent fixture corpus and run the physical,
@@ -343,9 +420,9 @@ Run the independent Object Store and catalog SDK tests:
 
 ```sh
 cd pangrova-worker-native/lance-ffi
-cargo test --locked --manifest-path sdk-tests/modern-catalog/Cargo.toml
+cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml
 # Requires the pinned protoc and its well-known-type include directory.
-CARGO_BUILD_JOBS=1 cargo test --locked --manifest-path sdk-tests/modern-catalog/Cargo.toml --features catalog
+CARGO_BUILD_JOBS=1 cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml --features catalog
 ```
 
 The catalog feature uses the exact official Lance 15.0.0 table/file SDK, without
@@ -394,7 +471,7 @@ python -m venv /tmp/pangrova-lance-modern
 /tmp/pangrova-lance-modern/bin/pip install -r pangrova-worker-native/lance-ffi/sdk-tests/requirements-blob-v2-oracle.txt
 /tmp/pangrova-lance-modern/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/physical_fixtures.py modern "$fixture_root"
 PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT="$fixture_root" CARGO_BUILD_JOBS=1 \
-  cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/Cargo.toml --features physical-fixtures
+  cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml --features physical-fixtures
 /tmp/pangrova-lance-legacy/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/physical_fixtures.py verify-reverse "$fixture_root"
 ```
 
@@ -501,7 +578,7 @@ lineage_root="$(mktemp -d)"
 /tmp/pangrova-lance-modern/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/lineage_fixtures.py "$lineage_root"
 PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT="$fixture_root" \
 PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT="$lineage_root" CARGO_BUILD_JOBS=1 \
-  cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/Cargo.toml --features lineage-fixtures
+  cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml --features lineage-fixtures
 ```
 
 The official SDK corpus includes V2.0 co-resident lineage, V2.1 separate
@@ -616,7 +693,7 @@ PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT="$fixture_root" \
 PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT="$lineage_root" \
 PANGROVA_LANCE_SCHEMA_FIXTURE_ROOT="$schema_root" \
 PANGROVA_LANCE_PARTITION_FIXTURE_ROOT="$partition_root" CARGO_BUILD_JOBS=1 \
-  cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/Cargo.toml --features schema-fixtures
+  cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml --features schema-fixtures
 ```
 
 The corpus checks 21 real historical Python SDK snapshots plus the official
@@ -653,12 +730,11 @@ the new manifest. The latter is outside this private cohort; the original
 membership remains retained. Neither a drop intent nor structural proof
 authorizes publication, physical cleanup or public Native DDL.
 
-The managed Lance 0.20 publication path currently retains typed winner-sidecar
-receipts, not the complete original provider revisions of every manifest/data
-dependency. An unscoped or incompletely admitted historical publication cannot
+Historical Lance 0.20 winner-sidecar receipts alone do not identify the complete
+original provider revisions of every manifest and data dependency. An unscoped or incompletely admitted historical publication cannot
 be promoted by observing today's object keys. Actual Native manifest/transaction
 validation, complete producer object receipts and the fenced schema-specific
-acceptance/abort lifecycle remain prerequisites to public schema evolution.
+acceptance/abort lifecycle are required for each published schema change.
 
 V191 retains a private, pre-issuance complete closure cohort in the same
 fenced catalog authority. Normal Native preparation now registers object pages
@@ -695,7 +771,6 @@ writer. They use fixed values and temporary object stores, so no generated binar
 | V2.1 scalar | `v2_1_scalar_dataset_round_trips_through_the_sdk` | Scalar values round-trip through the SDK and managed object validation accepts the manifest shape; no managed V2.1 read/write qualification |
 | Arrow map | `arrow_map_is_rejected_by_the_pinned_sdk_schema_contract` | SDK schema conversion rejects `Map` |
 | Legacy blob-marked V2.0 file | `legacy_blob_marked_v2_file_is_accepted_and_manifest_is_rejected_by_managed_publication` | V2.0 file writer accepts small/null/large binary values; managed manifest validation rejects Blob datasets |
-| Stable row IDs and deletion files | `stable_row_ids_and_deletion_files_are_rejected_by_managed_publication` | SDK can create both features; managed publication rejects them |
 | Unknown feature flags | `unknown_reader_feature_flags_are_rejected_before_dataset_open` | SDK open returns `NotSupported` before dataset access |
 
 The tests live in
@@ -711,7 +786,7 @@ Use the repository's pinned Rust toolchain and protobuf compiler:
 export PROTOC=/path/to/protoc
 export PROTOC_INCLUDE=/path/to/protobuf/include
 export LANCE_CPU_THREADS=1
-cargo --config pangrova-worker-native/lance-ffi/.cargo/owned-lance-sdk.toml \
+cargo \
   test --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml \
   --locked compatibility_tests -- --nocapture
 ```
@@ -779,7 +854,7 @@ or infer ownership from a path. The following remain explicit gaps:
 - external Lance registration and copy-by-default import;
 - stable business row identity through mutation and compaction;
 - Blob v2 managed copy, authorized range reads, retention, and reclamation;
-- row mutation, schema evolution, views, system tables, and maintenance;
+- row updates, merges, unrestricted DELETE predicates, published type changes, views, system tables, and maintenance;
 - V2.1 nested/Blob encoding qualification;
 - external native scalar/vector/full-text index qualification.
 
@@ -789,13 +864,36 @@ release qualification.
 
 ### Private Native read contract qualification
 
-The production Native connector uses C ABI 17. Its exact S3 readers validate Iceberg and Paimon
+The Native connector requires the exact C ABI version declared by its build (20). Its exact S3 readers validate Iceberg and Paimon
 files against their respective publication profiles and retained table roots. Existing
 reader and writer function signatures are preserved. The Arrow C Data batch output and forward-only
 progress state are shared across both SDK cohorts. A source or export failure
 is terminal for a reader handle; a later call cannot accidentally skip
 consumed rows. Output allocations remain owned by their C Data release
 callbacks after the Rust reader closes.
+
+#### Exact partition read planning (runtime command 24)
+
+`RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ` is implemented on the production
+archive. `lance_ffi_plan_partition_read(storage, request, request_len, out_result)` decodes
+the canonical `DatasetPlanPartitionReadRequest`, revalidates the catalog binding, tenant,
+dataset URI, exact source revision scope and the original manifest receipt, and admits the
+accepted manifest through the official Lance 15 read session. It observes that manifest at
+the receipt's exact storage version, selects the requested partition, applies the final
+physical projection and returns the SDK-selected physical objects. The planner issues no
+data read and creates no provider receipt.
+
+The result echoes `manifest_partition` and `physical_projection` verbatim, lists every
+selected object with its relative path and expected size in strictly ascending relative-path
+order, and sets `sdk_joined`. The Native control boundary revalidates the same echo, the
+ascending order and the canonical unknown-field policy before answering, and the Worker
+treats `sdk_joined` as the release evidence for its reserved metadata budget.
+
+The coordinator plans these receipts once per stage scheduling, after the final bound plan
+exists and outside the bounded split-enumeration budget: `NativeDatasetReadReceiptPort.planReadSplit`
+enriches every eligible ordinary Lance split before its task is issued. Stages that carry
+operator bindings, a write configuration, durable replay, index-evaluated or otherwise
+non-ordinary splits keep their current shape.
 
 The independently compiled modern adapter uses the same read-unit shape:
 one accepted membership, exact manifest path/tag/hash and V1 schema fence,
@@ -891,7 +989,7 @@ modern_txn="$(mktemp -d)"
 /tmp/pangrova-lance-modern/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/transaction_fixtures.py 14.0.3 "$modern_txn"
 PANGROVA_LANCE_TRANSACTION_LEGACY_FIXTURE_ROOT="$legacy_txn" \
   PANGROVA_LANCE_TRANSACTION_MODERN_FIXTURE_ROOT="$modern_txn" CARGO_BUILD_JOBS=1 \
-  cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/Cargo.toml --features transaction-compatibility
+  cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml --features transaction-compatibility
 ```
 
 A local test with the actual current Java SDK 0.39.0 demonstrates an important
@@ -909,6 +1007,37 @@ the format writer, never a caller-supplied ID or a scan of current field IDs.
 There is no alternate legacy allocator, hidden-field workaround, or
 unqualified public ADD COLUMN path.
 
+For a published dataset with an existing, authorized nullable-field proposal,
+the catalog persists the field allocation ID and Arrow declaration across owner
+changes. The Worker passes both through JNI to the Lance writer. The writer
+checks the proposal against the allocator in the exact accepted manifest.
+Adoption requires an independent read of the candidate manifest and transaction,
+the original fields in order, the allocated root field, the expected schema
+digest, and the original row count and data-object receipts. SQL ALTER requests the first page of the exact retained S3 manifest with its
+ordered original fields. The Worker reports the next field ID only when the
+official manifest tracks a non-reusable allocation boundary. A deleted field or
+a nested field can occupy an ID above every visible top-level field. The
+Coordinator never derives the next ID from the visible columns. Reopening an
+existing proposal preserves the recorded ID and Arrow declaration.
+
+To verify the Worker JNI boundary, use the schema fixture produced by
+`official_schema_rename_drop_and_historical_reads_via_c_abi`. Keep its MinIO
+container running and invoke the following from the repository root before the
+fixture's preparation deadlines expire. Use the Worker test classpath from the
+same build, including its packaged Native library.
+
+```sh
+dependencies="$(mktemp)"
+mvn -q -pl pangrova-worker dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile="$dependencies"
+worker_test_classpath="pangrova-worker/target/test-classes:pangrova-worker/target/classes:$(cat "$dependencies")"
+java --add-opens=java.base/java.nio=ALL-UNNAMED -cp "$worker_test_classpath" \
+  org.pangrova.worker.dataset.LanceSchemaEvolutionSdkProbe \
+  "$PANGROVA_LANCE_SCHEMA_ABI_FIXTURE_ROOT"
+```
+
+The probe compares both candidate digests and the complete independent
+observation with the official writer's receipts at versions 2, 3 and 4.
+
 The official stable-row write oracle
 `LanceStableAppendLifecycleSdkTest` independently prepares two batches
 against one exact base after deletion of the highest allocated row ID and
@@ -924,7 +1053,7 @@ Qualify the following as one replacement cohort:
 
 | Area | Required implementation and evidence |
 | --- | --- |
-| Dependency and provenance | Align the production `lance-ffi/Cargo.toml`, lock and `rust-toolchain.toml` with the exact official 15.0.0 family and the independent modern-catalog graph. Keep the historical V1 and V2 schema oracles isolated from the live array engine. Pin the entire verified production dependency graph. Revise `prepare-lance-sdk.sh`, `.cargo/owned-lance-sdk.toml`, `build-lance-ffi.sh` and `lance-ffi-provenance.py`; the old 0.20 writer-drain patch must not be applied blindly to new source. Re-prove actual write drain and failure ownership before replacing it. |
+| Dependency and provenance | Completed: `lance-ffi/Cargo.toml`, its lock and `rust-toolchain.toml` pin the official 15.0.0 family; the historical schema oracles stay isolated from the live array engine; `build-lance-ffi.sh` and `lance-ffi-provenance.py` seal and verify the production archive and its complete ABI surface. |
 | Java and native ABI | Resolve the official 15.0.0 Java artifact, its published POM and package/API contract. Update the Lance connector and coordination-control test dependencies and all SDK fixture imports together. Qualify Java Arrow 20 mediation and Arrow C Data transfer/release on actual packages; do not mix Arrow Java versions in the product. If not compatible, keep only the official fixture process isolated. Build and verify the one archive/header through `FindLanceCFFI.cmake`, `lance_c_ffi.h`, `LanceBatchReader`, `LanceBatchWriter`, `LanceDatasetPublication`, `LancePhysicalBatchWriter` and `LanceStorageContext`; require the full Native library and JNI/Flight regression. |
 | Storage and publication | Reuse `modern_read.rs` and the exact Object Store adapter as the reader seam. Replace, rather than broaden, the old S3-specific `storage.rs`, `managed.rs`, `preparation.rs`, `cleanup.rs` and physical/dataset FFI paths with one qualified provider-neutral scope. The format SDK receives the existing filesystem authority, selected immutable versions and bounded readers; original reserved write acknowledgements and content checks flow to the existing write journal and V191 exact closure. No ambient credentials, parallel signer, current-key discovery, generic SDK cleanup, or independent SDK head publication. |
 | Stable identities and schema operations | The official commit must allocate row IDs from its selected manifest's high-water state; Worker preparation must not invent them. Admit only the exact manifest/transaction for the original current reservation, with complete object receipts, immutable field allocation, stable row lineage, deletion visibility and matching schema semantics. Qualify create/activation, append, update/delete/reinsert, compaction, schema-only add/drop/re-add without ID reuse, rename and retained reads after each operation. A conflicting attempt must prepare anew under a new authorized base, never accept an SDK-produced rebase as the old result. |
@@ -939,7 +1068,7 @@ independent Rust regression with the repository-pinned toolchain. With that
 toolchain and Python 3.12 installed, run the same gate locally:
 
 ```sh
-bash pangrova-worker-native/lance-ffi/sdk-tests/run-modern-compatibility.sh /tmp/lance-sdk-proof-new
+bash pangrova-worker-native/bin/build-lance-ffi.sh
 ```
 
 Use a new isolated directory. The official x86 bitpacking crate requires

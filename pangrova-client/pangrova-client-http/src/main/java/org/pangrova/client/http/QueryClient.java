@@ -2,7 +2,8 @@ package org.pangrova.client.http;
 
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.query.SqlSessionSelection;
-import org.pangrova.transport.client.ResultCursor;
+import org.pangrova.transport.client.DetachedResult;
+import org.pangrova.transport.client.DetachableResultCursor;
 
 import java.util.Map;
 
@@ -16,6 +17,13 @@ public interface QueryClient {
         throw new UnsupportedOperationException("Explicit SQL session query is unavailable");
     }
 
-    /** Opens a single-consumer result within the caller's absolute deadline. The caller owns the cursor. */
-    ResultCursor openResult(ResultEndpoint endpoint, long deadlineEpochMs);
+    /**
+     * Opens a single-consumer result within the caller's absolute deadline. The caller owns the
+     * cursor. Closing it before committed EOF cancels the attempt; detaching it keeps the
+     * unconsumed remainder on the producer for a later {@link #resumeResult}.
+     */
+    DetachableResultCursor openResult(ResultEndpoint endpoint, long deadlineEpochMs);
+
+    /** Resumes a detached attempt within the producer's retention window, else fails. */
+    DetachableResultCursor resumeResult(DetachedResult authority);
 }

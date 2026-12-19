@@ -1,0 +1,17 @@
+[package]
+name = "pangrova-native-filesystem"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Format-neutral Native filesystem exact original version transport"
+
+[dependencies]
+bytes = "1"
+percent-encoding = "2"
+object_store = { version = "=0.14.2", features = ["aws"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "http2"] }
+chrono = { version = "=0.4.45", default-features = false }
+futures = "0.3"
+sha2 = "=0.10.9"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
+url = "=2.5.9"

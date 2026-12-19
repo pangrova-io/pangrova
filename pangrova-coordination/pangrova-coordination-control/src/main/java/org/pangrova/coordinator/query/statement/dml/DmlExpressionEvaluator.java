@@ -7,7 +7,7 @@ import java.util.function.BiFunction;
 import org.pangrova.parser.api.ast.Expression;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Literal;
-import org.pangrova.parser.api.ast.LiteralValue;
+import org.pangrova.parser.api.value.LiteralColumnValues;
 import org.pangrova.parser.api.ast.expression.BinaryExpression;
 import org.pangrova.parser.api.ast.expression.CastExpression;
 import org.pangrova.parser.api.ast.expression.InExpression;
@@ -22,11 +22,6 @@ import org.pangrova.parser.api.ast.expression.StructConstructor;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.value.TypedRow;
 
-import java.time.LocalDate;
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
-import java.time.format.DateTimeFormatterBuilder;
-import java.time.temporal.ChronoField;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,15 +30,6 @@ import java.util.Map;
  * Evaluates AST expressions against TypedRow and converts literals to ColumnValue.
  */
 public final class DmlExpressionEvaluator {
-
-    /** Timestamp formatter that accepts both 'T' and space separators. */
-    static final DateTimeFormatter TIMESTAMP_FORMATTER = new DateTimeFormatterBuilder()
-            .appendPattern("yyyy-MM-dd")
-            .optionalStart().appendLiteral('T').optionalEnd()
-            .optionalStart().appendLiteral(' ').optionalEnd()
-            .appendPattern("HH:mm:ss")
-            .optionalStart().appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true).optionalEnd()
-            .toFormatter();
 
     private DmlExpressionEvaluator() {}
 
@@ -319,27 +305,8 @@ public final class DmlExpressionEvaluator {
         return new ColumnValue.MapValue(entries);
     }
 
-    private static final Map<Class<? extends LiteralValue>, java.util.function.Function<LiteralValue, ColumnValue>>
-            LITERAL_DISPATCH = Map.of(
-            LiteralValue.DateValue.class,
-                    v -> new ColumnValue.DateValue(LocalDate.parse(((LiteralValue.DateValue) v).value())),
-            LiteralValue.TimestampValue.class, v -> new ColumnValue.TimestampValue(
-                    LocalDateTime.parse(((LiteralValue.TimestampValue) v).value(), TIMESTAMP_FORMATTER)),
-            LiteralValue.IntegerValue.class, v -> new ColumnValue.LongValue(((LiteralValue.IntegerValue) v).value()),
-            LiteralValue.DecimalValue.class, v -> new ColumnValue.DecimalValue(
-                    ((LiteralValue.DecimalValue) v).value()),
-            LiteralValue.StringValue.class, v -> new ColumnValue.StringValue(((LiteralValue.StringValue) v).value()),
-            LiteralValue.UuidValue.class, v -> new ColumnValue.UuidValue(((LiteralValue.UuidValue) v).value()),
-            LiteralValue.BooleanValue.class, v -> new ColumnValue.BooleanValue(((LiteralValue.BooleanValue) v).value()),
-            LiteralValue.NullValue.class, v -> new ColumnValue.NullValue(),
-            LiteralValue.BinaryHexValue.class, v -> new ColumnValue.BytesValue(
-                    ((LiteralValue.BinaryHexValue) v).bytes())
-    );
-
     static ColumnValue convertToColumnValue(Literal lit) {
-        var handler = LITERAL_DISPATCH.get(lit.value().getClass());
-        if (handler != null) return handler.apply(lit.value());
-        throw new IllegalArgumentException("Unknown literal type: " + lit.value().getClass());
+        return LiteralColumnValues.convert(lit);
     }
 
     /** Converts a Literal to raw Object for framework boundaries (Calcite interop). */

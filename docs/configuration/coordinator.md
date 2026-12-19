@@ -48,6 +48,435 @@ The service uses the existing durable query acceptance and retirement journal.
 If these prerequisites are not met, no SQL session lifecycle endpoint is
 installed; legacy request-scoped settings remain available.
 
+## Signed Dataset deployment
+
+To serve physical pages for a qualified S3 snapshot with multiple sources,
+the deployment owner supplies two separate arguments to the installed
+Coordinator process. Leave both out to start without Dataset release grants.
+
+```text
+--dataset-trust-key /etc/pangrova/acceptance.der --dataset-release /etc/pangrova/datasets.json
+```
+
+The first file is the independently provisioned Ed25519 public key in X.509
+SubjectPublicKeyInfo DER format. Keep the key under operator control, separate
+from the acceptance report. Use absolute paths. Neither SQL nor ordinary
+configuration can choose a key. The key and deployment files are each limited
+to 128 KiB.
+
+The second file is an operator-provisioned JSON object. Use the following
+fields and preserve the exact values from the installation and acceptance.
+
+| Field | Value |
+|---|---|
+| `version` | Integer `1` |
+| `release` | Object with strings `sourceCommit`, `releaseTag`, `classifier`, `ciRunId` and `ciRunAttempt` |
+| `workerArtifact` | Absolute path to the installed Worker role JAR |
+| `nativeLibrary` | Absolute path to the installed JNI library |
+| `registeredWorkerInventory` | Absolute path to the serialized capability inventory observed at Worker registration |
+| `proofs` | One entry per accepted role, with `acceptance`, `signature` and `report` |
+
+Each proof includes the absolute path to its independent report and the
+Base64 detached Ed25519 signature of `TrustedReleaseEvidence.Acceptance.canonicalPayload()`.
+The acceptance object contains `role`, `release`, `artifacts`, `acceptanceName`,
+`acceptanceSha256` and `cohorts`. Supply SHA-256 hex digests in `artifacts` for
+`coordinatorSha256`, `workerSha256`, `nativeSha256` and `inventorySha256`.
+The Coordinator hashes its own running JAR and verifies the other installed
+files and report before opening services. Missing, duplicate, mismatched or
+invalid grants fail startup.
+
+`DATASET_PHYSICAL_VECTOR` applies to exact source sets such as `ICEBERG:LANCE`
+or `LANCE:PAIMON`. Write format names in sorted order separated by a colon.
+The published version must still have retained sources, a matching live Worker
+and current read authorization. Terminal export, compute export and public
+materialized reads require separate `DATASET_TERMINAL_EXPORT`,
+`DATASET_COMPUTE_EXPORT` and `DATASET_PUBLIC_MATERIALIZED` evidence.
+A physical grant never permits an unqualified export.
+
+`DATASET_PHYSICAL_SINGLETON` separately qualifies published, retained one-source
+snapshot reads on S3. Each accepted cohort is one format token: `ICEBERG`,
+`PAIMON`, or `LANCE`. A vector proof, even for a single format, is not a
+singleton proof. With a matching live Native inventory and current read
+authorization, a description can advertise the page contract without creating
+a read lease or a physical manifest. Member discovery seals the plan; page
+open rechecks the original snapshot, exact manifest and selected Worker.
+This role does not qualify any OSS source, export, or private Dataset read.
+
+Public retained Lance Blob windows additionally require
+`DATASET_PUBLIC_LANCE_S3_BLOB_READ` with cohort `LANCE`. Install a distinct
+acceptance report for the same Coordinator artifact and Native inventory as the
+Lance singleton grant. The selected Worker must match that inventory and stay
+the same incarnation for manifest lookup and byte reads. Neither grant opens
+the private OSS qualification or adds permissions to the Dataset.
+
+Use `DATASET_SINGLETON_TERMINAL_EXPORT` to admit a single retained S3 input
+to an ordered materialized Dataset export. Supply separate signed evidence
+for each supported source format and match the running Coordinator, Worker,
+Native library and registered inventory. The original source hold and exact
+object receipts are rechecked at dispatch. This proof grants neither shuffle
+execution nor multi-source or public physical reads. For large outputs,
+configure the [verified multipart receipt channel](security.md#verified-multipart-training-exports)
+and enroll the original Worker before publication.
+
+An independently accepted `LANCE_OSS_SELECTED_PARTITION_READ` proof can be
+loaded into the private selected-partition route. Its cohort is
+`LANCE:OSS:SELECTED_PARTITION_V1:<exact cohort SHA-256>`. Use the cohort
+recorded in the independent acceptance report. It binds the original catalog,
+table generation and storage scope to the accepted Worker identity.
+It does not enable public Dataset serving or qualify a Worker. A matching
+independently qualified live Worker and the original retained read authorization
+are still required.
+
+`PAIMON_OSS_LOGICAL_READ` is a separate private role for exact Paimon 2.1.1
+fixed-primary-key OSS input. Use the `PAIMON211:OSS:FIXED_PK_LOGICAL_V1:`
+cohort from its independent acceptance report. The original read scope and
+a matching qualified Worker are required. Neither this role nor the Lance OSS
+role enables public Dataset serving.
+
+The independent `PAIMON_SNAPSHOT_HISTORY` role uses between 1 and 32
+`PAIMON211:S3:ACCEPTED_HISTORY_V2:<lowercase SHA-256>` values from the
+acceptance report. The digest binds the catalog deployment, tenant, original S3
+root, snapshot relation, Worker ID and admission domain. The Coordinator and
+Worker also verify the Native inventory and current Worker identity. A logical
+OSS read proof cannot qualify S3 snapshot history. Storage and table permissions
+remain necessary.
+
+For a sealed managed Lance Blob on OSS, supply a separate
+`OSS_RETAINED_BLOB_READ` proof with exactly one cohort
+`LANCE:OSS:RETAINED_BLOB_V1:<worker.id>`. Use the exact identifier of the
+[Worker](worker.md) provisioned with that proof. Enable authenticated tenants,
+durable metadata, internal authentication and the
+[private receipt channel](security.md#private-native-file-receipts).
+The peer roster must contain exactly one certificate enrollment for that ID.
+The Coordinator will only send a read to the enrolled admission domain and
+process incarnation with the verified inventory. Refresh the roster when
+replacing that process. A missing or ambiguous enrollment prevents startup.
+
+This role permits routing [current-version Blob reads](../getting-started/connectors/lance.md#reading-a-sealed-oss-publication)
+after checking the caller and publication. It grants no writes, general OSS
+scans or public Dataset exports.
+
+For a [format-owned B-tree](../getting-started/connectors/lance.md#publishing-a-format-owned-b-tree)
+on versioned S3, provision both accepted publication roles in the same signed
+manifest. Each proof must cover the same release, role artifacts and inventory.
+
+| Role | Exact signed cohort |
+|---|---|
+| `OFFICIAL_SCALAR_INDEX_BUILD` | `LANCE15:S3:STABLE_ID:BTREE:<producer worker.id>` |
+| `OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE` | `LANCE15:S3:STABLE_ID:BTREE:<observer worker.id>` |
+
+Enable the authenticated query service, durable catalog and private receipt
+channel described above. Enroll two distinct processes in the peer roster.
+A partial pair or reused ID is rejected. The operation checks both live
+registrations and their Native inventories before issuing the build.
+Publication and selected reads are separately authorized. To allow exact
+BIGINT equality reads, sign `OFFICIAL_SCALAR_INDEX_SELECTED_READ` with
+`LANCE15:S3:STABLE_ID:BTREE:EQUALITY:<reader worker.id>` and enroll the
+named reader in the same authenticated peer roster. A reader can be deployed
+without either publication role. Selection requires the original observed
+publication, matching field, live Worker incarnation and signed inventory.
+The Coordinator pins that exact publication until the query drains.
+
+The original publication cohort above builds one segment. Lance 15 owns the
+physical UUID for fragment-scoped BTree builds, so the Coordinator does not
+issue new builds under the historical `BTREE_TWO` preassigned-UUID profile.
+Previously joined commands retain their recorded identity and require the
+matching signed pair for recovery. Historical two-segment BIGINT equality
+reads retain a separate `LANCE15:S3:STABLE_ID:BTREE:EQUALITY_TWO:<reader worker.id>`
+qualification and require an accepted observation covering both segments.
+These profiles do not enable a wider
+multi-segment, incremental index or cross-format deployment.
+
+For [format-owned search indexes](../getting-started/connectors/lance.md#publishing-format-owned-search-indexes),
+sign `OFFICIAL_INDEX_BUILD` and `OFFICIAL_INDEX_INDEPENDENT_OBSERVE` for
+distinct Workers in the same release and authenticated roster. Use the
+same set of profiles for each role. Append the respective Worker ID as shown.
+
+- `LANCE15:S3:STABLE_ID:UTF8_BM25:SIMPLE_ENGLISH_15:<worker.id>`
+- `LANCE15:S3:STABLE_ID:IVF_FLAT_L2:F32:4:<worker.id>`
+
+The final number before the Worker ID is the exact FLOAT vector width.
+Use canonical decimal digits from 1 to 4096, without leading zeros.
+Enroll only widths independently verified on that release. The example
+above authorizes four components.
+
+The roles require matching Native inventories. A Worker restart requires
+fresh enrollment before a new publication. To authorize
+[ranked reads](../getting-started/connectors/lance.md#reading-a-ranked-index),
+sign `OFFICIAL_INDEX_SELECTED_READ` separately with the exact profile and
+reader ID. The Coordinator checks the live registered process and holds
+the publication until query tasks have drained.
+
+## CDC checkpoint ordering
+
+Install PostgreSQL schema V370 before starting the Coordinator for
+[committed event reads](../sql-reference/streaming.md#read-the-latest-committed-event-batch).
+Each CDC receipt receives a commit ordinal in the transaction that marks
+it committed. Concurrent commits to the same tenant, stream and generation
+serialize at this step. A rollback can leave a gap. Replaying a terminal
+receipt preserves its ordinal. Ordinary writes and checkpoint lookups
+do not take the stream commit lock.
+
+Wall-clock timestamps remain available for diagnostics. Use the returned
+execution ID to identify a batch. Ordering by timestamp or comparing
+offsets across Kafka partitions cannot establish the latest commit.
+Receipts without a commit ordinal cannot establish a stream head. The
+schema does not reconstruct ordering from historical timestamps.
+
+For a realtime event write, PostgreSQL checks the accepted catalog head
+again when it commits the CDC receipt. A concurrent base publication must
+finish first or wait until this transaction ends. If the original base has
+changed, the transaction fails without advancing the source offset.
+Investigate the pending publication against the original catalog generation
+before resuming ingestion.
+
+When freezing a history read, the Coordinator sends the original
+initialization transaction's object key, version, size and digest from
+PostgreSQL alongside the accepted manifest. The Worker must return that
+exact transaction in its physical inventory. A newer version at the same
+key cannot replace it. Keep the original transaction under the same
+retention policy as the manifest and the event data.
+
+The same receipt binds the original base membership, predecessor commit,
+stage count, matched rows and staged Arrow bytes. The first data commit
+for a stream generation and base has no predecessor. A control-only
+commit advances the source position without adding merge inputs. Range
+materialization checks every later data commit against its predecessor.
+An explicit interval may start partway through the chain. These fields
+identify the inputs to a base merge. They do not indicate that the merge
+has run or permit deletion of retained objects.
+
+## Authoritative Iceberg writes
+
+To enable original Iceberg SDK writes on a serving JDBC catalog, configure
+`--iceberg-write-trust-key`, `--iceberg-write-release` and
+`--iceberg-write-drafts` on the Coordinator and each participating Worker.
+Use absolute paths and an existing writable draft directory dedicated to
+each process and format. Allow 1 GiB per task for the draft spool.
+The Coordinator processes manifests serially within each original SDK
+commit. An overwrite can replace files from multiple prior appends
+without reserving a second full spool for the same commit. Retained scans
+and Worker compaction also process manifests on the calling thread to
+stay within the granted read streams. The
+deployment requires isolated connectors, durable metadata, authenticated
+tenancy, HA and registered file custody over mTLS.
+
+Sign only the `ICEBERG_ORIGINAL_SDK_WRITE` role in this release. Supply
+1–32 scopes from `OriginalSdkWriteQualification.cohort` using the Iceberg
+catalog name, incarnation, revision, configuration fingerprint and tenant.
+Reissue the evidence when a scope changes. A Paimon proof cannot authorize
+Iceberg writes. Each task also requires its own durable admission. This
+role leaves CDC disabled. Missing all role arguments leaves the writer
+disabled. Partial arguments prevent startup.
+
+The original writer accepts unpartitioned Iceberg v2 Parquet tables.
+Before publication the Coordinator reconstructs the issued task allocation
+for each append or whole-table overwrite. A different table, base snapshot,
+tenant, operation or object allocation invalidates the selected receipt.
+An empty append must carry the exact issued empty receipt. Each writer
+reserves 68 MiB of the admitted task memory for the SDK metadata decoder
+and four read windows. The remaining budget must cover the Native writer
+and the serialized output queue.
+
+A query that selected the empty table before its first append keeps that
+empty view only while the original CREATE reservation and table identity
+are retained. New reads select the published snapshot. The retained empty
+view cannot be used as the current parent of another append.
+
+## Authoritative Paimon writes
+
+To enable issued SDK writes on an active Paimon serving catalog with
+`metastore=pangrova`, provision the Coordinator and each participating Worker
+with separate absolute path arguments `--paimon-write-trust-key`,
+`--paimon-write-release` and `--paimon-write-drafts`. The directory must already
+exist, be writable and belong to that process. Provision authenticated tenancy,
+durable metadata, HA, isolated connectors and the registered file custody mTLS
+roster before startup. A partial deployment fails startup. Omitting all three
+arguments leaves this role disabled.
+
+The release must contain only the independently signed
+`PAIMON_ORIGINAL_SDK_WRITE` proof. Its 1–32 scopes use
+`OriginalSdkWriteQualification.cohort` over the exact catalog name,
+incarnation, revision, configuration fingerprint and tenant. Issue fresh
+evidence after changing any of those values. Both processes verify their
+artifacts. Each SQL write still needs authorization and the original query's
+durable task admission. For `INSERT`, `DELETE` and `MERGE`, the Coordinator
+reopens the selected task's original output allocation before accepting its
+receipt. It rejects mismatched table, mode, tenant, slot or attempt identities.
+For matched-row `DELETE` and ordered-action `MERGE`, the read stages open
+the selected file revisions under their own Worker leases. The single write
+task consumes the gathered rows through exchange inputs. It does not open
+those source files under the output allocation.
+Compaction and snapshot history require separate roles.
+
+## External Iceberg reads on OSS
+
+For a registered Iceberg v2 Parquet snapshot with mixed position and equality
+deletes, configure all three release proofs before issuing a SQL `SELECT`.
+
+* The Coordinator uses `--external-metadata-trust-key`, `--external-metadata-release`,
+  `--external-metadata-observation-budget` and `--external-iceberg-inventory-directory`
+  for registration. Keep the signed object inventory in a protected directory.
+* Supply `--external-iceberg-planning-release` under the same trust key. The
+  `ICEBERG_V161_OSS_READ_PLANNING` proof binds the registration digest and isolated
+  planner to separate declaration and planning byte limits. The footer limit
+  counts against the planning limit.
+* Install matching `ICEBERG_RETAINED_MIXED_READ` evidence for the external
+  registration and Worker identity using `--dataset-release` and
+  `--dataset-trust-key` on both roles. The Worker also checks
+  `--dataset-coordinator-artifact` against the signed release.
+
+Use authenticated tenancy and the internal mutual TLS file control listener.
+The Worker confirms the original task seal with the Coordinator before resolving
+OSS credentials. This outbound check works with the Worker's inbound
+`worker.copy.task-tls-port` disabled. A changed registration, expired attempt, mismatched inventory
+or missing proof fails the read. Registration alone grants no execution rights.
+The external proof applies only to the original bounded READ task.
+
+## Qualified Paimon compaction
+
+The distributed Paimon COMPACT deployment is opt-in through the Coordinator role
+classpath. Keep this configuration disabled until the deployment has qualified its
+exact catalog revisions, Worker incarnations, storage access and physical resource
+envelopes. A configured provider that cannot be discovered or prepared prevents
+startup; it does not fall back silently.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `coordinator.compaction.deployment-provider` | string | `disabled` | Selects an installed deployment provider. Use `paimon-static` or `iceberg-static` for a single format. Use `mixed-static` for a shared Iceberg and Paimon fleet. Use `lance-static` for recorded Lance planning and finalization. |
+| `coordinator.compaction.deployment.properties.manifest-file` | string | — | Absolute path to the static deployment's versioned JSON manifest. Only the selected provider receives these scoped properties. |
+
+For `mixed-static`, supply a version 1 JSON object with `version`, `iceberg`
+and `paimon`. Each format section is its complete version 1 static manifest.
+Use identical `listener`, `run` and ordered `workers` values in both sections.
+Set `worker.compaction.stage.roles=iceberg-ordinary,paimon` on those Workers. The
+Coordinator binds one authenticated listener and enforces a single concurrent
+run limit. Catalog names must be disjoint. Each format checks its own catalog
+revision, configuration digest, tenant and resource limits. Only explicitly
+listed Paimon catalogs qualify for prepared recovery. Iceberg sort and delete
+handling still require their own peer declarations. Startup fails if a required
+format role is missing.
+
+The static providers are available to `QUERY` and `COMBINED` roles. The Paimon manifest
+uses version `1` and requires each of the following top-level entries:
+
+| Entry | Required fields |
+|-------|-----------------|
+| `version` | `1` |
+| `listener` | `host`, `port`, `certificateChain`, `privateKey`, `rootCa`, `backlog`, `threads`, `queue`, `drainTimeoutMs` |
+| `run` | `maxActiveRuns`, `leaseTtlMs`, `runTimeoutMs`, `pagesPerVisit`, `workerActionsPerVisit`, `visitTimeoutMs`, `pollIntervalMs`, `budget` |
+| `run.budget` | `maxGroupsPerPage`, `maxReferenceBytesPerPage`, `maxInputFilesPerGroup`, `maxInputBytesPerGroup`, `maxWorkingSetBytesPerGroup`, `maxOutputFilesPerGroup`, `maxOutputBytesPerGroup` |
+| `catalogs[]` | `name`, `incarnation`, `revision`, `configurationSha256`, `tenant` |
+| `workers[]` | `workerId`, `admissionDomainId`, `incarnationId`, `credentialFile`, `tenants`, `cpuSlots`, `heapBytes`, `spoolBytes`, `readBytes`, `writeBytes` |
+
+For ordinary fixed primary keys, plan for the complete bucket. The working set
+is the greater of physical input bytes and the number of input files times
+the SDK target file size. Two small files at a 256 MiB target therefore need
+at least 512 MiB in both `maxWorkingSetBytesPerGroup` and the Worker
+`heapBytes` grant. Leave JVM headroom beyond that grant. Provision the
+object-store read budget separately for input and metadata. An undersized
+group budget rejects the plan before dispatch.
+
+For `lance-static`, set `coordinatorCredentialFile` to a protected file
+containing the internal authentication secret accepted by the Workers'
+private task listener. The Coordinator uses that credential with mutual
+TLS for recorded planning and finalization. Each Worker needs a distinct
+credential for its callbacks to the Coordinator. The callback listener
+requires a client certificate issued by the configured CA. The leaf
+certificate must match the enrolled Worker for that credential.
+Reusing a callback credential for the task listener causes deployment
+validation to fail.
+
+The Lance rewrite profile must fit the configured per-group working set.
+Placement checks that the Worker can hold the JVM heap grant and the
+Native allocation at the same time. The Native allocation covers the
+profile's metadata and decoded bytes, an 8 MiB read window and two
+64 KiB transfer buffers. Finalization memory must also fit the per-group
+working set. For signed BTree rewrites, set `indexedProducerSpillBytes`
+to a positive value within both the group output limit and the 64 MiB
+index limit. The Coordinator rejects incompatible grants at startup.
+
+Apply the bundled PostgreSQL schema through V364 before enabling indexed
+Lance compaction. The producer reserves the manifest, transaction and every
+file in the replacement BTree together. The complete set must fit the group
+working set. Metadata is limited to 8 MiB per file and index files share the
+original producer spill grant. Publication requires verified object versions
+for every slot and matching read receipts for the manifest and index files.
+The transaction stays in the publication metadata. A rewrite without an
+index still requires exactly two metadata files.
+
+For fixed-bucket Paimon merge-on-write compaction, set `mowCatalogs` in the
+Paimon manifest. In a mixed deployment, use `paimon.mowCatalogs`. Each entry
+contains a `catalog` copied exactly from `catalogs` and a nonempty `workers`
+array. Each selected Worker must repeat its provisioned `workerId`,
+`admissionDomainId` and `incarnationId` and serve that catalog's tenant.
+Duplicate entries, unknown deployments and stale peers fail startup. Omission
+keeps merge-on-write compaction disabled. Provision the selected Workers with
+the `paimon-fixed-mow` stage role. Only the current publication can be compacted.
+A time-travel selection remains read-only even if it names the latest snapshot.
+The original Worker budgets, physical layout checks and separate recovery
+permissions still apply.
+
+Optionally set `preparedRecoveryCatalogs` to a list of exact entries from
+`catalogs` to allow a successor to publish an **already prepared** COMPACT on
+those deployments. Each entry repeats the catalog name, incarnation, revision,
+configuration digest and tenant. For example, if only catalog A is qualified
+for recovery, list A here even if both A and B can run Worker stages. Omit the
+list or leave it empty to keep prepared publications deferred. The successor
+still needs the original durable preparation, matching catalog binding, current
+table policy and its own maintenance lease; it does not rerun the Worker.
+
+For `iceberg-static`, provide the same listener, run limits, catalog identities
+and Worker grants. Add `metadata` with an absolute spool `directory`,
+`fileBytes`, `spoolBytes`, `windowBytes` and `readStreams`. The provider
+validates these limits against the planning budget. Ordinary unsorted rewrites
+use the Worker's `iceberg-ordinary` role. The optional `nativeSort` array binds a
+sort budget to a specific Worker incarnation. The optional `deleteAware` array
+binds a Worker incarnation and catalog scope to delete-aware unsorted rewrites.
+
+TLS files and peer credential files are independently provisioned by the
+deployment owner. The manifest references their paths, not secret values.
+Each peer credential belongs to one exact Worker incarnation and must be
+different from the ordinary cluster HTTP credential. A restarted Worker is not
+automatically granted its predecessor's identity. Requalify the deployment with
+its new incarnation before further dispatch.
+
+The run's `workerActionsPerVisit` bounds actual pending-group observations as well
+as their possible Worker transport operations. This budget spans all pages in
+the visit. Pending groups rotate in canonical page order; receipts already
+observed with durable drain evidence are retained only for the current page.
+The page's original durable authority separately verifies every drain and
+receipt before settlement. A restarted visitor reopens that authority rather
+than depending on the in-memory cursor or inventing replacement work.
+
+The Worker uses the `worker.compaction.stage.*` settings and the dedicated HTTPS
+control origin. The configured budget must fit every selected Worker's actual
+stage resource capacity; the Coordinator still requires the Worker's independent
+request-level preflight and the existing durable authority before dispatch.
+On the Coordinator, check `event=compaction_stage_rejected` for the route,
+status, exception class and failing code location. HTTP 400 indicates an
+invalid control frame. HTTP 409 indicates that the original operation failed.
+Neither response permits replaying a write. Error bodies are empty.
+
+For Iceberg and Lance, the Coordinator reads the settled pages and
+receipts before locking the maintenance lease for publication. It then
+rechecks the ordered pages, receipts and physical evidence in PostgreSQL.
+The two sequences must match. This lets the reader renew its lease without
+waiting on its own publication transaction. Both processes serialize the
+result reference in the same field order (`sha256`, `uri`, `version`) so that
+the receipt matches byte for byte across JVMs.
+
+Publication and physical drain are separate from stage completion. The Worker
+retains the exact completed stage inventory before retiring its execution handle.
+Both ordinary completion and explicit successful retirement acknowledge that
+original inventory before publishing the independently joined drain; a lost
+acknowledgement retries the same original envelope and sequence.
+
+This is the static deployment contract, not a production acceptance claim.
+Cross-node SDK execution, recovery and capacity qualification must be established
+for the actual deployment.
+
+
 ## coordinator.transport
 
 These keys configure bounded statement acknowledgements, not relational query
@@ -76,6 +505,10 @@ hostname. A missing TLS configuration, secure port, or internal service secret
 rejects the submission before the bearer ticket is serialized or sent. The
 ordinary task HTTP route remains for tasks without a COPY ticket. URI-source
 `COPY INTO` SQL is still rejected until the source and commit chain is completed.
+
+Ordered training exports can use the [verified multipart receipt channel](security.md#verified-multipart-training-exports).
+Configure `coordinator.task.file-custody.peer-roster` with the original Worker registration and reserve
+read capacity for independent version checks as well as source scans.
 
 ## coordinator.speculation
 
@@ -114,6 +547,7 @@ system properties (`-D...`) on every coordinator. Explicit backend selection req
 | `coordinator.query.timeout` | duration | `"5m"` | Maximum query execution time before timeout |
 | `coordinator.query.placement-provider` | string | `load-balanced` | Installed worker placement strategy ID |
 | `coordinator.query.max-concurrent` | int | `100` | Maximum number of concurrently executing queries |
+| `coordinator.query.adaptive.enabled` | boolean | `true` | Enables adaptive query execution (partition coalescing, skew handling, broadcast switching). Disable to compare results against a no-optimization baseline. |
 | `coordinator.task.spill.max-bytes` | long | `8589934592` (8 GiB) | Per-task spill ceiling. The shipped `coordinator.yml` sets this to zero. Native physical writes require a positive value and a Worker-local spill directory. |
 
 Task spill budgets are signed 64-bit non-negative byte counts. Invalid, negative,
@@ -168,13 +602,20 @@ redact the connection parameters. The bundled development defaults retain empty
 credentials for deployments that deliberately use the JDBC driver's default
 authentication mode.
 
+The metadata pool is the only `javax.sql.DataSource` the Coordinator creates. Its
+retirement belongs to the same owner that created it, so the shutdown sequence
+closes the pool through `PooledDataSourceFactory.close` and rejects a
+`DataSource` of any other type rather than skipping an uncloseable one; a
+Coordinator that reports a clean shutdown has therefore released its metadata
+connections.
+
 ---
 
 ## Feature Flags
 
 Feature flags control which subsystem modules are active. They are shared
 between `coordinator.yml` and `worker.yml` where noted. All default to `true`
-except `security.enabled`, `tenant.enabled` and `indexing.enabled`.
+except `security.enabled`, `tenant.enabled`, `embedding.enabled` and `indexing.enabled`.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -182,15 +623,15 @@ except `security.enabled`, `tenant.enabled` and `indexing.enabled`.
 | `resilience.enabled` | bool | `true` | Enable the resilience module (circuit breaker, retry) |
 | `streaming.enabled` | bool | `true` | Enable the streaming module |
 | `tenant.enabled` | bool | `false` | Enable the multi-tenant module; requires authenticated user identities |
+| `embedding.enabled` | bool | `false` | Enable the durable SQL embedding model catalog. Requires metadata and PostgreSQL. |
 | `indexing.enabled` | bool | `false` | Enable the indexing module; configure `indexing.base-path` before enabling it |
 | `indexing.base-path` | string | — (required when indexing is enabled) | Durable scalar `.idx` and Native artifact staging root; PostgreSQL stores only descriptors, mappings and manifests |
 | `indexing.build.thread-pool-size` / `parallelism` / `batch-flush-size` | int | `4` / `4` / `500` | Scalar builder threads, per-index file concurrency and mapping batch size |
 | `indexing.build.max-concurrent-per-tenant` | int | `2` | Maximum admitted scalar builds for one tenant |
+| `indexing.build.max-pending` | int | `64` | Maximum scalar builds deferred while dispatch is paused or at capacity; a tenant may retain at most `max-concurrent-per-tenant` of them, and any further submission is rejected instead of being retained |
 | `indexing.cache.size-bytes` | long | `-1` | Coordinator scalar evaluation cache; negative selects `min(256 MiB, 12.5% of max heap)` |
 | `indexing.eval.parallelism` / `timeout-ms` | int / long | `8` / `5000` | Scalar split evaluation concurrency and timeout |
-| `indexing.eval.circuit-failure-threshold` / `circuit-open-seconds` | int | `5` / `60` | Scalar evaluation circuit breaker |
-| `indexing.eval.include-stale` | bool | `true` | Permit conservative hints for STALE scalar indexes |
-| `indexing.gc.interval-minutes` / `grace-period-minutes` | int | `60` / `1440` | Index GC interval and dropped-index grace period |
+| `indexing.gc.interval-minutes` / `grace-period-minutes` | int | `60` / `1440` | Index GC interval and dropped-index grace period; each invocation visits at most 16 pages of 1024 mapping rows and 16 pages of 100 dropped descriptors; both scans resume durable cursors on subsequent invocations; each dropped descriptor retires at most 256 mapping rows per visit and waits for pending physical retirements |
 | `indexing.commit-listener.enabled` / `poll-batch-size` | bool / int | `false` / `64` | Durable commit-driven maintenance and poll batch; enable only after lifecycle qualification |
 | `indexing.consistency.check-interval-minutes` / `rebuild-threshold` | int / double | `30` / `0.8` | Coverage check interval and refresh threshold |
 | `indexing.consistency.auto-rebuild-enabled` | bool | `false` | Automatic replacement; enable only after lifecycle qualification |
@@ -237,6 +678,14 @@ object-read permission.
 `MANAGE_STORAGE_PROFILE` is a namespace permission and may be pre-granted for
 profile creation; it remains after a drop.
 An explicit `*` grant remains account-wide and applies to future names.
+For governed AI models, provision `USAGE_MODEL` or `MANAGE_MODEL` in `security_grants`
+with `object_type = 'MODEL'`, `catalog_name` equal to the exact model name (or `*` for
+a deliberate account-wide grant), and the schema/table/column scope columns set to
+`NULL`; the same rows may instead be issued with
+`GRANT USAGE_MODEL ON MODEL model_name TO ROLE role_name`. Model grants authorize only
+model placement: `MANAGE_MODEL` does not confer `USAGE_MODEL`, and neither is satisfied
+by a catalog, schema, table, volume, stage or storage-profile grant. See
+[Governed AI model authority](../architecture/security.md#governed-ai-model-authority).
 
 Query admission resolves the tenant from the authenticated user's membership when
 `tenant.enabled=true`; it requires `security.enabled=true` with an authenticator

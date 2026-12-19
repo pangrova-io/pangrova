@@ -2,14 +2,19 @@ package org.pangrova.testing.integration.e2e.speculation;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.common.client.query.SubmitQueryResponse;
+import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.testkit.ContainerTestBase;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.HashSet;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -86,6 +91,67 @@ class IndependentClientCancellationE2ETest extends ContainerTestBase {
                 executor.shutdownNow();
             }
             assertThat(cluster.query("SELECT 42", ResultProtocol.GRPC_TLS).output()).contains("42");
+        }
+    }
+
+    @Test
+    void installedClientCancelsAcceptedCliQueryAndConfirmsPhysicalDrain(
+            @org.junit.jupiter.api.io.TempDir Path directory) throws Exception {
+        try (var cluster = new IndependentLocalProcesses(false)) {
+            cluster.startCoordinatorAndFirstWorker();
+            cluster.startSecondWorker();
+            var executor = Executors.newSingleThreadExecutor();
+            var terminal = new CompletableFuture<String>();
+            String sql = "SELECT 39 + 3";
+            var source = Files.writeString(directory.resolve("query.sql"), sql);
+            var receipt = directory.resolve("accepted.json");
+            try (var hold = holdNewQuery(cluster, terminal, false)) {
+                var accepted = cluster.cliReceipt(List.of("--query-job-action", "submit",
+                        "--file", source.toString(), "--query-job-receipt", receipt.toString()), false);
+                String id = accepted.path("query_id").asText();
+                // A detached submit does not open Flight. Let the Worker finish delivery
+                // before holding its terminal acknowledgement for the cancellation race.
+                var mapper = JsonMapperFactory.shared();
+                var submitted = mapper.treeToValue(mapper.readTree(Files.readString(receipt)).get("submission"),
+                        SubmitQueryResponse.class);
+                assertThat(submitted.queryId()).isEqualTo(id);
+                try (var http = cluster.coordinatorClientBuilder().build()) {
+                    var query = http.resumeQuery(submitted);
+                    long deadline = System.currentTimeMillis() + Duration.ofSeconds(60).toMillis();
+                    var endpoint = ProcessQueryResults.awaitResult(query, deadline);
+                    try (var cursor = http.openResult(endpoint, deadline)) {
+                        assertThat(cursor.next()).isTrue();
+                        assertThat(cursor.value(0)).isEqualTo(42);
+                        assertThat(cursor.next()).isFalse();
+                    }
+                }
+                assertThat(terminal.get(60, TimeUnit.SECONDS)).isEqualTo(id);
+                assertHeldTask(cluster, id);
+                var cancellation = executor.submit(() -> {
+                    cluster.cancelAcceptedSubmission(receipt, id);
+                    return null;
+                });
+                await().atMost(Duration.ofSeconds(90)).until(() -> {
+                    if (cancellation.isDone()) cancellation.get();
+                    return "CANCELLED".equals(cluster.status(id).state());
+                });
+                hold.close();
+                cancellation.get(60, TimeUnit.SECONDS);
+                var observed = cluster.cliReceipt(List.of("--query-job-action", "await",
+                        "--query-job-target", "drained", "--query-job-timeout", "30s",
+                        "--query-job-receipt", receipt.toString()), false);
+                assertThat(observed.path("query_id").asText()).isEqualTo(id);
+                assertThat(observed.path("state").asText()).isEqualTo("CANCELLED");
+                assertThat(observed.path("drained").asBoolean()).isTrue();
+                assertThat(cluster.activeTenantReservations()).isZero();
+                assertCancellationAudit(cluster, id, sql);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Cancellation diagnostics at " + cluster.retainDiagnostics()));
+                throw failure;
+            } finally {
+                executor.shutdownNow();
+            }
         }
     }
 

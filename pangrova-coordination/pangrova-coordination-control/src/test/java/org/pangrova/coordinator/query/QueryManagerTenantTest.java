@@ -111,7 +111,10 @@ class QueryManagerTenantTest {
 
         UserIdentity identity = createIdentity("alice");
         QuerySession session = new QuerySession(
-                UUID.randomUUID().toString(), Map.of(), identity, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                UUID.randomUUID().toString(), Map.of(), identity, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         QuerySubmissionResult response = queryManager.submitQuery(
                 session.queryId(), "SELECT 1", session);
@@ -128,7 +131,10 @@ class QueryManagerTenantTest {
         tenantStore.addUserToTenant("tenant-selected", "pinned-reader", TenantRole.MEMBER);
         var supplied = new QuerySession(UUID.randomUUID().toString(), Map.of(),
                 createIdentity("pinned-reader"), null, java.util.Optional.empty(),
-                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                 .withSourceSnapshots(Map.of("catalog.schema.exact", 31L))
                 .withSourceIncrementalRanges(Map.of("catalog.schema.delta",
                         new org.pangrova.connector.api.metadata.table.SnapshotRange(19, 7)))
@@ -155,7 +161,10 @@ class QueryManagerTenantTest {
     void submitQueryWithoutTenantMembershipDenied() {
         UserIdentity identity = createIdentity("bob");
         QuerySession session = new QuerySession(
-                UUID.randomUUID().toString(), Map.of(), identity, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                UUID.randomUUID().toString(), Map.of(), identity, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         assertThatThrownBy(() ->
                 queryManager.submitQuery(session.queryId(), "SELECT 1", session))
@@ -167,7 +176,10 @@ class QueryManagerTenantTest {
     @Test
     void submitQueryWithNullIdentityIsDeniedWhenTenancyEnabled() {
         QuerySession session = new QuerySession(
-                UUID.randomUUID().toString(), Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                UUID.randomUUID().toString(), Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         assertThatThrownBy(() -> queryManager.submitQuery(
                 session.queryId(), "SELECT 1", session))
@@ -184,7 +196,10 @@ class QueryManagerTenantTest {
 
         UserIdentity identity = createIdentity("charlie");
         QuerySession session = new QuerySession(
-                UUID.randomUUID().toString(), Map.of(), identity, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                UUID.randomUUID().toString(), Map.of(), identity, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         assertThatThrownBy(() ->
                 queryManager.submitQuery(session.queryId(), "SELECT 1", session))
@@ -213,7 +228,10 @@ class QueryManagerTenantTest {
         for (String tenantId : List.of("tenant-a", "tenant-b")) {
             QuerySession session = new QuerySession(
                     UUID.randomUUID().toString(), Map.of(),
-                    createIdentity(tenantId + "-user"), null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                    createIdentity(tenantId + "-user"), null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             assertThat(throttled.submitQuery(session.queryId(), "SELECT 1", session))
                     .isNotNull();
         }
@@ -240,7 +258,10 @@ class QueryManagerTenantTest {
 
             UserIdentity identity = createIdentity("dave");
             QuerySession session = new QuerySession(
-                    UUID.randomUUID().toString(), Map.of(), identity, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                    UUID.randomUUID().toString(), Map.of(), identity, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
             QuerySubmissionResult response = noTenantManager.submitQuery(
                     session.queryId(), "SELECT 1", session);

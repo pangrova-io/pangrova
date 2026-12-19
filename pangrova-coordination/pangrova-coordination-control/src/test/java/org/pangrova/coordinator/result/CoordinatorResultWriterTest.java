@@ -5,11 +5,17 @@ import org.pangrova.types.value.TypedRow;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.TimeMicroVector;
+import org.apache.arrow.vector.types.TimeUnit;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.pangrova.types.enums.PangrovaType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
+import java.time.LocalTime;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.pangrova.coordinator.result.CoordinatorResultTestAccess.streamedRoot;
@@ -82,6 +88,32 @@ class CoordinatorResultWriterTest {
             assertThat(root.getVector("count").getObject(0)).isEqualTo(999_999_999_999L);
             assertThat(root.getVector("active").getObject(0)).isEqualTo(true);
         }
+    }
+
+    @Test
+    void timeValuesUseExistingArrowMicrosecondResultContract() throws Exception {
+        var time = LocalTime.of(23, 59, 59, 123_456_000);
+        var first = TypedRow.builder().putRaw("time", time).build();
+        var missing = TypedRow.builder().putRaw("time", null).build();
+        var midnight = TypedRow.builder().putRaw("time", LocalTime.MIDNIGHT).build();
+        assertThat(first.getTime("time")).isEqualTo(time);
+        try (var batch = writer.buildBatch(List.of(first, missing, midnight), List.of("time"))) {
+            assertTimeVector(streamedRoot(batch::streamTo), time, 0, 1, 2);
+        }
+        try (var batch = writer.buildBatch(List.of(missing, midnight, first), List.of("time"),
+                Map.of("time", PangrovaType.TIME))) {
+            assertTimeVector(streamedRoot(batch::streamTo), time, 2, 0, 1);
+        }
+        assertThat(allocator.getAllocatedMemory()).isZero();
+    }
+
+    private static void assertTimeVector(VectorSchemaRoot root, LocalTime expected, int actual,
+            int missing, int midnight) {
+        var vector = (TimeMicroVector) root.getVector("time");
+        assertThat(vector.getField().getType()).isEqualTo(new ArrowType.Time(TimeUnit.MICROSECOND, 64));
+        assertThat(vector.get(actual)).isEqualTo(expected.toNanoOfDay() / 1_000);
+        assertThat(vector.isNull(missing)).isTrue();
+        assertThat(vector.get(midnight)).isZero();
     }
 
     @Test

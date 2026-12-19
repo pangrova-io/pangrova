@@ -4,13 +4,14 @@ import org.pangrova.coordination.api.enums.CoordinatorRole;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService.CoordinationConfig;
 import org.pangrova.persistence.coordination.postgresql.membership.JdbcCoordinatorRegistry;
-import org.pangrova.persistence.jdbc.datasource.DriverManagerDataSource;
+import org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory;
 import org.pangrova.coordination.api.membership.CoordinatorSnapshot;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.integration.e2e.fixture.RegistryPostgresFixture;
 import org.pangrova.testing.integration.e2e.fixture.TestLeaseNamespace;
 import org.pangrova.testing.integration.e2e.fixture.schema.MetadataSchemaInitializer;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -49,7 +50,7 @@ class CoordinatorRegistryE2ETest extends ContainerTestBase {
     @BeforeEach
     void setUp() throws Exception {
         var pg = RegistryPostgresFixture.requirePostgres();
-        dataSource = new DriverManagerDataSource(
+        dataSource = PooledDataSourceFactory.create(
                 pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
         MetadataSchemaInitializer.createSchema(dataSource);
         RegistryPostgresFixture.truncateAll(dataSource, "coordinator_registry");
@@ -57,9 +58,39 @@ class CoordinatorRegistryE2ETest extends ContainerTestBase {
         lease = new TestLeaseNamespace().jdbc(dataSource);
     }
 
+    @AfterEach
+    void tearDown() throws Exception {
+        if (dataSource != null) {
+            PooledDataSourceFactory.close(dataSource);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Scenario 1 — Coordinator self-registration
     // -----------------------------------------------------------------------
+
+    @Test
+    void restartingCoordinatorRefreshesTheRemainingTermBeforeLeaderActivation() {
+        var prior = lease.tryAcquire("coordinator_leader", "restarted", Duration.ofSeconds(5)).orElseThrow();
+        var ha = new HighAvailabilityCoordinationService(lease, new CoordinationConfig(30_000, 10_000),
+                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(dataSource));
+        ha.setCoordinatorRegistry(registry, "host-a", 8080);
+        var activated = new java.util.concurrent.atomic.AtomicBoolean();
+        ha.onFailover(id -> {
+            var current = lease.currentHolder(prior.leaseKey()).orElseThrow();
+            assertThat(current.holderId()).isEqualTo(id);
+            assertThat(current.epoch()).isEqualTo(prior.epoch());
+            assertThat(current.expiresAt()).isAfterOrEqualTo(prior.expiresAt().plusSeconds(25));
+            activated.set(true);
+        });
+        try {
+            ha.start("restarted");
+            assertThat(activated).isTrue();
+            assertThat(registry.getLeader().orElseThrow().coordinatorId()).isEqualTo("restarted");
+        } finally {
+            ha.close();
+        }
+    }
 
     @Nested
     @DisplayName("Coordinator Self-Registration")

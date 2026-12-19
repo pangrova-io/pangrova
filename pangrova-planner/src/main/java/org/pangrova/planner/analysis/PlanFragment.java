@@ -257,27 +257,6 @@ public final class PlanFragment implements StagePlanAccess {
         return compiler.convertValidateAndSerializeFragment(planNode, columnNames);
     }
 
-    /**
-     * Returns a re-optimized copy of this fragment using updated runtime statistics.
-     */
-    public PlanFragment reoptimize(PangrovaPlanner planner) {
-        RelNode reoptimized = planner.reoptimize(planNode);
-        return new PlanFragment(reoptimized,
-                estimateBytes(reoptimized),
-                estimateRows(reoptimized));
-    }
-
-    /**
-     * Re-optimizes with an explicit join-strategy hint (F-AQE-03).
-     */
-    public PlanFragment reoptimize(PangrovaPlanner planner,
-            org.pangrova.planner.api.enums.JoinStrategy joinStrategyHint) {
-        RelNode reoptimized = planner.reoptimize(planNode, joinStrategyHint);
-        return new PlanFragment(reoptimized,
-                estimateBytes(reoptimized),
-                estimateRows(reoptimized));
-    }
-
     static long estimateBytes(RelNode plan) {
         try {
             var mq = plan.getCluster().getMetadataQuery();

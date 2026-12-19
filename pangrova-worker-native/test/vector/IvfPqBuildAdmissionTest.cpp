@@ -135,6 +135,145 @@ TEST(IvfPqBuildAdmissionTest, CanonicalThreadGrantPreservesByteIdentityAndRank) 
   }
 }
 
+TEST(IvfPqBuildAdmissionTest, LimitedCandidatesAreCanonicalPrefixOfSameProbedListsAfterReopen) {
+  pangrova::test::TestTempDirectory directory;
+  constexpr int64_t count = 512;
+  constexpr int64_t dimension = 8;
+  std::vector<float> values(count * dimension);
+  for (int64_t row = 0; row < count; ++row) {
+    for (int64_t d = 0; d < dimension; ++d) {
+      values[row * dimension + d] = float(((row * 13 + d * 3) % 23) + ((row / 11) % 3) * 5) - 11.0f;
+    }
+  }
+  std::vector<float> zero(dimension);
+  for (const auto metric : {DistanceMetric::L2, DistanceMetric::COSINE, DistanceMetric::INNER_PRODUCT}) {
+    const IvfPqConfig config{dimension, 8, 2, 1, 3, 256, metric};
+    const auto grant = IvfPqIndex::estimatePeakBuildBytes(count, dimension, config);
+    IvfPqIndex built(config);
+    built.build(values.data(), count, dimension, {[] {}, grant, 0, 1});
+    const auto path = (directory.path() / ("canonical-" + std::to_string(static_cast<int>(metric)))).string();
+    ASSERT_TRUE(built.save(path));
+    IvfPqIndex restored(config);
+    ASSERT_TRUE(restored.load(path, grant));
+    CountingOwner owner;
+    for (const auto* query : {zero.data(), values.data(),
+                             values.data() + 17 * dimension, values.data() + 113 * dimension}) {
+      for (int64_t probes : {1, 2, 4, 8}) {
+        const auto all = restored.search(query, count, probes);
+        for (int64_t limit : {1, 3, 7, 16, 32}) {
+          {
+            const auto actual = restored.search(query, limit, probes, owner, [] {});
+            ASSERT_EQ(actual.size(), std::min(static_cast<size_t>(limit), all.size()));
+            for (size_t i = 0; i < actual.size(); ++i) {
+              EXPECT_EQ(actual[i].node_id, all[i].node_id);
+              EXPECT_EQ(std::bit_cast<uint64_t>(actual[i].distance),
+                        std::bit_cast<uint64_t>(all[i].distance));
+            }
+          }
+          EXPECT_EQ(owner.live, 0);
+        }
+      }
+    }
+  }
+}
+
+TEST(IvfPqBuildAdmissionTest, ShortEmptyAndDenseListsPreserveExactApproximateRankAfterReopen) {
+  pangrova::test::TestTempDirectory directory;
+  // A valid small tail index can have fewer rows than coarse centroids.
+  // Duplicate vectors create occupied lists of 4, 8 and 20 rows, with
+  // residuals exactly zero, and the remaining coarse lists are empty.
+  constexpr int64_t count = 32;
+  constexpr int64_t dimension = 4;
+  const float rows[3][4] = {{1, 2, 3, 4}, {-2, 1, -3, 2}, {4, 4, 2, 1}};
+  std::vector<float> values(count * dimension);
+  for (int64_t row = 0; row < count; ++row) {
+    std::copy_n(rows[row < 4 ? 0 : row < 12 ? 1 : 2], dimension,
+        values.data() + row * dimension);
+  }
+  const std::vector<std::vector<float>> queries{{0, 0, 0, 0}, {2, -3, 1, 4}, {1, 2, 3, 4}};
+  for (const auto metric : {DistanceMetric::L2, DistanceMetric::COSINE, DistanceMetric::INNER_PRODUCT}) {
+    const IvfPqConfig config{dimension, 64, 2, 5, 1, count, metric};
+    const auto grant = IvfPqIndex::estimatePeakBuildBytes(count, dimension, config);
+    IvfPqIndex built(config);
+    built.build(values.data(), count, dimension, {[] {}, grant, 0, 1});
+    const auto path = (directory.path() / ("mixed-" + std::to_string(static_cast<int>(metric)))).string();
+    ASSERT_TRUE(built.save(path));
+    IvfPqIndex restored(config);
+    ASSERT_TRUE(restored.load(path, grant));
+
+    CountingOwner owner;
+    for (const auto& query : queries) {
+      std::vector<IvfPqCandidate> expected;
+      for (int64_t row = 0; row < count; ++row) {
+        expected.push_back({row, metricDistance(metric, query.data(), values.data() + row * dimension,
+                                                 dimension)});
+      }
+      std::sort(expected.begin(), expected.end(), [](const auto& left, const auto& right) {
+        return left.distance < right.distance ||
+            (left.distance == right.distance && left.node_id < right.node_id);
+      });
+      size_t callbacks = 0;
+      {
+        const auto actual = restored.search(query.data(), count, 64, owner, [&] { ++callbacks; });
+        ASSERT_EQ(actual.size(), expected.size());
+        for (size_t i = 0; i < actual.size(); ++i) {
+          EXPECT_EQ(actual[i].node_id, expected[i].node_id);
+          EXPECT_NEAR(actual[i].distance, expected[i].distance, 1e-12);
+        }
+      }
+      // Only occupied codes in the short lists and the full codebook in
+      // the long list are computed. The previous path evaluates all 4096
+      // lookup cells, including the 61 empty lists.
+      EXPECT_LT(callbacks, 512);
+      EXPECT_EQ(owner.live, 0);
+      size_t visited = 0;
+      EXPECT_THROW(restored.search(query.data(), count, 64, owner, [&] {
+        if (++visited == callbacks / 2) throw std::runtime_error("cancel mixed scan");
+      }), std::runtime_error);
+      EXPECT_EQ(owner.live, 0);
+    }
+  }
+}
+
+TEST(IvfPqBuildAdmissionTest, TaskOwnedSaveObservesBoundedChunksAndReopensExactIndex) {
+  pangrova::test::TestTempDirectory directory;
+  constexpr int64_t count = 16'385;
+  constexpr int64_t dimension = 16;
+  const IvfPqConfig config{dimension, 8, 4, 4, 2, 512};
+  std::vector<float> values(count * dimension);
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = static_cast<float>((i * 37) % 1039) / 113.0F;
+  }
+  CountingOwner owner;
+  IvfPqIndex index(config, owner);
+  const auto grant = IvfPqIndex::estimatePeakBuildBytes(count, dimension, config);
+  index.build(values.data(), count, dimension, {[] {}, grant, 0, 1});
+  const auto expected_path = (directory.path() / "standalone.index").string();
+  const auto task_path = (directory.path() / "task.index").string();
+  ASSERT_TRUE(index.save(expected_path));
+  const auto live = owner.live;
+  size_t checkpoints = 0;
+  const auto driver = std::this_thread::get_id();
+  ASSERT_TRUE(index.save(task_path, [&] {
+    EXPECT_EQ(std::this_thread::get_id(), driver);
+    ++checkpoints;
+  }));
+  // 2 boundaries plus 1+1+1+3+2 chunks in the five persisted arrays.
+  EXPECT_EQ(checkpoints, 10);
+  EXPECT_EQ(owner.live, live);
+  EXPECT_EQ(readBytes(task_path), readBytes(expected_path));
+  IvfPqIndex restored(config);
+  ASSERT_TRUE(restored.load(task_path, grant));
+  const auto expected = index.search(values.data(), 32, 4);
+  const auto actual = restored.search(values.data(), 32, 4);
+  ASSERT_EQ(actual.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(actual[i].node_id, expected[i].node_id);
+    EXPECT_EQ(std::bit_cast<uint64_t>(actual[i].distance),
+              std::bit_cast<uint64_t>(expected[i].distance));
+  }
+}
+
 TEST(IvfPqBuildAdmissionTest, CancellationAndOwnerFailureKeepThePreviousCompleteIndex) {
   pangrova::test::TestTempDirectory directory;
   auto values = sourceVectors();

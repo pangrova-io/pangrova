@@ -175,7 +175,7 @@ def modern(root: Path) -> None:
     assert fragment.metadata.physical_rows == 2 and fragment.metadata.deletion_file is not None
     item = snapshot_entry(root, "deleted-peer-large-blob", big, directory, ["key"],
                           expected_deletion=True, include_lineage=False, include_rows=False)
-    [row] = big.to_table(columns=["key", "payload"], with_row_id=True).to_pylist()
+    [row] = big.to_table(columns=["key", "payload"], with_row_id=True, with_row_address=True).to_pylist()
     desc = row["payload"]
     assert row["key"] == 1 and desc["kind"] == 4
     item["objects"].append({"base": None, "path": desc["blob_uri"],
@@ -187,7 +187,8 @@ def modern(root: Path) -> None:
             total += len(chunk)
             digest.update(chunk)
         assert total == handle.size() == 64 * 1024 * 1024 + len(tail)
-    item.update(row_id=row["_rowid"], payload_sha256=digest.hexdigest(), payload_bytes=total)
+    item.update(row_id=row["_rowid"], address=row["_rowaddr"],
+                payload_sha256=digest.hexdigest(), payload_bytes=total)
     (root / "deleted-peer-large-blob.json").write_text(json.dumps(item) + "\n")
 
 

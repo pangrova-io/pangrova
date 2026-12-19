@@ -18,7 +18,7 @@ import org.pangrova.metadata.file.StageExactOssFixture;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
-import org.pangrova.testing.testkit.file.StageExactRowInventory;
+import org.pangrova.file.api.importing.StageExactRowInventory;
 
 import java.io.ByteArrayInputStream;
 import java.nio.file.Path;
@@ -45,19 +45,22 @@ class LanceExactAppendMembershipIntegrationTest {
     @Test
     void selectedAppendFragmentsContainExactlyFrozenDuplicateRowsAndHistoricalMembershipSurvivesLaterAppend()
             throws Exception {
-        var db = MigratedPostgres.create();
+        verifyExactAppendMembership(MigratedPostgres.create(), directory);
+    }
+
+    static void verifyExactAppendMembership(DataSource db, Path directory) throws Exception {
         try (var http = new StageExactOssFixture(directory); var uploader = http.provider()) {
             var incoming = http.location("incoming");
             var destination = StageExactJoinedTaskIntegrationTest.exactDestination(incoming.profile().endpoint());
             var generations = StageExactIntentFixture.generations(directory.resolve("membership-keys"));
             try (var allocator = new RootAllocator(64L * 1024 * 1024); var keys = generations.first()) {
                 var accessor = uploader.accessor(incoming.profile());
-                var base = freeze(db, http, incoming, destination, accessor, keys,
+                var base = freeze(db, directory, http, incoming, destination, accessor, keys,
                         List.of(new Input("base.bin", new byte[]{7, 19, 31})), 0);
                 Path path = directory.resolve("exact-file-membership.lance");
                 String column = base.target().fileColumn();
                 try (var selectedBase = LanceExactManagedRowOracle.create(allocator, path, column, base.plan().rows())) {
-                    var append = freeze(db, http, incoming, destination, accessor, keys, List.of(
+                    var append = freeze(db, directory, http, incoming, destination, accessor, keys, List.of(
                             new Input("a.bin", new byte[]{11, 23, 37}), new Input("b.bin", new byte[]{11, 23, 37}),
                             new Input("c.bin", new byte[]{41, 53, 67})), selectedBase.version());
                     assertDuplicateRows(base, append);
@@ -106,7 +109,8 @@ class LanceExactAppendMembershipIntegrationTest {
         }
     }
 
-    private FrozenJob freeze(DataSource db, StageExactOssFixture http, ObjectLocation incoming,
+    private static FrozenJob freeze(DataSource db, Path directory, StageExactOssFixture http,
+            ObjectLocation incoming,
             ObjectLocation destination, ObjectStoreAccessor accessor, ManagedFileCapabilityKeyring keys,
             List<Input> inputs, long selectedFormatBase) throws Exception {
         var sources = new ArrayList<StageImportManifest.Source>();

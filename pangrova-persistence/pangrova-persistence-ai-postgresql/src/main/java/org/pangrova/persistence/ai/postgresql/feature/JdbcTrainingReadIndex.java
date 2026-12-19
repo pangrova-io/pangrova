@@ -38,6 +38,14 @@ import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDataset
 import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.requireUnexpired;
 
 final class JdbcTrainingReadIndex {
+    // The selected output receipt is complete; parent lookup keys and retirement
+    // diagnostic columns are not part of the immutable GenerationOutput.
+    private static final String INDEX_OUTPUT_COLUMNS =
+            "o.object_id,o.opaque_uri,o.object_role,o.source_object_id,o.object_ordinal,o.object_scope,"
+            + "o.size_bytes,o.row_count,o.checksum_sha256,o.encryption_key_ref,o.s3_version_id,"
+            + "o.exact_revision_provider,o.exact_revision_scope_sha256,o.exact_revision_key,"
+            + "o.exact_revision_version,o.training_reclaimed_at";
+
     private JdbcTrainingReadIndex() {}
 
     record Header(String root, int count) {}
@@ -145,18 +153,23 @@ final class JdbcTrainingReadIndex {
 
     static void requirePublishedIdentity(Connection connection, Key key, Version version,
             Export export, GenerationManifest manifest) throws SQLException {
-        requirePublishedIdentity(connection, key, version, export, manifest, "ACTIVE");
+        JdbcDatasetSourceHolds.requireExportInputs(connection, version, manifest.dependencySet(), true);
+        requireGenerationIdentity(connection, key, version, export, manifest, "ACTIVE");
     }
 
-    static void requirePublishedIdentity(Connection connection, Key key, Version version,
+    static void requireRetiredIdentity(Connection connection, Key key, Version version,
+            Export export, GenerationManifest manifest) throws SQLException {
+        JdbcDatasetSourceHolds.requireExportInputs(connection, version, manifest.dependencySet(), false);
+        requireGenerationIdentity(connection, key, version, export, manifest, "RETIRED");
+    }
+
+    private static void requireGenerationIdentity(Connection connection, Key key, Version version,
             Export export, GenerationManifest manifest, String generationState) throws SQLException {
         if (!key.id().tenantId().equals(manifest.tenantId()) || !export.jobId().equals(manifest.jobId())
                 || !export.artifactId().equals(manifest.artifactId())
                 || !export.generation().equals(manifest.generation())
                 || !version.definition().source().snapshot().equals(manifest.sourceSnapshot())
-                || !version.definition().source().id().equals(manifest.sourceId())
-                || !manifest.dependencySet().hasOutputSchema(manifest.sourceId(), manifest.sourceSnapshot(),
-                        version.definition().outputSchemaSha256())) {
+                || !version.definition().source().id().equals(manifest.sourceId())) {
             throw new IllegalStateException("Training Dataset manifest belongs to a different export");
         }
         try (var statement = connection.prepareStatement("""
@@ -217,8 +230,8 @@ final class JdbcTrainingReadIndex {
         requireCompletePages(connection, version);
         var outputs = new ArrayList<GenerationOutput>();
         var pages = new HashMap<String, String>();
-        try (var query = connection.prepareStatement("""
-                SELECT * FROM artifact_build_outputs WHERE tenant_id=? AND job_id=?
+        try (var query = connection.prepareStatement("SELECT o.page_id," + INDEX_OUTPUT_COLUMNS + "\n" + """
+                FROM artifact_build_outputs o WHERE tenant_id=? AND job_id=?
                 FOR SHARE
                 """)) {
             bind(query, version);
@@ -247,7 +260,8 @@ final class JdbcTrainingReadIndex {
                 """)) {
             bind(insert, version);
             int pending = 0;
-            for (var proven : index.segments()) {
+            // Only one proof is materialized per segment; executeBatch releases at most this SQL batch.
+            for (var proven : index) {
                 var segment = proven.segment();
                 insert.setInt(3, segment.index());
                 insert.setLong(4, segment.start());
@@ -265,7 +279,7 @@ final class JdbcTrainingReadIndex {
                 insert.executeBatch();
             }
         }
-        return new Header(index.root(), index.segments().size());
+        return new Header(index.root(), index.segmentCount());
     }
 
     static void recordHeader(Connection connection, Version version, Header header) throws SQLException {
@@ -281,7 +295,10 @@ final class JdbcTrainingReadIndex {
         }
     }
 
-    /** The index seek examines at most one page plus its budget-exceeding boundary segment. */
+    /**
+     * The primary-key seeks bound both ends of the requested range before loading output receipts.
+     * Retain one extra segment beyond the object budget to verify the exact page boundary.
+     */
     static IndexedPage page(Connection connection, Version version, GenerationManifest manifest, Header header,
             long start, long stop, long maxBytes, int maxObjects) throws SQLException {
         if (start < 0 || start >= stop || stop > manifest.rowCount() || maxBytes <= 0
@@ -291,10 +308,15 @@ final class JdbcTrainingReadIndex {
             throw new IllegalArgumentException("Invalid Training Dataset indexed page bounds");
         }
         var accumulator = new PageAccumulator(start, stop, maxBytes, maxObjects);
-        try (var query = connection.prepareStatement("""
-                SELECT s.segment_index,s.row_start,s.row_stop,s.merkle_proof,o.*
+        try (var query = connection.prepareStatement(
+                "SELECT s.segment_index,s.row_start,s.row_stop,s.merkle_proof," + INDEX_OUTPUT_COLUMNS + "\n" + """
                 FROM (SELECT * FROM training_dataset_read_segments
-                    WHERE tenant_id=? AND job_id=? AND row_stop>? ORDER BY row_stop LIMIT ?) s
+                    WHERE tenant_id=? AND job_id=? AND row_stop>?
+                        AND row_stop<=COALESCE((SELECT terminal.row_stop
+                            FROM training_dataset_read_segments terminal
+                            WHERE terminal.tenant_id=? AND terminal.job_id=? AND terminal.row_stop>=?
+                            ORDER BY terminal.row_stop LIMIT 1), ?)
+                        AND row_start<? ORDER BY row_stop LIMIT ?) s
                 LEFT JOIN LATERAL (SELECT * FROM artifact_build_outputs o
                     WHERE o.tenant_id=s.tenant_id AND o.job_id=s.job_id
                         AND o.page_id=s.page_id AND o.object_id=s.object_id LIMIT 1) o ON TRUE
@@ -302,7 +324,11 @@ final class JdbcTrainingReadIndex {
                 """)) {
             bind(query, version);
             query.setLong(3, start);
-            query.setInt(4, maxObjects + 1);
+            bind(query, version, 4);
+            query.setLong(6, stop);
+            query.setLong(7, stop);
+            query.setLong(8, stop);
+            query.setInt(9, maxObjects + 1);
             String binding = binding(version, manifest);
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
@@ -384,8 +410,12 @@ final class JdbcTrainingReadIndex {
     }
 
     private static void bind(PreparedStatement statement, Version version) throws SQLException {
-        statement.setString(1, version.definition().key().id().tenantId());
-        statement.setString(2, version.export().orElseThrow().jobId());
+        bind(statement, version, 1);
+    }
+
+    private static void bind(PreparedStatement statement, Version version, int first) throws SQLException {
+        statement.setString(first, version.definition().key().id().tenantId());
+        statement.setString(first + 1, version.export().orElseThrow().jobId());
     }
 
     private static GenerationOutput output(ResultSet rows) throws SQLException {

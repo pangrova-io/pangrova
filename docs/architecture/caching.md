@@ -521,9 +521,9 @@ Query-B (snapshot 102) → CacheKey{file1, 0, 64MB, 102, "def"} → Cache Entry 
 
 **Integration with MaintenanceScheduler** ([streaming.md §2.10](./streaming.md)):
 
-`MaintenanceScheduler.expireSnapshotsAsync()` is the trigger source for snapshot expiry. After MaintenanceScheduler completes snapshot expiration, it must notify the Cache layer to clean up the corresponding cache entries. Interaction flow (design target — `CacheEvictionNotifier` and the Worker-side `POST /v1/cache/expire-snapshots` endpoint are not yet implemented; until they land, snapshot-bound entries are reclaimed by the eviction policy):
+The controlled maintenance policy uses `TableMaintenance.expireSnapshots()` for snapshot expiry. After MaintenanceScheduler completes snapshot expiration, it must notify the Cache layer to clean up the corresponding cache entries. Interaction flow (design target — `CacheEvictionNotifier` and the Worker-side `POST /v1/cache/expire-snapshots` endpoint are not yet implemented; until they land, snapshot-bound entries are reclaimed by the eviction policy):
 
-![MaintenanceScheduler.expireSnapshotsAsync(tableName)](../../website/static/img/diagrams/generated/caching-11-28f515a1bf.svg)
+![Snapshot maintenance and cache expiry (design target)](../../website/static/img/diagrams/generated/caching-11-28f515a1bf.svg)
 
 `CacheEvictionNotifier` is the planned bridge interface between MaintenanceScheduler and CacheManager:
 
@@ -779,6 +779,9 @@ This section defines the metrics and tracing integration points for the cache la
 
 ### 14.1 Metrics
 
+The following names describe the target multi-tier manager, not a claim that
+the current Native runtime exports every tier counter.
+
 | Metric | Source Component | Description |
 |--------|-----------------|-------------|
 | `pangrova.cache.hit_count` | CacheMetrics | Cache hits (by cache tier: RAM/SSD/Remote) |
@@ -788,6 +791,40 @@ This section defines the metrics and tracing integration points for the cache la
 | `pangrova.cache.size_bytes` | CacheMetrics | Current cache size in bytes |
 | `pangrova.cache.load_latency` | CacheMetrics | Cache load latency |
 | `pangrova.cache.prefetch.hit_rate` | PrefetchManager | Prefetch effectiveness |
+
+**Current Native measurements.** The Worker currently reads Velox data-cache
+statistics, separately from the immutable artifact and parsed-index caches:
+
+- `CacheMetrics.ram_used_bytes` and `MemorySnapshot.cache_used_bytes` report
+  the payload bytes of resident, initialized RAM entries
+  (`tinySize + largeSize`). They omit allocator padding, in-flight allocation,
+  task memory, and other process allocations. They are not RSS, the physical
+  memory allocation total, or a cache budget.
+- `CacheMetrics.ssd_used_bytes` reports Velox's current occupied region bytes
+  minus tracked erased bytes (`bytesCached`). It is neither cumulative write
+  traffic nor the physical size of the cache backing files.
+- `pangrova.native.cache_hit_ratio` is the observed RAM reuse count divided by
+  reuse plus new-entry counts. A miss-only sample yields a real zero; no
+  observed entries means no ratio sample. First use of prefetched entries does
+  not increment the Velox reuse counter. The ratio is not a prefetch success
+  rate or a total of RAM, SSD and remote-tier hits.
+- The existing raw `ssd_misses`, `demotions`, `promotions` and
+  `prefetch_hit_rate` fields do not yet have exact tier-miss, tier-transition
+  or prefetch-outcome instrumentation. They must not be used as evidence of
+  those outcomes or for acceptance/automatic resource decisions.
+- The current RAM setting is distinct from the actual shared Velox allocator
+  capacity; it is not an independent hard RAM-cache cap. Memory-pressure
+  shrink targets RAM even when SSD is enabled. Velox rounds SSD capacity to
+  its region and shard quantum; the configured and effective capacities may
+  differ. Measure cache occupancy, allocator use, process RSS, and backing-file
+  I/O separately.
+
+These distinctions follow the pinned Velox
+[cache statistics](https://github.com/facebookincubator/velox/blob/v2026.04.17.00/velox/common/caching/AsyncDataCache.h#L463-L525)
+and [SSD occupancy](https://github.com/facebookincubator/velox/blob/v2026.04.17.00/velox/common/caching/SsdFile.cpp#L507-L521),
+as well as the official [SSD capacity rounding](https://github.com/facebookincubator/velox/blob/v2026.04.17.00/velox/common/caching/SsdCache.h#L86-L107)
+contract. Exact cross-tier metrics and full cold/hot, restart and versioned
+scan acceptance remain part of the target design.
 
 ### 14.2 Tracing Spans
 

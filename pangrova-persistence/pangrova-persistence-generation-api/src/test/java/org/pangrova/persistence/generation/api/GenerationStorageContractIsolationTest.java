@@ -143,7 +143,8 @@ class GenerationStorageContractIsolationTest {
         }
         assertThat(records).extracting(Class::getSimpleName).containsExactlyInAnyOrder(
                 "PreparedExecution", "NativeWinner", "PartitionWindow", "PartitionClaim", "InputRange",
-                "PreparedPartition", "ProducerCompletion", "PublishedInput", "ExchangeEvidence");
+                "PreparedPartition", "ProducerCompletion", "PublishedInput", "ExchangeEvidence",
+                "RunnableJob");
         for (Class<?> record : records) {
             assertThat(record.isRecord()).isTrue();
             assertThat(record.getClassLoader()).isSameAs(loader);

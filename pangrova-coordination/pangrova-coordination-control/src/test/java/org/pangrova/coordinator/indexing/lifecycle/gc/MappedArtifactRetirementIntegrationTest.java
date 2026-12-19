@@ -24,7 +24,7 @@ import org.pangrova.indexing.config.IndexingConfig;
 import org.pangrova.indexing.config.LifecycleConfig;
 import org.pangrova.indexing.storage.IndexStorageLayout;
 import org.pangrova.indexing.storage.IndexStorageManager;
-import org.pangrova.indexing.storage.LocalFileSystemAccessor;
+import org.pangrova.testing.testkit.LocalFileSystemAccessor;
 import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntent;

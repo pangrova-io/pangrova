@@ -10,7 +10,7 @@
 
 #include "engine/resource/ParsedArtifactCache.h"
 
-namespace pangrova::artifact::test {
+namespace pangrova::resource::test {
 namespace {
 
 struct ParsedValue final {
@@ -41,6 +41,46 @@ std::shared_ptr<ParsedValue> load(const std::string& key, uint64_t bytes) {
         return ParsedArtifactCache::LoadedArtifact<ParsedValue>{
             std::make_shared<ParsedValue>(ParsedValue{7}), bytes};
       });
+}
+
+TEST_F(ParsedArtifactCacheTest, CancelledFollowerLeavesTheLoadingOwnerAndReservationAlone) {
+  auto& cache = ParsedArtifactCache::instance();
+  cache.configure(100);
+  std::promise<void> entered;
+  std::promise<void> release;
+  auto barrier = release.get_future();
+  auto owner = std::async(std::launch::async, [&] {
+    return cache.getOrLoad<ParsedValue>("index", [] { return 80; }, [&](uint64_t bytes) {
+      entered.set_value();
+      barrier.wait();
+      return ParsedArtifactCache::LoadedArtifact<ParsedValue>{
+          std::make_shared<ParsedValue>(ParsedValue{9}), bytes};
+    });
+  });
+  entered.get_future().wait();
+  auto follower = std::async(std::launch::async, [&] {
+    int checks = 0;
+    return cache.getOrLoad<ParsedValue>("index", [] { return 80; }, [](uint64_t) {
+      ADD_FAILURE() << "A follower must not allocate another graph";
+      return ParsedArtifactCache::LoadedArtifact<ParsedValue>{};
+    }, [&] {
+      // A checkpoint can inspect the cache. Do not hold its mutex here.
+      (void)cache.enabled();
+      if (++checks > 1) throw std::runtime_error("cancelled follower");
+    });
+  });
+  const auto state = follower.wait_for(std::chrono::seconds(3));
+  EXPECT_EQ(state, std::future_status::ready);
+  EXPECT_EQ(load("over-budget", 30), nullptr);
+  release.set_value();
+  EXPECT_THROW(follower.get(), std::runtime_error);
+  auto value = owner.get();
+  ASSERT_NE(value, nullptr);
+  EXPECT_EQ(value, load("index", 80));
+  EXPECT_EQ(cache.usedBytes(), 80);
+  EXPECT_THROW(cache.getOrLoad<ParsedValue>("index", [] { return 80; },
+      [](uint64_t) { return ParsedArtifactCache::LoadedArtifact<ParsedValue>{}; },
+      [] { throw std::runtime_error("cancelled hit"); }), std::runtime_error);
 }
 
 TEST_F(ParsedArtifactCacheTest, SharesOneHardQuotaAcrossArtifactKinds) {
@@ -293,4 +333,4 @@ TEST_F(ParsedArtifactCacheTest, RejectsUnderstatedLoadedFootprint) {
 }
 
 }  // namespace
-}  // namespace pangrova::artifact::test
+}  // namespace pangrova::resource::test

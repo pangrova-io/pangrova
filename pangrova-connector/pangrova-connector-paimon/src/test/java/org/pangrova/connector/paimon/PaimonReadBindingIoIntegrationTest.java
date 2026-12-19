@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
@@ -75,6 +76,7 @@ class PaimonReadBindingIoIntegrationTest {
 
             var bound = PaimonReadBinder.bind(catalog, selector);
             assertThat(bound.declaration().metadata().columns()).containsExactly("id");
+            assertThat(bound.handle().tableIdentity()).contains(bound.schemaIdentity().orElseThrow().tableIdentity());
             assertThat(bound.statistics().rowCount()).isEqualTo(1);
             assertThat(bound.statistics().columnStats().get("id").ndv()).isEqualTo(withStatistics ? 1 : -1);
             assertThat(new int[] {io.snapshotExists, io.snapshotOpens})
@@ -84,6 +86,89 @@ class PaimonReadBindingIoIntegrationTest {
             assertThatThrownBy(() -> PaimonReadBinder.bind(catalog, selector))
                     .isInstanceOfSatisfying(ConnectorException.class, failure -> assertThat(failure.getErrorCode())
                             .isEqualTo(PangrovaErrorCode.CONNECTOR_SNAPSHOT_NOT_FOUND));
+        }
+    }
+
+    @Test
+    void historicalScanMatchesSdkSchemaBoundMultimodalOptionsAfterEvolution() throws Exception {
+        var io = new LocalFileIO();
+        try (var catalog = new FileSystemCatalog(io, new Path(warehouse.toString()))) {
+            catalog.createDatabase("db", false);
+            var id = Identifier.create("db", "multimodal_history");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .option("bucket", "-1").option("file.format", "parquet")
+                    .option("row-tracking.enabled", "true").option("data-evolution.enabled", "true")
+                    .build(), false);
+            var original = (FileStoreTable) catalog.getTable(id);
+            write(original, GenericRow.of(10L));
+            var snapshot = original.snapshotManager().latestSnapshot();
+            var selector = PaimonTableHandleFactory.fromTable("db", "multimodal_history", original)
+                    .withTimeTravelSnapshot(Long.toString(snapshot.id()));
+            catalog.alterTable(id, List.of(
+                    SchemaChange.addColumn("picture", DataTypes.BYTES(), "__BLOB_FIELD", null),
+                    SchemaChange.addColumn("descriptor", DataTypes.BYTES(), "__BLOB_DESCRIPTOR_FIELD", null),
+                    SchemaChange.addColumn("view", DataTypes.BYTES(), "__BLOB_VIEW_FIELD", null),
+                    SchemaChange.addColumn("embedding", DataTypes.ARRAY(DataTypes.FLOAT()),
+                            "__VECTOR_FIELD;3; embedding", null)), false);
+            var current = (FileStoreTable) catalog.getTable(id);
+            assertThat(current.options()).containsKeys(
+                    CoreOptions.BLOB_FIELD.key(), CoreOptions.BLOB_DESCRIPTOR_FIELD.key(),
+                    CoreOptions.BLOB_VIEW_FIELD.key(), CoreOptions.VECTOR_FIELD.key());
+            var official = current.copy(Map.of(CoreOptions.SCAN_SNAPSHOT_ID.key(), Long.toString(snapshot.id())));
+            var bound = PaimonReadBinder.bind(catalog, selector);
+            assertThat(bound.declaration().metadata().columns()).containsExactly("id");
+            var reopened = PaimonReadBinder.bind(catalog, (PaimonTableHandle) bound.handle());
+            assertThat(reopened.handle().tableIdentity()).contains(bound.schemaIdentity().orElseThrow().tableIdentity());
+            assertThat(reopened.schemaIdentity()).isEqualTo(bound.schemaIdentity());
+            var historical = PaimonSnapshotScanView.open(current, (PaimonTableHandle) bound.handle(), snapshot);
+            assertThat(historical.schema().id()).isEqualTo(official.schema().id()).isEqualTo(snapshot.schemaId());
+            assertThat(historical.options()).doesNotContainKeys(
+                    CoreOptions.BLOB_FIELD.key(), CoreOptions.BLOB_DESCRIPTOR_FIELD.key(),
+                    CoreOptions.BLOB_VIEW_FIELD.key(), CoreOptions.VECTOR_FIELD.key());
+            assertThat(historical.options()).isEqualTo(official.options());
+            assertThat(historical.fileIO()).isSameAs(current.fileIO());
+            var reader = historical.newReadBuilder();
+            try (var rows = reader.newRead().createReader(reader.newScan().plan()).toCloseableIterator()) {
+                assertThat(rows.hasNext()).isTrue();
+                assertThat(rows.next().getLong(0)).isEqualTo(10L);
+                assertThat(rows.hasNext()).isFalse();
+            }
+        }
+    }
+
+    @Test
+    void reopeningBoundCurrentSchemaPreservesItsModeAcrossSchemaOnlyEvolution() throws Exception {
+        try (var catalog = new FileSystemCatalog(new LocalFileIO(), new Path(warehouse.toString()));
+                var registry = new PaimonSplitRegistry()) {
+            catalog.createDatabase("db", false);
+            var id = Identifier.create("db", "current_history");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .option("bucket", "-1").option("file.format", "parquet").build(), false);
+            write((FileStoreTable) catalog.getTable(id), GenericRow.of(10L));
+            catalog.alterTable(id, SchemaChange.addColumn("added", DataTypes.STRING()), false);
+            var table = (FileStoreTable) catalog.getTable(id);
+            var selected = PaimonReadBinder.bind(catalog, PaimonTableHandleFactory.fromTable("db", "current_history", table));
+            var reopened = PaimonReadBinder.bind(catalog, (PaimonTableHandle) selected.handle());
+            assertThat(reopened.schemaIdentity()).isEqualTo(selected.schemaIdentity());
+            assertThat(reopened.snapshotId()).isEqualTo(selected.snapshotId());
+            assertThat(reopened.sourceIdentity()).isEqualTo(selected.sourceIdentity());
+            var metadata = new PaimonMetadata(catalog, "audit", registry);
+            var session = new ReadSession();
+            metadata.beginQuery(session);
+            assertThat(metadata.getTableMetadata(session, reopened.handle()).columns()).containsExactly("id", "added");
+            var view = PaimonSnapshotScanView.open(table, (PaimonTableHandle) reopened.handle(),
+                    table.snapshotManager().latestSnapshot());
+            assertThat(view.rowType().getFieldNames()).containsExactly("id", "added");
+            var input = view.newReadBuilder();
+            try (var rows = input.newRead().createReader(input.newScan().plan()).toCloseableIterator()) {
+                assertThat(rows.hasNext()).isTrue();
+                var row = rows.next();
+                assertThat(row.getLong(0)).isEqualTo(10L);
+                assertThat(row.isNullAt(1)).isTrue();
+                assertThat(rows.hasNext()).isFalse();
+            }
+            assertThat(plan(new PaimonSplitManager(metadata.getCatalogName(), catalog, registry), metadata, reopened, session, Constraint.EMPTY))
+                    .singleElement().satisfies(split -> assertThat(split.rowCount()).isEqualTo(1));
         }
     }
 
@@ -114,13 +199,14 @@ class PaimonReadBindingIoIntegrationTest {
             var binding = metadata.bindRead(session, selector);
             assertThat(binding.declaration().metadata().columns())
                     .hasSize(historical ? 1 : 2).contains("id");
+            assertThat(binding.handle().tableIdentity()).contains(binding.schemaIdentity().orElseThrow().tableIdentity());
             write((FileStoreTable) catalog.getTable(id), GenericRow.of(20L, BinaryString.fromString("later")));
 
             Constraint constraint = dataEvolution
                     ? () -> Map.of(new PaimonColumnHandle(0, "id", PangrovaType.BIGINT),
                             new Domain.Range(10L, 10L, true, true))
                     : Constraint.EMPTY;
-            var splits = new PaimonSplitManager(catalog, registry);
+            var splits = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry);
             io.snapshotOpens = 0;
             io.snapshotExists = 0;
             assertThat(plan(splits, metadata, binding, session, constraint)).singleElement().satisfies(split -> {
@@ -180,7 +266,7 @@ class PaimonReadBindingIoIntegrationTest {
             assertThat(physicalRead.snapshotId()).hasValue(2);
             assertThat(((PaimonSystemTableHandle) systemRead.handle()).objects()).hasSize(1);
 
-            var physicalSplits = plan(new PaimonSplitManager(catalog, registry), metadata,
+            var physicalSplits = plan(new PaimonSplitManager(metadata.getCatalogName(), catalog, registry), metadata,
                     physicalRead, session, Constraint.EMPTY);
             assertThat(physicalSplits).isNotEmpty().allSatisfy(split ->
                     assertThat(split.tableName()).endsWith("orders$snapshots"));

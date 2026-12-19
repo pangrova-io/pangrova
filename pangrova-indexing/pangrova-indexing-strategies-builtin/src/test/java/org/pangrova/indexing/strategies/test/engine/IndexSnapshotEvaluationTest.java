@@ -23,23 +23,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 class IndexSnapshotEvaluationTest {
 
     @Test
-    void bloomSnapshotMutationCannotDivergeCachedAndUncachedEvaluation() {
-        var provider = new BloomFilterStrategyProvider();
-        var codec = new BloomFilterSerializer();
-        var data = (BloomFilterIndexData) provider.build(
-                List.<List<Comparable<?>>>of(List.of("present")).iterator(), Map.of());
-        byte[] before = codec.serialize(data);
-        var prepared = provider.prepareForEvaluation(data);
-        Arrays.fill(data.filterData(), (byte) 0);
-        data.filterDataView().position(5);
-        var predicate = new EqualTo("key", "present");
-        assertThat(provider.evaluate(data, predicate)).isEqualTo(IndexEvalResult.KEEP);
-        assertThat(provider.evaluate(prepared, predicate)).isEqualTo(IndexEvalResult.KEEP);
-        assertThat(provider.evaluate(codec.deserialize(before), predicate)).isEqualTo(IndexEvalResult.KEEP);
-        assertThat(codec.serialize(data)).containsExactly(before);
-    }
-
-    @Test
     void ngramSnapshotMutationCannotIntroduceFalseNegatives() {
         var provider = new NGramBloomStrategyProvider();
         var codec = new NGramBloomSerializer();

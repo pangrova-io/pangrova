@@ -29,6 +29,7 @@ import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.InsertStatement;
 import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.Statement;
+import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.parser.api.ast.TableRef;
 import org.pangrova.parser.api.ast.expression.ArrayConstructor;
 import org.pangrova.parser.api.ast.expression.FunctionCall;
@@ -44,6 +45,7 @@ import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -69,7 +71,8 @@ class PlanExecutionFactoryInsertTest {
                         new ArrayConstructor(List.of(Literal.ofDecimal(new BigDecimal("0.5")),
                                 Literal.ofDecimal(new BigDecimal("1.5")))),
                         new FunctionCall(Identifier.of("FILE_FROM_URL"),
-                                List.of(Literal.ofString("https://example.invalid/a.pdf")))),
+                                List.of(Literal.ofString("https://example.invalid/a.pdf")),
+                                false, Optional.empty())),
                 List.of(Literal.ofInteger(2), Literal.ofNull(), Literal.ofNull(),
                         new ArrayConstructor(List.of(Literal.ofDecimal(new BigDecimal("2.5")),
                                 Literal.ofDecimal(new BigDecimal("3.5")))), Literal.ofNull()));
@@ -141,6 +144,44 @@ class PlanExecutionFactoryInsertTest {
     }
 
     @Test
+    void ordinaryComputedWritesDoNotClaimManagedFileOwnership() {
+        var parser = new AntlrSqlParser();
+        for (String sql : List.of(
+                "INSERT INTO test.analytics.events (asset) SELECT asset FROM test.analytics.source",
+                "UPDATE test.analytics.events SET asset = asset",
+                "MERGE INTO test.analytics.events t USING test.analytics.source s ON t.id = s.id "
+                        + "WHEN MATCHED THEN UPDATE SET asset = s.asset",
+                "MERGE INTO test.analytics.events t USING test.analytics.source s ON t.id = s.id "
+                        + "WHEN NOT MATCHED THEN INSERT (asset) VALUES (s.asset)")) {
+            var fixture = new Fixture();
+            fixture.metadata.properties = Map.of("pangrova.file.storage.asset", "MANAGED");
+            var statement = parser.parse(sql);
+            assertThatThrownBy(() -> fixture.execute(statement))
+                    .isInstanceOf(org.pangrova.common.exception.ValidationException.class)
+                    .hasMessageContaining("FILE MANAGED column 'asset'");
+            assertThat(fixture.dispatched).isEmpty();
+            assertThat(fixture.events).isEmpty();
+        }
+    }
+
+    @Test
+    void ordinaryDmlCanLeaveManagedColumnsUntouchedOrSetLiteralNull() {
+        var parser = new AntlrSqlParser();
+        for (String sql : List.of(
+                "INSERT INTO test.analytics.events (id) SELECT id FROM test.analytics.source",
+                "UPDATE test.analytics.events SET asset = NULL",
+                "UPDATE test.analytics.events SET id = id",
+                "MERGE INTO test.analytics.events t USING test.analytics.source s ON t.id = s.id "
+                        + "WHEN NOT MATCHED THEN INSERT (asset) VALUES (NULL)")) {
+            var fixture = new Fixture();
+            fixture.metadata.properties = Map.of("pangrova.file.storage.asset", "MANAGED");
+            var statement = parser.parse(sql);
+            fixture.execute(statement);
+            assertThat(fixture.dispatched).containsExactly(statement);
+        }
+    }
+
+    @Test
     void emptyValuesFailsBeforeWriteRegistrationOrDispatch() {
         Fixture fixture = new Fixture();
         InsertStatement empty = new InsertStatement(TABLE, Optional.empty(), List.of());
@@ -185,7 +226,10 @@ class PlanExecutionFactoryInsertTest {
         java.util.function.Consumer<String> callback = ignored -> events.add("callback");
         final QuerySession session = new QuerySession(
                 "insert-query", Map.of(), new org.pangrova.security.api.identity.UserIdentity(
-                        "insert-user", Set.of(), Map.of(), java.time.Instant.EPOCH), "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                        "insert-user", Set.of(), Map.of(), java.time.Instant.EPOCH), "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         QueryStateMachine stateMachine;
 
         StatementResult execute(Statement statement) {
@@ -258,11 +302,23 @@ class PlanExecutionFactoryInsertTest {
         int beginInsertCount;
         int beginOverwriteCount;
         Map<String, String> staticPartition = Map.of();
+        Map<String, String> properties = Map.of();
 
         InsertMetadata(List<String> events) { this.events = events; }
         @Override public List<String> listSchemaNames(ConnectorSession session) { return List.of("analytics"); }
         @Override public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schema) {
             return List.of(SCHEMA_TABLE);
+        }
+        @Override public void createSchema(
+                ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+        @Override public Optional<Map<String, String>> schemaProperties(
+                ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
         }
         @Override public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName name) {
             tableHandleReads++;
@@ -277,7 +333,7 @@ class PlanExecutionFactoryInsertTest {
                     new ConnectorTableMetadata.Column("amount", PangrovaType.DECIMAL),
                     new ConnectorTableMetadata.Column("created_at", PangrovaType.TIMESTAMP),
                     new ConnectorTableMetadata.Column("embedding", PangrovaType.VECTOR),
-                    new ConnectorTableMetadata.Column("asset", PangrovaType.STRUCT)), Map.of());
+                    new ConnectorTableMetadata.Column("asset", PangrovaType.STRUCT)), properties);
         }
         @Override public Map<String, ColumnHandle> getColumnHandles(
                 ConnectorSession session, ConnectorTableHandle handle) {

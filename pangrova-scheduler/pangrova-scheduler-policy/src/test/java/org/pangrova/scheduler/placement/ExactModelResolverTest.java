@@ -77,7 +77,7 @@ class ExactModelResolverTest {
                         .setSignatureSha256(ByteString.copyFrom(new byte[32])))
                 .addCapabilityContracts(ModelCapabilityContract.newBuilder()
                         .setCapability(REQUIRED.toBuilder().setImplementationBuildId("build-a"))
-                        .setBindingContractSha256(ByteString.copyFrom(new byte[32]))
+                        .setBindingContractSha256(ByteString.copyFromUtf8("b".repeat(32)))
                         .setOutputType(org.pangrova.protocol.v2.LogicalType.newBuilder().setCanonicalSql("DOUBLE")
                                 .setSubstraitType(io.substrait.proto.Type.newBuilder()
                                         .setFp64(io.substrait.proto.Type.FP64.newBuilder()

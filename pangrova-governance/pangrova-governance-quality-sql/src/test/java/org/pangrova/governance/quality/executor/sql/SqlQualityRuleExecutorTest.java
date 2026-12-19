@@ -18,6 +18,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** The governance layer preserves typed read identity and owns the count/sample execution policy. */
 class SqlQualityRuleExecutorTest {
+    private static final java.util.Map<String, org.pangrova.governance.api.lineage.SourceSnapshot> SOURCES =
+            java.util.Map.of("catalog.schema.orders", new org.pangrova.governance.api.lineage.SourceSnapshot(
+                    "iceberg", "123"));
+
     @Test
     void carriesIdentifiersAndPredicateAsDataAndSamplesOnlyViolations() {
         var calls = new ArrayList<QualityReadRequest>();
@@ -26,8 +30,8 @@ class SqlQualityRuleExecutorTest {
             assertThat(subject).isEqualTo(rule.executionIdentity());
             calls.add(request);
             return request.type() == QualityQueryType.COUNTS
-                    ? new QualityQueryResult(4, 2, List.of())
-                    : new QualityQueryResult(2, 2, List.of(List.of("bad-one"), List.of("bad-two")));
+                    ? new QualityQueryResult(4, 2, List.of(), SOURCES)
+                    : new QualityQueryResult(2, 2, List.of(List.of("bad-one"), List.of("bad-two")), SOURCES);
         });
         var result = executor.execute(rule);
         assertThat(result.tableId()).isEqualTo(rule("unused", true).tableId());
@@ -35,6 +39,8 @@ class SqlQualityRuleExecutorTest {
         assertThat(result.totalRows()).isEqualTo(4);
         assertThat(result.failedRows()).isEqualTo(2);
         assertThat(result.errorMessage()).contains("Sample violations: 2 rows");
+        assertThat(calls.get(0).sources()).isEmpty();
+        assertThat(calls.get(1).sources()).isEqualTo(SOURCES);
         assertThat(calls).hasSize(2).allSatisfy(request -> {
             assertThat(request.tableId()).isEqualTo(rule.tableId());
             assertThat(request.catalog()).isEqualTo("catalog with spaces");
@@ -47,11 +53,25 @@ class SqlQualityRuleExecutorTest {
     }
 
     @Test
+    void changedSourceOrMissingSampleCannotProduceAMeasuredFailure() {
+        var rule = rule("amount > 0", true);
+        for (var samples : List.of(
+                new QualityQueryResult(1, 1, List.of(List.of("other")), java.util.Map.of()),
+                new QualityQueryResult(0, 0, List.of(), SOURCES))) {
+            var executor = new SqlQualityRuleExecutor((request, subject) ->
+                    request.type() == QualityQueryType.COUNTS
+                            ? new QualityQueryResult(4, 1, List.of(), SOURCES) : samples);
+            assertThatThrownBy(() -> executor.execute(rule))
+                    .isInstanceOf(GovernanceQueryException.class).hasMessageContaining("counted violations");
+        }
+    }
+
+    @Test
     void passingCountsDoNotIssueASampleRead() {
         var calls = new ArrayList<QualityReadRequest>();
         var executor = new SqlQualityRuleExecutor((request, subject) -> {
             calls.add(request);
-            return new QualityQueryResult(12, 0, List.of());
+            return new QualityQueryResult(12, 0, List.of(), java.util.Map.of());
         });
         assertThat(executor.execute(rule("amount > 0", true)).passed()).isTrue();
         assertThat(calls).hasSize(1);
@@ -64,33 +84,30 @@ class SqlQualityRuleExecutorTest {
         });
         assertThatThrownBy(() -> executor.execute(rule("col > 0", false)))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> executor.execute(rule(" ", true)))
-                .isInstanceOf(GovernanceQueryException.class);
+        assertThatThrownBy(() -> rule(" ", true))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("checkExpression");
     }
 
     @Test
-    void AdapterValidationFailureBecomesFailedCheckWithoutFabricatedCounts() {
+    void adapterValidationFailurePropagatesWithoutFabricatedCounts() {
         var executor = new SqlQualityRuleExecutor((request, subject) -> {
             throw new GovernanceQueryException(request.expression(), "invalid scalar expression");
         });
-        var result = executor.execute(rule("col IN (SELECT col FROM other)", true));
-        assertThat(result.tableId()).isEqualTo(rule("unused", true).tableId());
-        assertThat(result.passed()).isFalse();
-        assertThat(result.totalRows()).isZero();
-        assertThat(result.failedRows()).isZero();
-        assertThat(result.errorMessage()).isEqualTo("invalid scalar expression");
+        assertThatThrownBy(() -> executor.execute(rule("col IN (SELECT col FROM other)", true)))
+                .isInstanceOf(GovernanceQueryException.class).hasMessage("invalid scalar expression");
     }
 
     @Test
     void invalidMetricsAndOversizedSamplesCannotCountAsEvidence() {
-        assertThatThrownBy(() -> new QualityQueryResult(1, 2, List.of()))
+        assertThatThrownBy(() -> new QualityQueryResult(1, 2, List.of(), java.util.Map.of()))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new QualityQueryResult(40, 20,
-                java.util.Collections.nCopies(QualityQueryResult.MAX_SAMPLES + 1, List.of("failure"))))
+                java.util.Collections.nCopies(QualityQueryResult.MAX_SAMPLES + 1, List.of("failure")), java.util.Map.of()))
                 .isInstanceOf(IllegalArgumentException.class);
         var row = new ArrayList<String>();
         row.add(null);
-        var result = new QualityQueryResult(1, 1, List.of(row));
+        var result = new QualityQueryResult(1, 1, List.of(row), java.util.Map.of());
         row.set(0, "changed");
         assertThat(result.failingSamples().get(0)).containsExactly((String) null);
     }

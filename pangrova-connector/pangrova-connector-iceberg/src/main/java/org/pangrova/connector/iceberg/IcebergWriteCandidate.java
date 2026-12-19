@@ -14,6 +14,7 @@ import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.protocol.catalog.IcebergOriginalWriteIntent;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
@@ -38,6 +39,14 @@ public final class IcebergWriteCandidate {
             SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Authority authority,
             String baseUri, Map<String, CatalogObjectMembership.Receipt> admitted,
             ObjectStoreAccessorProvider owner, Path spool, IcebergReservedFileIO.Limits limits) throws IOException {
+        return prepare(IcebergReservedWritePlan.original(intent), declaration, authority, baseUri, admitted,
+                owner, spool, limits);
+    }
+
+    static IcebergCatalogPublication.Request prepare(IcebergOriginalWriteIntent intent,
+            SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Authority authority,
+            String baseUri, Map<String, CatalogObjectMembership.Receipt> admitted,
+            ObjectStoreAccessorProvider owner, Path spool, IcebergReservedFileIO.Limits limits) throws IOException {
         Objects.requireNonNull(owner);
         IcebergOutputTableHandle handle;
         ObjectLocation location;
@@ -47,7 +56,8 @@ public final class IcebergWriteCandidate {
             plan = Objects.requireNonNull(authority).plan();
             IcebergReservedWritePlan.verify(intent, declaration, plan, baseUri);
             handle = IcebergReservedWritePlan.verifiedHandle(intent, declaration, plan);
-            operation = IcebergPublicationOperation.require(intent.writeMode(), plan.baseSnapshot());
+            operation = intent.cdcSource() == null
+                    ? IcebergPublicationOperation.require(intent.writeMode(), plan.baseSnapshot()) : null;
             location = IcebergReservedWritePlan.location(declaration, plan.scope().tableRoot());
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, owner);
@@ -64,15 +74,19 @@ public final class IcebergWriteCandidate {
             if (snapshot != plan.baseSnapshot() || !baseUri.equals(base.metadataFileLocation())) {
                 throw new IllegalArgumentException("Iceberg candidate differs from the original exact base");
             }
-            var winners = IcebergWriteFiles.original(intent, handle, table, operation);
+            var cdc = operation == null ? IcebergCdcWriteFiles.original(intent, handle, table) : null;
+            var winners = cdc == null ? IcebergWriteFiles.original(intent, handle, table, operation) : cdc.data();
             requireReceipts(winners, admitted, io);
+            if (cdc != null) requireReceipts(cdc.deletes(), admitted, io);
             var request = new IcebergCatalogPublication.Request(baseUri, operations.uri);
             if (admitted.containsKey(operations.uri)) {
                 // A verified candidate is immutable; the publication verifier will reparse its complete closure.
                 io.freeze();
                 return request;
             }
-            if (operation == IcebergPublicationOperation.APPEND) {
+            if (cdc != null) {
+                IcebergCdcWriteFiles.commit(table, handle, cdc, intent.commitContext());
+            } else if (operation == IcebergPublicationOperation.APPEND) {
                 IcebergWriteCommitter.appendFiles(table, handle, winners, intent.commitContext());
             } else if (operation == IcebergPublicationOperation.WHOLE_TABLE_OVERWRITE) {
                 IcebergWriteCommitter.overwriteFiles(table, handle, winners, intent.commitContext());
@@ -94,7 +108,7 @@ public final class IcebergWriteCandidate {
                 version, plan.fingerprint(), IcebergPublicationMetadata.extension(base));
     }
 
-    private static void requireReceipts(java.util.List<org.apache.iceberg.DataFile> winners,
+    private static void requireReceipts(java.util.List<? extends org.apache.iceberg.ContentFile<?>> winners,
             Map<String, CatalogObjectMembership.Receipt> admitted, IcebergReservedFileIO io) {
         for (var winner : winners) {
             var receipt = admitted.get(winner.location());

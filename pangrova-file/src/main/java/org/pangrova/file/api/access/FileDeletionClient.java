@@ -1,18 +1,13 @@
 package org.pangrova.file.api.access;
 
 import org.pangrova.common.api.annotation.Experimental;
-
+import org.pangrova.filesystem.api.object.FileDeleteCondition;
 
 /** Deletes one object through a Worker with the grant's signed descriptor. */
 @FunctionalInterface
 @Experimental
 public interface FileDeletionClient {
 
-    /**
-     * Deletes {@code grant}'s path.
-     *
-     * @param expectedVersion provider version or ETag observed before the delete,
-     *                        or null to delete without a precondition
-     */
-    void delete(FileAccessGrant grant, String expectedVersion);
+    /** Deletes the exact granted path under the identity observed during listing. */
+    void delete(FileAccessGrant grant, FileDeleteCondition condition);
 }

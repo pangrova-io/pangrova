@@ -36,6 +36,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -62,7 +63,10 @@ class TagImmutabilityPropertyTest {
             "admin", Set.of("ADMIN"), Map.of(), Instant.now());
     private static final org.pangrova.query.api.session.QuerySession TEST_SESSION =
             new org.pangrova.query.api.session.QuerySession(
-                    "branch-query", Map.of("catalog", CATALOG, "schema", SCHEMA), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                    "branch-query", Map.of("catalog", CATALOG, "schema", SCHEMA), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new org.pangrova.query.api.session.QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
     @Provide
     Arbitrary<String> tagNames() {
@@ -259,7 +263,7 @@ class TagImmutabilityPropertyTest {
 
             @Override
             public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
-                return new ConnectorTableMetadata(new SchemaTableName(schema, TagTrackingConnector.this.table), List.of(), Map.of());
+                return new ConnectorTableMetadata(new SchemaTableName(schema, TagTrackingConnector.this.table), List.of(), List.of(), Map.of());
             }
 
             @Override
@@ -270,6 +274,21 @@ class TagImmutabilityPropertyTest {
             @Override
             public List<String> listSchemaNames(ConnectorSession session) {
                 return List.of(schema);
+            }
+
+            @Override
+            public void createSchema(ConnectorSession session, String schemaName,
+                    Map<String, String> properties) {
+                throw new UnsupportedOperationException("createSchema not supported");
+            }
+
+            @Override
+            public Optional<Map<String, String>> schemaProperties(ConnectorSession session,
+                    String schemaName) {
+                if (!schema.equals(schemaName)) {
+                    throw new SchemaNotFoundException(schemaName);
+                }
+                return Optional.empty();
             }
 
             @Override

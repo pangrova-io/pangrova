@@ -26,7 +26,6 @@ import org.pangrova.query.api.event.QueryStatistics;
 import org.pangrova.query.event.QueryEventDispatcher;
 import java.util.concurrent.CopyOnWriteArrayList;
 import javax.sql.DataSource;
-import org.pangrova.coordinator.metadata.MaintenanceLineageListener;
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.governance.api.lineage.LineageBackend;
 import org.pangrova.governance.api.lineage.LineageEvent;
@@ -34,21 +33,13 @@ import org.pangrova.governance.runtime.lineage.LineageEventEmitter;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
-import org.pangrova.metadata.api.enums.ObjectKind;
-import org.pangrova.metadata.api.relation.ObjectRef;
-import org.pangrova.metadata.relation.ObjectDependencyService;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.dependency.JdbcObjectDependencyStore;
 import org.pangrova.persistence.catalog.postgresql.projection.PostgresSchemaProjectionRepository;
 import org.pangrova.persistence.streaming.memory.InMemoryWatermarkStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcCdcCommitStateStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcWatermarkPositionStore;
 import org.pangrova.persistence.workflow.api.projection.MetadataProjectionMutation;
 import org.pangrova.persistence.workflow.postgresql.projection.PostgresMetadataProjectionTransactions;
-import org.pangrova.shuffle.api.ShufflePartitionStats;
-import org.pangrova.shuffle.api.SkewDetector.SkewDetectionConfig;
-import org.pangrova.shuffle.api.SkewDetector.SkewedPartition;
-import org.pangrova.shuffle.skew.MedianSkewDetector;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.commit.CdcBatchCheckpoint;
 import org.pangrova.streaming.api.commit.OffsetRange;
@@ -118,12 +109,7 @@ class SpiReachabilityTest {
      */
     private static final Set<String> CONTRACT_PACKAGE_ROOTS = loadContractPackageRoots();
 
-    private static final Set<String> BASELINED_VIOLATIONS = Set.of(
-            "org.pangrova.persistence.coordination.memory.membership.InMemoryCoordinatorRegistry",
-            "org.pangrova.coordinator.query.lifecycle.CoordinatorQueryLifecycle",
-            "org.pangrova.indexing.storage.LocalFileSystemAccessor",
-            "org.pangrova.planner.type.StandardTypeRegistry",
-            "org.pangrova.worker.resource.memory.UnifiedMemoryLedger");
+    private static final Set<String> BASELINED_VIOLATIONS = Set.of();
 
     // A library class may be excluded from the process-only check only if a contract test below constructs it.
     private static Set<String> independentLibraryImplementations;
@@ -225,11 +211,9 @@ class SpiReachabilityTest {
                 .get(ExternalBlock.class))).isTrue();
         assertThat(independentLibraryImplementations).containsExactlyInAnyOrder(
                 JdbcQueryEventListener.class.getName(), LineageQueryEventListener.class.getName(),
-                "org.pangrova.persistence.catalog.postgresql.dependency.JdbcObjectDependencyStore",
                 "org.pangrova.persistence.catalog.postgresql.projection.PostgresSchemaProjectionRepository",
-                "org.pangrova.coordinator.metadata.MaintenanceLineageListener",
                 InMemoryWatermarkStore.class.getName(), JdbcWatermarkPositionStore.class.getName(),
-                JdbcCdcCommitStateStore.class.getName(), MedianSkewDetector.class.getName());
+                JdbcCdcCommitStateStore.class.getName());
         assertThat(independentLibraryImplementations).allSatisfy(name -> {
             assertThat(importedClasses.contain(name)).isTrue();
             assertThat(implementsSpiInterface(importedClasses.get(name))).isTrue();
@@ -257,28 +241,6 @@ class SpiReachabilityTest {
         observeExternalSchema(source);
         var schemas = new PostgresSchemaProjectionRepository(source);
         assertThat(schemas.loadSchemas("catalog")).containsExactly("observed");
-
-        var store = new JdbcObjectDependencyStore(source);
-        var graph = new ObjectDependencyService(store);
-        var events = new CopyOnWriteArrayList<LineageEvent>();
-        var parent = graphRef("parent", ObjectKind.TABLE);
-        var child = graphRef("child", ObjectKind.VIEW);
-        try (var emitter = new LineageEventEmitter(
-                new LineageBackend() {
-                    public void send(LineageEvent event) { events.add(event); }
-                    public void close() {}
-                })) {
-            var listener = new MaintenanceLineageListener(emitter);
-            graph.addMaintenanceHook(listener);
-            graph.recordDependency(child, parent);
-            assertThat(graph.removeMaintenanceHook(listener)).isTrue();
-        }
-        assertThat(store.getParentsOf(child)).containsExactly(parent);
-        assertThat(events).extracting(LineageEvent::eventType)
-                .containsExactly(LineageEventType.START,
-                        LineageEventType.COMPLETE);
-        assertThat(events.get(1).inputDatasets().get(0).name()).isEqualTo("parent");
-        assertThat(events.get(1).outputDatasets().get(0).name()).isEqualTo("child");
     }
 
     private abstract static class ExternalBlock implements Block {}
@@ -289,7 +251,7 @@ class SpiReachabilityTest {
         var events = new CopyOnWriteArrayList<LineageEvent>();
         var id = UUID.randomUUID().toString();
         var terminal = new QueryCompletedEvent(id, "SELECT 1", "alice", QueryState.FINISHED,
-                10, 15, new QueryStatistics(5, 3, 1, 8), java.util.Optional.empty());
+                10, 15, new QueryStatistics(5L, 3L, 1L, 8L), java.util.Optional.empty());
         try (var audit = new JdbcQueryEventListener(source);
              var emitter = new LineageEventEmitter(new LineageBackend() {
                  public void send(LineageEvent event) { events.add(event); }
@@ -327,20 +289,6 @@ class SpiReachabilityTest {
         assertThat(state.insert(token, CdcCommitState.COMMITTED)).isTrue();
         assertThat(new JdbcCdcCommitStateStore(source).findLastCommittedOffsets(sourceId))
                 .containsExactlyEntriesOf(Map.of(new TopicPartitionOffset("orders", 0), 11L));
-    }
-
-    @Test
-    void explicitSkewLibraryClassifiesPartitionWork() {
-        var detector = new MedianSkewDetector();
-        var stats = Map.of(0, new ShufflePartitionStats(0, 1_024, 16),
-                1, new ShufflePartitionStats(1, 1_024, 16),
-                2, new ShufflePartitionStats(2, 8_192, 128));
-        var result = detector.detect(stats, new SkewDetectionConfig(3.0, 1_024, 1_024));
-        assertThat(result.skewedPartitions()).containsExactly(new SkewedPartition(2, 8_192, 128, 8));
-    }
-
-    private static ObjectRef graphRef(String name, ObjectKind kind) {
-        return new ObjectRef("catalog", "observed", name, kind);
     }
 
     private static void observeExternalSchema(DataSource source) {

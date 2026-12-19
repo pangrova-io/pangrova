@@ -326,6 +326,21 @@ class FileSpaceDdlParserTest {
 
     @Nested
     class RemoveStageTests {
+        @Test
+        void distinguishesExactKeysFromDirectoriesAndRejectsAmbiguousRoots() {
+            var exact = (RemoveStageStatement) parser.parse("REMOVE @stage/images/cat.jpg");
+            var directory = (RemoveStageStatement) parser.parse("REMOVE @stage/images/cat.jpg/");
+            assertThat(exact.directory()).isFalse();
+            assertThat(directory.directory()).isTrue();
+            assertThat(directory.path()).isEqualTo(exact.path());
+            assertThat(((ListStageStatement) parser.parse("LIST @stage/images/")).directory()).isTrue();
+            assertThat(((ListStageStatement) parser.parse("LIST @stage/images")).directory()).isFalse();
+            for (String segment : java.util.List.of("''", "' '", "'a/'", "'/a'", "' a'", "'..'")) {
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> parser.parse("REMOVE @stage/" + segment))
+                        .hasMessageContaining("Stage path segment");
+            }
+        }
+
 
         @Test
         void removeStageRoot() {

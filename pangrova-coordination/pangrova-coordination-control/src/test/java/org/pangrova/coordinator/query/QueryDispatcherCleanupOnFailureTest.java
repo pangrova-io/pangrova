@@ -270,6 +270,9 @@ class QueryDispatcherCleanupOnFailureTest extends ContainerTestBase {
 
     private static QuerySession session(String queryId) {
         return new QuerySession(queryId, Map.of("catalog", CATALOG, "schema", SCHEMA),
-                new UserIdentity("cleanup-user", Set.of(READER), Map.of(), Instant.EPOCH), "cleanup-test-tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                new UserIdentity("cleanup-user", Set.of(READER), Map.of(), Instant.EPOCH), "cleanup-test-tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 }

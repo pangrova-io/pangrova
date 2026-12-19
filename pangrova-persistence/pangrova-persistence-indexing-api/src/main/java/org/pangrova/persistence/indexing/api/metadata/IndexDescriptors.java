@@ -150,14 +150,6 @@ public interface IndexDescriptors {
     }
 
     /**
-     * Returns READY (and optionally STALE) indexes covering at least one
-     * of the specified columns.
-     */
-    List<IndexDescriptor> findReadyIndexesForColumns(
-            String tenantId, String catalog, String schema, String table,
-            List<String> columns, boolean includeStale);
-
-    /**
      * Exact READY candidates whose active publication belongs to the selected
      * snapshot. Stores unable to prove this contract fail closed.
      */

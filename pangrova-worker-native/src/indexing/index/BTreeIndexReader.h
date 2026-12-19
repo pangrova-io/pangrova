@@ -1,6 +1,6 @@
 #pragma once
 
-#include <string>
+#include <string_view>
 
 namespace pangrova::protocol::v2 {
 class IndexPredicate;
@@ -17,7 +17,7 @@ class BTreeIndexReader {
     kUnknown,
   };
 
-  static Result evaluate(const std::string& payload,
+  static Result evaluate(std::string_view payload,
                          const pangrova::protocol::v2::IndexPredicate& predicate);
 };
 

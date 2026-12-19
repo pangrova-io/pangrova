@@ -513,7 +513,12 @@ TEST_F(NativeCommandExchangeTest, RejectsCorruptReassembledBatchAndChunkOrder) {
 }
 
 TEST_F(NativeCommandExchangeTest, PropagatesStructuredExternalFailure) {
-  connectAndSealExternal();
+  const std::string incomplete_batch(
+      pangrova::velox::kExternalShuffleChunkBytes + 1, 'p');
+  auto connection = externalConnect();
+  connection.mutable_external()->mutable_publications(0)->set_total_bytes(
+      incomplete_batch.size());
+  connectAndSealExternal(connection);
   auto binding =
       pangrova::velox::PendingEndpointRegistry::instance().takeSealedInput(
           handle_, kPlanNodeId);
@@ -522,6 +527,10 @@ TEST_F(NativeCommandExchangeTest, PropagatesStructuredExternalFailure) {
       pangrova::velox::PendingEndpointRegistry::instance().takeEndpoint(
           binding->sources.front().runtime_source_id);
   ASSERT_TRUE(endpoint.has_value());
+
+  const auto accepted_chunk =
+      sendChunk(pushRequest(0, incomplete_batch, 0, sha256(incomplete_batch)));
+  ASSERT_TRUE(accepted_chunk.success()) << accepted_chunk.error().message();
 
   proto::FinishExchangeSourceRequest invalid;
   invalid.set_plan_node_id(kPlanNodeId);
@@ -607,12 +616,15 @@ TEST_F(NativeCommandExchangeTest, RejectsWrongPayloadAndUnknownCommand) {
   ASSERT_FALSE(malformed.success());
   EXPECT_EQ(malformed.error().code(), "INVALID_COMMAND_PAYLOAD");
 
-  auto unknown = command(static_cast<proto::RuntimeCommandType>(999));
-  std::vector<uint8_t> bytes(unknown.ByteSizeLong());
-  ASSERT_TRUE(unknown.SerializeToArray(bytes.data(), bytes.size()));
-  auto response = parseResponse(dispatchCommandWithHandle(bytes, handle_));
-  ASSERT_FALSE(response.success());
-  EXPECT_EQ(response.error().code(), "UNKNOWN_COMMAND_TYPE");
+  // A live handle and a valid attempt cannot change the grant after admission.
+  for (int number : {2, 999}) {
+    auto unknown = command(static_cast<proto::RuntimeCommandType>(number));
+    std::vector<uint8_t> bytes(unknown.ByteSizeLong());
+    ASSERT_TRUE(unknown.SerializeToArray(bytes.data(), bytes.size()));
+    auto response = parseResponse(dispatchCommandWithHandle(bytes, handle_));
+    ASSERT_FALSE(response.success());
+    EXPECT_EQ(response.error().code(), "UNKNOWN_COMMAND_TYPE");
+  }
 }
 
 } // namespace

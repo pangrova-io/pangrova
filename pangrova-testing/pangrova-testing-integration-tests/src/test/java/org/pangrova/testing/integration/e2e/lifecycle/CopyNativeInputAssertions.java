@@ -20,7 +20,7 @@ import org.apache.arrow.flight.Ticket;
 import org.apache.arrow.memory.RootAllocator;
 import org.pangrova.protocol.rest.copy.CopySourceReadHttp;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.protocol.task.ValidatedTaskSubmission;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.FileFormat;
@@ -72,7 +72,9 @@ final class CopyNativeInputAssertions {
             var context = new org.pangrova.worker.task.TaskManagerContext(reports::add, nativeRuntime.executor(),
                     new org.pangrova.worker.task.memory.MemoryRefs(resources, nativeRuntime.nodePool(), null),
                     nativeRuntime.transports(), java.util.concurrent.Executors.newSingleThreadExecutor());
-            manager = new org.pangrova.worker.task.TaskManager(context, "actual-copy-worker", 0.0, nativeRuntime.admissionIncarnation());
+            manager = new org.pangrova.worker.task.TaskManager(context, "actual-copy-worker",
+                    nativeRuntime.admissionIncarnation(),
+                    org.pangrova.worker.task.TaskLifecycleMetrics.disabled());
             manager.setQuotaEnforcer(quota);
             manager.configureSourcePreparations(inputs);
         }

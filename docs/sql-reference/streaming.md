@@ -43,24 +43,106 @@ WITH (
 );
 ```
 
+<!-- behaviour: streaming.cdc-write-authority -->
+
 `cdc.write.privileges` is mandatory for a CDC target in either role. It must be an
 explicit comma-separated subset of `INSERT`, `UPDATE`, and `DELETE`; the
 Coordinator never infers write authority from the source format. Missing or
 invalid actions fail before connector allocation. A decoded event outside the declared
 operation set fails the batch without catalog publication or offset advancement.
+A stream and its destination must declare the same target kind. The default
+is `BUSINESS_ROWS`. On a deployment qualified for Lance event ingestion, set
+`'cdc.target.kind'='EVENT_TABLE'` on both the event table and the stream.
+The stream still requires an explicit list of permitted source operations.
+The destination stores each change as an immutable event.
+
+To install independently accepted realtime roles, start the Coordinator
+with `--realtime-trust-key /absolute/key.der --realtime-release /absolute/release.json`.
+The version 1 release manifest binds signed reports to the running Coordinator,
+Worker artifact, Native library and registered inventory. Each role needs its
+own Ed25519 proof and one provider. `REALTIME_EVENT_INITIALIZATION` accepts S3
+or OSS. `REALTIME_EVENT_PUBLICATION` and `REALTIME_HISTORY_READ` require S3.
+Initialization alone never enables ingestion.
+
+For the private retained-history reader, pass both options to its Worker and
+add `--realtime-coordinator-artifact /absolute/coordinator.jar`. The Worker
+requires the history proof and verifies its own running artifact. The
+ordinary ingestion Worker needs no history grant. Omit the realtime options
+to leave these grants disabled. A missing proof file, duplicate role, or
+artifact mismatch stops startup.
+
+Before issuing a task, the Coordinator checks eligible CDC Workers against
+the fixed Native and output buffer reservation. Memory already assigned to
+prepared work is deducted from the latest available capacity. If no Worker
+fits, processing waits for capacity without advancing the source offset.
+For an event stream, each maintenance visit bounds the publication by
+the number of eligible Workers and the existing publication limit. With
+no eligible Worker, the visit ends before acquiring a new execution owner
+or allocating a write. The next visit checks current capacity again.
+The original Iceberg SDK path sizes its grant on the chosen Worker.
+
+Each staging task must fit both event object I/O grants. The Worker counts
+the cumulative Arrow IPC bytes, including recovered fragments, before it
+requests another durable object slot. If a complete source record cannot
+fit or the task exhausts its fixed grant, the Worker reports
+`STREAMING-0002`. The Coordinator fences the affected stream revision as
+`FAILED` and leaves the last committed offset unchanged. Reduce `batch_size`
+for a multi-record batch or increase the applicable per-task grant before
+resuming the stream. A single record must still fit the Arrow fragment
+limit. Temporary loss of Worker capacity does not trigger this transition.
+
+On failover, journal recovery starts after the Coordinator can receive
+authenticated Worker callbacks. Before dispatching event publication,
+the new Coordinator requires a fresh heartbeat from a qualified Worker
+after registry recovery begins. Until one arrives, publication stays pending.
+A committed shard whose journal entry
+is still pending must be reopened at its recorded version and writer epoch.
+The successor checks the original evidence before acknowledging the Kafka
+offset. While that evidence remains unresolved, the stream cannot admit
+another batch.
+
+When a batch finds incompatible target kinds, the Coordinator records
+`FAILED` on that stream revision before allocating a write. The committed
+offset stays unchanged. Correct the stream settings or the destination
+and use `ALTER STREAM orders_stream RESUME` to resume processing. Missing
+event I/O budgets and an unsupported target connector also require
+operator intervention. Temporary Worker unavailability leaves the
+stream eligible for scheduling. Before reserving an event batch the
+Coordinator checks for 512 MiB of available task memory per Worker
+(256 MiB Native and 256 MiB JVM), after system reservations and other
+admitted work. It checks the same requirement again at dispatch.
+
 Paimon primary-key tables and a bounded subset of Iceberg tables support CDC
-`UPDATE` and `DELETE`. Iceberg mutations require a format v2 table that is
+`UPDATE` and `DELETE`. Paimon primary-key MERGE uses one ordered source
+partition and one SDK writer per bounded publication range. Multiple polls of
+that range are staged together; independent writers that start at the same
+snapshot cannot establish the order of repeated changes to the same key.
+Multi-partition MERGE is not qualified for publication. INSERT-only streams
+retain independent bounded append ranges. Iceberg mutations require a format v2 table that is
 unpartitioned or has one stable identity partition specification, whole Parquet files, Parquet position
-deletes, and boolean, integer, bigint or string columns. An update may change
+deletes, and boolean, integer, bigint, string, exact fixed-scale decimal, DATE, TIME, TIMESTAMP,
+VARBINARY or non-partition FIXED columns.
+An update may change
 identity partition values; the delete uses the exact source file's partition and
 the after-image is written to its new partition. Transformed and evolved
 partition specifications remain unsupported. Before-image scans also validate
 each surviving row against its declared identity partition; inconsistent
 existing data requires an explicit repair before mutation. Capture complete
 before and after images. Each before-image must identify exactly one visible
-row, including changes from earlier events in the same range. Use a single source partition to preserve that event order.
+row, including changes from earlier events in the same range. Values in the
+supported INTEGER and BIGINT image columns are compared in the exact target
+integer domain; fractional or out-of-domain values are not silently narrowed.
+DECIMAL images are normalized to the declared precision and scale without rounding;
+SDK file pruning and before-image comparison use that same exact decimal domain.
+Temporal images preserve their declared units; Iceberg v2 TIME and TIMESTAMP require exact
+microsecond precision. A timestamp without time zone keeps its wall time, while a zoned
+timestamp is represented by the UTC instant. The SDK partition and before-image domains agree.
+Binary images keep their exact declared byte content (including empty, NUL and non-UTF-8 bytes),
+and FIXED data columns require the SDK-declared byte length. The official Iceberg 1.12 FIXED
+partition manifest limitation remains; a VARBINARY identity partition is supported.
+Use a single source partition to preserve that event order.
 The connector rejects a mutation scan above 1,024 files, 100,000 records, or
-64 MiB of file data. The ordered CDC range also has a 16 MiB payload limit.
+64 MiB of file data. The ordered CDC range has a 16 MiB payload limit and at most 10,000 offsets.
 Append-only Iceberg streams continue to use the append sink.
 The Coordinator admits up to 1,000 source offsets per partition in each
 publication cycle. An empty poll can occur while records are still available.
@@ -107,6 +189,285 @@ implicit reset.
 `FORMAT` selects a separate envelope decoder. Unknown providers,
 unsupported formats, and invalid required source settings fail before the definition
 is stored. Restart uses the provider identifier recorded with that definition.
+
+### Read the latest committed event batch
+
+Use a separate read version to sample a stream while keeping an older
+training version unchanged. The head is the latest **committed batch with
+decoded events** at the Coordinator's journal lookup for the current tenant
+and stream generation. It excludes pending writes. Each request selects one
+commit even when ingestion continues during planning or export. An unqualified
+SQL scan of an event table remains unavailable.
+
+A committed interval containing only control records, such as Debezium
+tombstones, still advances the source offset. Its original receipt proves
+zero decoded events, so it creates no readable stage or Dataset version.
+The Coordinator verifies trailing control receipts together with the latest
+event batch before returning that batch. A stream with no committed events
+returns HTTP 404 for source discovery and head pinning. An explicit enrollment
+of a control-only execution fails validation before any version is created.
+Missing evidence never counts as proof of an empty interval.
+
+This operation uses the same S3 retention, role, access and budget
+requirements as [frozen history](#freeze-a-committed-event-batch-for-training).
+Choose a fresh version ID and a future retention deadline for each new
+commit. The version holds the original object revisions and a read manifest
+without copying event rows. The existing Dataset retention service releases
+those holds after expiry and reader drain. A reused version with a different
+commit or definition fails.
+
+POST to
+`/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/retained-history/head/{stream}`.
+Supply only `definition`, a single-source `SNAPSHOT` definition with the
+projection, schema, lineage and `retention_until_epoch_ms`. Omit
+`source_snapshots` and `originalCommitExecutionId`. The Coordinator supplies
+both from the same authorized receipt. Keep the returned `source` and
+`history` together.
+
+In Java or JDBC, call `datasets.pinRealtimeHead(id, stream, definition, timeout)`
+and pass the returned `history()` to `exportHistoryStageArrowIpc` and
+`nextHistoryStage`. In Python, use an authenticated client and a writable
+Arrow draft.
+
+```python
+from pangrova.dataset_history import pin_realtime_head, export_history_stage_arrow_ipc, next_history_stage
+
+head = pin_realtime_head(client, "events_catalog", "default", "orders_head", 1,
+                         "orders_stream", definition, timeout=90)
+candidate = export_history_stage_arrow_ipc(client, head.history, draft, timeout=90)
+next_start = next_history_stage(client, head.history, candidate.checkpoint, timeout=90)
+```
+
+Use `next_start` with the same history for the next stage. A new head
+request may select a different commit. To reopen an earlier selection,
+use its recorded execution ID and base snapshot with the explicit
+history API below.
+
+### Read a range of committed event batches
+
+Use execution IDs from authorized history discovery as inclusive boundaries.
+POST to `/v1/training-datasets/retained-history/sources/{stream}/range`
+with a required `lastExecutionId` and an optional `firstExecutionId`.
+Omitting the first ID starts at the first committed receipt of the current
+stream generation. The response contains `batchCount` and `batches`, each
+with a zero-based `ordinal` and a `source` suitable for explicit enrollment.
+Java and JDBC expose `datasets.retainedHistoryRange(stream, first, last, timeout)`,
+where `first` is an `Optional<String>`. The [CLI](../getting-started/clients/cli.md#list-committed-batches)
+prints the ordered list of sources.
+
+Both range and head lookups verify up to 64 committed receipts, including
+control-only intervals. A larger interval fails without returning a partial
+list. Choose closer recorded boundaries to narrow a range. Explicit endpoints
+must identify committed event batches. An unknown, control-only or reversed
+endpoint returns HTTP 404. A change of physical source or a gap between
+admitted intervals on one partition also prevents reading the range.
+
+Each control-only receipt still participates in tenant, source and continuity
+checks. Only batches with decoded events receive an ordinal, count toward
+`batchCount` and use a read version. For example, two event batches separated
+by a control-only commit use versions 1 and 2 when the first version is 1.
+A stage in a readable batch can still produce zero rows after projection.
+Discovery requires the same table read and metadata access as head selection.
+It provides no storage grants. Each subsequent enrollment and stage read
+checks the original authorization and retained S3 object versions.
+
+Java, JDBC, the CLI and Python can write every stage to one Arrow IPC stream.
+Use the same definition as a head request, with no source selector. Reserve
+consecutive Dataset versions, one per batch. The examples below use a writable,
+unpublished draft and two original execution IDs saved by the application.
+
+For Java, obtain `datasets` from the HTTP client or JDBC connection. Supply
+a new writable byte channel. The client leaves the channel open.
+
+```java
+var firstVersion = new DatasetVersionId("events_catalog", "default", "orders_range", 1);
+var receipts = datasets.exportHistoryRangeArrowIpc(
+        firstVersion, "orders_stream", Optional.of(firstId), lastId,
+        definition, draft, Duration.ofSeconds(180));
+```
+
+For Python, supply a writable binary stream.
+
+```python
+from pangrova.dataset_history import materialize_history_range_arrow_ipc
+
+receipts = materialize_history_range_arrow_ipc(
+    client, "events_catalog", "default", "orders_range", 1,
+    "orders_stream", definition, draft,
+    first_execution_id=first_id, last_execution_id=last_id, timeout=180,
+)
+```
+
+One deadline covers discovery, enrollment, Flight reads and stage traversal.
+The client verifies each stage's schema, including stages with zero rows.
+Each read must finish and its close must succeed before the next stage opens.
+Rows appear in journal commit order and then in each batch's sealed stage order. The stream contains the selected event projection. Reconstructing
+current table state from change events requires a separate operation.
+Each receipt identifies the source, pinned read version, stage count,
+observed rows and final checkpoint. Publish the completed draft together
+with its receipts. On any failure discard the draft. The individual versions
+already pinned remain subject to normal retention. Repeating the same
+interval and definition can reopen them.
+
+### First-generation maintenance boundary
+
+The dataset owner can explicitly publish the first base from a frozen event
+batch. Send `POST /v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/retained-history/merge-base`
+with the single JSON field `manifestSha256` from the retained history response.
+The dataset version in the path identifies the freeze. The server resolves the
+source table, commit, storage versions and Workers. Extra fields are rejected.
+
+On success the response includes `executionId`, `baseVersion` (2),
+`publishedVersion` (3) and `rows`. Keep the execution ID for reconciliation.
+Do not repeat the request after a timeout. Verify the original publication
+with the operator before attempting any further maintenance. The existing
+frozen history continues to refer to version 2.
+
+Treat this operation as the end of ingestion for this event table. Stop
+producers and verify the final committed offset before requesting the merge.
+New batches require the empty, initialized version 2 base. If another event
+arrives after publication, the stream revision transitions to `FAILED` before
+allocating a write or advancing its committed offset. The event remains
+subject to Kafka retention. A temporary loss of qualified Workers does not
+by itself make the target permanently invalid.
+
+Choose one client for each publication. With a Java retained history handle,
+call `rest.trainingDatasets().mergeRetainedHistoryBase(history, Duration.ofMinutes(2))`.
+With the Python SDK, import `merge_retained_history_base` from
+`pangrova.dataset_history` and call
+`merge_retained_history_base(client, history, timeout=120)`.
+Both clients send a single request.
+
+The private S3 maintenance operation accepts one committed, data-bearing batch
+on an empty, initialized version 2 event table. It requires an active source
+hold, unfiltered table `SELECT` and `ALTER`, and two distinct enrolled Workers.
+The selected batch must contain one complete stage of at most 10,000 events.
+The SDK must find a single complete generation with exactly those rows.
+
+One Worker prepares a private file of at most 64 MiB. The catalog reserves
+its exact name, size and digest before upload. A second Worker opens the
+original object versions for the candidate manifest, transaction and data,
+and compares every event against the committed stage. A missing response
+leaves the operation unconfirmed. Reissuing a storage write could create a
+second object version and is blocked.
+
+After the original deadline, the Worker waits for any local SDK call to finish
+and discards the expired plan's private spill. It releases the memory grant and
+catalog lease only after local cleanup succeeds. This leaves remote versions
+and the durable operation status unchanged. Local cleanup cannot authorize
+publication or another upload.
+
+The catalog requires a joined local retirement before the version 3 switch.
+It locks the original head and checks for later batches across every stream
+on that base. A pending event write on the same base also blocks the switch,
+including a write whose shard has reached storage but whose source checkpoint
+is still pending. A writer cannot start publication with a superseded base.
+Ordinary `COMPACT`, history exports and checkpoint reads do not schedule
+this private operation. A successful export alone gives no publication rights.
+
+To inspect the version 3 transaction, use the official Lance Python SDK
+15.0.0 and call `dataset.read_transaction(3)`. The update should reference
+version 2 and identify the compacted shard. The Java 0.39.0 SDK can scan
+the rows but cannot decode this transaction’s MemWAL compaction marker.
+
+### Freeze a committed event batch for training
+
+This private API requires both roles to have the independent S3 history
+proof. Enable the Coordinator's Dataset lifecycle with `indexing.enabled`,
+configure a positive `coordinator.training-dataset.source-read.max-bytes-per-task`,
+and install the current Worker mTLS file-custody roster. The tenant must be
+active. The selected S3 object versions need Object Lock in COMPLIANCE mode
+through the requested retention deadline. Bucket versioning alone is insufficient.
+
+1. Call `client.trainingDatasets().retainedHistorySource("orders_stream")`
+   or `GET /v1/training-datasets/retained-history/sources/orders_stream`.
+   The caller needs table read and metadata access. Keep the returned
+   `originalCommitExecutionId` and `baseSnapshotId` together. Discovery selects
+   the latest committed receipt for the current tenant and stream generation.
+   While the next batch awaits confirmation, readers still see the previous
+   commit. A stream with only pending work or a missing history role gives no
+   source. A replacement stream cannot inherit the previous generation's receipt.
+2. Call `enrollRetainedHistory(id, executionId, definition, timeout)` with
+   a new Dataset version ID and a single-source `SNAPSHOT` definition.
+   Use the returned table and decimal base snapshot in `source_snapshots`.
+   The Coordinator checks the original journal receipt, source privileges
+   and Dataset creation privileges. It derives the shard selection itself.
+   Save the returned manifest and retention deadline. An identical request
+   by the same owner can reopen that version. A different commit requires
+   a new version.
+3. Call `exportHistoryStageArrowIpc(version, Optional.empty(), draft, timeout)`.
+   Commit the draft and returned completed checkpoint together only after
+   the call succeeds. On failure discard the draft and reuse the same
+   stage start. Call `nextHistoryStage(version, completed, timeout)` and
+   pass its returned start to the next export. Empty means the sealed
+   manifest has ended.
+
+The HTTP version path is
+`/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/retained-history`.
+POST an object containing `originalCommitExecutionId` and `definition` there.
+POST `manifestSha256` and `checkpointToken` to its `/open-stage` or
+`/next-stage` subpath. Only the first open accepts a null checkpoint.
+The open response contains `read`, `checkpointToken` and `indexProgress`. Use the exact
+Flight ticket, check terminal query success and close the lease with
+`DELETE /v1/training-datasets/reads/{readId}`. A completed token retains
+the same plan and member, with position −1 and the exhausted bit set.
+The Java and Python clients handle the ticket, terminal status and lease close.
+JDBC exposes the same reader through `PangrovaConnection.trainingDatasets()`.
+The [CLI history commands](../getting-started/clients/cli.md#read-a-frozen-event-history)
+export a complete stage and report the next start in the same receipt.
+
+After a successful stage export, use Java or JDBC `candidate.indexProgress()`,
+Python `candidate.index_progress` or the CLI receipt's `indexProgress` to
+inspect the frozen MemWAL index. HTTP callers must complete the Flight read,
+check query success and release the lease before saving this observation.
+
+| Field | Meaning for this stage |
+|---|---|
+| `baseVersion` | Accepted Lance base version, currently 2 |
+| `shardScopeSha256` | Opaque shard identity scoped to the tenant, table generation and event store |
+| `shardVersion`, `writerEpoch` | Exact shard manifest version and writer epoch from the committed publication |
+| `indexedSstables` | Number of frozen SSTables with a retained manifest, both primary-key B-tree files and a Bloom filter |
+| `physicalCohortSha256` | Digest of the immutable physical dependencies for that observation |
+
+Compare shard versions only when the shard scope matches. The same stage
+replays its original observation after later commits. Several stages can
+share an SSTable, so adding their counts overstates coverage. This receipt
+does not measure live index lag, source offsets or background compaction.
+The range export checks the selected base for every stage. Use single-stage
+export to inspect individual index receipts.
+
+For Python, install the Arrow extra. Use an authenticated `Client` with the
+Worker Flight credentials. The following example accepts a Dataset definition
+for the selected source and a writable binary draft from your application.
+
+```python
+from pangrova.dataset_history import (
+    enroll_retained_history, export_history_stage_arrow_ipc,
+    next_history_stage, retained_history_source,
+)
+
+source = retained_history_source(client, "orders_stream")
+table = f"{source.catalog}.{source.schema}.{source.table}"
+definition["source_snapshots"] = {table: str(source.base_snapshot_id)}
+history = enroll_retained_history(
+    client, source.catalog, source.schema, "orders_frozen", 1,
+    source.original_commit_execution_id, definition, timeout=90,
+)
+candidate = export_history_stage_arrow_ipc(client, history, draft, timeout=90)
+# Atomically commit the draft and candidate.checkpoint in your application.
+# After that commit, discover the next stage of the same publication.
+start = next_history_stage(client, history, candidate.checkpoint, timeout=90)
+```
+
+Stop when `start` is `None`. Otherwise pass `start=start` and a fresh draft
+to the next export. On failure discard that draft and retain the input start.
+To reopen the version later, reuse the original execution ID and definition
+including the retention deadline. Rediscovering the stream may select a newer
+commit.
+
+Each publication selects one committed batch. Later ingestion cannot change
+that selection. Ordinary snapshot reads and unpinned SQL scans do not grant
+access to a retained event version.
 
 ### ALTER STREAM
 
@@ -157,6 +518,21 @@ before constructing any decoder. A factory returns one thread-safe decoder
 whose `formatId()` matches its identifier. Duplicate IDs, incompatible versions,
 and mismatched decoder identifiers fail startup.
 
+For schema-bearing Debezium JSON, source-declared primitive `float` and `double`
+use the original binary floating-point domain (32-bit and 64-bit respectively).
+Logical Decimal and schema-less JSON numbers retain their decimal values and
+scale. Canal FlatMessage JDBC REAL and DOUBLE similarly restore the declared
+32-bit and 64-bit source domains; JDBC FLOAT alone does not prove a binary
+width and retains its exact decimal-text representation. Canal FlatMessage JDBC
+BIT represents an unsigned integer, even for BIT(1); values above signed BIGINT
+can be written exactly to DECIMAL(20,0). When appending to Iceberg or Paimon, a binary floating-point input to
+`DECIMAL(p,s)` is accepted only when its exact value fits both the declared
+precision and scale. For example, binary `0.5` fits `DECIMAL(10,2)`;
+binary `0.1` does not. If rounding is intended, provide an explicitly
+converted decimal value from the source. Distinct map keys must remain
+distinct after destination conversion. A rejected value fails its staged
+range without publishing the target or acknowledging its offsets.
+
 DDL persists the requested state on the accepting coordinator. Only the elected
 maintenance coordinator starts pipelines; it reconciles changes accepted by other
 coordinators every five seconds. This interval is not a stop/publication guarantee
@@ -182,11 +558,27 @@ DESCRIBE STREAM clickstream_ingest;
 ```
 
 Both commands report tenant-visible stream identity, target table, source
-format, lifecycle state and creation time. `DESCRIBE STREAM` also includes the
-source provider and last update time, with the same declared schema for an
-empty result. Provider configuration, stream configuration and runtime
-diagnostic details remain private; lifecycle `FAILED` is the public failure
-state.
+format, lifecycle state and creation time. `DESCRIBE STREAM` also returns
+`source_provider`, `updated_at`, `target_kind` and `event_worker_capacity`.
+An empty result has the same columns. Provider settings, credentials and
+runtime diagnostics stay private.
+
+For a running `EVENT_TABLE` stream, `event_worker_capacity` samples the
+maintenance leader's current CDC placement check for this tenant. The
+observation reserves no resources. Placement is checked again at dispatch.
+
+| Value | Meaning |
+|---|---|
+| `AVAILABLE` | At least one eligible CDC Worker can fit the event task memory grant. |
+| `BACKPRESSURED` | No eligible Worker fits. The next maintenance visit checks capacity again. |
+| `DISABLED` | The maintenance leader lacks Worker dispatch or the event I/O grants. |
+| `UNOBSERVED` | This Coordinator cannot confirm local maintenance leadership and capacity. |
+| `INACTIVE` | The event stream is outside the running state. |
+| `NOT_APPLICABLE` | The target kind is `BUSINESS_ROWS`. |
+
+Capacity does not establish publication success, index coverage or Kafka
+progress. Java `catalogMetadata().describeStream(name, timeout)` and Python
+`client.describe_stream(name)` expose the same fields through Flight.
 
 ---
 
@@ -253,8 +645,8 @@ zero lag would mean "always running", which the scheduler does not offer.
 | Mode | Kernel mode | Behavior |
 | --- | --- | --- |
 | omitted, `SNAPSHOT`, or `FULL` | `FULL` | Every refresh recomputes the full definition. Creation bootstraps a full generation. |
-| `AUTO` or `INCREMENTAL` | `INCREMENTAL` | Every refresh must apply a proven change set. The definition must be eligible and the source connector must prove a supported mode (append-only or partition replacement). Creation bootstraps the base full generation. |
-| `CDC` | — | Not implemented; the statement is rejected. |
+| `AUTO` or `INCREMENTAL` | `INCREMENTAL` | Every refresh must apply a proven change set. The definition must be eligible and the source connector must prove a supported mode (append-only, partition replacement, or exact Iceberg aggregate affected-key / snapshot CDC). Creation bootstraps the base full generation. |
+| `CDC` | `INCREMENTAL` | Pins the snapshot CDC strategy. Supported for the same qualifying single-source Iceberg grouping aggregate as `AFFECTED_KEY`; it is a snapshot change proof of final state, not an event stream. |
 
 An incremental object never falls back to a full recomputation. If the
 definition or connector cannot prove an incremental change set, creation and
@@ -270,11 +662,11 @@ definition is rejected at creation when it requests `AUTO` or `INCREMENTAL`.
 
 | Value | Behavior |
 | --- | --- |
-| omitted or `AUTO` | The kernel selects the first registered strategy the planned definition supports, preferring partition replacement for partition-aligned sources. |
+| omitted or `AUTO` | The kernel selects the first registered strategy the planned definition supports, preferring partition replacement for partition-aligned sources, then append-only, affected-key and snapshot CDC. |
 | `APPEND_ONLY` | Pins append-only merge. The definition must be a single-source projection/filter whose connector can prove an append-only change set. |
 | `PARTITION_REPLACE` | Pins partition replacement. The source connector must expose identity partitions and the definition must project every partition column directly. A single-table grouping aggregate is accepted when every partition column is a grouping key. |
-| `AFFECTED_KEY` | Parsed and mapped to the kernel strategy, but rejected until the deployment registers it. |
-| `CDC` | Rejected. |
+| `AFFECTED_KEY` | Pins affected-key recomputation. Requires a single-source directly grouped aggregate over an Iceberg table on an official JDBC catalog with local HadoopFileIO, required identifier fields declared by `PRIMARY KEY`, and bounded primitive source columns. The connector proves the exact changed key membership. |
+| `CDC` | Pins snapshot CDC recomputation over the same qualified Iceberg grouping aggregate, comparing the exact retained snapshot interval and recomputing changed groups. `REFRESH_MODE = CDC` selects this strategy. |
 
 `PARTITION_REPLACE` replaces only the partitions whose data or delete files
 changed in the interval, including deletes and file rewrites that an append-only
@@ -333,25 +725,33 @@ WHERE status = 'completed';
 ```
 
 `AUTO` proves append-only change sets for a single-source projection/filter
-definition, and partition replacement for a partition-aligned projection or
-grouping aggregate. Joins, unions, windows, and connectors without a matching
-proof are rejected rather than silently recomputed.
+definition, partition replacement for a partition-aligned projection or
+grouping aggregate, and affected-key or snapshot-CDC membership for a
+single-source grouping aggregate over a qualified Iceberg table. Joins, unions,
+windows, and connectors or source declarations without a matching proof are
+rejected rather than silently recomputed.
 
-**With CDC refresh mode (not implemented):**
+**With snapshot CDC refresh mode:**
 
 ```sql
-CREATE DYNAMIC TABLE prod.analytics.user_order_snapshot
+CREATE DYNAMIC TABLE prod.analytics.order_totals
 TARGET_LAG = 'PT5M'
 REFRESH_MODE = CDC
 AS
-SELECT u.user_id, u.name, COUNT(o.order_id) AS lifetime_orders
-FROM prod.analytics.users u
-LEFT JOIN prod.analytics.orders o ON u.user_id = o.user_id
-GROUP BY u.user_id, u.name;
+SELECT customer_id, SUM(amount) AS total_amount
+FROM prod.analytics.orders
+GROUP BY customer_id;
 ```
 
-This statement is rejected with an unsupported-operation error until CDC
-materialization is implemented.
+`REFRESH_MODE = CDC` maps to `INCREMENTAL_CDC` and requires
+`INCREMENTAL_STRATEGY = CDC` when a strategy is also written. The source table
+must declare required identifier fields (for example
+`PRIMARY KEY (order_id) NOT ENFORCED`), use supported primitive scalar
+columns, and live on an official JDBC Iceberg catalog with local HadoopFileIO.
+Each refresh compares the exact retained base and target snapshots, copies
+unchanged groups from the base generation, and recomputes changed groups from
+the target snapshot. The published table contains final-state aggregates, not
+an ordered CDC event log.
 
 ### ALTER DYNAMIC TABLE
 
@@ -411,6 +811,14 @@ head revision; recovery cannot leave a partially applied configuration.
 ```sql
 ALTER DYNAMIC TABLE prod.analytics.daily_revenue_summary REFRESH;
 ```
+
+For a dynamic table pinned to `APPEND_ONLY` or `PARTITION_REPLACE`, a manual
+refresh can return the existing generation without starting a new attempt.
+This requires the current single source to match the published snapshot,
+schema, and policy under the original definition and authorized context.
+Retrying the same command returns its original generation. If exact
+observation is unavailable or the source changed, the normal refresh path
+runs. This shortcut does not apply to scheduled or full refreshes.
 
 **SET TARGET_LAG:** A target is a positive ISO-8601 duration in whole milliseconds, up to 365 days.
 Setting the same target leaves the deadline and current claim unchanged. Changing the target

@@ -20,14 +20,14 @@ public record PlanExecutionFactoryContext(
         Consumer<String> writeCompleteCallback,
         BiFunction<String, QuerySession, String> explainCompiler,
         org.pangrova.metadata.catalog.registry.CatalogRegistry catalogRegistry,
-        org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
+        org.pangrova.coordinator.generation.port.GeneratedValueOperations
                 generatedValueMaterialization,
         org.pangrova.coordinator.file.importing.StageImportWriteAdmission stageWrites) {
     /** Legacy assemblies retain the ordinary fail-closed managed FILE guard. */
     public PlanExecutionFactoryContext(NativeDmlCompileFunction dmlDispatch,
             Consumer<String> writeCompleteCallback, BiFunction<String, QuerySession, String> explainCompiler,
             org.pangrova.metadata.catalog.registry.CatalogRegistry catalogRegistry,
-            org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
+            org.pangrova.coordinator.generation.port.GeneratedValueOperations
                     generatedValueMaterialization) {
         this(dmlDispatch, writeCompleteCallback, explainCompiler, catalogRegistry, generatedValueMaterialization, null);
     }

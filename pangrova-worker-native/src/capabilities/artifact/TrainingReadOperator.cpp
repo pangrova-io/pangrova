@@ -8,12 +8,15 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/artifact/TabularExportWriter.h"
-#include "capabilities/artifact/VerifiedTabularRangeReader.h"
+#include "engine/resource/VerifiedTabularRangeReader.h"
 #include "capabilities/capability/FunctionContractEncoding.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
+#include "engine/columnar/ColumnarImportLayout.h"
 #include "engine/memory/ColumnarMemoryPool.h"
+#include "engine/memory/ArrowMemoryResource.h"
+#include "engine/observability/ColumnarReadMetrics.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/velox/plan/CanonicalPlanSchema.h"
@@ -67,12 +70,11 @@ void validate(const protocol::v2::TrainingReadDetail& read,
           read.output_schema().SerializeAsString());
 
   require(!read.has_storage_authority() ||
-      (read.storage_authority().has_catalog() && !context.storage_binding.empty() &&
-       read.storage_authority().require_s3_version() ==
-           read.storage_authority().root_uri().starts_with("s3://") &&
-       (read.storage_authority().exact_revision_scope_sha256().empty() ||
-        (read.storage_authority().require_s3_version() &&
-         read.storage_authority().exact_revision_scope_sha256().size() == 32))));
+      (read.storage_authority().has_catalog() && !context.storage_binding.empty()));
+  const auto provider = read.has_storage_authority()
+      ? resource::qualifiedArtifactProvider(read.storage_authority())
+      : ExactObjectRevisionRef::PROVIDER_UNSPECIFIED;
+  const bool oss = provider == ExactObjectRevisionRef::PROVIDER_OSS;
   const auto expected = read.range_stop() - read.range_start();
   uint64_t bytes = 0, rows = 0;
   std::unordered_set<std::string> object_ids, source_ids;
@@ -81,7 +83,17 @@ void validate(const protocol::v2::TrainingReadDetail& read,
   for (int i = 0; i < read.object_ranges_size(); ++i) {
     const auto& range = read.object_ranges(i);
     const auto& object = range.object();
-    resource::requireTypedArtifactRevision(read.storage_authority(), object);
+    resource::requireQualifiedArtifactRevision(read.storage_authority(), object);
+    const bool valid_version = [&] {
+      if (oss) return object.size_bytes() <= (64ULL << 20);
+      if (provider == ExactObjectRevisionRef::PROVIDER_UNSPECIFIED) return object.s3_version_id().empty();
+      return provider == ExactObjectRevisionRef::PROVIDER_S3 &&
+          object.opaque_uri().starts_with("s3://") && !blank(object.s3_version_id()) &&
+          object.size_bytes() <= (64ULL << 20) &&
+          object.s3_version_id() != "null" && object.s3_version_id().size() <= 1024 &&
+          std::none_of(object.s3_version_id().begin(), object.s3_version_id().end(),
+              [](unsigned char value) { return std::iscntrl(value); });
+    }();
     const bool same_source = i > 0 && object.source_object_id() == current_source;
     require(range.has_object() && !unknown(range) && !unknown(object) &&
         !blank(object.object_id()) && object_ids.emplace(object.object_id()).second &&
@@ -94,14 +106,7 @@ void validate(const protocol::v2::TrainingReadDetail& read,
         object.has_checksum() && !unknown(object.checksum()) &&
         object.checksum().algorithm() == Checksum::ALGORITHM_SHA256 &&
         object.checksum().digest().size() == 32 &&
-        (object.s3_version_id().empty() ?
-            (!read.has_storage_authority() || !read.storage_authority().require_s3_version()) :
-            (read.has_storage_authority() && read.storage_authority().require_s3_version() &&
-             object.opaque_uri().starts_with("s3://") && !blank(object.s3_version_id()) &&
-             object.size_bytes() <= (64ULL << 20) &&
-             object.s3_version_id() != "null" && object.s3_version_id().size() <= 1024 &&
-             std::none_of(object.s3_version_id().begin(), object.s3_version_id().end(),
-                 [](unsigned char value) { return std::iscntrl(value); }))) &&
+        valid_version &&
         object.size_bytes() > 0 && object.size_bytes() <= context.max_object_bytes - bytes &&
         range.start_row() <= range.stop_row() && range.stop_row() <= object.row_count() &&
         range.stop_row() - range.start_row() <= expected - rows &&
@@ -142,7 +147,14 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
         release();
         return nullptr;
       }
-      auto batch = memory::retainColumnarBatch(*result, pool_);
+      // The verified reader may return a slice of an immutable IPC batch.
+      // Velox's Arrow importer requires zero-based layouts, including nested
+      // children. Reuse the task-owned layout bridge before transferring it.
+      columnar::ColumnarImportUsage usage;
+      auto normalized = columnar::normalizeImportLayout(**result, pool_, usage);
+      observability::recordColumnarReadUsage(usage.copiedBytes, usage.allocatedOffsetBytes);
+      if (!normalized.ok()) throw std::runtime_error("Invalid training range Arrow layout");
+      auto batch = memory::retainColumnarBatch(*normalized, pool_);
       auto vector = velox::importArrowRecordBatch(*batch, operatorCtx_->pool());
       auto bound = std::dynamic_pointer_cast<facebook::velox::RowVector>(
           velox::bindCanonicalVectorNames(vector, node_->outputType()));
@@ -171,23 +183,24 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
   void prepare() {
     const auto& detail = node_->detail();
     const auto& context = node_->context();
-    auto& cache = ImmutableArtifactCache::instance();
+    auto& cache = resource::ImmutableArtifactCache::instance();
+    pool_ = std::make_shared<memory::ColumnarMemoryPool>(operatorCtx_->pool()->shared_from_this());
+    memory::ArrowMemoryResource scratch(*pool_);
     uint64_t remaining = context.max_object_bytes;
-    std::vector<TabularRangeFile> objects;
+    std::vector<resource::TabularRangeFile> objects;
     for (const auto& range : detail.object_ranges()) {
       if (stopped()) throw std::runtime_error("Training range stopped");
       const auto& object = range.object();
       auto materialized = cache.materialize(object, remaining, context.read_budget,
           context.storage_binding, detail.has_storage_authority() ?
               detail.storage_authority().SerializeAsString() : std::string{},
-          [this] { return stopped(); });
+          [this] { return stopped(); }, &scratch);
       remaining -= object.size_bytes();
       require(materialized.size_bytes == object.size_bytes());
       objects.push_back({materialized.local_path, object.size_bytes(),
           object.checksum().digest(), object.row_count(), range.start_row(), range.stop_row()});
       leases_.push_back(std::move(materialized));
     }
-    pool_ = std::make_shared<memory::ColumnarMemoryPool>(operatorCtx_->pool()->shared_from_this());
     const auto fields = velox::schema::fields(detail.source_schema());
     std::vector<int> required;
     for (size_t column = 0; column < fields.size(); ++column) {
@@ -195,7 +208,7 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
         required.push_back(static_cast<int>(column));
       }
     }
-    auto result = VerifiedTabularRangeReader::open(std::move(objects),
+    auto result = resource::VerifiedTabularRangeReader::open(std::move(objects),
         tabularExportPhysicalSchema(node_->sourceType(), operatorCtx_->pool()),
         {detail.projection().begin(), detail.projection().end()},
         detail.range_stop() - detail.range_start(), context.max_object_bytes,
@@ -211,9 +224,9 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
   }
 
   const std::shared_ptr<const TrainingReadNode> node_;
-  std::vector<MaterializedArtifact> leases_;
+  std::vector<resource::MaterializedArtifact> leases_;
   std::shared_ptr<memory::ColumnarMemoryPool> pool_;
-  std::unique_ptr<VerifiedTabularRangeReader> reader_;
+  std::unique_ptr<resource::VerifiedTabularRangeReader> reader_;
   bool finished_{false};
 };
 

@@ -3,7 +3,10 @@
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-patch_file="$script_dir/../patches/velox-function-metadata-snapshot.patch"
+patch_dir="$(mktemp -d "${TMPDIR:-/tmp}/pangrova-velox-patch.XXXXXXXX")"
+trap 'rm -f "$patch_dir/runtime.patch"; rmdir "$patch_dir"' EXIT
+patch_file="$patch_dir/runtime.patch"
+"${PANGROVA_FUNCTION_PYTHON:-python3}" "$script_dir/materialize-velox-patch.py" "$patch_file"
 pinned_commit=3da0390118fa4b0addbfbdeb03f438ec1b1237a6
 proof_version=pangrova-function-provenance-v2
 contract_tools="$script_dir/../../pangrova-protocol/tools/function-contracts"
@@ -315,6 +318,14 @@ done
 
 matches_blob() {
   local file="$1" expected="$2"
+  [[ ! -L "$source_dir/$file" ]] || return 1
+  if [[ "$expected" != ABSENT ]]; then
+    if [[ "$file" == scripts/setup-macos.sh ]]; then
+      [[ -x "$source_dir/$file" ]] || return 1
+    else
+      [[ ! -x "$source_dir/$file" ]] || return 1
+    fi
+  fi
   if [[ "$expected" == ABSENT ]]; then
     [[ ! -e "$source_dir/$file" ]]
   else
@@ -515,6 +526,11 @@ index 919d2c7..5a691d8 100644
 PANGROVA_PREVIOUS_UPGRADE
 }
 
+apply_s3_changes() {
+  git -C "$source_dir" apply --unidiff-zero --check --include="$s3_sources/*" "$patch_file"
+  git -C "$source_dir" apply --unidiff-zero --include="$s3_sources/*" "$patch_file"
+}
+
 case "$action" in
   apply)
     if has_blobs base; then
@@ -523,13 +539,13 @@ case "$action" in
     elif has_blobs prior; then
       prior_upgrade_patch | git -C "$source_dir" apply --unidiff-zero --check
       prior_upgrade_patch | git -C "$source_dir" apply --unidiff-zero
-      git -C "$source_dir" apply --unidiff-zero --include="$s3_sources/*" "$patch_file"
+      apply_s3_changes
     elif has_blobs previous; then
       previous_upgrade_patch | git -C "$source_dir" apply --unidiff-zero --check
       previous_upgrade_patch | git -C "$source_dir" apply --unidiff-zero
-      git -C "$source_dir" apply --unidiff-zero --include="$s3_sources/*" "$patch_file"
+      apply_s3_changes
     elif has_blobs before_s3_stats; then
-      git -C "$source_dir" apply --unidiff-zero --include="$s3_sources/*" "$patch_file"
+      apply_s3_changes
     elif ! has_blobs patched; then
       die "Unsupported partial SDK patch or unreviewed drift; use the exact pinned base or reviewed source checkpoint"
     fi

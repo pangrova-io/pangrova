@@ -34,13 +34,21 @@ final class PaimonExactSourceFileContract {
                         .setPaimon(paimon).setPhysicalFileScan(scan).build())) {
             throw unsupported();
         }
+        if (PaimonMowExactSourceFileContract.isMow(split)) {
+            PaimonMowExactSourceFileContract.require(split, revision);
+            return;
+        }
         requireScan(scan);
-        requireAppend(split, paimon);
-        requireSingleFile(split, scan, paimon.getLsmLevels(0));
-        requirePartitions(split);
+        if (PaimonMergeExactSourceFileContract.isMerge(split)) {
+            PaimonMergeExactSourceFileContract.require(split, revision);
+        } else {
+            requireAppend(split, paimon);
+            requireSingleFile(split, scan, paimon.getLsmLevels(0));
+            requirePartitions(split);
+        }
     }
 
-    private static void requireScan(PhysicalFileScanDetail scan) {
+    static void requireScan(PhysicalFileScanDetail scan) {
         if (scan.getPhysicalRows() < 0 || scan.getFileSchemaId() < 0
                 || !scan.equals(PhysicalFileScanDetail.newBuilder().setPhysicalRows(scan.getPhysicalRows())
                         .setRowStart(0).setRowEnd(scan.getPhysicalRows()).setFileSchemaId(scan.getFileSchemaId())

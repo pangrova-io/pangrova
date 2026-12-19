@@ -1,5 +1,8 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
+import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.container.AsyncResponse;
+import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
@@ -9,28 +12,99 @@ import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
+import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService.SourceVersion;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService.VersionDescription;
 
+import java.lang.reflect.Proxy;
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TrainingDatasetsResourceTest {
+
+    @Test
+    void mergeRequiresOnlyTheOriginalManifest() {
+        var request = JsonMapperFactory.create().createObjectNode().put("manifestSha256", "a".repeat(64));
+        assertThat(TrainingDatasetsResource.requestManifest(request)).isEqualTo("a".repeat(64));
+        assertThatThrownBy(() -> TrainingDatasetsResource.requestManifest(null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetsResource.requestManifest(request.deepCopy().put("workerId", "other")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetsResource.requestManifest(request.deepCopy().put("manifestSha256", "x")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static final String BODY = """
             {"catalog":"lake","schema":"training","name":"samples","version":1,
              "manifestSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
              "split":"all","epoch":0,"orderVersion":"artifact-manifest-order-v1",
              "start":0,"stop":3,"columns":["label","id"]}
             """;
+
+    @Test
+    void retainedBlobWindowAcceptsOnlyBoundedExactDatasetRequests() throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var hash = "a".repeat(64);
+        var request = """
+                {"manifestSha256":"%s","column":"media","rowId":7,"offset":0,"length":65536}
+                """.formatted(hash);
+        var scope = TrainingDatasetsResource.parseBlobWindow(mapper.readTree(request));
+        assertThat(scope.manifestSha256()).isEqualTo(hash);
+        assertThat(scope.window().rowId()).isEqualTo(7);
+        assertThat(scope.window().length()).isEqualTo(65536);
+        for (String invalid : List.of(request.replace("65536", "65537"),
+                request.replace("65536", "0.5"), request.replace(":7", ":-7"),
+                request.replace("\"offset\":0", "\"offset\":9223372036854775807"),
+                request.replace("column", "unknown"), request.replace(hash, "latest"))) {
+            assertThatThrownBy(() -> TrainingDatasetsResource.parseBlobWindow(mapper.readTree(invalid)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
+    void retainedBlobRestPreservesExactSourceAndDistinctBinaryEmptyAndNull() {
+        var request = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobWindow("media", 7, 0, 0);
+        var source = "a".repeat(64);
+        var manifest = "b".repeat(64);
+        var empty = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobPage(
+                0, com.google.protobuf.ByteString.EMPTY);
+        var bytes = com.google.protobuf.ByteString.copyFrom(new byte[] {0, (byte) 0xff});
+        var data = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobPage(2, bytes);
+        var withData = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobWindow("media", 7, 0, 2);
+        var nullCell = TrainingDatasetsResource.BlobWindowResponse.from(
+                new TrainingDatasetReadService.RetainedBlobWindow(manifest, request.response(source, Optional.empty())));
+        var emptyCell = TrainingDatasetsResource.BlobWindowResponse.from(
+                new TrainingDatasetReadService.RetainedBlobWindow(manifest, request.response(source, Optional.of(empty))));
+        var dataCell = TrainingDatasetsResource.BlobWindowResponse.from(
+                new TrainingDatasetReadService.RetainedBlobWindow(manifest, withData.response(source, Optional.of(data))));
+        var mapper = JsonMapperFactory.create();
+        com.fasterxml.jackson.databind.JsonNode json = mapper.valueToTree(dataCell);
+        assertThat(json.size()).isEqualTo(5);
+        assertThat(json.get("manifestSha256").textValue()).isEqualTo(manifest);
+        assertThat(json.get("sourceManifestSha256").textValue()).isEqualTo(source);
+        assertThat(json.get("isNull").booleanValue()).isFalse();
+        assertThat(json.get("sizeBytes").longValue()).isEqualTo(2);
+        assertThat(Base64.getDecoder().decode(json.get("dataBase64").textValue())).isEqualTo(bytes.toByteArray());
+        assertThat(nullCell.isNull()).isTrue();
+        assertThat(nullCell.sizeBytes()).isNull();
+        assertThat(nullCell.dataBase64()).isNull();
+        assertThat(emptyCell.isNull()).isFalse();
+        assertThat(emptyCell.sizeBytes()).isZero();
+        assertThat(emptyCell.dataBase64()).isEmpty();
+    }
 
     @Test
     void pageMetadataContainsOnlyExactGlobalRangeEchoAndBoundedCounters() throws Exception {
@@ -55,6 +129,263 @@ class TrainingDatasetsResourceTest {
     }
 
     @Test
+    void ordinarySnapshotDeadlineAtDeliveryRejectsAndClosesItsAcceptedLeaseOnlyOnce() {
+        var deadline = Instant.parse("2026-01-01T01:00:00Z");
+        var opened = snapshotReceipt(deadline);
+        for (boolean accepted : List.of(true, false)) {
+            var deliveries = new ArrayList<Object>();
+            var closes = new AtomicInteger();
+            TrainingDatasetsResource.resumeSnapshot(recordingResponse(deliveries, accepted), opened,
+                    Clock.fixed(deadline, ZoneOffset.UTC), closes::incrementAndGet);
+            assertThat(deliveries).singleElement().isInstanceOfSatisfying(WebApplicationException.class, rejected -> {
+                assertThat(rejected.getResponse().getStatus()).isEqualTo(Response.Status.CONFLICT.getStatusCode());
+                assertThat(rejected.getResponse().getEntity()).isNull();
+                assertThat(rejected.getResponse().getHeaderString("Cache-Control")).isEqualTo("no-store");
+            });
+            assertThat(closes).hasValue(1);
+        }
+    }
+
+    @Test
+    void liveOrdinarySnapshotDeliversOriginalReceiptOrClosesOnceIfAlreadyResumed() {
+        var deadline = Instant.parse("2026-01-01T01:00:00Z");
+        var opened = snapshotReceipt(deadline);
+        var clock = Clock.fixed(deadline.minusMillis(1), ZoneOffset.UTC);
+        for (boolean accepted : List.of(true, false)) {
+            var deliveries = new ArrayList<Object>();
+            var closes = new AtomicInteger();
+            TrainingDatasetsResource.resumeSnapshot(recordingResponse(deliveries, accepted), opened,
+                    clock, closes::incrementAndGet);
+            assertThat(deliveries).singleElement().isInstanceOfSatisfying(Response.class, response -> {
+                assertThat(response.getStatus()).isEqualTo(Response.Status.OK.getStatusCode());
+                assertThat(response.getHeaderString("Cache-Control")).isEqualTo("no-store");
+                assertThat(response.getEntity()).isSameAs(opened);
+            });
+            assertThat(closes).hasValue(accepted ? 0 : 1);
+        }
+    }
+
+    @Test
+    void expiredOrdinarySnapshotStillRejectsIfOriginalCloseCannotBeRecorded() {
+        var deadline = Instant.parse("2026-01-01T01:00:00Z");
+        var deliveries = new ArrayList<Object>();
+        var closes = new AtomicInteger();
+        var closeFailure = new IllegalStateException("Original close temporarily unavailable");
+        TrainingDatasetsResource.resumeSnapshot(recordingResponse(deliveries, true), snapshotReceipt(deadline),
+                Clock.fixed(deadline, ZoneOffset.UTC), () -> {
+                    closes.incrementAndGet();
+                    throw closeFailure;
+                });
+        assertThat(deliveries).singleElement().isInstanceOfSatisfying(WebApplicationException.class, error ->
+                assertThat(error.getSuppressed()).containsExactly(closeFailure));
+        assertThat(closes).hasValue(1);
+    }
+
+    @Test
+    void materializedRangeOnlyDeliversItsExactReceiptWhileItsIssuedLeaseIsLive() throws Exception {
+        var deadline = Instant.parse("2026-01-01T01:00:00Z");
+        var snapshot = snapshotReceipt(deadline);
+        var range = TrainingDatasetsResource.parseRange(JsonMapperFactory.create().readTree(BODY));
+        var opened = new TrainingDatasetReadService.OpenedRange(
+                range, snapshot.readId(), snapshot.resultEndpoint(), deadline.toEpochMilli());
+        assertOriginalDelivery(deadline, opened, "Training Dataset version is not readable",
+                (response, clock, close) -> TrainingDatasetsResource.resumeRange(response, opened, clock, close));
+    }
+
+    @Test
+    void eitherPhysicalPageRouteOnlyDeliversTheNestedSnapshotReceiptWhileItsIssuedLeaseIsLive() {
+        var deadline = Instant.parse("2026-01-01T01:00:00Z");
+        var token = new DatasetPhysicalSplitPlan.Checkpoint("b".repeat(64), "c".repeat(64), -1).token();
+        var scope = new TrainingDatasetReadService.PhysicalPageScope(
+                "lake", "training", "samples", 1, "d".repeat(64), List.of("id"), token, 128);
+        var opened = new TrainingDatasetReadService.OpenedPhysicalPage(snapshotReceipt(deadline), scope);
+        assertOriginalDelivery(deadline, opened, "Dataset snapshot version is not readable",
+                (response, clock, close) -> TrainingDatasetsResource.resumePhysicalPage(response, opened, clock, close));
+    }
+
+    @Test
+    void historyEnrollmentOnlyAcceptsAnOriginalCommitAndDefinition() throws Exception {
+        var body = JsonMapperFactory.create().createObjectNode().put("originalCommitExecutionId", "cdc-orders-1");
+        body.putObject("definition").put("read_strategy", "SNAPSHOT");
+        var enrollment = TrainingDatasetsResource.parseHistoryEnrollment(body);
+        assertThat(enrollment.executionId()).isEqualTo("cdc-orders-1");
+        assertThat(JsonMapperFactory.create().readTree(enrollment.definition())).isEqualTo(body.get("definition"));
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseHistoryEnrollment(body.deepCopy().put("shard", "x")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseHistoryEnrollment(body.put("originalCommitExecutionId",
+                " "))).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void intervalRequiresBothRequestedEndpointsAndNeverAcceptsStorageSelectors() {
+        var first = new TrainingDatasetsResource.HistorySource("orders", "lake", "db", "events", 2, "z");
+        var last = new TrainingDatasetsResource.HistorySource("orders", "lake", "db", "events", 2, "a");
+        var body = JsonMapperFactory.create().createObjectNode().put("lastExecutionId", "a");
+        assertThat(TrainingDatasetsResource.historyInterval(body).first()).isEmpty();
+        var interval = TrainingDatasetsResource.historyInterval(body.put("firstExecutionId", "z"));
+        var range = TrainingDatasetsResource.historyRange(interval, List.of(first, last));
+        assertThat(range.batchCount()).isEqualTo(2);
+        assertThat(range.batches()).extracting(TrainingDatasetsResource.HistoryBatch::ordinal).containsExactly(0, 1);
+        for (var unreadable : List.of(List.of(last, first), List.of(first), List.of(last),
+                List.<TrainingDatasetsResource.HistorySource>of())) {
+            assertThatThrownBy(() -> TrainingDatasetsResource.historyRange(interval, unreadable))
+                    .isInstanceOf(jakarta.ws.rs.NotFoundException.class);
+        }
+        assertThatThrownBy(() -> TrainingDatasetsResource.historyInterval(body.deepCopy().put("offset", 4)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetsResource.historyInterval(body.putNull("firstExecutionId")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void headSelectionOnlyUsesTheResolvedCheckpointAndItsOwnBase() throws Exception {
+        var source = new TrainingDatasetsResource.HistorySource("orders", "lake", "db", "events", 2, "commit-1");
+        var mapper = JsonMapperFactory.create();
+        var request = mapper.createObjectNode();
+        var definition = request.putObject("definition").put("read_strategy", "SNAPSHOT");
+        var enrolled = TrainingDatasetsResource.headEnrollment(request, source);
+        assertThat(enrolled.executionId()).isEqualTo("commit-1");
+        assertThat(mapper.readTree(enrolled.definition()).path("source_snapshots").path("lake.db.events").asText())
+                .isEqualTo("2");
+        assertThat(definition.has("source_snapshots")).isFalse();
+        var forged = request.deepCopy().put("originalCommitExecutionId", "another");
+        assertThatThrownBy(() -> TrainingDatasetsResource.headEnrollment(forged, source))
+                .isInstanceOf(IllegalArgumentException.class);
+        definition.putObject("source_snapshots").put("lake.db.events", "2");
+        assertThatThrownBy(() -> TrainingDatasetsResource.headEnrollment(request, source))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void historyStagesAreWholeAndOnlyCompletedStagesHaveSuccessors() {
+        var body = JsonMapperFactory.create().createObjectNode().put("manifestSha256", "a".repeat(64))
+                .putNull("checkpointToken");
+        var first = new DatasetPhysicalSplitPlan.Checkpoint("b".repeat(64), "c".repeat(64), -1);
+        assertThat(TrainingDatasetsResource.parseHistoryStage(body, false).checkpoint()).isEmpty();
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseHistoryStage(body, true))
+                .isInstanceOf(IllegalArgumentException.class);
+        body.put("checkpointToken", first.token());
+        assertThat(TrainingDatasetsResource.parseHistoryStage(body, false).checkpoint()).contains(first);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseHistoryStage(body, true))
+                .isInstanceOf(IllegalArgumentException.class);
+        var done = new DatasetPhysicalSplitPlan.Checkpoint(first.planSha256(), first.memberId(), -1, true);
+        body.put("checkpointToken", done.token());
+        assertThat(TrainingDatasetsResource.parseHistoryStage(body, true).checkpoint()).contains(done);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseHistoryStage(body, false))
+                .isInstanceOf(IllegalArgumentException.class);
+        body.put("checkpointToken", new DatasetPhysicalSplitPlan.Checkpoint(first.planSha256(), first.memberId(),
+                0).token());
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseHistoryStage(body, false))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void lostOrExpiredHistoryAdmissionClosesOnlyItsOriginalLease() {
+        var deadline = Instant.parse("2026-01-01T01:00:00Z");
+        var token = new DatasetPhysicalSplitPlan.Checkpoint("b".repeat(64), "c".repeat(64), -1).token();
+        var progress = new org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec.IndexProgress(
+                2, "d".repeat(64), 5, 2, 3, "e".repeat(64));
+        var receipt = new TrainingDatasetsResource.HistoryStage(snapshotReceipt(deadline), token, progress);
+        var serialized = JsonMapperFactory.create().valueToTree(receipt).path("indexProgress");
+        assertThat(serialized.size()).isEqualTo(6);
+        assertThat(serialized.path("indexedSstables").asInt()).isEqualTo(3);
+        assertOriginalDelivery(deadline, receipt, "Dataset snapshot version is not readable",
+                (response, clock, close) -> TrainingDatasetsResource.resumeHistoryStage(response, receipt, clock, close));
+    }
+
+    @FunctionalInterface
+    private interface ReceiptDelivery {
+        void resume(AsyncResponse response, Clock clock, Runnable close);
+    }
+
+    private static void assertOriginalDelivery(Instant deadline, Object opened, String conflict, ReceiptDelivery deliver) {
+        for (boolean accepted : List.of(true, false)) {
+            var deliveries = new ArrayList<Object>();
+            var closes = new AtomicInteger();
+            deliver.resume(recordingResponse(deliveries, accepted), Clock.fixed(deadline.minusMillis(1), ZoneOffset.UTC),
+                    closes::incrementAndGet);
+            assertThat(deliveries).singleElement().isInstanceOfSatisfying(Response.class, live -> {
+                assertThat(live.getStatus()).isEqualTo(Response.Status.OK.getStatusCode());
+                assertThat(live.getHeaderString("Cache-Control")).isEqualTo("no-store");
+                assertThat(live.getEntity()).isSameAs(opened);
+            });
+            assertThat(closes).hasValue(accepted ? 0 : 1);
+            deliveries.clear();
+            closes.set(0);
+            deliver.resume(recordingResponse(deliveries, accepted), Clock.fixed(deadline, ZoneOffset.UTC),
+                    closes::incrementAndGet);
+            assertThat(deliveries).singleElement().isInstanceOfSatisfying(WebApplicationException.class, expired -> {
+                assertThat(expired.getMessage()).isEqualTo(conflict);
+                assertThat(expired.getResponse().getStatus()).isEqualTo(Response.Status.CONFLICT.getStatusCode());
+                assertThat(expired.getResponse().getHeaderString("Cache-Control")).isEqualTo("no-store");
+                assertThat(expired.getResponse().getEntity()).isNull();
+            });
+            assertThat(closes).hasValue(1);
+        }
+    }
+
+    private static TrainingDatasetReadService.OpenedSnapshot snapshotReceipt(Instant deadline) {
+        return new TrainingDatasetReadService.OpenedSnapshot("a".repeat(64),
+                "3dfc4381-7e6b-4842-b637-47add7120d5e", new ResultEndpoint("localhost", 9090, "ticket", "grpc"),
+                deadline.toEpochMilli());
+    }
+
+    private static AsyncResponse recordingResponse(List<Object> deliveries, boolean accepted) {
+        return (AsyncResponse) Proxy.newProxyInstance(AsyncResponse.class.getClassLoader(),
+                new Class<?>[] {AsyncResponse.class}, (proxy, method, args) -> {
+                    if (!method.getName().equals("resume")) throw new AssertionError(method.getName());
+                    deliveries.add(args[0]);
+                    return accepted;
+                });
+    }
+
+    @Test
+    void privatePhysicalRoutesUseCanonicalImmutablePageIdentity() throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var manifest = "a".repeat(64);
+        var token = new org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan.Checkpoint(
+                "b".repeat(64), "c".repeat(64), 9).token();
+        var initial = mapper.createObjectNode().put("manifestSha256", manifest).putNull("checkpointToken");
+        assertThat(TrainingDatasetsResource.parsePhysical(initial, false).checkpoint()).isEmpty();
+        var page = mapper.createObjectNode().put("manifestSha256", manifest).put("checkpointToken", token)
+                .put("maxRows", 128);
+        var request = TrainingDatasetsResource.parsePhysical(page, true);
+        assertThat(request.checkpoint().orElseThrow().token()).isEqualTo(token);
+        assertThat(request.maxRows()).isEqualTo(128);
+        assertThat(request.columns()).isEmpty();
+        page.putArray("columns").add("media").add("id");
+        var projected = TrainingDatasetsResource.parsePhysical(page, true);
+        assertThat(projected.columns().orElseThrow()).containsExactly("media", "id");
+        var complete = new TrainingDatasetReadService.PhysicalMember(manifest, "b".repeat(64), null, true);
+        var response = mapper.readTree(mapper.writeValueAsBytes(complete));
+        assertThat(response.get("complete").asBoolean()).isTrue();
+        assertThat(response.get("checkpointToken").isNull()).isTrue();
+    }
+
+    @Test
+    void physicalMemberMetadataPageCarriesIndependentStartsAndContinuation() throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var manifest = "a".repeat(64);
+        var plan = "b".repeat(64);
+        var first = new org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan.Checkpoint(plan, "c".repeat(64), -1);
+        var second = new org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan.Checkpoint(plan, "d".repeat(64), -1);
+        var initial = mapper.createObjectNode().put("manifestSha256", manifest).putNull("after").put("limit", 2);
+        assertThat(TrainingDatasetsResource.parsePhysicalMembers(initial).after()).isEmpty();
+        var page = new TrainingDatasetReadService.PhysicalMemberPage(manifest, plan,
+                List.of(first.token(), second.token()), second.memberId());
+        var response = mapper.readTree(mapper.writeValueAsBytes(page));
+        assertThat(response.get("checkpointTokens")).isEqualTo(
+                mapper.valueToTree(List.of(first.token(), second.token())));
+        var request = initial.deepCopy();
+        request.putObject("after").put("planSha256", response.get("planSha256").asText())
+                .put("lastMemberId", response.get("nextMemberId").asText());
+        var continuation = TrainingDatasetsResource.parsePhysicalMembers(request);
+        assertThat(continuation.limit()).isEqualTo(2);
+        assertThat(continuation.after().orElseThrow().lastMemberId()).isEqualTo(second.memberId());
+        assertThat(continuation.after().orElseThrow().planSha256()).isEqualTo(plan);
+    }
+
+    @Test
     void versionMetadataOwnsImmutableColumnAndSplitSnapshots() {
         var columns = new java.util.ArrayList<>(java.util.List.of("id"));
         var counts = new java.util.HashMap<>(java.util.Map.of("all", 3L));
@@ -62,7 +393,7 @@ class TrainingDatasetsResourceTest {
         var sources = new ArrayList<>(List.of(source));
         var metadata = new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 1,
                 "PUBLISHED", "generation", "manifest", "schema", columns, counts,
-                "artifact-manifest-order-v1", 0, 1000, "job", "MATERIALIZED", "MATERIALIZED_RANGE", sources);
+                "artifact-manifest-order-v1", 0, 1000, "job", "MATERIALIZED", "MATERIALIZED_RANGE", sources, null);
         columns.clear();
         counts.clear();
         sources.clear();
@@ -83,6 +414,7 @@ class TrainingDatasetsResourceTest {
                  {"sourceId":"lance_schema.db.records","format":"LANCE","snapshot":"1"}]
                 """));
         assertThat(json.get("state").asText()).isEqualTo("DEFINED");
+        assertThat(json.has("arrowSchema")).isFalse();
         assertThat(json.get("manifestSha256").isNull()).isTrue();
         assertThat(json.get("splitRowCounts").isNull()).isTrue();
         assertThat(json.get("orderVersion").isNull()).isTrue();
@@ -92,11 +424,11 @@ class TrainingDatasetsResourceTest {
 
         assertThatThrownBy(() -> new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 7,
                 "DEFINED", null, null, "a".repeat(64), List.of("id"), null,
-                null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", null))
+                null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", null, null))
                 .isInstanceOf(NullPointerException.class);
         assertThatThrownBy(() -> new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 7,
                 "DEFINED", null, null, "a".repeat(64), List.of("id"), null,
-                null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", List.of()))
+                null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", List.of(), null))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 

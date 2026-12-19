@@ -24,7 +24,7 @@ import java.util.zip.GZIPOutputStream;
 
 /** One bounded SDK metadata decoder for private publication and retained-closure traversal. */
 final class IcebergPublicationMetadata {
-    private static final long MAX_METADATA_BYTES = 64L * 1024 * 1024;
+    static final long MAX_METADATA_BYTES = 64L * 1024 * 1024;
 
     private IcebergPublicationMetadata() {}
 

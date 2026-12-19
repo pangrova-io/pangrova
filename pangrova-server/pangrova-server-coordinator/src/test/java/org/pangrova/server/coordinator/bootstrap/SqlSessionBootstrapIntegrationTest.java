@@ -131,7 +131,7 @@ class SqlSessionBootstrapIntegrationTest extends ContainerTestBase {
             }
             assertThatThrownBy(() -> other.openSqlSession(request, "bootstrap-at-limit"))
                     .isInstanceOfSatisfying(PangrovaClientException.class,
-                            failure -> assertThat(failure.errorCode()).isEqualTo("SQL_SESSION_ACTIVE_QUOTA"));
+                            failure -> assertThat(failure.errorCode()).isEqualTo("SESSION_ACTIVE_QUOTA"));
             assertThat(other.openSqlSession(request, OPEN_KEY)).isEqualTo(original);
             other.closeSqlSession(extras.remove(0));
             extras.add(other.openSqlSession(request, "bootstrap-at-limit").sessionId());

@@ -88,7 +88,7 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
             wiring.startGovernance(buildAllModulesEnabled(), source, GovernanceBootstrapTestAuthority.bind(wiring, source));
             assertThat(wiring.getLineageEmitter()).isNotNull();
             assertThat(wiring.getWriteQualityGate()).isNotNull();
-            GovernanceBootstrapTestAuthority.assertMissingRunnerBlocks(wiring.getWriteQualityGate(), source);
+            GovernanceBootstrapTestAuthority.assertMissingRunnerBlocks(wiring.getWriteQualityGate().apply(null), source);
         }
     }
 

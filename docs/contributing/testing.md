@@ -68,6 +68,57 @@ Daily tests exclude native-required, routing-integration, performance and E2E.
 Full regression includes them but excludes native-runtime-owner selections,
 which run separately in isolated JVMs. Check actual counts and assumptions.
 
+### Independent-process suites
+
+The `e2e` suites under `…integration.e2e.speculation` launch real Coordinator,
+Worker and CLI JVMs from a frozen runtime stage instead of the test classpath, so
+they verify packaged classpaths, service discovery and the shipped JNI resource.
+CI stages that layout from the production image with
+`.pangrova/scripts/stage-production-regression-native.sh`, which requires Linux
+x86_64. Locally, build the same layout from this workstation with:
+
+```bash
+mkdir -p /tmp/pangrova-runtime
+.pangrova/scripts/stage-local-runtime.sh pangrova-worker-native/build /tmp/pangrova-runtime
+```
+
+The staging command packages the selected JNI library for both the Worker and
+the platform classifier. It verifies every staged copy of that platform resource
+before writing the manifest. With `--skip-maven`, all copies must already match.
+
+The script needs a Release CMake build directory and prints the three
+`-Dpangrova.e2e.local.*` properties that the suites require. Pass the AI fixture
+image ID and `-Dpangrova.e2e.excludedGroups=` as the other E2E suites do. The
+consumer re-verifies the frozen JAR manifest, the ordered role classpaths and
+that every staged JNI entry matches the Release library byte for byte, so a
+stale stage fails instead of testing old code.
+
+Published images and tagged archives use role-local plugins. Production regression
+freezes the Coordinator, Worker and Standalone classpaths and the three private
+plugin trees per role. The image digest, source revision, classifier and manifest
+must agree. The linked OSS suite freezes its separate classifier and plugin
+inventory independently. Local candidate settings cannot claim image provenance.
+
+Use a separate empty directory for a local run with isolated connectors. Staging
+copies each plugin and its dependencies into the role directory. Subsequent
+Maven builds can rewrite their outputs without changing the staged JARs.
+Create a new stage to exercise a newer build.
+
+```bash
+mkdir -p /tmp/pangrova-isolated-runtime
+.pangrova/scripts/stage-local-runtime.sh pangrova-worker-native/build \
+  /tmp/pangrova-isolated-runtime --isolated-connector-candidate
+```
+
+In addition to the three printed properties, set
+`-Dpangrova.e2e.local.isolated-connector-candidate=true`. The original stager
+qualifies the official independent Iceberg, Paimon and Lance module closures;
+the frozen manifest covers their role-local plugin JARs and the Standalone
+inventory. Independent Coordinator and Worker JVMs select their own verified
+plugin roots in their existing process configuration. This is an explicit
+local test candidate, not production qualification or image provenance; all
+existing capability and runtime checks still apply.
+
 ## 5. Reference checks and performance
 
 The current operator-fuzzer script generates DuckDB reference results; that
@@ -93,3 +144,28 @@ define actual selection. Do not infer coverage or performance gates from
 historical diagrams. Inspect the exact first failure and retain revision,
 test counts, skips, fixture versions, environmental limitations and measured
 results. Full qualification remains separate from the closest regression.
+
+### Reading a pull request run
+
+Start with **Validation result**. Its dependencies show which checks ran.
+Open **Select validation scope** to inspect the inputs. A failed, cancelled,
+missing or skipped required job blocks the result.
+
+| Change or failure | Where to look |
+|---|---|
+| Repository policy, doc references or behaviour | **Repository tooling checks** also runs dead-stub detection for runtime changes. |
+| Documentation or site changes | **Website publication and links** builds the site and checks TypeScript. Pages deployment uses the same build steps on `main`. |
+| Lance compatibility | The SDK job compares its checkout with the commit that passed both protocol descriptor checks. |
+| Native function catalogue | Open the platform's retained catalogue and capture receipt. CI compares the original export byte for byte with the recorded inventory after binding the reference to the current protocol. The packaged Worker handshake runs separately. |
+| CLI packaging or static analysis | JDK 17 runs the packaged CLI against a local HTTP session. Java static analysis checks positive and negative SpotBugs filter matches. |
+| Independent process tests | The production job runs each tagged selection in isolation and installs the tested Python 3.12 wheel for its SQL and Flight probes. |
+
+When adding an isolated test, apply `@Tag("native-runtime-owner")` to the
+specific method or to the entire class if all its tests require a separate
+process. Update the corresponding image or linked OSS selection and run
+`RegressionSelectionTest`. Keep the other methods in the ordinary reactor.
+
+JMH builds the base and candidate on one runner and can start as soon as the
+Iceberg dependency check passes. The TPC transport check waits for the CLI
+artifact. Scheduled measurements use dedicated hardware. For a manual run,
+select the default branch and configure `TPC_BENCHMARK_CONFIG_DIR` first.

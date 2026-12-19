@@ -95,6 +95,29 @@ class CoordinationFailureLifecycleTest {
             });
         } finally { fail.set(false); service.close(); }
     }
+    @Test void staleGrantCannotActivateLeadershipAfterAcquisition() {
+        var lease = new InMemoryDistributedLease();
+        var activated = new AtomicBoolean();
+        var backend = proxy(DistributedLease.class, lease, (name, call) -> {
+            if (name.equals("tryRenew")) {
+                var current = lease.currentHolder("coordinator_leader").orElseThrow();
+                lease.release("coordinator_leader", "node", current.epoch());
+                lease.tryAcquire("coordinator_leader", "replacement", Duration.ofSeconds(30)).orElseThrow();
+            }
+            return call.call();
+        });
+        var service = new HighAvailabilityCoordinationService(backend,
+                new org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore());
+        service.onFailover(id -> activated.set(true));
+        try {
+            assertThat(service.tryBecomeLeader("node")).isFalse();
+            assertThat(activated).isFalse();
+        } finally {
+            service.close();
+        }
+        assertThat(lease.currentHolder("coordinator_leader").orElseThrow().holderId()).isEqualTo("replacement");
+    }
+
     @Test void failedLeaderActivationReleasesGrantAndRollsBackStartup() {
         var lease = new InMemoryDistributedLease();
         var service = new HighAvailabilityCoordinationService(lease, new org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore());

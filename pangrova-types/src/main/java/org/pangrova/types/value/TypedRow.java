@@ -5,6 +5,7 @@ import org.pangrova.common.api.annotation.Experimental;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -128,6 +129,14 @@ public record TypedRow(Map<String, ColumnValue> values) {
         if (cv instanceof ColumnValue.DateValue d) return d.value();
         if (cv instanceof ColumnValue.NullValue) return null;
         throw typeMismatch(column, "Date", cv);
+    }
+
+    /** Returns the exact time of day, or null when the value is null. */
+    public LocalTime getTime(String column) {
+        ColumnValue cv = get(column);
+        if (cv instanceof ColumnValue.TimeValue time) return time.value();
+        if (cv instanceof ColumnValue.NullValue) return null;
+        throw typeMismatch(column, "Time", cv);
     }
 
     /** Returns a timestamp column value, or null when the value is null. */

@@ -1,6 +1,6 @@
 package org.pangrova.testing.testkit.result;
 
-import org.pangrova.testing.testkit.enums.ResultScalarType;
+import org.pangrova.testing.testkit.result.enums.ResultScalarType;
 
 import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.flight.FlightProducer;

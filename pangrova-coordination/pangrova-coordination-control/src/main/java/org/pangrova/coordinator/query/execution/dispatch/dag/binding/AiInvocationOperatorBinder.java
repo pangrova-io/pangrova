@@ -28,9 +28,6 @@ import org.pangrova.protocol.resource.ModelResourceEnvelopes;
 @Internal
 public final class AiInvocationOperatorBinder {
 
-    private static final String SERVICE_ID = "worker-local-governed-provider";
-    private static final String ROUTE_POLICY_VERSION = "exact-worker-inventory";
-
     private AiInvocationOperatorBinder() {}
 
     /** Builds a complete foreground-query binding. */
@@ -80,9 +77,9 @@ public final class AiInvocationOperatorBinder {
                 .setCapability(capability)
                 .setModel(ModelBinding.newBuilder()
                         .setModel(availability.getModel())
-                        .setServiceId(SERVICE_ID)
-                        .setRoutePolicyVersion(ROUTE_POLICY_VERSION)
                         .setOutputType(modelContract.getOutputType())
+                        .setBindingContractSha256(
+                                modelContract.getBindingContractSha256())
                         .setRequestLimits(ModelResourceEnvelopes.requestLimits(limits)))
                 .setResources(resources);
         // A model/version binding does not establish deterministic generation.

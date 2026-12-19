@@ -172,7 +172,10 @@ class DescribeRelationSdkIntegrationTest {
 
     private static QuerySession query() {
         return new QuerySession(UUID.randomUUID().toString(), Map.of("catalog", "lake", "schema", "db"),
-                READER, "tenant", Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                READER, "tenant", Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static PrivilegeGrant grant(Privilege privilege, String table, String column) {
