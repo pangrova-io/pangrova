@@ -292,6 +292,10 @@ public final class DdlExecutor {
             if (stmt instanceof org.pangrova.parser.api.ast.statement.ExternalTableStatement.Register register) {
                 catalogRegistry.tableControl().registrations().requireCreatableName(
                         ref.catalog(), ref.schema(), ref.table());
+                // Iceberg and Paimon own their SQL namespaces outside the source registration journal.
+                if (!metadata.listSchemaNames(session).contains(name.schema())) {
+                    throw new org.pangrova.connector.api.exception.SchemaNotFoundException(name.schema());
+                }
                 service.register(session, name, register.location(), register.version());
             } else {
                 service.unregister(session, name);

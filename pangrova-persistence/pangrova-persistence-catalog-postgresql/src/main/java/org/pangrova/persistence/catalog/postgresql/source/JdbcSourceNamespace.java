@@ -24,6 +24,21 @@ final class JdbcSourceNamespace {
 
     private JdbcSourceNamespace() {}
 
+    /** Install the tenant-scoped parent row under the caller's catalog guard and transaction. */
+    static boolean ensureSchema(Connection connection, SourceCatalogDeployment deployment,
+            String tenant, String schema) throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                INSERT INTO managed_source_schemas(catalog_name,catalog_incarnation,tenant_id,schema_name)
+                VALUES(?,?,?,?) ON CONFLICT (catalog_name,catalog_incarnation,tenant_id,schema_name) DO NOTHING
+                """)) {
+            statement.setString(1, deployment.catalog());
+            statement.setString(2, deployment.incarnation());
+            statement.setString(3, tenant);
+            statement.setString(4, schema);
+            return statement.executeUpdate() == 1;
+        }
+    }
+
     static void requireCurrent(Connection connection, SourceCatalogDeployment deployment, String datasetUri)
         throws SQLException {
         try (var statement = connection.prepareStatement("SELECT properties->>'warehouse' FROM catalog_definitions "

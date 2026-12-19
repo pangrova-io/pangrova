@@ -1759,11 +1759,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         text(schema);
         return transaction(connection -> {
             guard.requireCatalog(connection, tenant);
-            try (var statement = connection.prepareStatement("INSERT INTO managed_source_schemas VALUES(?,?,?,?) "
-                + "ON CONFLICT DO NOTHING")) {
-                bindNamespace(statement, tenant, schema);
-                return statement.executeUpdate() == 1;
-            }
+            return JdbcSourceNamespace.ensureSchema(connection, deployment, tenant, schema);
         });
     }
 

@@ -210,6 +210,9 @@ public final class JdbcExternalTableMetadata {
             requireOwner(c, intent, owner);
             requireRoute(c, intent);
             JdbcSourceNamespace.requireCurrentExternal(c, deployment, registration.datasetUri());
+            // The format owns CREATE SCHEMA. Project its checked SQL namespace only when the
+            // original verified registration commits, so a rejected registration leaves no parent.
+            JdbcSourceNamespace.ensureSchema(c, deployment, intent.key().tenant(), intent.key().table().schema());
             registrations.registerObserved(c, registration);
             requireOwner(c, intent, owner);
             return registration;

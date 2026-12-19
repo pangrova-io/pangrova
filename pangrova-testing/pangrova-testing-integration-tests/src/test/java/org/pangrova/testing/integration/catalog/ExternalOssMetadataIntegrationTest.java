@@ -104,7 +104,7 @@ class ExternalOssMetadataIntegrationTest {
         var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
                 descriptor.revision());
         var registry = registry(db, deployment);
-        registry.createSchema(TENANT, "db");
+        assertThat(registry.schemaExists(TENANT, "db")).isFalse();
         var route = CatalogStorageRoutingContract.externalOssMetadataRoute(descriptor.properties());
         var location = ObjectLocation.forRoot(JdbcExternalTableMetadata.PROFILE, StorageType.OSS, root,
                 route.endpoint(), route.region(), Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
@@ -129,6 +129,7 @@ class ExternalOssMetadataIntegrationTest {
                     root + "/" + paths.get(0), 7, location, budget, System.currentTimeMillis() + 30_000);
             var selected = registry.externalTableMetadata().observeAndRegister(intent, formatShape(format, paths),
                     owner);
+            assertThat(registry.schemaExists(TENANT, "db")).isTrue();
             assertThat(selected.datasetUri()).isEqualTo(root + "/events");
             assertThat(selected.version()).isEqualTo(7);
             assertInitialReads(wire, exactVersions);
