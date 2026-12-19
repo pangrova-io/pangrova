@@ -68,7 +68,11 @@ final class JournaledCdcRuntime implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(JournaledCdcRuntime.class);
     private static final Duration TASK_TIMEOUT = Duration.ofMinutes(5);
     private static final int RANGES_PER_TASK = 8;
-    private static final long TASK_NATIVE_BYTES = 256L * 1024 * 1024;
+    private static final StageResourceGrant TASK_RESOURCES = StageResourceGrant.newBuilder()
+            .setCpuSlots(1)
+            .setNativeMemoryBytes(256L * 1024 * 1024)
+            .setJvmHeapBytes(256L * 1024 * 1024)
+            .build();
     private static final int STREAM_PARALLELISM = 4;
     private static final long RECONCILE_INTERVAL_SECONDS = 5L;
     private static final long SHUTDOWN_TIMEOUT_MS = 30_000L;
@@ -335,7 +339,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
                 && workers != null && eventIoBudget.enabled()) {
             // Do not mint an execution owner or connector write during a transient capacity gap.
             // The next maintenance visit re-observes both the source and the live tenant pool.
-            int ready = workers.dispatcher().eligibleWorkers(state.tenantId(), TASK_NATIVE_BYTES);
+            int ready = workers.dispatcher().eligibleWorkers(state.tenantId(), TASK_RESOURCES);
             if (ready == 0) return false;
             taskLimit = Math.min(ready, taskLimit);
         }
@@ -456,11 +460,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
                 .setTenantId(state.tenantId())
                 .setPrincipal(state.creatorIdentity())
                 .build();
-        var grantBuilder = StageResourceGrant.newBuilder()
-                .setGrantId(anchor.executionId() + ":grant")
-                .setCpuSlots(1)
-                .setNativeMemoryBytes(TASK_NATIVE_BYTES)
-                .setJvmHeapBytes(256L * 1024 * 1024);
+        var grantBuilder = TASK_RESOURCES.toBuilder().setGrantId(anchor.executionId() + ":grant");
         if (events) eventIoBudget.apply(grantBuilder);
         StageResourceGrant grant = grantBuilder.build();
         // Observe the persisted scheduling hint after freezing the current checkpoint.

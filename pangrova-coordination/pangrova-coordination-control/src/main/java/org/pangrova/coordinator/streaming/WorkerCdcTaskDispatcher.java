@@ -7,6 +7,7 @@ import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.util.List;
@@ -79,8 +80,8 @@ public final class WorkerCdcTaskDispatcher implements CdcTaskDispatchPort {
     }
 
     /** Observe live tenant capacity before allocating a publication. Each actual placement rechecks it. */
-    public int eligibleWorkers(String tenantId, long fixedBytes) {
-        return selector.eligibleCdcWorkers(tenantId, fixedBytes);
+    public int eligibleWorkers(String tenantId, StageResourceGrant fixedGrant) {
+        return selector.eligibleCdcWorkers(tenantId, TaskMemoryGrant.totalBytes(fixedGrant));
     }
 
     @Override

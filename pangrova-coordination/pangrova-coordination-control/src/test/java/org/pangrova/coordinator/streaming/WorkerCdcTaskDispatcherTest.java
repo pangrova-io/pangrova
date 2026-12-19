@@ -124,6 +124,9 @@ class WorkerCdcTaskDispatcherTest {
                         : CdcTaskRequestsTest.binding());
         builder.setAttempt(builder.getAttempt().toBuilder().clearWorkerExecutionIdentity());
 
+        if (!originalSdk) {
+            assertThat(adapter.eligibleWorkers("tenant-a", builder.getResourceGrant())).isOne();
+        }
         adapter.dispatch(builder.build());
 
         assertThat(dispatched.get().taskRequest().getAttempt().getTaskId()).isEqualTo("task-1");

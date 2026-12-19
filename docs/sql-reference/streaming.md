@@ -104,7 +104,10 @@ offset stays unchanged. Correct the stream settings or the destination
 and use `ALTER STREAM orders_stream RESUME` to resume processing. Missing
 event I/O budgets and an unsupported target connector also require
 operator intervention. Temporary Worker unavailability leaves the
-stream eligible for scheduling.
+stream eligible for scheduling. Before reserving an event batch the
+Coordinator checks for 512 MiB of available task memory per Worker
+(256 MiB Native and 256 MiB JVM), after system reservations and other
+admitted work. It checks the same requirement again at dispatch.
 
 Paimon primary-key tables and a bounded subset of Iceberg tables support CDC
 `UPDATE` and `DELETE`. Paimon primary-key MERGE uses one ordered source

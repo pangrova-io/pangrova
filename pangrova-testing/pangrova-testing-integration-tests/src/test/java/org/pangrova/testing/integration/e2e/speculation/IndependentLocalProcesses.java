@@ -2290,7 +2290,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 !stageWorkerReleaseArguments.isEmpty() && id.equals(workerId(1)) ? availablePort() : 0,
                 reports.workerUrl(), internalSecret, identity.certificateChain(), identity.privateKey(), tls.root(),
                 advertisedAddress.getHostAddress(),
-                artifactRoot == null ? (originalSdkWrites ? 768L : 512L) << 20 : 1280L << 20,
+                artifactRoot == null
+                        ? (originalSdkWrites || cdcKafkaBootstrap != null ? 768L : 512L) << 20 : 1280L << 20,
                 artifactRoot == null ? 1024L << 20 : 1280L << 20,
                 spill, shuffleMode, shuffleSpill, indexing,
                 workspace.resolve(id + "-artifact-cache"), cdcKafkaBootstrap != null)
