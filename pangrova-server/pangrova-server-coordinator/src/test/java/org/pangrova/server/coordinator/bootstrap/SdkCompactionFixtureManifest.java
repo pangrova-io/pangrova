@@ -57,7 +57,8 @@ public enum SdkCompactionFixtureManifest {
                 16, 4, 16, 2000);
         var budget = new CompactionPlan.Budget(8, 65536, bindings.containsKey(ICEBERG) ? 8 : 2,
                 16 * MIB, WORKING_SET, 8, 16 * MIB);
-        var run = new StaticCompactionTransport.Run(1, 120_000, budget, 90_000, 4, 8, 10_000, 50);
+        var run = new StaticCompactionTransport.Run(bindings.size(), 120_000, budget,
+                90_000, 4, 8, 10_000, 50);
         var peers = workers.stream().map(peer -> peer.resources(tenant)).toList();
         var iceberg = bindings.containsKey(ICEBERG) ? new IcebergCompactionDeploymentFactory.Manifest(
                 1, listener, run, new IcebergCompactionDeploymentFactory.Metadata(

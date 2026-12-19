@@ -14,6 +14,8 @@ import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.worker.function.NativeFunctionConfig;
 
 import java.util.OptionalLong;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -36,7 +38,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 IndependentPaimonDatasetSnapshotE2ETest.declarePaimonCatalog(processes, endpoint);
                 var report = unqualifiedCreate(processes, reports, "lake");
                 processes.enrollPaimonCompaction("lake", report);
-                verifyRewrite(processes, "lake", true);
+                verifyRewrite(processes, "lake", true, new CyclicBarrier(1));
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Paimon COMPACT diagnostics at "
                         + processes.retainDiagnostics()));
@@ -63,8 +65,8 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         return java.nio.file.Files.writeString(reports.resolve("unqualified-create.txt"), refusal.getMessage());
     }
 
-    static void verifyRewrite(IndependentLocalProcesses processes, String catalogName, boolean mutations)
-            throws Exception {
+    static java.util.UUID verifyRewrite(IndependentLocalProcesses processes, String catalogName, boolean mutations,
+            CyclicBarrier ready) throws Exception {
         String table = catalogName + ".db.docs";
         processes.command(create(catalogName), FLIGHT);
         var db = processes.metadataDataSource();
@@ -77,8 +79,11 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         var before = head(serving);
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             verifyRows(sql, table, before.snapshot(), 30, 20, 40);
+            java.util.UUID run;
+            ready.await(60, TimeUnit.SECONDS);
             try (var receipt = sql.executeQuery("COMPACT " + table)) {
                 assertThat(receipt.next()).isTrue();
+                run = java.util.UUID.fromString(receipt.getString("task_id"));
                 assertThat(receipt.getLong("files_compacted")).isEqualTo(2);
                 assertThat(receipt.getLong("files_produced")).isEqualTo(1);
                 assertThat(receipt.next()).isFalse();
@@ -95,8 +100,9 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             verifyRows(sql, table, first.snapshot(), 10, 20);
             verifyRows(sql, table, before.snapshot(), 30, 20, 40);
             verifyRows(sql, table, after.snapshot(), 30, 20, 40);
-            verifyPublication(db, before, after);
+            verifyPublication(db, before, after, run);
             if (mutations) verifyMutations(sql, serving, db, after);
+            return run;
         }
     }
 
@@ -130,7 +136,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
     }
 
     private static void verifyPublication(javax.sql.DataSource db, PaimonRetainedPublication before,
-            PaimonRetainedPublication after) throws java.sql.SQLException {
+            PaimonRetainedPublication after, java.util.UUID run) throws java.sql.SQLException {
         try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
                 SELECT a.run_id, i.task_id, i.worker_id, i.drained_at, s.sealed_at, s.output_file_count,
                        s.output_bytes, r.state
@@ -144,6 +150,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
             statement.setString(1, before.fingerprint());
             try (var rows = statement.executeQuery()) {
                 assertThat(rows.next()).isTrue();
+                assertThat(rows.getObject("run_id", java.util.UUID.class)).isEqualTo(run);
                 assertThat(rows.getString("state")).isEqualTo("SUCCEEDED");
                 assertThat(rows.getString("worker_id")).isIn("local-worker-1", "local-worker-2");
                 assertThat(rows.getTimestamp("drained_at")).isNotNull();

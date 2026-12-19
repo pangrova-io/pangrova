@@ -33,6 +33,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -44,15 +46,23 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
 
     @Test
     void issuedWritesMatchTheJdbcCatalogAndOriginalSdk(@TempDir Path reports) throws Exception {
-        verifyInstalledFormats(reports, false);
+        verifyInstalledFormats(reports, Fleet.ICEBERG);
     }
 
     @Test
     void sharedListenerAdmitsBothRewritesOnTheSameWorkerProcesses(@TempDir Path reports) throws Exception {
-        verifyInstalledFormats(reports, true);
+        verifyInstalledFormats(reports, Fleet.SHARED);
     }
 
-    private static void verifyInstalledFormats(Path reports, boolean mixed) throws Exception {
+    @Test
+    void overlappingRewritesUseSeparateOriginalRunsAndOneListener(@TempDir Path reports) throws Exception {
+        verifyInstalledFormats(reports, Fleet.CONCURRENT);
+    }
+
+    private enum Fleet { ICEBERG, SHARED, CONCURRENT }
+
+    private static void verifyInstalledFormats(Path reports, Fleet fleet) throws Exception {
+        boolean mixed = fleet != Fleet.ICEBERG;
         try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
@@ -122,14 +132,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     Long[] expected = {17L, 19L, 20L, 21L, 22L, 23L};
                     verifySdk(endpoint, catalog.properties(), before, expected);
                     verifySql(sql, "", expected);
-                    java.util.UUID run;
-                    try (var receipt = sql.executeQuery("COMPACT lake.db.docs")) {
-                        assertThat(receipt.next()).isTrue();
-                        run = java.util.UUID.fromString(receipt.getString("task_id"));
-                        assertThat(receipt.getLong("files_compacted")).isEqualTo(5);
-                        assertThat(receipt.getLong("files_produced")).isEqualTo(1);
-                        assertThat(receipt.next()).isFalse();
-                    }
+                    var run = fleet == Fleet.CONCURRENT ? overlap(processes, sql) : compact(sql);
                     var after = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                     assertThat(after.identity().sequence()).isEqualTo(before.identity().sequence() + 1);
                     verifyCompaction(db, selected.controlTableId(), run);
@@ -142,7 +145,10 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     assertThat(reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent()).isEqualTo(after);
                     verifyNoRewrite(db, selected.controlTableId());
                     if (mixed) {
-                        IndependentPaimonCompactionE2ETest.verifyRewrite(processes, "keyed", false);
+                        if (fleet == Fleet.SHARED) {
+                            IndependentPaimonCompactionE2ETest.verifyRewrite(
+                                    processes, "keyed", false, new CyclicBarrier(1));
+                        }
                         verifySql(sql, "", expected);
                         assertThat(reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent())
                                 .isEqualTo(after);
@@ -154,6 +160,53 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                         + processes.retainDiagnostics()));
                 throw failure;
             }
+        }
+    }
+
+    private static java.util.UUID compact(java.sql.Statement sql) throws java.sql.SQLException {
+        java.util.UUID run;
+        try (var receipt = sql.executeQuery("COMPACT lake.db.docs")) {
+            assertThat(receipt.next()).isTrue();
+            run = java.util.UUID.fromString(receipt.getString("task_id"));
+            assertThat(receipt.getLong("files_compacted")).isEqualTo(5);
+            assertThat(receipt.getLong("files_produced")).isEqualTo(1);
+            assertThat(receipt.next()).isFalse();
+        }
+        return run;
+    }
+
+    private static java.util.UUID overlap(IndependentLocalProcesses processes, java.sql.Statement sql)
+            throws Exception {
+        var ready = new CyclicBarrier(2);
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var peer = executor.submit(() -> IndependentPaimonCompactionE2ETest.verifyRewrite(
+                    processes, "keyed", false, ready));
+            ready.await(60, TimeUnit.SECONDS);
+            var iceberg = compact(sql);
+            var paimon = peer.get(120, TimeUnit.SECONDS);
+            try (var connection = processes.metadataDataSource().getConnection();
+                    var query = connection.prepareStatement("""
+                            SELECT i.started_at, i.finished_at, p.started_at, p.finished_at
+                            FROM table_control_maintenance_run i CROSS JOIN table_control_maintenance_run p
+                            WHERE i.run_id=? AND p.run_id=? AND i.table_id<>p.table_id
+                              AND i.state='SUCCEEDED' AND p.state='SUCCEEDED'
+                              AND i.started_at<p.finished_at AND p.started_at<i.finished_at
+                            """)) {
+                query.setObject(1, iceberg);
+                query.setObject(2, paimon);
+                try (var row = query.executeQuery()) {
+                    assertThat(row.next()).as("Both durable rewrite intervals must overlap").isTrue();
+                    org.slf4j.LoggerFactory.getLogger(IndependentIcebergWriteE2ETest.class).info(
+                            "Concurrent COMPACT iceberg={}..{} paimon={}..{}", row.getTimestamp(1),
+                            row.getTimestamp(2), row.getTimestamp(3), row.getTimestamp(4));
+                    assertThat(row.next()).isFalse();
+                }
+            }
+            return iceberg;
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
         }
     }
 
