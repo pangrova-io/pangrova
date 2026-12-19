@@ -52,7 +52,10 @@ production-qualified exact-version collector.
 
 Write-triggered maintenance resolves the table in the maintenance service's
 own tenant. A write notification supplies a table name and grants no access to
-the writer's tenant. If the table is absent in that scope, the scheduler skips
+the writer's tenant. The scheduler excludes tables registered to another tenant
+before opening the connector, including during periodic scans. A tenant user
+can request maintenance explicitly with the required privileges and deployment.
+If the table is absent in the service scope, the scheduler skips
 the operation before acquiring a lease or creating a run. Lookup failures remain
 errors, and manual statements still report missing tables.
 

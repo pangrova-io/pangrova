@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.maintenance;
 
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
+import org.pangrova.coordinator.query.statement.ControlledTableMaintenance;
 import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.table.api.maintenance.MaintenanceTableSource;
 
@@ -34,7 +35,9 @@ public final class ControlledTableSource implements MaintenanceTableSource {
             return new Page(List.of(), Optional.empty());
         }
         var page = control.scanRegistrations(after, limit);
-        return new Page(policies.candidateNames(page), page.size() < limit ? Optional.empty()
+        // Advance by the scanned page, even when no registrations belong to the service tenant.
+        var eligible = page.stream().filter(ControlledTableMaintenance::inAutomaticScope).toList();
+        return new Page(policies.candidateNames(eligible), page.size() < limit ? Optional.empty()
                 : Optional.of(page.get(page.size() - 1).tableId()));
     }
 }

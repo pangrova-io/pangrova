@@ -88,6 +88,7 @@ public final class ControlledTableMaintenance {
     private static final String SOURCE = "MAINTENANCE";
     private static final String CLUSTERING_REVISION = "clustering_revision";
     private static final String SYSTEM_ACTOR = "system:maintenance";
+    public static final String SYSTEM_TENANT = "system";
     private static final String MODE_MANUAL = "MANUAL";
     private static final String MODE_AUTOMATIC = "AUTOMATIC";
 
@@ -429,6 +430,11 @@ public final class ControlledTableMaintenance {
         return execute(operation, ref, systemContext(ref), MODE_AUTOMATIC, Map.of(), requireActive);
     }
 
+    /** A registration may restrict maintenance scope, but can never grant its tenant to a system actor. */
+    public static boolean inAutomaticScope(TableControlRecord record) {
+        return record.observationTenant() == null || SYSTEM_TENANT.equals(record.observationTenant());
+    }
+
     /**
      * Discovers presently executable automatic operations without admitting a run.
      * The current connector declaration, maintenance policy and installed Worker
@@ -441,7 +447,7 @@ public final class ControlledTableMaintenance {
         var record = control.find(ref.catalog(), ref.schema(), ref.table())
                 .filter(value -> value.state() == TableControlState.ACTIVE
                         && value.ownershipMode() != OwnershipMode.OBSERVED);
-        if (record.isEmpty()) return Set.of();
+        if (record.isEmpty() || !inAutomaticScope(record.orElseThrow())) return Set.of();
         var table = record.orElseThrow();
         var policy = policyService.policyFor(table);
         var session = SessionContextConverter.toConnectorSession(systemContext(ref), ref.catalog(), ref.schema());
@@ -493,6 +499,7 @@ public final class ControlledTableMaintenance {
         requireActive.run();
         TableControlService control = catalogs.tableControl();
         TableControlRecord record = requireControlled(control, ref, operation);
+        if (MODE_AUTOMATIC.equals(mode) && !inAutomaticScope(record)) return List.of();
         TableMaintenancePolicy policy = policyService.policyFor(record);
         if (!policy.allows(operation)) {
             throw new AccessDeniedException(operation + " is not enabled for "
@@ -916,7 +923,7 @@ public final class ControlledTableMaintenance {
                 "maintenance-" + UUID.randomUUID(),
                 Map.of("catalog", ref.catalog(), "schema", ref.schema()),
                 new UserIdentity(SYSTEM_ACTOR, Set.of(), Map.of(), clock.instant()),
-                "system", java.util.Optional.empty(), traceContexts.capture(),
+                SYSTEM_TENANT, java.util.Optional.empty(), traceContexts.capture(),
                 new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
                 java.util.Map.of(), false, java.util.OptionalLong.empty(),
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());

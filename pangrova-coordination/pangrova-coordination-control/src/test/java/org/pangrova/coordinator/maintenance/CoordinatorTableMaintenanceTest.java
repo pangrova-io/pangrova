@@ -245,6 +245,26 @@ class CoordinatorTableMaintenanceTest {
     }
 
     @Test
+    void automaticDiscoverySkipsAnotherTenantBeforeOpeningTheConnector() {
+        var session = org.pangrova.metadata.connector.DefaultConnectorSession.fromSessionContext(
+                new org.pangrova.metadata.api.session.MetadataSessionContext("alice", "test_cat", "default",
+                        "UTC", "en", Map.of(), "other", "", "create-orders"));
+        var record = control.registrations().registerCreatedFromConnector(metadata, session, "test_cat",
+                "default", "orders", "alice", registry.requireCurrentCatalogIdentity("test_cat")).orElseThrow();
+        assertThat(record.observationTenant()).isEqualTo("other");
+        metadata.lookupFailure = new IllegalStateException("automatic discovery crossed tenant boundary");
+        assertThat(spi.isScheduledMaintenanceDue(record.qualifiedName())).isFalse();
+        assertThat(spi.compact(record.qualifiedName(), () -> { }).outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
+        assertThat(spi.runScheduledMaintenance(record.qualifiedName(), () -> { }))
+                .isEqualTo(ScheduledMaintenanceOutcome.SKIPPED);
+        var page = new ControlledTableSource(control, policies).scanAfter(Optional.empty(), 1);
+        assertThat(page.candidates()).isEmpty();
+        assertThat(page.nextAfter()).contains(record.tableId());
+        assertThat(lease.epoch).isEqualTo(1);
+        assertThat(policies.listRuns(record.tableId(), 10)).isEmpty();
+    }
+
+    @Test
     void writeNoticeCannotBorrowAnotherTenantWhenSystemHasNoTarget() {
         var record = managed("orders");
         metadata.tables.remove("default.orders");
