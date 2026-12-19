@@ -800,6 +800,134 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void stableTakePreservesRequestOrderAcrossUpdatesAndDeletes(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data");
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = versionedBucket(objects);
+            try {
+                processes.enableSecondTenant();
+                processes.allowCatalog(CATALOG, "default");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
+                createLanceTable(processes, endpoint);
+                var db = processes.metadataDataSource();
+                for (long key : List.of(7L, 44L, 9L)) {
+                    processes.command("INSERT INTO " + SOURCE + " VALUES (" + key + ", " + (key * 10)
+                            + ", " + (key * 100) + ")", FLIGHT);
+                }
+                long first = acceptedVersion(db);
+                try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                    sql.execute("UPDATE " + SOURCE + " SET score = 777 WHERE id = 44");
+                    processes.command("DELETE FROM " + SOURCE + " WHERE id = 7", FLIGHT);
+                    assertThat(acceptedVersion(db)).isEqualTo(first + 2);
+                    Map<Long, Long> original;
+                    try (var s3 = client(endpoint)) {
+                        original = PublishedLanceSchemaOracle.mergeRows(db, CATALOG, first, s3, oracle);
+                    }
+                    assertThat(original).containsOnlyKeys(7L, 44L, 9L);
+                    String rows = "ARRAY[" + original.get(44L) + ", " + original.get(7L) + ", "
+                            + original.get(44L) + ", " + original.get(9L) + ", 9223372036854775807]";
+                    String select = "SELECT id, score, STABLE_TAKE(" + rows + ") AS pos FROM " + SOURCE;
+                    for (long version : List.of(first, first + 2)) {
+                        var actual = new ArrayList<List<Long>>();
+                        String statement = select + " FOR VERSION AS OF " + version + " ORDER BY pos";
+                        try (var result = sql.executeQuery(statement)) {
+                            assertThat(result.getMetaData().getColumnCount()).isEqualTo(3);
+                            assertThat(result.getMetaData().getColumnLabel(3)).isEqualTo("pos");
+                            while (result.next()) {
+                                actual.add(List.of(result.getLong(1), result.getLong(2), result.getLong(3)));
+                            }
+                        }
+                        if (version == first) {
+                            assertThat(actual).containsExactly(List.of(44L, 440L, 1L), List.of(7L, 70L, 2L),
+                                    List.of(44L, 440L, 3L), List.of(9L, 90L, 4L));
+                        } else {
+                            assertThat(actual).containsExactly(List.of(44L, 777L, 1L), List.of(44L, 777L, 3L),
+                                    List.of(9L, 90L, 4L));
+                        }
+                    }
+                    String query = "SELECT id, score, STABLE_TAKE(ARRAY[?, ?, ?, ?, ?]) AS pos FROM " + SOURCE
+                            + " FOR VERSION AS OF " + (first + 2) + " ORDER BY pos";
+                    verifyOrderedClients(processes, query, List.of(original.get(44L), original.get(7L),
+                            original.get(44L), original.get(9L), Long.MAX_VALUE));
+                    try (var other = processes.openSecondTenantJdbc(); var peer = other.createStatement()) {
+                        String pinned = select + " FOR VERSION AS OF " + first + " ORDER BY pos";
+                        org.assertj.core.api.Assertions.assertThatThrownBy(() -> peer.executeQuery(pinned))
+                                .isInstanceOf(java.sql.SQLException.class)
+                                .hasMessageContaining("Object 'default' not found within '" + CATALOG + "'");
+                    }
+                    verifyProtectedTake(db, sql, select, first);
+                    String hidden = select.replace("id, score", "\"$pangrova$stable_row_id\"")
+                            + " FOR VERSION AS OF " + first + " ORDER BY pos";
+                    org.assertj.core.api.Assertions.assertThatThrownBy(() -> sql.executeQuery(hidden))
+                            .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("stable_row_id");
+                    org.assertj.core.api.Assertions.assertThatThrownBy(() -> sql.executeQuery(select + " ORDER BY pos"))
+                            .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("STABLE_TAKE");
+                }
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+                processes.stopWorkers();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Lance STABLE_TAKE diagnostics retained at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void verifyProtectedTake(DataSource db, java.sql.Statement sql, String select, long first)
+            throws java.sql.SQLException {
+        var tables = new org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore(db);
+        var table = tables.find(CATALOG, "default", "records").orElseThrow().tableId();
+        var filter = new org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore(db);
+        filter.savePolicy(new org.pangrova.security.api.rowfilter.RowPolicy(0, "only_44", CATALOG, "default",
+                "records", "id = 44", List.of(), true, 1, table));
+        var masks = new org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore(db);
+        masks.saveColumnMask(new org.pangrova.security.api.mask.ColumnMask(0, "hide_score", CATALOG, "default",
+                "records", "score", "0", List.of(), List.of(), true, table));
+        for (long version : List.of(first, first + 2)) {
+            try (var result = sql.executeQuery(select + " FOR VERSION AS OF " + version + " ORDER BY pos")) {
+                assertThat(result.getMetaData().getColumnCount()).isEqualTo(3);
+                for (int index : List.of(1, 3)) {
+                    assertThat(result.next()).isTrue();
+                    assertThat(result.getLong(1)).isEqualTo(44);
+                    assertThat(result.getLong(2)).isZero();
+                    assertThat(result.wasNull()).isFalse();
+                    assertThat(result.getLong(3)).isEqualTo(index);
+                }
+                assertThat(result.next()).isFalse();
+            }
+        }
+    }
+
+    private static void verifyOrderedClients(IndependentLocalProcesses processes, String sql, List<Object> bindings)
+            throws Exception {
+        var expected = List.of(List.of(44L, 777L, 1L), List.of(44L, 777L, 3L), List.of(9L, 90L, 4L));
+        long deadline = System.currentTimeMillis() + Duration.ofMinutes(1).toMillis();
+        try (var http = processes.coordinatorClientBuilder().build()) {
+            var read = http.beginQuery(sql, bindings, Map.of());
+            try (var rows = http.openResult(ProcessQueryResults.awaitResult(read, deadline), deadline)) {
+                for (var row : expected) {
+                    assertThat(rows.next()).isTrue();
+                    for (int i = 0; i < row.size(); i++) assertThat(rows.value(i)).isEqualTo(row.get(i));
+                }
+                assertThat(rows.next()).isFalse();
+            }
+        }
+        var cli = processes.requireSuccessfulExecution(
+                processes.executeSql(sql, FLIGHT, Duration.ofMinutes(1), Map.of(), bindings),
+                org.pangrova.common.enums.ResultDisposition.STREAM, FLIGHT);
+        assertThat(IndependentLocalProcesses.outputRows(cli.output())).containsExactly(
+                List.of("44", "777", "1"), List.of("44", "777", "3"), List.of("9", "90", "4"));
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python != null) processes.verifyInstalledSqlRows(Path.of(python), sql, bindings, expected);
+    }
+
+    @Test
     void stableDeleteRetainsHistoricalRowsAcrossRepeatedMutations(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
         try (var objects = MinioContainer.create().withExposedPorts(9000)

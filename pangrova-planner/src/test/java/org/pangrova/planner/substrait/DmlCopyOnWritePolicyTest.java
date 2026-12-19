@@ -474,6 +474,7 @@ class DmlCopyOnWritePolicyTest {
     }
 
     private record StableVersion(long number) implements ConnectorTableHandle {
+        @Override public boolean supportsStableRowTake() { return true; }
         @Override public boolean requiresStableRowIdentity() { return true; }
         @Override public boolean supportsStableRowUpdate() { return true; }
     }
@@ -674,6 +675,43 @@ class DmlCopyOnWritePolicyTest {
             assertThat(RexUtil.isNullLiteral(project.getProjects().get(1), true)).isTrue();
             assertThat(value(project.getProjects().get(2), join, 42L, 99L, 120L)).isEqualTo(42L);
         }
+    }
+
+    @Test
+    void stableTakeRetainsMasksAndFiltersBelowAnOrderedDuplicatePreservingJoin() {
+        var compiler = stableCompiler();
+        var access = authority(true, true);
+        var protectedPlan = compiler.compileForPolicyApplication("SELECT score, id FROM target_rows").toPlannedQuery()
+                .applyColumnMasks(new ColumnMaskApplier(access), WRITER)
+                .applyRowFilters(new RowFilterApplier(access), WRITER);
+        var base = compiler.optimizeProtectedQuery(protectedPlan, false);
+        var selected = base.withStableTake(List.of(3L, 0L, 3L, Long.MAX_VALUE), 1, "pos");
+        assertThat(selected.queryOutputColumns()).containsExactly("score", "id", "pos");
+        assertThat(selected.splitSources()).singleElement().satisfies(scan -> {
+            assertThat(scan.stableRowId()).isTrue();
+            assertThat(scan.tableColumns()).doesNotContain("$pangrova$stable_row_id");
+        });
+        var sorted = (org.apache.calcite.rel.logical.LogicalSort) selected.plan();
+        assertThat(sorted.getCollation().getKeys()).containsExactly(2);
+        var projected = (LogicalProject) sorted.getInput();
+        var join = (LogicalJoin) projected.getInput();
+        assertThat(join.getLeft().explain()).contains("LogicalFilter", "CAST(0:BIGINT)", "$pangrova$stable_row_id");
+        var requests = (org.apache.calcite.rel.logical.LogicalValues) join.getRight();
+        assertThat(requests.getTuples()).extracting(row -> row.get(0).getValueAs(Long.class))
+                .containsExactly(3L, 0L, 3L, Long.MAX_VALUE);
+        assertThat(requests.getTuples()).extracting(row -> row.get(1).getValueAs(Long.class))
+                .containsExactly(1L, 2L, 3L, 4L);
+        assertThat(selected.fragmentForCluster(2).stages()).allSatisfy(stage ->
+                assertThat(stage.fragment().toSubstraitBytes(compiler)).isNotEmpty());
+        assertThatThrownBy(() -> base.withStableTake(List.of(0L), 2, "pos")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> base.withStableTake(List.of(-1L), 1, "pos")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> base.withStableTake(List.of(1L), 1, "ID")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> base.withStableTake(List.of(), 1, "pos")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> base.withStableTake(java.util.Collections.nCopies(4097, 0L), 1, "pos"))
+                .isInstanceOf(IllegalArgumentException.class);
+        var foreign = compiler.compileForPolicyApplication("SELECT id FROM source_rows").toPlannedQuery();
+        assertThatThrownBy(() -> foreign.withStableTake(List.of(1L), 1, "pos"))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

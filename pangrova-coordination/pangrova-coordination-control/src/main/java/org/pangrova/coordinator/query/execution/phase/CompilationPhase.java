@@ -195,9 +195,16 @@ public final class CompilationPhase implements QueryExecutionPhase {
 
         // Schema, name caches and statistics belong to this authenticated query.
         // Authorize and transform expressions before optimization; policy results must never be cached.
+        var take = timeTravel == null ? java.util.Optional.<StableTakeSql>empty()
+                : StableTakeSql.match(timeTravel.parsedSql());
+        if (take.isPresent() && (!hasOriginalExternalSelect || overrides.size() != 1
+                || !overrides.containsValue(take.orElseThrow().version()))) {
+            throw new IllegalArgumentException("STABLE_TAKE requires one authenticated, explicit snapshot");
+        }
         PlanResult planResult = timeTravel == null
                 ? currentCompiler.compileForPolicyApplication(context.metadataQuery())
-                : currentCompiler.compileForPolicyApplication(timeTravel.parsedSql());
+                : currentCompiler.compileForPolicyApplication(
+                        take.map(StableTakeSql::projection).orElse(timeTravel.parsedSql()));
         List<String> preOptNames = planResult.preOptimizationColumnNames();
         PlannedQuery plannedQuery = planResult.toPlannedQuery();
 
@@ -205,7 +212,12 @@ public final class CompilationPhase implements QueryExecutionPhase {
         ProtectedPlan protectedPlan = securityPolicyEnforcer.applyPolicies(
                 plannedQuery, context.session());
         plannedQuery = currentCompiler.optimizeProtectedQuery(protectedPlan.plan(),
-                rewriteIsProven(protectedPlan, overrides, context.session()));
+                take.isEmpty() && rewriteIsProven(protectedPlan, overrides, context.session()));
+        if (take.isPresent()) {
+            var request = take.orElseThrow();
+            plannedQuery = plannedQuery.withStableTake(request.ids(), request.version(), request.ordinal());
+            preOptNames = plannedQuery.queryOutputColumns();
+        }
         if (hasOriginalExternalSelect) bindProtectedExternalReads(context, plannedQuery);
         return context.withCompilation(currentCompiler, plannedQuery, preOptNames,
                 timeTravel == null ? null : timeTravel.parsedSql(), overrides, protectedPlan.policies());

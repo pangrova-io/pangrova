@@ -146,6 +146,9 @@ public interface ConnectorTableHandle {
     /** Row mutations must preserve logical row IDs even when the physical file changes. */
     default boolean requiresStableRowIdentity() { return false; }
 
+    /** Whether this exact snapshot can return protected rows by stable logical identity. */
+    default boolean supportsStableRowTake() { return false; }
+
     /** Updates are bound to authenticated logical row IDs from the exact selected snapshot. */
     default boolean supportsStableRowUpdate() { return false; }
 

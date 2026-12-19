@@ -157,6 +157,35 @@ nested structure. The SQL engine then applies field access, array indexes
 and filters. A null array element remains null in the result. To read a
 historical version, place `FOR VERSION AS OF 1` before `AS r`.
 
+### Reading rows in a specified order
+
+Use `STABLE_TAKE` on a published ordinary S3 snapshot if you already know
+its stable logical row IDs. The official Lance SDK exposes these as
+`_rowid` when scanning with row IDs enabled. A business key and a physical
+row address are separate values. Tables with vector columns, managed
+blobs or real-time declarations are outside this read mode.
+
+```sql
+SELECT id, score, STABLE_TAKE(ARRAY[3, 0, 3, 5]) AS pos
+FROM lake_lance.sales.records FOR VERSION AS OF 5
+ORDER BY pos;
+```
+
+The final column is the one-based position in your request. If rows 3
+and 5 are visible and row 0 is missing, the result has positions 1, 3
+and 4. Repeated IDs repeat the row. Deleted, unavailable and policy-hidden
+rows leave gaps. The query applies normal SELECT permissions, row filters
+and column masks.
+
+Use one table, a positive version number, distinct column names and one
+final `STABLE_TAKE` expression with a unique alias. Order by that alias
+ascending. The array accepts 1 through 4,096 integer literals in the range
+0 through 9,223,372,036,854,775,807. Clients can also bind individual
+IDs as integers using `ARRAY[?, ?, ?]`. This form rejects other clauses
+such as `LIMIT`, table aliases and computed columns. It scans the authorized snapshot and
+joins its stable IDs with the requested positions. Its read cost depends
+on the snapshot size.
+
 ### Time travel
 
 ```sql

@@ -411,6 +411,18 @@ public final class PlannedQuery {
                 : MergeMutationMode.COPY_ON_WRITE;
     }
 
+    public static final int MAX_STABLE_TAKE_ROWS = 4096;
+
+    /** Reorder an authenticated projection by caller-supplied logical IDs, preserving repeated requests. */
+    public PlannedQuery withStableTake(List<Long> ids, long version, String ordinal) {
+        if (!physicalToLogical.isEmpty() || !ordinal.matches("[a-zA-Z_][a-zA-Z_0-9]{0,62}")) {
+            throw new IllegalArgumentException("Stable take requires an original protected projection");
+        }
+        var names = new java.util.ArrayList<>(queryOutputColumns());
+        names.add(ordinal);
+        return new PlannedQuery(StableTake.take(plan, List.copyOf(ids), version, ordinal), names, physicalToLogical);
+    }
+
     /** The protected target supplies an internal old row ID for each matched update. */
     public boolean usesStableRowUpdate() {
         return plan instanceof TableModify modify && PlanTable.usesStableRowUpdate(modify);

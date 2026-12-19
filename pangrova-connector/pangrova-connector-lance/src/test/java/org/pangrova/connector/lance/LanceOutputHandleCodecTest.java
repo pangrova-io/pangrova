@@ -120,10 +120,12 @@ class LanceOutputHandleCodecTest {
     void stableMutationReopensOnlyWithItsExactVersionAndOrdinaryS3Revision() {
         var definition = table("tenant-1", "replacements");
         assertThat(definition.supportsStableRowUpdate()).isFalse();
+        assertThat(definition.supportsStableRowTake()).isFalse();
         var table = new LanceTableHandle(definition.catalog(), definition.tenantId(), definition.table(),
                 definition.tableId(), definition.datasetUri(), definition.columns(), definition.properties(),
                 definition.schemaFence(), 1, 2, 3);
         assertThat(table.supportsStableRowUpdate()).isTrue();
+        assertThat(table.supportsStableRowTake()).isTrue();
         var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment(table.catalog(), "instance", 1);
         String membership = "a".repeat(64);
         String scope = "b".repeat(64);
@@ -159,6 +161,7 @@ class LanceOutputHandleCodecTest {
                 List.of(LanceColumn.from(new ConnectorTableMetadata.Column("id", PangrovaType.INTEGER))),
                 Map.of(), new byte[32], 1, 2, 3);
         assertThat(table.supportsStableRowUpdate()).isFalse();
+        assertThat(table.supportsStableRowTake()).isFalse();
         var allocation = new NativeWriteAllocation(table.datasetUri(), NativeWriteOperation.OVERWRITE, 1,
                 table.schemaFence(), "write-1", "staging/write-1", "generation-1", List.of("id"));
         String membership = "a".repeat(64);

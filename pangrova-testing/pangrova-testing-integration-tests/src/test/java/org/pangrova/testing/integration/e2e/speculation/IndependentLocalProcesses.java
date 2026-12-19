@@ -1922,6 +1922,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
         verifyInstalledClient(python, "stage_selection.py", "Python Stage exact=.+ directory=.+", stage);
     }
 
+    void verifyInstalledSqlRows(Path python, String sql, List<?> bindings, List<List<Long>> expected) throws Exception {
+        var json = JsonMapperFactory.shared();
+        verifyInstalledClient(python, "parameterized_sql.py", "Python bound query=.+ rows=" + expected.size(),
+                sql, json.writeValueAsString(bindings), json.writeValueAsString(expected));
+    }
+
     String verifyInstalledSqlBinding(Path python, String sql, List<?> bindings, long expected) throws Exception {
         var receipt = verifyInstalledClient(python, "parameterized_sql.py", "Python bound query=.+ value=" + expected,
                 sql, JsonMapperFactory.shared().writeValueAsString(bindings), Long.toString(expected));

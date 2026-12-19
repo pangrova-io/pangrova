@@ -65,7 +65,10 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
         return datasetUri.startsWith("s3://") && requiresStableRowIdentity();
     }
 
-    @Override public boolean supportsStableRowUpdate() {
+    @Override public boolean supportsStableRowUpdate() { return stableIdentityProjection(); }
+    @Override public boolean supportsStableRowTake() { return stableIdentityProjection(); }
+
+    private boolean stableIdentityProjection() {
         return publishedOrdinaryS3()
                 && LanceOutputHandle.schemaProfile(datasetUri, properties, columns)
                         == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD

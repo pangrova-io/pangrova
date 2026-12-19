@@ -42,7 +42,8 @@ public record SplitSourceDescriptor(
         if (stableRowId) {
             var selected = readBinding.orElseThrow();
             if (relationAuthority.relation().metadataKind().isPresent() || selected.snapshotId().isEmpty()
-                    || !selected.handle().supportsStableRowUpdate() || selected.handle().incrementalRange().isPresent()
+                    || !(selected.handle().supportsStableRowUpdate() || selected.handle().supportsStableRowTake())
+                    || selected.handle().incrementalRange().isPresent()
                     || !selected.declaration().requireExactDeclaration().columns().equals(tableColumns)) {
                 throw new IllegalArgumentException("Stable row ID requires an exact protected target scan");
             }
