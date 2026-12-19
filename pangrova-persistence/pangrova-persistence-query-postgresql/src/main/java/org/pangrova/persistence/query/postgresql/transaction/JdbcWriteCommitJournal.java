@@ -195,7 +195,8 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             WHERE tenant_id = ? AND cdc_stream_id = ? AND cdc_source_epoch = ? AND state IN ('PENDING', 'COMMITTED')
             """;
     private static final String CHECKPOINT_ORDER = """
-            ORDER BY (state = 'PENDING') DESC, cdc_checkpoint_timestamp_ms DESC, query_id DESC LIMIT 1
+            ORDER BY (state = 'PENDING') DESC, cdc_commit_ordinal DESC NULLS LAST,
+                     cdc_checkpoint_timestamp_ms DESC, query_id DESC LIMIT 1
             """;
 
     /** Predicate shared by journal and execution retirement for the write row aliased as w. */
@@ -854,7 +855,7 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
     public Optional<CdcWriteCheckpoint> findCommittedCdcCheckpoint(
             String tenantId, String streamId, String sourceEpoch) {
         return checkpoint(tenantId, streamId, sourceEpoch,
-                CDC_RECEIPTS + "AND state = 'COMMITTED' " + CHECKPOINT_ORDER);
+                CDC_RECEIPTS + "AND state = 'COMMITTED' AND cdc_commit_ordinal IS NOT NULL " + CHECKPOINT_ORDER);
     }
 
     private Optional<CdcWriteCheckpoint> checkpoint(String tenantId, String streamId, String sourceEpoch,

@@ -207,6 +207,22 @@ sign `OFFICIAL_INDEX_SELECTED_READ` separately with the exact profile and
 reader ID. The Coordinator checks the live registered process and holds
 the publication until query tasks have drained.
 
+## CDC checkpoint ordering
+
+Install PostgreSQL schema V365 before starting the Coordinator for
+[committed event reads](../sql-reference/streaming.md#read-the-latest-committed-event-batch).
+Each CDC receipt receives a commit ordinal in the transaction that marks
+it committed. Concurrent commits to the same tenant, stream and generation
+serialize at this step. A rollback can leave a gap. Replaying a terminal
+receipt preserves its ordinal. Ordinary writes and checkpoint lookups
+do not take the stream commit lock.
+
+Wall-clock timestamps remain available for diagnostics. Use the returned
+execution ID to identify a batch. Ordering by timestamp or comparing
+offsets across Kafka partitions cannot establish the latest commit.
+Receipts without a commit ordinal cannot establish a stream head. The
+schema does not reconstruct ordering from historical timestamps.
+
 ## Authoritative Iceberg writes
 
 To enable original Iceberg SDK writes on a serving JDBC catalog, configure

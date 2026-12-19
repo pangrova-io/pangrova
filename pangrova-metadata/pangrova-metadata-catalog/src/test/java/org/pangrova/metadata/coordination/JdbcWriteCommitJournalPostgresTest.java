@@ -279,6 +279,66 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
     }
 
     @Test
+    void committedCdcHeadFollowsSerializedPublicationEvenWithTiesClockReversalAndReplay() throws Exception {
+        var source = new CdcSourceCommitIdentity("orders", "orders-v1", List.of(
+                new CdcSourceCommitIdentity.OffsetRange("source", 0, 0, 1)), Optional.empty(), Optional.empty(),
+                Optional.of(ObservedCdcCheckpointFixture.source("orders-v1")));
+        ObservedCdcCheckpointFixture.initialize(dataSource, source);
+        var first = pending("z-first", 2000, source);
+        var second = pending("b-second", 2000, source);
+        var last = pending("a-last", 1000, source);
+        for (var intent : List.of(first, second, last)) journal.recordIntent(intent);
+        var publication = new NativeWriteFinalization(NativeWriteCommitOutcome.COMMITTED, 43, new byte[32]);
+        var executor = Executors.newSingleThreadExecutor();
+        try (var owner = dataSource.getConnection()) {
+            owner.setAutoCommit(false);
+            int holder;
+            try (var statement = owner.createStatement();
+                    var rows = statement.executeQuery("SELECT pg_backend_pid()")) {
+                assertThat(rows.next()).isTrue();
+                holder = rows.getInt(1);
+            }
+            JdbcWriteCommitJournal.commitPublication(owner, last, publication);
+            owner.rollback();
+            JdbcWriteCommitJournal.commitPublication(owner, first, publication);
+            var waiting = executor.submit(() -> {
+                try (var successor = dataSource.getConnection()) {
+                    successor.setAutoCommit(false);
+                    JdbcWriteCommitJournal.commitPublication(successor, second, publication);
+                    successor.commit();
+                }
+                return true;
+            });
+            await().atMost(Duration.ofSeconds(10)).until(() -> waitsFor(holder));
+            assertThat(journal.findCommittedCdcCheckpoint("tenant-a", "orders", "orders-v1")).isEmpty();
+            owner.commit();
+            assertThat(waiting.get(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(journal.findCommittedCdcCheckpoint("tenant-a", "orders", "orders-v1").orElseThrow().queryId())
+                    .isEqualTo(second.queryId());
+            JdbcWriteCommitJournal.commitPublication(owner, last, publication);
+            owner.commit();
+            JdbcWriteCommitJournal.commitPublication(owner, first, publication);
+            owner.commit();
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+        var reopened = new JdbcWriteCommitJournal(dataSource);
+        assertThat(reopened.findCommittedCdcCheckpoint("tenant-a", "orders", "orders-v1").orElseThrow().queryId())
+                .isEqualTo(last.queryId());
+        assertThat(reopened.findCdcCheckpoint("tenant-a", "orders", "orders-v1"))
+                .isEqualTo(reopened.findCommittedCdcCheckpoint("tenant-a", "orders", "orders-v1"));
+        assertThat(reopened.getEntry(last.queryId()).orElseThrow().timestampMs()).isEqualTo(1000);
+        try (var connection = dataSource.getConnection(); var update = connection.prepareStatement("""
+                UPDATE write_commit_receipts SET cdc_commit_ordinal=cdc_commit_ordinal+10 WHERE query_id=?
+                """)) {
+            update.setString(1, first.queryId());
+            assertThatThrownBy(update::executeUpdate).isInstanceOf(java.sql.SQLException.class)
+                    .hasMessageContaining("Write commit receipt is immutable");
+        }
+    }
+
+    @Test
     void compactCdcReceiptRestoresOnlyItsExactAttributedRangesAfterPurge() throws Exception {
         var source = new CdcSourceCommitIdentity("orders", "orders-v1", List.of(
                 new CdcSourceCommitIdentity.OffsetRange("source", 1, 4, 8),
@@ -350,6 +410,7 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
         assertThat(upgraded.findCdcCheckpoint("tenant-a", "stream", "current")).contains(new CdcWriteCheckpoint(
                 retained.queryId(), retained.commitFingerprint(), WriteCommitState.COMMITTED, retained.cdcSource()));
         assertThat(upgraded.findCdcCheckpoint("tenant-a", "stream", "previous")).isEmpty();
+        assertThat(upgraded.findCommittedCdcCheckpoint("tenant-a", "stream", "current")).isEmpty();
         assertThat(upgraded.getReceipt(retired.queryId())).get().satisfies(receipt -> {
             assertThat(receipt.cdcWrite()).isTrue();
             assertThat(receipt.cdcSource()).isNull();

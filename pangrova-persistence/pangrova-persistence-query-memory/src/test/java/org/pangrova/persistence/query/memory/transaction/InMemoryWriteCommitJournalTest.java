@@ -78,6 +78,24 @@ class InMemoryWriteCommitJournalTest {
     }
 
     @Test
+    void replayOfAnEarlierCommitCannotRewindTheStreamHead() {
+        var journal = new InMemoryWriteCommitJournal();
+        var cdc = new CdcSourceCommitIdentity("orders", "epoch-1",
+                List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, 10, 20)),
+                Optional.empty(), Optional.empty(), Optional.empty());
+        var first = intent("z-first", cdc);
+        var next = intent("a-next", cdc);
+        journal.recordIntent(first);
+        journal.recordIntent(next);
+        journal.markCommitted(first.queryId());
+        journal.recordTerminalOutcome(next, 0, WriteCommitState.COMMITTED);
+        journal.markCommitted(first.queryId());
+        assertThat(journal.findCommittedCdcCheckpoint("tenant", "orders", "epoch-1").orElseThrow().queryId())
+                .isEqualTo(next.queryId());
+        assertThat(journal.findCommittedCdcCheckpoint("tenant", "orders", "epoch-2")).isEmpty();
+    }
+
+    @Test
     void independentInstancesDoNotShareCommittedState() {
         var first = new InMemoryWriteCommitJournal();
         var second = new InMemoryWriteCommitJournal();
@@ -92,6 +110,10 @@ class InMemoryWriteCommitJournalTest {
     }
 
     private static WriteCommitEntry intent(CdcSourceCommitIdentity cdcSource) {
+        return intent("query", cdcSource);
+    }
+
+    private static WriteCommitEntry intent(String queryId, CdcSourceCommitIdentity cdcSource) {
         var table = new QualifiedTableName("catalog", "schema", "table");
         var declaration = new WriteDeclarationSnapshot(table, "0".repeat(64), "0".repeat(64), false);
         // Storage-only test: opaque receipt bytes are fingerprinted, never used as permission to execute.
@@ -99,9 +121,9 @@ class InMemoryWriteCommitJournalTest {
         var binding = new byte[] {2};
         List<byte[]> fragments = List.of(new byte[] {3});
         String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(
-                "query", "tenant", "catalog", "schema.table", "INSERT", -1, binding,
+                queryId, "tenant", "catalog", "schema.table", "INSERT", -1, binding,
                 "principal", receipt, null, cdcSource), fragments);
-        return new WriteCommitEntry("query", "catalog", "schema.table", WriteCommitState.PENDING,
+        return new WriteCommitEntry(queryId, "catalog", "schema.table", WriteCommitState.PENDING,
                 1, fragments, "INSERT", fingerprint, "tenant", "principal", receipt, -1, binding,
                 fingerprint, null, null, 0, null, null, cdcSource);
     }

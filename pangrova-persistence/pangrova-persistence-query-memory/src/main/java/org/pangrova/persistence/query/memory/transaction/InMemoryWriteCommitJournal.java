@@ -23,6 +23,9 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
 
     private final ConcurrentHashMap<String, WriteCommitEntry> entries = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, WriteCommitReceipt> receipts = new ConcurrentHashMap<>();
+    private record StreamGeneration(String tenantId, String streamId, String sourceEpoch) {}
+
+    private final ConcurrentHashMap<StreamGeneration, CdcWriteCheckpoint> committedHeads = new ConcurrentHashMap<>();
     private final java.util.Set<String> acknowledged = ConcurrentHashMap.newKeySet();
     private final java.util.Set<String> publicationStarts = ConcurrentHashMap.newKeySet();
 
@@ -178,10 +181,20 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
     }
 
     private void retainReceipt(WriteCommitEntry entry) {
-        receipts.putIfAbsent(entry.queryId(), new WriteCommitReceipt(entry.queryId(), entry.tenantId(),
+        var receipt = new WriteCommitReceipt(entry.queryId(), entry.tenantId(),
                 entry.catalogName(), entry.tableName(), entry.writeMode(), entry.baseSnapshotId(),
                 entry.commitFingerprint(), entry.state(), entry.timestampMs(), entry.copyFile() != null,
-                entry.cdcSource() != null, entry.cdcSource(), entry.publication()));
+                entry.cdcSource() != null, entry.cdcSource(), entry.publication());
+        var source = entry.cdcSource();
+        if (entry.state() != WriteCommitState.COMMITTED || source == null) {
+            receipts.putIfAbsent(entry.queryId(), receipt);
+            return;
+        }
+        var stream = new StreamGeneration(entry.tenantId(), source.streamId(), source.sourceEpoch());
+        // Publish in per-stream commit order. Replaying a previous receipt must never rewind the head.
+        committedHeads.compute(stream, (key, current) -> receipts.putIfAbsent(entry.queryId(), receipt) == null
+                ? new CdcWriteCheckpoint(entry.queryId(), entry.commitFingerprint(), entry.state(), source)
+                : current);
     }
 
     @Override
@@ -205,14 +218,7 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
     @Override
     public Optional<CdcWriteCheckpoint> findCommittedCdcCheckpoint(
             String tenantId, String streamId, String sourceEpoch) {
-        return receipts.values().stream()
-                .filter(receipt -> receipt.state() == WriteCommitState.COMMITTED && receipt.cdcSource() != null
-                        && receipt.tenantId().equals(tenantId) && receipt.cdcSource().streamId().equals(streamId)
-                        && receipt.cdcSource().sourceEpoch().equals(sourceEpoch))
-                .max(java.util.Comparator.comparingLong(WriteCommitReceipt::finalizedAtMs)
-                        .thenComparing(WriteCommitReceipt::queryId))
-                .map(receipt -> new CdcWriteCheckpoint(
-                        receipt.queryId(), receipt.commitFingerprint(), receipt.state(), receipt.cdcSource()));
+        return Optional.ofNullable(committedHeads.get(new StreamGeneration(tenantId, streamId, sourceEpoch)));
     }
 
     @Override
