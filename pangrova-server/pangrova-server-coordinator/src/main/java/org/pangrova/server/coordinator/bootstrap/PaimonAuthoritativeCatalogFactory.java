@@ -31,6 +31,7 @@ import org.pangrova.table.registration.TableRegistrations;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
+import org.pangrova.metadata.api.catalog.ExternalIcebergReadDiscovery;
 import org.pangrova.metadata.api.catalog.ConnectorHandleFactory;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogState;
@@ -136,6 +137,11 @@ public final class PaimonAuthoritativeCatalogFactory {
 
             @Override public CatalogDescriptor sealForPublication(CatalogDescriptor descriptor) {
                 return serving.sealForPublication(descriptor);
+            }
+
+            @Override
+            public Optional<ExternalIcebergReadDiscovery> externalIcebergReadDiscovery(CatalogDescriptor descriptor) {
+                return serving.externalIcebergReadDiscovery(descriptor);
             }
 
             @Override public void verifyPrivateMetadata(CatalogDescriptor descriptor) {

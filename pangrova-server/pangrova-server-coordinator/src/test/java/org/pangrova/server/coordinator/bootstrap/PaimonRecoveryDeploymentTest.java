@@ -3,6 +3,9 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.catalog.CatalogHandle;
+import org.pangrova.metadata.api.catalog.ConnectorHandleFactory;
+import org.pangrova.metadata.api.catalog.ExternalIcebergReadDiscovery;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.server.coordinator.bootstrap.enums.CompactionVisit;
@@ -22,6 +25,25 @@ import static org.assertj.core.api.Assertions.assertThat;
 class PaimonRecoveryDeploymentTest {
     private static final String INCARNATION = "8507f831-7b28-4451-8437-44054cac7063";
     private static final SourceCatalogDeployment ORIGINAL = new SourceCatalogDeployment("lake", INCARNATION, 4);
+
+    @Test
+    void privateMetadataDecoratorPreservesOriginalServingDiscoveryWithoutOpeningAHandle() {
+        var iceberg = descriptor("lake", "iceberg", CatalogState.ACTIVE, INCARNATION, 4);
+        ExternalIcebergReadDiscovery discovery = (session, table, check) -> Optional.empty();
+        var serving = new ConnectorHandleFactory() {
+            @Override public CatalogHandle create(CatalogDescriptor descriptor) {
+                throw new AssertionError("Discovery must precede ordinary serving lookup");
+            }
+
+            @Override
+            public Optional<ExternalIcebergReadDiscovery> externalIcebergReadDiscovery(CatalogDescriptor descriptor) {
+                assertThat(descriptor).isSameAs(iceberg);
+                return Optional.of(discovery);
+            }
+        };
+        var decorated = PaimonAuthoritativeCatalogFactory.withPrivateMetadata(serving, Optional.empty());
+        assertThat(decorated.externalIcebergReadDiscovery(iceberg)).containsSame(discovery);
+    }
 
     @Test
     void returnsOnlyTheExactActivePaimonDeployment() {
