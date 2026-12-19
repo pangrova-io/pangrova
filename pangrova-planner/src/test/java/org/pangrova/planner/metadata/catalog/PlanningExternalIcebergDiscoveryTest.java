@@ -49,6 +49,16 @@ class PlanningExternalIcebergDiscoveryTest {
     }
 
     @Test
+    void calciteExactLookupEntersFrozenAdmissionWithoutAnOrdinaryTable() {
+        var fixture = new CatalogLookup(Optional.of(frozen()));
+        var resolver = resolver(fixture, (session, key) -> fixture.calls.add("select"));
+        assertThatThrownBy(() -> resolver.discoverExactSpelling(TABLE))
+                .isInstanceOf(MetadataResolutionException.class)
+                .hasRootCauseMessage("External Iceberg requires its qualified original planning route");
+        assertThat(fixture.calls).containsExactly("select", "hint", "select", "table-control");
+    }
+
+    @Test
     void deniedSelectNeverObservesRegistrationOrServingMetadata() {
         var fixture = new CatalogLookup(Optional.of(frozen()));
         var resolver = resolver(fixture, (session, key) -> {

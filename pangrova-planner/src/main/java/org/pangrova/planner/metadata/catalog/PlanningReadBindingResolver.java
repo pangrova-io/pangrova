@@ -179,6 +179,16 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
             if (admitted != null) return discoveredFromBinding(authority, admitted);
         }
         return withSession(authority.base(), session -> {
+            // Registered external tables are absent from the serving connector's ordinary catalog.
+            // Check the protected registration before asking that catalog for exact spelling.
+            if (authority.relation().metadataKind().isEmpty() && externalSelectCheck.isPresent()) {
+                var frozen = catalogs.externalIcebergHint(authority.base(), session, externalSelectCheck.orElseThrow());
+                if (frozen.isPresent()) {
+                    var admitted = resolveAdmitted(authority, null, frozen);
+                    requireFrozenExternalSelection(admitted.binding().orElseThrow(), frozen.orElseThrow());
+                    return MetadataResolvedTable.fromReadBinding(this, authority, null);
+                }
+            }
             var metadata = catalogs.metadataForQuery(table.catalog(), session);
             if (requireExactSpelling) {
                 if (!metadata.supportsExactTableNameLookup()) return null;
@@ -332,6 +342,11 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
     }
 
     private AdmittedRead resolveAdmitted(PlanningRelationAuthority authority, ConnectorReadDiscovery discovery) {
+        return resolveAdmitted(authority, discovery, Optional.empty());
+    }
+
+    private AdmittedRead resolveAdmitted(PlanningRelationAuthority authority, ConnectorReadDiscovery discovery,
+            Optional<ExternalIcebergReadSnapshot> frozen) {
         var key = authority.display();
         if (!allows(authority)) {
             throw new IllegalArgumentException("Source is outside the exact selected vector: " + key);
@@ -342,7 +357,8 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         var existing = bindings.putIfAbsent(authority, proposed);
         if (existing != null) return requirePinnedPublication(authority, await(existing));
         try {
-            proposed.complete(withSession(authority.base(), session -> loadAdmitted(authority, session, discovery)));
+            proposed.complete(withSession(authority.base(), session ->
+                    loadAdmitted(authority, session, discovery, frozen)));
         } catch (RuntimeException e) {
             proposed.completeExceptionally(
                     new MetadataResolutionException(key.catalog(), key.schema(), key.table(), e));
@@ -394,13 +410,13 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
     }
 
     private AdmittedRead loadAdmitted(PlanningRelationAuthority authority,
-            ConnectorSession session, ConnectorReadDiscovery discovery) {
+            ConnectorSession session, ConnectorReadDiscovery discovery, Optional<ExternalIcebergReadSnapshot> hint) {
         var key = authority.display();
         var metadataRelation = authority.relation().metadataKind().isPresent();
         var check = externalSelectCheck;
         if (!metadataRelation && check.isPresent()) {
             var acl = check.orElseThrow();
-            var frozen = catalogs.externalIcebergHint(authority.base(), session, acl);
+            var frozen = hint.or(() -> catalogs.externalIcebergHint(authority.base(), session, acl));
             if (frozen.isPresent()) {
                 var original = frozen.orElseThrow();
                 var override = PlanningSnapshotSelectors.snapshot(session, key.catalog(), key.schema(), key.table());
