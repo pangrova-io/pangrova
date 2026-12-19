@@ -430,6 +430,12 @@ public class ReleaseIsolatedLanceProbe {
                         return owner;
                     });
                 }
+                try (var lease = inventory.acquireService("lance",
+                        org.pangrova.protocol.catalog.LanceRecordedCompactionPlanningFormat.class).orElseThrow()) {
+                    require(lease.call(service -> service.getClass().getClassLoader() == plugin
+                                    && Thread.currentThread().getContextClassLoader() == plugin),
+                            "Lance recorded planning service has a different artifact owner");
+                }
                 // Resolving just the service class misses lazy JVM linkage of its parameter types.
                 for (Class<?> contractType : List.of(
                         org.pangrova.protocol.catalog.LanceRecordedPlanningCommand.class,
@@ -619,6 +625,20 @@ public class ReleaseIsolatedCatalogProbe {
             System.out.println("Private Paimon embedded SDK generated projection verified");
         } catch (ReflectiveOperationException | java.net.URISyntaxException | java.io.IOException failure) {
             throw new IllegalStateException("Unable to execute the pinned private Paimon code generator", failure);
+        }
+    }
+
+    private static void verifyPrivateIcebergServices(ConnectorPluginInventory inventory, ClassLoader owner) {
+        for (Class<?> type : List.of(
+                org.pangrova.protocol.catalog.IcebergOriginalSdkWriteFormat.class,
+                org.pangrova.protocol.catalog.IcebergCompactionCatalogFormat.class,
+                org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat.class,
+                org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat.class)) {
+            try (var lease = inventory.acquireService("iceberg", type).orElseThrow()) {
+                require(lease.call(service -> service.getClass().getClassLoader() == owner
+                                && Thread.currentThread().getContextClassLoader() == owner),
+                        "Iceberg metadata and " + type.getName() + " have different artifact owners");
+            }
         }
     }
 
@@ -880,6 +900,7 @@ public class ReleaseIsolatedCatalogProbe {
                                 "Roles or co-resident formats reused a connector loader");
                         owners.add(owner);
                         if (format == Format.PAIMON) verifyPrivatePaimonService(inventory, owner, candidate);
+                        if (format == Format.ICEBERG) verifyPrivateIcebergServices(inventory, owner);
                         require(connector.getOutputHandleCodec().codecVersion() > 0
                                         && connector.getSplitManager() != null,
                                 format + " did not initialize its runtime SPI");
