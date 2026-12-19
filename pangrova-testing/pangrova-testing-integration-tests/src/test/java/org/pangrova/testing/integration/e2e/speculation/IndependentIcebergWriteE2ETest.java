@@ -93,11 +93,51 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     verifySdk(endpoint, catalog.properties(), third, 17L, 19L);
                     verifySql(sql, "", 17L, 19L);
                     verifySql(sql, " FOR VERSION AS OF " + second.identity().snapshot(), 7L, 9L, 11L);
+                    for (long value = 20; value < 24; value++) {
+                        sql.execute("INSERT INTO lake.db.docs VALUES (" + value + ")");
+                    }
+                    var selected = reads.parent(catalog.deployment(), key, OptionalLong.empty());
+                    var before = selected.parent();
+                    Long[] expected = {17L, 19L, 20L, 21L, 22L, 23L};
+                    verifySdk(endpoint, catalog.properties(), before, expected);
+                    try (var receipt = sql.executeQuery("COMPACT lake.db.docs")) {
+                        assertThat(receipt.next()).isTrue();
+                        assertThat(receipt.getLong("files_compacted")).isEqualTo(5);
+                        assertThat(receipt.getLong("files_produced")).isEqualTo(1);
+                        assertThat(receipt.next()).isFalse();
+                    }
+                    var after = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
+                    assertThat(after.identity().sequence()).isEqualTo(before.identity().sequence() + 1);
+                    verifyCompaction(db, selected.controlTableId());
+                    verifySdk(endpoint, catalog.properties(), after, expected);
+                    verifySql(sql, "", expected);
+                    verifySql(sql, " FOR VERSION AS OF " + before.identity().snapshot(), expected);
                 }
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Iceberg write diagnostics at "
                         + processes.retainDiagnostics()));
                 throw failure;
+            }
+        }
+    }
+
+    private static void verifyCompaction(javax.sql.DataSource db, java.util.UUID table) throws java.sql.SQLException {
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
+                SELECT a.run_id, i.task_id, i.worker_id, i.drained_at, r.state
+                  FROM iceberg_compaction_admissions a
+                  JOIN table_control_maintenance_run r ON r.run_id=a.run_id
+                  JOIN compaction_group_worker_issuances i ON i.run_id=a.run_id
+                 WHERE r.table_id=?
+                """)) {
+            statement.setObject(1, table);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString("state")).isEqualTo("SUCCEEDED");
+                assertThat(rows.getObject("drained_at")).isNotNull();
+                org.slf4j.LoggerFactory.getLogger(IndependentIcebergWriteE2ETest.class).info(
+                        "Iceberg COMPACT run={} task={} worker={}", rows.getString("run_id"),
+                        rows.getString("task_id"), rows.getString("worker_id"));
+                assertThat(rows.next()).isFalse();
             }
         }
     }

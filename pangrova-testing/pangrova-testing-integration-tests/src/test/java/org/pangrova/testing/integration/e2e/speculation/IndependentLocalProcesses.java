@@ -16,7 +16,7 @@ import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.query.statement.LanceCompactionPeerIdentity;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.server.coordinator.bootstrap.LanceIndexedCompactionFixtureManifest;
-import org.pangrova.server.coordinator.bootstrap.PaimonCompactionFixtureManifest;
+import org.pangrova.server.coordinator.bootstrap.SdkCompactionFixtureManifest;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain;
 import org.pangrova.server.coordinator.bootstrap.RealtimeEventQualificationMain;
@@ -536,50 +536,29 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     void enrollIcebergWrites(String catalog, Path report) throws Exception {
-        var binding = CatalogExecutionBindingFactory.from(new PostgresCatalogDeploymentRepository(
-                metadataDataSource()).getCatalogDescriptor(catalog).orElseThrow());
-        var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(workerId(1)).request().capabilityInventory());
-        var cohort = org.pangrova.protocol.catalog.OriginalSdkWriteQualification.cohort(
-                binding, ProcessSecurityAuthority.TENANT);
-        var root = Files.createDirectory(workspace.resolve("iceberg-issued"));
-        var args = LocalReleaseEvidence.ICEBERG_WRITE.signedArguments(root, artifacts,
-                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), cohort,
-                Map.of(TrustedReleaseRole.ICEBERG_ORIGINAL_SDK_WRITE, report), inventory.toByteArray());
-        stopWorkers();
-        originalSdkWrites = true;
-        for (int index : List.of(1, 2)) {
-            var id = workerId(index);
-            var workerArgs = new ArrayList<>(args);
-            workerArgs.addAll(List.of("--iceberg-write-coordinator-artifact",
-                    artifacts.roleArtifact("coordinator").toString(),
-                    "--iceberg-write-drafts", Files.createDirectory(root.resolve(id)).toString()));
-            workerReleaseArguments = List.copyOf(workerArgs);
-            startWorker(id);
-            var live = acceptedWorkers.get(id).request();
-            if (!inventory.equals(CapabilityInventoryCodec.decode(live.capabilityInventory()))) {
-                throw new IllegalStateException("Iceberg Worker inventory changed after enrollment");
-            }
-        }
-        enrollOrdinaryWorkers(() -> {
-            var coordinatorArgs = new ArrayList<>(args);
-            coordinatorArgs.addAll(List.of("--iceberg-write-drafts",
-                    Files.createDirectory(root.resolve("coordinator")).toString()));
-            coordinatorReleaseArguments = List.copyOf(coordinatorArgs);
-        });
+        enrollSdkCompaction(catalog, report, SdkCompactionFixtureManifest.ICEBERG,
+                LocalReleaseEvidence.ICEBERG_WRITE, TrustedReleaseRole.ICEBERG_ORIGINAL_SDK_WRITE);
     }
 
     void enrollPaimonCompaction(String catalog, Path report) throws Exception {
+        enrollSdkCompaction(catalog, report, SdkCompactionFixtureManifest.PAIMON,
+                LocalReleaseEvidence.PAIMON_WRITE, TrustedReleaseRole.PAIMON_ORIGINAL_SDK_WRITE);
+    }
+
+    private void enrollSdkCompaction(String catalog, Path report, SdkCompactionFixtureManifest sdk,
+            LocalReleaseEvidence evidence, TrustedReleaseRole role) throws Exception {
+        String format = sdk.format();
         var binding = CatalogExecutionBindingFactory.from(new PostgresCatalogDeploymentRepository(
                 metadataDataSource()).getCatalogDescriptor(catalog).orElseThrow());
         var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(workerId(1)).request().capabilityInventory());
         var cohort = org.pangrova.protocol.catalog.OriginalSdkWriteQualification.cohort(
                 binding, ProcessSecurityAuthority.TENANT);
-        var root = Files.createDirectory(workspace.resolve("paimon-issued"));
-        var args = LocalReleaseEvidence.PAIMON_WRITE.signedArguments(root, artifacts,
+        var root = Files.createDirectory(workspace.resolve(format + "-issued"));
+        var args = evidence.signedArguments(root, artifacts,
                 LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), cohort,
-                Map.of(TrustedReleaseRole.PAIMON_ORIGINAL_SDK_WRITE, report), inventory.toByteArray());
+                Map.of(role, report), inventory.toByteArray());
         var workerArgs = new ArrayList<>(args);
-        workerArgs.addAll(List.of("--paimon-write-coordinator-artifact",
+        workerArgs.addAll(List.of("--" + format + "-write-coordinator-artifact",
                 artifacts.roleArtifact("coordinator").toString()));
         stopWorkers();
         workerReleaseArguments = List.copyOf(workerArgs);
@@ -587,27 +566,27 @@ final class IndependentLocalProcesses implements AutoCloseable {
         int port = availablePort();
         var origin = URI.create("https://localhost:" + port);
         var configured = new LinkedHashMap<String, LocalCompactionWorker>();
-        var peers = new ArrayList<PaimonCompactionFixtureManifest.Peer>();
+        var peers = new ArrayList<SdkCompactionFixtureManifest.Peer>();
         for (int index : List.of(1, 2)) {
             var id = workerId(index);
-            var token = independentCompactionToken("paimon-" + index);
-            configured.put(id, LocalCompactionWorker.paimon(root.resolve(id), tls.root(), token, origin));
+            var token = independentCompactionToken(format + "-" + index);
+            configured.put(id, LocalCompactionWorker.sdk(sdk, root.resolve(id), tls.root(), token, origin));
             compactionWorkers = Map.copyOf(configured);
             startWorker(id);
             var live = acceptedWorkers.get(id).request();
             if (!inventory.equals(CapabilityInventoryCodec.decode(live.capabilityInventory()))) {
-                throw new IllegalStateException("Paimon Worker inventory changed after enrollment");
+                throw new IllegalStateException(format + " Worker inventory changed after enrollment");
             }
-            peers.add(new PaimonCompactionFixtureManifest.Peer(id, live.workerExecutionIdentity(), token));
+            peers.add(new SdkCompactionFixtureManifest.Peer(id, live.workerExecutionIdentity(), token));
         }
-        var manifest = PaimonCompactionFixtureManifest.write(root, port, coordinatorIdentity,
+        var manifest = sdk.write(root, port, coordinatorIdentity,
                 tls.root(), ProcessSecurityAuthority.TENANT, binding, peers);
         enrollOrdinaryWorkers(() -> {
             var coordinatorArgs = new ArrayList<>(args);
-            coordinatorArgs.addAll(List.of("--paimon-write-drafts",
+            coordinatorArgs.addAll(List.of("--" + format + "-write-drafts",
                     Files.createDirectory(root.resolve("coordinator")).toString()));
             coordinatorReleaseArguments = List.copyOf(coordinatorArgs);
-            compactionProvider = "paimon-static";
+            compactionProvider = format + "-static";
             compactionManifest = manifest;
         });
     }

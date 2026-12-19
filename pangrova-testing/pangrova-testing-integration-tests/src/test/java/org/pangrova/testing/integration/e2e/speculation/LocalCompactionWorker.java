@@ -1,6 +1,7 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.server.coordinator.bootstrap.SdkCompactionFixtureManifest;
 
 import java.io.IOException;
 import java.net.URI;
@@ -45,11 +46,12 @@ record LocalCompactionWorker(List<String> arguments, Map<String, Object> setting
         return new LocalCompactionWorker(args, settings);
     }
 
-    static LocalCompactionWorker paimon(Path directory, Path rootCa, Path token, URI origin)
+    static LocalCompactionWorker sdk(SdkCompactionFixtureManifest sdk, Path directory, Path rootCa,
+            Path token, URI origin)
             throws IOException {
         var drafts = Files.createDirectories(directory.resolve("write"));
-        return new LocalCompactionWorker(List.of("--paimon-write-drafts", drafts.toString()),
-                settings(directory.resolve("compact"), rootCa, token, origin, "paimon"));
+        return new LocalCompactionWorker(List.of("--" + sdk.format() + "-write-drafts", drafts.toString()),
+                settings(directory.resolve("compact"), rootCa, token, origin, sdk.workerRole()));
     }
 
     private static Map<String, Object> settings(Path directory, Path rootCa, Path token, URI origin,
