@@ -87,10 +87,12 @@ class DmlCopyOnWritePolicyTest {
                 .withOriginalMergeActions(statement);
         assertThat(protectedQuery.observeWriteInput(compiler).serialized().planBytes()).isNotEmpty();
         var graph = protectedQuery.fragmentForCluster(12);
+        assertThat(graph.transfers()).hasSize(2);
         var terminal = graph.stages().stream().filter(stage -> stage.taskType().equals("OUTPUT")).toList();
         assertThat(terminal).singleElement().satisfies(stage -> {
             assertThat(stage.parallelism()).isEqualTo(1);
             var root = (LogicalTableModify) stage.fragment().relNode();
+            assertThat(root.explain()).doesNotContain("TableScan").contains("PangrovaExchangeInput");
             assertThat(OriginalMergeAction.selected(root)).isEqualTo(OriginalMergeAction.UPDATE_INSERT);
             assertThat(stage.fragment().toSubstraitBytes(compiler)).isNotEmpty();
         });
@@ -136,6 +138,31 @@ class DmlCopyOnWritePolicyTest {
         assertThat(proof.getRowType().getFieldList().get(3).getType().getSqlTypeName()).isEqualTo(SqlTypeName.INTEGER);
         assertThat(new SubstraitPlanSerializer().serialize(new SubstraitConverter().convert(copied))).isNotEmpty();
         return proof;
+    }
+
+    @Test
+    void matchedDeleteReadsProtectedRowsBeforeTheFencedWriter() {
+        var schema = CalciteSchema.createRootSchema(false);
+        schema.add("target_rows", matchedTable());
+        var compiler = new org.pangrova.planner.analysis.SqlCompiler(new PangrovaPlanner(schema),
+                new SubstraitConverter(), new SubstraitPlanSerializer());
+        var access = authority(true, true);
+        var graph = compiler.compileStatementToPlannedQuery(
+                        compiler.parseToAst("DELETE FROM target_rows WHERE score > 0"))
+                .applyColumnMasks(new ColumnMaskApplier(access), WRITER)
+                .applyRowFilters(new RowFilterApplier(access), WRITER)
+                .fragmentForCluster(12);
+        assertThat(graph.transfers()).hasSize(1);
+        assertThat(graph.stages()).hasSize(2).allSatisfy(stage -> {
+            assertThat(stage.fragment().toSubstraitBytes(compiler)).isNotEmpty();
+            var plan = stage.fragment().relNode().explain();
+            if (stage.taskType().equals("OUTPUT")) {
+                assertThat(stage.parallelism()).isEqualTo(1);
+                assertThat(plan).contains("LogicalTableModify", "PangrovaExchangeInput").doesNotContain("TableScan");
+            } else {
+                assertThat(plan).contains("LogicalFilter", "TableScan").doesNotContain("TableModify");
+            }
+        });
     }
 
     @Test

@@ -227,6 +227,10 @@ artifacts. Each SQL write still needs authorization and the original query's
 durable task admission. For `INSERT`, `DELETE` and `MERGE`, the Coordinator
 reopens the selected task's original output allocation before accepting its
 receipt. It rejects mismatched table, mode, tenant, slot or attempt identities.
+For matched-row `DELETE` and ordered-action `MERGE`, the read stages open
+the selected file revisions under their own Worker leases. The single write
+task consumes the gathered rows through exchange inputs. It does not open
+those source files under the output allocation.
 Compaction and snapshot history require separate roles.
 
 ## Qualified Paimon compaction

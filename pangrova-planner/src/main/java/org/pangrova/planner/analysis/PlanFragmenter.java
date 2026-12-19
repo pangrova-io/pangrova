@@ -60,6 +60,7 @@ import org.pangrova.planner.cost.join.PangrovaBroadcastJoin;
 import org.pangrova.planner.cost.join.BroadcastJoinConfig;
 import org.pangrova.planner.cost.join.HashJoinConfig;
 import org.pangrova.planner.cost.join.PangrovaHashJoin;
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.planner.metadata.PlanTable;
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
 import io.substrait.proto.AggregationPhase;
@@ -200,7 +201,7 @@ final class PlanFragmenter {
             liveRead = !correlatedExecution && !(root instanceof TableModify) && !needsRetrievalReducer
                     && terminalPurpose == StageTerminalPurpose.QUERY_RESULT;
             if (!correlatedExecution) {
-                root = enforceGlobalOperators(root, true);
+                root = isolateMutationReads(enforceGlobalOperators(root, true));
             }
             // A TableModify emits rows for one fenced WRITE task, even though
             // Calcite describes its logical result as a single row count. An
@@ -217,6 +218,33 @@ final class PlanFragmenter {
                 addOutputStage(computeStageId);
             }
             return build();
+        }
+
+        // Published source revisions need a READ task with its own provider lease.
+        // Keep the authorized predicates on the producer, and gather the complete
+        // rows before the single fenced writer evaluates ordered merge actions.
+        private static RelNode isolateMutationReads(RelNode root) {
+            if (!(root instanceof TableModify modify)) return root;
+            RelNode input = modify.getInput();
+            if (modify.getOperation() == TableModify.Operation.DELETE
+                    && PlanTable.deleteMutationMode(modify).selectsMatches()) {
+                // The DELETE converter discards Calcite's outer projection.
+                input = input instanceof LogicalProject project
+                        ? project.copy(project.getTraitSet(), List.of(
+                                enforceDistribution(project.getInput(), PangrovaDistribution.SINGLETON)))
+                        : enforceDistribution(input, PangrovaDistribution.SINGLETON);
+            } else if (modify.getOperation() == TableModify.Operation.MERGE
+                    && PlanTable.mergeMutationMode(modify) == MergeMutationMode.ORDERED_ACTIONS) {
+                var project = PlanTable.originalMergeProjection(modify);
+                var join = (LogicalJoin) project.getInput();
+                var gathered = join.copy(join.getTraitSet(), List.of(
+                        enforceDistribution(join.getLeft(), PangrovaDistribution.SINGLETON),
+                        enforceDistribution(join.getRight(), PangrovaDistribution.SINGLETON)));
+                input = project.copy(project.getTraitSet(), List.of(gathered));
+            } else {
+                return root;
+            }
+            return modify.copy(modify.getTraitSet(), List.of(input));
         }
 
         private static boolean isLateralSeries(LogicalCorrelate correlate) {
