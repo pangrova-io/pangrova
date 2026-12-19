@@ -41,12 +41,7 @@ public final class WorkerCompactionRunExecution {
     @GuardedBy("this")
     private CompactionPlanPage noRewritePage;
 
-    /** Opens a bounded continuation over the original plan. */
-    public WorkerCompactionRunExecution(CompactionPlan plan, WorkerCompactionRunScheduler scheduler,
-            CompactionMaintenance connector, CompactionPageAuthority pages) {
-        this(plan, scheduler, connector, pages, () -> {});
-    }
-
+    /** The host binds one ownership checkpoint that resolves the current visitor on each invocation. */
     WorkerCompactionRunExecution(CompactionPlan plan, WorkerCompactionRunScheduler scheduler,
             CompactionMaintenance connector, CompactionPageAuthority pages, Runnable requireOwned) {
         this.requireOwned = Objects.requireNonNull(requireOwned);
@@ -61,8 +56,7 @@ public final class WorkerCompactionRunExecution {
     }
 
     /** Processes at most one bounded scheduler quantum; pending input never implies completion. */
-    public CompactionPageExecution.VisitProgress visit(int pageLimit, Duration elapsedLimit,
-            Runnable requireAuthority) {
+    public CompactionPageExecution.VisitProgress visit(int pageLimit, Duration elapsedLimit) {
         CompactionPlanPage.Cursor start;
         synchronized (this) {
             start = next.orElseThrow(() ->
@@ -70,7 +64,7 @@ public final class WorkerCompactionRunExecution {
             beginOperation();
         }
         try {
-            var progress = scheduler.visit(start, pageLimit, elapsedLimit, owned(requireAuthority),
+            var progress = scheduler.visit(start, pageLimit, elapsedLimit, requireOwned,
                     this::acceptSettlement);
             synchronized (this) {
                 if (!next.equals(progress.next())) {
@@ -130,7 +124,7 @@ public final class WorkerCompactionRunExecution {
      * Deliberately separate from stage/drain visits. A lost publication acknowledgement
      * reuses the sealed settlement digest with the current visitor fence and the format's idempotent publication.
      */
-    public CompactionMaintenance.Publication publish(Runnable requireAuthority) {
+    public CompactionMaintenance.Publication publish() {
         CompactionMaintenance.Publication previous;
         CompactionPlanPage emptyPage;
         synchronized (this) {
@@ -140,7 +134,7 @@ public final class WorkerCompactionRunExecution {
             emptyPage = noRewritePage;
         }
         try {
-            var fence = owned(requireAuthority);
+            var fence = requireOwned;
             fence.run();
             if (previous != null) return previous;
             CompactionMaintenance.SettlementSource source;
@@ -180,12 +174,5 @@ public final class WorkerCompactionRunExecution {
 
     /** True only when the original first and terminal page proved there was no physical rewrite. */
     public synchronized boolean noRewrite() { return readyToPublish() && noRewritePage != null; }
-
-    private Runnable owned(Runnable requireAuthority) {
-        return () -> {
-            requireOwned.run();
-            requireAuthority.run();
-        };
-    }
 
 }

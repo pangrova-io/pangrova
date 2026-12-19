@@ -522,6 +522,8 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
                     () -> {
                         requireActiveDeadline();
                         guard.requireHeld();
+                        // This is also the visit and publication fence. Resolve the current caller
+                        // here so that a resumed run neither retains an old caller nor probes twice.
                         currentTarget.requireAuthority().run();
                         requireActiveDeadline();
                     });
@@ -565,8 +567,7 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
                     if (isClosed() || expired()) {
                         throw new IllegalStateException("Original Worker compaction reached its admitted deadline");
                     }
-                    var visited = execution.visit(limits.pagesPerVisit(), limits.visitTimeout(),
-                            target.requireAuthority());
+                    var visited = execution.visit(limits.pagesPerVisit(), limits.visitTimeout());
                     if (execution.shouldWaitForWorker(visited)) {
                         awaitNextVisit(progress, deadline, limits.pollInterval());
                     }
@@ -574,7 +575,7 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
                 if (isClosed() || expired()) {
                     throw new IllegalStateException("Compaction host closed or run expired before publication");
                 }
-                execution.publish(target.requireAuthority());
+                execution.publish();
                 var confirmed = history.confirmedTerminal(admission).orElseThrow(() ->
                         new IllegalStateException("Format did not confirm its exact maintenance terminal receipt"));
                 return confirmedOutcome(confirmed);

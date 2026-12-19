@@ -100,6 +100,10 @@ For qualified Worker compaction of a MANAGED table, the Coordinator records
 the selected source version before dispatch if the periodic observer has
 not yet seen the latest write. It reopens the same physical table and
 checks the version again. A concurrent revision change stops admission.
+Each planning, dispatch and publication checkpoint verifies ownership and
+the current caller's table authority together. Resuming a run rechecks the
+caller against the original admission. The original execution deadline still
+applies across all pages.
 
 ```sql
 COMPACT prod.analytics.events;

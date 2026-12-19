@@ -364,11 +364,11 @@ class WorkerCompactionStageDispatcherTest {
                     throw new AssertionError("Original completed work never selects a replacement Worker");
                 }, 8, nanos::get);
         var scheduler = new WorkerCompactionRunScheduler(plan, authority, authority, originalStage);
-        var execution = new WorkerCompactionRunExecution(plan, scheduler, authority, authority);
+        var execution = new WorkerCompactionRunExecution(plan, scheduler, authority, authority, () -> {});
         var quantum = java.time.Duration.ofNanos(10);
         for (int i = 0; i < 2; i++) {
             f.originalReads.clear();
-            var progress = execution.visit(4, quantum, () -> {});
+            var progress = execution.visit(4, quantum);
             assertTrue(progress.pending());
             assertEquals(Optional.of(cursor), progress.next());
             assertEquals(0, progress.completedPages());
@@ -384,10 +384,11 @@ class WorkerCompactionStageDispatcherTest {
                     throw new AssertionError("Recovered work never selects a replacement Worker");
                 }, 8, nanos::get);
         var restarted = new WorkerCompactionRunExecution(plan,
-                new WorkerCompactionRunScheduler(plan, authority, authority, restartedStage), authority, authority);
+                new WorkerCompactionRunScheduler(plan, authority, authority, restartedStage),
+                authority, authority, () -> {});
         for (int i = 0; i < attempts.size(); i++) {
             f.originalReads.clear();
-            var progress = restarted.visit(4, quantum, () -> {});
+            var progress = restarted.visit(4, quantum);
             assertEquals(List.of(attempts.get(i).attemptId()), f.originalReads.stream().distinct().toList());
             if (i + 1 < attempts.size()) {
                 assertTrue(progress.pending());
@@ -403,7 +404,7 @@ class WorkerCompactionStageDispatcherTest {
         assertEquals(Optional.of(retained), authority.state.settled());
         assertEquals(1, authority.settlements);
         assertEquals(0, authority.publications);
-        assertEquals(new CompactionMaintenance.Publication(1, 1, false), restarted.publish(() -> {}));
+        assertEquals(new CompactionMaintenance.Publication(1, 1, false), restarted.publish());
         assertEquals(1, authority.publications);
         assertTrue(f.calls.isEmpty()); // durable originals required no dispatch, new placement or extra drain
     }
@@ -428,28 +429,37 @@ class WorkerCompactionStageDispatcherTest {
                     throw new AssertionError("Recovery cannot select a replacement Worker");
                 }, 1);
         var scheduler = new WorkerCompactionRunScheduler(plan, fixture, fixture, stage);
-        var run = new WorkerCompactionRunExecution(plan, scheduler, fixture, fixture);
-        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> run.publish(() -> {}));
+        var checkpoints = new AtomicInteger();
+        var run = new WorkerCompactionRunExecution(plan, scheduler, fixture, fixture, () -> {
+            if (checkpoints.get() < 0) throw new IllegalStateException("revoked visitor");
+            checkpoints.incrementAndGet();
+        });
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> run.publish());
         var receipt = new CompactionStage.Receipt(f.work.attempt().identity(), "e".repeat(64), "output", 1, 10);
         f.adapter.retainStageReport(request, f.original.workerId(), 1, f.now.toEpochMilli(),
                 CompactionStageCodec.stageReport(request, receipt).toByteArray());
-        assertTrue(!run.visit(1, java.time.Duration.ofSeconds(1), () -> {}).pending());
+        assertTrue(!run.visit(1, java.time.Duration.ofSeconds(1)).pending());
         assertTrue(run.readyToPublish());
         assertEquals(0, fixture.publications);
         assertEquals(Optional.empty(), run.acknowledgedPublication());
-        var actual = run.publish(() -> {});
+        var actual = run.publish();
         assertEquals(Optional.of(actual), run.acknowledgedPublication());
         assertEquals(1, actual.outputFilesPublished());
         assertEquals(1, fixture.publications);
-        assertEquals(actual, run.publish(() -> {}));
+        int beforeReplay = checkpoints.get();
+        assertTrue(beforeReplay > 0);
+        assertEquals(actual, run.publish());
+        assertEquals(beforeReplay + 1, checkpoints.get());
+        checkpoints.set(-1);
+        assertEquals("revoked visitor", assertThrows(IllegalStateException.class, run::publish).getMessage());
         assertEquals(1, fixture.publications);
 
         // A new process reconstructs the original settled chain in bounded visits.
-        var reopened = new WorkerCompactionRunExecution(plan, scheduler, fixture, fixture);
-        assertTrue(!reopened.visit(1, java.time.Duration.ofSeconds(1), () -> {}).pending());
+        var reopened = new WorkerCompactionRunExecution(plan, scheduler, fixture, fixture, () -> {});
+        assertTrue(!reopened.visit(1, java.time.Duration.ofSeconds(1)).pending());
         assertEquals(1, fixture.settlements);
         assertEquals(Optional.empty(), reopened.acknowledgedPublication());
-        assertTrue(reopened.publish(() -> {}).alreadyPublished());
+        assertTrue(reopened.publish().alreadyPublished());
         assertTrue(reopened.acknowledgedPublication().orElseThrow().alreadyPublished());
         assertEquals(2, fixture.publications);
     }
@@ -467,8 +477,8 @@ class WorkerCompactionStageDispatcherTest {
         var stages = new WorkerCompactionStageExecutor(f.adapter, f.work.catalog(), f.work.schemaName(),
                 f.work.tableName(), f.successor(), work -> { throw new AssertionError("Already settled"); }, 1);
         var scheduler = new WorkerCompactionRunScheduler(plan, fixture, fixture, stages);
-        var run = new WorkerCompactionRunExecution(plan, scheduler, fixture, fixture);
-        run.visit(1, java.time.Duration.ofSeconds(1), () -> {});
+        var run = new WorkerCompactionRunExecution(plan, scheduler, fixture, fixture, () -> {});
+        run.visit(1, java.time.Duration.ofSeconds(1));
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         fixture.onPublish = () -> {
@@ -482,11 +492,11 @@ class WorkerCompactionStageDispatcherTest {
         };
         var pool = Executors.newFixedThreadPool(2);
         try {
-            var writer = pool.submit(() -> run.publish(() -> {}));
+            var writer = pool.submit(() -> run.publish());
             assertTrue(entered.await(5, TimeUnit.SECONDS));
             var observer = pool.submit(() -> {
                 assertTrue(run.statistics().isPresent());
-                var busy = assertThrows(IllegalStateException.class, () -> run.publish(() -> {}));
+                var busy = assertThrows(IllegalStateException.class, () -> run.publish());
                 assertTrue(busy.getMessage().contains("active operation"));
             });
             observer.get(5, TimeUnit.SECONDS);
@@ -579,18 +589,18 @@ class WorkerCompactionStageDispatcherTest {
                 }, 2);
         var authority = new SchedulerPage(issued);
         var scheduler = new WorkerCompactionRunScheduler(plan, authority, authority, executor);
-        var execution = new WorkerCompactionRunExecution(plan, scheduler, authority, authority);
-        var first = execution.visit(1, java.time.Duration.ofSeconds(1), () -> {});
+        var execution = new WorkerCompactionRunExecution(plan, scheduler, authority, authority, () -> {});
+        var first = execution.visit(1, java.time.Duration.ofSeconds(1));
         assertTrue(first.pending());
         assertEquals(2, selected.get());
         assertTrue(!execution.shouldWaitForWorker(first));
-        var second = execution.visit(1, java.time.Duration.ofSeconds(1), () -> {});
+        var second = execution.visit(1, java.time.Duration.ofSeconds(1));
         assertTrue(second.pending());
         assertEquals(3, selected.get()); // complete this original sweep, no duplicate placement probe
         assertTrue(execution.shouldWaitForWorker(second));
         assertEquals(java.util.Set.of(0L, 1L, 2L), visited);
         // The next ordinary report/poll visit starts a fresh, again bounded sweep.
-        var later = execution.visit(1, java.time.Duration.ofSeconds(1), () -> {});
+        var later = execution.visit(1, java.time.Duration.ofSeconds(1));
         assertTrue(later.pending());
         assertEquals(5, selected.get());
         assertTrue(!execution.shouldWaitForWorker(later));
