@@ -13,6 +13,7 @@ import java.io.StringWriter;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -21,7 +22,11 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.ToLongFunction;
 
@@ -41,6 +46,8 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
     private final Map<Version, byte[]> historical = new ConcurrentHashMap<>();
     private final Map<String, CurrentObject> current = new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<Request> requests = new ConcurrentLinkedQueue<>();
+    private static final Duration MAX_RESPONSE_HOLD = Duration.ofSeconds(30);
+    private final AtomicReference<RangedGetHold> responseHold = new AtomicReference<>();
     private volatile boolean omitPutVersion;
 
     public OssVersionedObjectFixture(SSLContext tls, ToLongFunction<byte[]> checksum) throws IOException {
@@ -300,6 +307,8 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
             int end = bounds[1];
             if (start < 0 || end >= bytes.length || end < start) throw new IOException("Unexpected range");
             int count = end - start + 1;
+            var hold = responseHold.get();
+            if (hold != null) hold.beforeResponse(path, version);
             response.set("Content-Range", "bytes " + start + "-" + end + "/" + bytes.length);
             exchange.sendResponseHeaders(206, count);
             exchange.getResponseBody().write(bytes, start, count);
@@ -326,7 +335,79 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         }
     }
 
-    @Override public void close() { server.stop(0); }
+    /** Withholds one exact successful 206 response on this isolated server only. */
+    public RangedGetHold holdNextRangedGet(String path, String version) {
+        var selected = new Version(path, version);
+        if (!historical.containsKey(selected)) {
+            throw new IllegalArgumentException("No exact historical fixture object to hold");
+        }
+        var hold = new RangedGetHold(selected);
+        if (!responseHold.compareAndSet(null, hold)) {
+            throw new IllegalStateException("An OSS response hold is already installed");
+        }
+        return hold;
+    }
+
+    private enum ResponseHoldPhase { HELD, RELEASED, TIMED_OUT, CLOSED_EARLY }
+
+    /** A single bounded response observation with deterministic release. */
+    public final class RangedGetHold implements AutoCloseable {
+        private final Version selected;
+        private final AtomicBoolean entered = new AtomicBoolean();
+        private final AtomicReference<ResponseHoldPhase> phase = new AtomicReference<>(ResponseHoldPhase.HELD);
+        private volatile long enteredNanos;
+        private final CountDownLatch response = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+
+        private RangedGetHold(Version selected) { this.selected = selected; }
+
+        private void beforeResponse(String path, String version) throws IOException {
+            if (!selected.equals(new Version(path, version)) || !entered.compareAndSet(false, true)) return;
+            enteredNanos = System.nanoTime();
+            response.countDown();
+            try {
+                if (!release.await(MAX_RESPONSE_HOLD.toMillis(), TimeUnit.MILLISECONDS)
+                        && phase.compareAndSet(ResponseHoldPhase.HELD, ResponseHoldPhase.TIMED_OUT)) {
+                    throw new IOException("Timed out withholding original OSS range response");
+                }
+            } catch (InterruptedException interrupted) {
+                phase.compareAndSet(ResponseHoldPhase.HELD, ResponseHoldPhase.CLOSED_EARLY);
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted while withholding original OSS range response", interrupted);
+            }
+        }
+
+        /** Waits for the exact historical request to enter the bounded response hold. */
+        public void requireProviderResponse(Duration timeout) throws InterruptedException {
+            if (!response.await(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
+                throw new IllegalStateException("Original OSS range GET never entered the response hold");
+            }
+        }
+
+        /** Records that the test, rather than teardown or the watchdog, released the held response. */
+        public void releaseBeforeDeadline() {
+            try {
+                if (response.getCount() != 0 || System.nanoTime() - enteredNanos >= MAX_RESPONSE_HOLD.toNanos()
+                        || !phase.compareAndSet(ResponseHoldPhase.HELD, ResponseHoldPhase.RELEASED)) {
+                    throw new IllegalStateException("Original OSS response was not held through cancellation");
+                }
+            } finally {
+                close();
+            }
+        }
+
+        @Override public void close() {
+            phase.compareAndSet(ResponseHoldPhase.HELD, ResponseHoldPhase.CLOSED_EARLY);
+            release.countDown();
+            responseHold.compareAndSet(this, null);
+        }
+    }
+
+    @Override public void close() {
+        var hold = responseHold.getAndSet(null);
+        if (hold != null) hold.close();
+        server.stop(0);
+    }
 
     private record Version(String path, String version) {}
 

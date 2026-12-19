@@ -268,11 +268,40 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                         cursor.readId(), original.fingerprint());
             }
             manifestReads(wire, beforeFlight, physical.path(), physical.version());
+            verifyHistoricalBlobCancellation(processes, wire, id, original.fingerprint(), all, worker);
             org.slf4j.LoggerFactory.getLogger(IndependentOssManagedBlobPublicationE2ETest.class)
                     .info("event=retained_dataset_oss_blob_native_flight_observed sourceVersion=2 "
                                     + "datasetManifestSha256={} sourceManifestSha256={} bytes=32",
                             published.manifestSha256(), physical.manifest());
         }
+    }
+
+    private static void verifyHistoricalBlobCancellation(IndependentLocalProcesses processes,
+            OssVersionedObjectFixture wire, org.pangrova.common.client.dataset.DatasetVersionId id,
+            String fingerprint, byte[] originalBytes, org.pangrova.protocol.v2.WorkerExecutionIdentity worker)
+            throws Exception {
+        String path;
+        String version;
+        try (var connection = processes.metadataDataSource().getConnection();
+                var query = connection.prepareStatement("""
+                        SELECT r.object_key,r.version_id FROM managed_source_exact_closure_members m
+                        JOIN managed_source_exact_closure_receipts r
+                          ON r.fingerprint=m.receipt_fingerprint AND r.relative_path=m.relative_path
+                        WHERE m.fingerprint=? AND r.provider='OSS' AND r.size_bytes=? AND r.content_sha256=?
+                        """)) {
+            query.setString(1, fingerprint);
+            query.setInt(2, originalBytes.length);
+            query.setString(3, Sha256Digests.sha256Hex(originalBytes));
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                path = "/" + BUCKET + "/" + rows.getString(1);
+                version = rows.getString(2);
+                assertThat(rows.next()).isFalse();
+            }
+        }
+        var held = wire.holdNextRangedGet(path, version);
+        IndependentManagedBlobPublicationE2ETest.verifyCancellationDuringVersionedMediaRead(
+                processes, id, fingerprint, worker, held::releaseBeforeDeadline, held::requireProviderResponse);
     }
 
     private static void verifyPublicWindows(IndependentLocalProcesses processes, Path workspace,

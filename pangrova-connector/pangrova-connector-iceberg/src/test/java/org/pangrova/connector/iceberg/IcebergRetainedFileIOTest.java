@@ -821,6 +821,7 @@ class IcebergRetainedFileIOTest {
                             return input.readNBytes(length);
                         }
                     }, identity -> assertThat(identity).isPresent());
+            assertThat(ExternalIcebergReadSnapshot.hasRegistration(selected, accepted.membershipDigest())).isTrue();
             assertThat(plan.selection().sourceIdentity()).isEqualTo(selected.sourceIdentity());
             assertThat(plan.selection().snapshotId()).hasValue(frozen.snapshot());
             assertThat(plan.selection().physicalOwner()).isEmpty();

@@ -97,6 +97,7 @@ std::string identity(const DataSplit& split, const ExactObjectRevisionRef& recei
     frame(input, external.registration_id());
     frame(input, external.registration_sha256());
   }
+  // Match the Java sealing order: external registration precedes partition values.
   if (split.has_iceberg_exact_table_root()) {
     frame(input, std::to_string(split.partition_values_size()));
     for (const auto& value : split.partition_values()) frame(input, value.SerializeAsString());

@@ -189,6 +189,62 @@ class TaskCleanupSchedulingTest {
         }
     }
 
+    @Test
+    void ordinaryCancellationFailureRetainsTheOwnerButDoesNotStopOtherLocalCleanup() {
+        var tasks = new WorkerTaskRegistry(3, TaskLifecycleMetrics.disabled());
+        var first = receivedTask("cancel-first");
+        var second = receivedTask("cancel-second");
+        var terminal = finishedTask("terminal");
+        tasks.register(first);
+        tasks.register(second);
+        tasks.register(terminal);
+        var cancellations = new java.util.ArrayList<String>();
+        var cleanup = new java.util.concurrent.atomic.AtomicInteger();
+        terminal.retainCleanupRetry(cleanup::incrementAndGet);
+        var primary = new IllegalStateException("First local cancellation failure");
+        var secondary = new IllegalStateException("Second local cancellation failure");
+        var drain = new TaskDrainExecutor(tasks, null, id -> {
+            cancellations.add(id);
+            throw cancellations.size() == 1 ? primary : secondary;
+        });
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(drain::cancelAllRunningTasks).isSameAs(primary);
+        assertThat(primary.getSuppressed()).containsExactly(secondary);
+        assertThat(cancellations).containsExactlyInAnyOrder(first.taskId(), second.taskId());
+        assertThat(cleanup).hasValue(1);
+        assertThat(tasks.get(terminal.taskId())).isNull();
+        assertThat(tasks.get(first.taskId())).isSameAs(first);
+        assertThat(tasks.get(second.taskId())).isSameAs(second);
+        assertThat(first.getState()).isEqualTo(TaskState.RECEIVED);
+        assertThat(second.getState()).isEqualTo(TaskState.RECEIVED);
+    }
+
+    @Test
+    void shutdownDrainAttemptsEachOriginalTaskBeforeReportingTheFirstCancellationFailure() {
+        var tasks = new WorkerTaskRegistry(2, TaskLifecycleMetrics.disabled());
+        var first = receivedTask("drain-first");
+        var second = receivedTask("drain-second");
+        tasks.register(first);
+        tasks.register(second);
+        var cancellations = new java.util.ArrayList<String>();
+        var original = new IllegalStateException("Original owner did not confirm cancellation");
+        var drain = new TaskDrainExecutor(tasks, null, id -> {
+            cancellations.add(id);
+            if (cancellations.size() == 1) throw original;
+        });
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> drain.drainAndWait(0)).isSameAs(original);
+        assertThat(cancellations).containsExactlyInAnyOrder(first.taskId(), second.taskId());
+        assertThat(tasks.get(first.taskId())).isSameAs(first);
+        assertThat(tasks.get(second.taskId())).isSameAs(second);
+    }
+
+    private static TaskInfo receivedTask(String id) {
+        var request = org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture.request(
+                id, "query", 0, 0, org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ, new byte[]{1});
+        return new TaskInfo(id, request, Instant.now());
+    }
+
     private static TaskInfo finishedTask(String id) {
         var info = new TaskInfo(id, org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture.request(id, "query", 0, 0, org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ, "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8)), Instant.now());
         assertThat(info.compareAndSetState(TaskState.RECEIVED, TaskState.RUNNING)).isTrue();

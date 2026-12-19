@@ -78,10 +78,11 @@ final class TaskDrainExecutor {
         LOG.info("event=task_manager_draining count={} timeoutSeconds={}", pending.size(), timeoutSeconds);
         if (pending.isEmpty()) return;
         awaitTerminalTasks(pending, timeoutSeconds);
-        int forceCancelled = forceCancelNonTerminal();
-        if (forceCancelled > 0) {
-            LOG.warn("event=drain_force_cancelled count={}", forceCancelled);
+        var forced = cancelNonTerminal();
+        if (forced.requested() > 0) {
+            LOG.warn("event=drain_force_cancelled count={}", forced.requested());
         }
+        if (forced.failure() != null) throw forced.failure();
         LOG.info("event=task_manager_drained");
     }
 
@@ -110,29 +111,48 @@ final class TaskDrainExecutor {
         }
     }
 
-    private int forceCancelNonTerminal() {
-        int forceCancelled = 0;
-        for (TaskInfo info : tasks.values()) {
-            if (!TaskStateTransitions.isTerminal(info.getState())) {
+    private CancellationSweep cancelNonTerminal() {
+        int requested = 0;
+        RuntimeException failure = null;
+        for (var entry : tasks.entries()) {
+            var info = entry.getValue();
+            if (tasks.get(entry.getKey()) != info || TaskStateTransitions.isTerminal(info.getState())) continue;
+            try {
                 cancelTask.accept(info.taskId());
-                forceCancelled++;
+                requested++;
+            } catch (RuntimeException rejected) {
+                // Leave the original failed owner registered for ordinary join/retry.
+                failure = append(failure, rejected);
             }
         }
-        return forceCancelled;
+        return new CancellationSweep(requested, failure);
     }
 
+    private record CancellationSweep(int requested, RuntimeException failure) {}
+
     int cancelAllRunningTasks() {
-        int cancelled = 0;
-        for (var entry : tasks.entries()) {
-            if (!TaskStateTransitions.isTerminal(entry.getValue().getState())) {
-                cancelTask.accept(entry.getKey());
-                cancelled++;
-            }
+        var cancellation = cancelNonTerminal();
+        RuntimeException failure = cancellation.failure();
+        int released = 0;
+        try {
+            released = releaseTerminalExecutorsCount();
+        } catch (RuntimeException rejected) {
+            failure = append(failure, rejected);
         }
-        int released = releaseTerminalExecutorsCount();
-        cleanupTerminalTasks(Duration.ZERO);
-        LOG.info("event=cancel_all_running_tasks cancelled={} released={}", cancelled, released);
-        return cancelled + released;
+        try {
+            cleanupTerminalTasks(Duration.ZERO);
+        } catch (RuntimeException rejected) {
+            failure = append(failure, rejected);
+        }
+        if (failure != null) throw failure;
+        LOG.info("event=cancel_all_running_tasks cancelled={} released={}", cancellation.requested(), released);
+        return cancellation.requested() + released;
+    }
+
+    private static RuntimeException append(RuntimeException primary, RuntimeException next) {
+        if (primary == null) return next;
+        if (primary != next) primary.addSuppressed(next);
+        return primary;
     }
 
     private int releaseTerminalExecutorsCount() {
