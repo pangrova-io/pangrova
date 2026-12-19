@@ -431,7 +431,10 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
                         stateStoreDataSource(), table, "title_vector");
                 var second = GeneratedSqlPublicationAssertions.requireColumnPublished(
                         stateStoreDataSource(), table, "body_vector");
-                assertThat(first).isEqualTo(second);
+                assertThat(first.snapshot()).isEqualTo(second.snapshot());
+                assertThat(first.commitFingerprint()).isEqualTo(second.commitFingerprint());
+                assertThat(first.totalBytes()).isEqualTo(second.totalBytes());
+                assertThat(first.manifestDigest()).isNotEqualTo(second.manifestDigest());
                 assertThat(embeddingRequestCount()).isGreaterThan(before);
             });
             var result = executeQuery("SELECT id, title_vector, body_vector FROM " + qualified + " WHERE id=1");
