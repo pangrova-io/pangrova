@@ -183,21 +183,24 @@ final class PublishedLanceSchemaOracle {
     static void verifyBlob(DataSource database, String catalog, S3Client s3, Path parent) throws Exception {
         String destination = System.getenv("PANGROVA_LANCE_BLOB_ORACLE_ROOT");
         var output = destination == null ? parent : Files.createDirectory(Path.of(destination));
-        for (long version = 1; version <= 5; version++) {
+        for (long version = 1; version <= 6; version++) {
             copySnapshot(database, catalog, version, s3, Files.createDirectory(output.resolve(Long.toString(version))));
         }
-        verifyTransactions(database, catalog, 1, 5, s3);
+        verifyTransactions(database, catalog, 1, 6, s3);
         try (var connection = database.getConnection(); var query = connection.prepareStatement("""
                 SELECT parent.fingerprint,child.execution_id FROM managed_source_publications parent
                 JOIN managed_source_publications child USING(catalog_name,schema_name,table_name)
                 WHERE parent.catalog_name=? AND parent.schema_name='default' AND parent.table_name='records'
-                    AND parent.published_version=4 AND child.published_version=5
+                    AND parent.published_version IN (4,5) AND child.published_version=parent.published_version+1
                     AND parent.state='ACCEPTED' AND child.state='ACCEPTED'
+                ORDER BY parent.published_version
                 """)) {
             query.setString(1, catalog);
             try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                verifyOriginalMediaHold(database, rows.getString(1), rows.getString(2));
+                for (int copy = 0; copy < 2; copy++) {
+                    assertThat(rows.next()).isTrue();
+                    verifyOriginalMediaHold(database, rows.getString(1), rows.getString(2));
+                }
                 assertThat(rows.next()).isFalse();
             }
         }
@@ -397,7 +400,9 @@ final class PublishedLanceSchemaOracle {
                     var id = (Long) batch.getVector(0).getObject(row);
                     assertThat(seen.add(id)).isTrue();
                     assertThat(batch.getVector(1).getObject(row)).isEqualTo(id == 1L ? 10L : 22L);
-                    if (names.contains("payload")) assertThat(batch.getVector("payload").getObject(row)).isEqualTo(100L);
+                    if (names.contains("payload")) {
+                        assertThat(batch.getVector("payload").getObject(row)).isEqualTo(4_294_967_297L);
+                    }
                     if (names.contains("quality")) {
                         assertThat(batch.getVector("quality").getObject(row)).isEqualTo(id == 1L ? null : 202L);
                     }

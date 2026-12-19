@@ -5,7 +5,12 @@ import org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobSlice;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell;
+import org.pangrova.protocol.catalog.NativeLanceBlobCodec;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
+import org.pangrova.protocol.v2.LanceBlobDescriptor;
+import org.pangrova.protocol.v2.LanceBlobPlacement;
+import org.pangrova.protocol.v2.LanceBlobPlanResult;
 import org.pangrova.protocol.v2.LanceBlobSelection;
 import org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput;
 
@@ -33,6 +38,46 @@ class OriginalInputInsertAdmissionTest {
         }
     }
 
+    private static LanceBlobPlanResult plan(LanceBlobSelection selection, long size) {
+        return LanceBlobPlanResult.newBuilder().setFieldName("image").setSdkJoined(true)
+                .setSelectionSha256(ProtocolChecksums.sha256(selection.toByteArray()))
+                .setBlobDescriptor(LanceBlobDescriptor.newBuilder().setRelativePath("_blobs/source")
+                        .setPlacement(LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED)
+                        .setObjectOffset(11).setLength(size).setExpectedObjectBytes(size + 20)).build();
+    }
+
+    @Test
+    void wholeValueUsesOnlyTheSelectedExtentAndCannotBeTruncatedOrRedirected() {
+        var whole = new BlobSlice("image", 4, 29, 1);
+        var admission = new OriginalInputInsertAdmission("query", "tenant",
+                new QualifiedTableName("lake", "default", "frames"), new NativeOriginalInputLimits(1, 64, 64, 1),
+                whole);
+        var selection = LanceBlobSelection.newBuilder().setFieldName("image").setPartitionId(1)
+                .setPhysicalOffset(3).setStableRowId(29).setFieldId(7)
+                .setAcceptedSnapshot(AcceptedSourceSnapshotRef.newBuilder().setTenantId("tenant").setVersion(4))
+                .build();
+        var plan = plan(selection, 12);
+        var input = OriginalArrowRetainedMediaInput.newBuilder().setSelection(selection).setDestinationColumn("image")
+                .setExecutionId("query").setRangeLength(12).setOriginalPlan(plan).build();
+        assertThat(admission.withResolvedMedia(input).resolvedMedia()).contains(input);
+        for (var other : java.util.List.of(input.toBuilder().setRangeLength(11), input.toBuilder().setRangeOffset(1),
+                input.toBuilder().setExecutionId("other"), input.toBuilder().clearOriginalPlan(),
+                input.toBuilder().setOriginalPlan(plan.toBuilder().setSdkJoined(false)),
+                input.toBuilder().setOriginalPlan(plan(selection, 13)))) {
+            assertThatIllegalArgumentException().isThrownBy(() -> admission.withResolvedMedia(other.build()));
+        }
+        long maximum = NativeLanceBlobCodec.MAX_RETAINED_INPUT_BYTES;
+        assertThat(whole.resolve(selection, plan(selection, maximum)).orElseThrow().rangeLength()).isEqualTo(maximum);
+        assertThat(whole.resolve(selection, plan(selection, maximum + 1))).isEmpty();
+        assertThat(whole.resolve(selection, plan(selection, 0))).isEmpty();
+        assertThat(whole.resolve(selection, plan.toBuilder().clearBlobDescriptor().setIsNull(true).build())).isEmpty();
+        assertThat(whole.resolve(selection, plan.toBuilder().setBlobDescriptor(plan.getBlobDescriptor().toBuilder()
+                .setPlacement(LanceBlobPlacement.LANCE_BLOB_PLACEMENT_INLINE)).build())).isEmpty();
+        var stale = selection.toBuilder().setAcceptedSnapshot(selection.getAcceptedSnapshot().toBuilder()
+                .setVersion(3)).build();
+        assertThat(whole.resolve(stale, plan(stale, 12))).isEmpty();
+    }
+
     @Test
     void logicalSliceRequiresTheExactAcceptedVersionAndStableRow() {
         var admission = new OriginalInputInsertAdmission("query", "tenant",
@@ -42,7 +87,8 @@ class OriginalInputInsertAdmissionTest {
         var selection = LanceBlobSelection.newBuilder().setFieldName("image").setPartitionId(1)
                 .setPhysicalOffset(3).setStableRowId(29).setFieldId(7).setAcceptedSnapshot(snapshot).build();
         var input = OriginalArrowRetainedMediaInput.newBuilder().setSelection(selection).setDestinationColumn("image")
-                .setExecutionId("query").setRangeOffset(2).setRangeLength(8).build();
+                .setExecutionId("query").setRangeOffset(2).setRangeLength(8)
+                .setOriginalPlan(plan(selection, 10)).build();
         assertThat(admission.withResolvedMedia(input).resolvedMedia()).contains(input);
         for (var other : java.util.List.of(
                 input.toBuilder().setRangeLength(7), input.toBuilder().setDestinationColumn("other"),

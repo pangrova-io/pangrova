@@ -341,14 +341,25 @@ INSERT INTO lake_lance.sales.assets
 SELECT CAST(505 AS BIGINT), BLOB_SLICE('payload', 4, 3, 17, 98275);
 ```
 
-The caller needs INSERT on the target and unrestricted SELECT on the
+To copy the whole value, omit both the offset and length. If the previous
+statement published version 5, this copies all 96 KiB of the original row.
+The server takes the length from the selected value's descriptor, even
+when several values share the same storage object.
+
+```sql
+INSERT INTO lake_lance.sales.assets
+SELECT CAST(606 AS BIGINT), BLOB_SLICE('payload', 5, 3);
+```
+
+Both forms require INSERT on the target and unrestricted SELECT on the
 source field. The server pins the source and verifies the selected bytes
 before publication. Supply columns in table order. Use literals or cast
 literals for the remaining values. A column list, FROM, filters and
-multiple slices are unsupported. The range must be nonempty and wholly
-inside a managed object in `_blobs/`. Inline values, NULL, external paths
-and stale versions are rejected. To read a small inline value, use
-`read_blob`.
+multiple slices are unsupported. The whole value or selected range must
+contain 1 to 67,043,328 bytes (64 MiB minus 64 KiB) and fit within a managed
+value in `_blobs/`. Larger requests fail without truncation. Inline values,
+empty values, NULL, external paths and stale versions are rejected.
+Use `read_blob` to read a small inline value.
 
 
 ### Publishing a format-owned B-tree
@@ -475,16 +486,24 @@ deletion vectors. A rejected operation does not issue a replacement overwrite.
 
 ### Changing columns
 
-Version-zero column DDL replaces the exact empty catalog definition before any
-unresolved or accepted write. Type changes preserve the complete typed declaration and
-replace its FILE/array/vector attributes through the existing schema fingerprint and
-catalog CAS. The pinned Java SDK can advance an empty physical dataset's version on
-a cast without changing its schema; a new version alone is therefore not evidence of a
-successful published type change. Published CHANGE TYPE remains unsupported.
+On an ordinary managed table, change a column type before the first write.
+The catalog checks that the definition is still at version zero and has no
+unresolved write. It replaces the typed declaration, including any FILE, array
+or vector attributes, and records the new schema fingerprint atomically.
+
+```sql
+CREATE TABLE records (id BIGINT, score BIGINT, payload INTEGER);
+ALTER TABLE records ALTER COLUMN payload TYPE BIGINT;
+INSERT INTO records VALUES (1, 10, 100);
+```
+
+After the first publication, `ALTER COLUMN ... TYPE` is unsupported even if
+the table is empty. Managed Blob and realtime event tables keep their original
+schema from creation, including before the first write.
 
 For an ordinary managed table on versioned S3, use the current table definition and
 a principal with ALTER and unfiltered, unmasked SELECT on the original user columns.
-The following example starts with `id`, `score` and `payload` on a published table.
+The following example continues with the published table above.
 
 ```sql
 ALTER TABLE records RENAME COLUMN score TO points;
@@ -493,7 +512,7 @@ ALTER TABLE records ADD COLUMN quality BIGINT;
 SELECT id, points, quality FROM records;
 ```
 
-Each statement publishes one new version. Existing rows read NULL for `quality`.
+Each ALTER publishes one new version. Existing rows read NULL for `quality`.
 The original version still exposes `score` and `payload` through `FOR VERSION AS OF`.
 A drop must leave a user column and preserve the original data objects. ADD requires
 the manifest's non-reusable field allocator and accepts no supplied field ID or

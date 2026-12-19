@@ -795,6 +795,10 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     private LanceTableHandle unpublished(ConnectorSession session, ConnectorTableHandle table) {
         var selected = requireTable(session, table);
         requireOrdinaryTable(selected);
+        // The Blob writer binds a physical extension schema that ordinary DDL cannot reproduce.
+        if (LanceManagedBlobDeclaration.declared(selected.properties())) {
+            throw new UnsupportedOperationException("Managed Blob tables require their original schema");
+        }
         if (selected.version() != 0 || selected.rowCount() != 0) {
             throw new UnsupportedOperationException(
                     "Lance published schema evolution requires a qualified Native commit");

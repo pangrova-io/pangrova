@@ -1379,12 +1379,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     throw new IllegalArgumentException("BLOB_SLICE requires the current managed S3 publication");
                 }
                 var cell = locateBlob(session, key, pin, snapshot, stages, slice.stableRowId(), slice.column());
-                if (!cell.canCopy(slice)) {
+                var resolved = slice.resolve(cell.selection, cell.plan);
+                if (resolved.isEmpty()) {
                     // All descriptor operations have joined. No write or payload request was issued.
                     attempt.joined();
                     throw new IllegalArgumentException("BLOB_SLICE requires a managed object and exact range");
                 }
-                var input = cell.originalInput(session, slice);
+                var input = cell.originalInput(session, resolved.orElseThrow());
                 attempt.joined();
                 return input;
             }
@@ -1807,7 +1808,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             return plan.getBlobDescriptor().getLength();
         }
 
-        private boolean canCopy(MediaSelection requested) {
+        private boolean canCopy(RetainedMediaCell requested) {
             return !isNull() && requested.column().equals(plan.getFieldName())
                     && plan.getBlobDescriptor().getPlacement()
                             == org.pangrova.protocol.v2.LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED
@@ -1815,7 +1816,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
 
         private org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput originalInput(
-                ConnectorSession session, MediaSelection requested) {
+                ConnectorSession session, RetainedMediaCell requested) {
             var query = session.getQueryAuthority().orElseThrow();
             try (var ignored = query.enterOperation()) {
                 var context = retainedReadOwner(session, key, pin, snapshot);

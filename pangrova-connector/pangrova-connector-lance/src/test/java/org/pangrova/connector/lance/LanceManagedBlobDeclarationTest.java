@@ -82,8 +82,7 @@ class LanceManagedBlobDeclarationTest {
                 .isInstanceOf(UnsupportedOperationException.class);
     }
 
-    @Test
-    void originalAllocationComesFromPersistedDeclarationAndNativeSchema() throws Exception {
+    private static LanceTableHandle unpublishedMedia() {
         var row = new RowType(List.of(new RowField("data", VarbinaryType.INSTANCE),
                 new RowField("uri", VarcharType.UNBOUNDED)));
         var columns = List.of(
@@ -91,8 +90,31 @@ class LanceManagedBlobDeclarationTest {
                 new LanceColumn("payload", PangrovaType.STRUCT, row.getTypeSignature()));
         var properties = Map.of(LanceManagedBlobDeclaration.MANAGED, "true",
                 LanceManagedBlobDeclaration.COLUMN_PREFIX + "payload", "true");
-        var table = new LanceTableHandle("lance", "tenant", new SchemaTableName("db", "media"),
+        return new LanceTableHandle("lance", "tenant", new SchemaTableName("db", "media"),
                 "table-id", "s3://warehouse/table.lance", columns, properties, new byte[32], 0, 1, 0);
+    }
+
+    @Test
+    void ordinaryAlterCannotReplaceTheManagedBlobSchemaBeforeFirstWrite() {
+        var table = unpublishedMedia();
+        var metadata = new LanceMetadata("lance", "s3://warehouse", () -> {
+            throw new AssertionError("Ordinary schema mutation must not reach the catalog");
+        }, Optional.empty());
+        assertThatThrownBy(() -> metadata.changeColumnType(session(), table, "payload", PangrovaType.VARCHAR))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("Managed Blob");
+        assertThatThrownBy(() -> metadata.renameColumn(session(), table, "payload", "media"))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("Managed Blob");
+        assertThatThrownBy(() -> metadata.dropColumn(session(), table, "payload"))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("Managed Blob");
+        assertThatThrownBy(() -> metadata.addColumn(session(), table, "score", PangrovaType.INTEGER))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("Managed Blob");
+    }
+
+    @Test
+    void originalAllocationComesFromPersistedDeclarationAndNativeSchema() throws Exception {
+        var table = unpublishedMedia();
+        var columns = table.columns();
+        var properties = table.properties();
         assertThat(table.supportsBlobWindow("payload", 0)).isFalse();
         var accepted = new LanceTableHandle(table.catalog(), table.tenantId(), table.table(),
                 table.tableId(), table.datasetUri(), columns, properties, table.schemaFence(), 2, 2, 3);

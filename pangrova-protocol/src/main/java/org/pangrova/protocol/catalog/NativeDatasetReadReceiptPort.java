@@ -2,6 +2,9 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.v2.LanceBlobPlacement;
+import org.pangrova.protocol.v2.LanceBlobPlanResult;
+import org.pangrova.protocol.v2.LanceBlobSelection;
 import org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput;
 import io.substrait.proto.Plan;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
@@ -24,6 +27,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 /**
  * Private catalog-side hydration of format-selected Lance partition requirements.
@@ -151,20 +155,48 @@ public interface NativeDatasetReadReceiptPort {
     sealed interface MediaSelection permits BlobSlice, RetainedMediaCell {
         String column();
         long stableRowId();
-        long rangeOffset();
-        long rangeLength();
     }
 
     /** User intent. The ordinal belongs to the destination INSERT, never a physical field ID. */
-    record BlobSlice(String column, long version, long stableRowId, long rangeOffset, long rangeLength,
+    record BlobSlice(String column, long version, long stableRowId, long rangeOffset, OptionalLong requestedLength,
             int ordinal) implements MediaSelection {
+        public BlobSlice(String column, long version, long stableRowId, int ordinal) {
+            this(column, version, stableRowId, 0, OptionalLong.empty(), ordinal);
+        }
+
+        public BlobSlice(String column, long version, long stableRowId, long offset, long length, int ordinal) {
+            this(column, version, stableRowId, offset, OptionalLong.of(length), ordinal);
+        }
+
         public BlobSlice {
             if (column == null || column.isBlank() || version <= 0 || stableRowId < 0 || ordinal < 0
-                    || rangeOffset < 0 || rangeLength <= 0
-                    || rangeLength > NativeLanceBlobCodec.MAX_RETAINED_INPUT_BYTES
-                    || rangeOffset > Long.MAX_VALUE - rangeLength) {
+                    || rangeOffset < 0 || (requestedLength.isEmpty() && rangeOffset != 0)) {
                 throw new IllegalArgumentException("Invalid BLOB_SLICE coordinates");
             }
+            if (requestedLength.isPresent()) {
+                long length = requestedLength.getAsLong();
+                if (length <= 0 || length > NativeLanceBlobCodec.MAX_RETAINED_INPUT_BYTES
+                        || rangeOffset > Long.MAX_VALUE - length) {
+                    throw new IllegalArgumentException("Invalid BLOB_SLICE range");
+                }
+            }
+        }
+
+        /** Resolve the logical value's extent from its joined plan, even when several values share a carrier. */
+        public Optional<RetainedMediaCell> resolve(LanceBlobSelection selected, LanceBlobPlanResult plan) {
+            NativeLanceBlobCodec.requirePlan(selected, plan);
+            var descriptor = plan.getBlobDescriptor();
+            long size = descriptor.getLength();
+            long length = requestedLength.orElse(size);
+            if (version != selected.getAcceptedSnapshot().getVersion() || stableRowId != selected.getStableRowId()
+                    || !column.equals(selected.getFieldName()) || plan.getIsNull()
+                    || descriptor.getPlacement() != LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED
+                    || length <= 0 || length > NativeLanceBlobCodec.MAX_RETAINED_INPUT_BYTES
+                    || rangeOffset > size || length > size - rangeOffset) {
+                return Optional.empty();
+            }
+            return Optional.of(new RetainedMediaCell(column, selected.getPartitionId(), selected.getPhysicalOffset(),
+                    stableRowId, selected.getFieldId(), rangeOffset, length));
         }
     }
 

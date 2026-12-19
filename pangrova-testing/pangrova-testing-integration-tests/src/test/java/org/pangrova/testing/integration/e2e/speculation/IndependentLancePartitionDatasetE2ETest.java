@@ -467,8 +467,10 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.startCoordinatorAndFirstWorker();
                 processes.startSecondWorker();
                 processes.enrollOrdinaryWorkers();
-                createLanceTable(processes, endpoint);
-                processes.command("INSERT INTO " + SOURCE + " VALUES (1, 10, 100)", FLIGHT);
+                createLanceCatalog(processes, endpoint);
+                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, score BIGINT, payload INTEGER)", FLIGHT);
+                processes.command("ALTER TABLE " + SOURCE + " ALTER COLUMN payload TYPE BIGINT", FLIGHT);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (1, 10, 4294967297)", FLIGHT);
                 long before = acceptedVersion(processes.metadataDataSource());
                 assertThat(before).isPositive();
                 processes.command("ALTER TABLE " + SOURCE + " RENAME COLUMN score TO points", FLIGHT);
@@ -501,10 +503,13 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                             + " FOR VERSION AS OF " + before)) {
                         assertThat(rows.next()).isTrue();
                         assertThat(rows.getLong(1)).isEqualTo(10);
-                        assertThat(rows.getLong(2)).isEqualTo(100);
+                        assertThat(rows.getLong(2)).isEqualTo(4_294_967_297L);
                         assertThat(rows.next()).isFalse();
                     }
                 }
+                verifyScalarClients(processes, "SELECT payload FROM " + SOURCE
+                        + " FOR VERSION AS OF " + before + " WHERE id = ?", 1, 4_294_967_297L);
+                verifyScalarClients(processes, "SELECT quality FROM " + SOURCE + " WHERE id = ?", 2, 202L);
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
                 processes.stopWorkers();
             } catch (Exception | Error failure) {
@@ -561,6 +566,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 var original = java.util.HexFormat.of().parseHex(packed);
                 String jdbcManifest = requireJdbcMedia(processes, original);
                 ClientMediaWindows.verify(processes, db, CATALOG, oracle, original, jdbcManifest);
+                requireWholeBlobCopy(processes, db, insert, original);
                 try (var s3 = client(endpoint)) {
                     PublishedLanceSchemaOracle.verifyBlob(db, CATALOG, s3, oracle);
                 }
@@ -803,6 +809,32 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         }
     }
 
+    private static void requireWholeBlobCopy(IndependentLocalProcesses processes, javax.sql.DataSource db,
+            String insert, byte[] original) throws Exception {
+        String copy = insert + "CAST(606 AS BIGINT), BLOB_SLICE('payload', ";
+        // Previous version, inline, empty and NULL values cannot create a new publication.
+        for (String invalid : List.of("4, 3)", "5, 0)", "5, 1)", "5, 2)")) {
+            assertThat(processes.executeSql(copy + invalid, FLIGHT).exitCode()).isNotZero();
+        }
+        PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 5);
+        processes.command(copy + "5, 3)", FLIGHT);
+        assertThat(acceptedVersion(db)).isEqualTo(6);
+        assertThat(processes.executeSql(copy + "5, 3)", FLIGHT).exitCode()).isNotZero();
+        PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 6);
+        requireKeys(processes, "", 101L, 205L, 303L, 404L, 505L, 606L);
+        requireKeys(processes, " FOR VERSION AS OF 5", 101L, 205L, 303L, 404L, 505L);
+        try (var connection = processes.openJdbc()) {
+            var client = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
+            var copyRef = client.mediaRef(CATALOG, "default", "records", "payload", 6, 5).orElseThrow();
+            assertThat(copyRef.size()).isEqualTo(original.length);
+            for (int start = 0; start < original.length; start += 65536) {
+                int end = Math.min(start + 65536, original.length);
+                assertThat(copyRef.readAt(start, end - start))
+                        .containsExactly(java.util.Arrays.copyOfRange(original, start, end));
+            }
+        }
+    }
+
     private static void requireBlobWindows(IndependentLocalProcesses processes, javax.sql.DataSource db,
             byte[] media) throws Exception {
         var read = "CALL " + CATALOG + ".read_blob('default.records', 'payload', ";
@@ -936,7 +968,11 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
 
     private static List<String> verifyScalarClients(IndependentLocalProcesses processes, long probeId,
             long expected) throws Exception {
-        String sql = "SELECT score FROM " + SOURCE + " WHERE id = ?";
+        return verifyScalarClients(processes, "SELECT score FROM " + SOURCE + " WHERE id = ?", probeId, expected);
+    }
+
+    private static List<String> verifyScalarClients(IndependentLocalProcesses processes, String sql, long probeId,
+            long expected) throws Exception {
         List<Object> bindings = List.of(probeId);
         var ids = new ArrayList<String>();
         long deadline = System.currentTimeMillis() + Duration.ofMinutes(1).toMillis();

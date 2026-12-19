@@ -27,6 +27,20 @@ class BlobSliceInsertTest {
     }
 
     @Test
+    void wholeValueHasNoCallerSuppliedLength() {
+        var whole = "BLOB_SLICE('image', 4, 29)";
+        var bound = BlobSliceInsert.bind(parser.parse(INSERT + "1, " + whole)).orElseThrow();
+        assertThat(bound.slice()).isEqualTo(new BlobSlice("image", 4, 29, 1));
+        assertThat(bound.slice().requestedLength()).isEmpty();
+        assertThat(BlobSliceInsert.bind(parser.parse("SELECT " + whole))).isEmpty();
+        for (String invalid : List.of(whole + ", " + SLICE, whole + " FROM frames", "BLOB_SLICE('image', 4, 29, 0)",
+                "BLOB_SLICE('image', 4, NULL)", "BLOB_SLICE('image', 0, 29)", "BLOB_SLICE('image', 4, 29 + 1)")) {
+            var statement = parser.parse(INSERT + invalid);
+            assertThatIllegalArgumentException().isThrownBy(() -> BlobSliceInsert.bind(statement));
+        }
+    }
+
+    @Test
     void rejectsAmbiguousOrUnboundedCopies() {
         for (var expressions : List.of("1, " + SLICE + " FROM frames", "1, " + SLICE + " WHERE false",
                 SLICE + ", " + SLICE, "1 + 2, " + SLICE, "BLOB_SLICE('image', 4, 29, 2, 0)",

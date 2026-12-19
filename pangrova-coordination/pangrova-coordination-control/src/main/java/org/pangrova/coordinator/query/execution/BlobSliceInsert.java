@@ -32,13 +32,17 @@ record BlobSliceInsert(InsertSelectStatement statement, BlobSlice slice) {
         for (int i = 0; i < items.size(); i++) {
             if (items.get(i) instanceof ExpressionItem item && item.expression() instanceof FunctionCall call
                     && call.name().parts().size() == 1 && call.name().parts().get(0).equalsIgnoreCase("blob_slice")) {
-                if (slice != null || call.distinct() || call.filter().isPresent() || call.arguments().size() != 5
+                if (slice != null || call.distinct() || call.filter().isPresent()
+                        || (call.arguments().size() != 3 && call.arguments().size() != 5)
                         || !(call.arguments().get(0) instanceof Literal name)
                         || !(name.value() instanceof LiteralValue.StringValue column)) {
-                    throw new IllegalArgumentException("Expected one BLOB_SLICE(column, version, row, offset, length)");
+                    throw new IllegalArgumentException(
+                            "Expected one BLOB_SLICE(column, version, row[, offset, length])");
                 }
-                slice = new BlobSlice(column.value(), integer(call, 1), integer(call, 2), integer(call, 3),
-                        integer(call, 4), i);
+                long version = integer(call, 1);
+                long rowId = integer(call, 2);
+                slice = call.arguments().size() == 3 ? new BlobSlice(column.value(), version, rowId, i)
+                        : new BlobSlice(column.value(), version, rowId, integer(call, 3), integer(call, 4), i);
                 items.set(i, new ExpressionItem(new StructConstructor(List.of(
                         emptyField("data", BaseType.VARBINARY), emptyField("uri", BaseType.VARCHAR))), item.alias()));
             }

@@ -46,10 +46,7 @@ public record OriginalInputInsertAdmission(String executionId, String tenantId,
                     input.getRangeOffset(), input.getRangeLength());
             var requested = mediaCell.orElseThrow(() -> new IllegalArgumentException("Missing media selection"));
             boolean matches = requested instanceof BlobSlice slice
-                    ? slice.version() == selected.getAcceptedSnapshot().getVersion()
-                            && slice.column().equals(actual.column()) && slice.stableRowId() == actual.stableRowId()
-                            && slice.rangeOffset() == actual.rangeOffset()
-                            && slice.rangeLength() == actual.rangeLength()
+                    ? slice.resolve(selected, input.getOriginalPlan()).filter(actual::equals).isPresent()
                     : requested.equals(actual);
             if (!matches || !actual.column().equals(input.getDestinationColumn())
                     || !executionId.equals(input.getExecutionId())
