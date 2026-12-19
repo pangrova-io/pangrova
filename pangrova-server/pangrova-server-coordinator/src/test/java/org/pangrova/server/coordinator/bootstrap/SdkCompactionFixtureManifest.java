@@ -55,10 +55,13 @@ public enum SdkCompactionFixtureManifest {
         var listener = new StaticCompactionTransport.Listener("127.0.0.1", port,
                 coordinator.certificateChain().toString(), coordinator.privateKey().toString(), ca.toString(),
                 16, 4, 16, 2000);
-        var budget = new CompactionPlan.Budget(8, 65536, bindings.containsKey(ICEBERG) ? 8 : 2,
+        // The single Iceberg fleet must yield between groups, even on a tiny real table.
+        boolean paged = bindings.size() == 1 && bindings.containsKey(ICEBERG);
+        int files = bindings.containsKey(ICEBERG) ? 8 : 2;
+        var budget = new CompactionPlan.Budget(paged ? 1 : 8, 65536, paged ? 5 : files,
                 16 * MIB, WORKING_SET, 8, 16 * MIB);
         var run = new StaticCompactionTransport.Run(bindings.size(), 120_000, budget,
-                90_000, 4, 8, 10_000, 50);
+                90_000, paged ? 1 : 4, 8, 10_000, 50);
         var peers = workers.stream().map(peer -> peer.resources(tenant)).toList();
         var iceberg = bindings.containsKey(ICEBERG) ? new IcebergCompactionDeploymentFactory.Manifest(
                 1, listener, run, new IcebergCompactionDeploymentFactory.Metadata(

@@ -132,10 +132,10 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     Long[] expected = {17L, 19L, 20L, 21L, 22L, 23L};
                     verifySdk(endpoint, catalog.properties(), before, expected);
                     verifySql(sql, "", expected);
-                    var run = fleet == Fleet.CONCURRENT ? overlap(processes, sql) : compact(sql);
+                    var run = fleet == Fleet.CONCURRENT ? overlap(processes, sql) : compact(sql, 5, 1);
                     var after = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                     assertThat(after.identity().sequence()).isEqualTo(before.identity().sequence() + 1);
-                    verifyCompaction(db, selected.controlTableId(), run);
+                    verifyCompaction(db, selected.controlTableId(), run, 1);
                     verifySdk(endpoint, catalog.properties(), after, expected);
                     verifySql(sql, "", expected);
                     verifySql(sql, " FOR VERSION AS OF " + before.identity().snapshot(), expected);
@@ -154,6 +154,23 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                                 .isEqualTo(after);
                     }
                     verifySdk(endpoint, catalog.properties(), after, expected);
+                    if (fleet == Fleet.ICEBERG) {
+                        // Six new files and the original rewrite form two groups (5 + 2).
+                        for (long value = 24; value < 30; value++) {
+                            sql.execute("INSERT INTO lake.db.docs VALUES (" + value + ")");
+                        }
+                        var source = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
+                        Long[] all = {17L, 19L, 20L, 21L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L};
+                        verifySdk(endpoint, catalog.properties(), source, all);
+                        var paged = compact(sql, 7, 2);
+                        verifyCompaction(db, selected.controlTableId(), paged, 2);
+                        var published = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
+                        assertThat(published.identity().sequence()).isEqualTo(source.identity().sequence() + 1);
+                        verifySdk(endpoint, catalog.properties(), published, all);
+                        verifySql(sql, "", all);
+                        verifySql(sql, " FOR VERSION AS OF " + source.identity().snapshot(), all);
+                        verifySql(sql, " FOR VERSION AS OF " + after.identity().snapshot(), expected);
+                    }
                 }
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Iceberg write diagnostics at "
@@ -163,13 +180,14 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         }
     }
 
-    private static java.util.UUID compact(java.sql.Statement sql) throws java.sql.SQLException {
+    private static java.util.UUID compact(java.sql.Statement sql, int inputs, int outputs)
+            throws java.sql.SQLException {
         java.util.UUID run;
         try (var receipt = sql.executeQuery("COMPACT lake.db.docs")) {
             assertThat(receipt.next()).isTrue();
             run = java.util.UUID.fromString(receipt.getString("task_id"));
-            assertThat(receipt.getLong("files_compacted")).isEqualTo(5);
-            assertThat(receipt.getLong("files_produced")).isEqualTo(1);
+            assertThat(receipt.getLong("files_compacted")).isEqualTo(inputs);
+            assertThat(receipt.getLong("files_produced")).isEqualTo(outputs);
             assertThat(receipt.next()).isFalse();
         }
         return run;
@@ -196,7 +214,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
             var peer = executor.submit(() -> IndependentPaimonCompactionE2ETest.verifyRewrite(
                     processes, "keyed", false, ready));
             ready.await(60, TimeUnit.SECONDS);
-            var iceberg = compact(sql);
+            var iceberg = compact(sql, 5, 1);
             var paimon = peer.get(120, TimeUnit.SECONDS);
             try (var connection = processes.metadataDataSource().getConnection();
                     var query = connection.prepareStatement("""
@@ -241,24 +259,40 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifyCompaction(javax.sql.DataSource db, java.util.UUID table, java.util.UUID run)
-            throws java.sql.SQLException {
+    private static void verifyCompaction(javax.sql.DataSource db, java.util.UUID table, java.util.UUID run,
+            int pages) throws java.sql.SQLException {
         try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
-                SELECT a.run_id, i.task_id, i.worker_id, i.drained_at, r.state
+                SELECT a.run_id, i.task_id, i.worker_id, i.drained_at, r.state, p.page_ordinal, p.group_count,
+                       p.settled_at, g.output_inventory_sha256, g.receipt_reference, g.group_ordinal
                   FROM iceberg_compaction_admissions a
                   JOIN table_control_maintenance_run r ON r.run_id=a.run_id
-                  JOIN compaction_group_worker_issuances i ON i.run_id=a.run_id
-                 WHERE r.table_id=?
+                  JOIN compaction_pages p ON p.run_id=a.run_id
+                  LEFT JOIN compaction_group_attempts g ON g.run_id=p.run_id AND g.page_ordinal=p.page_ordinal
+                  LEFT JOIN compaction_group_worker_issuances i ON i.run_id=g.run_id
+                       AND i.page_ordinal=g.page_ordinal AND i.group_ordinal=g.group_ordinal
+                 WHERE r.table_id=? AND a.run_id=? ORDER BY p.page_ordinal
                 """)) {
             statement.setObject(1, table);
+            statement.setObject(2, run);
             try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getObject("run_id", java.util.UUID.class)).isEqualTo(run);
-                assertThat(rows.getString("state")).isEqualTo("SUCCEEDED");
-                assertThat(rows.getObject("drained_at")).isNotNull();
-                org.slf4j.LoggerFactory.getLogger(IndependentIcebergWriteE2ETest.class).info(
-                        "Iceberg COMPACT run={} task={} worker={}", rows.getString("run_id"),
-                        rows.getString("task_id"), rows.getString("worker_id"));
+                var tasks = new java.util.HashSet<String>();
+                for (int page = 0; page < pages; page++) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getObject("run_id", java.util.UUID.class)).isEqualTo(run);
+                    assertThat(rows.getString("state")).isEqualTo("SUCCEEDED");
+                    assertThat(rows.getLong("page_ordinal")).isEqualTo(page);
+                    assertThat(rows.getLong("group_ordinal")).isEqualTo(page);
+                    assertThat(rows.getInt("group_count")).isOne();
+                    assertThat(rows.getObject("drained_at")).isNotNull();
+                    assertThat(rows.getObject("settled_at")).isNotNull();
+                    assertThat(rows.getString("receipt_reference")).isNotBlank();
+                    assertThat(rows.getString("output_inventory_sha256")).matches("[0-9a-f]{64}");
+                    assertThat(tasks.add(rows.getString("task_id"))).isTrue();
+                    org.slf4j.LoggerFactory.getLogger(IndependentIcebergWriteE2ETest.class).info(
+                            "Iceberg COMPACT run={} task={} worker={} page={} output={}", run,
+                            rows.getString("task_id"), rows.getString("worker_id"), page,
+                            rows.getString("output_inventory_sha256"));
+                }
                 assertThat(rows.next()).isFalse();
             }
         }
@@ -283,9 +317,10 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
             var root = URI.create(head.identity().tableRoot());
             assertThat(root.getHost()).isEqualTo(BUCKET);
             var prefix = root.getPath().substring(1) + "/";
-            var listing = objects.listObjectsV2(r -> r.bucket(BUCKET).prefix(prefix).maxKeys(64));
-            assertThat(listing.isTruncated()).isFalse();
+            var listing = objects.listObjectsV2Paginator(r -> r.bucket(BUCKET).prefix(prefix).maxKeys(64));
+            int objectsRead = 0;
             for (var item : listing.contents()) {
+                assertThat(++objectsRead).isLessThanOrEqualTo(128);
                 assertThat(item.size()).isLessThan(1024L * 1024);
                 var uri = "s3://" + BUCKET + "/" + item.key();
                 var file = objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(item.key()));
