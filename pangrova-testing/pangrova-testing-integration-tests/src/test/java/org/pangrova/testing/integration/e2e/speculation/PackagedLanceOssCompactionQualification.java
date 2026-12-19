@@ -2,6 +2,7 @@ package org.pangrova.testing.integration.e2e.speculation;
 
 import com.aliyun.sdk.service.oss2.hash.CRC64;
 import com.aliyun.sdk.service.oss2.utils.Md5Utils;
+import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
@@ -67,8 +68,8 @@ public final class PackagedLanceOssCompactionQualification {
                 var status = processes.query("CALL lake.system.compaction_status('db.docs','" + terminal + "')",
                         ResultProtocol.GRPC_TLS);
                 assertThat(status.output()).contains(terminal.toString(), "SUCCEEDED");
-                var next = processes.query("COMPACT lake.db.docs", ResultProtocol.GRPC_TLS);
-                verifySuccessorRun(processes, terminal, input.current().version() + 1, ports, next.output());
+                var next = processes.executeSql("COMPACT lake.db.docs", ResultProtocol.GRPC_TLS);
+                verifySuccessorRun(processes, terminal, input.current().version() + 1, ports, next);
                 verifyHistoricalVersions(input, wire);
                 OrdinaryPublicationNativeQualification.reopenHistoricalCompactionInput(
                         processes.metadataDataSource(), root, ca, wire.endpoint(), input);
@@ -128,7 +129,7 @@ public final class PackagedLanceOssCompactionQualification {
     }
 
     private static void verifySuccessorRun(IndependentLocalProcesses processes, UUID first, long firstVersion,
-            IndependentLocalProcesses.CompactionPorts ports, String output) throws Exception {
+            IndependentLocalProcesses.CompactionPorts ports, IndependentLocalProcesses.CliOutcome command) throws Exception {
         var database = processes.metadataDataSource();
         UUID runId;
         String state;
@@ -156,8 +157,10 @@ public final class PackagedLanceOssCompactionQualification {
                 assertThat(row.next()).isFalse();
             }
         }
-        assertThat(output).contains(runId.toString());
+        var disposition = "SKIPPED".equals(state) ? ResultDisposition.NONE : ResultDisposition.STREAM;
+        var receipt = processes.requireSuccessfulExecution(command, disposition, ResultProtocol.GRPC_TLS);
         if ("SUCCEEDED".equals(state)) {
+            assertThat(receipt.output()).contains(runId.toString());
             assertThat(acceptedRun(database, firstVersion + 1, ports)).isEqualTo(runId);
         }
         assertThat(processes.query("CALL lake.system.compaction_status('db.docs','" + runId + "')",
