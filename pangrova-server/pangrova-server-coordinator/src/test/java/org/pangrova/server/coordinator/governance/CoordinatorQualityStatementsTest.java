@@ -182,6 +182,9 @@ class CoordinatorQualityStatementsTest extends ContainerTestBase {
     @Test
     void anotherAuthorizedPrincipalCannotReadOrExecuteTheRulesOwnerIdentity() {
         execute("CREATE DATA QUALITY RULE positive ON " + target() + " CHECK (amount > 0) SEVERITY ERROR", "alice");
+        assertThatThrownBy(() -> execute("CREATE DATA QUALITY RULE positive ON " + target()
+                + " CHECK (amount > 100) SEVERITY WARNING", "bob"))
+                .hasMessageContaining("Failed to save quality rule");
         execute("SHOW DATA QUALITY RULES ON " + target(), "bob");
         assertThat(result.rows()).isEmpty();
         execute("RUN DATA QUALITY CHECK ON " + target(), "bob");

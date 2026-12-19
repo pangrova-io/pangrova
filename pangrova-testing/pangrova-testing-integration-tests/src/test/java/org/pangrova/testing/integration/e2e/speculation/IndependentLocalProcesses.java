@@ -262,6 +262,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         coordinatorPort = chosenPort;
     }
 
+    void enableSecondTenant() {
+        security.enableSecondTenant();
+    }
+
     void useSingleQuerySlot() {
         security.useSingleQuerySlot();
     }
@@ -1589,9 +1593,17 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     java.sql.Connection openJdbc() throws java.sql.SQLException {
+        return openJdbc(ProcessSecurityAuthority.USER, ProcessSecurityAuthority.PASSWORD);
+    }
+
+    java.sql.Connection openSecondTenantJdbc() throws java.sql.SQLException {
+        return openJdbc(ProcessSecurityAuthority.SECOND_USER, security.peerPassword());
+    }
+
+    private java.sql.Connection openJdbc(String user, String password) throws java.sql.SQLException {
         var settings = new java.util.Properties();
-        settings.setProperty("user", ProcessSecurityAuthority.USER);
-        settings.setProperty("password", ProcessSecurityAuthority.PASSWORD);
+        settings.setProperty("user", user);
+        settings.setProperty("password", password);
         settings.setProperty("resultTlsRootCa", tls.root().toString());
         settings.setProperty("resultTlsCertificateChain", clientIdentity.certificateChain().toString());
         settings.setProperty("resultTlsPrivateKey", clientIdentity.privateKey().toString());

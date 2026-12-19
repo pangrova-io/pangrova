@@ -40,6 +40,10 @@ import static org.awaitility.Awaitility.await;
 /** Owns real directory authentication and isolated migrated PostgreSQL state. */
 final class ProcessSecurityAuthority implements AutoCloseable {
     static final String USER = "spec_user";
+    static final String SECOND_USER = "quality_peer";
+    static final String SECOND_TENANT = "quality-peer-tenant";
+    private final String peerPassword = UUID.randomUUID().toString();
+    private boolean secondTenant;
     static final String PASSWORD = "spéc:process-password";
     static final String TENANT = "spec-process-tenant";
     // Migrations own fixed schemas (materialization, cdc, ...), so isolation is a whole database.
@@ -68,7 +72,7 @@ final class ProcessSecurityAuthority implements AutoCloseable {
                 .withEnv("LDAP_ORGANISATION", "Pangrova")
                 .withEnv("LDAP_DOMAIN", "pangrova.org").withEnv("LDAP_ADMIN_PASSWORD", "directory-admin")
                 .withEnv("LDAP_TLS", "false")
-                .withCopyToContainer(Transferable.of(ldif().getBytes(StandardCharsets.UTF_8)),
+                .withCopyToContainer(Transferable.of(ldif(USER, PASSWORD).getBytes(StandardCharsets.UTF_8)),
                         "/container/service/slapd/assets/config/bootstrap/ldif/custom/spec-user.ldif")
                 .withCommand("--copy-service")
                 // The image opens port 389 during LDIF bootstrap and closes it before serving.
@@ -107,6 +111,18 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     }
 
     private int concurrentQueries = 2;
+
+    void enableSecondTenant() {
+        if (storageCreated) throw new IllegalStateException("Process permissions are already initialized");
+        secondTenant = true;
+        ldap.withCopyToContainer(Transferable.of(ldif(SECOND_USER, peerPassword).getBytes(StandardCharsets.UTF_8)),
+                "/container/service/slapd/assets/config/bootstrap/ldif/custom/quality-peer.ldif");
+    }
+
+    String peerPassword() {
+        if (!secondTenant) throw new IllegalStateException("Second tenant is not configured");
+        return peerPassword;
+    }
 
     void useSingleQuerySlot() {
         if (storageCreated) throw new IllegalStateException("Process permissions are already initialized");
@@ -165,6 +181,13 @@ final class ProcessSecurityAuthority implements AutoCloseable {
                 new ResourceQuota(1L << 30, concurrentQueries, 2, 300_000, 4L << 30, 100, 40L << 30, 4L << 30),
                 List.copyOf(catalogs), List.copyOf(schemas), null, Map.of(), Instant.now(), USER));
         tenants.addUserToTenant(TENANT, USER, TenantRole.OWNER);
+        if (secondTenant) {
+            roles.grantRoleToUser(UserRoleAssignment.of(SECOND_USER, "spec_process_operator"));
+            tenants.createTenant(new Tenant(SECOND_TENANT, "Quality peer", TenantStatus.ACTIVE,
+                    tenants.getTenant(TENANT).orElseThrow().quota(), List.copyOf(catalogs), List.copyOf(schemas),
+                    null, Map.of(), Instant.now(), SECOND_USER));
+            tenants.addUserToTenant(SECOND_TENANT, SECOND_USER, TenantRole.OWNER);
+        }
     }
 
     private void verifyDirectory() {
@@ -179,10 +202,10 @@ final class ProcessSecurityAuthority implements AutoCloseable {
         }
     }
 
-    private static String ldif() {
-        return "dn: uid=" + USER + ",dc=pangrova,dc=org\nobjectClass: inetOrgPerson\n"
-                + "cn: Process User\nsn: User\nuid: " + USER + "\nuserPassword:: "
-                + java.util.Base64.getEncoder().encodeToString(PASSWORD.getBytes(StandardCharsets.UTF_8)) + "\n";
+    private static String ldif(String user, String password) {
+        return "dn: uid=" + user + ",dc=pangrova,dc=org\nobjectClass: inetOrgPerson\n"
+                + "cn: Process User\nsn: User\nuid: " + user + "\nuserPassword:: "
+                + java.util.Base64.getEncoder().encodeToString(password.getBytes(StandardCharsets.UTF_8)) + "\n";
     }
 
     @Override public void close() throws Exception {

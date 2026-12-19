@@ -35,11 +35,17 @@ public final class InMemoryQualityRuleStore implements QualityRuleStore {
 
     @Override
     public synchronized void createRule(DataQualityRule rule) {
-        if (rules.containsKey(rule.ruleId()) || getRulesForTable(rule.catalogName(), rule.schemaName(),
-                rule.tableName()).stream().anyMatch(existing -> existing.ruleName().equals(rule.ruleName()))) {
+        if (rules.containsKey(rule.ruleId()) || rules.values().stream().anyMatch(existing ->
+                rule.tableId() != null && rule.tableId().equals(existing.tableId())
+                        && java.util.Objects.equals(tenant(rule), tenant(existing))
+                        && rule.ruleName().equals(existing.ruleName()))) {
             throw new IllegalArgumentException("Quality rule already exists");
         }
         rules.put(rule.ruleId(), rule);
+    }
+
+    private static String tenant(DataQualityRule rule) {
+        return rule.executionIdentity() == null ? null : rule.executionIdentity().tenantId();
     }
 
     @Override

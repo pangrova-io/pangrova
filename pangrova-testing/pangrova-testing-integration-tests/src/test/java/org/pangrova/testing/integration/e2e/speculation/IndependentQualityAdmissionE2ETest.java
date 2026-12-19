@@ -16,6 +16,105 @@ import static org.assertj.core.api.Assertions.assertThat;
 @E2ETest
 class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
     @Test
+    void twoDirectoryUsersManageIndependentRulesOnOneSharedTable() throws Exception {
+        try (var processes = new IndependentLocalProcesses()) {
+            processes.enableSecondTenant();
+            try {
+                processes.startCoordinatorAndFirstWorker();
+                processes.createSourceCatalog();
+                processes.startSecondWorker();
+                verifyTenantRules(processes);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Tenant diagnostics: " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void verifyTenantRules(IndependentLocalProcesses processes) throws Exception {
+        String name = "quality_shared_" + UUID.randomUUID().toString().replace("-", "");
+        String table = "spec_catalog.default." + name;
+        processes.command("CREATE TABLE " + table + " (id BIGINT)", ResultProtocol.GRPC_TLS);
+        processes.command("INSERT INTO " + table + " VALUES (1)", ResultProtocol.GRPC_TLS);
+        String create = "CREATE DATA QUALITY RULE positive ON " + table;
+        long localId;
+        long peerId;
+        UUID tableId;
+        try (var first = processes.openJdbc(); var second = processes.openSecondTenantJdbc();
+                var local = first.createStatement(); var peer = second.createStatement()) {
+            try (var rule = local.executeQuery(create + " CHECK (id > 0) SEVERITY ERROR")) {
+                assertThat(rule.next()).isTrue();
+                localId = rule.getLong("rule_id");
+                tableId = UUID.fromString(rule.getString("table_id"));
+            }
+            try (var hidden = peer.executeQuery("SHOW DATA QUALITY RULES ON " + table)) {
+                assertThat(hidden.next()).isFalse();
+            }
+            try (var rule = peer.executeQuery(create + " CHECK (id > 100) SEVERITY ERROR")) {
+                assertThat(rule.next()).isTrue();
+                peerId = rule.getLong("rule_id");
+                assertThat(peerId).isNotEqualTo(localId);
+                assertThat(rule.getString("table_id")).isEqualTo(tableId.toString());
+            }
+            verifyOwnedRule(local, table, localId, true);
+            verifyOwnedRule(peer, table, peerId, false);
+            var write = processes.command("INSERT INTO " + table + " VALUES (2)", ResultProtocol.GRPC_TLS);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> peer.execute("INSERT INTO " + table + " VALUES (3)"))
+                    .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("Write blocked by quality rules");
+            try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
+                var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+                var snapshot = source.currentSnapshot();
+                try (var rows = org.apache.iceberg.data.IcebergGenerics.read(source)
+                        .useSnapshot(snapshot.snapshotId()).build()) {
+                    assertThat(rows).extracting(row -> row.get(0, Long.class)).containsExactlyInAnyOrder(1L, 2L);
+                }
+                try (var input = source.io().newInputFile(snapshot.manifestListLocation()).newStream()) {
+                    org.slf4j.LoggerFactory.getLogger(IndependentQualityAdmissionE2ETest.class).info(
+                            "event=tenant_rules_verified queryId={} tableId={} local={} peer={} "
+                                    + "snapshot={} manifestSha256={}", write.queryId(), tableId, localId, peerId,
+                            snapshot.snapshotId(),
+                            org.pangrova.common.crypto.Sha256Digests.sha256Hex(input.readAllBytes()));
+                }
+            }
+        }
+        try (var connection = processes.metadataDataSource().getConnection();
+                var query = connection.prepareStatement("""
+                        SELECT r.execution_tenant, r.rule_id, count(*), bool_and(c.passed), bool_or(c.passed)
+                        FROM quality_rules r JOIN quality_check_results c USING (table_id, rule_id)
+                        WHERE r.table_id=? GROUP BY r.execution_tenant, r.rule_id
+                        """)) {
+            query.setObject(1, tableId);
+            var owners = new java.util.HashMap<String, Long>();
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    owners.put(rows.getString(1), rows.getLong(2));
+                    assertThat(rows.getLong(3)).as("manual and write-time checks").isEqualTo(2);
+                    assertThat(rows.getBoolean(4)).isEqualTo(rows.getLong(2) == localId);
+                    assertThat(rows.getBoolean(5)).isEqualTo(rows.getLong(2) == localId);
+                }
+            }
+            assertThat(owners).containsExactlyInAnyOrderEntriesOf(java.util.Map.of(
+                    ProcessSecurityAuthority.TENANT, localId, ProcessSecurityAuthority.SECOND_TENANT, peerId));
+        }
+    }
+
+    private static void verifyOwnedRule(java.sql.Statement statement, String table, long id, boolean passed)
+            throws Exception {
+        try (var rules = statement.executeQuery("SHOW DATA QUALITY RULES ON " + table)) {
+            assertThat(rules.next()).isTrue();
+            assertThat(rules.getString("rule_name")).isEqualTo("positive");
+            assertThat(rules.getLong("rule_id")).isEqualTo(id);
+            assertThat(rules.next()).isFalse();
+        }
+        try (var results = statement.executeQuery("RUN DATA QUALITY CHECK ON " + table)) {
+            assertThat(results.next()).isTrue();
+            assertThat(results.getLong("rule_id")).isEqualTo(id);
+            assertThat(results.getBoolean("passed")).isEqualTo(passed);
+            assertThat(results.next()).isFalse();
+        }
+    }
+
+    @Test
     void qualityReadsShareOneChargedExecutionWithoutSharingItsIdentity() throws Exception {
         try (var processes = new IndependentLocalProcesses()) {
             processes.useSingleQuerySlot();
