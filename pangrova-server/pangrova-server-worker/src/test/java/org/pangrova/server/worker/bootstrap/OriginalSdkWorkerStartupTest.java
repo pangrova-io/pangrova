@@ -1,5 +1,6 @@
 package org.pangrova.server.worker.bootstrap;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.config.PangrovaConfiguration;
@@ -21,10 +22,12 @@ class OriginalSdkWorkerStartupTest {
         Path plugins = Files.createDirectory(root.resolve("plugins"));
         Path paimonDrafts = Files.createDirectory(root.resolve("paimon-drafts"));
         Path icebergDrafts = Files.createDirectory(root.resolve("iceberg-drafts"));
-        var scope = new org.pangrova.protocol.catalog.PaimonOriginalWriteQualification(
-                java.util.Set.of("PAIMON211:ISSUED_WRITE_V1:" + "a".repeat(64)), "b".repeat(64));
+        var scope = new org.pangrova.protocol.catalog.OriginalSdkWriteQualification(
+                ConnectorFormat.PAIMON, java.util.Set.of("PAIMON211:ISSUED_WRITE_V1:" + "a".repeat(64)), "b".repeat(64));
         var paimon = Optional.of(new WorkerCatalogRuntime.OriginalPaimonRole(paimonDrafts, 4096, scope));
-        var iceberg = Optional.of(new WorkerCatalogRuntime.OriginalIcebergRole(icebergDrafts, 8192));
+        var icebergScope = new org.pangrova.protocol.catalog.OriginalSdkWriteQualification(
+                ConnectorFormat.ICEBERG, java.util.Set.of("ICEBERG112:ISSUED_WRITE_V1:" + "a".repeat(64)), "b".repeat(64));
+        var iceberg = Optional.of(new WorkerCatalogRuntime.OriginalIcebergRole(icebergDrafts, 8192, icebergScope));
         try (var ca = new TestTlsAuthority(root)) {
             var identity = ca.issue("worker", "worker.example.test", false);
             var configuration = PangrovaConfiguration.fromYaml(Map.of(

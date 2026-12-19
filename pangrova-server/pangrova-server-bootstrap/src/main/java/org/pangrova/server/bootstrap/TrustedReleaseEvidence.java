@@ -1,5 +1,6 @@
 package org.pangrova.server.bootstrap;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.server.bootstrap.enums.ExternalMetadataReleaseCohort;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
@@ -102,6 +103,7 @@ public final class TrustedReleaseEvidence {
                         OFFICIAL_INDEX_RETAINED_CREATE_PAIR, OFFICIAL_SCALAR_INDEX_BUILD,
                         OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_SCALAR_INDEX_SELECTED_READ -> 1;
                 case PAIMON_OSS_LOGICAL_READ, PAIMON_SNAPSHOT_HISTORY, PAIMON_ORIGINAL_SDK_WRITE,
+                        ICEBERG_ORIGINAL_SDK_WRITE,
                         ICEBERG_RETAINED_EQUALITY_READ,
                         ICEBERG_RETAINED_MIXED_READ, ICEBERG_V161_OSS_READ_PLANNING -> 32;
                 case LANCE_OSS_SELECTED_PARTITION_READ, LANCE_OSS_ORDINARY_OVERWRITE -> 32;
@@ -147,9 +149,14 @@ public final class TrustedReleaseEvidence {
                     .anyMatch(cohort -> !cohort.matches("LANCE:OSS:ORDINARY_OVERWRITE_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Expected independent Lance OSS ordinary overwrite cohorts");
             }
-            if (role == TrustedReleaseRole.PAIMON_ORIGINAL_SDK_WRITE && !cohorts.stream()
-                    .allMatch(org.pangrova.protocol.catalog.PaimonOriginalWriteQualification::valid)) {
-                throw new IllegalArgumentException("Expected independent Paimon issued write cohorts");
+            if (role == TrustedReleaseRole.PAIMON_ORIGINAL_SDK_WRITE
+                    || role == TrustedReleaseRole.ICEBERG_ORIGINAL_SDK_WRITE) {
+                var format = role == TrustedReleaseRole.PAIMON_ORIGINAL_SDK_WRITE
+                        ? ConnectorFormat.PAIMON : ConnectorFormat.ICEBERG;
+                if (!cohorts.stream().allMatch(token ->
+                        org.pangrova.protocol.catalog.OriginalSdkWriteQualification.valid(format, token))) {
+                    throw new IllegalArgumentException("Unexpected issued write cohorts for " + role);
+                }
             }
             if (role == TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("PAIMON211:S3:ACCEPTED_HISTORY_V2:[0-9a-f]{64}"))) {

@@ -207,6 +207,24 @@ sign `OFFICIAL_INDEX_SELECTED_READ` separately with the exact profile and
 reader ID. The Coordinator checks the live registered process and holds
 the publication until query tasks have drained.
 
+## Authoritative Iceberg writes
+
+To enable original Iceberg SDK writes on a serving JDBC catalog, configure
+`--iceberg-write-trust-key`, `--iceberg-write-release` and
+`--iceberg-write-drafts` on the Coordinator and each participating Worker.
+Use absolute paths and an existing writable draft directory dedicated to
+each process and format. Allow 1 GiB per task for the draft spool. The
+deployment requires isolated connectors, durable metadata, authenticated
+tenancy, HA and registered file custody over mTLS.
+
+Sign only the `ICEBERG_ORIGINAL_SDK_WRITE` role in this release. Supply
+1–32 scopes from `OriginalSdkWriteQualification.cohort` using the Iceberg
+catalog name, incarnation, revision, configuration fingerprint and tenant.
+Reissue the evidence when a scope changes. A Paimon proof cannot authorize
+Iceberg writes. Each task also requires its own durable admission. This
+role leaves CDC disabled. Missing all role arguments leaves the writer
+disabled. Partial arguments prevent startup.
+
 ## Authoritative Paimon writes
 
 To enable issued SDK writes on an active Paimon serving catalog with
@@ -220,7 +238,7 @@ arguments leaves this role disabled.
 
 The release must contain only the independently signed
 `PAIMON_ORIGINAL_SDK_WRITE` proof. Its 1–32 scopes use
-`PaimonOriginalWriteQualification.cohort` over the exact catalog name,
+`OriginalSdkWriteQualification.cohort` over the exact catalog name,
 incarnation, revision, configuration fingerprint and tenant. Issue fresh
 evidence after changing any of those values. Both processes verify their
 artifacts. Each SQL write still needs authorization and the original query's

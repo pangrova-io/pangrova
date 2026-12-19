@@ -24,6 +24,7 @@ import java.util.Set;
 enum LocalReleaseEvidence {
     DATASET("dataset"),
     PAIMON_WRITE("paimon-write"),
+    ICEBERG_WRITE("iceberg-write"),
     EXTERNAL_METADATA("external-metadata"),
     REALTIME("realtime"),
     ORIGINAL_RESULT("original-result");

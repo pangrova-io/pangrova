@@ -446,7 +446,7 @@ public final class WorkerBootstrap {
         refs.retainedBlobEnrollment().ifPresent(role ->
                 role.requireInventory(config.workerId(), refs.nativeCapabilityInventory()));
         if (refs.catalogResourceResolver() instanceof WorkerCatalogRuntime catalogs) {
-            catalogs.requirePaimonWriteInventory(refs.nativeCapabilityInventory());
+            catalogs.requireSdkWriteInventory(refs.nativeCapabilityInventory());
         }
         refs.requireOfficialIndexInventory();
         WorkerResourceBootstrap.startNativeMetrics(refs, observability);

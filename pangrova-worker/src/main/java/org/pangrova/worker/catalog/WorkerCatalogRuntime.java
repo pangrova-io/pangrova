@@ -1,9 +1,10 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.protocol.catalog.PaimonOriginalWriteQualification;
+import org.pangrova.protocol.catalog.OriginalSdkWriteQualification;
 import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
 import org.pangrova.protocol.source.RealtimeEventOutputCodec;
 import org.pangrova.worker.catalog.WorkerCatalogRegistry.CatalogEntry;
@@ -91,9 +92,11 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     /** Explicit independent plugin role; no role is inferred from ordinary file transport. */
     @Internal
-    public record OriginalPaimonRole(Path drafts, long spoolLimit, PaimonOriginalWriteQualification qualification) {
+    public record OriginalPaimonRole(Path drafts, long spoolLimit, OriginalSdkWriteQualification qualification) {
         public OriginalPaimonRole {
-            java.util.Objects.requireNonNull(qualification);
+            if (qualification.format() != ConnectorFormat.PAIMON) {
+                throw new IllegalArgumentException("Expected Paimon write qualification");
+            }
             if (drafts == null || !drafts.isAbsolute() || spoolLimit <= 0) {
                 throw new IllegalArgumentException("Expected owned original Paimon draft bounds");
             }
@@ -103,12 +106,11 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     private record ConfiguredPaimonRole(ClassLoader host, OriginalPaimonRole role) {}
 
     @Internal
-    public record OriginalIcebergRole(Path drafts, long spoolLimit, boolean cdcQualified) {
-        public OriginalIcebergRole(Path drafts, long spoolLimit) {
-            this(drafts, spoolLimit, false);
-        }
-
+    public record OriginalIcebergRole(Path drafts, long spoolLimit, OriginalSdkWriteQualification qualification) {
         public OriginalIcebergRole {
+            if (qualification.format() != ConnectorFormat.ICEBERG) {
+                throw new IllegalArgumentException("Expected Iceberg write qualification");
+            }
             if (drafts == null || !drafts.isAbsolute() || spoolLimit <= 0) {
                 throw new IllegalArgumentException("Expected owned original Iceberg draft bounds");
             }
@@ -142,7 +144,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         var configured = configuredIceberg.orElseThrow();
         var access = authority.orElseThrow(() -> new IllegalStateException("No registered original Iceberg transport"));
         issuedIceberg = Optional.of(IcebergIssuedTaskRuntime.qualifyScoped(plugins, configured.host(), access,
-                configured.role().drafts(), configured.role().spoolLimit(), configured.role().cdcQualified()));
+                configured.role().drafts(), configured.role().spoolLimit(), false));
     }
 
 
@@ -435,6 +437,9 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     }
 
     private void bindIssuedIceberg(String taskId, TaskRequest request, CatalogExecutionBinding catalog, String tenant) {
+        if (!configuredIceberg.orElseThrow().role().qualification().supports(catalog, tenant)) {
+            throw new IllegalArgumentException("Iceberg issued task is outside its accepted catalog and tenant");
+        }
         var lease = catalogs.acquirePrivateDeclaration(catalog, tenant);
         boolean bound = false;
         try {
@@ -449,7 +454,8 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     }
 
     /** Check the actual Worker before registration, independently of the offline release inventory. */
-    public void requirePaimonWriteInventory(String inventory) {
+    public void requireSdkWriteInventory(String inventory) {
+        configuredIceberg.ifPresent(configured -> configured.role().qualification().requireInventory(inventory));
         configuredPaimon.ifPresent(configured -> configured.role().qualification().requireInventory(inventory));
     }
 

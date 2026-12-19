@@ -24,6 +24,16 @@ A failed HTTP startup releases acquired endpoint resources and preserves the
 original startup exception, with cleanup failures suppressed. An unstarted Jetty
 context is stopped directly instead of attempting graceful request drain.
 
+## Authoritative Iceberg writes
+
+For [issued Iceberg writes](coordinator.md#authoritative-iceberg-writes),
+set the same trust key and release as the Coordinator. Pass a private local
+directory as `--iceberg-write-drafts` and the absolute Coordinator artifact
+path as `--iceberg-write-coordinator-artifact`. The Worker checks its running
+artifact and Native inventory before registration, then checks the catalog
+revision and authenticated tenant before acquiring each task's resources.
+Use separate draft directories and signed releases for Iceberg and Paimon.
+
 ## Authoritative Paimon writes
 
 For [issued Paimon writes](coordinator.md#authoritative-paimon-writes), supply the same

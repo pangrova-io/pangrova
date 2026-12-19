@@ -105,7 +105,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private List<String> stageWorkerReleaseArguments = List.of();
     private Map<String, LocalCompactionWorker> compactionWorkers = Map.of();
     private Path compactionManifest;
-    private boolean paimonCompaction;
+    private boolean originalSdkWrites;
     private String compactionProvider;
     private String artifactRoot;
     private Path ossQualificationCa;
@@ -535,11 +535,44 @@ final class IndependentLocalProcesses implements AutoCloseable {
         enrollOrdinaryWorkers();
     }
 
+    void enrollIcebergWrites(String catalog, Path report) throws Exception {
+        var binding = CatalogExecutionBindingFactory.from(new PostgresCatalogDeploymentRepository(
+                metadataDataSource()).getCatalogDescriptor(catalog).orElseThrow());
+        var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(workerId(1)).request().capabilityInventory());
+        var cohort = org.pangrova.protocol.catalog.OriginalSdkWriteQualification.cohort(
+                binding, ProcessSecurityAuthority.TENANT);
+        var root = Files.createDirectory(workspace.resolve("iceberg-issued"));
+        var args = LocalReleaseEvidence.ICEBERG_WRITE.signedArguments(root, artifacts,
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), cohort,
+                Map.of(TrustedReleaseRole.ICEBERG_ORIGINAL_SDK_WRITE, report), inventory.toByteArray());
+        stopWorkers();
+        originalSdkWrites = true;
+        for (int index : List.of(1, 2)) {
+            var id = workerId(index);
+            var workerArgs = new ArrayList<>(args);
+            workerArgs.addAll(List.of("--iceberg-write-coordinator-artifact",
+                    artifacts.roleArtifact("coordinator").toString(),
+                    "--iceberg-write-drafts", Files.createDirectory(root.resolve(id)).toString()));
+            workerReleaseArguments = List.copyOf(workerArgs);
+            startWorker(id);
+            var live = acceptedWorkers.get(id).request();
+            if (!inventory.equals(CapabilityInventoryCodec.decode(live.capabilityInventory()))) {
+                throw new IllegalStateException("Iceberg Worker inventory changed after enrollment");
+            }
+        }
+        enrollOrdinaryWorkers(() -> {
+            var coordinatorArgs = new ArrayList<>(args);
+            coordinatorArgs.addAll(List.of("--iceberg-write-drafts",
+                    Files.createDirectory(root.resolve("coordinator")).toString()));
+            coordinatorReleaseArguments = List.copyOf(coordinatorArgs);
+        });
+    }
+
     void enrollPaimonCompaction(String catalog, Path report) throws Exception {
         var binding = CatalogExecutionBindingFactory.from(new PostgresCatalogDeploymentRepository(
                 metadataDataSource()).getCatalogDescriptor(catalog).orElseThrow());
         var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(workerId(1)).request().capabilityInventory());
-        var cohort = org.pangrova.protocol.catalog.PaimonOriginalWriteQualification.cohort(
+        var cohort = org.pangrova.protocol.catalog.OriginalSdkWriteQualification.cohort(
                 binding, ProcessSecurityAuthority.TENANT);
         var root = Files.createDirectory(workspace.resolve("paimon-issued"));
         var args = LocalReleaseEvidence.PAIMON_WRITE.signedArguments(root, artifacts,
@@ -550,7 +583,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 artifacts.roleArtifact("coordinator").toString()));
         stopWorkers();
         workerReleaseArguments = List.copyOf(workerArgs);
-        paimonCompaction = true;
+        originalSdkWrites = true;
         int port = availablePort();
         var origin = URI.create("https://localhost:" + port);
         var configured = new LinkedHashMap<String, LocalCompactionWorker>();
@@ -1373,7 +1406,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         }
         OwnedProcess process = launch(id, classpath, mainClass,
                 artifacts.workerPlugins(), workerYaml(id, spill, shuffleSpill), "-Xms128m",
-                paimonCompaction ? "-Xmx768m" : "-Xmx384m",
+                originalSdkWrites ? "-Xmx768m" : "-Xmx384m",
                 "-XX:MaxDirectMemorySize=128m", "-Dio.netty.maxDirectMemory=0");
         workers.put(id, process);
         afterLaunch.run(process);
@@ -2163,7 +2196,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 !stageWorkerReleaseArguments.isEmpty() && id.equals(workerId(1)) ? availablePort() : 0,
                 reports.workerUrl(), internalSecret, identity.certificateChain(), identity.privateKey(), tls.root(),
                 advertisedAddress.getHostAddress(),
-                artifactRoot == null ? (paimonCompaction ? 768L : 512L) << 20 : 1280L << 20,
+                artifactRoot == null ? (originalSdkWrites ? 768L : 512L) << 20 : 1280L << 20,
                 artifactRoot == null ? 1024L << 20 : 1280L << 20,
                 spill, shuffleMode, shuffleSpill, indexing,
                 workspace.resolve(id + "-artifact-cache"), cdcKafkaBootstrap != null)

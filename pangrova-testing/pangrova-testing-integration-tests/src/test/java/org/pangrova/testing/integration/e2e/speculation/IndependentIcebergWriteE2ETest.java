@@ -1,0 +1,173 @@
+package org.pangrova.testing.integration.e2e.speculation;
+
+import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.data.Record;
+import org.apache.iceberg.data.parquet.GenericParquetReaders;
+import org.apache.iceberg.inmemory.InMemoryFileIO;
+import org.apache.iceberg.jdbc.JdbcCatalog;
+import org.apache.iceberg.parquet.Parquet;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads;
+import org.pangrova.protocol.catalog.IcebergOriginalWriteParent;
+import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.E2ETest;
+import org.pangrova.worker.function.NativeFunctionConfig;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Map;
+import java.util.OptionalLong;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+@E2ETest
+@Tag("native-runtime-owner")
+class IndependentIcebergWriteE2ETest extends ContainerTestBase {
+    private static final String BUCKET = "fixture-bucket";
+    private static final String CREATE = "CREATE TABLE lake.db.docs (id BIGINT) WITH ('format-version'='2')";
+
+    @Test
+    void issuedWritesMatchTheJdbcCatalogAndOriginalSdk(@TempDir Path reports) throws Exception {
+        try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
+            try {
+                processes.allowCatalog("lake", "db");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                declareCatalog(processes, endpoint);
+                var db = processes.metadataDataSource();
+                var catalog = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake")
+                        .orElseThrow().sourceDeclaration();
+                try (var sdk = new JdbcCatalog(ignored -> new InMemoryFileIO(), null, true)) {
+                    sdk.initialize("lake", catalog.properties());
+                    sdk.createNamespace(Namespace.of("db"));
+                }
+                java.sql.SQLException refusal;
+                try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                    refusal = org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
+                            () -> sql.execute(CREATE));
+                    assertThat(refusal.getMessage()).contains("createTable not supported");
+                }
+                processes.enrollIcebergWrites("lake", Files.writeString(
+                        reports.resolve("unqualified-create.txt"), refusal.getMessage()));
+                var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
+                var reads = new JdbcIcebergOriginalWriteReads(db);
+                processes.command(CREATE, ResultProtocol.GRPC_TLS);
+                var empty = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
+                assertThat(empty.initial()).isTrue();
+                verifySdk(endpoint, catalog.properties(), empty);
+                try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                    sql.execute("INSERT INTO lake.db.docs VALUES (7), (9)");
+                    var first = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
+                    assertThat(first.identity().sequence()).isEqualTo(1);
+                    verifySdk(endpoint, catalog.properties(), first, 7L, 9L);
+                    verifySql(sql, "", 7L, 9L);
+                    sql.execute("INSERT INTO lake.db.docs VALUES (11)");
+                    var second = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
+                    assertThat(second.identity().sequence()).isEqualTo(2);
+                    verifySdk(endpoint, catalog.properties(), second, 7L, 9L, 11L);
+                    verifySql(sql, "", 7L, 9L, 11L);
+                    verifySql(sql, " FOR VERSION AS OF " + first.identity().snapshot(), 7L, 9L);
+                }
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Iceberg write diagnostics at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void verifySql(java.sql.Statement sql, String version, Long... expected) throws Exception {
+        var actual = new ArrayList<Long>();
+        try (var rows = sql.executeQuery("SELECT id FROM lake.db.docs" + version + " ORDER BY id")) {
+            while (rows.next()) actual.add(rows.getLong(1));
+        }
+        assertThat(actual).containsExactly(expected);
+    }
+
+    // Read this bounded fixture directly from MinIO, without the engine's connector or file service.
+    private static void verifySdk(URI endpoint, Map<String, String> properties,
+            IcebergOriginalWriteParent head, Long... expected) throws Exception {
+        try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
+                .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
+                        AwsBasicCredentials.create("minioadmin", "minioadmin"))).build();
+             var io = new InMemoryFileIO();
+             var sdk = new JdbcCatalog(ignored -> io, null, true)) {
+            var listing = objects.listObjectsV2(r -> r.bucket(BUCKET).maxKeys(64));
+            assertThat(listing.isTruncated()).isFalse();
+            for (var item : listing.contents()) {
+                assertThat(item.size()).isLessThan(1024L * 1024);
+                var uri = "s3://" + BUCKET + "/" + item.key();
+                var file = objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(item.key()));
+                if (uri.equals(head.metadata().uri())) {
+                    assertThat(file.response().versionId()).isEqualTo(head.metadata().revision().versionId());
+                    assertThat(Sha256Digests.sha256Hex(file.asByteArray())).isEqualTo(head.metadata().sha256());
+                }
+                try (var out = io.newOutputFile(uri).create()) {
+                    out.write(file.asByteArray());
+                }
+            }
+            sdk.initialize("lake", properties);
+            var table = sdk.loadTable(TableIdentifier.of("db", "docs"));
+            var metadata = ((HasTableOperations) table).operations().current();
+            assertThat(metadata.metadataFileLocation()).isEqualTo(head.metadata().uri());
+            assertThat(metadata.lastSequenceNumber()).isEqualTo(head.identity().sequence());
+            org.slf4j.LoggerFactory.getLogger(IndependentIcebergWriteE2ETest.class).info(
+                    "Iceberg SDK snapshot={} membership={} metadata={}", head.identity().snapshot(),
+                    head.identity().membershipDigest(), head.metadata().sha256());
+            if (head.initial()) {
+                assertThat(metadata.currentSnapshot()).isNull();
+                assertThat(expected).isEmpty();
+                return;
+            }
+            assertThat(metadata.currentSnapshot().snapshotId()).isEqualTo(head.identity().snapshot());
+            var found = new ArrayList<Long>();
+            try (var tasks = table.newScan().planFiles()) {
+                for (var task : tasks) {
+                    assertThat(task.deletes()).isEmpty();
+                    try (var records = Parquet.read(io.newInputFile(task.file().location()))
+                            .project(table.schema())
+                            .createReaderFunc(schema -> GenericParquetReaders.buildReader(table.schema(), schema))
+                            .<Record>build()) {
+                        for (var row : records) found.add((Long) row.getField("id"));
+                    }
+                }
+            }
+            assertThat(found).containsExactlyInAnyOrder(expected);
+        }
+    }
+
+    private static void declareCatalog(IndependentLocalProcesses processes, URI endpoint) throws Exception {
+        var db = processes.metadataDataSource();
+        String database;
+        String schema;
+        try (var connection = db.getConnection()) {
+            database = connection.getMetaData().getURL().split("\\?", 2)[0];
+            schema = connection.getSchema();
+        }
+        processes.command("CREATE CATALOG lake WITH ('connector'='iceberg','type'='jdbc',"
+                + "'uri'='" + database.replace("'", "''") + "','jdbc.user'='pangrova',"
+                + "'jdbc.password'='pangrova_test','jdbc.schema-version'='V1',"
+                + "'jdbc.currentSchema'='" + schema + "','warehouse'='s3://fixture-bucket/warehouse',"
+                + "'native.storage.s3.endpoint'='" + endpoint + "','native.storage.s3.region'='us-east-1',"
+                + "'native.storage.s3.path-style-access'='true','native.storage.s3.tls-enabled'='false',"
+                + "'native.storage.s3.access-key'='minioadmin','native.storage.s3.secret-key'='minioadmin')",
+                ResultProtocol.GRPC_TLS);
+    }
+}
