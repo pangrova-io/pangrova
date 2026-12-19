@@ -180,7 +180,9 @@ final class IcebergReadBinder {
                         : ReadSnapshotState.SNAPSHOT,
                 snapshot == null ? OptionalLong.empty() : OptionalLong.of(snapshot.snapshotId()), identity,
                 schemaIdentity, !externalReadOnly && IcebergTableHandle.READ_MODE_FULL.equals(handle.readMode())
-                        && handle.snapshotId().isEmpty() && capturedMetadata.currentSnapshot() == snapshot
+                        && (handle.snapshotId().isEmpty() || membership != null
+                                && capturedMetadata.metadataFileLocation().equals(handle.metadataFileLocation()))
+                        && capturedMetadata.currentSnapshot() == snapshot
                         && capturedMetadata.schema().schemaId() == schema.schemaId()
                         ? Optional.of(currentVersion(capturedMetadata)) : Optional.empty(), physicalOwner);
     }

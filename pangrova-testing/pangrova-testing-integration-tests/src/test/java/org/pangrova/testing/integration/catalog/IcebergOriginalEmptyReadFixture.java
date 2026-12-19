@@ -58,6 +58,15 @@ final class IcebergOriginalEmptyReadFixture {
             splits.close();
         }
         var fresh = metadata.discoverRead(session, name);
-        assertThat(fresh.binder().bind(session, fresh.handle(), null).state()).isEqualTo(ReadSnapshotState.SNAPSHOT);
+        var latest = fresh.binder().bind(session, fresh.handle(), null);
+        assertThat(latest.state()).isEqualTo(ReadSnapshotState.SNAPSHOT);
+        var target = metadata.getTableHandle(session, name);
+        assertThat(metadata.supportsOriginalSdkInsert(session, target)).isTrue();
+        assertThat(metadata.beginInsert(session, target).writeBaseSnapshotId().orElseThrow())
+                .isEqualTo(latest.snapshotId().orElseThrow());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                metadata.beginInsert(session, captured.discovery().handle()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("exact current accepted snapshot");
     }
 }

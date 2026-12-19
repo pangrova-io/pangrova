@@ -175,8 +175,10 @@ final class IcebergAcceptedReads {
 
     IcebergTableHandle retainedHandle(RetainedIcebergSnapshot selected) {
         var name = selected.key().table();
-        return withTable(selected, table -> IcebergTableHandleFactory.fromTable(name.schema(), name.table(), table)
-                .asRetainedReadOnly());
+        // FULL describes a current-table request. Preserve the accepted snapshot
+        // explicitly so a later write can prove its exact base without reselecting.
+        return withTable(selected, table -> IcebergTableHandleFactory.fromTable(
+                name.schema(), name.table(), table, Optional.of(selected.snapshot())).asRetainedReadOnly());
     }
 
     <T> T runRewrite(ConnectorSession session, SchemaTableName name, ConnectorMaintenanceRun run, Supplier<T> rewrite,
