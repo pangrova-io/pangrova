@@ -23,6 +23,7 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
 
     private final ConcurrentHashMap<String, WriteCommitEntry> entries = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, WriteCommitReceipt> receipts = new ConcurrentHashMap<>();
+
     private record StreamGeneration(String tenantId, String streamId, String sourceEpoch) {}
 
     private final ConcurrentHashMap<StreamGeneration, CdcWriteCheckpoint> committedHeads = new ConcurrentHashMap<>();
