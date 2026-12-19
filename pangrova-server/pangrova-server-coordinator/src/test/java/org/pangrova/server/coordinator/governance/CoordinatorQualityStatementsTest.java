@@ -234,7 +234,7 @@ class CoordinatorQualityStatementsTest extends ContainerTestBase {
                 var rows = sql.executeQuery(QualityReadSql.render(request))) {
             if (request.type() == QualityQueryType.COUNTS) {
                 assertThat(rows.next()).isTrue();
-                return new QualityQueryResult(rows.getLong(1), rows.getLong(2), List.of());
+                return new QualityQueryResult(rows.getLong(1), rows.getLong(2), List.of(), java.util.Map.of());
             }
             List<List<String>> samples = new ArrayList<>();
             while (rows.next()) {
@@ -242,7 +242,7 @@ class CoordinatorQualityStatementsTest extends ContainerTestBase {
                 for (int column = 1; column <= rows.getMetaData().getColumnCount(); column++) row.add(rows.getString(column));
                 samples.add(row);
             }
-            return new QualityQueryResult(samples.size(), samples.size(), samples);
+            return new QualityQueryResult(samples.size(), samples.size(), samples, java.util.Map.of());
         } catch (java.sql.SQLException failure) {
             throw new IllegalStateException("Fixture SQL failed", failure);
         }

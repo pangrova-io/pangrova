@@ -11,6 +11,7 @@ import org.pangrova.governance.api.quality.QualityCheckResult;
 import org.pangrova.governance.api.quality.QualityExecutionIdentity;
 import org.pangrova.governance.api.quality.QualityQueryResult;
 import org.pangrova.governance.api.quality.QualityReadRequest;
+import org.pangrova.governance.api.lineage.SourceSnapshot;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.persistence.security.memory.tenant.InMemoryTenantStore;
 import org.pangrova.query.api.enums.QueryState;
@@ -46,6 +47,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class CoordinatorQualityQueryRunnerTest {
 
     private static final UUID TABLE_ID = UUID.fromString("00000000-0000-0000-0000-000000000001");
+    private static final Map<String, SourceSnapshot> SOURCES =
+            Map.of("catalog.schema.orders", new SourceSnapshot("iceberg", "71"));
     private static final String TENANT = "tenant-a";
     private static final ResultEndpoint ENDPOINT = new ResultEndpoint("worker", 9091, "ticket", "grpc");
 
@@ -80,6 +83,7 @@ class CoordinatorQualityQueryRunnerTest {
 
         assertThat(result.totalRows()).isEqualTo(5);
         assertThat(result.failedRows()).isEqualTo(2);
+        assertThat(result.sources()).isEqualTo(SOURCES);
         assertThat(gateway.sql).contains("COUNT(*) AS \"total_rows\"", "IS NOT TRUE",
                 "\"catalog\".\"schema\".\"orders\"");
         assertThat(gateway.session.userIdentity().principal()).isEqualTo("quality-user");
@@ -183,6 +187,7 @@ class CoordinatorQualityQueryRunnerTest {
         cursor = new FakeCursor(List.of(column("id")), List.of(List.of(1L)));
         scheduled.execute(request("amount > 0", QualityQueryType.SAMPLES), identity);
         assertThat(gateway.terms).containsExactly(term, term);
+        assertThat(gateway.session.sourceSnapshots()).containsExactlyEntriesOf(Map.of("catalog.schema.orders", 71L));
         assertThat(gateway.ordinary).isZero();
 
         cursor = new FakeCursor(List.of(countColumn("total_rows"), countColumn("failed_rows")),
@@ -209,6 +214,30 @@ class CoordinatorQualityQueryRunnerTest {
                 List.of("1", "bad"), java.util.Arrays.asList("2", null));
         assertThat(result.totalRows()).isEqualTo(2);
         assertThat(result.failedRows()).isEqualTo(2);
+        assertThat(result.sources()).isEqualTo(SOURCES);
+    }
+
+    @Test
+    void missingOrNonNumericSampleSelectorsFailBeforeSubmission() {
+        for (var sources : List.of(Map.<String, SourceSnapshot>of(),
+                Map.of("catalog.schema.orders", new SourceSnapshot("iceberg", "current")),
+                Map.of("catalog.schema.other", new SourceSnapshot("iceberg", "71")))) {
+            var sample = new QualityReadRequest("catalog", "schema", "orders", TABLE_ID, "amount > 0",
+                    QualityQueryType.SAMPLES, sources);
+            assertThatThrownBy(() -> runner.execute(sample, new QualityExecutionIdentity("quality-user", TENANT)))
+                    .isInstanceOf(GovernanceQueryException.class);
+        }
+        assertThat(gateway.ordinary).isZero();
+    }
+
+    @Test
+    void sampleCannotReportRowsFromAnotherDispatchedSnapshot() {
+        gateway.observed = Map.of("catalog.schema.orders", new SourceSnapshot("iceberg", "72"));
+        cursor = new FakeCursor(List.of(column("id")), List.of(List.of(1L)));
+        assertThatThrownBy(() -> runner.execute(request("amount > 0", QualityQueryType.SAMPLES),
+                new QualityExecutionIdentity("quality-user", TENANT)))
+                .isInstanceOf(GovernanceQueryException.class).hasMessageContaining("revisions differ");
+        assertThat(gateway.session.sourceSnapshots()).containsEntry("catalog.schema.orders", 71L);
     }
 
     @Test
@@ -324,7 +353,8 @@ class CoordinatorQualityQueryRunnerTest {
     }
 
     private static QualityReadRequest request(String expression, QualityQueryType type) {
-        return new QualityReadRequest("catalog", "schema", "orders", TABLE_ID, expression, type);
+        return new QualityReadRequest("catalog", "schema", "orders", TABLE_ID, expression, type,
+                type == QualityQueryType.SAMPLES ? SOURCES : Map.of());
     }
 
     private static ColumnDescriptor countColumn(String name) {
@@ -338,6 +368,13 @@ class CoordinatorQualityQueryRunnerTest {
     }
 
     private static final class FakeGateway implements CoordinatorQualityQueryRunner.QueryGateway {
+        Map<String, SourceSnapshot> observed = SOURCES;
+
+        @Override
+        public Map<String, SourceSnapshot> sources(String queryId, QualityReadRequest request) {
+            return observed;
+        }
+
         QueryState state = QueryState.FINISHED;
         Optional<QueryFailure> failure = Optional.empty();
         String sql;

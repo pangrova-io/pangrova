@@ -9,7 +9,8 @@ import org.pangrova.common.api.annotation.Experimental;
  *
  * <p>An installed data-plane runner must bind the target's stable ID to its current
  * qualified name before reading, then authorize the persisted subject for all
- * referenced relations. The production Coordinator currently has no such runner.</p>
+ * referenced relations. A versioned runner returns the dispatched source revisions
+ * and binds subsequent sample reads to those exact revisions.</p>
  */
 @FunctionalInterface
 @Experimental

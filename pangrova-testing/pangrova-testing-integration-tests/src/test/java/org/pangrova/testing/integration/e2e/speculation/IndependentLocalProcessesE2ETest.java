@@ -180,6 +180,106 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void sampleReadKeepsTheCountSnapshotAcrossAConcurrentAppend() throws Exception {
+        String name = "quality_pinned_" + UUID.randomUUID().toString().replace("-", "");
+        String table = "spec_catalog.default." + name;
+        processes.command("CREATE TABLE " + table + " (id BIGINT)", ResultProtocol.GRPC_TLS);
+        processes.command("INSERT INTO " + table + " VALUES (7),(-1)", ResultProtocol.GRPC_TLS);
+        try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl());
+                var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+            var before = source.currentSnapshot();
+            try (var rule = sql.executeQuery("CREATE DATA QUALITY RULE positive ON " + table
+                    + " CHECK (id > 0) SEVERITY WARNING")) {
+                assertThat(rule.next()).isTrue();
+            }
+            String read = interleaveQualityRead(table);
+            source.refresh();
+            var after = source.currentSnapshot();
+            assertThat(after.snapshotId()).isNotEqualTo(before.snapshotId());
+            for (var version : List.of(before, after)) {
+                try (var rows = org.apache.iceberg.data.IcebergGenerics.read(source)
+                        .useSnapshot(version.snapshotId()).build()) {
+                    var ids = new ArrayList<Long>();
+                    for (var row : rows) ids.add(row.get(0, Long.class));
+                    if (version.snapshotId() == before.snapshotId()) {
+                        assertThat(ids).containsExactlyInAnyOrder(7L, -1L);
+                    } else {
+                        assertThat(ids).containsExactlyInAnyOrder(7L, -1L, -2L);
+                    }
+                }
+                try (var input = source.io().newInputFile(version.manifestListLocation()).newStream()) {
+                    org.slf4j.LoggerFactory.getLogger(IndependentLocalProcessesE2ETest.class).info(
+                            "event=quality_snapshot_verified queryId={} snapshot={} manifestSha256={} counted={}",
+                            read, version.snapshotId(),
+                            org.pangrova.common.crypto.Sha256Digests.sha256Hex(input.readAllBytes()),
+                            version.snapshotId() == before.snapshotId());
+                }
+            }
+        } catch (Exception | Error failure) {
+            failure.addSuppressed(new IllegalStateException("Quality diagnostics: " + processes.retainDiagnostics()));
+            throw failure;
+        }
+    }
+
+    private static String interleaveQualityRead(String table) throws Exception {
+        // Pause only the second child grant, after the count has drained but before samples are planned.
+        try (var connection = processes.metadataDataSource().getConnection();
+                var gate = connection.createStatement()) {
+            gate.execute("""
+                    CREATE SEQUENCE quality_read_ordinal;
+                    CREATE FUNCTION pause_quality_samples() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        IF nextval('quality_read_ordinal') = 2 THEN
+                            PERFORM pg_advisory_xact_lock(hashtext(current_schema()), 735);
+                        END IF;
+                        RETURN NEW;
+                    END;
+                    $$;
+                    CREATE TRIGGER pause_quality_samples AFTER INSERT ON execution_anchor
+                    FOR EACH ROW WHEN (NEW.quality_parent_id IS NOT NULL) EXECUTE FUNCTION pause_quality_samples();
+                    SELECT pg_advisory_lock(hashtext(current_schema()), 735)
+                    """);
+            var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                var check = executor.submit(() -> runPinnedQualityRead(table));
+                try {
+                    Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> {
+                        if (check.isDone()) {
+                            throw new AssertionError("Quality read finished before the sample barrier: " + check.get());
+                        }
+                        try (var blocked = gate.executeQuery("SELECT EXISTS (SELECT FROM pg_stat_activity "
+                                + "WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))")) {
+                            return blocked.next() && blocked.getBoolean(1);
+                        }
+                    });
+                    processes.command("INSERT INTO " + table + " VALUES (-2)", ResultProtocol.GRPC_TLS);
+                } finally {
+                    gate.execute("SELECT pg_advisory_unlock(hashtext(current_schema()), 735)");
+                }
+                return check.get(30, java.util.concurrent.TimeUnit.SECONDS);
+            } finally {
+                executor.shutdownNow();
+                gate.execute("DROP TRIGGER pause_quality_samples ON execution_anchor; "
+                        + "DROP FUNCTION pause_quality_samples(); DROP SEQUENCE quality_read_ordinal");
+            }
+        }
+    }
+
+    private static String runPinnedQualityRead(String table) throws Exception {
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement();
+                var results = sql.executeQuery("RUN DATA QUALITY CHECK ON " + table)) {
+            assertThat(results.next()).isTrue();
+            assertThat(results.getLong("total_rows")).isEqualTo(2);
+            assertThat(results.getLong("failed_rows")).isOne();
+            assertThat(results.getString("error_message")).contains("Sample violations: 1 rows");
+            assertThat(results.next()).isFalse();
+            return sql.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class)
+                    .lastAcceptedSubmission().orElseThrow().queryId();
+        }
+    }
+
+    @Test
     void qualitySqlUsesIndependentNativeWorkersAndReopensRulesAgainstTheSdkOracle() throws Exception {
         String name = "quality_rows_" + UUID.randomUUID().toString().replace("-", "");
         String tableName = "spec_catalog.default." + name;

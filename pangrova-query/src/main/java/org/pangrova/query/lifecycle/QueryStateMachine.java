@@ -169,6 +169,11 @@ public class QueryStateMachine {
     /** Returns the frozen submission fact, or null before the submission owner creates it. */
     public org.pangrova.query.api.lineage.QueryLineageFact lineageStart() { return lineageStart.get(); }
 
+    /** The frozen terminal fact contains the actual source revisions observed at dispatch. */
+    public java.util.Optional<org.pangrova.query.api.lineage.QueryLineageFact> terminalLineage() {
+        return java.util.Optional.ofNullable(lineageTerminal.get());
+    }
+
     /** Admission owner installs its exact release obligation before attempting acquisition. */
     public void retainAdmissionRelease(Runnable release) { admissionRelease = release; }
 

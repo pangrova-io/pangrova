@@ -79,7 +79,7 @@ public final class CoordinatorQualityStatements {
         var target = authorize(statement, context.session());
         String expression = new AstPrinter().print(statement.predicate());
         QualityReadSql.render(new QualityReadRequest(target.catalog(), target.schema(), target.table(),
-                target.tableId(), expression, QualityQueryType.COUNTS));
+                target.tableId(), expression, QualityQueryType.COUNTS, Map.of()));
         statement.schedule().ifPresent(governance.cronScheduler()::validateSchedule);
         Instant now = Instant.now();
         var rule = new DataQualityRule(RULE_IDS.nextLong(1L, Long.MAX_VALUE),

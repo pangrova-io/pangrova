@@ -53,9 +53,16 @@ manual check the coordinator repeats authorization and reloads that rule by ID.
 A changed target, owner or definition stops the statement before that rule runs.
 Results of earlier completed checks remain in the audit history.
 
-`QualityReadRequest` carries catalog, schema, table, stable table UUID, predicate and COUNTS/SAMPLES
-separately. The integration-test fixture `QualityReadSql`
-uses Pangrova's production grammar and constructs an SQL AST from the parsed
+`QualityReadRequest` carries catalog, schema, table, stable table UUID, predicate,
+result shape and any source revisions for a sample read. When the count finds
+violations, the coordinator obtains the source revisions from the completed
+query's dispatched splits. The sample query requests those exact revisions
+through normal planning and authorization. It verifies its own dispatched
+revisions and the bounded number of samples before saving a result. Missing,
+ambiguous or nonnumeric revisions reject the check. A concurrent append cannot
+change the rows sampled for the previous count.
+
+`QualityReadSql` uses Pangrova's production grammar and constructs an SQL AST from the parsed
 expression and exact identifier components. It rejects added statements, outer
 query clauses and unbound parameters, preserves read subqueries, and treats keywords
 inside literals as data. Sample SQL uses the engine's LIMIT syntax. A FALSE or NULL

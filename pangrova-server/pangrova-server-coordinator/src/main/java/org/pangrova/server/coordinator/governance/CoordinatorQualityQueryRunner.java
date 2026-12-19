@@ -1,6 +1,8 @@
 package org.pangrova.server.coordinator.governance;
 
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.governance.api.enums.QualityQueryType;
+import org.pangrova.governance.api.lineage.SourceSnapshot;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.concurrency.ThreadSleeper;
 import org.pangrova.governance.api.exception.GovernanceQueryException;
@@ -120,7 +122,8 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
         String queryId = UUID.randomUUID().toString();
         QuerySession session = new QuerySession(queryId, Map.of(), user, resolved.tenantId(),
                 Optional.empty(), traces.capture(),
-                new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(),
+                new QuerySession.SourceSelection(QualityReadSnapshots.selectors(request), Map.of(), Map.of()),
+                Map.of(),
                 false, OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
         long started = monotonicNanos.getAsLong();
         try {
@@ -141,7 +144,14 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             long deadlineEpochMs = clock.millis() + TimeUnit.NANOSECONDS.toMillis(remainingNanos);
             var result = read(request, sql, endpoint, deadlineEpochMs);
             awaitCompletion(queryId, sql, submission, started);
-            return result;
+            if (request.type() == QualityQueryType.COUNTS && result.failedRows() == 0) {
+                return result;
+            }
+            var observed = queries.sources(queryId, request);
+            if (request.type() == QualityQueryType.SAMPLES && !request.sources().equals(observed)) {
+                throw new GovernanceQueryException(sql, "Quality sample source revisions differ from counts");
+            }
+            return new QualityQueryResult(result.totalRows(), result.failedRows(), result.failingSamples(), observed);
         } catch (GovernanceQueryException failure) {
             throw cancelForFailure(queryId, failure);
         } catch (RuntimeException failure) {
@@ -258,7 +268,7 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             throw new GovernanceQueryException(sql,
                     "Quality count query returned failed_rows greater than total_rows");
         }
-        return new QualityQueryResult(totalRows, failedRows, List.of());
+        return new QualityQueryResult(totalRows, failedRows, List.of(), Map.of());
     }
 
     private static QualityQueryResult readSamples(ResultCursor cursor, String sql) {
@@ -275,7 +285,7 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             }
             samples.add(row);
         }
-        return new QualityQueryResult(samples.size(), samples.size(), samples);
+        return new QualityQueryResult(samples.size(), samples.size(), samples, Map.of());
     }
 
     private static int columnIndex(List<ColumnDescriptor> columns, String expected, String sql) {
@@ -356,6 +366,7 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
         }
         Optional<QueryState> state(String queryId);
         boolean drained(String queryId);
+        Map<String, SourceSnapshot> sources(String queryId, QualityReadRequest request);
         Optional<ResultEndpoint> endpoint(String queryId);
         Optional<QueryFailure> failure(String queryId);
         boolean cancel(String queryId);
@@ -374,6 +385,16 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             return manager.submitScheduledQualityQuery(queryId, sql, session, term);
         }
         @Override public Optional<QueryState> state(String queryId) { return manager.getQueryState(queryId); }
+        @Override public Map<String, SourceSnapshot> sources(String queryId, QualityReadRequest request) {
+            var owner = manager.getStateMachine(queryId);
+            if (owner == null) {
+                throw new GovernanceQueryException("", "Quality source owner is unavailable");
+            }
+            var fact = owner.terminalLineage().orElseThrow(() ->
+                    new GovernanceQueryException("", "Missing completed quality source evidence"));
+            return QualityReadSnapshots.observed(queryId, request, fact);
+        }
+
         @Override public boolean drained(String queryId) {
             var owner = manager.getStateMachine(queryId);
             return owner != null && manager.observeOwnerStatus(queryId, owner).drained();

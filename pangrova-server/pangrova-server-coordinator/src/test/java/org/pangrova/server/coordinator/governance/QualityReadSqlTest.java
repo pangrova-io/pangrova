@@ -44,6 +44,6 @@ class QualityReadSqlTest {
     }
 
     private static QualityReadRequest request(String expression, QualityQueryType type) {
-        return new QualityReadRequest("catalog", "schema", "orders", TABLE_ID, expression, type);
+        return new QualityReadRequest("catalog", "schema", "orders", TABLE_ID, expression, type, java.util.Map.of());
     }
 }

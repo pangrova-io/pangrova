@@ -2,6 +2,8 @@ package org.pangrova.governance.quality.executor.sql;
 
 import org.pangrova.governance.api.enums.QualityQueryType;
 import org.pangrova.governance.api.quality.QualityCheckResult;
+import org.pangrova.governance.api.lineage.SourceSnapshot;
+import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -62,7 +64,7 @@ public final class SqlQualityRuleExecutor implements QualityRuleExecutor {
         try {
             QualityQueryResult queryResult = runCountQuery(rule);
             List<List<String>> samples = queryResult.failedRows() > 0
-                    ? runSampleQuery(rule)
+                    ? runSampleQuery(rule, queryResult)
                     : List.of();
 
             long elapsedMs = (System.nanoTime() - startNanos) / NANOS_PER_MILLI;
@@ -92,17 +94,23 @@ public final class SqlQualityRuleExecutor implements QualityRuleExecutor {
     }
 
     private QualityQueryResult runCountQuery(DataQualityRule rule) {
-        return queryRunner.execute(request(rule, QualityQueryType.COUNTS), rule.executionIdentity());
+        return queryRunner.execute(request(rule, QualityQueryType.COUNTS, Map.of()), rule.executionIdentity());
     }
 
-    private List<List<String>> runSampleQuery(DataQualityRule rule) {
-        return queryRunner.execute(request(rule, QualityQueryType.SAMPLES),
-                rule.executionIdentity()).failingSamples();
+    private List<List<String>> runSampleQuery(DataQualityRule rule, QualityQueryResult counts) {
+        var samples = queryRunner.execute(request(rule, QualityQueryType.SAMPLES, counts.sources()),
+                rule.executionIdentity());
+        if (!samples.sources().equals(counts.sources())
+                || samples.failingSamples().size() != Math.min(counts.failedRows(), QualityQueryResult.MAX_SAMPLES)) {
+            throw new GovernanceQueryException("", "Quality samples do not match the counted violations");
+        }
+        return samples.failingSamples();
     }
 
-    private static QualityReadRequest request(DataQualityRule rule, QualityQueryType type) {
+    private static QualityReadRequest request(DataQualityRule rule, QualityQueryType type,
+            Map<String, SourceSnapshot> sources) {
         return new QualityReadRequest(rule.catalogName(), rule.schemaName(), rule.tableName(), rule.tableId(),
-                rule.checkExpression(), type);
+                rule.checkExpression(), type, sources);
     }
 
     private String buildErrorMessage(DataQualityRule rule, QualityQueryResult result,

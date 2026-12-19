@@ -2,12 +2,15 @@ package org.pangrova.governance.api.quality;
 
 import org.pangrova.governance.api.enums.QualityQueryType;
 
+import org.pangrova.governance.api.lineage.SourceSnapshot;
+
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
 /** A rule read is structured data; only the query adapter may parse its expression and construct SQL. */
 public record QualityReadRequest(String catalog, String schema, String table, UUID tableId, String expression,
-                                 QualityQueryType type) {
+                                 QualityQueryType type, Map<String, SourceSnapshot> sources) {
     public QualityReadRequest {
         requireName(catalog, "catalog");
         requireName(schema, "schema");
@@ -17,6 +20,10 @@ public record QualityReadRequest(String catalog, String schema, String table, UU
             throw new IllegalArgumentException("Quality expression is required");
         }
         Objects.requireNonNull(type, "type");
+        sources = Map.copyOf(sources);
+        if (type == QualityQueryType.COUNTS && !sources.isEmpty()) {
+            throw new IllegalArgumentException("Only a sample read can reuse observed quality sources");
+        }
     }
 
     private static void requireName(String name, String part) {
