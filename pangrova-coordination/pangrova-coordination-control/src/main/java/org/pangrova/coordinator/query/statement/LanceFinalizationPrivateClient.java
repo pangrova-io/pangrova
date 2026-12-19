@@ -103,7 +103,8 @@ final class LanceFinalizationPrivateClient implements LanceFinalizationSequence.
             if (response.statusCode() != HttpURLConnection.HTTP_OK || !endpoint.equals(response.uri())
                     || !response.headers().firstValue("Content-Type").orElse("").split(";", 2)[0]
                             .equalsIgnoreCase("application/json")) {
-                throw new IOException("The original Lance Worker did not confirm its dispatch");
+                throw new IOException("The original Lance Worker did not confirm its dispatch"
+                        + " role=" + dispatch.lease().role() + " status=" + response.statusCode());
             }
             var session = response.sslSession().orElseThrow(() -> new IOException("Missing Lance mutual TLS session"));
             if (session.getLocalCertificates() == null || session.getLocalCertificates().length == 0) {

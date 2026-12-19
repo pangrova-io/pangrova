@@ -92,6 +92,15 @@ public final class LanceFinalizationResource {
             response.setContentLength(reply.size());
             reply.writeTo(response.getOutputStream());
             response.flushBuffer();
+        } catch (IOException | RuntimeException failure) {
+            // Provider messages can include object locations or credentials. Record only the code location.
+            Throwable cause = failure;
+            for (int i = 0; i < 8 && cause.getCause() != null; i++) cause = cause.getCause();
+            var trace = cause.getStackTrace();
+            org.slf4j.LoggerFactory.getLogger(LanceFinalizationResource.class).warn(
+                    "event=lance_finalization_rejected failure={} origin={}", cause.getClass().getName(),
+                    trace.length == 0 ? "unknown" : trace[0].toString());
+            throw failure;
         } finally {
             admission.release();
         }
